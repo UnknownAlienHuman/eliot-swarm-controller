@@ -66,7 +66,7 @@ impl WorkspaceManager {
         let id = self
             .inner
             .store
-            .plan_task_cleanup(scope, update_accepted)
+            .plan_task_cleanup(scope, update_accepted, &super::super::task_cleanup_root_key(&self.inner.data_root))
             .await?;
         let Some(id) = id else { return Ok(false) };
         // Read the committed journal entry and its Runtime, WIP and custody
@@ -115,9 +115,10 @@ impl WorkspaceManager {
         let (branch, bound) = self
             .task_workspace_branch(&workspace.scope, workspace.attempt.role)
             .await?;
-        if input.project != workspace.project_id
-            || input.requested_branch != branch
-            || !task_workspace_path_matches(
+        if input.project != workspace.project_id || input.requested_branch != branch {
+            return Err(identity_changed());
+        }
+        if !task_workspace_path_matches(
                 &self.inner.data_root,
                 &workspace.scope,
                 workspace.attempt.role,
@@ -125,6 +126,16 @@ impl WorkspaceManager {
                 bound,
             )
         {
+            let root = super::super::task_cleanup_root_key(&self.inner.data_root);
+            if !step.reconciling && eliot_core::task_checkout_outside_root(&root, &input.worktree_path) {
+                let change = self.inner.store.park_task_cleanup_outside_root(
+                    &step.id, &workspace.scope, &root, &input.worktree_path,
+                ).await?;
+                if change.value {
+                    events.extend(change.events);
+                    return Ok(None);
+                }
+            }
             return Err(identity_changed());
         }
         prove_task_workspace_mutator_exit(&workspace.scope, workspace.workspace_process.as_ref())

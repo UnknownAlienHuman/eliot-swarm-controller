@@ -701,6 +701,7 @@ impl Router {
         let key = task.clone();
         let prior = dispatch.clone();
         let transient = matches!(&result, Err(error) if error.code.is_transient());
+        let cleanup_root = crate::workspaces::task_cleanup_root_key(&self.inner.data_root);
         let readback = self
             .read_snapshot(move |store| {
                 // A control journal barrier can race the worker before it
@@ -714,7 +715,7 @@ impl Router {
                 {
                     return Ok(None);
                 }
-                let current = TaskDispatch::select(store, &key, true, &[], Some(prior.key()))?;
+                let current = TaskDispatch::select(store, &key, true, &[], Some(prior.key()), &cleanup_root)?;
                 (current.as_ref() == Some(&prior))
                     .then(|| store.high_water())
                     .transpose()
@@ -926,13 +927,14 @@ impl Router {
                     .map(|(kind, id)| (task.clone(), *kind, id.clone()))
             })
             .collect();
+        let cleanup_root = crate::workspaces::task_cleanup_root_key(&self.inner.data_root);
         let (keys, parents, deadlines, in_flight, through, worktrees) = self
             .read_snapshot(move |store| {
                 let now = now_ms();
                 let mut keys = Vec::new();
                 let through = if rebuild {
                     let high_water = store.high_water()?;
-                    keys = store.task_controller_keys(now)?;
+                    keys = store.task_controller_keys(now, &cleanup_root)?;
                     keys.extend(store.task_aggregate_work_keys()?);
                     keys.extend(store.task_result_work_keys(now)?);
                     // A control may have committed after the barrier. Leave
@@ -976,7 +978,7 @@ impl Router {
                     }
                 }
                 let deadlines = if rebuild {
-                    store.task_controller_deadlines(now, &in_flight, None, &suppressed)?
+                    store.task_controller_deadlines(now, &in_flight, None, &suppressed, &cleanup_root)?
                 } else {
                     let mut deadlines = Vec::new();
                     for task in wakes.refresh {
@@ -985,6 +987,7 @@ impl Router {
                             &in_flight,
                             Some(&task),
                             &suppressed,
+                            &cleanup_root,
                         )?);
                     }
                     deadlines

@@ -30,6 +30,14 @@ struct CleanupAdmission {
     gate: Option<CleanupGate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restart_clean_release: Option<TaskRestartCleanReleaseAuthorization>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outside_root: Option<OutsideCleanupRoot>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct OutsideCleanupRoot {
+    root: String,
+    path: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,14 +97,15 @@ impl Store {
         &self,
         task: &str,
         now: i64,
+        cleanup_root: &str,
         accept: impl Fn(&str) -> bool,
     ) -> Result<Option<(CommandScope, String, Option<String>)>> {
         self.ensure_committed_reads()?;
         let mut due = db!(self.connection.prepare_cached(&format!(
             "SELECT scope_json,COALESCE(id,json_extract(scope_json,'$.op_id')),state FROM ({TASK_WORKSPACE_CLEANUPS})
              WHERE task_id=?1 AND deadline<=?2 ORDER BY deadline,scope_json"
-        )));
-        let mut rows = db!(due.query(params![task, now]));
+        ).replace(":cleanup_root", "?3")));
+        let mut rows = db!(due.query(params![task, now, cleanup_root]));
         while let Some(row) = db!(rows.next()) {
             let id: String = db!(row.get(1));
             if accept(&id) {
@@ -118,6 +127,7 @@ impl Store {
         candidate: &CommandScope,
         now: i64,
         update_accepted: bool,
+        cleanup_root: &str,
     ) -> Result<Option<String>> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
@@ -126,10 +136,10 @@ impl Store {
                 "SELECT scope_json,id,state,rev FROM ({TASK_WORKSPACE_CLEANUP_FOR_START})
                  WHERE task_id=?1 AND deadline<=?2 AND json_extract(scope_json,'$.op_id')=?3
                  ORDER BY deadline,scope_json LIMIT 1"
-            )));
+            ).replace(":cleanup_root", "?4")));
             let row = db!(due
                 .query_row(
-                    params![task, now, candidate.op_id],
+                    params![task, now, candidate.op_id, cleanup_root],
                     |row| Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, Option<String>>(1)?,
@@ -214,6 +224,7 @@ impl Store {
                 removal_wip,
                 gate: None,
                 restart_clean_release,
+                outside_root: None,
             };
             let generation = scope.r#gen;
             plan_cleanup_tx(
@@ -484,6 +495,44 @@ impl Store {
             )?;
             crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
             Ok(vec![integration_event(tx, &scope.task, id, event, now)?])
+        })
+    }
+
+    /// Park only an unsent ordinary step at its exact immutable Workspace.
+    /// Restart-clean steps keep their authority-revocation path even when the
+    /// lexical checkout cannot be used by this daemon.
+    pub fn park_task_cleanup_outside_root(
+        &mut self,
+        id: &str,
+        scope: &CommandScope,
+        root: &str,
+        path: &str,
+        now: i64,
+    ) -> Result<Change<bool>> {
+        self.task_write(|tx| {
+            let Some(mut step) = read_active_cleanup(tx, id)? else {
+                return Ok(Change::without_events(false));
+            };
+            if step.reconciling || step.sender_armed || step.sender_process.is_some()
+                || !step.quiescent || step.workspace.scope != *scope
+                || step.admission.restart_clean_release.is_some() || step.admission.gate.is_some()
+                || step.workspace.preparation.as_ref().is_none_or(|p| p.worktree_path != path)
+                || !core::task_checkout_outside_root(root, path)
+            {
+                return Ok(Change::without_events(false));
+            }
+            if step.admission.outside_root.as_ref().is_some_and(|park| park.root == root && park.path == path)
+                && db!(tx.query_row(
+                    "SELECT outcome IS 'workspace_outside_root' FROM integration_steps WHERE id=?1",
+                    [id], |row| row.get::<_, bool>(0),
+                ))
+            {
+                return Ok(Change::without_events(true));
+            }
+            step.admission.outside_root = Some(OutsideCleanupRoot { root: root.to_owned(), path: path.to_owned() });
+            retain_cleanup_admission_tx(tx, params![id, encode_json(&step.admission)?])?;
+            let events = record_cleanup_wait_tx(tx, id, scope, false, "workspace_outside_root", now, false)?;
+            Ok(Change { value: true, events })
         })
     }
 
@@ -949,6 +998,10 @@ fn record_cleanup_wait_tx(
         "gate" => (
             "Swarm will preserve the archive and recheck branch retirement policy.",
             Some("Approve branch removal or reject it to keep the archived branch."),
+        ),
+        "workspace_outside_root" => (
+            "Swarm is keeping the retained checkout untouched because it belongs outside this daemon's worktree root.",
+            Some("Use the daemon root that owns this Workspace; do not move or rebind the checkout."),
         ),
         "dirty_workspace" => (
             "Swarm will recheck the archived Workspace.",

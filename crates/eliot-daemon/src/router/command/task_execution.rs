@@ -105,6 +105,7 @@ impl TaskDispatch {
         admit: bool,
         skipped: &[DispatchKey],
         only: Option<DispatchKey>,
+        cleanup_root: &str,
     ) -> Result<Option<Self>> {
         let now = now_ms();
         let wants = |kind| only.as_ref().is_none_or(|key| key.0 == kind);
@@ -134,7 +135,7 @@ impl TaskDispatch {
         if admit {
             if wants("cleanup")
                 && let Some((scope, id, state)) =
-                    store.due_task_cleanup(task, now, |id| accept("cleanup", id))?
+                    store.due_task_cleanup(task, now, cleanup_root, |id| accept("cleanup", id))?
             {
                 return Ok(Some(Self::Cleanup(scope, id, state)));
             }
@@ -254,7 +255,8 @@ impl Router {
         // Selecting work is a projection. The dispatchers recheck admission
         // and custody on the writer before performing an effect.
         let task = task_id.to_owned();
-        self.read_snapshot(move |store| TaskDispatch::select(store, &task, admit, &skipped, None))
+        let cleanup_root = crate::workspaces::task_cleanup_root_key(&self.inner.data_root);
+        self.read_snapshot(move |store| TaskDispatch::select(store, &task, admit, &skipped, None, &cleanup_root))
             .await
     }
 

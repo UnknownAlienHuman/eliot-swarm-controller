@@ -183,7 +183,7 @@ pub use usage::{
     ContextWindowTracker, SessionCost, SessionTokenTotals, SessionUsage, TurnUsage,
     reported_token_total, usage_counter,
 };
-pub use verbatim::{display_path, verbatim_path, workspace_path_key};
+pub use verbatim::{display_path, task_checkout_outside_root, verbatim_path, workspace_path_key};
 pub use workspace::{
     AgentEdit, FileChangeHint, FrozenSetupFile, GeneratedWorktreeNaming, GitBaseDependency,
     GitBaseline, GitCommit, GitHintPage, GitPathStatus, GitSnapshot, GitUpstreamMoved,

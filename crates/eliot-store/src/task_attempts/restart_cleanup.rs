@@ -27,6 +27,26 @@ macro_rules! released_task_workspace {
 
 pub(crate) const RELEASED_TASK_WORKSPACE: &str = released_task_workspace!();
 
+// A parked row has no deadline; exclude it before MIN(deadline) and keep
+// all recovery and restart-clean ownership in the original projection.
+macro_rules! ordinary_outside_root_park {
+    () => {
+        "(j.state IS 'planned' AND j.outcome IS 'workspace_outside_root'
+           AND j.sender_armed IS 0 AND j.sender_process IS NULL
+           AND json_extract(j.admissions,'$.restart_clean_release') IS NULL
+           AND json_extract(j.admissions,'$.gate') IS NULL)"
+    };
+}
+
+macro_rules! cleanup_outside_root_filter {
+    () => {
+        concat!(" AND NOT (", ordinary_outside_root_park!(), "
+           AND json_extract(j.admissions,'$.outside_root.root') IS :cleanup_root
+           AND json_extract(j.admissions,'$.outside_root.path')
+               IS json_extract(c.workspace_json,'$.worktree_path'))")
+    };
+}
+
 // Discovery finds the original Start in Runtime history. Admission binds
 // that exact receipt by key and rechecks the same live cleanup predicates.
 macro_rules! task_workspace_cleanups {
@@ -34,6 +54,7 @@ macro_rules! task_workspace_cleanups {
         concat!("
     SELECT i.scope_json,c.task_id,j.id,j.state,t.rev,
            CASE WHEN j.id IS NULL THEN c.updated_at
+                WHEN ", ordinary_outside_root_park!(), " THEN j.updated_at
                 WHEN j.state='planned' AND (
                     j.outcome IS NULL
                     OR (j.outcome='gate' AND (c.gen<t.gen OR
@@ -107,7 +128,8 @@ macro_rules! task_workspace_cleanups {
               AND pending.kind IN ('start','stop','readback','revision_changed')
               AND pending.state IN ('planned','sending','unknown'))
       ))
-      AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))")
+      AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))
+", cleanup_outside_root_filter!())
     };
 }
 
@@ -439,4 +461,41 @@ pub(crate) fn task_restart_clean_release_authorization_valid_on(
         |row| row.get(0),
     ));
     Ok(verdict_is_exact_and_applied && !open_effect)
+}
+
+#[cfg(test)]
+#[test]
+fn outside_root_filter_does_not_park_recovery_or_restart_clean() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let sql = concat!(
+        "WITH j(state,outcome,admissions,sender_armed,sender_process,updated_at) AS
+              (VALUES (?1,'workspace_outside_root',?2,?4,NULL,10)),
+              c(workspace_json) AS (VALUES (json_object('worktree_path',?3)))
+         SELECT CASE WHEN ", ordinary_outside_root_park!(), "
+                   THEN j.updated_at ELSE j.updated_at+30000 END FROM j,c WHERE true",
+        cleanup_outside_root_filter!()
+    );
+    let evaluate = |state: &str, authority: Option<&str>, new_path: &str, root: &str, armed| {
+        let mut admissions = serde_json::json!({
+            "outside_root":{"root":"/old/worktrees","path":"/current/w"}
+        });
+        if let Some(authority) = authority {
+            admissions[authority] = serde_json::json!({"proof":"retained"});
+        }
+        rusqlite::OptionalExtension::optional(db.query_row(
+            sql,
+            rusqlite::params![state, admissions.to_string(), new_path, armed, root],
+            |row| row.get::<_, i64>(0),
+        )).unwrap()
+    };
+    assert_eq!(evaluate("planned", None, "/current/w", "/old/worktrees", 0), None);
+    assert_eq!(evaluate("planned", None, "/current/w", "/current/worktrees", 0), Some(10));
+    assert_eq!(evaluate("planned", None, "/new/path", "/old/worktrees", 0), Some(10));
+    for state in ["unknown", "sending"] {
+        assert_eq!(evaluate(state, None, "/current/w", "/old/worktrees", 0), Some(30_010));
+    }
+    for authority in ["restart_clean_release", "gate"] {
+        assert_eq!(evaluate("planned", Some(authority), "/current/w", "/old/worktrees", 0), Some(30_010));
+    }
+    assert_eq!(evaluate("planned", None, "/current/w", "/old/worktrees", 1), Some(30_010));
 }
