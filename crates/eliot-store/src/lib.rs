@@ -621,9 +621,10 @@ mod store_regression_tests {
         }, 10).unwrap();
         drop(store);
         let db = Connection::open(&path).unwrap();
-        // Recreate the previous schema on this isolated copy; 227 only adds the index.
+        // Recreate schema 226 on this isolated copy, undoing both additive migrations.
         db.execute_batch("BEGIN; DROP INDEX task_runtime_intents_first_start;
-            DELETE FROM schema_migrations WHERE version=227; COMMIT;").unwrap();
+            ALTER TABLE task_detector_steers DROP COLUMN applied_turn_id;
+            DELETE FROM schema_migrations WHERE version IN (227,228); COMMIT;").unwrap();
         let task = ulid::Ulid::generate().to_string();
         let attempt = ulid::Ulid::generate().to_string();
         db.execute("INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
@@ -661,7 +662,7 @@ mod store_regression_tests {
         let db = Connection::open(&path).unwrap();
         assert_eq!(first(&db), "b-first");
         let version: i64 = db.query_row("SELECT max(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 227);
+        assert_eq!(version, Store::SCHEMA_VERSION);
         {
             let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {lookup}")).unwrap();
             let plan = stmt.query_map(params![task, attempt], |r| r.get::<_, String>(3)).unwrap()

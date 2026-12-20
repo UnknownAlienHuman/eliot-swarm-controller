@@ -1684,6 +1684,10 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     assert_eq!(previous_manager_omission_on(&tx, &stop).unwrap(), Some("missing-report-stop-100".into()));
     let stale = CommandScope { rev: 2, ..stop.clone() };
     assert_eq!(previous_manager_omission_on(&tx, &stale).unwrap(), None);
+    tx.execute(
+        "UPDATE tasks SET counters=?1 WHERE id='fixture'",
+        [crate::tasks::initial_task_counters().unwrap()],
+    ).unwrap();
     let binding = serde_json::json!({
         "route_id":"fixture","routes_rev":1,"harness":core::api::SUPPORTED_HARNESSES[0],"verified_version":"1",
         "model":"fixture","account_id":"fixture","process_profile_id":"fixture",
