@@ -458,6 +458,39 @@ impl Store {
     }
 }
 
+fn settle_detector_steer_receipt_tx(
+    tx: &Transaction<'_>,
+    steer: &TaskDetectorSteer,
+    outcome: TaskDispatchState,
+    turn_id: Option<&str>,
+    now: i64,
+) -> Result<usize> {
+    // Custody tracks the latest turn, not the receipt of this particular
+    // operation. Preserve the binding here even if its generic event expires.
+    Ok(db!(tx.execute(
+        "UPDATE task_detector_steers SET state=?2,updated_at=?3,
+           applied_turn_id=CASE WHEN ?2='applied' AND EXISTS (
+             SELECT 1 FROM tasks t JOIN task_attempts a
+               ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+             WHERE t.id=?5 AND t.rev=?6 AND t.gen=?7 AND a.attempt_id=?8
+               AND a.authorized_rev=t.rev
+           ) THEN NULLIF(?9,'') ELSE NULL END
+         WHERE op_id=?1 AND scope=?4 AND task_id=?5 AND attempt_id=?8 AND
+           CASE WHEN ?2='superseded' THEN state='planned' ELSE state IN ('sending','unknown') END",
+        params![
+            steer.op_id,
+            enum_text(outcome)?,
+            now,
+            encode_json(&steer.scope)?,
+            steer.scope.task,
+            steer.scope.rev,
+            steer.scope.r#gen,
+            steer.scope.attempt_id,
+            turn_id,
+        ],
+    )))
+}
+
 fn settle_task_detector_steer_tx(
     tx: &Transaction<'_>,
     steer: &TaskDetectorSteer,
@@ -465,17 +498,7 @@ fn settle_task_detector_steer_tx(
     turn_id: Option<&str>,
     now: i64,
 ) -> Result<Vec<Event>> {
-    let changed = db!(tx.execute(
-        "UPDATE task_detector_steers SET state=?2,updated_at=?3
-         WHERE op_id=?1 AND scope=?4 AND
-           CASE WHEN ?2='superseded' THEN state='planned' ELSE state IN ('sending','unknown') END",
-        params![
-            steer.op_id,
-            enum_text(outcome)?,
-            now,
-            encode_json(&steer.scope)?
-        ],
-    ));
+    let changed = settle_detector_steer_receipt_tx(tx, steer, outcome, turn_id, now)?;
     if changed != 1 {
         return Ok(Vec::new());
     }
@@ -1511,4 +1534,76 @@ fn task_check_evidence_on(
         .map(|(id, (status, exit_code, output))| (id, status, exit_code, output))
         .collect::<Vec<_>>();
     encode_json(&checks).map(|check_key| Some((check_key, correction)))
+}
+
+#[cfg(test)]
+#[test]
+fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
+    let root = std::env::temp_dir().join(format!("swarm-detector-receipt-{}", ulid::Ulid::generate()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("eliot.db");
+    let mut store = Store::open(&path).unwrap();
+    let scope = CommandScope {
+        op_id: "manager-runtime".into(),
+        task: "fixture".into(),
+        rev: 1,
+        r#gen: 1,
+        attempt_id: "manager".into(),
+    };
+    let mut steer = TaskDetectorSteer {
+        scope,
+        op_id: "manager-report-101".into(),
+        previous_turn_id: "original".into(),
+        state: TaskDispatchState::Sending,
+        runtime: None,
+    };
+    let tx = store.connection.transaction().unwrap();
+    tx.execute_batch(
+        "INSERT INTO tasks(id,rev,status,gen,request,scope,kind,mode,review,depends,
+            budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,counters,
+            created_at,updated_at,current_attempt_id)
+         VALUES ('fixture',1,'held',1,'{}','[]','report','aggregate',0,'[]',
+            'fixture',1,1,0,'{}',1,1,'manager');
+         INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+            budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+         VALUES ('fixture',1,'manager',1,'manager',1,'running','spent','observed',0,'{}',1,1);
+         INSERT INTO task_counter_observations (attempt_id,runtime_id,native_turn_id,
+            task_id,rev,gen,source_seq,digest,applied,outcome)
+         VALUES ('manager','manager-runtime','original','fixture',1,1,101,x'00',0,'null'),
+                ('manager','manager-runtime','follow-up','fixture',1,1,102,x'00',0,'null');
+         INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,updated_at)
+         VALUES ('legacy','fixture','manager',102,'{}','applied',1);",
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,updated_at)
+         VALUES (?1,'fixture','manager',101,?2,'sending',1)",
+        params![steer.op_id, encode_json(&steer.scope).unwrap()],
+    ).unwrap();
+    let mut wrong = steer.scope.clone();
+    wrong.rev = 2;
+    std::mem::swap(&mut steer.scope, &mut wrong);
+    assert_eq!(settle_detector_steer_receipt_tx(
+        &tx, &steer, TaskDispatchState::Applied, Some("wrong"), 2,
+    ).unwrap(), 0);
+    std::mem::swap(&mut steer.scope, &mut wrong);
+    // The native completion (102) may be committed before the receipt.
+    assert_eq!(settle_detector_steer_receipt_tx(
+        &tx, &steer, TaskDispatchState::Applied, Some("follow-up"), 3,
+    ).unwrap(), 1);
+    assert_eq!(settle_detector_steer_receipt_tx(
+        &tx, &steer, TaskDispatchState::Applied, Some("wrong"), 4,
+    ).unwrap(), 0);
+    tx.commit().unwrap();
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    let bindings: (Option<String>, Option<String>) = store.connection.query_row(
+        "SELECT
+           (SELECT applied_turn_id FROM task_detector_steers WHERE op_id='manager-report-101'),
+           (SELECT applied_turn_id FROM task_detector_steers WHERE op_id='legacy')",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(bindings, (Some("follow-up".into()), None));
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }
