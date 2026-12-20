@@ -164,6 +164,10 @@ pub(crate) async fn run_sweep(
             return Ok(total);
         }
         let start = std::time::Instant::now();
+        let manual_limit_reached = |report: &RetentionReport| {
+            manual && (report.work_count() >= RETENTION_TICK_ROW_BUDGET
+                || start.elapsed() >= RETENTION_TICK_TIME_BUDGET)
+        };
         let mut history = true;
         let mut history_limit = 16;
         let mut plans = RetentionDrain::new(RetentionFamily::CleanupPlans);
@@ -201,7 +205,9 @@ pub(crate) async fn run_sweep(
             }
             // Retiring a plan releases only its plan/item protections. Visit
             // tombstones after that drain, not on every productive plan page.
-            if manual || !plans.pending {
+            // On a bounded owner request, give downstream families one
+            // opportunity before returning even if the releaser has more.
+            if !plans.pending || manual_limit_reached(&total) {
                 tombstones.step(store, readers, policy, now, &mut total).await?;
             }
             if stop_requested() {
@@ -209,12 +215,11 @@ pub(crate) async fn run_sweep(
             }
             // Plan, command, and mail retirement can release receipt pins.
             // The receipt owner visits its due rows after these producers.
-            if manual || !plans.pending && !history {
+            if !(plans.pending || history) || manual_limit_reached(&total) {
                 writes.step(store, readers, policy, now, &mut total).await?;
             }
             if !(plans.pending || history || tombstones.pending || writes.pending)
-                || manual && (total.work_count() >= RETENTION_TICK_ROW_BUDGET
-                    || start.elapsed() >= RETENTION_TICK_TIME_BUDGET)
+                || manual_limit_reached(&total)
             {
                 break;
             }
@@ -492,9 +497,8 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
 
     // Exercise the real Store owner and writer from an idle history with
     // several cleanup pages. More plan pages must not multiply history work.
-    for _ in 0..13 {
-        let plan = eliot_core::api::CleanupPlan {
-            plan_id: ulid::Ulid::generate().to_string(),
+    let empty_plan = |plan_id: String| eliot_core::api::CleanupPlan {
+            plan_id,
             created_at: 10,
             items: Vec::new(),
             worktree_caches: Vec::new(),
@@ -502,7 +506,9 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
             inventory_issues: Vec::new(),
             truncated: false,
             continuation: None,
-        };
+    };
+    for _ in 0..13 {
+        let plan = empty_plan(ulid::Ulid::generate().to_string());
         store.admission().await.retain_cleanup_plan("owner", &plan).unwrap();
     }
     let drained = run_sweep(
@@ -523,6 +529,28 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
         .map(|(_, count)| *count)
         .sum();
     assert!(cleanup_holds > 1, "{after:?}");
+
+    // The first several settled plan pages protect only recent receipts. The
+    // last page frees the first expired receipt; a premature empty probe
+    // must not make this same bounded owner request miss it.
+    for n in (0_u128..13).rev() {
+        let plan = empty_plan(ulid::Ulid::from_parts(10, n).to_string());
+        let applied_at = if n == 12 { 10 } else { 1_000_000_000 };
+        let request = eliot_core::api::CleanupApplyRequest {
+            id: ulid::Ulid::from_parts(applied_at, n + 20).to_string(),
+            plan_id: plan.plan_id.clone(),
+            delete_remote: false,
+            artifacts: None,
+        };
+        let mut writer = store.admission().await;
+        writer.retain_cleanup_plan("owner", &plan).unwrap();
+        writer.begin_cleanup_apply("owner", &request, applied_at as i64, false).unwrap();
+    }
+    let manual = run_sweep(
+        &store, store.readers(), &root, &retention, &policy, 1_000_000_005, true, || false,
+    ).await.unwrap();
+    assert_eq!(manual.cleanup_plans_deleted, 13);
+    assert_eq!(manual.writes_deleted, 1);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
