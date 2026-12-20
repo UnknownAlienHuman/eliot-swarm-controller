@@ -525,7 +525,7 @@ pub(crate) fn commit_task_plan_tx(
     ))
 }
 
-fn initial_task_counters() -> Result<String> {
+pub(crate) fn initial_task_counters() -> Result<String> {
     encode_json(&json!({
         "false_done":0, "review_rejects":0, "launch_failures":0, "aux_restarts":0,
         "stop_blocks":0, "replacements":0, "no_progress_turns":0, "no_progress":0,

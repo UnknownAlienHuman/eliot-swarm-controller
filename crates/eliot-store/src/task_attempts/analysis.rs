@@ -1312,6 +1312,26 @@ pub(crate) fn enter_task_analysis_tx(
     stop: &Event,
     now: i64,
 ) -> Result<Vec<Event>> {
+    enter_task_analysis_packet_tx(tx, scope, stop, None, now)
+}
+
+pub(super) fn enter_manager_omission_analysis_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    stop: &Event,
+    previous_stop_id: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    enter_task_analysis_packet_tx(tx, scope, stop, Some(previous_stop_id), now)
+}
+
+fn enter_task_analysis_packet_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    stop: &Event,
+    previous_manager_stop: Option<&str>,
+    now: i64,
+) -> Result<Vec<Event>> {
     let state = load_task_execution_state_on(tx, &scope.task)?;
     let active: bool = db!(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM task_analysis_subjects WHERE task_id=?1 AND closed_at IS NULL)",
@@ -1324,6 +1344,9 @@ pub(crate) fn enter_task_analysis_tx(
     super::super::tasks::reset_task_aux_restarts_tx(tx, &scope.task)?;
     super::super::tasks::write_task_infra_retry_tx(tx, &scope.task, None)?;
     let mut evidence = json!({"stop":stop.data, "stop_seq":stop.seq});
+    if let Some(previous) = previous_manager_stop {
+        evidence["previous_manager_stop"] = json!(previous);
+    }
     if state
         .current_attempt
         .as_ref()
@@ -1352,13 +1375,15 @@ pub(crate) fn enter_task_analysis_tx(
         if state.status == TaskStatus::Held && state.held_reason.as_deref() == Some("analysis") {
             state.held_reason.clone()
         } else {
-            let transition = reduce_task_execution(
-                &state,
-                &TaskExecutionEvent::EnterAnalysis {
+            let event = if previous_manager_stop.is_some() {
+                TaskExecutionEvent::ManagerOmissionRepeated { scope: scope.clone() }
+            } else {
+                TaskExecutionEvent::EnterAnalysis {
                     scope: scope.clone(),
                     stop_op_id: format!("detector-park-{}", stop.seq),
-                },
-            )?;
+                }
+            };
+            let transition = reduce_task_execution(&state, &event)?;
             events.extend(persist_task_execution_transition_tx(
                 tx,
                 &transition,

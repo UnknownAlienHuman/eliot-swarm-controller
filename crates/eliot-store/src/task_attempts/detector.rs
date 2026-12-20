@@ -458,6 +458,39 @@ impl Store {
     }
 }
 
+fn settle_detector_steer_receipt_tx(
+    tx: &Transaction<'_>,
+    steer: &TaskDetectorSteer,
+    outcome: TaskDispatchState,
+    turn_id: Option<&str>,
+    now: i64,
+) -> Result<usize> {
+    // Custody tracks the latest turn, not the receipt of this particular
+    // operation. Preserve the binding here even if its generic event expires.
+    Ok(db!(tx.execute(
+        "UPDATE task_detector_steers SET state=?2,updated_at=?3,
+           applied_turn_id=CASE WHEN ?2='applied' AND EXISTS (
+             SELECT 1 FROM tasks t JOIN task_attempts a
+               ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+             WHERE t.id=?5 AND t.rev=?6 AND t.gen=?7 AND a.attempt_id=?8
+               AND a.authorized_rev=t.rev
+           ) THEN NULLIF(?9,'') ELSE NULL END
+         WHERE op_id=?1 AND scope=?4 AND task_id=?5 AND attempt_id=?8 AND
+           CASE WHEN ?2='superseded' THEN state='planned' ELSE state IN ('sending','unknown') END",
+        params![
+            steer.op_id,
+            enum_text(outcome)?,
+            now,
+            encode_json(&steer.scope)?,
+            steer.scope.task,
+            steer.scope.rev,
+            steer.scope.r#gen,
+            steer.scope.attempt_id,
+            turn_id,
+        ],
+    )))
+}
+
 fn settle_task_detector_steer_tx(
     tx: &Transaction<'_>,
     steer: &TaskDetectorSteer,
@@ -465,17 +498,7 @@ fn settle_task_detector_steer_tx(
     turn_id: Option<&str>,
     now: i64,
 ) -> Result<Vec<Event>> {
-    let changed = db!(tx.execute(
-        "UPDATE task_detector_steers SET state=?2,updated_at=?3
-         WHERE op_id=?1 AND scope=?4 AND
-           CASE WHEN ?2='superseded' THEN state='planned' ELSE state IN ('sending','unknown') END",
-        params![
-            steer.op_id,
-            enum_text(outcome)?,
-            now,
-            encode_json(&steer.scope)?
-        ],
-    ));
+    let changed = settle_detector_steer_receipt_tx(tx, steer, outcome, turn_id, now)?;
     if changed != 1 {
         return Ok(Vec::new());
     }
@@ -1356,6 +1379,64 @@ pub(super) fn settle_observed_report_tx(
     Ok(events)
 }
 
+/// The caller has just closed the current Stop in this transaction. Only
+/// the preceding Manager assignment can establish recurrence; an older
+/// failure may belong to an already diagnosed series.
+pub(super) fn previous_manager_omission_on(
+    conn: &Connection,
+    current: &CommandScope,
+) -> Result<Option<String>> {
+    Ok(db!(conn.query_row(
+        "WITH assignment AS (
+           SELECT a.* FROM task_attempts a JOIN tasks t
+             ON t.id=a.task_id AND t.rev=a.authorized_rev AND t.gen=a.gen
+            AND t.current_attempt_id=a.attempt_id
+           WHERE a.task_id=?1 AND a.authorized_rev=?2 AND a.gen=?3 AND a.attempt_id=?4
+             AND a.role='manager' AND a.status='stopped' AND t.status='held'
+             AND t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
+         ), pair AS (
+           SELECT attempt_id FROM assignment
+           UNION ALL SELECT p.attempt_id FROM task_attempts p
+             WHERE p.attempt_id=(SELECT a.attempt_id FROM task_attempts a, assignment c
+               WHERE a.task_id=c.task_id AND a.gen=c.gen AND a.authorized_rev=c.authorized_rev
+                 AND a.role='manager' AND a.n<c.n ORDER BY a.n DESC LIMIT 1)
+               AND p.status='stopped'
+         ), proved AS (
+           SELECT p.attempt_id,i.op_id FROM pair p
+           JOIN task_attempt_custody c ON c.attempt_id=p.attempt_id AND c.task_id=?1 AND c.gen=?3
+           JOIN task_detector_steers s ON s.attempt_id=p.attempt_id AND s.task_id=?1
+           JOIN task_counter_observations reminder ON reminder.source_seq=s.source_seq
+           JOIN task_counter_observations terminal ON terminal.attempt_id=p.attempt_id
+             AND terminal.task_id=?1 AND terminal.rev=?2 AND terminal.gen=?3
+             AND terminal.runtime_id=reminder.runtime_id AND terminal.native_turn_id=s.applied_turn_id
+             AND terminal.native_turn_id<>reminder.native_turn_id AND terminal.source_seq>reminder.source_seq
+           JOIN task_runtime_intents i ON i.op_id=?7 || terminal.source_seq
+             AND i.task_id=?1 AND i.rev=?2 AND i.gen=?3 AND i.attempt_id=p.attempt_id
+           WHERE s.state='applied' AND s.op_id=?6 || reminder.source_seq
+             AND reminder.task_id=?1 AND reminder.attempt_id=p.attempt_id
+             AND reminder.rev=?2 AND reminder.gen=?3
+             AND i.kind='stop' AND i.state='confirmed_absent' AND i.source_state='closed'
+             AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason') ELSE i.reason END
+               ='missing_report'
+             AND c.stop_proof_json IS NOT NULL AND c.qualification_binding_json IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM task_analysis_subjects seen
+               WHERE seen.task_id=?1 AND seen.rev=?2 AND seen.gen=?3
+                 AND seen.executor_attempt_id=p.attempt_id
+             )
+         )
+         SELECT prior.op_id FROM proved prior
+         WHERE prior.attempt_id<>?4 AND EXISTS (
+           SELECT 1 FROM proved latest WHERE latest.attempt_id=?4 AND latest.op_id=?5
+         )",
+        params![
+            current.task, current.rev, current.r#gen, current.attempt_id, current.op_id,
+            MANAGER_REQUEST, MISSING_REPORT_STOP,
+        ],
+        |row| row.get(0),
+    ).optional()))
+}
+
 pub(super) struct ReviewFailure {
     pub qualification: RouteQualificationBinding,
     pub outcome: String,
@@ -1511,4 +1592,154 @@ fn task_check_evidence_on(
         .map(|(id, (status, exit_code, output))| (id, status, exit_code, output))
         .collect::<Vec<_>>();
     encode_json(&checks).map(|check_key| Some((check_key, correction)))
+}
+
+#[cfg(test)]
+#[test]
+fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
+    let root = std::env::temp_dir().join(format!("swarm-detector-receipt-{}", ulid::Ulid::generate()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("eliot.db");
+    let mut store = Store::open(&path).unwrap();
+    let scope = CommandScope {
+        op_id: "manager-runtime".into(),
+        task: "fixture".into(),
+        rev: 1,
+        r#gen: 1,
+        attempt_id: "manager".into(),
+    };
+    let mut steer = TaskDetectorSteer {
+        scope,
+        op_id: "manager-report-101".into(),
+        previous_turn_id: "original".into(),
+        state: TaskDispatchState::Sending,
+        runtime: None,
+    };
+    let tx = store.connection.transaction().unwrap();
+    tx.execute_batch(
+        "INSERT INTO tasks(id,rev,status,gen,request,scope,kind,mode,review,depends,
+            budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,counters,
+            created_at,updated_at,current_attempt_id)
+         VALUES ('fixture',1,'held',1,'{}','[]','report','aggregate',0,'[]',
+            'fixture',1,1,0,'{}',1,1,'manager');
+         INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+            budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+         VALUES ('fixture',1,'manager',1,'manager',1,'running','spent','observed',0,'{}',1,1);
+         INSERT INTO task_counter_observations (attempt_id,runtime_id,native_turn_id,
+            task_id,rev,gen,source_seq,digest,applied,outcome)
+         VALUES ('manager','manager-runtime','original','fixture',1,1,101,x'00',0,'null'),
+                ('manager','manager-runtime','follow-up','fixture',1,1,102,x'00',0,'null');
+         INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,updated_at)
+         VALUES ('legacy','fixture','manager',102,'{}','applied',1);",
+    ).unwrap();
+    tx.execute(
+        "INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,updated_at)
+         VALUES (?1,'fixture','manager',101,?2,'sending',1)",
+        params![steer.op_id, encode_json(&steer.scope).unwrap()],
+    ).unwrap();
+    let mut wrong = steer.scope.clone();
+    wrong.rev = 2;
+    std::mem::swap(&mut steer.scope, &mut wrong);
+    assert_eq!(settle_detector_steer_receipt_tx(
+        &tx, &steer, TaskDispatchState::Applied, Some("wrong"), 2,
+    ).unwrap(), 0);
+    std::mem::swap(&mut steer.scope, &mut wrong);
+    // The native completion (102) may be committed before the receipt.
+    assert_eq!(settle_detector_steer_receipt_tx(
+        &tx, &steer, TaskDispatchState::Applied, Some("follow-up"), 3,
+    ).unwrap(), 1);
+    assert_eq!(settle_detector_steer_receipt_tx(
+        &tx, &steer, TaskDispatchState::Applied, Some("wrong"), 4,
+    ).unwrap(), 0);
+    tx.execute_batch(
+        "UPDATE tasks SET held_reason='children' WHERE id='fixture';
+         UPDATE task_attempts SET n=2,status='stopped' WHERE attempt_id='manager';
+         INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+            budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+         VALUES ('fixture',1,'prior',1,'manager',1,'stopped','spent','observed',0,'{}',1,1);
+         INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
+            stop_proof_json,qualification_binding_json,updated_at)
+         VALUES ('fixture',1,'manager','task','{}','{}',1),
+                ('fixture',1,'prior','task','{}','{}',1);
+         INSERT INTO task_counter_observations (attempt_id,runtime_id,native_turn_id,
+            task_id,rev,gen,source_seq,digest,applied,outcome)
+         VALUES ('prior','prior-runtime','first','fixture',1,1,99,x'00',0,'null'),
+                ('prior','prior-runtime','expected','fixture',1,1,100,x'00',0,'null');
+         INSERT INTO task_detector_steers(op_id,task_id,attempt_id,source_seq,scope,state,
+            updated_at,applied_turn_id)
+         VALUES ('manager-report-99','fixture','prior',99,'{}','applied',1,'wrong');
+         INSERT INTO task_runtime_intents (op_id,task_id,rev,gen,attempt_id,kind,reason,
+            state,source_state,scope_json,created_at,updated_at)
+         VALUES ('missing-report-stop-100','fixture',1,1,'prior','stop','missing_report',
+                 'confirmed_absent','closed','{}',1,1),
+                ('missing-report-stop-102','fixture',1,1,'manager','stop','missing_report',
+                 'confirmed_absent','closed','{}',1,1);"
+    ).unwrap();
+    let stop = CommandScope { op_id: "missing-report-stop-102".into(), ..steer.scope.clone() };
+    assert_eq!(previous_manager_omission_on(&tx, &stop).unwrap(), None);
+    tx.execute(
+        "UPDATE task_detector_steers SET applied_turn_id='expected' WHERE op_id='manager-report-99'",
+        [],
+    ).unwrap();
+    assert_eq!(previous_manager_omission_on(&tx, &stop).unwrap(), Some("missing-report-stop-100".into()));
+    let stale = CommandScope { rev: 2, ..stop.clone() };
+    assert_eq!(previous_manager_omission_on(&tx, &stale).unwrap(), None);
+    tx.execute(
+        "UPDATE tasks SET counters=?1 WHERE id='fixture'",
+        [crate::tasks::initial_task_counters().unwrap()],
+    ).unwrap();
+    let binding = serde_json::json!({
+        "route_id":"fixture","routes_rev":1,"harness":core::api::SUPPORTED_HARNESSES[0],"verified_version":"1",
+        "model":"fixture","account_id":"fixture","process_profile_id":"fixture",
+        "process_profile_rev":"fixture"
+    });
+    tx.execute(
+        "UPDATE task_attempts SET route_binding_json=?1 WHERE task_id='fixture'",
+        [binding.to_string()],
+    ).unwrap();
+    let proof = insert_task_event(
+        &tx, 6, "task.stop_confirmed", &stop.task,
+        serde_json::to_value(TaskExecutionFact::StopConfirmed { scope: stop.clone() }).unwrap(),
+    ).unwrap();
+    let previous = previous_manager_omission_on(&tx, &stop).unwrap().unwrap();
+    let events = super::analysis::enter_manager_omission_analysis_tx(
+        &tx, &stop, &proof, &previous, 6,
+    ).unwrap();
+    assert_eq!(events.iter().filter(|event| event.kind == "task.analysis_requested").count(), 1);
+    assert_eq!(previous_manager_omission_on(&tx, &stop).unwrap(), None);
+    tx.commit().unwrap();
+    assert!(store.ready_task_manager(&stop.task, None).unwrap().is_none());
+    let subject = store.task_analysis_subject(&stop.task).unwrap().unwrap();
+    assert!(store.task_analysis_admission(&subject).unwrap().is_none());
+    let wait = crate::tasks::task_owner_wait_on(&store.connection, &stop.task, "analysis").unwrap();
+    assert!(wait.next_step.contains("retained Manager Workspace"));
+    assert_eq!(wait.next_at_ms, None);
+
+    let root_path = root.to_string_lossy();
+    store.connection.execute(
+        "INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
+          requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
+         VALUES ('task:manager',1,'fixture',?1,?1,'fixture',
+            '0123456789012345678901234567890123456789',?1,'[]','ready',7)",
+        [root_path.as_ref()],
+    ).unwrap();
+    store.connection.execute(
+        "UPDATE task_attempt_custody SET workspace_id='task:manager' WHERE attempt_id='manager'", [],
+    ).unwrap();
+    let admission = store.task_analysis_admission(&subject).unwrap().unwrap();
+    assert_eq!(admission.source_role, AttemptRole::Manager);
+    assert_eq!(admission.source_scope.attempt_id, stop.attempt_id);
+    assert!(store.ready_task_manager(&stop.task, None).unwrap().is_none());
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    let bindings: (Option<String>, Option<String>) = store.connection.query_row(
+        "SELECT
+           (SELECT applied_turn_id FROM task_detector_steers WHERE op_id='manager-report-101'),
+           (SELECT applied_turn_id FROM task_detector_steers WHERE op_id='legacy')",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(bindings, (Some("follow-up".into()), None));
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }
