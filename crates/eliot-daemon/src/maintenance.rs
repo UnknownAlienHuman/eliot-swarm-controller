@@ -497,7 +497,6 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
             .report(&store)
             .store_writer_holds
             .into_iter()
-            .filter(|hold| hold.method.ends_with("::RetentionBatch"))
             .map(|hold| (hold.site, hold.hold_us.count))
             .collect::<std::collections::BTreeMap<_, _>>()
     };
@@ -526,6 +525,7 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
         let plan = empty_plan(ulid::Ulid::generate().to_string());
         store.admission().await.retain_cleanup_plan("owner", &plan).unwrap();
     }
+    let before_drain = holds();
     let drained = run_sweep(
         &store, store.readers(), &root, &retention, &policy, 100_000_000, false, || false,
     ).await.unwrap();
@@ -534,14 +534,14 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     let after = holds();
     for (site, idle_count) in &idle_holds {
         assert_eq!(
-            after[site] - idle_count,
+            after[site] - before_drain[site],
             idle_count - before_idle.get(site).unwrap_or(&0),
             "{site}",
         );
     }
     let cleanup_holds: u64 = after.iter()
         .filter(|(site, _)| !idle_holds.contains_key(*site))
-        .map(|(_, count)| *count)
+        .map(|(site, count)| count - before_drain.get(site).unwrap_or(&0))
         .sum();
     assert!(cleanup_holds > 1, "{after:?}");
 
