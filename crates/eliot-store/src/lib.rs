@@ -464,6 +464,11 @@ mod store_regression_tests {
                      VALUES (?1,1,?2,1,'executor',1,?3,'reserved','unknown',?4,'{}',?5,?5)",
                     params![task, attempt, attempt_status, due, at],
                 ).unwrap();
+                db.execute(
+                    "INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,updated_at)
+                     VALUES (?1,1,?2,'task',?3)",
+                    params![task, attempt, at],
+                ).unwrap();
                 let reason = json!({"reason": null, "wait": {
                     "detail": diagnosis, "failures": 1, "retry_at_ms": due, "owner_wait": parked_wait
                 }});
