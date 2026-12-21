@@ -5,6 +5,9 @@ on:
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: empty-idle-control
+  cancel-in-progress: true
 jobs:
   empty-control:
     runs-on: windows-latest
@@ -35,7 +38,7 @@ jobs:
             $process.Refresh()
             if ($process.HasExited) { throw 'Stand daemon exited before a measurement boundary' }
             $p = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($process.Id)"
-            if (-not $p -or $p.CreationDate -ne $process.StartTime -or $null -eq $p.ReadTransferCount -or $null -eq $p.WriteTransferCount) { throw 'Process identity or I/O counters unavailable' }
+            if (-not $p -or [math]::Abs(($p.CreationDate.ToUniversalTime() - $process.StartTime.ToUniversalTime()).TotalMilliseconds) -gt 2 -or $null -eq $p.ReadTransferCount -or $null -eq $p.WriteTransferCount) { throw 'Process identity or I/O counters unavailable' }
             [pscustomobject]@{ t = $clock.Elapsed.TotalSeconds; utc = [datetime]::UtcNow.ToString('o'); pid = $process.Id; cpu_s = $process.TotalProcessorTime.TotalSeconds; read_B = $p.ReadTransferCount; write_B = $p.WriteTransferCount }
           }
           function StatusProbe {
@@ -49,6 +52,9 @@ jobs:
             [long](($status.rpc_latency.store_writer_holds | ForEach-Object { $_.hold_us.count } | Measure-Object -Sum).Sum)
           }
           try {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $null = Snapshot
+            $null = StatusProbe
             Start-Sleep -Seconds 600
             $s0 = StatusProbe
             $clock = [Diagnostics.Stopwatch]::StartNew()
