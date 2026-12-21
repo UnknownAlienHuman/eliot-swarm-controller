@@ -2597,6 +2597,26 @@ fn archive_update_evidence(
     Ok(backup)
 }
 
+/// Retain the exact sealed evidence without taking any Store-replacement
+/// authority. The updater still owns the transition and the active backup.
+pub fn archive_verified_update_backup(root: &Path, id: &str) -> Result<Option<PathBuf>> {
+    let backup = update_backup_path(root, id)?;
+    if !existing_store_file(&backup)? {
+        if existing_store_file(&root.join(backup_manifest_name(id)))?
+            || existing_store_file(&root.join(config_backup_name(id)))?
+        {
+            return Err(restore_gap("sealed rollback Store is missing; retain remaining evidence"));
+        }
+        return Ok(None);
+    }
+    let point = RuntimeRestorePoint::open(root, id.to_owned())?;
+    let (_, config_hash) =
+        ConfigBackup::read_for_store(&root.join(config_backup_name(id)), &point.manifest.backup_hash)?;
+    let manifest = point.manifest;
+    drop(point.store);
+    archive_update_evidence(root, id, &manifest, &config_hash).map(Some)
+}
+
 pub fn restore_update_backup(
     root: &Path,
     id: &str,
