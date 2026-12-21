@@ -1,0 +1,18 @@
+name: Windows actual provider-hold maintenance gate
+on:
+  push:
+    branches: [stage/provider-hold-clock-router-windows]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Checked revision
+        run: git log -1 --format="%H %T"
+      - name: Actual Router maintenance with migrated hold clocks
+        run: cargo test --locked -p eliot-daemon --lib provider_maintenance_ignores_pending_clocks_until_exact_reset -- --nocapture
