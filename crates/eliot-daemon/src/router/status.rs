@@ -94,12 +94,9 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         if request.rpc_latency {
-            let snapshot = eliot_store::task_cleanup_stage_snapshot().to_string();
-            crate::logging::record(
+            crate::logging::record_task_cleanup_stage(
                 &self.secret_policy_snapshot(),
-                "daemon.task_cleanup_stage_snapshot",
-                &[("counts", &snapshot)],
-                None,
+                eliot_store::task_cleanup_stage_snapshot(),
             );
         }
         let mut unknown_commands = self.inner.bus.unknown_ids();
