@@ -950,7 +950,7 @@ async fn provider_maintenance_ignores_pending_clocks_until_exact_reset() {
     let path = root.0.join("eliot.db");
     let mut store = Store::open(&path).unwrap();
     let (before, reset, future) = (10_000, 20_000, 30_000);
-    let scopes: Vec<String> = ["account:future", "account:retained", "account:reset"]
+    let scopes: Vec<String> = ["account:codex.clock-future", "account:retained", "account:codex.clock-reset"]
         .into_iter().map(str::to_owned).collect();
     store.fixture_provider_hold_clocks(&scopes[0], "outage", None, Some(future)).unwrap();
     store.fixture_provider_hold_clocks(&scopes[1], "auth", None, None).unwrap();
@@ -971,6 +971,8 @@ async fn provider_maintenance_ignores_pending_clocks_until_exact_reset() {
     let mut launch = router.inner.launch_wake.subscribe();
     let hold_counts = || RpcLatencies::default().report(&store)
         .store_writer_holds.into_iter().map(|site| site.hold_us.count).sum::<u64>();
+    assert!(!store.read(|s| s.has_expired_provider_holds(before)).unwrap());
+    assert!(store.read(|s| s.has_expired_provider_holds(reset)).unwrap());
     let initial_holds = hold_counts();
     for _ in 0..3 {
         assert!(router.maintain_provider_holds_at(true, before).await.unwrap().is_empty());
@@ -991,6 +993,7 @@ async fn provider_maintenance_ignores_pending_clocks_until_exact_reset() {
     let event = events.try_recv().unwrap();
     assert_eq!(event.kind, "provider.hold_cleared");
     assert_eq!(event.data["scope"].as_str(), Some(scopes[2].as_str()));
+    assert_eq!(event.data["reason"], "provider_reset_elapsed");
     assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
 
     let retained = store.read(|s| s.provider_holds_for_scopes(&scopes)).unwrap();
