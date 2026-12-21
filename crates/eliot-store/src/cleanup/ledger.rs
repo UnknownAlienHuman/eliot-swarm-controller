@@ -1506,15 +1506,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn settle_git_removal(
-        &mut self,
-        row: &GitResource,
-        outcome: &GitRemovalOutcome,
-        now: i64,
-    ) -> Result<Option<Event>> {
-        self.settle_git_removal_when(row, outcome, now, |_| Ok(true))
-    }
-
     pub(crate) fn settle_git_removal_when(
         &mut self,
         row: &GitResource,
@@ -1524,13 +1515,6 @@ impl Store {
     ) -> Result<Option<Event>> {
         self.task_write(|tx| {
             if !still_current(tx)? {
-                return Ok(None);
-            }
-            if let GitRemovalOutcome::RegistrationMissing { project, .. } = outcome
-                && !crate::task_integration::missing_cleanup_registration_on(tx, row, project)?
-            {
-                // The registration won the writer race; leave the existing
-                // deadline intact so the exact subject is reconsidered.
                 return Ok(None);
             }
             // Terminal states leave the released set, which only admits

@@ -1577,7 +1577,7 @@ fn publication_removal_on(
     Ok(PublicationRemovalRead::Ready(scope, transport, github))
 }
 
-pub(crate) fn missing_cleanup_registration_on(
+fn missing_cleanup_registration_on(
     conn: &Connection,
     row: &GitResource,
     project: &str,
@@ -1760,6 +1760,22 @@ pub(crate) fn retire_legacy_remote_steps_tx(tx: &Transaction<'_>) -> Result<()> 
 }
 
 impl Store {
+    pub fn settle_git_removal(
+        &mut self,
+        row: &GitResource,
+        outcome: &GitRemovalOutcome,
+        now: i64,
+    ) -> Result<Option<Event>> {
+        self.settle_git_removal_when(row, outcome, now, |tx| match outcome {
+            // The writer closure runs inside the same transaction as the
+            // park. If registration won, preserve the existing deadline.
+            GitRemovalOutcome::RegistrationMissing { project, .. } => {
+                missing_cleanup_registration_on(tx, row, project)
+            }
+            _ => Ok(true),
+        })
+    }
+
     pub fn begin_git_removal(&mut self, row: &GitResource, op: &str, boot: &str) -> Result<()> {
         if let Some(branch) = &row.branch
             && row.remote.is_some()
