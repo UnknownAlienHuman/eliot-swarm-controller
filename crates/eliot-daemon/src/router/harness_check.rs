@@ -219,24 +219,30 @@ impl Router {
         available: usize,
         inventory: &crate::adhoc::CheckInventory,
         cleanup_scan: &mut HarnessCheckCleanupScan,
+        recover_claims: &mut bool,
     ) -> Result<(Vec<HarnessCheckWork>, Vec<String>)> {
         if available == 0 || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Ok((Vec::new(), Vec::new()));
         }
         self.maintain_harness_upgrades().await?;
         let now = now_ms();
-        let released = self
-            .inner
-            .store
-            .release_interrupted_harness_checks(now)
-            .await?;
-        if !released.is_empty() {
-            crate::logging::record(
-                &self.secret_policy_snapshot(),
-                "harness.check_claim_released",
-                &[("harness", released.join(",").as_str())],
-                None,
-            );
+        // The worker owns all drives. Spare capacity is not proof that its
+        // surviving claims are interrupted; recover only when none are live.
+        if *recover_claims && available == eliot_core::HARNESS_CHECK_BATCH_LIMIT {
+            let released = self
+                .inner
+                .store
+                .release_interrupted_harness_checks(now)
+                .await?;
+            *recover_claims = false;
+            if !released.is_empty() {
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "harness.check_claim_released",
+                    &[("harness", released.join(",").as_str())],
+                    None,
+                );
+            }
         }
         for harness in eliot_core::api::harness::SUPPORTED_HARNESSES {
             if let Some(candidate) = inventory.candidate(harness) {
@@ -295,6 +301,9 @@ impl Router {
             if !claimed {
                 continue;
             }
+            // Rearm at the durable claim, before either spawn or settlement.
+            // Even an unrecorded preflight outcome then reaches recovery.
+            *recover_claims = true;
             match self
                 .start_harness_check(&harness, &version, &profile, candidate)
                 .await

@@ -192,13 +192,17 @@ async fn run_harness_check_maintenance(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut check_tasks = tokio::task::JoinSet::new();
     let mut cleanup_scan = crate::router::HarnessCheckCleanupScan::default();
+    // Restore claims left by the previous worker before admitting new work.
+    let mut recover_claims = true;
     loop {
         tokio::select! {
             _ = ticker.tick() => {
                 let available = eliot_core::HARNESS_CHECK_BATCH_LIMIT
                     .saturating_sub(check_tasks.len());
                 let inventory = crate::adhoc::CheckInventory::refresh(&policy).await;
-                match router.maintain_harness_checks(available, &inventory, &mut cleanup_scan).await {
+                match router.maintain_harness_checks(
+                    available, &inventory, &mut cleanup_scan, &mut recover_claims,
+                ).await {
                     Ok((started, orphans)) => {
                         for agent_id in orphans {
                             let orphan_router = router.clone();
@@ -218,6 +222,8 @@ async fn run_harness_check_maintenance(
                         }
                     }
                     Err(error) => {
+                        // Maintenance can fail after claiming a check but before spawning its drive.
+                        recover_claims = true;
                         logging::record(
                             &policy,
                             "daemon.harness_check_maintenance_failed",
