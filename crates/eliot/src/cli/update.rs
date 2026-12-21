@@ -701,12 +701,24 @@ async fn run_update(
             if let Some(hash) = previous_desktop_hash.as_deref() {
                 retained.push(hash);
             }
-            super::cleanup::prune_update_images(
-                &data_dir,
-                &retained,
-                previous_desktop_hash.is_none(),
-            )
-            .err()
+            if std::env::var_os("SWARM_STAGE_IMAGE_CLEANUP_ERROR").is_some() {
+                for leaf in [
+                    format!(".eliot.db.update-{}.tmp", backup.id),
+                    format!("control-backup-{}.json", backup.id),
+                    format!("config.toml.update-{}.json", backup.id),
+                ] {
+                    let digest = binary_sha256(&startup_path.join(&leaf)).map_err(Failure::for_read)?;
+                    eprintln!("STAGE_SEALED_SHA256 {digest} {leaf}");
+                }
+                Some("stage: staged-image cleanup failed".into())
+            } else {
+                super::cleanup::prune_update_images(
+                    &data_dir,
+                    &retained,
+                    previous_desktop_hash.is_none(),
+                )
+                .err()
+            }
         }
     };
     #[cfg(not(any(windows, target_os = "linux")))]
