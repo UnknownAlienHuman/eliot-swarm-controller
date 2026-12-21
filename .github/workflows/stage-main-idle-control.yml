@@ -1,0 +1,84 @@
+name: Windows post-merge empty Store control
+on:
+  push:
+    branches: [stage/main-idle-control]
+permissions:
+  contents: read
+jobs:
+  empty-store:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact ordinary release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse 'HEAD^') -ne 'c5e1a55d13e8c8623e3a90ddf51393aa943fff9f' -or (git diff-tree --no-commit-id --name-only -r HEAD) -ne '.github/workflows/stage-main-idle-control.yml') { throw 'Workflow-only child identity mismatch' }
+          git checkout --detach 'c5e1a55d13e8c8623e3a90ddf51393aa943fff9f'
+          if ($LASTEXITCODE -or (git status --porcelain) -or (git rev-parse 'HEAD^{tree}') -ne '5ae1cf4864352a85bba53872c9cea334ef7205c4') { throw 'Exact source checkout failed' }
+          cargo build --locked --release -p eliot --bin swarm
+          if ($LASTEXITCODE) { throw 'Release failed' }
+          if (-not (Test-Path target/release/swarm.pdb -PathType Leaf)) { throw 'Missing release PDB' }
+      - name: Same PID 600 s warmup and 600 s idle
+        timeout-minutes: 27
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:GIT_AUTHOR_NAME = 'Hosted control'
+          $env:GIT_AUTHOR_EMAIL = 'ci@example.invalid'
+          $env:GIT_COMMITTER_NAME = 'Hosted control'
+          $env:GIT_COMMITTER_EMAIL = 'ci@example.invalid'
+          $exe = (Resolve-Path target/release/swarm.exe).Path
+          $version = & $exe --version
+          if ($LASTEXITCODE -or $version -notmatch '\+gc5e1a55d$') { throw "Wrong build identity: $version" }
+          $root = Join-Path $env:RUNNER_TEMP ('main-idle-control-' + [guid]::NewGuid())
+          $raw = & $exe --json stand up --root $root --binary $exe
+          if ($LASTEXITCODE) { throw 'Hosted stand failed' }
+          $stand = $raw | ConvertFrom-Json
+          if ($stand.state -ne 'ready' -or -not $stand.pid) { throw 'Bad stand identity' }
+          $proc = Get-Process -Id $stand.pid
+          $null = $proc.Handle
+          function ExactStatus {
+            $raw = & $exe --data-dir $stand.data_dir --json status
+            if ($LASTEXITCODE) { throw 'Status probe failed' }
+            $r = $raw | ConvertFrom-Json
+            if ($null -eq $r.rpc_latency.store_writer_holds) { throw 'Missing writer metrics' }
+            return $r
+          }
+          $mono = [Diagnostics.Stopwatch]::StartNew()
+          function Boundary {
+            $proc.Refresh()
+            if ($proc.HasExited) { throw 'Daemon exited inside control' }
+            $p = Get-CimInstance Win32_Process -Filter "ProcessId = $($proc.Id)" -ErrorAction Stop
+            if (-not $p -or $null -eq $p.ReadTransferCount -or $null -eq $p.WriteTransferCount) { throw 'No external I/O counters' }
+            return [ordered]@{
+              pid=$proc.Id; birth=$proc.StartTime.ToFileTimeUtc(); time=$mono.Elapsed.TotalSeconds
+              cpu=$proc.TotalProcessorTime.TotalSeconds; read=[long]$p.ReadTransferCount; write=[long]$p.WriteTransferCount
+            }
+          }
+          try {
+            Start-Sleep -Seconds 600
+            $s0 = ExactStatus
+            $a = Boundary
+            Start-Sleep -Seconds 600
+            $b = Boundary
+            $s1 = ExactStatus
+            if ($a.pid -ne $b.pid -or $a.birth -ne $b.birth -or $b.cpu -lt $a.cpu -or $b.read -lt $a.read -or $b.write -lt $a.write) { throw 'Non-monotonic or replaced process' }
+            $old = @{}
+            foreach ($h in $s0.rpc_latency.store_writer_holds) { $old["$($h.method)|$($h.site)"] = $h }
+            $residual = @(foreach ($h in $s1.rpc_latency.store_writer_holds) {
+              $before = $old["$($h.method)|$($h.site)"]
+              $count = [long]$h.hold_us.count - [long]$before.hold_us.count
+              if ($count -lt 0) { throw "Writer counts regressed at $($h.site)" }
+              if ($count) { [ordered]@{ site=$h.site; method=$h.method; count=$count; hold_us=[long]$h.hold_us.total - [long]$before.hold_us.total } }
+            })
+            $wall = $b.time - $a.time
+            [ordered]@{ scope='empty-hosted-fresh-store-only'; version=$version; before=$a; after=$b; wall_s=$wall; cpu_cores=($b.cpu-$a.cpu)/$wall; process_read_mib_s=($b.read-$a.read)/$wall/1MB; process_write_B=$b.write-$a.write; writer_sites=$residual } | ConvertTo-Json -Depth 6 -Compress
+          } finally {
+            $raw = & $exe --data-dir $stand.data_dir --json daemon stop --drain
+            if ($LASTEXITCODE -or ($raw | ConvertFrom-Json).state -ne 'applied' -or -not $proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) { throw 'Normal drain failed' }
+          }
