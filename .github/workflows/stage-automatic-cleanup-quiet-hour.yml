@@ -1,0 +1,85 @@
+name: Linux quiet hour of automatic cleanup
+on:
+  push:
+    branches: [stage/automatic-cleanup-quiet-hour]
+permissions:
+  contents: read
+jobs:
+  quiet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build exact daemon
+        run: |
+          git log -2 --format="%H %T"
+          cargo build --locked -p eliot --bin swarm
+      - name: One real hour, active cleanup and no new records
+        timeout-minutes: 67
+        run: |
+          export GIT_AUTHOR_NAME='Isolated CI' GIT_AUTHOR_EMAIL=ci@example.invalid
+          export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+          python3 - <<'PY'
+          import json, os, pathlib, sqlite3, subprocess, time, uuid
+          exe = pathlib.Path("target/debug/swarm").resolve()
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / ("quiet-cleanup-" + str(uuid.uuid4()))
+          def cli(*args):
+              p = subprocess.run([str(exe), "--json", *map(str,args)], capture_output=True, text=True, timeout=40)
+              assert p.returncode == 0, (args, p.stdout[-2000:], p.stderr[-2000:])
+              return json.loads(p.stdout)
+          stand = cli("stand", "up", "--root", root, "--binary", exe)
+          assert stand["state"] == "ready"
+          pid = stand["pid"]
+          data = pathlib.Path(stand["data_dir"])
+          def birth():
+              try:
+                  state = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")",1)[1].split()
+                  return None if state[0]=="Z" else state[19]
+              except FileNotFoundError:
+                  return None
+          original = birth()
+          assert original is not None
+          def status():
+              s = cli("--data-dir",data,"status")
+              return s["automatic_cleanup"]
+          def evidence():
+              with sqlite3.connect((data/"eliot.db").as_uri()+"?mode=ro",uri=True,timeout=10) as db:
+                  db.execute("PRAGMA query_only=ON")
+                  db.execute("BEGIN")
+                  return {
+                    "plans": {r[0] for r in db.execute("SELECT id FROM cleanup_plans")},
+                    "applies": {r[0] for r in db.execute("SELECT id FROM writes WHERE method='cleanup.apply'")},
+                    "events": {r[0] for r in db.execute("SELECT seq FROM events WHERE kind='cleanup.automatic'")},
+                    "notices": {r[0] for r in db.execute("SELECT id FROM commands WHERE verb='notify' AND json_extract(args,'$.title')='Automatic cleanup sweep'")},
+                  }
+          try:
+              deadline = time.monotonic()+115
+              while True:
+                  warm = status()
+                  if warm["enabled"] and (warm.get("last_sweep") or {}).get("plan_only") is False:
+                      break
+                  assert time.monotonic()<deadline, warm
+                  time.sleep(3)
+              before = evidence()
+              start = time.monotonic()
+              time.sleep(3601)
+              elapsed = time.monotonic()-start
+              after = evidence()
+              last = status()
+              assert birth() == original and elapsed>=3600
+              sweep_age = last["last_sweep"]["finished_at"]-warm["last_sweep"]["finished_at"]
+              added = {k:len(after[k]-before[k]) for k in before}
+              print(f"wall_seconds={elapsed:.3f} pid={pid} sweep_delta_ms={sweep_age} new_rows={added}", flush=True)
+              assert last["enabled"] and last["last_sweep"]["plan_only"] is False and sweep_age>=3000000, last
+              assert not any(added.values()), added
+          finally:
+              if birth() == original:
+                  result = cli("--data-dir",data,"daemon","stop","--drain")
+                  assert result["state"] == "applied", result
+                  until = time.monotonic()+15
+                  while birth()==original and time.monotonic()<until:
+                      time.sleep(.1)
+                  assert birth()!=original, "same daemon failed to drain"
+          PY
