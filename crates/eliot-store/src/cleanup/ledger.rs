@@ -1067,6 +1067,95 @@ const RELEASED_GIT: &str = "FROM artifacts a WHERE a.agent IS NULL AND json_vali
           AND NOT EXISTS (SELECT 1 FROM integration_steps s WHERE s.task_id=t.id AND s.state IN ('planned','sending','unknown')))
       ELSE 0 END";
 
+// Temporary stage counters; no SQL trace callback and no new Store write.
+// Counters belong to a statement execution, not to its cached connection.
+#[derive(Clone, Copy)]
+enum GitQueryStage {
+    Deadline,
+    Heads,
+    RawIn,
+    SiblingWait,
+}
+
+#[derive(Clone, Copy, Default, serde::Serialize)]
+struct GitQueryCount {
+    attempts: u64,
+    errors: u64,
+    empty: u64,
+    rows: u64,
+    prepare_us: u64,
+    read_us: u64,
+    vm_steps: u64,
+    fullscan_steps: u64,
+}
+
+static GIT_QUERY_COUNTS: std::sync::LazyLock<std::sync::Mutex<[GitQueryCount; 4]>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new([GitQueryCount::default(); 4]));
+
+pub fn stage_git_query_snapshot() -> serde_json::Value {
+    let counts = *GIT_QUERY_COUNTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    json!({
+        "deadline": counts[GitQueryStage::Deadline as usize],
+        "heads": counts[GitQueryStage::Heads as usize],
+        "raw_in": counts[GitQueryStage::RawIn as usize],
+        "sibling_wait": counts[GitQueryStage::SiblingWait as usize],
+    })
+}
+
+fn git_query_sample<T>(
+    connection: &Connection,
+    kind: GitQueryStage,
+    sql: &str,
+    read: impl FnOnce(&mut rusqlite::Statement<'_>) -> Result<(T, usize)>,
+) -> Result<T> {
+    use rusqlite::StatementStatus::{FullscanStep, VmStep};
+    let started = std::time::Instant::now();
+    let prepared = connection.prepare_cached(sql).map_err(sql_error!());
+    let prepare_us = started.elapsed().as_micros() as u64;
+    let mut read_us = 0;
+    let mut vm_steps = 0;
+    let mut fullscan_steps = 0;
+    let result = prepared.and_then(|mut stmt| {
+        stmt.reset_status(VmStep);
+        stmt.reset_status(FullscanStep);
+        let started = std::time::Instant::now();
+        let result = read(&mut stmt);
+        read_us = started.elapsed().as_micros() as u64;
+        vm_steps = stmt.get_status(VmStep).max(0) as u64;
+        fullscan_steps = stmt.get_status(FullscanStep).max(0) as u64;
+        result
+    });
+    {
+        let mut all = GIT_QUERY_COUNTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let counts = &mut all[kind as usize];
+        counts.attempts += 1;
+        counts.prepare_us += prepare_us;
+        counts.read_us += read_us;
+        counts.vm_steps += vm_steps;
+        counts.fullscan_steps += fullscan_steps;
+        match &result {
+            Ok((_, rows)) => {
+                counts.rows += *rows as u64;
+                counts.empty += u64::from(*rows == 0);
+            }
+            Err(_) => counts.errors += 1,
+        }
+    }
+    result.map(|(value, _)| value)
+}
+
+fn stage_sample_sibling_wait(connection: &Connection, op: &str) -> Result<Option<String>> {
+    git_query_sample(connection, GitQueryStage::SiblingWait,
+        "SELECT json_extract(body,'$.wait') FROM artifacts
+         WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.op_id')=?1 AND json_type(body,'$.wait')='object'
+           AND cleanup_state<>'removed' ORDER BY seq LIMIT 1",
+        |stmt| {
+            let row = db!(stmt.query_row([op], |r| r.get(0)).optional());
+            let count = usize::from(row.is_some());
+            Ok((row, count))
+        })
+}
+
 fn git_resource_wakes_on(
     connection: &Connection,
     now: i64,
@@ -1074,32 +1163,42 @@ fn git_resource_wakes_on(
     limit: i64,
 ) -> Result<(Vec<DueGitResourceHead>, Option<i64>)> {
     const DUE: &str = "COALESCE(json_extract(a.body,'$.due_at'),0)";
-    let mut deadline = db!(connection.prepare_cached(&format!(
-        "SELECT MIN({DUE}) {RELEASED_GIT}
-           AND json_extract(a.body,'$.parked') IS NULL
-           AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?1))"
-    )));
-    let next: Option<i64> = db!(deadline.query_row([exclude], |row| row.get(0)));
+    let next: Option<i64> = git_query_sample(
+        connection,
+        GitQueryStage::Deadline,
+        &format!(
+            "SELECT MIN({DUE}) {RELEASED_GIT}
+               AND json_extract(a.body,'$.parked') IS NULL
+               AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?1))"
+        ),
+        |stmt| {
+            let next: Option<i64> = db!(stmt.query_row([exclude], |row| row.get(0)));
+            Ok((next, usize::from(next.is_some())))
+        },
+    )?;
     // A future deadline has no head to dispatch. Do not sort or spool
     // the future inventory into a window just to find that deadline.
     if limit <= 0 || next.is_none_or(|at| at > now) {
         return Ok((Vec::new(), next));
     }
-    let mut stmt = db!(connection.prepare_cached(&format!(
+    let heads = git_query_sample(connection, GitQueryStage::Heads, &format!(
         "SELECT a.id,{GIT_COMMON_SQL},{DUE} {RELEASED_GIT}
            AND {DUE}<=?1 AND json_extract(a.body,'$.parked') IS NULL
            AND {GIT_COMMON_SQL} NOT IN (SELECT value FROM json_each(?2))
          ORDER BY json_extract(a.body,'$.due_at'),a.seq LIMIT ?3"
-    )));
-    let mut rows = db!(stmt.query(params![now, exclude, limit]));
-    let mut heads = Vec::new();
-    while let Some(row) = db!(rows.next()) {
-        heads.push(DueGitResourceHead {
-            id: db!(row.get(0)),
-            common: db!(row.get(1)),
-            due_at: db!(row.get(2)),
-        });
-    }
+    ), |stmt| {
+        let mut rows = db!(stmt.query(params![now, exclude, limit]));
+        let mut heads = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            heads.push(DueGitResourceHead {
+                id: db!(row.get(0)),
+                common: db!(row.get(1)),
+                due_at: db!(row.get(2)),
+            });
+        }
+        let count = heads.len();
+        Ok((heads, count))
+    })?;
     Ok((heads, next))
 }
 
@@ -1132,6 +1231,26 @@ fn git_resource_wakes_preserves_deadline_and_page_order() {
         record_git_tx(&writer.connection, id, id, body).unwrap();
     }
     let readers = crate::ProjectionReaders::new(path.clone());
+    let before = stage_git_query_snapshot();
+    for _ in 0..2 {
+        let found = readers.read(|store| store.due_git_resource_raw_in(0, "site")).unwrap();
+        assert_eq!(found.unwrap().0, "null");
+        assert!(readers.read(|store| store.due_git_resource_raw_in(0, "missing")).unwrap().is_none());
+    }
+    let after = stage_git_query_snapshot();
+    let count = |snapshot: &serde_json::Value, field: &str| snapshot["raw_in"][field].as_u64().unwrap();
+    assert_eq!(count(&after, "attempts") - count(&before, "attempts"), 4);
+    assert_eq!(count(&after, "rows") - count(&before, "rows"), 2);
+    assert_eq!(count(&after, "empty") - count(&before, "empty"), 2);
+    let first = stage_git_query_snapshot();
+    let run = || readers.read(|store| store.due_git_resource_raw_in(0, "site")).unwrap();
+    run();
+    let second = stage_git_query_snapshot();
+    run();
+    let third = stage_git_query_snapshot();
+    let first_steps = count(&second, "vm_steps") - count(&first, "vm_steps");
+    assert!(first_steps > 0);
+    assert_eq!(count(&third, "vm_steps") - count(&second, "vm_steps"), first_steps);
     let wakes = |now, exclude, limit| {
         readers
             .read(|store| store.git_resource_wakes(now, exclude, limit))
@@ -1232,18 +1351,19 @@ impl Store {
         now: i64,
         common: &str,
     ) -> Result<Option<(String, String)>> {
-        let mut stmt = db!(self.connection.prepare_cached(&format!(
+        git_query_sample(&self.connection, GitQueryStage::RawIn, &format!(
             "SELECT a.id,json_set(a.body,'$.id',a.id) {RELEASED_GIT}
                AND COALESCE(json_extract(a.body,'$.due_at'),0)<=?1
                AND json_extract(a.body,'$.parked') IS NULL
                AND {GIT_COMMON_SQL}=?2
              ORDER BY json_extract(a.body,'$.due_at'),a.seq LIMIT 1"
-        )));
-        Ok(db!(stmt
-            .query_row(params![now, common], |r| {
+        ), |stmt| {
+            let row = db!(stmt.query_row(params![now, common], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .optional()))
+            }).optional());
+            let count = usize::from(row.is_some());
+            Ok((row, count))
+        })
     }
 
     /// Fence one row the worker could not decode. The row keeps its state;
@@ -1390,11 +1510,7 @@ impl Store {
             };
             if changed==0 {return Ok(None);}
             // One wait per creating operation, even for a whole reflog.
-            let pending:Option<String>=db!(tx.query_row(
-                "SELECT json_extract(body,'$.wait') FROM artifacts
-                 WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.op_id')=?1 AND json_type(body,'$.wait')='object'
-                   AND cleanup_state<>'removed' ORDER BY seq LIMIT 1",
-                [&row.op_id],|r|r.get(0)).optional());
+            let pending = stage_sample_sibling_wait(tx, &row.op_id)?;
             crate::coordination::sync_owner_wait_tx(tx,
                 &format!("git:retention:{}",core::task_revision_digest(row.op_id.as_bytes())),
                 pending.as_deref().map(decode_typed_json).transpose()?.as_ref(),now)?;
