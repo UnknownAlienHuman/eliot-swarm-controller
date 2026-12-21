@@ -1,0 +1,90 @@
+name: Linux retained wake expiry proof
+on:
+  push:
+    branches: [stage/background-wake-retained-v2]
+permissions:
+  contents: read
+jobs:
+  restart-expiry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Restart recovers expired wake history and waits for the next exact deadline
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "Fixture stopped at line $LINENO: $BASH_COMMAND" >&2' ERR
+          source_sha='c6dc5473b570adf602a476968e57ccbf288dd632'
+          test "$(git rev-parse HEAD^)" = "$source_sha"
+          test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = '.github/workflows/stage-background-wake-retained.yml'
+          git checkout --detach "$source_sha"
+          test "$(git rev-parse 'HEAD^{tree}')" = '5ae1cf4864352a85bba53872c9cea334ef7205c4'
+          test -z "$(git status --porcelain)"
+          sqlite3 --version
+          cargo build --locked -p eliot --bin swarm
+          exe="$PWD/target/debug/swarm"
+          "$exe" --version | grep -E '\+gc6dc5473$'
+          root="$RUNNER_TEMP/wake-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          stand=$("$exe" --json stand up --root "$root" --binary "$exe")
+          dir=$(jq -er 'select(.state=="ready") | .data_dir' <<<"$stand")
+          pid1=$(jq -er .pid <<<"$stand")
+          [[ "$dir" == "$root" || "$dir" == "$root/"* ]]
+          echo "Fresh hosted stand PID $pid1 at validated fixture root."
+          halt() { "$exe" --data-dir "$dir" --json daemon stop --drain | jq -e '.state == "applied"'; }
+          halt
+          for _ in $(seq 1 20); do
+            if ! kill -0 "$pid1" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          ! kill -0 "$pid1" 2>/dev/null
+          echo "Initial daemon drained; seeding closed fixture Store."
+          db="$dir/eliot.db"
+          test "$(sqlite3 -readonly "$db" 'SELECT max(version) FROM schema_migrations')" = 231
+          now=$(date +%s%3N)
+          due=$((now-31*24*60*60*1000-1000))
+          later=$((now-31*24*60*60*1000+30000))
+          sqlite3 -bail "$db" <<SQL
+          PRAGMA foreign_keys=ON;
+          BEGIN IMMEDIATE;
+          INSERT INTO agents(id,generation,project,harness,profile,profile_snapshot,native_scope,native_ref,state,origin,observe_only,token,parent,root,depth,control,created_at,updated_at,chat,project_scope)
+          VALUES (1,1,'fixture','codex','fixture','{}','fixture','fixture','unknown','native',1,NULL,NULL,NULL,0,'self',10,10,0,'fixture');
+          INSERT INTO turns(agent,generation,turn_id,state,status,started_at,completed_at)
+          VALUES (1,1,'expiry-proof','completed','success',10,11);
+          WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 257)
+          INSERT INTO background_process_wakes(id,agent,generation,turn_id,host_boot_id,pid,start_time,command_line,state,delivery_command_id,created_at,expires_at,settled_at)
+          SELECT printf('expired-%03d',i),1,1,'expiry-proof','fixture',1,i,'fixture',
+                 CASE WHEN i=257 THEN 'unknown' ELSE 'delivered' END,printf('receipt-%03d',i),0,1,$due FROM n;
+          INSERT INTO background_process_wakes(id,agent,generation,turn_id,host_boot_id,pid,start_time,command_line,state,delivery_command_id,created_at,expires_at,settled_at)
+          VALUES ('future',1,1,'expiry-proof','fixture',1,258,'fixture','failed','receipt-future',0,1,$later),
+                 ('undated',1,1,'expiry-proof','fixture',1,259,'fixture','delivered','receipt-undated',0,1,NULL);
+          COMMIT;
+          SQL
+          test "$(sqlite3 -readonly "$db" 'SELECT count(*) FROM background_process_wakes')" = 259
+          test -z "$(sqlite3 -readonly "$db" 'PRAGMA foreign_key_check(background_process_wakes)')"
+          echo "Fixture seeded with matching schema and foreign keys; restarting."
+          "$exe" --data-dir "$dir" --json daemon
+          trap 'halt || true' EXIT
+          read_rows() {
+            sqlite3 -readonly -cmd '.timeout 3000' "$db" "$1"
+          }
+          for _ in $(seq 1 12); do
+            if test "$(read_rows "SELECT count(*) FROM background_process_wakes WHERE id LIKE 'expired-%'")" = 0; then break; fi
+            sleep 1
+          done
+          test "$(read_rows 'SELECT id FROM background_process_wakes ORDER BY id')" = "$(printf 'future\nundated')"
+          test "$(date +%s%3N)" -le "$((later+31*24*60*60*1000))"
+          timeout_at=$((later+31*24*60*60*1000+8000))
+          while test "$(date +%s%3N)" -lt "$timeout_at"; do
+            if test "$(read_rows 'SELECT count(*) FROM background_process_wakes')" = 1; then break; fi
+            sleep 1
+          done
+          test "$(read_rows 'SELECT id FROM background_process_wakes')" = undated
+          report=$("$exe" --data-dir "$dir" --json status)
+          jq -e '[.rpc_latency.store_writer_holds[] | select(.site | test("router/background_wake[.]rs:")) | .hold_us.count] == [3]' <<<"$report"
+          echo "Schema 231: 257 expired rows (including unknown) in two acquisitions; future row in the third; undated row retained."
+          halt
+          trap - EXIT
