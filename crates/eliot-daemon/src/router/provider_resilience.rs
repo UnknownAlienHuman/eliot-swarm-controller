@@ -192,7 +192,14 @@ impl Router {
         &self,
         reactions_enabled: bool,
     ) -> Result<HashMap<RecoveryKey, ProviderRecovery>> {
-        let now = now_ms();
+        self.maintain_provider_holds_at(reactions_enabled, now_ms()).await
+    }
+
+    async fn maintain_provider_holds_at(
+        &self,
+        reactions_enabled: bool,
+        now: i64,
+    ) -> Result<HashMap<RecoveryKey, ProviderRecovery>> {
         // Keep COMMIT and ordered bus publication together, but yield the
         // writer between independent transactions, including each sweep page.
         let (expired, unresolved, retired) = self
@@ -942,12 +949,12 @@ async fn provider_maintenance_ignores_pending_clocks_until_exact_reset() {
     std::fs::create_dir_all(&root.0).unwrap();
     let path = root.0.join("eliot.db");
     let mut store = Store::open(&path).unwrap();
-    let future = now_ms() + 86_400_000;
+    let (before, reset, future) = (10_000, 20_000, 30_000);
     let scopes: Vec<String> = ["account:future", "account:retained", "account:reset"]
         .into_iter().map(str::to_owned).collect();
     store.fixture_provider_hold_clocks(&scopes[0], "outage", None, Some(future)).unwrap();
     store.fixture_provider_hold_clocks(&scopes[1], "auth", None, None).unwrap();
-    store.fixture_provider_hold_clocks(&scopes[2], "rate_limit", Some(future), None).unwrap();
+    store.fixture_provider_hold_clocks(&scopes[2], "rate_limit", Some(reset), None).unwrap();
     let store = Arc::new(StoreLock::new(store, ProjectionReaders::new(path)));
     let bus = Bus::new(64);
     let mut events = bus.subscribe();
@@ -964,21 +971,18 @@ async fn provider_maintenance_ignores_pending_clocks_until_exact_reset() {
     let mut launch = router.inner.launch_wake.subscribe();
     let hold_counts = || RpcLatencies::default().report(&store)
         .store_writer_holds.into_iter().map(|site| site.hold_us.count).sum::<u64>();
-    let before = hold_counts();
+    let initial_holds = hold_counts();
     for _ in 0..3 {
-        assert!(router.maintain_provider_holds(true).await.unwrap().is_empty());
+        assert!(router.maintain_provider_holds_at(true, before).await.unwrap().is_empty());
     }
-    assert_eq!(hold_counts(), before, "future/reset/NULL holds acquired a writer");
+    assert_eq!(hold_counts(), initial_holds, "future/reset/NULL holds acquired a writer");
     assert!(!progress.has_changed().unwrap());
     assert!(!launch.has_changed().unwrap());
     assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
 
-    // The fixture moves exactly one persisted reset clock across now. Count
-    // only the actual Router maintenance writer, not this fixture mutation.
-    store.admission().await
-        .fixture_provider_hold_clocks(&scopes[2], "rate_limit", Some(2), None).unwrap();
+    // Advance the observation clock, not the retained rows or writer.
     let before_due = hold_counts();
-    assert!(router.maintain_provider_holds(true).await.unwrap().is_empty());
+    assert!(router.maintain_provider_holds_at(true, reset).await.unwrap().is_empty());
     assert_eq!(hold_counts(), before_due + 1);
     assert!(progress.has_changed().unwrap());
     assert!(launch.has_changed().unwrap());
@@ -994,7 +998,7 @@ async fn provider_maintenance_ignores_pending_clocks_until_exact_reset() {
     assert_eq!(retained[&scopes[0]].next_probe_at, Some(future));
     assert_eq!(retained[&scopes[1]].retry_after, None);
     assert!(!retained.contains_key(&scopes[2]));
-    assert!(router.maintain_provider_holds(true).await.unwrap().is_empty());
+    assert!(router.maintain_provider_holds_at(true, reset + 1).await.unwrap().is_empty());
     assert_eq!(hold_counts(), before_due + 1, "settled reset reacquired writer");
     assert!(!progress.has_changed().unwrap());
     assert!(!launch.has_changed().unwrap());
