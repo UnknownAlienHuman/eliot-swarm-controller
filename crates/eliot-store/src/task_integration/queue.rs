@@ -1161,6 +1161,7 @@ mod rebuild_fifo_tests {
 
     #[test]
     fn publication_registration_absence_is_not_missing_policy() {
+        crate::store_regression_tests::register_test_harness_metadata();
         let root = std::env::temp_dir().join(format!(
             "swarm-publication-registration-{}",
             ulid::Ulid::generate()
