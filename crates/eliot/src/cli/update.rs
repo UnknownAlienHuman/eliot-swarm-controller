@@ -26,7 +26,8 @@ use eliot_core::{
 use eliot_daemon::operator::{
     ACL_ROLLBACK_UNREADABLE, ADOPT_CONTROL_SCHEMA_VERSION, LEGACY_WORKTREE_ACL_READER_BYTES,
     RESTART_CONTINUATION_BRIEF_SCHEMA, RollbackReaderCheck, RollbackReaders,
-    STORE_REPLACEMENT_PROTOCOL, UpdatePlan, binary_sha256, check_rollback_readers,
+    STORE_REPLACEMENT_PROTOCOL, UpdatePlan, archive_verified_update_backup, binary_sha256,
+    check_rollback_readers,
     continue_after_restart, copy_rollback_store_for_update_check, copy_store_for_update_check,
     discard_update_backup, lock_offline, lock_update_transition, record_update_health_decision,
     replacement_data_dir, restore_update_backup, running_binary, update_backup_path,
@@ -1950,10 +1951,17 @@ async fn rollback(
             Some(error.message),
         ),
     };
-    let cleanup = if pid.is_some() {
-        discard_update_backup(path, backup.id)
-            .err()
-            .map(|error| error.to_string())
+    let cleanup = if pid.is_some() && !store_restored {
+        match archive_verified_update_backup(path, backup.id) {
+            Ok(Some(evidence)) => {
+                rollback_evidence = Some(eliot_core::display_path(&evidence.to_string_lossy()));
+                discard_update_backup(path, backup.id)
+                    .err()
+                    .map(|error| error.to_string())
+            }
+            Ok(None) => None,
+            Err(error) => Some(error.to_string()),
+        }
     } else {
         None
     };
