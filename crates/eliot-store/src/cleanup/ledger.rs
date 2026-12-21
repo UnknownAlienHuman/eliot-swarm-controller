@@ -848,6 +848,10 @@ pub enum GitRemovalOutcome {
         wait: OwnerWait,
         parked: Option<GitParkReason>,
     },
+    RegistrationMissing {
+        project: String,
+        wait: OwnerWait,
+    },
 }
 
 /// The deciding input a parked row waits for. Parked rows carry no due
@@ -1105,6 +1109,66 @@ fn git_resource_wakes_on(
 
 #[cfg(test)]
 #[test]
+fn git_cleanup_registration_rearms_exact_project_without_timer() {
+    crate::store_regression_tests::register_test_harness_metadata();
+    let root = std::env::temp_dir().join(format!(
+        "swarm-git-registration-wake-{}", ulid::Ulid::generate()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("eliot.db");
+    let mut writer = Store::open(&path).unwrap();
+    let project = |id: &str| crate::ProjectRegistrationInput {
+        id: id.into(),
+        checkout: root.to_string_lossy().into_owned(),
+        repo_common_dir: root.to_string_lossy().into_owned(),
+        git: None,
+        profiles: vec![],
+        actions: vec![],
+    };
+    for (id, park) in [("affected", "project-a"), ("retained", "project-b")] {
+        let task = ulid::Ulid::generate().to_string();
+        let attempt = ulid::Ulid::generate().to_string();
+        writer.connection.execute(
+            "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+               project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+               counters,created_at,updated_at,current_attempt_id)
+             VALUES (?1,2,1,'done','fixture','[]','change','direct',0,'[]',
+               ?2,?1,1,0,0,'{}',10,10,?3)",
+            params![task, park, attempt],
+        ).unwrap();
+        record_git_tx(
+            &writer.connection,
+            id,
+            id,
+            json!({
+                "kind": "remote_branch", "state": "retained", "gen": 1,
+                "task": task, "reference": id, "common": id,
+                "parked": "publication_registration", "parked_project": park,
+            }),
+        )
+        .unwrap();
+    }
+    let reader = Store::open_read_only(&path).unwrap();
+    let wakes = |now| reader.git_resource_wakes(now, "[]", 8).unwrap();
+    assert!(wakes(100_000).1.is_none());
+    assert!(!writer.upsert_project_registration("owner", &project("project-c"), 10)
+        .unwrap().value.1);
+    assert!(wakes(100_000).1.is_none());
+    assert!(writer.upsert_project_registration("owner", &project("project-a"), 11)
+        .unwrap().value.1);
+    let (heads, next) = wakes(100_000);
+    assert_eq!(next, Some(11));
+    assert_eq!(heads.iter().map(|head| head.id.as_str()).collect::<Vec<_>>(), ["affected"]);
+    assert!(!writer.upsert_project_registration("owner", &project("project-a"), 12)
+        .unwrap().value.1);
+    assert_eq!(wakes(100_000).1, Some(11));
+    drop(reader);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
 fn git_resource_wakes_preserves_deadline_and_page_order() {
     crate::store_regression_tests::register_test_harness_metadata();
     let root = std::env::temp_dir().join(format!("swarm-git-deadline-{}", ulid::Ulid::generate()));
@@ -1358,6 +1422,13 @@ impl Store {
             if !still_current(tx)? {
                 return Ok(None);
             }
+            if let GitRemovalOutcome::RegistrationMissing { project, .. } = outcome
+                && !crate::task_integration::missing_cleanup_registration_on(tx, row, project)?
+            {
+                // The registration won the writer race; leave the existing
+                // deadline intact so the exact subject is reconsidered.
+                return Ok(None);
+            }
             // Terminal states leave the released set, which only admits
             // planned/live/removing/retained. A terminal row drops its due
             // instant, wait and park marker with the same write.
@@ -1365,27 +1436,43 @@ impl Store {
                 GitRemovalOutcome::Removed => Some("removed"),
                 GitRemovalOutcome::Lost => Some("lost"),
                 GitRemovalOutcome::Foreign => Some("foreign"),
-                GitRemovalOutcome::Retained { .. } => None,
+                GitRemovalOutcome::Retained { .. } | GitRemovalOutcome::RegistrationMissing { .. } => None,
             };
             let changed = if let Some(state) = terminal {
                 db!(tx.execute(
-                    "UPDATE artifacts SET body=json_set(json_remove(body,'$.due_at','$.wait','$.parked'),'$.state',?2)
+                    "UPDATE artifacts SET body=json_set(json_remove(body,'$.due_at','$.wait','$.parked','$.parked_project'),'$.state',?2)
                      WHERE agent IS NULL AND json_valid(body) AND id=?1 AND json_extract(body,'$.oid')=?3
                        AND (cleanup_state=?4 OR cleanup_state='removing')",
                     params![row.id, state, row.oid, row.state]
                 ))
             } else {
-                let GitRemovalOutcome::Retained { wait, parked } = outcome else {
-                    unreachable!("terminal outcomes settle above")
+                let (wait, parked, project) = match outcome {
+                    GitRemovalOutcome::Retained { wait, parked } => {
+                        (wait, parked.map(GitParkReason::as_str), None)
+                    }
+                    GitRemovalOutcome::RegistrationMissing { project, wait } => {
+                        (wait, Some("publication_registration"), Some(project.as_str()))
+                    }
+                    _ => unreachable!("terminal outcomes settle above"),
                 };
                 db!(tx.execute(
                     "UPDATE artifacts SET body=json_set(body,'$.state',CASE
                         WHEN json_extract(body,'$.armed') THEN 'removing'
                         WHEN cleanup_state='planned' AND json_type(body,'$.branch')='object' THEN 'planned'
-                        ELSE 'retained' END,'$.due_at',?3,'$.wait',json(?2),'$.parked',?4)
+                        ELSE 'retained' END,'$.due_at',?3,'$.wait',json(?2),'$.parked',?4,'$.parked_project',?7)
                     WHERE agent IS NULL AND json_valid(body) AND id=?1 AND json_extract(body,'$.oid')=?5
-                      AND (cleanup_state=?6 OR cleanup_state='removing')",
-                    params![row.id,encode_json(wait)?,wait.next_at_ms,parked.map(GitParkReason::as_str),row.oid,row.state]
+                      AND (cleanup_state=?6 OR cleanup_state='removing')
+                      AND (?7 IS NULL OR (
+                        kind='remote_branch' AND cleanup_state='retained'
+                        AND json_extract(body,'$.remote') IS NULL
+                        AND json_extract(body,'$.removal') IS NULL
+                        AND json_extract(body,'$.boot') IS NULL
+                        AND COALESCE(json_extract(body,'$.armed'),0)=0
+                        AND json_extract(body,'$.process') IS NULL
+                        AND json_extract(body,'$.op_id')=?8
+                        AND json_extract(body,'$.reference')=?9
+                        AND json_extract(body,'$.task')=?10))",
+                    params![row.id,encode_json(wait)?,wait.next_at_ms,parked,row.oid,row.state,project,row.op_id,row.reference,row.task]
                 ))
             };
             if changed==0 {return Ok(None);}
@@ -1409,6 +1496,23 @@ impl Store {
                     if row.task.is_some() {"task.artifact_removed"} else {"artifact.removed"},"cleanup",None,None,data)
             }).transpose()
         })
+    }
+
+    /// Rearm the exact parked project on the same registration transaction.
+    /// Run the original publication/custody verifier before any Git I/O.
+    pub(crate) fn rearm_publication_registration_tx(
+        tx: &Transaction<'_>,
+        project: &str,
+        now: i64,
+    ) -> Result<bool> {
+        Ok(db!(tx.execute(
+            "UPDATE artifacts INDEXED BY artifacts_git_publication_registration
+             SET body=json_remove(json_set(body,'$.due_at',?2),'$.parked','$.parked_project')
+             WHERE agent IS NULL AND json_valid(body) AND kind='remote_branch'
+               AND cleanup_state='retained' AND json_extract(body,'$.parked')='publication_registration'
+               AND json_extract(body,'$.parked_project')=?1",
+            params![project, now],
+        )) > 0)
     }
 
     /// Re-arm parked rows whose deciding input just landed: an integration
