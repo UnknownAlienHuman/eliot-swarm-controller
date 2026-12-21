@@ -328,6 +328,31 @@ pub(crate) fn record_slow_writer(
     );
 }
 
+pub(crate) fn record_task_cleanup_stage(policy: &SecretPolicy, snapshot: Value) {
+    #[cfg(windows)]
+    let snapshot = add_process_accounting(snapshot);
+    if let Value::Object(detail) = snapshot {
+        write_record(policy, "daemon.task_cleanup_stage_snapshot", &[], None, Some(detail), None);
+    }
+}
+
+#[cfg(windows)]
+fn add_process_accounting(mut snapshot: Value) -> Value {
+    if let Some(detail) = snapshot.as_object_mut() {
+        let accounting = match crate::platform::windows::current_process_accounting() {
+            Ok((birth, cpu, reads, writes)) => json!({
+                "creation_filetime_100ns": birth,
+                "cpu_100ns": cpu,
+                "read_transfer_bytes": reads,
+                "write_transfer_bytes": writes,
+            }),
+            Err(error) => json!({ "unavailable": error.code.as_str() }),
+        };
+        detail.insert("process_accounting".to_owned(), accounting);
+    }
+    snapshot
+}
+
 pub(crate) fn record_writer_holds(
     policy: &SecretPolicy,
     sites: &[eliot_core::api::RpcStoreWriterHold],

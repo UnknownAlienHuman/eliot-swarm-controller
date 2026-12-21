@@ -108,11 +108,15 @@ impl Router {
 
     /// Pin one committed snapshot for the projection and its authority checks.
     /// Mutations still recheck authority on the writer at admission.
-    pub(super) async fn read_snapshot<T: Send + 'static>(
+    #[track_caller]
+    pub(super) fn read_snapshot<T: Send + 'static, F>(
         &self,
-        read: impl FnOnce(&eliot_store::Store) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        crate::common::read_snapshot(&self.inner.projection_readers, read).await
+        read: F,
+    ) -> impl std::future::Future<Output = Result<T>> + Send + use<T, F>
+    where
+        F: FnOnce(&eliot_store::Store) -> Result<T> + Send + 'static,
+    {
+        crate::common::read_snapshot(&self.inner.projection_readers, read)
     }
 
     /// Build the Router with the Owner settings captured at daemon startup.

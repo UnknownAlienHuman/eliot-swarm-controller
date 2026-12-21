@@ -137,8 +137,8 @@ impl Store {
                  WHERE task_id=?1 AND deadline<=?2 AND json_extract(scope_json,'$.op_id')=?3
                  ORDER BY deadline,scope_json LIMIT 1"
             ).replace(":cleanup_root", "?4")));
-            let row = db!(due
-                .query_row(
+            let row = db!(crate::task_cleanup_stage::cleanup_sql(
+                crate::TaskCleanupStage::Plan, &mut due, |stmt| stmt.query_row(
                     params![task, now, candidate.op_id, cleanup_root],
                     |row| Ok((
                         row.get::<_, String>(0)?,
@@ -147,7 +147,7 @@ impl Store {
                         row.get::<_, i64>(3)?
                     )),
                 )
-                .optional());
+                .optional()));
             let Some((scope, id, state, rev)) = row else {
                 return Ok(None);
             };
@@ -541,8 +541,7 @@ impl Store {
             // Planning froze the original start in the immutable cleanup input.
             // Recheck that exact receipt and Workspace by key. A wait authorizes
             // no effect, so it needs no Runtime, WIP or quiescence projection.
-            let row = db!(tx
-                .query_row(
+            let mut stmt = db!(tx.prepare(
                     "SELECT s.input,s.state,i.scope_json
                  FROM integration_steps s
                  LEFT JOIN task_attempts a ON a.task_id=s.task_id AND a.gen=s.gen
@@ -555,7 +554,10 @@ impl Store {
                    AND w.id IS NOT NULL AND i.kind='start' AND i.task_id=c.task_id
                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.rev<=a.authorized_rev
                    AND i.rev=json_extract(s.input,'$.scope.rev')
-                 WHERE s.id=?1 AND s.kind='cleanup' AND s.state IN ('planned','sending','unknown')",
+                 WHERE s.id=?1 AND s.kind='cleanup' AND s.state IN ('planned','sending','unknown')"
+            ));
+            let row = db!(crate::task_cleanup_stage::cleanup_sql(
+                crate::TaskCleanupStage::Defer, &mut stmt, |stmt| stmt.query_row(
                     [id],
                     |row| Ok((
                         row.get::<_, String>(0)?,
@@ -563,7 +565,7 @@ impl Store {
                         row.get::<_, Option<String>>(2)?
                     )),
                 )
-                .optional());
+                .optional()));
             let Some((input, state, start)) = row else {
                 return Ok(Vec::new());
             };
@@ -717,18 +719,24 @@ fn read_cleanup(conn: &Connection, id: &str) -> Result<TaskCleanupStep> {
 }
 
 fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanupStep>> {
-    let row = db!(conn.query_row(
+    let mut stmt = db!(conn.prepare(
         "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir
-         FROM integration_steps WHERE id=?1 AND kind='cleanup' AND state IN ('planned','sending','unknown')",
+         FROM integration_steps WHERE id=?1 AND kind='cleanup' AND state IN ('planned','sending','unknown')"
+    ));
+    let row = db!(crate::task_cleanup_stage::cleanup_sql(
+        crate::TaskCleanupStage::ReadStep, &mut stmt, |stmt| stmt.query_row(
         [id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,
             row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?)),
-    ).optional());
+    ).optional()));
     let Some((input, admission, state, tip, boot, armed, process, rev, common)) = row else {
         return Ok(None);
     };
     let input: CleanupInput = decode_step(&input)?;
     let admission: CleanupAdmission = decode_step(&admission)?;
-    let (workspace, archive_tip, quiescent) = task_cleanup_workspace_on(conn, &input.scope)?;
+    let (workspace, archive_tip, quiescent) =
+        crate::task_cleanup_stage::cleanup_wall(crate::TaskCleanupStage::ReadWorkspace, || {
+            task_cleanup_workspace_on(conn, &input.scope)
+        })?;
     if workspace
         .preparation
         .as_ref()

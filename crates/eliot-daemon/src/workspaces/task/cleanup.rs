@@ -6,7 +6,10 @@ use crate::platform::script_file::Directory;
 use crate::scripts::process::run_integration_process_with_input;
 use eliot_core::api::is_git_oid;
 use eliot_core::{Event, workspace_path_key};
-use eliot_store::{TaskCleanupEffect as Effect, TaskCleanupStep};
+use eliot_store::{
+    TaskCleanupEffect as Effect, TaskCleanupStage as Stage, TaskCleanupStep,
+    record_task_cleanup_stage as sample,
+};
 
 struct TaskRemovalPreflight {
     card: Option<(Directory, Vec<u8>)>,
@@ -60,6 +63,7 @@ impl WorkspaceManager {
         scope: &CommandScope,
         shutdown: watch::Receiver<bool>,
     ) -> Result<bool> {
+        sample(Stage::Attempt);
         let update_accepted =
             crate::update_backup::task_workspace_update_accepted(&self.inner.data_root)
                 .unwrap_or(false);
@@ -68,7 +72,10 @@ impl WorkspaceManager {
             .store
             .plan_task_cleanup(scope, update_accepted, &super::super::task_cleanup_root_key(&self.inner.data_root))
             .await?;
-        let Some(id) = id else { return Ok(false) };
+        let Some(id) = id else {
+            sample(Stage::NoPlan);
+            return Ok(false);
+        };
         // Read the committed journal entry and its Runtime, WIP and custody
         // together. Effect admission rechecks the live step under the writer.
         let step = self.cleanup_step(id).await?;
@@ -83,6 +90,12 @@ impl WorkspaceManager {
             }
             Ok(None) => Vec::new(),
             Err(error) => {
+                sample(match error.code {
+                    ErrorCode::AgentNotQuiescent => Stage::DeferredQuiescence,
+                    ErrorCode::IdentityChanged => Stage::DeferredIdentity,
+                    ErrorCode::Dirty => Stage::DeferredDirty,
+                    _ => Stage::DeferredOther,
+                });
                 let reason = match error.code {
                     ErrorCode::Dirty => "dirty_workspace",
                     _ => error.code.as_str(),
@@ -105,6 +118,7 @@ impl WorkspaceManager {
         events: &mut Vec<Event>,
     ) -> Result<Option<bool>> {
         if !step.quiescent {
+            sample(Stage::NonQuiescent);
             return Err(problem(
                 ErrorCode::AgentNotQuiescent,
                 "Task Workspace has no confirmed writer exit",
@@ -116,6 +130,7 @@ impl WorkspaceManager {
             .task_workspace_branch(&workspace.scope, workspace.attempt.role)
             .await?;
         if input.project != workspace.project_id || input.requested_branch != branch {
+            sample(Stage::BranchMismatch);
             return Err(identity_changed());
         }
         if !task_workspace_path_matches(
@@ -126,6 +141,7 @@ impl WorkspaceManager {
                 bound,
             )
         {
+            sample(Stage::RootMismatch);
             let root = super::super::task_cleanup_root_key(&self.inner.data_root);
             if !step.reconciling && eliot_core::task_checkout_outside_root(&root, &input.worktree_path) {
                 let change = self.inner.store.park_task_cleanup_outside_root(
@@ -139,11 +155,13 @@ impl WorkspaceManager {
             return Err(identity_changed());
         }
         prove_task_workspace_mutator_exit(&workspace.scope, workspace.workspace_process.as_ref())
-            .await?;
+            .await
+            .inspect_err(|_| sample(Stage::MutatorExitFailed))?;
         let mut preparation = input;
         preparation.phase = WorkspacePhase::Removing;
         let mut git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
         let deadline = Instant::now() + GIT_TIME;
+        sample(Stage::GitRefsEntered);
         let refs = git.refs(deadline).await?;
         // A reviewer can check out the candidate detached. Archive both tips
         // atomically, keeping the launch branch as the journal's original OID.

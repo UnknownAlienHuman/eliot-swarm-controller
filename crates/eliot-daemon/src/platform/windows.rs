@@ -75,7 +75,7 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
@@ -377,21 +377,25 @@ pub(crate) fn legacy_host_boot_id() -> &'static str {
 }
 
 pub(crate) fn current_process_birth() -> Result<String> {
-    // Source: v1 donor dc6f70aa, process_group.rs process_creation_filetime /
-    // process_birth_identity; reduced to the current process's birth timestamp.
-    let mut creation = std::mem::MaybeUninit::uninit();
-    let mut exit = std::mem::MaybeUninit::uninit();
-    let mut kernel = std::mem::MaybeUninit::uninit();
-    let mut user = std::mem::MaybeUninit::uninit();
-    // SAFETY: GetCurrentProcess is a valid pseudo-handle and each output points
-    // to one writable FILETIME. The pseudo-handle needs no close.
+    let (birth, _, _) = current_process_times()?;
+    Ok(format!("windows-creation-filetime:{birth}"))
+}
+
+// Return creation, kernel and user as native 100 ns FILETIME ticks.
+fn current_process_times() -> Result<(u64, u64, u64)> {
+    let mut creation = Default::default();
+    let mut exit = Default::default();
+    let mut kernel = Default::default();
+    let mut user = Default::default();
+    // SAFETY: the current-process pseudo-handle needs no close, and each
+    // output is a separate writable FILETIME. The exit output is not read.
     if unsafe {
         GetProcessTimes(
             GetCurrentProcess(),
-            creation.as_mut_ptr(),
-            exit.as_mut_ptr(),
-            kernel.as_mut_ptr(),
-            user.as_mut_ptr(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
         )
     } == 0
     {
@@ -400,10 +404,27 @@ pub(crate) fn current_process_birth() -> Result<String> {
             std::io::Error::last_os_error(),
         ));
     }
-    // SAFETY: GetProcessTimes initialized creation on success.
-    let creation = unsafe { creation.assume_init() };
-    let birth = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
-    Ok(format!("windows-creation-filetime:{birth}"))
+    Ok((filetime_ticks(creation), filetime_ticks(kernel), filetime_ticks(user)))
+}
+
+/// Diagnostic read of this daemon only, not of its Job, children, or disks.
+pub(crate) fn current_process_accounting() -> Result<(u64, u64, u64, u64)> {
+    let (birth, kernel, user) = current_process_times()?;
+    let mut counters = IO_COUNTERS::default();
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle; counters
+    // is writable storage for exactly one IO_COUNTERS.
+    if unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut counters) } == 0 {
+        return Err(io_error(
+            "read current process I/O accounting",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok((
+        birth,
+        kernel.saturating_add(user),
+        counters.ReadTransferCount,
+        counters.WriteTransferCount,
+    ))
 }
 
 pub(crate) fn create_pipe_server(
