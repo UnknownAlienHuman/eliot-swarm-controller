@@ -66,6 +66,7 @@ pub(crate) fn snapshot() -> serde_json::Value {
 #[test]
 fn reader_family_stage_records_new_and_reused_leases_separately() {
     use crate::{ProjectionReaders, Store};
+    crate::store_regression_tests::register_test_harness_metadata();
     assert!(matches!(ReaderFamily::for_callsite("src/router/command/task_execution/controller.rs"), ReaderFamily::TaskExecution));
     assert!(matches!(ReaderFamily::for_callsite(r"src\plugin_host\host\state.rs"), ReaderFamily::PluginHost));
     assert!(matches!(ReaderFamily::for_callsite("src/workspaces/task/cleanup.rs"), ReaderFamily::TaskCleanup));
