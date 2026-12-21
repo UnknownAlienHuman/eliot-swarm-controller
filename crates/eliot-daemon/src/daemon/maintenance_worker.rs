@@ -192,7 +192,7 @@ async fn run_harness_check_maintenance(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut check_tasks = tokio::task::JoinSet::new();
     let mut cleanup_scan = crate::router::HarnessCheckCleanupScan::default();
-    // Only boot and the end of a drive can leave an interrupted claim.
+    // Restore claims left by the previous worker before admitting new work.
     let mut recover_claims = true;
     loop {
         tokio::select! {
@@ -238,8 +238,6 @@ async fn run_harness_check_maintenance(
                 continue;
             }
             joined = check_tasks.join_next(), if !check_tasks.is_empty() => {
-                // Even a clean return can leave an unrecorded outcome.
-                recover_claims = true;
                 match joined {
                     Some(Ok(Err(error))) => {
                         logging::record(

@@ -301,6 +301,9 @@ impl Router {
             if !claimed {
                 continue;
             }
+            // Rearm at the durable claim, before either spawn or settlement.
+            // Even an unrecorded preflight outcome then reaches recovery.
+            *recover_claims = true;
             match self
                 .start_harness_check(&harness, &version, &profile, candidate)
                 .await
