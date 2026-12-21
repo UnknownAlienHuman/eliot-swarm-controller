@@ -56,7 +56,7 @@ cargo build --release --locked -p eliot --bin swarm
 <target-dir>/release/swarm --version     # must end with +g<first 8 hex of HEAD>
 ```
 
-If the version shows another commit, you are reading a stale target directory. Copy the binary to a versioned name such as `swarm-<sha8>` in a release folder outside the data directory, because the running daemon locks its own image.
+If the version shows another commit, you are reading a stale target directory. Copy the binary to a versioned name such as `swarm-<sha8>` in a release folder outside the data directory, because the running daemon locks its own image. On Windows keep the matching `swarm.pdb` beside the executable in that release folder. Use a separate folder per build, and never reuse symbols from a different executable.
 
 ## Rollout to production (owner approval required)
 

@@ -62,6 +62,9 @@ url = "=2.5.9"
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.release]
+debug = "line-tables-only"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 
