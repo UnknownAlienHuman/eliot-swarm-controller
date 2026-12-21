@@ -12,12 +12,13 @@ use tokio::{
 };
 
 const WAKE_ERROR_RETRY_MS: i64 = 250;
-const WAKE_PRUNE_INTERVAL_MS: i64 = 60_000;
+const WAKE_PRUNE_ERROR_RETRY_MS: i64 = 60_000;
 
 struct WakeBatch {
     agents: HashMap<String, Vec<BackgroundWakeRecord>>,
     cursor: i64,
     deadline: Option<i64>,
+    prune_at: Option<i64>,
 }
 
 // Read due rows, the next deadline and event cursor on one committed snapshot.
@@ -39,6 +40,7 @@ async fn collect_wakes(
                 agents,
                 cursor: store.high_water()?,
                 deadline: store.next_background_wake(now)?,
+                prune_at: store.next_background_wake_prune()?,
             })
         })
     })
@@ -52,35 +54,23 @@ pub(crate) async fn run_background_wakes(
     reporter: super::WorkerReporter,
 ) -> Result<()> {
     // Subscribe before the initial recovery read. Progress covers arming
-    // (which has no Event), and the bus also carries monitor process exits.
+    // and settlement without Events; the bus also carries monitor process exits.
     let mut progress = router.progress_receiver();
     router.inner.store.ensure_background_wake_indexes().await?;
     let mut tasks = JoinSet::new();
     let mut busy = HashMap::<String, AbortHandle>::new();
     let mut cursor = None;
     let mut retry_at = None;
-    let mut prune_at = now_ms().saturating_add(WAKE_PRUNE_INTERVAL_MS);
+    let mut prune_retry_not_before = i64::MIN;
     let mut recheck = HashSet::new();
     let mut skipped = HashMap::<String, HashSet<String>>::new();
     reporter.running("background_wake");
     while !*shutdown.borrow() {
         let now = now_ms();
-        if now >= prune_at {
-            if let Err(error) = router.prune_background_wakes(now).await {
-                crate::logging::record(
-                    &eliot_core::SecretPolicy::default(),
-                    "daemon.background_wake_prune_failed",
-                    &[],
-                    Some(&error),
-                );
-            }
-            prune_at = now.saturating_add(WAKE_PRUNE_INTERVAL_MS);
-        }
-
         if retry_at.is_some_and(|at| now >= at) {
             retry_at = None;
         }
-        let mut wake_at = retry_at.map_or(prune_at, |at| prune_at.min(at));
+        let mut wake_at = retry_at;
         // Coalesce the previous burst. The snapshot includes all commits
         // before this subscription, including events missed through lag.
         let mut events = router.inner.bus.subscribe();
@@ -89,7 +79,7 @@ pub(crate) async fn run_background_wakes(
             Ok(batch) => {
                 cursor = Some(batch.cursor);
                 if let Some(deadline) = batch.deadline {
-                    wake_at = wake_at.min(deadline);
+                    wake_at = Some(wake_at.map_or(deadline, |old| old.min(deadline)));
                 }
                 for (agent, wakes) in batch.agents {
                     if let Entry::Vacant(entry) = busy.entry(agent.clone()) {
@@ -105,6 +95,30 @@ pub(crate) async fn run_background_wakes(
                             .extend(wakes.into_iter().map(|wake| wake.id));
                     }
                 }
+                if let Some(deadline) = batch.prune_at {
+                    let deadline = deadline.max(prune_retry_not_before);
+                    let next = if now < deadline {
+                        deadline
+                    } else {
+                        // The writer rechecks exact settled rows. Read the next
+                        // indexed deadline after this bounded deletion.
+                        match router.prune_background_wakes(now).await {
+                            Ok(()) => now,
+                            Err(error) => {
+                                crate::logging::record(
+                                    &eliot_core::SecretPolicy::default(),
+                                    "daemon.background_wake_prune_failed",
+                                    &[],
+                                    Some(&error),
+                                );
+                                prune_retry_not_before =
+                                    now_ms().saturating_add(WAKE_PRUNE_ERROR_RETRY_MS);
+                                prune_retry_not_before
+                            }
+                        }
+                    };
+                    wake_at = Some(wake_at.map_or(next, |old| old.min(next)));
+                }
             }
             Err(error) => {
                 crate::logging::record(
@@ -117,11 +131,18 @@ pub(crate) async fn run_background_wakes(
                 cursor = None;
                 let at = now.saturating_add(WAKE_ERROR_RETRY_MS);
                 retry_at = Some(at);
-                wake_at = wake_at.min(at);
+                wake_at = Some(wake_at.map_or(at, |old| old.min(at)));
             }
         }
         loop {
-            let delay = Duration::from_millis(wake_at.saturating_sub(now_ms()).max(0) as u64);
+            let timer = async move {
+                if let Some(at) = wake_at {
+                    let delay = Duration::from_millis(at.saturating_sub(now_ms()).max(0) as u64);
+                    sleep_until(Instant::now() + delay).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -129,7 +150,7 @@ pub(crate) async fn run_background_wakes(
                         return Ok(());
                     }
                 }
-                _ = sleep_until(Instant::now() + delay) => break,
+                _ = timer => break,
                 _ = progress.changed() => break,
                 _ = router.inner.monitoring.wake_hint() => break,
                 event = events.recv() => {
@@ -174,7 +195,7 @@ pub(crate) async fn run_background_wakes(
                         if !success {
                             let at = now_ms().saturating_add(WAKE_ERROR_RETRY_MS);
                             retry_at = Some(retry_at.map_or(at, |old| old.min(at)));
-                            wake_at = wake_at.min(at);
+                            wake_at = Some(wake_at.map_or(at, |old| old.min(at)));
                         }
                         joined = tasks.try_join_next();
                     }

@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = GIT_RESOURCE_DEADLINE_INDEX_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = BACKGROUND_WAKE_PRUNE_DEADLINE_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -125,6 +125,7 @@ const TASK_RUNTIME_FIRST_START_INDEX_VERSION: i64 = 227;
 const TASK_DETECTOR_STEER_TURN_VERSION: i64 = 228;
 const GIT_PUBLICATION_REGISTRATION_WAIT_VERSION: i64 = 229;
 const GIT_RESOURCE_DEADLINE_INDEX_VERSION: i64 = 230;
+const BACKGROUND_WAKE_PRUNE_DEADLINE_VERSION: i64 = 231;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -874,6 +875,12 @@ impl Store {
                AND cleanup_state IN ('planned','live','removing','retained')
                AND json_extract(body,'$.reference') IS NOT NULL
                AND json_extract(body,'$.parked') IS NULL;");
+        // Unlike the autonomy window, expiry also covers unknown deliveries.
+        migrate!(BACKGROUND_WAKE_PRUNE_DEADLINE_VERSION =>
+            "CREATE INDEX background_process_wakes_prune
+             ON background_process_wakes(settled_at,id)
+             WHERE state IN ('delivered','expired','stale','cancelled','failed','unknown')
+               AND settled_at IS NOT NULL;");
         Ok(())
     }
 
