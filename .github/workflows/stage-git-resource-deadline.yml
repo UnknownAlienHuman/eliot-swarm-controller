@@ -12,12 +12,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Verify tested source
         shell: bash
         run: |
-          test "$(git rev-parse HEAD^)" = "fce4346ff1cf0d37318d40ad82da2050c6ed0c2e"
-          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/stage-git-resource-deadline.yml"
+          git merge-base --is-ancestor "fce4346ff1cf0d37318d40ad82da2050c6ed0c2e" HEAD
+          test "$(git diff --name-only fce4346ff1cf0d37318d40ad82da2050c6ed0c2e HEAD)" = ".github/workflows/stage-git-resource-deadline.yml"
           test "$(git hash-object crates/eliot-store/src/schema/migrations.rs)" = "684f6542d71b989c486e47a3d333c373196b3c67"
       - name: Deadline and ordering on migrated Store
         run: cargo test --locked -p eliot-store --lib git_resource_wakes_preserves_deadline_and_page_order
