@@ -36,7 +36,9 @@ pub async fn save_settings_for_repair(
         eliot_store::Store::open(&db)?,
         eliot_store::ProjectionReaders::new(db),
     );
-    let (reply, _) =
+    // No controller owns this stopped Store. It will read any committed
+    // resource deadlines when the daemon starts.
+    let (reply, _, _) =
         settings::save(root.path(), &store, request, &policy, projects.as_ref()).await?;
     request.validate_response(&reply).map_err(|_| {
         Error::new(
