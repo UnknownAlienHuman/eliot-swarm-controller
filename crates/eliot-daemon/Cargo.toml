@@ -68,3 +68,6 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+
+[dev-dependencies]
+eliot-store = { workspace = true, features = ["provider-clock-test-fixture"] }
