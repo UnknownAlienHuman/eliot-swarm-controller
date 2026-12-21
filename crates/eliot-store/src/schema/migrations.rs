@@ -862,7 +862,7 @@ impl Store {
         migrate!(GIT_PUBLICATION_REGISTRATION_WAIT_VERSION =>
             "CREATE INDEX artifacts_git_publication_registration
              ON artifacts(json_extract(body,'$.parked_project'))
-             WHERE agent IS NULL AND json_valid(body) AND kind='remote_branch'
+             WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.kind')='remote_branch'
                AND cleanup_state='retained' AND json_extract(body,'$.parked')='publication_registration';");
         Ok(())
     }
