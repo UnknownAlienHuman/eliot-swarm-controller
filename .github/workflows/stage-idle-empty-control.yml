@@ -1,0 +1,71 @@
+name: Empty Windows idle control for 666f6627
+on:
+  push:
+    branches: [stage/idle-empty-control]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  empty-control:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Measure exact diagnostic binary on a fresh private Store only
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:RUNNER_TEMP 'empty-control-bin'
+          gh run download 50807294481 --repo UnknownAlienHuman/eliot-swarm-controller --name swarm-666f6627-windows-idle-diagnostics --dir $bin
+          if ($LASTEXITCODE) { throw 'Artifact download failed' }
+          Remove-Item Env:GH_TOKEN
+          $exe = Join-Path $bin 'swarm.exe'
+          if ((Get-FileHash -LiteralPath $exe).Hash -ne '5F788D764E87782CB721337F2D170573C8CB06001D4282CE9B5CF9FCEF93CC74') { throw 'Wrong EXE' }
+          $version = & $exe --version
+          if ($LASTEXITCODE -or $version -notmatch '\+g666f6627\b') { throw 'Wrong source identity' }
+          $root = Join-Path $env:RUNNER_TEMP ('empty-idle-' + [guid]::NewGuid())
+          $raw = & $exe --json stand up --root $root --binary $exe
+          if ($LASTEXITCODE) { throw 'Empty stand failed to start' }
+          $stand = $raw | ConvertFrom-Json
+          if ($stand.state -ne 'ready' -or -not $stand.pid -or -not $stand.data_dir) { throw 'Invalid stand identity' }
+          $process = Get-Process -Id $stand.pid
+          $null = $process.Handle
+          function Snapshot {
+            $process.Refresh()
+            if ($process.HasExited) { throw 'Stand daemon exited before a measurement boundary' }
+            $p = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($process.Id)"
+            if (-not $p -or $p.CreationDate -ne $process.StartTime -or $null -eq $p.ReadTransferCount -or $null -eq $p.WriteTransferCount) { throw 'Process identity or I/O counters unavailable' }
+            [pscustomobject]@{ t = $clock.Elapsed.TotalSeconds; utc = [datetime]::UtcNow.ToString('o'); pid = $process.Id; cpu_s = $process.TotalProcessorTime.TotalSeconds; read_B = $p.ReadTransferCount; write_B = $p.WriteTransferCount }
+          }
+          function StatusProbe {
+            $reply = & $exe --data-dir $stand.data_dir --json status
+            if ($LASTEXITCODE) { throw 'Status RPC failed' }
+            $reply = $reply | ConvertFrom-Json
+            if (-not $reply.rpc_latency -or $null -eq $reply.rpc_latency.store_writer_holds) { throw 'Missing writer snapshot' }
+            $reply
+          }
+          function WriterCount($status) {
+            [long](($status.rpc_latency.store_writer_holds | ForEach-Object { $_.hold_us.count } | Measure-Object -Sum).Sum)
+          }
+          try {
+            Start-Sleep -Seconds 600
+            $s0 = StatusProbe
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $a = Snapshot
+            Start-Sleep -Seconds 600
+            $b = Snapshot
+            $s1 = StatusProbe
+            $wall = $b.t - $a.t
+            $cpu = $b.cpu_s - $a.cpu_s
+            $read = [long]$b.read_B - [long]$a.read_B
+            $write = [long]$b.write_B - [long]$a.write_B
+            $holds = (WriterCount $s1) - (WriterCount $s0)
+            if ($wall -lt 599 -or $cpu -lt 0 -or $read -lt 0 -or $write -lt 0 -or $holds -lt 0) { throw 'Invalid timing or counters' }
+            [ordered]@{ scope='empty-hosted-fresh-store-only'; version=$version; before=$a; after=$b; wall_s=$wall; cpu_cores=$cpu/$wall; process_read_mib_s=$read/$wall/1MB; process_write_B=$write; writer_hold_delta=$holds; cpu_read_limits_met=($cpu/$wall -le 0.05 -and $read/$wall/1MB -le 1) } | ConvertTo-Json -Depth 5 -Compress | Write-Output
+            $log = Join-Path (Join-Path $stand.data_dir 'logs') 'daemon.log'
+            Get-Content -LiteralPath $log | Where-Object { $_ -match '"code":"daemon.task_cleanup_stage_snapshot"' } | Select-Object -Last 2
+          } finally {
+            $stop = & $exe --data-dir $stand.data_dir --json daemon stop --drain
+            if ($LASTEXITCODE -or ($stop | ConvertFrom-Json).state -ne 'applied' -or -not $process.WaitForExit(15000) -or $process.ExitCode -ne 0) { throw 'Hosted stand did not drain normally' }
+          }
