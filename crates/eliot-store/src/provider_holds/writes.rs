@@ -1429,3 +1429,25 @@ pub(super) fn reschedule_failed_probe_tx(
     .map_err(sql_error!())?;
     Ok(next_probe_at)
 }
+
+#[cfg(feature = "provider-clock-test-fixture")]
+impl Store {
+    /// Persist only test clock facts; no provider admission or response is simulated.
+    #[doc(hidden)]
+    pub fn fixture_provider_hold_clocks(
+        &mut self,
+        scope: &str,
+        kind: &str,
+        retry_after: Option<i64>,
+        next_probe_at: Option<i64>,
+    ) -> Result<()> {
+        db!(self.connection.execute(
+            "INSERT INTO provider_holds(scope,kind,state,updated_at,held_since,retry_after,next_probe_at)
+             VALUES (?1,?2,'held',1,1,?3,?4)
+             ON CONFLICT(scope) DO UPDATE SET retry_after=excluded.retry_after,
+                 next_probe_at=excluded.next_probe_at",
+            params![scope, kind, retry_after, next_probe_at],
+        ));
+        Ok(())
+    }
+}
