@@ -1,0 +1,20 @@
+name: Windows publication registration readiness
+on:
+  push:
+    branches: [stage/cleanup-registration-read-windows]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Checked revision and instrumented parent
+        run: git log -2 --format="%H %T"
+      - name: Missing registration versus missing policy
+        run: cargo test --locked -p eliot-store --lib publication_registration_absence_is_not_missing_policy -- --nocapture
+      - name: Windows CLI checks existing callers
+        run: cargo check --locked -p eliot --bin swarm
