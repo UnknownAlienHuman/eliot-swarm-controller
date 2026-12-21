@@ -315,7 +315,7 @@ impl Router {
         )
         .await?;
         let publication = self.inner.store.settings.write().await;
-        let (reply, events) = crate::config::settings::save(
+        let (reply, events, rearmed_cleanup) = crate::config::settings::save(
             &self.inner.data_root,
             &self.inner.store,
             &request,
@@ -395,7 +395,7 @@ impl Router {
                 }
             }
         }
-        if notices_changed || !events.is_empty() || rearmed {
+        if notices_changed || !events.is_empty() || rearmed || rearmed_cleanup {
             self.signal_progress();
         }
         if reply.saved && !request.dry_run {
