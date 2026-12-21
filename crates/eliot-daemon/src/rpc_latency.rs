@@ -1575,11 +1575,13 @@ mod writer {
 
         /// A borrowed projection cannot outlive its SQLite snapshot. Hand the
         /// worker back to Tokio for its duration on the daemon's thread pool.
+        #[track_caller]
         pub(crate) fn read<T>(
             &self,
             read: impl FnOnce(&Store) -> eliot_core::Result<T>,
         ) -> eliot_core::Result<T> {
-            let project = || self.readers.read(read);
+            let family = eliot_store::ReaderFamily::for_callsite(std::panic::Location::caller().file());
+            let project = || self.readers.read_classified(family, read);
             if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
                 handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
             }) {

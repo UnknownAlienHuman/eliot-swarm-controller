@@ -93,6 +93,12 @@ impl Router {
     ) -> Result<RpcReply<DaemonStatusResponse>> {
         let request = params.decode()?;
         request.validate()?;
+        if request.rpc_latency {
+            crate::logging::record_task_cleanup_stage(
+                &self.secret_policy_snapshot(),
+                eliot_store::task_cleanup_stage_snapshot(),
+            );
+        }
         let mut unknown_commands = self.inner.bus.unknown_ids();
         let readers = self.inner.projection_readers.clone();
         let router = self.clone();

@@ -7,14 +7,21 @@ pub(crate) const PAGE_MAX: usize = 1_000;
 pub(crate) const MANAGED_LAUNCH_DEFAULT_GOAL: &str =
     "Complete the assigned project work and satisfy the Goal check.";
 
-pub(crate) async fn read_snapshot<T: Send + 'static>(
+#[track_caller]
+pub(crate) fn read_snapshot<T: Send + 'static, F>(
     readers: &std::sync::Arc<eliot_store::ProjectionReaders>,
-    read: impl FnOnce(&eliot_store::Store) -> eliot_core::Result<T> + Send + 'static,
-) -> eliot_core::Result<T> {
+    read: F,
+) -> impl std::future::Future<Output = eliot_core::Result<T>> + Send + use<T, F>
+where
+    F: FnOnce(&eliot_store::Store) -> eliot_core::Result<T> + Send + 'static,
+{
+    let family = eliot_store::ReaderFamily::for_callsite(std::panic::Location::caller().file());
     let readers = std::sync::Arc::clone(readers);
-    tokio::task::spawn_blocking(move || readers.read(read))
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "Store snapshot reader failed"))?
+    async move {
+        tokio::task::spawn_blocking(move || readers.read_classified(family, read))
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "Store snapshot reader failed"))?
+    }
 }
 
 /// Map any JSON codec failure to one daemon error. The codec error itself
