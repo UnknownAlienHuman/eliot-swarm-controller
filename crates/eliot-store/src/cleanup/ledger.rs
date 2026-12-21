@@ -1169,6 +1169,110 @@ fn git_cleanup_registration_rearms_exact_project_without_timer() {
 
 #[cfg(test)]
 #[test]
+fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
+    crate::store_regression_tests::register_test_harness_metadata();
+    let id = || ulid::Ulid::generate().to_string();
+    let root = std::env::temp_dir().join(format!("swarm-reg-race-{}", id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut store = Store::open(&root.join("eliot.db")).unwrap();
+    let mut workflow = core::api::WorkflowDefinition::default();
+    workflow.gate.claim = "owner".into();
+    workflow.gate.cleanup = "auto".into();
+    store.bootstrap_definitions(Some(&workflow), None, false, None).unwrap();
+    let (task, attempt) = (id(), id());
+    let workspace = format!("task:{task}");
+    let scope = core::CommandScope {
+        task: task.clone(), rev: 1, r#gen: 1, attempt_id: attempt.clone(), op_id: id(),
+    };
+    let head = format!("refs/heads/{}", scope.workspace_branch(core::AttemptRole::Executor));
+    let oid = "a".repeat(40);
+    let checkout = root.to_string_lossy().into_owned();
+    let transport = core::api::FrozenGitFetch {
+        repository: "missing".into(), registration_revision: 1, canonical_checkout: checkout.clone(),
+        common_dir: checkout.clone(), remote: "origin".into(), endpoint: "unused".into(),
+        source_ref: "refs/heads/main".into(), advertised_oid: oid.clone(),
+        tracking_ref: "refs/remotes/origin/main".into(), expected_old_oid: None,
+        legacy_timeout_ms: (), credential_helper: None, hardened: None,
+    };
+    store.connection.execute(
+        "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,project_id,
+           budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,counters,created_at,
+           updated_at,current_attempt_id)
+         VALUES (?1,1,1,'done','fixture','[]','change','direct',0,'[]','missing',?1,1,0,0,'{}',1,1,?2)",
+        params![task, attempt],
+    ).unwrap();
+    store.connection.execute(
+        "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+           budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+         VALUES (?1,1,?2,1,'executor',1,'stopped','spent','observed',1,'{}',1,1)",
+        params![task, attempt],
+    ).unwrap();
+    store.connection.execute(
+        "INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
+           requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
+         VALUES (?1,1,'missing',?2,?2,?3,?4,?2,'{}','removed',1)",
+        params![workspace, checkout, head, oid],
+    ).unwrap();
+    store.connection.execute(
+        "INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,workspace_id,updated_at)
+         VALUES (?1,1,?2,'task',?3,1)",
+        params![task, attempt, workspace],
+    ).unwrap();
+    let mut rows = Vec::new();
+    for path in ["park-first", "commit-first", "sender-first"] {
+        let op = id();
+        store.connection.execute(
+            "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,
+               transport,admissions,new_oid,observed_oid,updated_at,outcome,sender_started)
+             VALUES (?1,?2,1,1,?3,'push_branch','done',?4,?5,?6,?7,?7,1,'published',1)",
+            params![op, task, checkout, json!({"author":scope}).to_string(),
+                serde_json::to_string(&transport).unwrap(),
+                json!({"forge":{"head_ref":head}}).to_string(), oid],
+        ).unwrap();
+        let body = json!({
+            "id": path, "kind": "remote_branch", "state": "retained", "gen": 1, "task": task,
+            "reference": head, "repo": checkout, "common": checkout, "op_id": op, "oid": oid, "due_at": 5,
+        });
+        record_git_tx(&store.connection, path, path, body.clone()).unwrap();
+        let row = serde_json::from_value::<GitResource>(body).unwrap();
+        assert!(matches!(
+            store.publication_removal_read(&row).unwrap(),
+            crate::PublicationRemovalRead::RegistrationMissing { project } if project == "missing"
+        ));
+        rows.push(row);
+    }
+    let outcome = GitRemovalOutcome::RegistrationMissing {
+        project: "missing".into(),
+        wait: OwnerWait { reason: "registration absent".into(), next_step: "wait for registration".into(),
+            next_at_ms: None, owner_action: None },
+    };
+    let due = |store: &Store, id: &str| -> Option<i64> {
+        store.connection.query_row(
+            "SELECT json_extract(body,'$.due_at') FROM artifacts WHERE id=?1",
+            [id], |r| r.get(0),
+        ).unwrap()
+    };
+    store.settle_git_removal(&rows[0], &outcome, 6).unwrap();
+    assert_eq!(due(&store, "park-first"), None);
+    store.connection.execute(
+        "UPDATE artifacts SET body=json_set(body,'$.state','removing','$.removal','other-sender',
+            '$.armed',json('true')) WHERE id='sender-first'", [],
+    ).unwrap();
+    store.settle_git_removal(&rows[2], &outcome, 6).unwrap();
+    assert_eq!(due(&store, "sender-first"), Some(5));
+    assert!(store.upsert_project_registration("owner", &crate::ProjectRegistrationInput {
+        id: "missing".into(), checkout: checkout.clone(), repo_common_dir: checkout,
+        git: None, profiles: vec![], actions: vec![],
+    }, 7).unwrap().value.1);
+    store.settle_git_removal(&rows[1], &outcome, 8).unwrap();
+    assert_eq!(due(&store, "park-first"), Some(7));
+    assert_eq!(due(&store, "commit-first"), Some(5));
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
 fn git_resource_wakes_preserves_deadline_and_page_order() {
     crate::store_regression_tests::register_test_harness_metadata();
     let root = std::env::temp_dir().join(format!("swarm-git-deadline-{}", ulid::Ulid::generate()));
@@ -1465,6 +1569,7 @@ impl Store {
                       AND (?7 IS NULL OR (
                         json_extract(body,'$.kind')='remote_branch' AND cleanup_state='retained'
                         AND json_extract(body,'$.remote') IS NULL
+                        AND json_extract(body,'$.pr') IS NULL
                         AND json_extract(body,'$.removal') IS NULL
                         AND json_extract(body,'$.boot') IS NULL
                         AND COALESCE(json_extract(body,'$.armed'),0)=0
