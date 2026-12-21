@@ -85,3 +85,49 @@ pub(crate) fn snapshot() -> serde_json::Value {
     }
     serde_json::Value::Object(families)
 }
+
+#[cfg(test)]
+#[test]
+fn reader_family_stage_hits_misses_and_reuse_stay_on_exact_leases() {
+    use crate::{ProjectionReaders, Store};
+    assert!(matches!(ReaderFamily::for_callsite("src/router/command/task_execution/controller.rs"), ReaderFamily::TaskExecution));
+    assert!(matches!(ReaderFamily::for_callsite(r"src\plugin_host\host\state.rs"), ReaderFamily::PluginHost));
+    assert!(matches!(ReaderFamily::for_callsite("src/workspaces/task/cleanup.rs"), ReaderFamily::TaskCleanup));
+    let root = std::env::temp_dir().join(format!("reader-stage-{}", ulid::Ulid::generate()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("eliot.db");
+    let writer = Store::open(&path).unwrap();
+    writer.connection.execute_batch(
+        "CREATE TABLE stage_reader_probe(x BLOB);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<128)
+         INSERT INTO stage_reader_probe SELECT randomblob(4096) FROM n;"
+    ).unwrap();
+    drop(writer);
+    let readers = ProjectionReaders::new(path.clone());
+    let second_pool = ProjectionReaders::new(path);
+    let query = |store: &Store| {
+        store.connection.query_row("SELECT sum(length(x)) FROM stage_reader_probe", [], |row| {
+            row.get::<_, i64>(0)
+        }).map_err(sql_error!())
+    };
+    let starting = snapshot();
+    assert_eq!(readers.read_classified(ReaderFamily::TaskExecution, query).unwrap(), 524288);
+    let cold = snapshot();
+    assert_eq!(readers.read_classified(ReaderFamily::TaskExecution, query).unwrap(), 524288);
+    let warm = snapshot();
+    let n = |v: &serde_json::Value, family: &str, key: &str| v[family][key].as_u64().unwrap();
+    assert_eq!(n(&warm, "task_execution", "calls") - n(&starting, "task_execution", "calls"), 2);
+    assert_eq!(n(&warm, "task_execution", "new") - n(&starting, "task_execution", "new"), 1);
+    assert_eq!(n(&warm, "task_execution", "reused") - n(&starting, "task_execution", "reused"), 1);
+    assert_eq!(n(&warm, "task_execution", "pager_samples") - n(&starting, "task_execution", "pager_samples"), 2);
+    assert!(n(&cold, "task_execution", "pager_misses") > n(&starting, "task_execution", "pager_misses"));
+    assert!(n(&warm, "task_execution", "pager_hits") > n(&cold, "task_execution", "pager_hits"));
+    assert_eq!(second_pool.read_classified(ReaderFamily::PluginHost, query).unwrap(), 524288);
+    let last = snapshot();
+    assert_eq!(last["task_execution"], warm["task_execution"]);
+    assert_eq!(n(&last, "plugin_host", "new") - n(&warm, "plugin_host", "new"), 1);
+    assert!(n(&last, "plugin_host", "pager_misses") > n(&warm, "plugin_host", "pager_misses"));
+    drop(second_pool);
+    drop(readers);
+    std::fs::remove_dir_all(root).unwrap();
+}
