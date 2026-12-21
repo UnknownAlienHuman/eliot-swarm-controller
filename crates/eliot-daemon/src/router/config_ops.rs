@@ -324,6 +324,9 @@ impl Router {
         )
         .await?;
         self.publish_locked(&events);
+        if rearmed_cleanup {
+            self.signal_progress();
+        }
         let notices_changed = if reply.saved
             && !request.dry_run
             && request
@@ -395,7 +398,7 @@ impl Router {
                 }
             }
         }
-        if notices_changed || !events.is_empty() || rearmed || rearmed_cleanup {
+        if notices_changed || !events.is_empty() || rearmed {
             self.signal_progress();
         }
         if reply.saved && !request.dry_run {
