@@ -694,7 +694,7 @@ pub(crate) async fn save(
     request: &SettingsSaveRequest,
     policy: &SecretPolicy,
     projects: Option<&ResolvedProjects>,
-) -> core::Result<(SettingsSaveResponse, Vec<core::Event>)> {
+) -> core::Result<(SettingsSaveResponse, Vec<core::Event>, bool)> {
     if request.sections.contains_key(&SettingsSection::Projects)
         && projects.is_none_or(|projects| projects.source_revision != request.expected_revision)
     {
@@ -751,6 +751,7 @@ pub(crate) async fn save(
     )
     .await?;
     let mut events = Vec::new();
+    let mut rearmed_cleanup = false;
     if reply.saved && reply.changed_sections.contains(&SettingsSection::Projects) {
         let projects = projects.expect("project settings were resolved before publication");
         if reply.revision.as_deref() != Some(projects.candidate_revision.as_str())
@@ -764,8 +765,9 @@ pub(crate) async fn save(
         let change = store.reconcile_project_registrations("owner", &projects.inputs).await
             .map_err(|_| core::Error::new(ErrorCode::Unknown, "project settings were saved but Store registration reconciliation is uncertain; read settings and projects before retrying"))?;
         events = change.events;
+        rearmed_cleanup = change.value.1;
     }
-    Ok((reply, events))
+    Ok((reply, events, rearmed_cleanup))
 }
 
 /// Reuse the complete Store usage fence for both settings removal and cleanup.
