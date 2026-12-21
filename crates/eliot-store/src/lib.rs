@@ -191,6 +191,8 @@ pub use check_runs::{
     TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
 };
 pub(crate) mod task_attempts;
+mod reader_family_stage;
+pub use reader_family_stage::ReaderFamily;
 mod task_cleanup_stage;
 pub use task_cleanup_stage::{TaskCleanupStage, record_task_cleanup_stage, task_cleanup_stage_snapshot};
 mod task_integration;
