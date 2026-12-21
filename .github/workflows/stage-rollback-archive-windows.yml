@@ -1,0 +1,20 @@
+name: Windows rollback forensic archive filesystem
+on:
+  push:
+    branches: [stage/rollback-archive-fixture-windows]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Checked exact source and workflow revision
+        run: git log -2 --format="%H %T"
+      - name: Windows private archive, conflict, replay and backup safety
+        run: cargo test --locked -p eliot-daemon --lib backup_config_tests -- --nocapture
+      - name: Windows CLI wiring
+        run: cargo check --locked -p eliot --bin swarm
