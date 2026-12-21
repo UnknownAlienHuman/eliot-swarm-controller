@@ -1,0 +1,24 @@
+name: Stage acknowledged Task reporting revision
+on:
+  push:
+    branches: [stage/acknowledged-task-report-revision-windows]
+permissions:
+  contents: read
+jobs:
+  scoped-windows:
+    runs-on: windows-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify tested source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD^)" = "b0094ff140204f7eaf83008cfafdfa98f5658d31"
+          test "$(git diff --name-only HEAD^ HEAD)" = ".github/workflows/stage-task-report-revision.yml"
+          test "$(git hash-object plugins/codex/src/host/task_start.rs)" = "58e6a8d90d3f95ba480da64fa0be07954234ad30"
+          test "$(git hash-object crates/eliot-store/src/task_attempts/detector.rs)" = "a91b2b88b1761e2e74cbffe9c484b575defc046c"
+      - name: Compile Codex Task instructions and Store detector
+        run: cargo check --locked -p eliot-plugin-codex -p eliot-store
