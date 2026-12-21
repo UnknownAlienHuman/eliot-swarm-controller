@@ -1,0 +1,77 @@
+name: Windows update and sealed rollback evidence
+on:
+  push:
+    branches: [stage/rollback-keeps-sealed-store-windows]
+permissions:
+  contents: read
+jobs:
+  lifecycle:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build daemon and CLI, record exact stage identity
+        shell: pwsh
+        run: |
+          git log -3 --format="%H %T"
+          cargo build --locked -p eliot --bin swarm
+      - name: Real Windows restart with success and pre-publication failure
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:GIT_AUTHOR_NAME = 'Isolated CI'
+          $env:GIT_AUTHOR_EMAIL = 'ci@example.invalid'
+          $env:GIT_COMMITTER_NAME = $env:GIT_AUTHOR_NAME
+          $env:GIT_COMMITTER_EMAIL = $env:GIT_AUTHOR_EMAIL
+          $exe = (Resolve-Path 'target/debug/swarm.exe').Path
+          foreach ($test in @('ready','rolled_back')) {
+            $root = Join-Path $env:RUNNER_TEMP ('update-' + $test + '-' + [guid]::NewGuid().ToString('N'))
+            $raw = & $exe --json stand up --root $root --binary $exe
+            if ($LASTEXITCODE -ne 0) { throw "stand up failed: $LASTEXITCODE" }
+            $stand = $raw | ConvertFrom-Json
+            if ($stand.state -ne 'ready' -or -not $stand.pid -or -not $stand.data_dir) { throw 'Stand has no exact daemon identity' }
+            $old = Get-Process -Id $stand.pid -ErrorAction Stop
+            $null = $old.Handle
+            $d = $stand.data_dir
+            try {
+              if ($test -eq 'rolled_back') { $env:SWARM_STAGE_REFUSE_CANDIDATE = '1' }
+              try {
+                $raw = & $exe --data-dir $d --json daemon update $exe --wait-seconds 30
+                $rc = $LASTEXITCODE
+              } finally {
+                Remove-Item Env:SWARM_STAGE_REFUSE_CANDIDATE -ErrorAction SilentlyContinue
+              }
+              $raw | Write-Output
+              $result = $raw | ConvertFrom-Json
+              if ($result.state -ne $test -or $result.previous_pid -ne $old.Id -or -not $result.pid -or $result.pid -eq $old.Id) { throw "Wrong update state / process identity for $test (rc=$rc)" }
+              if (-not $old.WaitForExit(15000) -or $old.ExitCode -ne 0) { throw 'Original process did not exit normally' }
+              $new = Get-Process -Id $result.pid -ErrorAction Stop
+              $null = $new.Handle
+              $status = & $exe --data-dir $d --json status
+              if ($LASTEXITCODE -ne 0 -or -not ($status | ConvertFrom-Json) -or $new.HasExited) { throw 'Replacement did not serve status' }
+              $evidence = @(Get-ChildItem -LiteralPath $d -File -Force | Where-Object { $_.Name -match '^\.eliot\.db\.update-|^control-backup-|^config[.]toml[.]update-' })
+              if ($test -eq 'ready') {
+                if ($rc -ne 0 -or $result.backup -or $evidence.Count -ne 0) { throw 'Ready update retained probe files' }
+              } else {
+                if ($rc -ne 1 -or $result.update_error -notmatch 'stage: candidate launch refused before publication' -or -not $result.backup) { throw 'Expected an actual staged rollback with a retained Store' }
+                $name = Split-Path -Leaf $result.backup
+                if ($name -notmatch '^\.eliot\.db\.update-([0-9A-Z]{26})\.tmp$') { throw 'Unexpected retained Store name' }
+                $id = $Matches[1]
+                foreach ($file in @($name, "control-backup-$id.json", "config.toml.update-$id.json")) {
+                  $p = Join-Path $d $file
+                  if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "Missing rollback evidence: $file" }
+                  "$file SHA256=$((Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash)"
+                }
+              }
+              $stop = & $exe --data-dir $d --json daemon stop --drain
+              if ($LASTEXITCODE -ne 0 -or ($stop | ConvertFrom-Json).state -ne 'applied' -or -not $new.WaitForExit(15000) -or $new.ExitCode -ne 0) { throw 'Current process did not drain normally' }
+              "$test old=$($old.Id) new=$($new.Id) drained=0 evidence_files=$($evidence.Count)"
+            } finally {
+              Get-ChildItem -LiteralPath $d -File -Filter '*.log' | ForEach-Object {
+                Get-Content -LiteralPath $_.FullName -Tail 60 | Select-String -Pattern 'daemon.stopped|daemon.shutdown|update|restore'
+              }
+            }
+          }
