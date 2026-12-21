@@ -79,8 +79,8 @@ impl Store {
         &mut self,
         principal: &str,
         input: &ProjectRegistrationInput,
-        _now: i64,
-    ) -> Result<Change<core::api::ProjectRegistrationView>> {
+        now: i64,
+    ) -> Result<Change<(core::api::ProjectRegistrationView, bool)>> {
         self.ensure_writer_healthy()?;
         let result = (|| {
             require_project_owner(principal)?;
@@ -89,11 +89,11 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            let view = upsert_project_registration_tx(&tx, &input)?;
+            let (view, rearmed) = upsert_project_registration_tx(&tx, &input, now)?;
             ensure_project_registration_bytes(std::slice::from_ref(&view))?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change {
-                value: view,
+                value: (view, rearmed),
                 events: Vec::new(),
             })
         })();
@@ -107,8 +107,8 @@ impl Store {
         &mut self,
         principal: &str,
         inputs: &[ProjectRegistrationInput],
-        _now: i64,
-    ) -> Result<Change<Vec<core::api::ProjectRegistrationView>>> {
+        now: i64,
+    ) -> Result<Change<(Vec<core::api::ProjectRegistrationView>, bool)>> {
         self.ensure_writer_healthy()?;
         let result = (|| {
             require_project_owner(principal)?;
@@ -141,14 +141,15 @@ impl Store {
                         .map_err(sql_error!())?;
                 }
             }
+            let mut rearmed = false;
             for input in &inputs {
-                upsert_project_registration_tx(&tx, input)?;
+                rearmed |= upsert_project_registration_tx(&tx, input, now)?.1;
             }
             let registrations = list_project_registrations_tx(&tx, None, MAX_PAGE_ENTRIES)?;
             ensure_project_registration_bytes(&registrations)?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change {
-                value: registrations,
+                value: (registrations, rearmed),
                 events: Vec::new(),
             })
         })();
@@ -1287,7 +1288,8 @@ fn normalize_allowset(values: &mut [String], name: &str) -> Result<()> {
 fn upsert_project_registration_tx(
     tx: &Transaction<'_>,
     input: &ProjectRegistrationInput,
-) -> Result<core::api::ProjectRegistrationView> {
+    now: i64,
+) -> Result<(core::api::ProjectRegistrationView, bool)> {
     // NULL starts a new interval at the autoincrement revision, including
     // on first registration, removal and re-addition, or upgrade.
     let mut publication_since = None;
@@ -1298,7 +1300,7 @@ fn upsert_project_registration_tx(
             && existing.profiles == input.profiles
             && existing.actions == input.actions
         {
-            return Ok(existing);
+            return Ok((existing, false));
         }
         if input.matches_publication(&existing) {
             publication_since = publication_revision(tx, &input.id)?;
@@ -1334,12 +1336,14 @@ fn upsert_project_registration_tx(
         ],
     )
     .map_err(sql_error!())?;
-    load_project_registration(tx, &input.id)?.ok_or_else(|| {
+    let rearmed = Store::rearm_publication_registration_tx(tx, &input.id, now)?;
+    let view = load_project_registration(tx, &input.id)?.ok_or_else(|| {
         Error::new(
             ErrorCode::Internal,
             "upserted project registration disappeared",
         )
-    })
+    })?;
+    Ok((view, rearmed))
 }
 
 pub(super) fn publication_revision(connection: &Connection, id: &str) -> Result<Option<i64>> {

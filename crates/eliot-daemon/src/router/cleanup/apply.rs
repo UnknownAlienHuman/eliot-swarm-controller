@@ -182,6 +182,21 @@ impl Router {
                 );
                 eliot_store::GitRemovalOutcome::Foreign
             }
+            Err(GitRemovalFailure::PublicationRegistrationMissing(project)) => {
+                eliot_store::GitRemovalOutcome::RegistrationMissing {
+                    project,
+                    wait: OwnerWait {
+                        reason: format!(
+                            "{} {} retained (publication registration missing)",
+                            row.kind, row.reference
+                        ),
+                        next_step: "Recheck after the exact project's registration is restored."
+                            .into(),
+                        next_at_ms: None,
+                        owner_action: None,
+                    },
+                }
+            }
             Err(GitRemovalFailure::Failed(error)) => {
                 let (error, observation_failed) = if error.code == ErrorCode::StaleSubject
                     && row.kind == "pull_request"
@@ -374,11 +389,26 @@ impl Router {
         let (scope, frozen, github) = if let Some(remote) = &row.remote {
             (None, self.agent_cleanup_transport(row, remote).await?, None)
         } else {
-            let (scope, frozen, github) = self
-                .inner
-                .store
-                .read(|snapshot| snapshot.publication_removal(row))?;
-            (Some(scope), frozen, github)
+            if eliot_store::can_park_missing_cleanup_registration(row) {
+                match self
+                    .inner
+                    .store
+                    .read(|snapshot| snapshot.publication_removal_read(row))?
+                {
+                    eliot_store::PublicationRemovalRead::Ready(scope, frozen, github) => {
+                        (Some(scope), frozen, github)
+                    }
+                    eliot_store::PublicationRemovalRead::RegistrationMissing { project } => {
+                        return Err(GitRemovalFailure::PublicationRegistrationMissing(project));
+                    }
+                }
+            } else {
+                let (scope, frozen, github) = self
+                    .inner
+                    .store
+                    .read(|snapshot| snapshot.publication_removal(row))?;
+                (Some(scope), frozen, github)
+            }
         };
         let head = row
             .reference

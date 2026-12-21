@@ -1081,12 +1081,12 @@ mod writer {
             update_cleanup_job(principal: &str, id: &str, method: &str, result: Value, finished_at: Option<i64>) -> ();
             edit_extension_config(request: &ConfigEditRequest;) -> ConfigGetResponse;
             prepare_settings_history(previous_revision: Option<&str>, current_revision: &str, changed_sections: &[SettingsSection], author: &str; route_update: Option<SettingsRouteUpdate>) -> i64;
-            reconcile_project_registrations(principal: &str, inputs: &[ProjectRegistrationInput];) -> Change<Vec<ProjectRegistrationView>>;
+            reconcile_project_registrations(principal: &str, inputs: &[ProjectRegistrationInput];) -> Change<(Vec<ProjectRegistrationView>, bool)>;
             reconcile_settings_history(current_revision: Option<&str>) -> ();
             remove_project_registrations(ids: &[String]) -> ();
             settle_project_cleanup(request: &CleanupApplyRequest, response: &CleanupApplyResponse) -> ();
             settle_settings_history(revision: i64, status: SettingsHistoryStatus) -> ();
-            upsert_project_registration(principal: &str, input: &ProjectRegistrationInput;) -> Change<ProjectRegistrationView>;
+            upsert_project_registration(principal: &str, input: &ProjectRegistrationInput;) -> Change<(ProjectRegistrationView, bool)>;
             inference_retirement_complete(client: &str, id: &str) -> ();
             ensure_background_wake_indexes() -> ();
             #[cfg(windows)]

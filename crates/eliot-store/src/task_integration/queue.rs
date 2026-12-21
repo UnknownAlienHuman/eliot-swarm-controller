@@ -537,7 +537,20 @@ pub(super) fn verify_publication_target(
     project_id: &str,
     transport: &FrozenGitFetch,
 ) -> Result<ProjectGitPublicationView> {
-    let project = registered_publication_project(conn, project_id)?;
+    publication_target_if_registered(conn, project_id, transport)?
+        .ok_or_else(publication_registration_unavailable)
+}
+
+/// Distinguish no registration row from a present but unauthorized target.
+/// An absent row is not publication authority.
+pub(super) fn publication_target_if_registered(
+    conn: &Connection,
+    project_id: &str,
+    transport: &FrozenGitFetch,
+) -> Result<Option<ProjectGitPublicationView>> {
+    let Some(project) = crate::projects::project_registration_tx(conn, project_id)? else {
+        return Ok(None);
+    };
     if project.id == transport.repository
         && transport.registration_revision < project.revision
         && crate::projects::publication_revision(conn, project_id)?
@@ -548,7 +561,7 @@ pub(super) fn verify_publication_target(
                 .with_where("publication.admission.registration"),
         );
     }
-    verify_exact_publication_target(&project, transport)
+    verify_exact_publication_target(&project, transport).map(Some)
 }
 
 // Observing completed publication is not authority to send or delete.
@@ -571,10 +584,13 @@ fn registered_publication_project(
     conn: &Connection,
     project_id: &str,
 ) -> Result<core::api::ProjectRegistrationView> {
-    crate::projects::project_registration_tx(conn, project_id)?.ok_or_else(|| {
-        stale("Publication project registration is unavailable")
-            .with_where("publication.target.registration")
-    })
+    crate::projects::project_registration_tx(conn, project_id)?
+        .ok_or_else(publication_registration_unavailable)
+}
+
+pub(super) fn publication_registration_unavailable() -> Error {
+    stale("Publication project registration is unavailable")
+        .with_where("publication.target.registration")
 }
 
 fn verify_exact_publication_target(
@@ -1142,6 +1158,49 @@ pub(super) fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationSt
 #[cfg(test)]
 mod rebuild_fifo_tests {
     use super::*;
+
+    #[test]
+    fn publication_registration_absence_is_not_missing_policy() {
+        crate::store_regression_tests::register_test_harness_metadata();
+        let root = std::env::temp_dir().join(format!(
+            "swarm-publication-registration-{}",
+            ulid::Ulid::generate()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::open(&root.join("eliot.db")).unwrap();
+        let transport = FrozenGitFetch {
+            repository: "project".into(),
+            registration_revision: 1,
+            canonical_checkout: "checkout".into(),
+            common_dir: "common".into(),
+            remote: "origin".into(),
+            endpoint: "unused".into(),
+            source_ref: "refs/heads/main".into(),
+            advertised_oid: "0".repeat(40),
+            tracking_ref: "refs/remotes/origin/main".into(),
+            expected_old_oid: None,
+            legacy_timeout_ms: (),
+            credential_helper: None,
+            hardened: None,
+        };
+        let conn = &store.connection;
+        assert!(publication_target_if_registered(conn, "project", &transport)
+            .unwrap()
+            .is_none());
+        let error = verify_publication_target(conn, "project", &transport).unwrap_err();
+        assert_eq!(error.message, publication_registration_unavailable().message);
+        conn.execute(
+            "INSERT INTO project_registrations(revision,id,checkout,repo_common_dir,profiles,actions)
+             VALUES (1,'project','checkout','common','[]','[]')",
+            [],
+        )
+        .unwrap();
+        let error = publication_target_if_registered(conn, "project", &transport).unwrap_err();
+        assert_eq!(error.code, ErrorCode::StaleSubject);
+        assert_ne!(error.message, publication_registration_unavailable().message);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn continuation_requires_original_fifo_head_and_exact_rebuilt_candidate() {

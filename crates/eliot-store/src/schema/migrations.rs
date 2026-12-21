@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = TASK_DETECTOR_STEER_TURN_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = GIT_PUBLICATION_REGISTRATION_WAIT_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -123,6 +123,7 @@ const TASK_WAITS_VERSION: i64 = 225;
 const CONTROLLER_FACTS_VERSION: i64 = 226;
 const TASK_RUNTIME_FIRST_START_INDEX_VERSION: i64 = 227;
 const TASK_DETECTOR_STEER_TURN_VERSION: i64 = 228;
+const GIT_PUBLICATION_REGISTRATION_WAIT_VERSION: i64 = 229;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -858,6 +859,11 @@ impl Store {
         migrate!(TASK_DETECTOR_STEER_TURN_VERSION =>
             "ALTER TABLE task_detector_steers ADD COLUMN applied_turn_id TEXT
              CHECK (applied_turn_id IS NULL OR (state='applied' AND length(applied_turn_id)>0));");
+        migrate!(GIT_PUBLICATION_REGISTRATION_WAIT_VERSION =>
+            "CREATE INDEX artifacts_git_publication_registration
+             ON artifacts(json_extract(body,'$.parked_project'))
+             WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.kind')='remote_branch'
+               AND cleanup_state='retained' AND json_extract(body,'$.parked')='publication_registration';");
         Ok(())
     }
 

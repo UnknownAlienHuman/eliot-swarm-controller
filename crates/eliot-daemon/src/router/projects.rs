@@ -243,13 +243,16 @@ impl Router {
         let request: ProjectDiscoverRequest = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
-        let response = project_discovery::discover_project(
+        let (response, rearmed_cleanup) = project_discovery::discover_project(
             &self.inner.data_root,
             &self.inner.store,
             std::path::Path::new(&request.workspace),
             &policy,
         )
         .await?;
+        if rearmed_cleanup {
+            self.signal_progress();
+        }
         request.validate_response(&response)?;
         RpcReply::encode_internal(response, "project discovery could not be encoded")
     }
@@ -293,10 +296,10 @@ impl Router {
         };
         // Registration revisions commit without a Task event.
         self.inner.publication_wake.notify_one();
-        if !change.events.is_empty() {
+        if !change.events.is_empty() || change.value.1 {
             self.signal_progress();
         }
-        Ok(change.value)
+        Ok(change.value.0)
     }
 }
 

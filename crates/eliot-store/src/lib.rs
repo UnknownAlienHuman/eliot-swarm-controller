@@ -205,6 +205,7 @@ pub use task_attempts::{
 };
 pub use task_integration::{
     FinishedTaskPrReadback, IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput,
+    PublicationRemovalRead, can_park_missing_cleanup_registration,
     PreparedIntegrationRebuild, TaskCleanupEffect, TaskCleanupStep, TaskExternalCiProbe,
     TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent,
     TaskPrReceipt, TaskPublicationCandidate, TaskPublicationText, TaskPublicationWork,
@@ -649,10 +650,11 @@ mod store_regression_tests {
         }, 10).unwrap();
         drop(store);
         let db = Connection::open(&path).unwrap();
-        // Recreate schema 226 on this isolated copy, undoing both additive migrations.
+        // Recreate schema 226 on this isolated copy, undoing the additive migrations.
         db.execute_batch("BEGIN; DROP INDEX task_runtime_intents_first_start;
             ALTER TABLE task_detector_steers DROP COLUMN applied_turn_id;
-            DELETE FROM schema_migrations WHERE version IN (227,228); COMMIT;").unwrap();
+            DROP INDEX artifacts_git_publication_registration;
+            DELETE FROM schema_migrations WHERE version IN (227,228,229); COMMIT;").unwrap();
         let task = ulid::Ulid::generate().to_string();
         let attempt = ulid::Ulid::generate().to_string();
         db.execute("INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
