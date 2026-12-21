@@ -11,6 +11,7 @@ use tokio::{sync::watch, time::Instant};
 pub(crate) enum GitRemovalFailure {
     ForeignTip(Error),
     Failed(Error),
+    PublicationRegistrationMissing(String),
 }
 
 impl From<Error> for GitRemovalFailure {
