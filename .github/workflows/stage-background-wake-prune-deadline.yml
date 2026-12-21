@@ -1,0 +1,75 @@
+name: Windows background wake expiry proof
+on:
+  push:
+    branches: [stage/background-wake-prune-deadline-v2]
+permissions:
+  contents: read
+jobs:
+  idle-wake-expiry:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Exact fresh Store and two former prune ticks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = 'c6dc5473b570adf602a476968e57ccbf288dd632'
+          if ((git rev-parse HEAD^) -ne $source -or (git diff-tree --no-commit-id --name-only -r HEAD) -ne '.github/workflows/stage-background-wake-prune-deadline.yml') { throw 'Stage source mismatch' }
+          $base = 'bbadffd7ceb66423d7565f4efed66d9196ccc055'
+          if ((git rev-parse "$source^") -ne $base) { throw 'Base mismatch' }
+          git checkout --detach $base
+          if ($LASTEXITCODE -or (git status --porcelain)) { throw 'Base checkout failed' }
+          $baselineFmt = (cargo fmt --check -p eliot-daemon -p eliot-store | Out-String)
+          $baselineFmtExit = $LASTEXITCODE
+          git checkout --detach $source
+          if ($LASTEXITCODE -or (git status --porcelain) -or (git rev-parse 'HEAD^{tree}') -ne '5ae1cf4864352a85bba53872c9cea334ef7205c4') { throw 'Checkout failed' }
+          git show -s --format='%H %T'
+          $candidateFmt = (cargo fmt --check -p eliot-daemon -p eliot-store | Out-String)
+          $candidateFmtExit = $LASTEXITCODE
+          if ($candidateFmtExit -ne 0) {
+            if ($candidateFmtExit -ne $baselineFmtExit -or $candidateFmt -cne $baselineFmt) {
+              Write-Host $candidateFmt
+              throw 'New formatter diagnostics versus exact base'
+            }
+            $diagnostics = ($candidateFmt -split '
+' | Where-Object { $_ -match '^Diff in ' }).Count
+            if ($diagnostics -le 0) { throw 'Formatter failed without identified baseline diagnostics' }
+            Write-Host "Both revisions have byte-identical formatter diagnostics: $diagnostics hunks"
+          }
+          cargo clippy --locked --all-targets -p eliot-daemon -p eliot-store -- -D warnings
+          if ($LASTEXITCODE) { throw 'Scoped Clippy failed' }
+          cargo build --locked -p eliot --bin swarm
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          $exe = (Get-Item target/debug/swarm.exe).FullName
+          $version = & $exe --version
+          if ($LASTEXITCODE -or $version -notmatch '\+gc6dc5473\b' -or $version -match 'dirty') { throw "Unexpected binary: $version" }
+          $root = Join-Path $env:RUNNER_TEMP ('wake-expiry-idle-' + [guid]::NewGuid())
+          $raw = & $exe --json stand up --root $root --binary $exe
+          if ($LASTEXITCODE) { throw 'Empty stand startup failed' }
+          $stand = $raw | ConvertFrom-Json
+          if ($stand.state -ne 'ready' -or -not $stand.pid) { throw 'Incorrect stand identity' }
+          $process = Get-Process -Id $stand.pid
+          $null = $process.Handle
+          function ReadWakePrune {
+            $raw = & $exe --data-dir $stand.data_dir --json status
+            if ($LASTEXITCODE -or $process.HasExited) { throw 'Status failed' }
+            $r = ($raw | ConvertFrom-Json).rpc_latency
+            if ($null -eq $r -or $null -eq $r.store_writer_holds) { throw 'Writer counters missing' }
+            $rows = @($r.store_writer_holds | Where-Object { $_.site -match 'router[\\/]background_wake\.rs:\d+:\d+$' -and $_.method -eq 'background' })
+            [ordered]@{ count=$rows.Count; rows=$rows }
+          }
+          try {
+            Start-Sleep -Seconds 5
+            $before = ReadWakePrune
+            Start-Sleep -Seconds 130
+            $after = ReadWakePrune
+            [ordered]@{ source=$source; pid=$process.Id; version=$version; before=$before; after=$after } | ConvertTo-Json -Depth 6 -Compress
+            if ($before.count -ne 0 -or $after.count -ne 0) { throw 'Prune acquired the writer on an empty Store' }
+          } finally {
+            $raw = & $exe --data-dir $stand.data_dir --json daemon stop --drain
+            if ($LASTEXITCODE -or ($raw | ConvertFrom-Json).state -ne 'applied' -or -not $process.WaitForExit(15000) -or $process.ExitCode -ne 0) { throw 'Stand did not drain cleanly' }
+          }
