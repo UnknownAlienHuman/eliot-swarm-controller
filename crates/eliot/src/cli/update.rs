@@ -684,12 +684,6 @@ async fn run_update(
         candidate.store_schema,
     ))
     .await;
-    let backup_cleanup = if health_uncertain || resume_failed || decision_failed {
-        None
-    } else {
-        discard_update_backup(&startup_path, backup.id).err()
-    };
-
     #[cfg(windows)]
     let (desktop_result, desktop_failed) =
         start_companion(&data_dir, desktop.clone(), &working_directory).await;
@@ -697,12 +691,7 @@ async fn run_update(
     let (desktop_result, desktop_failed) = (None::<Value>, false);
     #[cfg(any(windows, target_os = "linux"))]
     let image_cleanup = {
-        if desktop_failed
-            || backup_cleanup.is_some()
-            || resume_failed
-            || health_uncertain
-            || decision_failed
-        {
+        if desktop_failed || resume_failed || health_uncertain || decision_failed {
             None
         } else {
             let mut retained = vec![sha256.as_str(), previous_hash.as_str()];
@@ -722,8 +711,22 @@ async fn run_update(
     };
     #[cfg(not(any(windows, target_os = "linux")))]
     let image_cleanup: Option<String> = None;
+
+    // Desktop and staged-image failures still produce a partial update.
+    // Keep its sealed rollback evidence until those steps have succeeded.
+    let other_failure = desktop_failed
+        || image_cleanup.is_some()
+        || resume_failed
+        || health_uncertain
+        || decision_failed;
+    let backup_cleanup = if other_failure {
+        None
+    } else {
+        discard_update_backup(&startup_path, backup.id).err()
+    };
+    let partial = other_failure || backup_cleanup.is_some();
     let reply = json!({
-            "state": if desktop_failed || backup_cleanup.is_some() || image_cleanup.is_some() || resume_failed || health_uncertain || decision_failed { "partial" } else { "ready" },
+            "state": if partial { "partial" } else { "ready" },
             "startup_health": startup_health, "restart_id": prepare.id,
             "health_decision_error": health_record["health_decision_error"],
             "previous_pid": old.pid, "pid": replacement.pid,
@@ -737,14 +740,7 @@ async fn run_update(
             "continuation": "boot recovery applies the configured on_restart policy",
     });
     print_update_value(&reply, json_output);
-    Ok(u8::from(
-        desktop_failed
-            || backup_cleanup.is_some()
-            || image_cleanup.is_some()
-            || resume_failed
-            || health_uncertain
-            || decision_failed,
-    ))
+    Ok(u8::from(partial))
 }
 
 struct PreviousRelease<'a> {
