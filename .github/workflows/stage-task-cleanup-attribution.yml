@@ -39,12 +39,18 @@ jobs:
           try {
             $status = & $exe --data-dir $stand.data_dir --json status
             if ($LASTEXITCODE -ne 0 -or -not ($status | ConvertFrom-Json) -or $process.HasExited) { throw 'Status probe failed' }
-            $snapshots = @(
-              Get-ChildItem -LiteralPath $stand.data_dir -File -Filter '*.log' |
-                ForEach-Object { Get-Content -LiteralPath $_.FullName } |
-                Where-Object { $_ -match 'daemon.task_cleanup_stage_snapshot' -and $_ -match 'git_refs_entered' -and $_ -match 'plan_due_sql' }
-            )
+            $log = Join-Path (Join-Path $stand.data_dir 'logs') 'daemon.log'
+            if (-not (Test-Path -LiteralPath $log -PathType Leaf)) { throw 'Private daemon log not found' }
+            $snapshots = @(Get-Content -LiteralPath $log |
+              Where-Object { $_ -match '"code":"daemon.task_cleanup_stage_snapshot"' })
             if (-not $snapshots.Count) { throw 'Task cleanup stage snapshot not logged' }
+            $snapshot = ($snapshots | Select-Object -Last 1) | ConvertFrom-Json
+            if ($snapshot.detail.pid -ne $process.Id -or
+                $snapshot.detail.stages.PSObject.Properties.Name.Count -ne 15 -or
+                $null -eq $snapshot.detail.stages.git_refs_entered.calls -or
+                $null -eq $snapshot.detail.stages.plan_due_sql.vm_steps) {
+              throw 'Snapshot identity or exact fixed shape did not match'
+            }
             $snapshots | Write-Output
           } finally {
             $rawStop = & $exe --data-dir $stand.data_dir --json daemon stop --drain
