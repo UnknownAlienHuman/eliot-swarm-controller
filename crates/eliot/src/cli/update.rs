@@ -578,14 +578,24 @@ async fn run_update(
         )
         .await);
     }
-    if let Err(error) = check_health(
-        &startup_path,
-        &replacement,
-        &sha256,
-        candidate.update_readiness_v1,
-    )
-    .await
-    {
+    let checked = check_health(
+        &startup_path, &replacement, &sha256, candidate.update_readiness_v1,
+    ).await;
+    let checked = if checked.is_ok() && std::env::var_os("SWARM_STAGE_FAIL_PUBLISHED_HEALTH").is_some() {
+        eprintln!("STAGE_PUBLISHED_PID {}", replacement.pid);
+        for leaf in [
+            format!(".eliot.db.update-{}.tmp", backup.id),
+            format!("control-backup-{}.json", backup.id),
+            format!("config.toml.update-{}.json", backup.id),
+        ] {
+            let digest = binary_sha256(&startup_path.join(&leaf)).map_err(Failure::for_read)?;
+            eprintln!("STAGE_SEALED_SHA256 {digest} {leaf}");
+        }
+        Err(Failure::new(4, "stage: candidate health failed after verified publication"))
+    } else {
+        checked
+    };
+    if let Err(error) = checked {
         if update_result_decode_failed(&error)
             || error.code.as_deref() == Some("release_identity_mismatch")
         {
