@@ -3,11 +3,12 @@ use super::*;
 pub(super) const TASK_RESTART_BUDGET: Duration = Duration::from_secs(55);
 
 const EXECUTOR_REPORTING: &str = r#"Call the managed Swarm tool `swarm_run` with one of these arguments:
-- Progress: `{"command":"task.note","args":{"text":"<progress>"}}`
-- Completion: `{"command":"task.done","args":{"text":"<summary>"}}`
-- Blocker: `{"command":"task.blocked","args":{"text":"<reason>"}}`
+- Progress: `{"command":"task.note","args":{"rev":1,"text":"<progress>"}}`
+- Completion: `{"command":"task.done","args":{"rev":1,"text":"<summary>"}}`
+- Blocker: `{"command":"task.blocked","args":{"rev":1,"text":"<reason>"}}`
 
-The tool inherits this Attempt's authority. Keep the returned receipt and operation ID. If the shell can reach the daemon, `swarm task note "<progress>"`, `swarm task done "<summary>"`, and `swarm task blocked "<reason>"` also work."#;
+Replace the example revision 1 with the Task revision you received and worked on. After a Task edit, use the revision acknowledged by your current turn, not the previous revision or an unacknowledged edit.
+The tool inherits this Attempt's authority. Keep the returned receipt and operation ID. The equivalent CLI commands are `swarm task note`, `swarm task done`, and `swarm task blocked` with `--rev` set to the same revision."#;
 
 fn task_reporting_instructions(role: Option<eliot_core::AttemptRole>) -> &'static str {
     use eliot_core::AttemptRole;
