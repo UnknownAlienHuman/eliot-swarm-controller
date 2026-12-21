@@ -1,0 +1,38 @@
+name: Verify archived idle diagnostic symbols
+on:
+  push:
+    branches: [stage/verify-idle-symbols]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Retrieve the exact diagnostic build and resolve a Rust source line
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh run download 50807294481 --repo UnknownAlienHuman/eliot-swarm-controller --name swarm-666f6627-windows-idle-diagnostics --dir "$env:RUNNER_TEMP\idle-symbols"
+          if ($LASTEXITCODE) { throw 'Cannot retrieve diagnostic artifact' }
+          Set-Location "$env:RUNNER_TEMP\idle-symbols"
+          if ((Get-FileHash swarm.exe).Hash -ne '5F788D764E87782CB721337F2D170573C8CB06001D4282CE9B5CF9FCEF93CC74') { throw 'EXE hash mismatch' }
+          if ((Get-FileHash swarm.pdb).Hash -ne '898D71C30DC05FDE7AF1A37F5CC76E9C1FAC6CC0EA1C91C1FAB1CF896ECA39DF') { throw 'PDB hash mismatch' }
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          $cdb = @((Get-Command cdb.exe -ErrorAction SilentlyContinue).Source; (Join-Path $kits 'Debuggers\x64\cdb.exe'); (Get-ChildItem "$kits\bin\*\x64\cdb.exe" -ErrorAction SilentlyContinue).FullName) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $cdb) { throw 'cdb is not installed on this runner' }
+          $sym = Join-Path (Split-Path $cdb) 'symchk.exe'
+          if (Test-Path $sym) {
+            & $sym /v "$PWD\swarm.exe" /s "$PWD"
+            if ($LASTEXITCODE) { throw 'SymChk rejected the saved PDB' }
+          }
+          $env:_NT_SYMBOL_PATH = "$PWD"
+          Remove-Item Env:_NT_ALT_SYMBOL_PATH -ErrorAction SilentlyContinue
+          $cmd = '.symopt+ 0x400; .lines -e; .reload /f swarm.exe; lmv m swarm; .foreach (swaddr { x /0 swarm!*::main }) { ln ${swaddr}+0x10 }; q'
+          $trace = & $cdb -y "$PWD" -lines -c $cmd "$PWD\swarm.exe" --version | Out-String
+          $code = $LASTEXITCODE
+          Write-Host $trace
+          if ($code -ne 0 -or $trace -notmatch '(?im)pdb symbols.*swarm\.pdb' -or $trace -notmatch '(?im)crates[\\/]eliot[\\/]src[\\/]main\.rs\s*@\s*\d+') { throw 'Matching local PDB did not resolve a Swarm source line' }
