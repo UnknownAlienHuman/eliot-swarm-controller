@@ -17,11 +17,11 @@ pub(super) async fn discover_project(
     store: &crate::rpc_latency::StoreLock,
     workspace: &Path,
     policy: &SecretPolicy,
-) -> Result<ProjectDiscoverResponse> {
+) -> Result<(ProjectDiscoverResponse, bool)> {
     use crate::config::settings;
 
     let Some((checkout, common_dir, linked)) = workspace_identity(workspace).await? else {
-        return Ok(ProjectDiscoverResponse { project: None });
+        return Ok((ProjectDiscoverResponse { project: None }, false));
     };
     let (revision, configured) = settings::project_configs_snapshot(data_root)?;
     let matching = matching_project(configured, &checkout, &common_dir, linked).await?;
@@ -42,11 +42,13 @@ pub(super) async fn discover_project(
             "project settings changed during discovery",
         ));
     }
-    let project = match matching {
-        Some((definition, registered_checkout, registered_common)) => Some(
-            upsert_discovered_project(store, definition, &registered_checkout, &registered_common)
-                .await?,
-        ),
+    let (project, rearmed_cleanup) = match matching {
+        Some((definition, registered_checkout, registered_common)) => {
+            let (project, rearmed) =
+                upsert_discovered_project(store, definition, &registered_checkout, &registered_common)
+                    .await?;
+            (Some(project), rearmed)
+        }
         None => {
             let snapshot = registration_snapshot.ok_or_else(|| {
                 Error::new(
@@ -66,7 +68,7 @@ pub(super) async fn discover_project(
             .await?
         }
     };
-    Ok(ProjectDiscoverResponse { project })
+    Ok((ProjectDiscoverResponse { project }, rearmed_cleanup))
 }
 
 /// Resolve an existing registration for a launch that cannot discover projects.
@@ -188,7 +190,7 @@ async fn register_project(
     expected_revision: Option<&str>,
     policy: &SecretPolicy,
     snapshot: crate::config::settings::SettingsSnapshot,
-) -> Result<Option<ProjectRegistrationView>> {
+) -> Result<(Option<ProjectRegistrationView>, bool)> {
     use crate::config::settings::{self, SettingsAuthor};
     use eliot_core::api::SettingsSection::{Profiles, Projects};
 
@@ -216,7 +218,7 @@ async fn register_project(
         .cloned()
         .collect::<Vec<_>>();
     if profile_names.is_empty() {
-        return Ok(None);
+        return Ok((None, false));
     }
     let mut projects = read
         .sections
@@ -261,7 +263,7 @@ async fn register_project(
         })?;
     upsert_discovered_project(store, definition, checkout, common_dir)
         .await
-        .map(Some)
+        .map(|(project, rearmed)| (Some(project), rearmed))
 }
 
 async fn upsert_discovered_project(
@@ -269,7 +271,7 @@ async fn upsert_discovered_project(
     definition: crate::config::ProjectRegistrationConfig,
     checkout: &str,
     common_dir: &str,
-) -> Result<ProjectRegistrationView> {
+) -> Result<(ProjectRegistrationView, bool)> {
     let configured_checkout = std::fs::canonicalize(&definition.path).map_err(|_| {
         Error::new(
             ErrorCode::Conflict,
