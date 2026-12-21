@@ -40,7 +40,7 @@ jobs:
             "status RPC returned JSON while exact daemon handle is live: $(-not $daemon.HasExited)"
             if ($daemon.HasExited) { throw 'Daemon exited before the ordinary Stop' }
             $stopwatch = [Diagnostics.Stopwatch]::StartNew()
-            $stop = & $exe --data-dir $stand.data_dir --json daemon stop
+            $stop = & $exe --data-dir $stand.data_dir --json daemon stop --drain
             $stopCode = $LASTEXITCODE
             'Raw ordinary daemon.shutdown response:'
             $stop | Write-Output
@@ -53,3 +53,4 @@ jobs:
               Get-Content -LiteralPath $_.FullName -Tail 150 | Select-String -Pattern 'daemon.stopped|daemon.shutdown|daemon.retention|shutdown_'
             }
           }
+
