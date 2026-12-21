@@ -1,6 +1,6 @@
 //! Own the private temporary Store copy and the rollback/admission boundary.
 use crate::platform::data_dir::{
-    DaemonLock, DataDir, MAX_CONFIG_BYTES, create_new_private_file, open_private_log_file,
+    DaemonLock, DataDir, MAX_CONFIG_BYTES, create_new_private_file, ensure_private_root, open_private_log_file,
     read_private_bytes, replace_file, replace_file_atomically, sync_directory,
     validate_private_file,
 };
@@ -2519,13 +2519,80 @@ pub fn lock_update_publication(root: &Path, id: &str) -> Result<File> {
     Ok(file)
 }
 
+/// Preserve the sealed bytes under a private namespace that has no restore
+/// authority. Each verified leaf is published atomically; replay may reuse a
+/// complete prefix from an interrupted copy but never replaces mismatched evidence.
+fn archive_update_evidence(
+    root: &Path,
+    id: &str,
+    backup_hash: &str,
+    config_hash: &str,
+) -> Result<PathBuf> {
+    let source = update_backup_path(root, id)?;
+    let directory = root.join("rollback-evidence");
+    ensure_private_root(&directory)?;
+    eliot_client::data_dir::validate_private_root(&directory)?;
+    let backup = update_backup_path(&directory, id)?;
+    if !existing_store_file(&backup)? {
+        let temporary = directory.join(format!(".copy-{}", ulid::Ulid::generate()));
+        let mut output = create_new_private_file(&temporary)
+            .map_err(|error| io_error("create private rollback evidence", error))?;
+        let copied = (|| {
+            validate_private_file(&source)?;
+            let mut input = File::open(&source)
+                .map_err(|error| io_error("open sealed rollback evidence", error))?;
+            std::io::copy(&mut input, &mut output)
+                .map_err(|error| io_error("copy sealed rollback evidence", error))?;
+            output.sync_all()
+                .map_err(|error| io_error("sync sealed rollback evidence", error))?;
+            drop(output);
+            if hash_file(&temporary, "verify copied rollback evidence")? != backup_hash {
+                return Err(restore_gap("sealed rollback evidence changed during copy"));
+            }
+            require_absent(&backup)?;
+            replace_file(&temporary, &backup)
+        })();
+        if copied.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        copied?;
+    }
+    validate_private_file(&backup)?;
+    if hash_file(&backup, "verify sealed rollback evidence")? != backup_hash {
+        return Err(restore_gap("archived rollback Store differs from the sealed Store"));
+    }
+    for (name, bound) in [
+        (backup_manifest_name(id), MAX_BACKUP_MANIFEST_BYTES),
+        (config_backup_name(id), MAX_CONFIG_BACKUP_BYTES as u64),
+    ] {
+        let raw = read_private_bytes(&root.join(&name), bound as _)?;
+        let destination = directory.join(&name);
+        if existing_store_file(&destination)? {
+            if read_private_bytes(&destination, bound as _)? != raw {
+                return Err(restore_gap("archived rollback manifest differs from sealed evidence"));
+            }
+        } else {
+            replace_file_atomically(&directory, &name, &raw, true)?;
+        }
+    }
+    let manifest = BackupControlManifest::read(&directory.join(backup_manifest_name(id)))?;
+    let (_, archived_config_hash) =
+        ConfigBackup::read_for_store(&directory.join(config_backup_name(id)), backup_hash)?;
+    if manifest.backup_hash != backup_hash || archived_config_hash != config_hash {
+        return Err(restore_gap("archived rollback manifests differ from the verified evidence"));
+    }
+    sync_directory(&directory)?;
+    sync_directory(root)?;
+    Ok(backup)
+}
+
 pub fn restore_update_backup(
     root: &Path,
     id: &str,
     previous: &DaemonInfo,
     previous_release_sha256: &str,
     lock: &DaemonLock,
-) -> Result<()> {
+) -> Result<PathBuf> {
     verify_update_unpublished(root, previous, lock)?;
     if !eliot_core::is_lowercase_hex(previous_release_sha256, 64) {
         return Err(restore_gap("previous release identity cannot be verified"));
@@ -2540,6 +2607,7 @@ pub fn restore_update_backup(
     )?;
     let backup_hash = point.manifest.backup_hash.clone();
     drop(point);
+    let evidence = archive_update_evidence(root, id, &backup_hash, &config_backup_hash)?;
     let intent = StoreReplacement {
         id: id.to_owned(),
         previous: previous.clone(),
@@ -2550,7 +2618,8 @@ pub fn restore_update_backup(
     let bytes = serde_json::to_vec(&intent)
         .map_err(|_| restore_gap("could not encode Store replacement intent"))?;
     replace_file_atomically(root, STORE_REPLACEMENT, &bytes, true)?;
-    finish_store_replacement(root, &intent)
+    finish_store_replacement(root, &intent)?;
+    Ok(evidence)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
