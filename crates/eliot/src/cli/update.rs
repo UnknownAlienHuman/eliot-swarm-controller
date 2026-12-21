@@ -522,6 +522,9 @@ async fn run_update(
         .await);
     }
     let next_release = async {
+        if std::env::var_os("SWARM_STAGE_REFUSE_CANDIDATE").is_some() {
+            return Err(Failure::new(4, "stage: candidate launch refused before publication"));
+        }
         #[cfg(target_os = "linux")]
         if supervised {
             let since = eliot_client::startup::daemon_now_ms();
