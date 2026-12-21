@@ -1,0 +1,24 @@
+name: Windows exact cleanup registration wake
+on:
+  push:
+    branches: [stage/cleanup-registration-park-acyclic-windows]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Checked revision and instrumented parent
+        run: git log -2 --format="%H %T"
+      - name: Targeted registration wake on migrated Store
+        run: cargo test --locked -p eliot-store --lib git_cleanup_registration_ -- --nocapture
+      - name: Registration lookup distinguishes missing and denied
+        if: always()
+        run: cargo test --locked -p eliot-store --lib publication_registration_absence_is_not_missing_policy -- --nocapture
+      - name: Windows CLI checks park and commit wiring
+        if: always()
+        run: cargo check --locked -p eliot --bin swarm
