@@ -205,6 +205,7 @@ pub use task_attempts::{
 };
 pub use task_integration::{
     FinishedTaskPrReadback, IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput,
+    PublicationRemovalRead,
     PreparedIntegrationRebuild, TaskCleanupEffect, TaskCleanupStep, TaskExternalCiProbe,
     TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent,
     TaskPrReceipt, TaskPublicationCandidate, TaskPublicationText, TaskPublicationWork,
