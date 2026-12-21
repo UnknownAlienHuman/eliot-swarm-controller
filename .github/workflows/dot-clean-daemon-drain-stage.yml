@@ -1,0 +1,55 @@
+name: Windows clean daemon drain
+on:
+  push:
+    branches: [stage/clean-windows-daemon-drain]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build exact daemon CLI
+        shell: pwsh
+        run: cargo build --locked -p eliot --bin swarm
+      - name: Fresh stand, ordinary Stop and exact PID exit
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:GIT_AUTHOR_NAME = 'Isolated CI'
+          $env:GIT_AUTHOR_EMAIL = 'ci@example.invalid'
+          $env:GIT_COMMITTER_NAME = $env:GIT_AUTHOR_NAME
+          $env:GIT_COMMITTER_EMAIL = $env:GIT_AUTHOR_EMAIL
+          $exe = (Resolve-Path 'target/debug/swarm.exe').Path
+          & $exe --version
+          $root = Join-Path $env:RUNNER_TEMP ('clean-drain-' + [guid]::NewGuid().ToString('N'))
+          $standRaw = & $exe --json stand up --root $root --binary $exe
+          if ($LASTEXITCODE -ne 0) { throw "stand up failed: $LASTEXITCODE" }
+          $stand = $standRaw | ConvertFrom-Json
+          if ($stand.state -ne 'ready' -or -not $stand.pid -or -not $stand.data_dir) { throw 'Stand has no exact daemon identity' }
+          $daemon = Get-Process -Id $stand.pid -ErrorAction Stop
+          $null = $daemon.Handle
+          "stand PID=$($daemon.Id) started=$($daemon.StartTime.ToUniversalTime().ToString('o'))"
+          try {
+            $status = & $exe --data-dir $stand.data_dir --json status
+            if ($LASTEXITCODE -ne 0 -or -not ($status | ConvertFrom-Json)) { throw 'Live status RPC failed' }
+            "status RPC returned JSON while exact daemon handle is live: $(-not $daemon.HasExited)"
+            if ($daemon.HasExited) { throw 'Daemon exited before the ordinary Stop' }
+            $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+            $stop = & $exe --data-dir $stand.data_dir --json daemon stop
+            $stopCode = $LASTEXITCODE
+            'Raw ordinary daemon.shutdown response:'
+            $stop | Write-Output
+            if ($stopCode -ne 0 -or -not ($stop | ConvertFrom-Json)) { throw "Ordinary Stop failed: $stopCode" }
+            if (-not $daemon.WaitForExit(90000)) { throw 'Exact daemon process handle was still alive 90s after Ordinary Stop RPC' }
+            "exact PID=$($daemon.Id) exited with code=$($daemon.ExitCode) at elapsed=$($stopwatch.Elapsed.TotalSeconds)s"
+            if ($daemon.ExitCode -ne 0) { throw 'Daemon exit was not clean' }
+          } finally {
+            Get-ChildItem -LiteralPath $stand.data_dir -File -Filter '*.log' | ForEach-Object {
+              Get-Content -LiteralPath $_.FullName -Tail 150 | Select-String -Pattern 'daemon.stopped|daemon.shutdown|daemon.retention|shutdown_'
+            }
+          }
