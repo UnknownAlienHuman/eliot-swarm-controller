@@ -920,3 +920,82 @@ impl Router {
         }
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn provider_maintenance_ignores_pending_clocks_until_exact_reset() {
+    use crate::bus::Bus;
+    use crate::rpc_latency::{RpcLatencies, StoreLock};
+    use eliot_store::{ProjectionReaders, Store};
+    use std::sync::Arc;
+
+    crate::register_test_harness_metadata();
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = Scratch(std::env::temp_dir().join(format!(
+        "swarm-provider-clocks-{}", ulid::Ulid::generate()
+    )));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let path = root.0.join("eliot.db");
+    let mut store = Store::open(&path).unwrap();
+    let future = now_ms() + 86_400_000;
+    let scopes: Vec<String> = ["account:future", "account:retained", "account:reset"]
+        .into_iter().map(str::to_owned).collect();
+    store.fixture_provider_hold_clocks(&scopes[0], "outage", None, Some(future)).unwrap();
+    store.fixture_provider_hold_clocks(&scopes[1], "auth", None, None).unwrap();
+    store.fixture_provider_hold_clocks(&scopes[2], "rate_limit", Some(future), None).unwrap();
+    let store = Arc::new(StoreLock::new(store, ProjectionReaders::new(path)));
+    let bus = Bus::new(64);
+    let mut events = bus.subscribe();
+    let (router, _workspaces) = Router::new(
+        root.0.clone(),
+        ulid::Ulid::generate().to_string(),
+        Arc::clone(&store),
+        bus,
+        crate::config::MailConfig::default(),
+        &crate::config::DaemonConfig::default(),
+        None,
+    ).unwrap();
+    let mut progress = router.progress_receiver();
+    let mut launch = router.inner.launch_wake.subscribe();
+    let hold_counts = || RpcLatencies::default().report(&store)
+        .store_writer_holds.into_iter().map(|site| site.hold_us.count).sum::<u64>();
+    let before = hold_counts();
+    for _ in 0..3 {
+        assert!(router.maintain_provider_holds(true).await.unwrap().is_empty());
+    }
+    assert_eq!(hold_counts(), before, "future/reset/NULL holds acquired a writer");
+    assert!(!progress.has_changed().unwrap());
+    assert!(!launch.has_changed().unwrap());
+    assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+
+    // The fixture moves exactly one persisted reset clock across now. Count
+    // only the actual Router maintenance writer, not this fixture mutation.
+    store.admission().await
+        .fixture_provider_hold_clocks(&scopes[2], "rate_limit", Some(2), None).unwrap();
+    let before_due = hold_counts();
+    assert!(router.maintain_provider_holds(true).await.unwrap().is_empty());
+    assert_eq!(hold_counts(), before_due + 1);
+    assert!(progress.has_changed().unwrap());
+    assert!(launch.has_changed().unwrap());
+    progress.borrow_and_update();
+    launch.borrow_and_update();
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.kind, "provider.hold_cleared");
+    assert_eq!(event.data["scope"].as_str(), Some(scopes[2].as_str()));
+    assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+
+    let retained = store.read(|s| s.provider_holds_for_scopes(&scopes)).unwrap();
+    assert_eq!(retained.len(), 2);
+    assert_eq!(retained[&scopes[0]].next_probe_at, Some(future));
+    assert_eq!(retained[&scopes[1]].retry_after, None);
+    assert!(!retained.contains_key(&scopes[2]));
+    assert!(router.maintain_provider_holds(true).await.unwrap().is_empty());
+    assert_eq!(hold_counts(), before_due + 1, "settled reset reacquired writer");
+    assert!(!progress.has_changed().unwrap());
+    assert!(!launch.has_changed().unwrap());
+}
