@@ -35,4 +35,4 @@ jobs:
           $trace = & $cdb -y "$PWD" -lines -c $cmd "$PWD\swarm.exe" --version | Out-String
           $code = $LASTEXITCODE
           Write-Host $trace
-          if ($code -ne 0 -or $trace -notmatch '(?im)pdb symbols.*swarm\.pdb' -or $trace -notmatch '(?im)crates[\\/]eliot[\\/]src[\\/]main\.rs\s*@\s*\d+') { throw 'Matching local PDB did not resolve a Swarm source line' }
+          if ($code -ne 0 -or $trace -notmatch '(?im)pdb symbols.*swarm\.pdb' -or $trace -notmatch '(?im)crates[\\/]eliot[\\/]src[\\/]main\.rs(?:\(\d+\)|\s*@\s*\d+)') { throw 'Matching local PDB did not resolve a Swarm source line' }
