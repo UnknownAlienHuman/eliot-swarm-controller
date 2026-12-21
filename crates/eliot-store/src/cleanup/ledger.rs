@@ -1463,7 +1463,7 @@ impl Store {
                     WHERE agent IS NULL AND json_valid(body) AND id=?1 AND json_extract(body,'$.oid')=?5
                       AND (cleanup_state=?6 OR cleanup_state='removing')
                       AND (?7 IS NULL OR (
-                        kind='remote_branch' AND cleanup_state='retained'
+                        json_extract(body,'$.kind')='remote_branch' AND cleanup_state='retained'
                         AND json_extract(body,'$.remote') IS NULL
                         AND json_extract(body,'$.removal') IS NULL
                         AND json_extract(body,'$.boot') IS NULL
@@ -1508,7 +1508,7 @@ impl Store {
         Ok(db!(tx.execute(
             "UPDATE artifacts INDEXED BY artifacts_git_publication_registration
              SET body=json_remove(json_set(body,'$.due_at',?2),'$.parked','$.parked_project')
-             WHERE agent IS NULL AND json_valid(body) AND kind='remote_branch'
+             WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.kind')='remote_branch'
                AND cleanup_state='retained' AND json_extract(body,'$.parked')='publication_registration'
                AND json_extract(body,'$.parked_project')=?1",
             params![project, now],
