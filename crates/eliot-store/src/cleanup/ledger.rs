@@ -1180,7 +1180,7 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
     workflow.gate.cleanup = "auto".into();
     store.bootstrap_definitions(Some(&workflow), None, false, None).unwrap();
     let (task, attempt) = (id(), id());
-    let workspace = format!("task:{task}");
+    let workspace = format!("task:{attempt}");
     let scope = core::CommandScope {
         task: task.clone(), rev: 1, r#gen: 1, attempt_id: attempt.clone(), op_id: id(),
     };
