@@ -804,6 +804,22 @@ impl Store {
         result.map(|changed| changed == 1)
     }
 
+    /// Earliest instant at which the strictly older-than retention predicate can succeed.
+    pub fn next_background_wake_prune(&self) -> Result<Option<i64>> {
+        let oldest: Option<i64> = self
+            .connection
+            .prepare_cached(
+                "SELECT min(settled_at) FROM background_process_wakes
+                 INDEXED BY background_process_wakes_prune
+                 WHERE state IN ('delivered','expired','stale','cancelled','failed','unknown')
+                   AND settled_at IS NOT NULL",
+            )
+            .map_err(sql_error!())?
+            .query_row([], |row| row.get(0))
+            .map_err(sql_error!())?;
+        Ok(oldest.and_then(|at| at.checked_add(BACKGROUND_WAKE_RETENTION_MS + 1)))
+    }
+
     pub fn background_wake_prune(&mut self, now: i64, limit: usize) -> Result<usize> {
         validate_limit(limit)?;
         let cutoff = now.saturating_sub(BACKGROUND_WAKE_RETENTION_MS);
@@ -812,9 +828,9 @@ impl Store {
             .connection
             .execute(
                 "DELETE FROM background_process_wakes WHERE id IN (
-                     SELECT id FROM background_process_wakes
-                     WHERE state IN ('delivered', 'expired', 'stale', 'cancelled', 'failed', 'unknown')
-                       AND settled_at < ?1
+                     SELECT id FROM background_process_wakes INDEXED BY background_process_wakes_prune
+                     WHERE state IN ('delivered','expired','stale','cancelled','failed','unknown')
+                       AND settled_at IS NOT NULL AND settled_at < ?1
                      ORDER BY settled_at, id LIMIT ?2
                  )",
                 params![cutoff, limit as i64],
