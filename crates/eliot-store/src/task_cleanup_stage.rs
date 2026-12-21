@@ -79,6 +79,7 @@ pub fn task_cleanup_stage_snapshot() -> serde_json::Value {
     let labels: std::collections::BTreeMap<_, _> = LABELS.into_iter().zip(counts).collect();
     serde_json::json!({
         "pid": std::process::id(), "mono_us": CLOCK.elapsed().as_micros() as u64, "stages": labels,
+        "reader_families": crate::reader_family_stage::snapshot(),
     })
 }
 
