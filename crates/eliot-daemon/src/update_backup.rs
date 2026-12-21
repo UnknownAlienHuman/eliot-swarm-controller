@@ -2807,7 +2807,7 @@ pub fn discard_update_backup(root: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// A sealed update Store backup (plus sidecars and manifest) removed as stale.
+/// An orphaned update Store WAL/SHM pair or leaf removed as stale.
 pub(crate) struct StaleBackupDiscard {
     pub id: String,
     pub bytes: u64,
@@ -2820,16 +2820,9 @@ pub(crate) struct StaleBackupSweep {
     pub failed: Vec<(String, String)>,
 }
 
-/// Remove sealed update Store backups no pending restore can consume.
-///
-/// Only candidates older than a day are removed. Ids named by the pending
-/// direct conversion, store-replacement intent, runtime-restore marker, or any retained
-/// update-health decision (a held or retained rollback replays from those
-/// records) are always kept (`discard_update_backup` refuses pending ones as
-/// well). Orphaned manifests and config snapshots without a surviving `.tmp`
-/// are reclaimed the same way. Orphan WAL/SHM files are considered separately:
-/// sidecar age never authorizes deleting backup or rollback evidence. Call after
-/// `resume_store_replacement` so a pending restore consumes its backup first.
+/// Remove only old, unreferenced update Store WAL/SHM files.
+/// Age is not permission to discard sealed Store or rollback evidence.
+/// Call after `resume_store_replacement` so pending restore runs first.
 pub(crate) fn discard_stale_update_backups<G>(
     root: &Path,
     mut try_sidecar_guard: impl FnMut(&str) -> Result<G>,
@@ -2844,7 +2837,7 @@ pub(crate) fn discard_stale_update_backups<G>(
     };
     let candidate_attempt = read_update_candidate_attempt(root)?.map(|marker| marker.attempt_id);
     let health_retained = health_retained_backup_ids(root)?;
-    let mut candidates = BTreeMap::new();
+    let mut candidates = BTreeSet::new();
     let entries = fs::read_dir(root)
         .map_err(|error| io_error("list data root for stale update backups", error))?;
     for entry in entries {
@@ -2856,15 +2849,11 @@ pub(crate) fn discard_stale_update_backups<G>(
         let Some(name) = name.to_str() else {
             continue;
         };
-        let bundle = update_backup_id(name)
-            .or_else(|| update_backup_manifest_id(name))
-            .or_else(|| config_backup_id(name));
-        let Some(id) = bundle.or_else(|| {
-            update_backup_id(
-                name.strip_suffix("-wal")
-                    .or_else(|| name.strip_suffix("-shm"))?,
-            )
-        }) else {
+        let Some(id) = name
+            .strip_suffix("-wal")
+            .or_else(|| name.strip_suffix("-shm"))
+            .and_then(update_backup_id)
+        else {
             continue;
         };
         // Unknown names are never touched; only canonical update ids qualify.
@@ -2884,15 +2873,14 @@ pub(crate) fn discard_stale_update_backups<G>(
             .ok()
             .is_some_and(stale_update_backup_file);
         if stale {
-            let has_bundle = candidates.entry(id.to_owned()).or_insert(false);
-            *has_bundle |= bundle.is_some();
+            candidates.insert(id.to_owned());
         }
     }
     let mut sweep = StaleBackupSweep {
         discarded: Vec::new(),
         failed: Vec::new(),
     };
-    for (id, has_bundle) in candidates {
+    for id in candidates {
         // The daemon lock keeps conversion/replacement/restore/candidate
         // markers stable. The existing operator transition lock serializes
         // this final check and unlink with update health publication.
@@ -2906,15 +2894,11 @@ pub(crate) fn discard_stale_update_backups<G>(
         // Direct Owner restart RPCs need not hold the operator lock.
         // For one orphan ID, take their read-side fence without waiting, in
         // operator-lock order. Recheck all references under both guards.
-        let _sidecar_guard = if has_bundle {
-            None
-        } else {
-            match try_sidecar_guard(&id) {
-                Ok(guard) => Some(guard),
-                Err(error) => {
-                    sweep.failed.push((id, error.to_string()));
-                    continue;
-                }
+        let _sidecar_guard = match try_sidecar_guard(&id) {
+            Ok(guard) => guard,
+            Err(error) => {
+                sweep.failed.push((id, error.to_string()));
+                continue;
             }
         };
         match stale_backup_is_referenced(root, &id) {
@@ -2930,13 +2914,7 @@ pub(crate) fn discard_stale_update_backups<G>(
                 continue;
             }
         }
-        let discarded = if has_bundle {
-            let bytes = update_backup_bytes(root, &id);
-            discard_update_backup(root, &id).map(|()| Some(bytes))
-        } else {
-            discard_orphan_update_sidecars(root, &id)
-        };
-        match discarded {
+        match discard_orphan_update_sidecars(root, &id) {
             Ok(Some(bytes)) => sweep.discarded.push(StaleBackupDiscard { id, bytes }),
             Ok(None) => {}
             Err(error) => sweep.failed.push((id, error.to_string())),
@@ -3019,25 +2997,6 @@ fn stale_backup_is_referenced(root: &Path, id: &str) -> Result<bool> {
         return Ok(true);
     }
     Ok(health_retained_backup_ids(root)?.contains(id))
-}
-
-fn update_backup_bytes(root: &Path, id: &str) -> u64 {
-    let mut bytes = 0;
-    if let Ok(path) = update_backup_path(root, id) {
-        for suffix in ["-wal", "-shm", "-journal", ""] {
-            let mut file = path.as_os_str().to_os_string();
-            file.push(suffix);
-            bytes += fs::symlink_metadata(&file)
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
-        }
-    }
-    for name in [backup_manifest_name(id), config_backup_name(id)] {
-        bytes += fs::symlink_metadata(root.join(name))
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
-    }
-    bytes
 }
 
 /// Backup ids still referenced by retained update-health decisions. A held or
@@ -3132,6 +3091,8 @@ mod backup_config_tests {
         let with_main = "0000000000000000000000000D";
         let linked = "0000000000000000000000000E";
         let late_ref = "0000000000000000000000000H";
+        let sealed = "0000000000000000000000000K";
+        let manifest_only = "0000000000000000000000000M";
         let wal = write_sidecar(orphan, "wal", old);
         let shm = write_sidecar(orphan, "shm", old);
         let retained = write_sidecar(failed, "wal", old);
@@ -3141,6 +3102,19 @@ mod backup_config_tests {
         let sidecar = write_sidecar(with_main, "wal", old);
         let main = update_backup_path(data.path(), with_main).unwrap();
         let link = write_sidecar(linked, "wal", old);
+        let mut evidence = Vec::new();
+        for path in [
+            update_backup_path(data.path(), sealed).unwrap(),
+            data.path().join(backup_manifest_name(sealed)),
+            data.path().join(config_backup_name(sealed)),
+            data.path().join(backup_manifest_name(manifest_only)),
+        ] {
+            let mut file = create_new_private_file(&path).unwrap();
+            file.write_all(b"retained evidence").unwrap();
+            file.set_modified(old).unwrap();
+            evidence.push(path);
+        }
+        let sealed_sidecar = write_sidecar(sealed, "wal", old);
         let other = data.path().join("unrelated-file");
         fs::hard_link(&link, &other).unwrap();
         let retain_failed = |restart: &str, id: &str| {
@@ -3182,6 +3156,7 @@ mod backup_config_tests {
         for path in [
             retained,
             late_retained,
+            sealed_sidecar,
             recent,
             unknown,
             sidecar,
@@ -3191,6 +3166,9 @@ mod backup_config_tests {
             assert_eq!(fs::read(path).unwrap(), b"sidecar");
         }
         assert_eq!(fs::read(main).unwrap(), b"restored main");
+        for path in evidence {
+            assert_eq!(fs::read(path).unwrap(), b"retained evidence");
+        }
         let repeat = discard_stale_update_backups(data.path(), |_| Ok(())).unwrap();
         assert!(repeat.discarded.is_empty());
     }
