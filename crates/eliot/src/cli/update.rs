@@ -1952,13 +1952,8 @@ async fn rollback(
             Some(error.message),
         ),
     };
-    let cleanup = if pid.is_some() {
-        discard_update_backup(path, backup.id)
-            .err()
-            .map(|error| error.to_string())
-    } else {
-        None
-    };
+    // A recovered previous process is not a successful update. Preserve the
+    // sealed Store and its manifests with the rollback decision.
     let (interruptions, _) = if pid.is_some() {
         Box::pin(resume_interrupted(
             path,
@@ -1975,7 +1970,7 @@ async fn rollback(
         "sha256": previous.sha256, "agents_before": agents_at_update.before,
         "deadline_policy": agents_at_update.mode, "interrupted_agents": interruptions,
         "startup_health": agents_at_update.health,
-        "store_restored": store_restored, "backup": backup.retained(), "backup_cleanup_error": cleanup,
+        "store_restored": store_restored, "backup": backup.retained(), "backup_cleanup_error": Value::Null,
         "candidate_pid": retained_candidate.filter(|_| pid.is_none()),
         "candidate_state": candidate_state, "candidate_admission": candidate_admission,
         "health_decision_error": pending["health_decision_error"],
