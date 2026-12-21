@@ -1507,7 +1507,7 @@ fn retain_cleanup_admission_tx(tx: &Connection, values: impl rusqlite::Params) -
 fn publication_removal_on(
     conn: &Connection,
     row: &GitResource,
-) -> Result<(CommandScope, FrozenGitFetch, Option<ProjectGitHubCliView>)> {
+) -> Result<PublicationRemovalRead> {
     let task = row
         .task
         .as_deref()
@@ -1552,7 +1552,9 @@ fn publication_removal_on(
     let scope: CommandScope = decode_step(&raw.0)?;
     scope.validate()?;
     let transport: FrozenGitFetch = decode_step(&raw.1)?;
-    let publication = verify_publication_target(conn, &raw.2, &transport)?;
+    let Some(publication) = publication_target_if_registered(conn, &raw.2, &transport)? else {
+        return Ok(PublicationRemovalRead::RegistrationMissing { project: raw.2 });
+    };
     if scope.task != task
         || (row.reference
             != format!(
@@ -1572,7 +1574,23 @@ fn publication_removal_on(
         ),
         _ => return Err(stale("Publication mode changed")),
     };
-    Ok((scope, transport, github))
+    Ok(PublicationRemovalRead::Ready(scope, transport, github))
+}
+
+/// Committed publication cleanup evidence before starting Git. The missing
+/// registration case carries the exact Task project key, not a repository path.
+pub enum PublicationRemovalRead {
+    Ready(CommandScope, FrozenGitFetch, Option<ProjectGitHubCliView>),
+    RegistrationMissing { project: String },
+}
+
+impl PublicationRemovalRead {
+    fn require_ready(self) -> Result<(CommandScope, FrozenGitFetch, Option<ProjectGitHubCliView>)> {
+        match self {
+            Self::Ready(scope, transport, github) => Ok((scope, transport, github)),
+            Self::RegistrationMissing { .. } => Err(publication_registration_unavailable()),
+        }
+    }
 }
 
 /// Frozen proof target for observing a finished Task's retained PR, not a
@@ -1726,7 +1744,7 @@ impl Store {
         }
         self.task_write(|tx| {
             if row.task.is_some() && matches!(row.kind.as_str(), "remote_branch" | "pull_request") {
-                publication_removal_on(tx, row)?;
+                publication_removal_on(tx, row)?.require_ready()?;
             }
             Self::begin_git_removal_tx(tx, row, op, boot)
         })
@@ -1736,6 +1754,10 @@ impl Store {
         &self,
         row: &GitResource,
     ) -> Result<(CommandScope, FrozenGitFetch, Option<ProjectGitHubCliView>)> {
+        self.publication_removal_read(row)?.require_ready()
+    }
+
+    pub fn publication_removal_read(&self, row: &GitResource) -> Result<PublicationRemovalRead> {
         self.ensure_committed_reads()?;
         publication_removal_on(&self.connection, row)
     }
