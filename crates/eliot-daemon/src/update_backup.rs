@@ -3262,7 +3262,9 @@ mod backup_config_tests {
         let root = data.path();
         let sealed = b"exact sealed test bytes";
         let source = update_backup_path(root, &id).unwrap();
-        replace_file_atomically(root, source.file_name().unwrap().to_str().unwrap(), sealed, true)
+        create_new_private_file(&source)
+            .unwrap()
+            .write_all(sealed)
             .unwrap();
         let backup_hash = hash_file(&source, "fingerprint test file").unwrap();
         let mut manifest = BackupControlManifest {
@@ -3286,9 +3288,10 @@ mod backup_config_tests {
         let directory = root.join("rollback-evidence");
         ensure_private_root(&directory).unwrap();
         let archived = update_backup_path(&directory, &id).unwrap();
-        replace_file_atomically(
-            &directory, archived.file_name().unwrap().to_str().unwrap(), sealed, true,
-        ).unwrap();
+        create_new_private_file(&archived)
+            .unwrap()
+            .write_all(sealed)
+            .unwrap();
         assert_eq!(archive_update_evidence(root, &id, &manifest, &config_hash).unwrap(), archived);
         assert_eq!(archive_update_evidence(root, &id, &manifest, &config_hash).unwrap(), archived);
         assert_eq!(fs::read(directory.join(&manifest_name)).unwrap(), raw);
