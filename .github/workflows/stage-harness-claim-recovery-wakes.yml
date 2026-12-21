@@ -1,0 +1,56 @@
+name: Windows harness claim recovery wake proof
+on:
+  push:
+    branches: [stage/harness-claim-recovery-wakes]
+permissions:
+  contents: read
+jobs:
+  idle-recovery:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact release and two idle tick boundaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = 'b7528ca0269e65e84f609fb792502a706344d234'
+          if ((git rev-parse HEAD^) -ne $source -or (git diff-tree --no-commit-id --name-only -r HEAD) -ne '.github/workflows/stage-harness-claim-recovery-wakes.yml') { throw 'Stage source mismatch' }
+          git checkout --detach $source
+          if ($LASTEXITCODE -or (git status --porcelain)) { throw 'Checkout failed' }
+          git show -s --format='%H %T'
+          cargo build --locked --release -p eliot --bin swarm
+          if ($LASTEXITCODE) { throw 'Release build failed' }
+          $exe = (Get-Item target/release/swarm.exe).FullName
+          $version = & $exe --version
+          if ($LASTEXITCODE -or $version -notmatch '\+gb7528ca0\b' -or $version -match 'dirty') { throw "Unexpected binary: $version" }
+          $root = Join-Path $env:RUNNER_TEMP ('harness-idle-' + [guid]::NewGuid())
+          $raw = & $exe --json stand up --root $root --binary $exe
+          if ($LASTEXITCODE) { throw 'Empty stand startup failed' }
+          $stand = $raw | ConvertFrom-Json
+          if ($stand.state -ne 'ready' -or -not $stand.pid) { throw 'Incorrect stand identity' }
+          $process = Get-Process -Id $stand.pid
+          $null = $process.Handle
+          function ReadRecovery {
+            $raw = & $exe --data-dir $stand.data_dir --json status
+            if ($LASTEXITCODE -or $process.HasExited) { throw 'Status failed' }
+            $r = ($raw | ConvertFrom-Json).rpc_latency
+            if ($null -eq $r -or $null -eq $r.store_writer_holds) { throw 'Writer counters missing' }
+            $rows = @($r.store_writer_holds | Where-Object { $_.site -match 'router[\\/]harness_check\.rs:\d+:\d+$' -and $_.method -eq 'background' })
+            if ($rows.Count -ne 1) { throw "Expected precisely one harness background site on clean no-profile stand, got $($rows.Count)" }
+            $rows[0]
+          }
+          try {
+            Start-Sleep -Seconds 5
+            $before = ReadRecovery
+            Start-Sleep -Seconds 130
+            $after = ReadRecovery
+            [ordered]@{ source=$source; pid=$process.Id; version=$version; before=$before; after=$after } | ConvertTo-Json -Depth 5 -Compress
+            if ($before.hold_us.count -ne 1 -or $after.hold_us.count -ne 1 -or $before.site -ne $after.site) { throw 'Expected one boot recovery and no idle tick acquisition' }
+          } finally {
+            $raw = & $exe --data-dir $stand.data_dir --json daemon stop --drain
+            if ($LASTEXITCODE -or ($raw | ConvertFrom-Json).state -ne 'applied' -or -not $process.WaitForExit(15000) -or $process.ExitCode -ne 0) { throw 'Stand did not drain cleanly' }
+          }
