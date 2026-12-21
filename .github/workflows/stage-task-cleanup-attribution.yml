@@ -1,0 +1,65 @@
+name: Windows pooled Store reader attribution
+on:
+  push:
+    branches: [stage/safe-pooled-reader-fixture-windows]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build exact daemon CLI and test stage counter shape
+        shell: pwsh
+        run: |
+          git log -2 --format="%H %T"
+          cargo test --locked -p eliot-store --lib task_cleanup_stage_snapshot_counts_cached_sql_and_fixed_markers -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p eliot-store --lib reader_family_stage_records_new_and_reused_leases_separately -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked -p eliot --bin swarm
+      - name: Real status probe emits fixed stage snapshot and daemon drains
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:GIT_AUTHOR_NAME = 'Isolated CI'
+          $env:GIT_AUTHOR_EMAIL = 'ci@example.invalid'
+          $env:GIT_COMMITTER_NAME = $env:GIT_AUTHOR_NAME
+          $env:GIT_COMMITTER_EMAIL = $env:GIT_AUTHOR_EMAIL
+          $exe = (Resolve-Path 'target/debug/swarm.exe').Path
+          $root = Join-Path $env:RUNNER_TEMP ('cleanup-attribution-' + [guid]::NewGuid().ToString('N'))
+          $raw = & $exe --json stand up --root $root --binary $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Stand did not start' }
+          $stand = $raw | ConvertFrom-Json
+          if ($stand.state -ne 'ready' -or -not $stand.pid -or -not $stand.data_dir) { throw 'Stand has no exact process' }
+          $process = Get-Process -Id $stand.pid -ErrorAction Stop
+          $null = $process.Handle
+          try {
+            $status = & $exe --data-dir $stand.data_dir --json status
+            if ($LASTEXITCODE -ne 0 -or -not ($status | ConvertFrom-Json) -or $process.HasExited) { throw 'Status probe failed' }
+            $status = & $exe --data-dir $stand.data_dir --json status
+            if ($LASTEXITCODE -ne 0 -or -not ($status | ConvertFrom-Json)) { throw 'Second status probe failed' }
+            $log = Join-Path (Join-Path $stand.data_dir 'logs') 'daemon.log'
+            if (-not (Test-Path -LiteralPath $log -PathType Leaf)) { throw 'Private daemon log not found' }
+            $snapshots = @(Get-Content -LiteralPath $log |
+              Where-Object { $_ -match '"code":"daemon.task_cleanup_stage_snapshot"' })
+            if (-not $snapshots.Count) { throw 'Task cleanup stage snapshot not logged' }
+            $snapshot = ($snapshots | Select-Object -Last 1) | ConvertFrom-Json
+            if ($snapshot.detail.pid -ne $process.Id -or
+                $snapshot.detail.stages.PSObject.Properties.Name.Count -ne 15 -or
+                $snapshot.detail.reader_families.PSObject.Properties.Name.Count -ne 4 -or
+                $snapshot.detail.reader_families.other.calls -lt 1 -or
+                ($snapshot.detail.reader_families.other.new + $snapshot.detail.reader_families.other.reused) -lt 1 -or
+                $null -eq $snapshot.detail.stages.git_refs_entered.calls -or
+                $null -eq $snapshot.detail.stages.plan_due_sql.vm_steps) {
+              throw 'Snapshot identity or exact fixed shape did not match'
+            }
+            $snapshots | Write-Output
+          } finally {
+            $rawStop = & $exe --data-dir $stand.data_dir --json daemon stop --drain
+            if ($LASTEXITCODE -ne 0 -or ($rawStop | ConvertFrom-Json).state -ne 'applied' -or -not $process.WaitForExit(15000) -or $process.ExitCode -ne 0) { throw 'Daemon did not drain normally' }
+          }
