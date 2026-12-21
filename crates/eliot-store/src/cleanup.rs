@@ -7,6 +7,7 @@ mod apply;
 mod custody;
 mod inventory;
 mod ledger;
+pub use ledger::stage_git_query_snapshot;
 mod native;
 mod reconciliation;
 mod replay;
