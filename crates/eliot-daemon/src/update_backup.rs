@@ -1,6 +1,6 @@
 //! Own the private temporary Store copy and the rollback/admission boundary.
 use crate::platform::data_dir::{
-    DaemonLock, DataDir, MAX_CONFIG_BYTES, create_new_private_file, open_private_log_file,
+    DaemonLock, DataDir, MAX_CONFIG_BYTES, create_new_private_file, ensure_private_root, open_private_log_file,
     read_private_bytes, replace_file, replace_file_atomically, sync_directory,
     validate_private_file,
 };
@@ -2519,13 +2519,91 @@ pub fn lock_update_publication(root: &Path, id: &str) -> Result<File> {
     Ok(file)
 }
 
+/// Preserve the sealed bytes under a private namespace that has no restore
+/// authority. Each verified leaf is published atomically; replay may reuse a
+/// complete prefix from an interrupted copy but never replaces mismatched evidence.
+fn archive_update_evidence(
+    root: &Path,
+    id: &str,
+    manifest: &BackupControlManifest,
+    config_hash: &str,
+) -> Result<PathBuf> {
+    let backup_hash = manifest.backup_hash.as_str();
+    let source = update_backup_path(root, id)?;
+    let manifest_name = backup_manifest_name(id);
+    let config_name = config_backup_name(id);
+    let manifest_bound = MAX_BACKUP_MANIFEST_BYTES as usize;
+    let manifest_raw = read_private_bytes(&root.join(&manifest_name), manifest_bound)?;
+    let observed: BackupControlManifest = serde_json::from_slice(&manifest_raw)
+        .map_err(|_| restore_gap("invalid rollback evidence manifest"))?;
+    let config_raw = read_private_bytes(&root.join(&config_name), MAX_CONFIG_BACKUP_BYTES)?;
+    let (_, observed_config_hash) = ConfigBackup::decode(&config_raw, backup_hash)?;
+    if &observed != manifest || observed_config_hash != config_hash {
+        return Err(restore_gap("sealed rollback manifests changed before archival"));
+    }
+    let directory = root.join("rollback-evidence");
+    ensure_private_root(&directory)?;
+    eliot_client::data_dir::validate_private_root(&directory)?;
+    let backup = update_backup_path(&directory, id)?;
+    if !existing_store_file(&backup)? {
+        let temporary = directory.join(format!(".copy-{}", ulid::Ulid::generate()));
+        let mut output = create_new_private_file(&temporary)
+            .map_err(|error| io_error("create private rollback evidence", error))?;
+        let copied = (|| {
+            validate_private_file(&source)?;
+            let mut input = File::open(&source)
+                .map_err(|error| io_error("open sealed rollback evidence", error))?;
+            std::io::copy(&mut input, &mut output)
+                .map_err(|error| io_error("copy sealed rollback evidence", error))?;
+            output.sync_all()
+                .map_err(|error| io_error("sync sealed rollback evidence", error))?;
+            drop(output);
+            if hash_file(&temporary, "verify copied rollback evidence")? != backup_hash {
+                return Err(restore_gap("sealed rollback evidence changed during copy"));
+            }
+            require_absent(&backup)?;
+            replace_file(&temporary, &backup)
+        })();
+        if copied.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        copied?;
+    }
+    validate_private_file(&backup)?;
+    if hash_file(&backup, "verify sealed rollback evidence")? != backup_hash {
+        return Err(restore_gap("archived rollback Store differs from the sealed Store"));
+    }
+    for (name, raw, bound) in [
+        (&manifest_name, manifest_raw, manifest_bound),
+        (&config_name, config_raw, MAX_CONFIG_BACKUP_BYTES),
+    ] {
+        let destination = directory.join(name);
+        if existing_store_file(&destination)? {
+            if read_private_bytes(&destination, bound)? != raw {
+                return Err(restore_gap("archived rollback manifest differs from sealed evidence"));
+            }
+        } else {
+            replace_file_atomically(&directory, name, &raw, true)?;
+        }
+    }
+    let archived = BackupControlManifest::read(&directory.join(manifest_name))?;
+    let (_, archived_config_hash) =
+        ConfigBackup::read_for_store(&directory.join(config_name), backup_hash)?;
+    if &archived != manifest || archived_config_hash != config_hash {
+        return Err(restore_gap("archived rollback manifests differ from the verified evidence"));
+    }
+    sync_directory(&directory)?;
+    sync_directory(root)?;
+    Ok(backup)
+}
+
 pub fn restore_update_backup(
     root: &Path,
     id: &str,
     previous: &DaemonInfo,
     previous_release_sha256: &str,
     lock: &DaemonLock,
-) -> Result<()> {
+) -> Result<PathBuf> {
     verify_update_unpublished(root, previous, lock)?;
     if !eliot_core::is_lowercase_hex(previous_release_sha256, 64) {
         return Err(restore_gap("previous release identity cannot be verified"));
@@ -2538,8 +2616,10 @@ pub fn restore_update_backup(
         &root.join(config_backup_name(id)),
         &point.manifest.backup_hash,
     )?;
-    let backup_hash = point.manifest.backup_hash.clone();
-    drop(point);
+    let manifest = point.manifest;
+    drop(point.store);
+    let evidence = archive_update_evidence(root, id, &manifest, &config_backup_hash)?;
+    let backup_hash = manifest.backup_hash;
     let intent = StoreReplacement {
         id: id.to_owned(),
         previous: previous.clone(),
@@ -2550,7 +2630,8 @@ pub fn restore_update_backup(
     let bytes = serde_json::to_vec(&intent)
         .map_err(|_| restore_gap("could not encode Store replacement intent"))?;
     replace_file_atomically(root, STORE_REPLACEMENT, &bytes, true)?;
-    finish_store_replacement(root, &intent)
+    finish_store_replacement(root, &intent)?;
+    Ok(evidence)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3171,6 +3252,58 @@ mod backup_config_tests {
         }
         let repeat = discard_stale_update_backups(data.path(), |_| Ok(())).unwrap();
         assert!(repeat.discarded.is_empty());
+    }
+
+    #[test]
+    fn archive_update_evidence_replays_partial_and_rejects_conflicting_manifests() {
+        let id = ulid::Ulid::generate().to_string();
+        let root = std::env::temp_dir().join(format!("swarm-evidence-{id}"));
+        let data = DataDir::open(&root).unwrap();
+        let root = data.path();
+        let sealed = b"exact sealed test bytes";
+        let source = update_backup_path(root, &id).unwrap();
+        create_new_private_file(&source)
+            .unwrap()
+            .write_all(sealed)
+            .unwrap();
+        let backup_hash = hash_file(&source, "fingerprint test file").unwrap();
+        let mut manifest = BackupControlManifest {
+            version: BACKUP_MANIFEST_VERSION,
+            backup_hash,
+            event_high_water: 5,
+            control_seq: 4,
+            control_hash: "control-boundary".into(),
+            runtime_sources: Some(Vec::new()),
+        };
+        let manifest_name = backup_manifest_name(&id);
+        let raw = serde_json::to_vec(&manifest).unwrap();
+        replace_file_atomically(root, &manifest_name, &raw, true).unwrap();
+        write_config_backup(root, &id, &manifest.backup_hash).unwrap();
+        let (_, config_hash) = ConfigBackup::read_for_store(
+            &root.join(config_backup_name(&id)), &manifest.backup_hash,
+        ).unwrap();
+
+        // A matching DB leaf alone is a recoverable prefix, not a published
+        // return value. Conflict in a later leaf must never replace evidence.
+        let directory = root.join("rollback-evidence");
+        ensure_private_root(&directory).unwrap();
+        let archived = update_backup_path(&directory, &id).unwrap();
+        create_new_private_file(&archived)
+            .unwrap()
+            .write_all(sealed)
+            .unwrap();
+        assert_eq!(archive_update_evidence(root, &id, &manifest, &config_hash).unwrap(), archived);
+        assert_eq!(archive_update_evidence(root, &id, &manifest, &config_hash).unwrap(), archived);
+        assert_eq!(fs::read(directory.join(&manifest_name)).unwrap(), raw);
+
+        manifest.control_seq += 1;
+        let changed = serde_json::to_vec(&manifest).unwrap();
+        replace_file_atomically(root, &manifest_name, &changed, true).unwrap();
+        assert!(archive_update_evidence(root, &id, &manifest, &config_hash).is_err());
+        assert_eq!(fs::read(directory.join(&manifest_name)).unwrap(), raw);
+        assert_eq!(fs::read(&source).unwrap(), sealed);
+        assert!(!root.join(STORE_REPLACEMENT).exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -66,6 +66,7 @@ fn print_update_value(value: &Value, json_output: bool) {
             ("version", "Release"),
             ("binary", "Binary"),
             ("sha256", "Binary SHA-256"),
+            ("rollback_evidence", "Archived rollback evidence"),
             ("backup_cleanup_error", "Backup cleanup error"),
             ("error", "Error"),
             ("update_error", "Update error"),
@@ -1804,6 +1805,7 @@ async fn rollback(
     json_output: bool,
 ) -> u8 {
     let mut store_restored = false;
+    let mut rollback_evidence = None;
     let published = match store {
         RollbackStore::Published(candidate) => Some(candidate),
         _ => None,
@@ -1894,13 +1896,13 @@ async fn rollback(
                 }
             })?;
             if restore_needed {
-                restore_update_backup(
-                    path, backup.id, previous.daemon, previous.sha256,
-                    &offline,
+                let evidence = restore_update_backup(
+                    path, backup.id, previous.daemon, previous.sha256, &offline,
                 )
-                    .map_err(|error| {
-                        Failure::for_read(error.with_where("update.rollback.store_replacement"))
-                    })?;
+                .map_err(|error| {
+                    Failure::for_read(error.with_where("update.rollback.store_replacement"))
+                })?;
+                rollback_evidence = Some(eliot_core::display_path(&evidence.to_string_lossy()));
                 store_restored = true;
             }
         } else if matches!(store, RollbackStore::Current) {
@@ -1976,6 +1978,7 @@ async fn rollback(
         "deadline_policy": agents_at_update.mode, "interrupted_agents": interruptions,
         "startup_health": agents_at_update.health,
         "store_restored": store_restored, "backup": backup.retained(), "backup_cleanup_error": cleanup,
+        "rollback_evidence": rollback_evidence,
         "candidate_pid": retained_candidate.filter(|_| pid.is_none()),
         "candidate_state": candidate_state, "candidate_admission": candidate_admission,
         "health_decision_error": pending["health_decision_error"],
