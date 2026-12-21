@@ -1,0 +1,40 @@
+name: Windows release symbols
+on:
+  push:
+    branches: [stage/release-symbols]
+permissions:
+  contents: read
+jobs:
+  exact-release:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select and verify exact source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $workflow = '${{ github.sha }}'
+          $source = 'c0b50408d0b5cd7b7bf7493accf101dc8df66408'
+          if ((git rev-parse "$workflow^") -ne $source) { throw 'Unexpected source parent' }
+          if ((git diff-tree --no-commit-id --name-only -r $workflow) -ne '.github/workflows/stage-release-symbols.yml') { throw 'Stage modifies product' }
+          git checkout --detach $source
+          if ($LASTEXITCODE -or (git rev-parse HEAD) -ne $source -or (git status --porcelain)) { throw 'Checkout not exact and clean' }
+          git show -s --format='%H %T'
+      - name: Build without profile override and verify Windows binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path Env:CARGO_PROFILE_RELEASE_DEBUG) { throw 'Unexpected debug override' }
+          cargo build --release --locked -p eliot --bin swarm
+          if ($LASTEXITCODE) { throw 'Release build failed' }
+          $exe = Get-Item target/release/swarm.exe
+          $pdb = Get-Item target/release/swarm.pdb
+          if ($exe.Length -le 0 -or $pdb.Length -le 0) { throw 'Missing symbols' }
+          $version = & $exe.FullName --version
+          if ($LASTEXITCODE -or $version -notmatch '\+gc0b50408\b' -or $version -match 'dirty') { throw "Wrong executable: $version" }
+          Write-Host $version
+          Get-FileHash -Algorithm SHA256 $exe.FullName, $pdb.FullName | Format-List
