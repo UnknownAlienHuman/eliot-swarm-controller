@@ -139,29 +139,26 @@ impl ProjectionReaders {
     pub fn read_classified<T>(
         &self, family: ReaderFamily, project: impl FnOnce(&Store) -> Result<T>,
     ) -> Result<T> {
-        use crate::reader_family_stage::{pager, record};
+        use crate::reader_family_stage::record;
         let started = std::time::Instant::now();
         let mut reused = None;
-        let mut counters = None;
         let result = (|| {
-            let (mut snapshot, from_pool, before) = self.snapshot_measured(true)?;
+            let (mut snapshot, from_pool) = self.snapshot_with_reuse()?;
             reused = Some(from_pool);
             let result = project(&snapshot);
-            counters = before.zip(pager(&snapshot.connection));
             snapshot.release()?;
             result
         })();
-        record(family, started.elapsed().as_micros() as u64, reused, result.is_err(), counters);
+        record(family, started.elapsed().as_micros() as u64, reused, result.is_err());
         result
     }
 
     pub fn snapshot(&self) -> Result<Projection<'_>> {
-        self.snapshot_measured(false).map(|(projection, _, _)| projection)
+        self.snapshot_with_reuse().map(|(projection, _)| projection)
     }
 
-    fn snapshot_measured(&self, measure: bool) -> Result<(Projection<'_>, bool, Option<(u64, u64)>)> {
+    fn snapshot_with_reuse(&self) -> Result<(Projection<'_>, bool)> {
         let (reader, reused) = self.checkout()?;
-        let pager = measure.then(|| crate::reader_family_stage::pager(&reader.connection)).flatten();
         // Pin before checking an external Grant. BEGIN DEFERRED alone does
         // not establish the database version the projection will observe.
         reader
@@ -177,28 +174,25 @@ impl ProjectionReaders {
             pool: self,
             reader: Some(reader),
             _local: std::marker::PhantomData,
-        }, reused, pager))
+        }, reused))
     }
 
     /// Only for projections that open their own read transaction. Never
     /// return a connection with a pending transaction to the idle pool.
     #[track_caller]
     pub fn with_reader<T>(&self, project: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
-        use crate::reader_family_stage::{pager, record};
+        use crate::reader_family_stage::record;
         let family = ReaderFamily::for_callsite(std::panic::Location::caller().file());
         let started = std::time::Instant::now();
         let mut reused = None;
-        let mut counters = None;
         let result = (|| {
             let (reader, from_pool) = self.checkout()?;
             reused = Some(from_pool);
-            let before = pager(&reader.connection);
             let result = project(&reader);
-            counters = before.zip(pager(&reader.connection));
             self.recycle(reader);
             result
         })();
-        record(family, started.elapsed().as_micros() as u64, reused, result.is_err(), counters);
+        record(family, started.elapsed().as_micros() as u64, reused, result.is_err());
         result
     }
 
