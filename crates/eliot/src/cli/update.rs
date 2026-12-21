@@ -522,6 +522,17 @@ async fn run_update(
         .await);
     }
     let next_release = async {
+        if std::env::var_os("SWARM_STAGE_REFUSE_CANDIDATE").is_some() {
+            for leaf in [
+                format!(".eliot.db.update-{}.tmp", backup.id),
+                format!("control-backup-{}.json", backup.id),
+                format!("config.toml.update-{}.json", backup.id),
+            ] {
+                let digest = binary_sha256(&startup_path.join(&leaf)).map_err(Failure::for_read)?;
+                eprintln!("STAGE_SEALED_SHA256 {digest} {leaf}");
+            }
+            return Err(Failure::new(4, "stage: candidate launch refused before publication"));
+        }
         #[cfg(target_os = "linux")]
         if supervised {
             let since = eliot_client::startup::daemon_now_ms();
