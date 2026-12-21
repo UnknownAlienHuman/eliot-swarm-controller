@@ -67,6 +67,23 @@ jobs:
             $read = [long]$b.read_B - [long]$a.read_B
             $write = [long]$b.write_B - [long]$a.write_B
             $holds = (WriterCount $s1) - (WriterCount $s0)
+          $prior = @{}
+          foreach ($h in $s0.rpc_latency.store_writer_holds) {
+            $key = $h.method + '|' + $h.site
+            if ($prior.ContainsKey($key)) { throw 'Duplicate writer key before interval' }
+            $prior[$key] = $h
+          }
+          $by_site = @(foreach ($h in $s1.rpc_latency.store_writer_holds) {
+            $key = $h.method + '|' + $h.site
+            $old = $prior[$key]
+            $count = [long]$h.hold_us.count - [long]$old.hold_us.count
+            $micros = [long]$h.total_us - [long]$old.total_us
+            if ($count -lt 0 -or $micros -lt 0) { throw 'Writer counters reset' }
+            $prior.Remove($key)
+            if ($count -gt 0) { [pscustomobject]@{ site=$h.site; method=$h.method; claims=$count; hold_us=$micros } }
+          })
+          if ($prior.Count -or [long](($by_site | Measure-Object -Property claims -Sum).Sum) -ne $holds) { throw 'Writer sites do not reconcile' }
+          @{ measurement='writer-hold-sites'; sites=$by_site } | ConvertTo-Json -Compress -Depth 4 | Write-Output
             if ($wall -lt 599 -or $cpu -lt 0 -or $read -lt 0 -or $write -lt 0 -or $holds -lt 0) { throw 'Invalid timing or counters' }
             [ordered]@{ scope='empty-hosted-fresh-store-only'; version=$version; before=$a; after=$b; wall_s=$wall; cpu_cores=$cpu/$wall; process_read_mib_s=$read/$wall/1MB; process_write_B=$write; writer_hold_delta=$holds; cpu_read_limits_met=($cpu/$wall -le 0.05 -and $read/$wall/1MB -le 1) } | ConvertTo-Json -Depth 5 -Compress | Write-Output
             $log = Join-Path (Join-Path $stand.data_dir 'logs') 'daemon.log'
