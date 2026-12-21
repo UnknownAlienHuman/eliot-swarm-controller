@@ -1577,6 +1577,34 @@ fn publication_removal_on(
     Ok(PublicationRemovalRead::Ready(scope, transport, github))
 }
 
+pub(crate) fn missing_cleanup_registration_on(
+    conn: &Connection,
+    row: &GitResource,
+    project: &str,
+) -> Result<bool> {
+    if !can_park_missing_cleanup_registration(row) {
+        return Ok(false);
+    }
+    match publication_removal_on(conn, row) {
+        Ok(PublicationRemovalRead::RegistrationMissing { project: current }) => Ok(current == project),
+        Ok(PublicationRemovalRead::Ready(..)) => Ok(false),
+        Err(error) if error.code == ErrorCode::StaleSubject => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn can_park_missing_cleanup_registration(row: &GitResource) -> bool {
+    row.kind == "remote_branch"
+        && row.state == "retained"
+        && row.task.is_some()
+        && row.pr.is_none()
+        && row.remote.is_none()
+        && row.removal.is_none()
+        && row.boot.is_none()
+        && row.process.is_none()
+        && !row.armed
+}
+
 /// Committed publication cleanup evidence before starting Git. The missing
 /// registration case carries the exact Task project key, not a repository path.
 pub enum PublicationRemovalRead {
