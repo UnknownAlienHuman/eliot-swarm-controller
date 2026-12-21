@@ -1,0 +1,20 @@
+name: Windows preserves sealed update evidence
+on:
+  push:
+    branches: [stage/update-cleanup-orphans-windows]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Checked revision and candidate parent
+        run: git log -2 --format="%H %T"
+      - name: Real Windows filesystem and original update backup tests
+        run: cargo test --locked -p eliot-daemon --lib backup_config_tests -- --nocapture
+      - name: CLI wiring
+        run: cargo check --locked -p eliot --bin swarm
