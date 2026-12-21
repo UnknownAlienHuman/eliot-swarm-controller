@@ -236,6 +236,7 @@ pub(crate) fn stage_snapshot(policy: &SecretPolicy) {
     let groups: std::collections::BTreeMap<_, _> = STAGE_GROUPS.into_iter().zip(counts).collect();
     logging::record_retention_stage(policy, serde_json::json!({
         "pid": std::process::id(), "mono_us": mono_us, "groups": groups,
+        "git_queries": eliot_store::stage_git_query_snapshot(),
     }));
 }
 
