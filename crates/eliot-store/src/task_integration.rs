@@ -1552,9 +1552,6 @@ fn publication_removal_on(
     let scope: CommandScope = decode_step(&raw.0)?;
     scope.validate()?;
     let transport: FrozenGitFetch = decode_step(&raw.1)?;
-    let Some(publication) = publication_target_if_registered(conn, &raw.2, &transport)? else {
-        return Ok(PublicationRemovalRead::RegistrationMissing { project: raw.2 });
-    };
     if scope.task != task
         || (row.reference
             != format!(
@@ -1565,6 +1562,9 @@ fn publication_removal_on(
     {
         return Err(stale("Publication owner changed"));
     }
+    let Some(publication) = publication_target_if_registered(conn, &raw.2, &transport)? else {
+        return Ok(PublicationRemovalRead::RegistrationMissing { project: raw.2 });
+    };
     let github = match publication.task_publication {
         TaskPublicationMode::Branch if pr.is_none() => None,
         TaskPublicationMode::PullRequest => Some(
