@@ -1,0 +1,24 @@
+name: Scope 0.5 provider probes on Windows
+on:
+  push:
+    branches: [stage/provider-probe-2640-windows]
+permissions:
+  contents: read
+jobs:
+  probe-tests:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 'a82d326cf045d36a2dbaa89d26e3943ca0738d0f'
+          persist-credentials: false
+      - name: Checked source revision
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne 'a82d326cf045d36a2dbaa89d26e3943ca0738d0f') { throw 'Unexpected source commit' }
+          git show -s --format="%H %T"
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo test --locked -p eliot-store provider_holds
+      - run: cargo test --locked -p eliot-store expired_hold_projection_releases_only_exact_due_scope
+      - run: cargo test --locked -p eliot-daemon provider_maintenance_ignores_pending_clocks_until_exact_reset
+      - run: cargo check --locked -p eliot
