@@ -105,6 +105,12 @@ pub struct TaskDefinition {
     pub depends: Vec<String>,
 }
 
+fn valid_criterion_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 impl TaskDefinition {
     pub fn validate(&self) -> Result<()> {
         if !valid_text(&self.project_id) || self.project_id.len() > 256 {
@@ -141,11 +147,7 @@ impl TaskDefinition {
         if self.criteria.is_empty()
             || !self.criteria.iter().all(|criterion| {
                 criterion.split_once(':').is_some_and(|(id, text)| {
-                    !id.is_empty()
-                        && id.len() <= 64
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    valid_criterion_id(id)
                         && !text.trim().is_empty()
                         && criteria.insert(id)
                 })
@@ -1042,6 +1044,15 @@ impl TaskVerdictSubject {
     }
 }
 
+/// Exact finding declared by the reviewer, not inferred from free-form notes.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskReviewFinding {
+    pub criterion_id: String,
+    pub file: String,
+    pub substance: String,
+}
+
 /// Authenticated reviewer/analyst submission.  `author_attempt_id` is never
 /// accepted from the wire: the daemon obtains it from the Attempt principal.
 #[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
@@ -1055,6 +1066,10 @@ pub struct TaskVerdictRequest {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+    /// Structured finding for an exact CodeCandidate rejection. Legacy
+    /// clients may omit it; omission preserves their original receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<TaskReviewFinding>,
     /// Required for an analyst split. Uses the same child array as task.plan.
     #[serde(
         default,
@@ -1169,6 +1184,24 @@ impl TaskVerdictRequest {
                 "verdict",
                 "decision is valid for kind",
             ));
+        }
+        if let Some(finding) = &self.finding {
+            if self.verdict != TaskVerdictDecision::Reject
+                || !matches!(self.subject, TaskVerdictSubject::CodeCandidate { .. })
+            {
+                return Err(Error::invalid_field("finding", "only for a rejected CodeCandidate"));
+            }
+            if !valid_criterion_id(&finding.criterion_id) {
+                return Err(Error::invalid_field("finding.criterion_id", "valid Task criterion ID"));
+            }
+            for (field, text) in [
+                ("finding.file", &finding.file),
+                ("finding.substance", &finding.substance),
+            ] {
+                if !valid_text(text) || text.len() > MAX_TASK_REASON_BYTES {
+                    return Err(Error::invalid_field(field, "bounded nonblank UTF-8 text"));
+                }
+            }
         }
         match (&self.split_plan, self.verdict) {
             (Some(plan), TaskVerdictDecision::Split) => plan.validate(task_id)?,
@@ -2257,4 +2290,31 @@ fn invalid_reply() -> Error {
         ErrorCode::Unknown,
         "Task response does not match the request",
     )
+}
+
+#[test]
+fn review_finding_is_optional_and_only_valid_for_code_rejection() {
+    let legacy = serde_json::json!({
+        "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "kind": "review",
+        "subject": {
+            "kind": "code_candidate", "task_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+            "rev": 1, "gen": 1, "base": "base", "tree": "tree", "commit": "commit"
+        },
+        "verdict": "reject", "note": "Finding"
+    });
+    let mut request: TaskVerdictRequest = serde_json::from_value(legacy.clone()).unwrap();
+    request.validate().unwrap();
+    assert_eq!(serde_json::to_value(&request).unwrap(), legacy);
+    request.finding = Some(TaskReviewFinding {
+        criterion_id: "C1".to_owned(),
+        file: "src/lib.rs".to_owned(),
+        substance: "Result is dropped".to_owned(),
+    });
+    request.validate().unwrap();
+    request.verdict = TaskVerdictDecision::Accept;
+    assert!(request.validate().is_err());
+    request.verdict = TaskVerdictDecision::Reject;
+    request.finding.as_mut().unwrap().substance.clear();
+    assert!(request.validate().is_err());
 }

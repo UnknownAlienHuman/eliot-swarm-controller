@@ -26,6 +26,10 @@ use review::{require_assigned_review_input, require_review_acceptance_on};
 #[derive(Serialize, Deserialize)]
 struct RecordedVerdict {
     request: TaskVerdictRequest,
+    // Keep the durable request old-reader compatible. The receipt digest
+    // still binds the complete submitted request, including this finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finding: Option<core::api::TaskReviewFinding>,
     author_attempt_id: String,
     independence: RouteIndependence,
     gate: Option<String>,
@@ -227,12 +231,23 @@ impl Store {
                     let plan_pending_id = retained.split_plan.take()
                         .map(|body| admit_analysis_split_tx(tx, scope, &subject, &request.id, body, now))
                         .transpose()?;
-                    (transition,RecordedVerdict {request:retained,author_attempt_id:scope.attempt_id.clone(),independence,gate,plan_pending_id,owner_approval:None},Some(subject))
+                    (transition,RecordedVerdict {request:retained,finding:None,author_attempt_id:scope.attempt_id.clone(),independence,gate,plan_pending_id,owner_approval:None},Some(subject))
                 }
                 TaskVerdictKind::Review => {
                     let review = require_assigned_review_input(tx, &state, scope)?;
                     if review.subject != request.subject || review.author.attempt_id == attempt.id {
                         return Err(Error::new(ErrorCode::StaleSubject, "Verdict subject differs from the assigned review result"));
+                    }
+                    if let Some(finding) = &request.finding {
+                        let (_, definition) = tasks::task_definition_on(tx, &scope.task)?;
+                        if !definition.criteria.iter().any(|criterion| {
+                            criterion.split_once(':').is_some_and(|(id, _)| id == finding.criterion_id)
+                        }) {
+                            return Err(Error::invalid_field(
+                                "finding.criterion_id",
+                                "a criterion of this frozen Task revision",
+                            ));
+                        }
                     }
                     let workflow = task_verdict_workflow(tx, &scope.task)?;
                     if aggregate {
@@ -266,7 +281,9 @@ impl Store {
                         }
                     };
                     let transition = reduce_task_execution(&state, &event)?;
-                    (transition,RecordedVerdict {request:request.clone(),author_attempt_id:scope.attempt_id.clone(),independence,gate,plan_pending_id:None,owner_approval:None},None)
+                    let mut retained = request.clone();
+                    let finding = retained.finding.take();
+                    (transition,RecordedVerdict {request:retained,finding,author_attempt_id:scope.attempt_id.clone(),independence,gate,plan_pending_id:None,owner_approval:None},None)
                 }
             };
             if let Some(subject) = subject {

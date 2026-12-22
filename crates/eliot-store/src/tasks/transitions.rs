@@ -1518,6 +1518,40 @@ fn suppress_pending_edit_receipt_tx(
     finish_task_edit_receipt_tx(tx, edit_id, &response.task_id, &response, false)
 }
 
+/// Last settled structured code rejection, scoped to this Task row. The
+/// full finding stays in the retained Verdict, not a second history ledger.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SettledReviewFinding {
+    pub(crate) subject: core::api::TaskVerdictSubject,
+    pub(crate) verdict_id: String,
+    pub(crate) signature: Vec<u8>,
+}
+
+pub(crate) fn replace_settled_review_finding_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    next: Option<&SettledReviewFinding>,
+) -> Result<Option<SettledReviewFinding>> {
+    let prior: Option<String> = db!(tx.query_row(
+        "SELECT json_extract(counters,'$.settled_review_finding') FROM tasks WHERE id=?1",
+        [task],
+        |row| row.get(0),
+    ));
+    let previous = prior.as_deref().map(decode).transpose()?;
+    if let Some(next) = next {
+        db!(tx.execute(
+            "UPDATE tasks SET counters=json_set(counters,'$.settled_review_finding',json(?2)) WHERE id=?1",
+            params![task, encode_json(next)?],
+        ));
+    } else if previous.is_some() {
+        db!(tx.execute(
+            "UPDATE tasks SET counters=json_remove(counters,'$.settled_review_finding') WHERE id=?1",
+            [task],
+        ));
+    }
+    Ok(previous)
+}
+
 pub(crate) fn record_review_decision_tx(
     tx: &Transaction<'_>,
     task: &str,
@@ -1528,7 +1562,9 @@ pub(crate) fn record_review_decision_tx(
     let retain_ticket = approved && !owner_gate;
     db!(tx.execute(
         "UPDATE tasks SET
-           counters=json_set(counters,'$.review_rejects',
+           counters=json_set(
+               CASE WHEN ?2 THEN json_remove(counters,'$.settled_review_finding') ELSE counters END,
+               '$.review_rejects',
                CASE WHEN ?2 THEN 0 ELSE COALESCE(json_extract(counters,'$.review_rejects'),0)+1 END),
            queue_ticket=CASE WHEN ?3 THEN queue_ticket ELSE 0 END
          WHERE id=?1 AND status='review'",
