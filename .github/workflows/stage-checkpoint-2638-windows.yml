@@ -1,0 +1,28 @@
+name: Checkpoint Windows validation
+on:
+  push:
+    branches: ['stage/checkpoint-2638-windows']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '1635e64eb5c34bd35495de9628faf22822a25c6c'
+          persist-credentials: false
+      - name: Verify exact product source
+        shell: pwsh
+        run: |
+          $actual = git show -s --format="%H %T"
+          Write-Output $actual
+          if ($LASTEXITCODE -ne 0 -or $actual -ne '1635e64eb5c34bd35495de9628faf22822a25c6c cdf0426b4bb49285668af092b0061198cf0b7856') { exit 1 }
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo +1.100.1 test --locked -p eliot-store -p eliot-daemon --lib
+      - run: cargo +1.100.1 check --locked -p eliot
