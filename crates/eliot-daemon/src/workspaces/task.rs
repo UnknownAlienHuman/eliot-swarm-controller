@@ -645,6 +645,22 @@ impl WorkspaceManager {
             )
             .await?;
         }
+        let common = PathBuf::from(&preparation.repo_common_dir);
+        let excluded = tokio::task::spawn_blocking(move || exclude_task_card(&common))
+            .await
+            .map_err(|_| problem(ErrorCode::Internal, "Task card exclusion did not complete"))
+            .and_then(|result| result);
+        if let Err(error) = excluded {
+            // The card is required input, but a local ignore rule is presentation.
+            // Preserve an owner's unavailable or specially configured Git metadata.
+            let secrets: Vec<_> = self.inner.secrets.lock_recover().iter().cloned().collect();
+            crate::logging::record(
+                &SecretPolicy::new(secrets),
+                "task.card_exclude_unavailable",
+                &[("task", &scope.task), ("project", &preparation.project)],
+                Some(&error),
+            );
+        }
         write_task_card(&preparation, saved.handoff.as_ref(), role, task_md).await?;
         Ok((PathBuf::from(preparation.worktree_path), saved.handoff))
     }
@@ -1208,6 +1224,53 @@ async fn newer_main_history(
     }
 }
 
+/// The generated card is reserved by the Task Workspace contract. Extend
+/// the shared local Git exclude file, not the project's versioned ignore
+/// rules, and leave every other scratch path visible.
+fn exclude_task_card(common: &Path) -> Result<()> {
+    use crate::platform::script_file::{self, Directory};
+
+    const PATTERN: &[u8] = b"/.swarm/task.md";
+    static WRITE_EXCLUDE: Mutex<()> = Mutex::new(());
+
+    fn has_pattern(bytes: &[u8]) -> bool {
+        bytes
+            .split(|byte| *byte == b'\n')
+            .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == PATTERN)
+    }
+
+    let info_path = common.join("info");
+    if let Ok(info) = Directory::open(&info_path)
+        && let Ok(mut file) = info.file("exclude")
+        && has_pattern(&script_file::read(&mut file)?)
+    {
+        return Ok(());
+    }
+
+    // Only the first insertion needs serialization; normal Task starts use
+    // the read-only path above. The existing CAS file helper preserves the
+    // observed contents and refuses replacement after a concurrent edit.
+    let _writer = WRITE_EXCLUDE.lock_recover();
+    let info = match Directory::open(&info_path) {
+        Ok(info) => info,
+        Err(_) => Directory::open(common)?.create_directory("info")?,
+    };
+    if let Ok(mut file) = info.file("exclude") {
+        let observed = script_file::read(&mut file)?;
+        if has_pattern(&observed) {
+            return Ok(());
+        }
+        let mut bytes = observed.clone();
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(PATTERN);
+        bytes.push(b'\n');
+        return info.replace("exclude", &file, &observed, &bytes);
+    }
+    info.publish_new("exclude", b"/.swarm/task.md\n")
+}
+
 async fn write_task_card(
     preparation: &WorkspacePreparation,
     handoff: Option<&TaskWorkspaceHandoff>,
@@ -1239,4 +1302,46 @@ fn copy_task_definition(path: &Path, bytes: &[u8]) -> Result<()> {
         return directory.replace("task.md", &file, &observed, bytes);
     }
     directory.publish_new("task.md", bytes)
+}
+
+#[cfg(test)]
+mod card_exclude_tests {
+    use super::exclude_task_card;
+    use std::fs;
+
+    #[test]
+    fn task_card_exclusion_preserves_local_rules_and_does_not_duplicate() {
+        let root = std::env::temp_dir().join(format!("swarm-card-exclude-{}", ulid::Ulid::generate()));
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+
+        // Git repositories initialized without a template may lack info/exclude.
+        exclude_task_card(&root).unwrap();
+        let file = root.join("info").join("exclude");
+        assert_eq!(fs::read(&file).unwrap(), b"/.swarm/task.md\n");
+
+        // Existing rules and comments are preserved byte for byte, including
+        // an owner file whose final line has no newline.
+        let prior = b"# local rules\r\n/private.tmp";
+        fs::write(&file, prior).unwrap();
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| exclude_task_card(&root).unwrap());
+            }
+        });
+        let expected = b"# local rules\r\n/private.tmp\n/.swarm/task.md\n";
+        assert_eq!(fs::read(&file).unwrap(), expected);
+        exclude_task_card(&root).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), expected);
+
+        // CRLF is recognized as the same exact rule, not a second insertion.
+        let crlf = b"# rules\r\n/.swarm/task.md\r\n";
+        fs::write(&file, crlf).unwrap();
+        exclude_task_card(&root).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), crlf);
+
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root.join("info")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 }
