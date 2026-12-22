@@ -370,7 +370,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm project broadcast <PROJECT> [text]` — queue soonest context for every visible working Agent in a project.
 - `swarm project transfer --revision <REVISION> <PROJECT>` — transfer an assignment to another manager.
 - `swarm project transfer --revision <REVISION> <PROJECT> begin` — fence the current manager and report drain blockers.
-- `swarm project transfer --revision <REVISION> <PROJECT> launch --profile <PROFILE> <INTENT>` — select an eligible idle manager or provision a replacement under policy.
+- `swarm project transfer --revision <REVISION> <PROJECT> launch --profile <PROFILE> <INTENT>` — select an eligible idle manager or provision a replacement under policy. The Owner may add `--task-authority` to provision an explicitly delegated local successor; no Task methods are granted before exact transfer commit.
 - `swarm project transfer --revision <REVISION> <PROJECT> commit <INTENT> [DESTINATION]` — atomically move the assignment to the exact destination generation.
 - `swarm project transfer --revision <REVISION> <PROJECT> cancel <INTENT>` — cancel the intent and lift the source drain fence.
 

@@ -2267,6 +2267,9 @@ pub(crate) enum ProjectTransferCommand {
         intent: String,
         #[arg(long)]
         profile: String,
+        /// Delegate Task methods after this exact local replacement is assigned.
+        #[arg(long)]
+        task_authority: bool,
     },
     /// Atomically move the assignment to the exact destination generation.
     Commit {
