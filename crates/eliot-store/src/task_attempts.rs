@@ -13,6 +13,7 @@ pub use runtime::TaskControllerAction;
 mod admission_gate;
 mod adoption;
 mod analysis;
+pub(crate) mod checkpoint;
 mod claim;
 mod claim_admission;
 mod corrections;
@@ -39,7 +40,6 @@ mod transitions;
 mod turn_control;
 mod turns;
 mod usage_history;
-pub(crate) mod checkpoint;
 mod workspaces;
 
 pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute, verdict_assignment_unavailable};

@@ -8,13 +8,13 @@ mod merge_gate;
 mod queue;
 mod settlement;
 mod train;
-use forge::*;
-pub(crate) use queue::queued_publication_blocker_on;
-use queue::*;
 use crate::projects::{
     publication_registration_unavailable, publication_target_if_registered,
     verify_finished_pr_readback_target, verify_publication_target,
 };
+use forge::*;
+pub(crate) use queue::queued_publication_blocker_on;
+use queue::*;
 use settlement::{push_evidence, settle_integration_tx};
 use train::*;
 
@@ -33,9 +33,10 @@ use super::check_runs::{
 };
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
 use super::tasks::{
-    accepted_task_workflow, apply_task_execution_state_tx, integration_control_pending, set_integration_task_result_tx,
-    set_publication_result_tx, settle_deferred_integration_controls_tx, sync_task_wait_tx,
-    task_owner_wait_on, task_result_on, task_summary,
+    accepted_task_workflow, apply_task_execution_state_tx, integration_control_pending,
+    set_integration_task_result_tx, set_publication_result_tx,
+    settle_deferred_integration_controls_tx, sync_task_wait_tx, task_owner_wait_on, task_result_on,
+    task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -50,10 +51,10 @@ use eliot_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use super::task_attempts::checkpoint::{checkpoint_authorized, checkpoint_step_on};
 pub use super::task_attempts::checkpoint::{
     TaskCheckpointDisposition, TaskCheckpointInput, TaskCheckpointPhase, TaskCheckpointStep,
 };
+use super::task_attempts::checkpoint::{checkpoint_authorized, checkpoint_step_on};
 pub(crate) use cleanup::task_cleanup_gate_on;
 pub use cleanup::{TaskCleanupEffect, TaskCleanupStep};
 

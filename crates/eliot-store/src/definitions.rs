@@ -1447,26 +1447,35 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
     // Unwind the empty 234 journal as well as its receipt so the migration
     // checker sees a continuous schema prefix.
     let prior = Connection::open(&path).unwrap();
-    let journal: String = prior.query_row(
-        "SELECT sql FROM sqlite_schema WHERE name='integration_steps'",
-        [],
-        |row| row.get(0),
-    ).unwrap();
-    let indexes: Vec<String> = prior.prepare(
-        "SELECT sql FROM sqlite_schema WHERE tbl_name='integration_steps'
+    let journal: String = prior
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='integration_steps'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let indexes: Vec<String> = prior
+        .prepare(
+            "SELECT sql FROM sqlite_schema WHERE tbl_name='integration_steps'
            AND type='index' AND sql IS NOT NULL ORDER BY name",
-    ).unwrap().query_map([], |row| row.get(0)).unwrap()
-        .collect::<rusqlite::Result<_>>().unwrap();
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
     let legacy = journal.replace(",'checkpoint_branch'", "").replace(
         "kind NOT IN ('cleanup','checkpoint_branch')",
         "kind<>'cleanup'",
     );
     assert!(!legacy.contains("checkpoint_branch"));
-    prior.execute_batch(&format!(
-        "DROP TABLE integration_steps;{legacy};{}; DROP TABLE project_owner_policy;
+    prior
+        .execute_batch(&format!(
+            "DROP TABLE integration_steps;{legacy};{}; DROP TABLE project_owner_policy;
          DELETE FROM schema_migrations WHERE version IN (233,234);",
-        indexes.join(";"),
-    )).unwrap();
+            indexes.join(";"),
+        ))
+        .unwrap();
     drop(prior);
     let mut store = Store::open(&path).unwrap();
 

@@ -1,7 +1,10 @@
 //! Owner-registered project rule authority and dispatch fences.
 
 use super::*;
-use eliot_core::{ErrorCode, api::{FrozenGitFetch, ProjectGitPublicationView}};
+use eliot_core::{
+    ErrorCode,
+    api::{FrozenGitFetch, ProjectGitPublicationView},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -1523,8 +1526,8 @@ pub(crate) fn verify_finished_pr_readback_target(
     project_id: &str,
     transport: &FrozenGitFetch,
 ) -> Result<(ProjectGitPublicationView, i64)> {
-    let publication_since = crate::projects::publication_revision(conn, project_id)?
-        .ok_or_else(|| {
+    let publication_since =
+        crate::projects::publication_revision(conn, project_id)?.ok_or_else(|| {
             publication_stale("Publication registration boundary is unavailable")
                 .with_where("publication.target.registration")
         })?;

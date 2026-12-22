@@ -623,10 +623,7 @@ pub(crate) async fn run_task_checkpoint_ref(
         };
     }
     if observed.is_none() {
-        if !store
-            .refuse_checkpoint_pin(id, boot, Some(&sender))
-            .await?
-        {
+        if !store.refuse_checkpoint_pin(id, boot, Some(&sender)).await? {
             return Err(unsettled());
         }
         return Err(captured.result.err().unwrap_or_else(|| {
