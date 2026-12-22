@@ -1,0 +1,28 @@
+name: Stage Task instance retirement
+on:
+  push:
+    branches: [stage/task-instance-retirement]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba705825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: '07fd7a7b0c81d0aaa1bb49d772972ca90c099c68'
+      - name: Exact source
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '07fd7a7b0c81d0aaa1bb49d772972ca90c099c68' -or (git rev-parse 'HEAD^{tree}') -ne '25ec0f88949e6a8a73bc2f791923c33572bfcca5') { throw 'Source mismatch' }
+          git show -s --format="%H %T"
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Migrated Store retirement contract
+        run: cargo test --locked -p eliot-store --lib task_instance_binding_keeps_the_original_start_after_reopen
+      - name: Pinned Windows instance removal controls
+        run: cargo test --locked -p eliot-daemon --lib task_instance_cleanup_requires_original_directories
+      - name: Check Swarm CLI
+        run: cargo check --locked -p eliot --bin swarm
