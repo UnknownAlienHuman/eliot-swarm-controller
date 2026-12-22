@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: e84e0849d5fa5bae6118f6ed4fe559005d552fca
+          ref: f3233e65f7f76c4d84f0015810781d164326e75b
           persist-credentials: false
       - name: Verify exact product commit and tree
         shell: pwsh
@@ -19,7 +19,7 @@ jobs:
           $head = git rev-parse HEAD
           $tree = git rev-parse 'HEAD^{tree}'
           Write-Output "$head $tree"
-          if ($head -ne 'e84e0849d5fa5bae6118f6ed4fe559005d552fca' -or $tree -ne '1bf580762c5a1798711f92e49476689511d0f4de') { exit 1 }
+          if ($head -ne 'f3233e65f7f76c4d84f0015810781d164326e75b' -or $tree -ne '003a0859251eb6541d2cbd74dfb7fac2f25e1fb7') { exit 1 }
           git --version
       - name: Install pinned Rust
         run: rustup toolchain install 1.100.1 --profile minimal
