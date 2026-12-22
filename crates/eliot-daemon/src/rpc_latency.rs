@@ -1133,7 +1133,9 @@ mod writer {
             begin_workspace_setup(command: &str, target_generation: i64, index: usize;) -> Change<WorkspacePreparation>;
             bind_owner_decision_batch(id: &str, payload: &Value, decisions: &[OwnerDecideRequest];) -> Vec<OwnerDecideRequest>;
             bind_startup_recovery(resume: bool) -> ();
-            bind_task_credential(scope: &CommandScope, digest: &str) -> ();
+            bind_task_credential(scope: &CommandScope, digest: &str, instance: Option<&eliot_store::TaskInstanceBinding>) -> ();
+            #[cfg(windows)]
+            settle_task_instance_removal(scope: &CommandScope, binding: &eliot_store::TaskInstanceBinding) -> ();
             block_task_export(task_id: &str, rev: i64, reason: &str, notice_id: &str) -> ();
             claim_release(principal: &str, request: &ClaimReleaseRequest;) -> Change<ClaimReleaseResponse>;
             claim_set(principal: &str, request: &ClaimSetRequest;) -> Change<ClaimSetResponse>;

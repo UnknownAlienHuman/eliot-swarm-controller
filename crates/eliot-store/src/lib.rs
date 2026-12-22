@@ -197,7 +197,7 @@ pub use task_attempts::{
     PreparedTaskStop, RemoteProviderStateClass, TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission,
     TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
     TaskClaimOutcome, TaskControllerAction, TaskCorrectionReadback, TaskDetectorSteer,
-    TaskDispatchState, TaskInfraProbe, TaskIntegrationRework, TaskIntentKind, TaskIntentWork,
+    TaskDispatchState, TaskInfraProbe, TaskInstanceBinding, TaskIntegrationRework, TaskIntentKind, TaskIntentWork,
     TaskLaunchRefusal, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent,
     TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission,
     TaskTurnCapture, TaskWip, TaskWipPlan, TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
@@ -398,6 +398,119 @@ mod store_regression_tests {
         drop(readers);
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_instance_binding_keeps_the_original_start_after_reopen() {
+        use crate::{ProjectRegistrationInput, Store, TaskInstanceBinding};
+        use eliot_core::CommandScope;
+        use rusqlite::{Connection, params};
+
+        register_test_harness_metadata();
+        let id = || ulid::Ulid::generate().to_string();
+        let root = std::env::temp_dir().join(format!("swarm-instance-start-{}", id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("eliot.db");
+        let now = ulid::Ulid::generate().timestamp_ms() as i64;
+        let mut store = Store::open(&path).unwrap();
+        let project = "fixture-project";
+        let checkout = root.to_string_lossy().into_owned();
+        store
+            .upsert_project_registration(
+                "owner",
+                &ProjectRegistrationInput {
+                    id: project.into(),
+                    checkout: checkout.clone(),
+                    repo_common_dir: checkout,
+                    git: None,
+                    profiles: vec![],
+                    actions: vec![],
+                },
+                now,
+            )
+            .unwrap();
+
+        let scope = CommandScope {
+            task: id(),
+            rev: 1,
+            r#gen: 1,
+            op_id: id(),
+            attempt_id: id(),
+        };
+        let other = CommandScope { op_id: id(), ..scope.clone() };
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute(
+                "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+                     project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                     counters,created_at,updated_at,current_attempt_id)
+                 VALUES (?1,1,1,'claimed','fixture','[]','report','direct',0,'[]',
+                     ?2,?1,1,0,0,'{}',?3,?3,?4)",
+                params![scope.task, project, now, scope.attempt_id],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+                     budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+                 VALUES (?1,1,?2,1,'executor',1,'starting','reserved','unknown',?3,'{}',?3,?3)",
+                params![scope.task, scope.attempt_id, now],
+            ).unwrap();
+            for start in [&scope, &other] {
+                db.execute(
+                    "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,
+                         state,scope_json,created_at,updated_at)
+                     VALUES (?1,?2,1,1,?3,'start','sending',?4,?5,?5)",
+                    params![start.op_id, start.task, start.attempt_id,
+                        serde_json::to_string(start).unwrap(), now],
+                ).unwrap();
+            }
+        }
+        let binding = TaskInstanceBinding {
+            leaf: id(),
+            parent_identity: "parent-at-creation".to_owned(),
+            directory_identity: "directory-at-creation".to_owned(),
+        };
+        let changed = TaskInstanceBinding { directory_identity: id(), ..binding.clone() };
+        let digest = "a".repeat(64);
+        store.bind_task_credential(&scope, &digest, Some(&binding)).unwrap();
+        store.bind_task_credential(&scope, &digest, Some(&binding)).unwrap();
+        assert!(store.bind_task_credential(&scope, &digest, Some(&changed)).is_err());
+        store.bind_task_credential(&other, &"b".repeat(64), None).unwrap();
+        drop(store);
+
+        let mut reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.task_instance_binding(&scope).unwrap(), Some(binding.clone()));
+        assert_eq!(reopened.task_instance_binding(&other).unwrap(), None);
+        let wrong = CommandScope { rev: 2, ..scope.clone() };
+        assert_eq!(reopened.task_instance_binding(&wrong).unwrap(), None);
+
+        let db = Connection::open(&path).unwrap();
+        let status = |status: &str| db.execute(
+            "UPDATE tasks SET status=?1 WHERE id=?2",
+            params![status, scope.task],
+        ).unwrap();
+        let drained = |value: i64| db.execute(
+            "UPDATE task_runtime_intents SET instance_drained=?1 WHERE op_id=?2",
+            params![value, scope.op_id],
+        ).unwrap();
+        // Fixture injects the persisted proof deliberately; no OS exit is implied.
+        status("done");
+        assert!(reopened.retired_task_instances(Some(&scope.task)).unwrap().is_empty());
+        drained(1);
+        assert_eq!(reopened.retired_task_instances(Some(&scope.task)).unwrap(),
+            vec![(scope.clone(), binding.clone())]);
+        status("claimed");
+        assert!(reopened.retired_task_instances(None).unwrap().is_empty());
+        status("cancelled");
+        assert_eq!(reopened.retired_task_instances(None).unwrap(),
+            vec![(scope.clone(), binding.clone())]);
+        assert!(reopened.retired_task_instances(Some(&id())).unwrap().is_empty());
+        reopened.settle_task_instance_removal(&scope, &changed).unwrap();
+        assert_eq!(reopened.retired_task_instances(None).unwrap().len(), 1);
+        reopened.settle_task_instance_removal(&scope, &binding).unwrap();
+        assert!(reopened.retired_task_instances(None).unwrap().is_empty());
+        drop(db);
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(test)]

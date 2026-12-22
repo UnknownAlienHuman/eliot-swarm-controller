@@ -2,7 +2,45 @@ use super::*;
 use crate::platform::script_file::{self, Directory};
 use crate::rpc_latency::StoreChecks as _;
 
+/// Stable local containment and instance key, not an Agent id.
+pub(super) fn task_scope_key(scope: &eliot_core::CommandScope) -> String {
+    format!("task-{}-{}", scope.task, scope.attempt_id)
+}
+
 impl PluginHost {
+    #[cfg(windows)]
+    pub(crate) async fn reconcile_task_instances(&self, task: String) -> Result<()> {
+        let rows = crate::common::read_snapshot(&self.state.projection_readers, move |store| {
+            store.retired_task_instances(Some(&task))
+        })
+        .await?;
+        for (start, binding) in rows {
+            let key = task_scope_key(&start);
+            let prefix = format!("{key}-g{}-", start.r#gen);
+            let path = Path::new(&binding.leaf);
+            let mut components = path.components();
+            if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                || components.next().is_some()
+                || !binding.leaf.strip_prefix(&prefix).is_some_and(|leaf| {
+                    Ulid::from_string(leaf).is_ok_and(|id| id.to_string() == leaf)
+                })
+            {
+                return Err(Error::new(ErrorCode::SourceIntegrity, "Invalid retained Task plugin instance name"));
+            }
+            let root = self.plugin_instance_root()?;
+            let target = root.join(&binding.leaf);
+            let parent = binding.parent_identity.clone();
+            let directory = binding.directory_identity.clone();
+            tokio::task::spawn_blocking(move || {
+                script_file::cleanup::remove_task_instance(&target, &parent, &directory)
+            })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "Task instance cleanup stopped"))??;
+            self.state.store.settle_task_instance_removal(&start, &binding).await?;
+        }
+        Ok(())
+    }
+
     pub(super) fn create_instance_dir(&self, key: &AgentKey) -> Result<(PathBuf, String)> {
         let path = self.create_discovery_instance_dir(key)?;
         Ok((path, format!("{}{}", Ulid::generate(), Ulid::generate())))

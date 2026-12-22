@@ -73,7 +73,7 @@ pub use infra::TaskInfraProbe;
 pub(crate) use infra::schedule_local_retry_tx;
 pub use intents::{
     TASK_ADOPTION_PROJECT_DRIFT, TaskClaimBlockerTransition, TaskDispatchState, TaskIntentKind,
-    TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent, TaskStopProof, TaskWip,
+    TaskInstanceBinding, TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent, TaskStopProof, TaskWip,
 };
 use intents::{
     TaskIntentReason, insert_task_intent_tx, retain_remote_control_intents_tx,
@@ -139,6 +139,7 @@ pub struct PreparedTaskStop {
     process: Option<String>,
     binding: source::TaskTurnBinding,
     terminal: Option<(i64, String)>,
+    drained_instance: Option<CommandScope>,
     wip: Option<String>,
     high_water: i64,
     budget_receipts: Vec<usage_history::ParkedExecutorBudgetReceipt>,
