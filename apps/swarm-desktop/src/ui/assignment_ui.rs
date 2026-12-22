@@ -855,6 +855,7 @@ impl DesktopApp {
                 ProjectTransferAction::Launch {
                     intent: intent.clone(),
                     profile: profile.clone(),
+                    task_authority: false,
                 },
                 format!("{intent}:{profile}"),
             ),

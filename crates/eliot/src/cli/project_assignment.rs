@@ -126,8 +126,8 @@ pub(super) async fn transfer(
         ProjectTransferCommand::Begin { saved_context } => {
             ProjectTransferAction::Begin { saved_context }
         }
-        ProjectTransferCommand::Launch { intent, profile } => {
-            ProjectTransferAction::Launch { intent, profile }
+        ProjectTransferCommand::Launch { intent, profile, task_authority } => {
+            ProjectTransferAction::Launch { intent, profile, task_authority }
         }
         ProjectTransferCommand::Commit {
             intent,
