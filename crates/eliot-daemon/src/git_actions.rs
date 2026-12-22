@@ -2199,6 +2199,9 @@ async fn unavailable_origin_does_not_reserve_private_transport() {
     let result = ensure_transport_view(&root, &id, &GitProbe::new().unwrap(), &repo, &frozen, rx)
         .await
         .unwrap_err();
-    assert_eq!((result.code, result.message), (expected.code, expected.message));
+    assert_eq!(
+        (result.code, result.message),
+        (expected.code, expected.message)
+    );
     assert!(!private_view_path(&root, &id).unwrap().exists());
 }
