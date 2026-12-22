@@ -1,0 +1,25 @@
+name: Windows local transfer Task authority
+on:
+  push:
+    branches: [stage/local-transfer-task-authority]
+permissions:
+  contents: read
+jobs:
+  tested-source:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: c21bae6e55298520f66a6e14faf34aa191240540
+      - name: Verify exact product source
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'c21bae6e55298520f66a6e14faf34aa191240540') { throw 'wrong commit' }
+          if ((git show -s --format=%T HEAD) -ne '53a9ac3a547c02c9b6a3de24575fa02199713bef') { throw 'wrong tree' }
+          git show -s --format='%H %T'
+      - name: Test Core wire compatibility and Store transfer authority
+        run: cargo test --locked -p eliot-core -p eliot-store --lib
+      - name: Check Windows CLI and Desktop
+        run: cargo check --locked -p eliot -p swarm-desktop
