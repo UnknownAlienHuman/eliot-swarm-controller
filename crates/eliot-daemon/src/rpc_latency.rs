@@ -942,6 +942,7 @@ mod writer {
             requalify_invalidated_merge_gate(id: &str, now: i64) -> Result<Vec<Event>>;
             plan_task_start_readback(start: &CommandScope, readback_op_id: &str, now: i64) -> Result<TaskRuntimeIntent>;
             prepare_provider_hold_recovery(plan: &ProviderHoldRecovery, now: i64) -> Result<Vec<eliot_core::Event>>;
+            edit_project_owner_decision(principal: &str, request: &eliot_core::api::ProjectOwnerDecisionEdit, policy: &eliot_core::SecretPolicy, now: i64) -> Result<eliot_core::api::ProjectOwnerDecisionRevision>;
             project_transfer(request: &ProjectTransferRequest, launch: Option<Result<CommandSubmission>>, policy: &eliot_core::SecretPolicy, mail_limits: eliot_core::api::MailLimits, owner_process: Option<&OwnerProcess>, now: i64) -> Result<Change<ProjectTransferResult>>;
             put_batch(batch: PreparedSourceBatch, now: i64) -> Result<BatchCommit>;
             put_native_child_batch(producer: &str, producer_generation: i64, batch: PreparedSourceBatch, now: i64) -> Result<BatchCommit>;

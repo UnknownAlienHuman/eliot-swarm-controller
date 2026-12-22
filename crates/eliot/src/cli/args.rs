@@ -2243,6 +2243,41 @@ pub(crate) enum ProjectCommand {
     },
     /// Transfer an assignment to another manager.
     Transfer(ProjectTransferArgs),
+    /// Record or read an exact Owner decision revision.
+    Decision(ProjectDecisionArgs),
+}
+
+#[derive(Args)]
+pub(crate) struct ProjectDecisionArgs {
+    #[command(subcommand)]
+    pub(crate) command: ProjectDecisionCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ProjectDecisionCommand {
+    /// Read the exact retained revision, not current project policy.
+    Get {
+        project: String,
+        decision_id: String,
+        #[arg(long)]
+        rev: i64,
+    },
+    /// Record the Owner's words against exact Project and decision revisions.
+    Edit {
+        project: String,
+        decision_id: String,
+        #[arg(long)]
+        registration_revision: i64,
+        /// Zero creates the decision.
+        #[arg(long)]
+        expected_rev: i64,
+        /// The cited repository-relative Markdown path; not read or modified.
+        #[arg(long)]
+        document: String,
+        /// UTF-8 text to retain exactly. Do not pass private words on argv.
+        #[arg(long)]
+        words_file: PathBuf,
+    },
 }
 
 #[derive(Args)]

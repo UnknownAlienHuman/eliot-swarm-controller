@@ -9,6 +9,36 @@ use eliot_core::api::{
 };
 
 impl Router {
+    pub(super) async fn project_owner_policy_get(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ProjectOwnerDecisionGet>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ProjectOwnerDecision>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        request.validate()?;
+        let decision = self.inner.store.read(|store| {
+            store.project_owner_decision_at("owner", &request.project, &request.decision_id, request.rev)
+        })?.ok_or_else(|| Error::new(ErrorCode::NotFound, "Owner decision revision was not found"))?;
+        encode_assignment(decision)
+    }
+
+    pub(super) async fn project_owner_policy_edit(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ProjectOwnerDecisionEdit>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ProjectOwnerDecisionRevision>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        request.validate()?;
+        let policy = self.secret_policy_snapshot();
+        crate::config::settings::validate_owner_rules_text(&request.words, &policy)?;
+        crate::config::settings::validate_owner_rules_text(&request.document, &policy)?;
+        let mut store = self.inner.store.admission().await;
+        let receipt = store.edit_project_owner_decision("owner", &request, &policy, now_ms())?;
+        encode_assignment(receipt)
+    }
+
     pub(super) async fn project_transfer(
         &self,
         params: RpcParams<'_, eliot_core::api::ProjectTransferRequest>,
