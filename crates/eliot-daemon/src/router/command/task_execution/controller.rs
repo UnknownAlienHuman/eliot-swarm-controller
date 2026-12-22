@@ -58,6 +58,8 @@ struct Wakes {
     inventory: bool,
     worktrees: HashSet<String>,
     children: HashSet<String>,
+    #[cfg(windows)]
+    instances: HashSet<String>,
     check_intents: Vec<String>,
     check_results: Vec<String>,
 }
@@ -106,6 +108,8 @@ impl CommandWakes {
 /// Agent. A failed slot never holds up unrelated resources.
 const RESOURCE_WORKTREE_PREFIX: &str = "worktree:";
 const RESOURCE_GIT_PREFIX: &str = "git:";
+#[cfg(windows)]
+const RESOURCE_INSTANCE_PREFIX: &str = "task-instance:";
 const RESOURCE_DISCOVERY_PAGE: i64 = 64;
 const RESOURCE_SCOPED_RETRY: Duration = Duration::from_secs(30);
 
@@ -214,6 +218,8 @@ impl TaskQueue {
                         self.task_event(key, event.seq);
                         if terminal_task_event(&event) || event.kind == "task.stop_confirmed" {
                             wakes.children.insert(key.to_owned());
+                            #[cfg(windows)]
+                            wakes.instances.insert(key.to_owned());
                         }
                     }
                     if event.seq <= 0 || event.seq > self.shared_through {
@@ -385,6 +391,8 @@ impl Router {
         let mut resources = JoinSet::<(String, Result<()>)>::new();
         let mut resource_running: HashSet<String> = HashSet::new();
         let mut resource_retry: HashMap<String, Instant> = HashMap::new();
+        #[cfg(windows)]
+        let mut instance_pending = HashSet::new();
         let mut progress = self.progress_receiver();
         let mut dispatches: HashMap<Id, (String, TaskDispatch)> = HashMap::new();
         loop {
@@ -399,6 +407,26 @@ impl Router {
             let mut resource_excluded = resource_running.clone();
             resource_excluded.extend(resource_retry.keys().cloned());
             wakes.inventory |= queue.watch_retry.is_some_and(|at| at <= now_ms());
+            #[cfg(windows)]
+            {
+                if wakes.rebuild {
+                    let recovered = self.read_snapshot(|store| store.retired_task_instances(None)).await?;
+                    instance_pending.extend(recovered.into_iter().map(|(scope, _)| scope.task));
+                }
+                instance_pending.extend(std::mem::take(&mut wakes.instances));
+                for task in std::mem::take(&mut instance_pending) {
+                    let slot = format!("{RESOURCE_INSTANCE_PREFIX}{task}");
+                    if !resource_running.insert(slot.clone()) {
+                        instance_pending.insert(task);
+                        continue;
+                    }
+                    let router = self.clone();
+                    resources.spawn(async move {
+                        let outcome = router.inner.plugin_host.reconcile_task_instances(task).await;
+                        (slot, outcome)
+                    });
+                }
+            }
             let mut commands = std::mem::take(&mut wakes.commands);
             commands.rebuild |= initial;
             let (next, in_flight) = self
@@ -547,7 +575,15 @@ impl Router {
                         if self.inner.store.admission().await.is_write_faulted() {
                             return Err(error);
                         }
-                        resource_retry.insert(slot.clone(), Instant::now() + RESOURCE_SCOPED_RETRY);
+                        let instance = {
+                            #[cfg(windows)]
+                            { slot.starts_with(RESOURCE_INSTANCE_PREFIX) }
+                            #[cfg(not(windows))]
+                            { false }
+                        };
+                        if !instance {
+                            resource_retry.insert(slot.clone(), Instant::now() + RESOURCE_SCOPED_RETRY);
+                        }
                         if let Some(agent) = slot.strip_prefix(RESOURCE_WORKTREE_PREFIX) {
                             queue.worktrees.insert(agent.to_owned());
                         }

@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = BACKGROUND_WAKE_PRUNE_DEADLINE_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = TASK_INSTANCE_START_RECEIPT_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -126,6 +126,7 @@ const TASK_DETECTOR_STEER_TURN_VERSION: i64 = 228;
 const GIT_PUBLICATION_REGISTRATION_WAIT_VERSION: i64 = 229;
 const GIT_RESOURCE_DEADLINE_INDEX_VERSION: i64 = 230;
 const BACKGROUND_WAKE_PRUNE_DEADLINE_VERSION: i64 = 231;
+const TASK_INSTANCE_START_RECEIPT_VERSION: i64 = 232;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -881,6 +882,13 @@ impl Store {
              ON background_process_wakes(settled_at,id)
              WHERE state IN ('delivered','expired','stale','cancelled','failed','unknown')
                AND settled_at IS NOT NULL;");
+        migrate!(TASK_INSTANCE_START_RECEIPT_VERSION =>
+            "ALTER TABLE task_runtime_intents ADD COLUMN instance_binding TEXT
+             CHECK (instance_binding IS NULL OR (kind='start' AND json_valid(instance_binding)));
+             ALTER TABLE task_runtime_intents ADD COLUMN instance_drained INTEGER NOT NULL DEFAULT 0
+             CHECK (instance_drained=0 OR (instance_drained=1 AND instance_binding IS NOT NULL));
+             CREATE INDEX task_instance_drained ON task_runtime_intents(task_id,gen,op_id)
+             WHERE instance_drained=1;");
         Ok(())
     }
 

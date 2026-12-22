@@ -68,6 +68,7 @@ impl Store {
             process,
             binding,
             terminal,
+            drained_instance: None,
             wip: planned,
             high_water,
             budget_receipts,
@@ -261,14 +262,24 @@ impl Store {
         }
         let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
         settle_task_stop_on(tx, scope, stop.wip.take(), now)?;
+        if let Some(start) = &stop.drained_instance {
+            intents::record_drained_task_instance_tx(tx, scope, start)?;
+        }
         if scope.rev == state.rev
             && stop_reason.reason.as_deref() == Some("missing_report")
             && attempt.role == AttemptRole::Manager
             && provider_holds::task_route_hold_on(tx, &attempt.route_binding, None)?.is_none()
             && let Some(previous) = detector::previous_manager_omission_on(tx, scope)?
         {
-            let confirmed = events.iter().find(|event| event.kind == "task.stop_confirmed")
-                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Missing Manager stop confirmation"))?;
+            let confirmed = events
+                .iter()
+                .find(|event| event.kind == "task.stop_confirmed")
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Missing Manager stop confirmation",
+                    )
+                })?;
             let analysis = super::analysis::enter_manager_omission_analysis_tx(
                 tx, scope, confirmed, &previous, now,
             )?;
@@ -277,7 +288,8 @@ impl Store {
         if scope.rev == state.rev
             && stop_reason.reason.as_deref() == Some("missing_report")
             && attempt.role == AttemptRole::Analyst
-            && let Some(event) = super::analysis::record_analyst_exit_tx(tx, &transition.state, now)?
+            && let Some(event) =
+                super::analysis::record_analyst_exit_tx(tx, &transition.state, now)?
         {
             events.push(event);
         }
@@ -437,6 +449,17 @@ pub(super) fn close_pending_on(
 }
 
 impl PreparedTaskStop {
+    /// Accept the host's independent source-reader closure only for the
+    /// process and original start already proved by this Stop.
+    pub fn with_drained_instance(mut self, start: Option<CommandScope>) -> Self {
+        self.drained_instance = start.filter(|start| {
+            matches!(self.proof, TaskStopProof::ProcessExited { .. })
+                && start.execution_scope() == self.scope.execution_scope()
+                && self.binding.2.as_ref() == Some(&start.op_id)
+        });
+        self
+    }
+
     pub(super) fn verify(&self, tx: &Transaction<'_>) -> Result<Option<String>> {
         let scope = &self.scope;
         let (process, existing): (Option<String>, Option<String>) = db!(tx.query_row(

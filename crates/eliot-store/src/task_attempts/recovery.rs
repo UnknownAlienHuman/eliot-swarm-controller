@@ -444,6 +444,9 @@ impl Store {
             // custody for the resumed session. Record it in this transaction
             // before persisting the replacement intent.
             transitions::record_stop_proof_tx(tx, start, &prepared.encoded, now)?;
+            if let Some(drained) = &prepared.drained_instance {
+                intents::record_drained_task_instance_tx(tx, start, drained)?;
+            }
             events.extend(persist_task_execution_transition_tx(tx, &settled, None, now)?);
             if retry {
                 transitions::clear_recovered_process_tx(tx, start, now)?;

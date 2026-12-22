@@ -4,7 +4,7 @@
 use super::{
     PluginEndpoint, PluginHost, RunningPlugin, RuntimeEffect, TaskPluginEntry, TaskPluginProcess,
     TaskSourceReaderExit, build_process_environment, diagnose_error, mcp_sources,
-    open_runtime_journal, prepare_target_path, source_secret_snapshot,
+    open_runtime_journal, prepare_target_path, source_secret_snapshot, task_scope_key,
 };
 use crate::common::{OrJsonError, now_ms};
 use crate::platform;
@@ -65,7 +65,8 @@ pub(crate) enum TaskRuntimeState {
 pub(crate) struct TaskRuntimeReceipt {
     pub scope: CommandScope,
     pub process: Option<ProcessIdentity>,
-    pub pre_native_auth_exit: Option<(ProcessIdentity, i64, String)>,
+    // Process identity, observation time, exact instance drain evidence.
+    pub pre_native_auth_exit: Option<(ProcessIdentity, i64, bool)>,
     pub exit_code: Option<i32>,
     pub native_session: Option<TaskNativeSession>,
     pub first_turn_id: Option<String>,
@@ -354,12 +355,16 @@ impl PluginHost {
         Ok(change.value)
     }
 
-    async fn issue_task_credential(&self, scope: &CommandScope) -> Result<String> {
+    async fn issue_task_credential(
+        &self,
+        scope: &CommandScope,
+        instance: Option<&eliot_store::TaskInstanceBinding>,
+    ) -> Result<String> {
         let credential = format!("{}{}", Ulid::generate(), Ulid::generate());
         let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
         self.state
             .store
-            .bind_task_credential(scope, &digest)
+            .bind_task_credential(scope, &digest, instance)
             .await?;
         self.state.secrets.lock_recover().insert(credential.clone());
         Ok(credential)
@@ -851,8 +856,8 @@ impl PluginHost {
                 } else {
                     error
                 };
-                if let Some(harness) = pre_native_auth_refusal(&error)
-                    .filter(|harness| *harness == request.qualification.target.harness)
+                if pre_native_auth_refusal(&error)
+                    .is_some_and(|harness| harness == request.qualification.target.harness)
                     && let Some(identity) = receipt.process.clone()
                 {
                     let auth_exit = async {
@@ -871,11 +876,15 @@ impl PluginHost {
                     .await;
                     match auth_exit {
                         Ok((exit_code, observed_at_ms)) => {
-                            self.retire_task_plugin(&request.scope, &identity, false)
-                                .await;
+                            #[cfg(windows)]
+                            let drained = self.drained_task_instance(&request.scope, &identity).await
+                                .as_ref() == Some(&request.scope);
+                            #[cfg(not(windows))]
+                            let drained = false;
+                            // The Router settles this exact exit before removing the host entry.
                             receipt.process = None;
                             receipt.pre_native_auth_exit =
-                                Some((identity, observed_at_ms, harness.to_owned()));
+                                Some((identity, observed_at_ms, drained));
                             receipt.exit_code = exit_code;
                         }
                         Err(cleanup_error) => {
@@ -980,7 +989,19 @@ impl PluginHost {
         } else {
             None
         };
-        let attempt_credential = self.issue_task_credential(&request.scope).await?;
+        #[cfg(windows)]
+        let retained_instance = instance_binding.as_ref().and_then(|(parent, directory)| {
+            Some(eliot_store::TaskInstanceBinding {
+                leaf: instance_dir.file_name()?.to_str()?.to_owned(),
+                parent_identity: parent.clone(),
+                directory_identity: directory.clone(),
+            })
+        });
+        #[cfg(not(windows))]
+        let retained_instance = None;
+        let attempt_credential = self
+            .issue_task_credential(&request.scope, retained_instance.as_ref())
+            .await?;
         let stop_secret = self.issue_task_stop_secret(&request.scope)?;
         let startup = self.state.startup_gate.lock().await;
         if self
@@ -1471,6 +1492,8 @@ impl PluginHost {
                 instance_dir: attachment.instance_dir,
                 #[cfg(windows)]
                 instance_binding: attachment.instance_binding,
+                #[cfg(windows)]
+                start_scope: scope.clone(),
                 retired_file: attachment.retired_file,
             }));
         }
@@ -1635,6 +1658,18 @@ impl PluginHost {
             )
         })?;
         let instance_dir = self.canonical_plugin_instance_dir(std::path::Path::new(instance))?;
+        #[cfg(windows)]
+        let instance_binding = {
+            let start = scope.clone();
+            crate::common::read_snapshot(&self.state.projection_readers, move |store| {
+                store.task_instance_binding(&start)
+            })
+            .await?
+            .filter(|binding| {
+                instance_dir.file_name().and_then(|leaf| leaf.to_str()) == Some(binding.leaf.as_str())
+            })
+            .map(|binding| (binding.parent_identity, binding.directory_identity))
+        };
         let credential = bootstrap.source_credential();
         #[cfg(windows)]
         let command = crate::platform::OwnedChild::detached_runtime(process, bootstrap.job_name);
@@ -1672,7 +1707,7 @@ impl PluginHost {
                 capture,
                 identity,
                 #[cfg(windows)]
-                instance_binding: None,
+                instance_binding,
                 retired_file: super::HarnessCapabilities::of(harness)
                     .retired_instance_file
                     .and_then(|file| {
@@ -2035,11 +2070,31 @@ impl PluginHost {
         Ok(true)
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn drained_task_instance(
+        &self,
+        scope: &CommandScope,
+        identity: &ProcessIdentity,
+    ) -> Option<CommandScope> {
+        let (start, process) = {
+            let running = self.state.running.lock_recover();
+            let entry = running.task(&scope.execution_scope())?;
+            entry.instance_binding.as_ref()?;
+            if &entry.identity != identity {
+                return None;
+            }
+            (entry.start_scope.clone(), Arc::clone(&entry.process))
+        };
+        let process = process.lock().await;
+        (process.family_closed
+            && *process.source_reader_exit.borrow() == Some(TaskSourceReaderExit::Drained))
+            .then_some(start)
+    }
+
     pub(crate) async fn retire_task_plugin(
         &self,
         scope: &CommandScope,
         identity: &ProcessIdentity,
-        #[cfg_attr(not(windows), allow(unused_variables))] stop_committed: bool,
     ) {
         let owner = scope.execution_scope();
         let retired = {
@@ -2051,41 +2106,10 @@ impl PluginHost {
         };
         if let Some(RunningPlugin::Task(entry)) = retired {
             self.state.monitoring.detach_task_progress(scope);
+            // A bound Windows instance belongs to the committed terminal
+            // cleanup path, even when it happens to be empty at Stop.
             #[cfg(windows)]
-            if stop_committed
-                && let Some((parent_id, instance_id)) = entry.instance_binding
-            {
-                let drained = {
-                    let process = entry.process.lock().await;
-                    let source_drained = *process.source_reader_exit.borrow()
-                        == Some(TaskSourceReaderExit::Drained);
-                    process.family_closed && source_drained
-                };
-                if !drained {
-                    return;
-                }
-                let path = entry.instance_dir;
-                let result = tokio::task::spawn_blocking(move || {
-                    crate::platform::script_file::cleanup::remove_task_instance(
-                        &path,
-                        &parent_id,
-                        &instance_id,
-                    )
-                })
-                .await
-                .unwrap_or_else(|_| {
-                    Err(Error::new(ErrorCode::Unavailable, "Task instance cleanup stopped"))
-                });
-                if let Err(error) = result {
-                    super::instance_dir::record_plugin_instance_cleanup_error(
-                        &self.state,
-                        &super::AgentKey {
-                            id: task_scope_key(scope),
-                            generation: scope.r#gen,
-                        },
-                        &error,
-                    );
-                }
+            if entry.instance_binding.is_some() {
                 return;
             }
             #[cfg(any(windows, target_os = "linux"))]
@@ -2110,12 +2134,6 @@ fn pre_native_auth_refusal(error: &Error) -> Option<&str> {
         .as_deref()?
         .strip_prefix("plugin.")?
         .strip_suffix(".start.auth_list")
-}
-
-/// Stable opaque key used only by local process containment and Job naming.
-/// It is never parsed as an Agent id and never written to the Agent table.
-pub(crate) fn task_scope_key(scope: &CommandScope) -> String {
-    format!("task-{}-{}", scope.task, scope.attempt_id)
 }
 
 #[cfg(any(windows, target_os = "linux"))]

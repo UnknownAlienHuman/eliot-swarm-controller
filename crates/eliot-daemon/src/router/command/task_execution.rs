@@ -659,13 +659,19 @@ impl Router {
         let proven = proof.is_some();
         let unproven = !proven && readback_scope.is_some();
         let prepared = if let Some(proof) = proof {
+            #[cfg(windows)]
+            let drained_instance = if let TaskStopProof::ProcessExited { identity, .. } = &proof {
+                self.inner.plugin_host.drained_task_instance(&intent.scope, identity).await
+            } else {
+                None
+            };
             let start = intent.scope.clone();
-            Some(
-                self.read_snapshot(move |reader| {
-                    reader.prepare_task_stop_proof(&start, &proof, wip.as_ref())
-                })
-                .await?,
-            )
+            let prepared = self.read_snapshot(move |reader| {
+                reader.prepare_task_stop_proof(&start, &proof, wip.as_ref())
+            }).await?;
+            #[cfg(windows)]
+            let prepared = prepared.with_drained_instance(drained_instance);
+            Some(prepared)
         } else {
             None
         };
@@ -692,7 +698,7 @@ impl Router {
         if proven && let Some(identity) = &intent.process_identity {
             self.inner
                 .plugin_host
-                .retire_task_plugin(&intent.scope, identity, false)
+                .retire_task_plugin(&intent.scope, identity)
                 .await;
         }
         if unproven {
@@ -980,26 +986,18 @@ impl Router {
             })
             .await?
         };
+        #[cfg(windows)]
+        let stop = if let TaskStopProof::ProcessExited { identity, .. } = proof {
+            stop.with_drained_instance(self.inner.plugin_host.drained_task_instance(scope, identity).await)
+        } else {
+            stop
+        };
         let change = self.inner.store.apply(stop).await?;
         self.publish_locked(&change.events);
         if let TaskStopProof::ProcessExited { identity, .. } = proof {
-            // A stopped process is not necessarily finished work. Preserve
-            // the instance for a parked executor or a later continuation.
-            #[cfg(windows)]
-            let retire_directory = {
-                let task_id = scope.task.clone();
-                self.read_snapshot(move |store| {
-                    let (task, _) = store.task_definition(&task_id)?;
-                    Ok(matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled))
-                })
-                .await
-                .unwrap_or(false)
-            };
-            #[cfg(not(windows))]
-            let retire_directory = false;
             self.inner
                 .plugin_host
-                .retire_task_plugin(scope, identity, retire_directory)
+                .retire_task_plugin(scope, identity)
                 .await;
         }
         Ok(())
@@ -2044,12 +2042,12 @@ impl Router {
         &self,
         scope: &CommandScope,
         refusal: TaskLaunchRefusal<'_>,
-        auth_exit: Option<(eliot_core::ProcessIdentity, i64, String)>,
+        auth_exit: Option<(eliot_core::ProcessIdentity, i64, bool)>,
         error: &Error,
     ) -> Result<()> {
         let auth_process_exit = auth_exit
             .as_ref()
-            .map(|(identity, observed_at_ms, _)| (identity, *observed_at_ms));
+            .map(|(identity, observed_at_ms, drained)| (identity, *observed_at_ms, *drained));
         let detail;
         let refusal = if error.failure_where.as_deref()
             == Some(eliot_store::TASK_ADOPTION_PROJECT_DRIFT)
@@ -2073,23 +2071,27 @@ impl Router {
             refusal
         };
         self.prepare_task_routing().await?;
-        let mut store = self.inner.store.admission().await;
-        let change = store.settle_task_launch_refused(
-            scope,
-            refusal,
-            auth_process_exit,
-            NativeWorkEvidence::ConfirmedAbsent,
-            &operation_id(),
-            now_ms(),
-        );
-        match change {
-            Ok(change) => {
-                self.publish_locked(&change.events);
+        let settled = {
+            let mut store = self.inner.store.admission().await;
+            match store.settle_task_launch_refused(
+                scope,
+                refusal,
+                auth_process_exit,
+                NativeWorkEvidence::ConfirmedAbsent,
+                &operation_id(),
+                now_ms(),
+            ) {
+                Ok(change) => {
+                    self.publish_locked(&change.events);
+                    change.value
+                }
+                Err(error) if transient_admission_change(&error) => return Ok(()),
+                Err(error) => return Err(error),
             }
-            Err(error) if transient_admission_change(&error) => return Ok(()),
-            Err(error) => return Err(error),
+        };
+        if settled && let Some((identity, _, _)) = auth_exit {
+            self.inner.plugin_host.retire_task_plugin(scope, &identity).await;
         }
-        drop(store);
         crate::logging::record(
             &self.secret_policy_snapshot(),
             "task.launch_refused",

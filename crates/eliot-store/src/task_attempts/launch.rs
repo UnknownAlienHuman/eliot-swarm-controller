@@ -81,7 +81,7 @@ impl Store {
         &mut self,
         scope: &CommandScope,
         refusal: TaskLaunchRefusal<'_>,
-        auth_process_exit: Option<(&ProcessIdentity, i64)>,
+        auth_process_exit: Option<(&ProcessIdentity, i64, bool)>,
         native_work: NativeWorkEvidence,
         stop_op_id: &str,
         now: i64,
@@ -133,7 +133,7 @@ impl Store {
                 return Ok(Change::without_events(false));
             }
             if auth_required {
-                let (identity, observed_at_ms) = auth_process_exit.ok_or_else(|| {
+                let (identity, observed_at_ms, drained) = auth_process_exit.ok_or_else(|| {
                     Error::new(
                         ErrorCode::ProcessCustodyUnproven,
                         "Native authentication refusal has no proved Task plugin exit",
@@ -158,6 +158,9 @@ impl Store {
                 let absent_proof = encode_runtime_json(&TaskStopProof::ConfirmedAbsent {
                     observed_at_ms,
                 })?;
+                if drained {
+                    intents::record_drained_task_instance_tx(tx, scope, scope)?;
+                }
                 transitions::clear_refused_process_tx(tx, scope, &absent_proof, &encoded_identity, now)?;
             }
             if current_start_absent

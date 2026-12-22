@@ -9,6 +9,16 @@ pub enum TaskIntentKind {
     RevisionChanged,
 }
 
+/// Filesystem identities captured by the host before dispatch, never inferred
+/// from the directory returned by an adopted Runtime.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskInstanceBinding {
+    pub leaf: String,
+    pub parent_identity: String,
+    pub directory_identity: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskClaimBlockerTransition {
@@ -485,6 +495,31 @@ pub(super) fn settle_task_stop_on(
     close_pending_on(tx, scope, TaskIntentKind::Start, CommandState::Failed, now)
 }
 
+/// Retain drain evidence with the original start in the Stop transaction.
+pub(super) fn record_drained_task_instance_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    start: &CommandScope,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_runtime_intents SET instance_drained=1
+         WHERE op_id=?1 AND scope_json=?2 AND kind='start'
+           AND instance_binding IS NOT NULL AND instance_drained=0
+           AND EXISTS (
+               SELECT 1 FROM task_attempt_custody c JOIN custody_binding b ON b.singleton=1
+               WHERE c.task_id=?3 AND c.gen=?4 AND c.attempt_id=?5
+                 AND c.custody_namespace=b.namespace)",
+        params![
+            start.op_id,
+            encode_json(start)?,
+            scope.task,
+            scope.r#gen,
+            scope.attempt_id
+        ],
+    ));
+    Ok(())
+}
+
 // Runtime intents already retain their operation reason. Keep retry metadata
 // alongside it so the original digest and once-per-intent notice survive boot.
 #[derive(Default, Serialize, Deserialize)]
@@ -897,21 +932,36 @@ impl Store {
 
     /// Bind the digest of the runtime-only Attempt credential to its dispatched start.
     /// The credential value never crosses the Store boundary.
-    pub fn bind_task_credential(&mut self, scope: &CommandScope, digest: &str) -> Result<()> {
+    pub fn bind_task_credential(
+        &mut self,
+        scope: &CommandScope,
+        digest: &str,
+        instance: Option<&TaskInstanceBinding>,
+    ) -> Result<()> {
         validate_task_credential_digest(digest)?;
+        let instance_json = instance.map(encode_json).transpose()?;
         let scope_json = encode_json(scope)?;
         self.task_write(|tx| {
             require_current_task_scope_on(tx, scope)?;
-            let intent: Option<(String, String, String, Option<String>)> = tx
+            let intent = tx
                 .query_row(
-                    "SELECT kind,state,scope_json,credential_digest
+                    "SELECT kind,state,scope_json,credential_digest,instance_binding
                      FROM task_runtime_intents WHERE op_id=?1",
                     [&scope.op_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(sql_error!())?;
-            let Some((kind, state, retained_scope, retained_digest)) = intent else {
+            let Some((kind, state, retained_scope, retained_digest, retained_instance)) = intent
+            else {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,
                     "Task credential intent is missing",
@@ -929,8 +979,14 @@ impl Store {
                     "Task credential intent is bound to another scope",
                 ));
             }
+            if retained_instance.is_some() && retained_instance != instance_json {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task start already owns a different plugin instance",
+                ));
+            }
             if let Some(retained_digest) = retained_digest {
-                if retained_digest == digest {
+                if retained_digest == digest && retained_instance == instance_json {
                     return Ok(());
                 }
                 return Err(Error::new(
@@ -946,9 +1002,74 @@ impl Store {
                 params![scope.task, scope.r#gen, scope.attempt_id, scope.op_id],
             ));
             db!(tx.execute(
-                "UPDATE task_runtime_intents SET credential_digest=?2
+                "UPDATE task_runtime_intents SET credential_digest=?2,instance_binding=?3
                  WHERE op_id=?1 AND credential_digest IS NULL",
-                params![scope.op_id, digest],
+                params![scope.op_id, digest, instance_json],
+            ));
+            Ok(())
+        })
+    }
+
+    /// Exact original start receipt. Old starts intentionally have no binding.
+    pub fn task_instance_binding(
+        &self,
+        scope: &CommandScope,
+    ) -> Result<Option<TaskInstanceBinding>> {
+        self.ensure_committed_reads()?;
+        let body: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT instance_binding FROM task_runtime_intents
+                 WHERE op_id=?1 AND scope_json=?2 AND kind='start'",
+                params![scope.op_id, encode_json(scope)?],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?
+            .flatten();
+        body.as_deref().map(decode_runtime_json).transpose()
+    }
+
+    /// Boot/lag recovery only reads the sparse set of drained receipts.
+    /// The normal path reads one Task after its terminal or Stop event.
+    pub fn retired_task_instances(
+        &self,
+        task: Option<&str>,
+    ) -> Result<Vec<(CommandScope, TaskInstanceBinding)>> {
+        self.ensure_committed_reads()?;
+        let predicate = if task.is_some() {
+            "AND i.task_id=?1"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT i.scope_json,i.instance_binding
+             FROM task_runtime_intents i INDEXED BY task_instance_drained
+             JOIN tasks t ON t.id=i.task_id
+             WHERE i.instance_drained=1 AND t.status IN ('done','cancelled') {predicate}"
+        );
+        let mut stmt = db!(self.connection.prepare(&sql));
+        let mut rows = db!(stmt.query(rusqlite::params_from_iter(task)));
+        let mut ready = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            ready.push((
+                decode_runtime_json(&db!(row.get::<_, String>(0)))?,
+                decode_runtime_json(&db!(row.get::<_, String>(1)))?,
+            ));
+        }
+        Ok(ready)
+    }
+
+    pub fn settle_task_instance_removal(
+        &mut self,
+        start: &CommandScope,
+        binding: &TaskInstanceBinding,
+    ) -> Result<()> {
+        self.task_write(|tx| {
+            db!(tx.execute(
+                "UPDATE task_runtime_intents SET instance_drained=0,instance_binding=NULL
+                 WHERE op_id=?1 AND scope_json=?2 AND instance_binding=?3 AND instance_drained=1",
+                params![start.op_id, encode_json(start)?, encode_json(binding)?],
             ));
             Ok(())
         })
