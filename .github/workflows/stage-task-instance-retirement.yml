@@ -1,0 +1,25 @@
+name: Windows Task instance retirement
+on:
+  push:
+    branches: [stage/task-instance-retirement]
+permissions:
+  contents: read
+jobs:
+  tested-source:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 1feab042f7360efac43a7f9c93117dc23caf49f7
+      - name: Verify exact product source
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '1feab042f7360efac43a7f9c93117dc23caf49f7') { throw 'wrong commit' }
+          if ((git show -s --format=%T HEAD) -ne '2a2111be342236d07c90119f2618b563ae5ecf68') { throw 'wrong tree' }
+          git show -s --format='%H %T'
+      - name: Test Windows directory retirement and Store proofs
+        run: cargo test --locked -p eliot-daemon -p eliot-store --lib
+      - name: Check Windows CLI
+        run: cargo check --locked -p eliot --bin swarm
