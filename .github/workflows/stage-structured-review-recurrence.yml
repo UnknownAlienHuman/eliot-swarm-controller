@@ -1,0 +1,25 @@
+name: Windows structured review recurrence
+on:
+  push:
+    branches: [stage/structured-review-recurrence]
+permissions:
+  contents: read
+jobs:
+  tested-source:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 3f70b0ab92bf2f2de54bf50d408a3399993c062e
+      - name: Verify exact product source
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '3f70b0ab92bf2f2de54bf50d408a3399993c062e') { throw 'wrong commit' }
+          if ((git show -s --format=%T HEAD) -ne '6023ef3da4f133142b078e67dc0e97c79bc88ced') { throw 'wrong tree' }
+          git show -s --format='%H %T'
+      - name: Test Core Verdict shape and Store review settlement
+        run: cargo test --locked -p eliot-core -p eliot-store --lib
+      - name: Check Windows CLI and daemon
+        run: cargo check --locked -p eliot --bin swarm
