@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = PROJECT_OWNER_POLICY_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = TASK_CHECKPOINT_STEP_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -128,6 +128,7 @@ const GIT_RESOURCE_DEADLINE_INDEX_VERSION: i64 = 230;
 const BACKGROUND_WAKE_PRUNE_DEADLINE_VERSION: i64 = 231;
 const TASK_INSTANCE_START_RECEIPT_VERSION: i64 = 232;
 const PROJECT_OWNER_POLICY_VERSION: i64 = 233;
+const TASK_CHECKPOINT_STEP_VERSION: i64 = 234;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -901,6 +902,7 @@ impl Store {
                  words TEXT NOT NULL,
                  PRIMARY KEY(project,decision_id,revision)
              ) WITHOUT ROWID;");
+        migrate!(TASK_CHECKPOINT_STEP_VERSION => include_str!("../../migrations/task_checkpoint_step.sql"));
         Ok(())
     }
 

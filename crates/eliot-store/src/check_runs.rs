@@ -1774,7 +1774,7 @@ fn settle_superseded_scanner_exit_tx(
 
 /// A local scan runs in the retained Workspace, independently of the
 /// executor's native stop proof. Superseding the CheckRun is not process exit.
-pub(super) fn local_scan_custody_open_on(conn: &Connection, scope: &CommandScope) -> Result<bool> {
+pub(crate) fn local_scan_custody_open_on(conn: &Connection, scope: &CommandScope) -> Result<bool> {
     Ok(db!(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM check_runs
            WHERE task_id=?1 AND gen=?2 AND attempt_id=?3

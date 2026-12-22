@@ -1,7 +1,7 @@
 //! Owner-registered project rule authority and dispatch fences.
 
 use super::*;
-use eliot_core::ErrorCode;
+use eliot_core::{ErrorCode, api::{FrozenGitFetch, ProjectGitPublicationView}};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -1479,4 +1479,115 @@ fn project_registration_from_row(
         git_refreshing: false,
         git_watch_unsupported: false,
     })
+}
+
+fn publication_stale(message: &str) -> Error {
+    Error::new(ErrorCode::StaleSubject, message)
+}
+
+pub(crate) fn verify_publication_target(
+    conn: &Connection,
+    project_id: &str,
+    transport: &FrozenGitFetch,
+) -> Result<ProjectGitPublicationView> {
+    publication_target_if_registered(conn, project_id, transport)?
+        .ok_or_else(publication_registration_unavailable)
+}
+
+/// Distinguish no registration row from a present but unauthorized target.
+/// An absent row is not publication authority.
+pub(crate) fn publication_target_if_registered(
+    conn: &Connection,
+    project_id: &str,
+    transport: &FrozenGitFetch,
+) -> Result<Option<ProjectGitPublicationView>> {
+    let Some(project) = crate::projects::project_registration_tx(conn, project_id)? else {
+        return Ok(None);
+    };
+    if project.id == transport.repository
+        && transport.registration_revision < project.revision
+        && crate::projects::publication_revision(conn, project_id)?
+            .is_none_or(|since| transport.registration_revision < since)
+    {
+        return Err(
+            publication_stale("The registered publication target changed before sending")
+                .with_where("publication.admission.registration"),
+        );
+    }
+    verify_exact_publication_target(&project, transport).map(Some)
+}
+
+// Observing completed publication is not authority to send or delete.
+pub(crate) fn verify_finished_pr_readback_target(
+    conn: &Connection,
+    project_id: &str,
+    transport: &FrozenGitFetch,
+) -> Result<(ProjectGitPublicationView, i64)> {
+    let publication_since = crate::projects::publication_revision(conn, project_id)?
+        .ok_or_else(|| {
+            publication_stale("Publication registration boundary is unavailable")
+                .with_where("publication.target.registration")
+        })?;
+    let project = registered_publication_project(conn, project_id)?;
+    let publication = verify_exact_publication_target(&project, transport)?;
+    Ok((publication, publication_since))
+}
+
+fn registered_publication_project(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<core::api::ProjectRegistrationView> {
+    crate::projects::project_registration_tx(conn, project_id)?
+        .ok_or_else(publication_registration_unavailable)
+}
+
+pub(crate) fn publication_registration_unavailable() -> Error {
+    publication_stale("Publication project registration is unavailable")
+        .with_where("publication.target.registration")
+}
+
+fn verify_exact_publication_target(
+    project: &core::api::ProjectRegistrationView,
+    transport: &FrozenGitFetch,
+) -> Result<ProjectGitPublicationView> {
+    let git = project.git.as_ref();
+    let publication = git
+        .and_then(|git| git.publication.as_ref())
+        .ok_or_else(|| {
+            publication_stale("The registered publication policy is unavailable")
+                .with_where("publication.target.registration")
+        })?;
+    let hardened = publication.hardened.as_ref();
+    if project.id != transport.repository
+        || transport.registration_revision > project.revision
+        || transport.remote != "origin"
+        || project.checkout != transport.canonical_checkout
+        || project.repo_common_dir != transport.common_dir
+        || transport.source_ref != "refs/heads/main"
+        || hardened != transport.hardened.as_ref().map(|binding| &binding.policy)
+        || (hardened.is_some()
+            && publication.github_cli.as_ref()
+                != transport.hardened.as_ref().map(|binding| &binding.cli))
+        || git
+            .and_then(|git| git.credential_helper)
+            .filter(|_| hardened.is_none())
+            != transport
+                .credential_helper
+                .as_ref()
+                .map(|_| core::api::GitCredentialHelper::Manager)
+        || publication.remotes.get(&transport.remote) != Some(&transport.endpoint)
+    {
+        return Err(
+            publication_stale("Publication target or its registered authority changed")
+                .with_where("publication.target.registration"),
+        );
+    }
+    if !publication.supports_hardened_task_publication() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "Hardened Task publication requires main mode or pull-request mode with a GitHub CLI user",
+        )
+        .with_where("publication.hardened.forge_steps"));
+    }
+    Ok(publication.clone())
 }

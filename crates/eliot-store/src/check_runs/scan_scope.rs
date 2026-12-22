@@ -14,6 +14,11 @@ pub(super) fn scan_scope_is_ready_on(
     if !scope_is_current(state, scope) {
         return Ok(false);
     }
+    if let Some(authorized) =
+        crate::task_attempts::checkpoint::checkpoint_scan_authorized_on(conn, scope, key)?
+    {
+        return Ok(authorized);
+    }
     if state.status == TaskStatus::Checking
         && !matches!(crate::tasks::task_result_on(conn, &scope.task)?,
             Some(TaskResult::Change {scope: current, base, tree, commit, ..})

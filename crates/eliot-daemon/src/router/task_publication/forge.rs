@@ -432,32 +432,21 @@ impl Router {
             Some(TaskForgeIntent::Branch { old_oid, .. }) => old_oid.as_deref(),
             _ => None,
         };
-        let settle = |outcome| self.settle_forge(&current, outcome);
-        match git.branch_tip(head_ref).await {
-            Ok(Some(tip)) => match git.branch_reachability(head_ref, new_oid, &tip).await {
-                Ok((observed, true)) => settle(TaskForgeOutcome::BranchPublished(observed)).await,
-                Ok((_, false)) if lease_rejected => settle(TaskForgeOutcome::LeaseLost).await,
-                Ok((observed, false))
-                    if observed == expected_old.unwrap_or_default()
-                        && sender_gone
-                        && (!current.sender_started || git.local_endpoint()) =>
-                {
-                    settle(TaskForgeOutcome::NotSent).await
-                }
-                Ok(_) => settle(TaskForgeOutcome::Unknown).await,
-                Err(_) => settle(TaskForgeOutcome::Unreadable).await,
-            },
-            Ok(None) if lease_rejected => settle(TaskForgeOutcome::LeaseLost).await,
-            Ok(None)
-                if expected_old.is_none()
-                    && sender_gone
-                    && (!current.sender_started || git.local_endpoint()) =>
-            {
-                settle(TaskForgeOutcome::NotSent).await
-            }
-            Ok(None) => settle(TaskForgeOutcome::Unknown).await,
-            Err(_) => settle(TaskForgeOutcome::Unreadable).await,
-        }
+        let observation = match git.branch_tip(head_ref).await {
+            Ok(Some(tip)) => git
+                .branch_reachability(head_ref, new_oid, &tip)
+                .await
+                .map(Some),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let outcome = branch_readback_outcome(
+            observation,
+            expected_old,
+            sender_gone && (!current.sender_started || git.local_endpoint()),
+            lease_rejected,
+        );
+        self.settle_forge(&current, outcome).await
     }
 
     pub(super) async fn drive_pr_publication(
@@ -753,5 +742,28 @@ impl Router {
             self.cleanup_publication_view(&step.id);
         }
         Ok(successor.map_or(PublicationProgress::Idle, PublicationProgress::NextStep))
+    }
+}
+
+// A remote read is evidence, not permission to send again. Only a closed
+// sender that never started (or a quiescent local endpoint) can prove no
+// effect from an unchanged ref. A proved descendant settles the exact send.
+fn branch_readback_outcome(
+    observation: Result<Option<(String, bool)>>,
+    expected_old: Option<&str>,
+    can_prove_not_sent: bool,
+    lease_rejected: bool,
+) -> TaskForgeOutcome {
+    match observation {
+        Ok(Some((observed, true))) => TaskForgeOutcome::BranchPublished(observed),
+        Ok(_) if lease_rejected => TaskForgeOutcome::LeaseLost,
+        Ok(Some((observed, false)))
+            if can_prove_not_sent && Some(observed.as_str()) == expected_old =>
+        {
+            TaskForgeOutcome::NotSent
+        }
+        Ok(None) if can_prove_not_sent && expected_old.is_none() => TaskForgeOutcome::NotSent,
+        Ok(_) => TaskForgeOutcome::Unknown,
+        Err(_) => TaskForgeOutcome::Unreadable,
     }
 }

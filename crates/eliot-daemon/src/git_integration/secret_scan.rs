@@ -294,6 +294,13 @@ pub(crate) async fn prepare_secret_scan_bound(
 }
 
 impl PreparedSecretScan {
+    /// An early admission hint only. Preparing the exact scan still
+    /// captures and verifies its executable and configuration.
+    pub(crate) fn require_executable() -> Result<()> {
+        let environment = LocalProcessEnvironment::capture()?;
+        scan_executable(&environment, SECRET_SCANNER).map(|_| ())
+    }
+
     pub(crate) async fn for_publication(
         workspace: &str,
         common: &str,

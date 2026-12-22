@@ -3,6 +3,40 @@
 use super::*;
 
 impl Store {
+    /// Read in one committed snapshot for the current managed executor Workspace.
+    /// It does not admit a checkpoint, freeze an origin or authorize a send.
+    pub fn task_checkpoint_watch(&self, task: &str) -> Result<Option<TaskCheckpointWatch>> {
+        self.ensure_committed_reads()?;
+        task_checkpoint_watch_on(&self.connection, task)
+    }
+
+    /// Rebuild native ref hints after startup or EventBus lag. Only occupied
+    /// Attempts are candidates; the exact point reader checks live authority.
+    pub fn active_task_checkpoint_watches(&self) -> Result<Vec<TaskCheckpointWatch>> {
+        self.ensure_committed_reads()?;
+        let ids = {
+            let mut query = db!(self.connection.prepare_cached(
+                "SELECT t.id FROM task_attempts a INDEXED BY task_attempts_account_occupied
+                 CROSS JOIN tasks t ON t.id=a.task_id AND t.gen=a.gen AND t.current_attempt_id=a.attempt_id
+                 WHERE a.status IN ('starting','running','stopping','lost') AND a.status='running'
+                   AND a.role='executor' AND t.status='running' AND t.kind='change'",
+            ));
+            let mut rows = db!(query.query([]));
+            let mut ids = Vec::<String>::new();
+            while let Some(row) = db!(rows.next()) {
+                ids.push(db!(row.get(0)));
+            }
+            ids
+        };
+        let mut watches = Vec::new();
+        for task in ids {
+            if let Some(watch) = task_checkpoint_watch_on(&self.connection, &task)? {
+                watches.push(watch);
+            }
+        }
+        Ok(watches)
+    }
+
     /// Page retained Task workspaces in stable Task/generation/Attempt order.
     /// The cursor is a custody identity so callers can resume across Tasks.
     pub fn task_cache_workspace_page(
@@ -676,6 +710,127 @@ pub struct TaskWorkspaceHandoff {
     pub source_revision: i64,
     pub tip: String,
     pub comparison_base: String,
+}
+
+pub(crate) fn task_checkpoint_watch_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<TaskCheckpointWatch>> {
+    type WatchRow = (i64, i64, String, String, String, String, String);
+    let row: Option<WatchRow> = db!(conn.query_row(
+        "SELECT t.rev,t.gen,a.attempt_id,t.project_id,s.scope_json,c.workspace_json,c.process_identity_json
+         FROM tasks t
+         JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+         JOIN task_custody_with_workspace c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+         JOIN task_runtime_intents s ON s.op_id=(SELECT i.op_id FROM task_runtime_intents i
+            WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id AND i.kind='start'
+            ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1)
+         WHERE t.id=?1 AND t.kind='change' AND t.status='running'
+           AND a.role='executor' AND a.status='running' AND a.authorized_rev=t.rev
+           AND s.state='applied' AND s.source_state='open' AND c.process_identity_json IS NOT NULL
+           AND json_extract(s.scope_json,'$.op_id')=s.op_id AND json_extract(s.scope_json,'$.rev')=s.rev
+           AND c.stop_proof_json IS NULL AND c.workspace_id='task:'||a.attempt_id
+           AND c.workspace_ready=1 AND c.workspace_state='ready'
+           AND NOT EXISTS(SELECT 1 FROM task_remote_runtimes r
+               WHERE r.swarm_task_id=a.task_id AND r.gen=a.gen AND r.attempt_id=a.attempt_id)
+           AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i
+               WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
+                 AND i.kind='stop' AND i.state IN ('planned','sending','unknown'))",
+        [task], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
+    ).optional());
+    let Some((revision, generation, attempt, project_id, scope_json, workspace_json, process_json)) =
+        row
+    else {
+        return Ok(None);
+    };
+    if crate::tasks::integration_control_pending(conn, task)? {
+        return Ok(None);
+    }
+    let runtime: CommandScope = runtime::decode_runtime_json(&scope_json)?;
+    runtime.validate()?;
+    let process: core::ProcessIdentity = runtime::decode_runtime_json(&process_json)?;
+    let workspace: TaskWorkspaceReadback = runtime::decode_runtime_json(&workspace_json)?;
+    let input = &workspace.preparation;
+    let branch = runtime.workspace_branch(AttemptRole::Executor);
+    if runtime.task != task
+        || runtime.r#gen != generation
+        || runtime.attempt_id != attempt
+        || runtime.rev > revision
+        || input.project != project_id
+        || input.requested_branch != branch
+        || process.pid == 0
+        || process.start_time == 0
+        || process.host_boot_id.is_empty()
+        || !ulid::Ulid::from_string(task).is_ok_and(|id| id.to_string() == task)
+    {
+        return Ok(None);
+    }
+    let Some(registration) = crate::projects::project_registration_tx(conn, &project_id)? else {
+        return Ok(None);
+    };
+    if core::workspace_path_key(&input.repo_path)
+        != core::workspace_path_key(&registration.checkout)
+        || core::workspace_path_key(&input.repo_common_dir)
+            != core::workspace_path_key(&registration.repo_common_dir)
+        || registration
+            .git
+            .as_ref()
+            .and_then(|git| git.publication.as_ref())
+            .is_none_or(|publication| {
+                !publication.remotes.contains_key("origin")
+                    || publication.task_publication == core::api::TaskPublicationMode::Main
+                    || publication.hardened.is_some()
+            })
+    {
+        return Ok(None);
+    }
+    let comparison_base = workspace
+        .handoff
+        .as_ref()
+        .map_or(input.base_oid.as_str(), |handoff| &handoff.comparison_base);
+    if crate::tasks::task_launch_binding_on(conn, task)?.is_some_and(|launch| {
+        launch.branch.is_some()
+            || !launch.matches_project(&registration)
+            || !launch.matches_workspace(input, comparison_base)
+    }) {
+        return Ok(None);
+    }
+    if workspace
+        .worktree_identity
+        .as_deref()
+        .is_some_and(|identity| identity.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    Ok(Some(TaskCheckpointWatch {
+        runtime,
+        revision,
+        project_id,
+        registration_revision: registration.revision,
+        repo_path: input.repo_path.clone(),
+        common_dir: input.repo_common_dir.clone(),
+        worktree_path: input.worktree_path.clone(),
+        worktree_identity: workspace.worktree_identity,
+        comparison_base: comparison_base.to_owned(),
+        head_ref: format!("refs/heads/{branch}"),
+    }))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCheckpointWatch {
+    pub runtime: CommandScope,
+    pub revision: i64,
+    pub project_id: String,
+    pub registration_revision: i64,
+    pub repo_path: String,
+    pub common_dir: String,
+    pub worktree_path: String,
+    // Older Workspace receipts and non-Windows hosts may not have one.
+    // The caller must verify the live Git binding before observing the ref.
+    pub worktree_identity: Option<String>,
+    pub comparison_base: String,
+    pub head_ref: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

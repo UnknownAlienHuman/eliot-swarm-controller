@@ -271,11 +271,15 @@ struct CapturedOutput {
     check_stderr: Option<Vec<u8>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum IntegrationOwner {
     Command,
     Task,
     Resource,
+    CheckpointSend {
+        boot: String,
+        installed_scan: Box<eliot_core::api::SecretScanKey>,
+    },
 }
 
 #[derive(Clone)]
@@ -311,6 +315,21 @@ impl IntegrationLease {
         }
     }
 
+    pub(crate) fn for_checkpoint_send(
+        store: &crate::rpc_latency::StoreHandle,
+        id: &str,
+        boot: String,
+        installed_scan: eliot_core::api::SecretScanKey,
+    ) -> Self {
+        Self {
+            owner: IntegrationOwner::CheckpointSend {
+                boot,
+                installed_scan: Box::new(installed_scan),
+            },
+            ..Self::for_task_step(store, id)
+        }
+    }
+
     pub(crate) fn for_resource(store: &crate::rpc_latency::StoreHandle, id: &str) -> Self {
         Self {
             owner: IntegrationOwner::Resource,
@@ -327,13 +346,26 @@ impl IntegrationLease {
         command: tokio::process::Command,
     ) -> std::result::Result<OwnedChild, AgentSpawnError> {
         // An existing arm marker may describe an earlier, unproven spawn.
-        let armed = match self.owner {
+        let armed = match &self.owner {
             IntegrationOwner::Task => {
                 self.store
                     .arm_task_integration_sender(&self.command_id)
                     .await
             }
             IntegrationOwner::Command => self.store.arm_integration_process(&self.command_id).await,
+            IntegrationOwner::CheckpointSend {
+                boot,
+                installed_scan,
+            } => self
+                .store
+                .arm_task_checkpoint_send(&self.command_id, boot, installed_scan)
+                .await
+                .and_then(|armed| {
+                    armed.then_some(()).ok_or_else(|| {
+                        Error::new(ErrorCode::StaleSubject, "Checkpoint send lease changed")
+                    })
+                }),
+
             IntegrationOwner::Resource => {
                 self.store
                     .bind_git_sender(&self.command_id, true, None)
@@ -342,16 +374,31 @@ impl IntegrationLease {
         };
         armed.map_err(AgentSpawnError::Uncertain)?;
         #[cfg(windows)]
-        {
-            OwnedChild::spawn_integration(command, &self.scratch_id, async |identity| {
-                self.record_process(identity).await
-            })
-            .await
-        }
+        let spawn = OwnedChild::spawn_integration(command, &self.scratch_id, async |identity| {
+            self.record_process(identity).await
+        })
+        .await;
         #[cfg(not(windows))]
+        let spawn = spawn_process(command);
+        if let IntegrationOwner::CheckpointSend { boot, .. } = &self.owner
+            && matches!(
+                &spawn,
+                Err(AgentSpawnError::NotSpawned(_) | AgentSpawnError::ProgramUnrunnable(_))
+            )
         {
-            spawn_process(command)
+            let reset = self
+                .store
+                .reset_unspawned_task_checkpoint_send(&self.command_id, boot)
+                .await
+                .map_err(AgentSpawnError::Uncertain)?;
+            if !reset {
+                return Err(AgentSpawnError::Uncertain(Error::new(
+                    ErrorCode::StaleSubject,
+                    "Checkpoint no-spawn receipt changed",
+                )));
+            }
         }
+        spawn
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -359,12 +406,23 @@ impl IntegrationLease {
         &self,
         process: &eliot_core::ProcessIdentity,
     ) -> eliot_core::Result<()> {
-        match self.owner {
+        match &self.owner {
             IntegrationOwner::Task => {
                 self.store
                     .record_task_integration_sender(&self.command_id, process)
                     .await
             }
+            IntegrationOwner::CheckpointSend { boot, .. } => self
+                .store
+                .record_task_checkpoint_send_process(&self.command_id, boot, process)
+                .await?
+                .then_some(())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::StaleSubject,
+                        "Checkpoint process receipt changed",
+                    )
+                }),
             IntegrationOwner::Command => {
                 self.store
                     .record_integration_process(&self.command_id, process)
@@ -379,12 +437,14 @@ impl IntegrationLease {
     }
 
     pub(crate) async fn process_closed(&self) -> eliot_core::Result<()> {
-        match self.owner {
+        match &self.owner {
             IntegrationOwner::Task => {
                 self.store
                     .close_task_integration_sender(&self.command_id)
                     .await
             }
+            // Preserve sender birth until exact remote readback reconciles it.
+            IntegrationOwner::CheckpointSend { .. } => Ok(()),
             IntegrationOwner::Command => {
                 self.store.clear_integration_process(&self.command_id).await
             }
@@ -582,6 +642,102 @@ pub(crate) async fn git_output(
     Ok(capture.bytes)
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Clone, Copy)]
+pub(crate) enum CheckpointRefEffect {
+    Pin,
+    Release,
+}
+
+impl GitProcess<'static> {
+    /// The checkpoint uses the existing named Git Job/process group, but
+    /// records its exact pin phase before the child may consume input.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "The admitted Git pin enters existing integration custody."
+    )]
+    pub(crate) async fn start_checkpoint_ref(
+        mut command: Command,
+        store: &crate::rpc_latency::StoreHandle,
+        id: &str,
+        boot: &str,
+        effect: CheckpointRefEffect,
+    ) -> eliot_core::Result<(Self, eliot_core::ProcessIdentity)> {
+        let rejected = || Error::new(ErrorCode::StaleSubject, "Checkpoint pin lease changed");
+        let armed = match effect {
+            CheckpointRefEffect::Pin => store.arm_checkpoint_pin(id, boot).await?,
+            CheckpointRefEffect::Release => store.arm_task_checkpoint_release(id, boot).await?,
+        };
+        if !armed {
+            return Err(rejected());
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let record = async |identity: &eliot_core::ProcessIdentity| {
+            let recorded = match effect {
+                CheckpointRefEffect::Pin => {
+                    store
+                        .record_checkpoint_pin_process(id, boot, identity)
+                        .await?
+                }
+                CheckpointRefEffect::Release => {
+                    store
+                        .record_task_checkpoint_release_process(id, boot, identity)
+                        .await?
+                }
+            };
+            recorded.then_some(()).ok_or_else(rejected)
+        };
+        #[cfg(windows)]
+        let spawn = OwnedChild::spawn_integration(command, id, record).await;
+        #[cfg(target_os = "linux")]
+        let spawn = spawn_process(command);
+        let mut child = match spawn {
+            Ok(child) => child,
+            Err(AgentSpawnError::NotSpawned(error) | AgentSpawnError::ProgramUnrunnable(error)) => {
+                let settled = match effect {
+                    CheckpointRefEffect::Pin => store.refuse_checkpoint_pin(id, boot, None).await?,
+                    CheckpointRefEffect::Release => {
+                        store
+                            .reset_unspawned_task_checkpoint_release(id, boot)
+                            .await?
+                    }
+                };
+                if !settled {
+                    return Err(rejected());
+                }
+                return Err(error);
+            }
+            Err(AgentSpawnError::Uncertain(error)) => return Err(error),
+        };
+        let observer = child.observer().ok();
+        let identity = match child.root_process_identity() {
+            Ok(identity) => identity,
+            Err(error) => {
+                terminate_and_wait(&mut child, observer.as_ref()).await;
+                return Err(error);
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if let Err(error) = record(&identity).await {
+            terminate_and_wait(&mut child, observer.as_ref()).await;
+            return Err(error);
+        }
+        Ok((
+            Self {
+                child,
+                input: None,
+                observer,
+            },
+            identity,
+        ))
+    }
+}
+
 impl<'a> GitProcess<'a> {
     #[expect(
         clippy::disallowed_types,
@@ -644,6 +800,44 @@ impl<'a> GitProcess<'a> {
         grace: Duration,
         read: impl FnOnce(GitStdout) -> F,
     ) -> GitCapture<T> {
+        let input = self.input;
+        self.capture_protocol(
+            deadline,
+            cancellation,
+            stderr_limit,
+            grace,
+            |stdin, stdout| async move {
+                let write = async move {
+                    if let Some(bytes) = input {
+                        let mut pipe = stdin.ok_or_else(|| {
+                            Error::new(ErrorCode::ProcessPipes, "Git stdin is unavailable")
+                        })?;
+                        pipe.write_all(bytes)
+                            .await
+                            .map_err(|_| Error::new(ErrorCode::Unavailable, "Git stdin failed"))?;
+                        pipe.shutdown().await.map_err(|_| {
+                            Error::new(ErrorCode::Unavailable, "Git stdin close failed")
+                        })?;
+                    }
+                    Ok(())
+                };
+                let (out, ()) = tokio::try_join!(read(stdout), write)?;
+                Ok(out)
+            },
+        )
+        .await
+    }
+
+    /// Use the same leaf supervision for protocols that need to read an
+    /// acknowledgement before supplying the rest of their bounded input.
+    pub(crate) async fn capture_protocol<T, F: Future<Output = eliot_core::Result<T>>>(
+        &mut self,
+        deadline: Option<Instant>,
+        cancellation: Option<&mut watch::Receiver<bool>>,
+        stderr_limit: usize,
+        grace: Duration,
+        exchange: impl FnOnce(Option<ChildStdin>, GitStdout) -> F,
+    ) -> GitCapture<T> {
         let counter = deadline.is_none().then(|| Arc::new(AtomicU64::new(0)));
         let progress = watch_progress(
             self.observer.clone(),
@@ -651,34 +845,22 @@ impl<'a> GitProcess<'a> {
             counter.clone(),
             None,
         );
-        let input = self.input;
         let stdin = self.child.take_stdin();
         let stdout = self.child.take_stdout();
         let stderr = self.child.take_stderr();
         let pipes = async move {
             let missing = || Error::new(ErrorCode::ProcessPipes, "Git pipes are unavailable");
-            let write = async move {
-                if let Some(bytes) = input {
-                    let mut pipe = stdin.ok_or_else(missing)?;
-                    pipe.write_all(bytes)
-                        .await
-                        .map_err(|_| Error::new(ErrorCode::Unavailable, "Git stdin failed"))?;
-                    pipe.shutdown().await.map_err(|_| {
-                        Error::new(ErrorCode::Unavailable, "Git stdin close failed")
-                    })?;
-                }
-                Ok(())
-            };
-            let (out, err, ()) = tokio::try_join!(
-                read(ProgressReader(stdout.ok_or_else(missing)?, counter.clone())),
+            tokio::try_join!(
+                exchange(
+                    stdin,
+                    ProgressReader(stdout.ok_or_else(missing)?, counter.clone())
+                ),
                 git_output(
                     ProgressReader(stderr.ok_or_else(missing)?, counter),
                     stderr_limit,
                     "git.stderr"
-                ),
-                write,
-            )?;
-            Ok((out, err))
+                )
+            )
         };
         let mut running = RunningProcess::new(&mut self.child, self.observer.as_ref());
         match running

@@ -519,9 +519,36 @@ pub(crate) struct PublicationGit {
 #[derive(PartialEq, Eq)]
 pub(crate) enum PushReply {
     LeaseLost,
+    AlreadyPresent,
     AccessDenied,
     Unsettled,
     Other,
+}
+
+// Use only the exact porcelain record for the single requested refspec.
+// The caller checks complete, quiescent output from a non-interrupted child.
+fn exact_unsent_push_reply(
+    exit_code: Option<i32>,
+    stdout: &[u8],
+    refspec: &str,
+) -> Option<PushReply> {
+    std::str::from_utf8(stdout).ok()?.lines().find_map(|line| {
+        let mut fields = line.split('\t');
+        let status = fields.next()?;
+        if fields.next() != Some(refspec) {
+            return None;
+        }
+        match (exit_code, status, fields.next()?, fields.next()) {
+            (
+                Some(1),
+                "!",
+                "[rejected] (stale info)" | "[remote rejected] (incorrect old value provided)",
+                None,
+            ) => Some(PushReply::LeaseLost),
+            (Some(0), "=", "[up to date]", None) => Some(PushReply::AlreadyPresent),
+            _ => None,
+        }
+    })
 }
 
 impl PublicationGit {
@@ -553,6 +580,30 @@ impl PublicationGit {
         shutdown: watch::Receiver<bool>,
     ) -> Result<Self> {
         Self::open_transport(root, id, frozen, shutdown, false).await
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) async fn open_checkpoint(
+        root: &Path,
+        step: &eliot_store::TaskCheckpointStep,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Self> {
+        if step.transport.source_ref != MAIN
+            || step.transport.advertised_oid != step.input.workspace.comparison_base
+            || step.transport.hardened.is_some()
+        {
+            return Err(not_allowed(
+                "Checkpoint transport differs from its admitted Project",
+            ));
+        }
+        Self::open_transport(
+            root,
+            &step.input.scope.op_id,
+            &step.transport,
+            shutdown,
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn open(
@@ -690,6 +741,54 @@ impl PublicationGit {
             .strip_suffix('\0')
             .ok_or_else(|| unavailable("Rebuilt path listing is incomplete"))?;
         Ok(paths.split('\0').map(str::to_owned).collect())
+    }
+
+    /// A checkpoint publishes the objects of every newly reachable commit,
+    /// not just the final tree. Check paths from the complete exact range.
+    pub(crate) async fn checkpoint_history_paths(
+        &self,
+        base: &str,
+        tip: &str,
+    ) -> Result<Vec<String>> {
+        if !self.ancestor(base, tip).await? {
+            return Err(not_allowed(
+                "Checkpoint tip does not descend from its admitted range",
+            ));
+        }
+        let range = format!("{base}..{tip}");
+        let output = self
+            .require_success(&[
+                "log",
+                "--format=",
+                "--no-notes",
+                "--no-show-signature",
+                "--full-history",
+                "--diff-merges=separate",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                &range,
+                "--",
+            ])
+            .await?;
+        if output.is_empty() {
+            return Ok(Vec::new());
+        }
+        let paths = std::str::from_utf8(&output)
+            .map_err(|_| not_allowed("Checkpoint paths are not valid UTF-8"))?;
+        let paths = paths
+            .strip_suffix('\0')
+            .ok_or_else(|| unavailable("Checkpoint path listing is incomplete"))?;
+        let mut paths: Vec<String> = paths
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths)
     }
 
     pub(crate) async fn prepare_check_checkout(
@@ -1274,27 +1373,13 @@ impl PublicationGit {
             .await;
         self.process.integration_sender = None;
         let result = result?;
-        let lease_lost = result.quiescent
-            && !result.interrupted
-            && result.exit_code == Some(1)
-            && std::str::from_utf8(&result.stdout).is_ok_and(|stdout| {
-                stdout.lines().any(|line| {
-                    let mut parts = line.split('\t');
-                    parts.next() == Some("!")
-                        && parts.next() == Some(refspec.as_str())
-                        && matches!(
-                            parts.next(),
-                            Some(
-                                "[rejected] (stale info)"
-                                    | "[remote rejected] (incorrect old value provided)"
-                            )
-                        )
-                })
-            });
         Ok(if !result.quiescent {
             PushReply::Unsettled
-        } else if lease_lost {
-            PushReply::LeaseLost
+        } else if let Some(reply) = (!result.interrupted)
+            .then(|| exact_unsent_push_reply(result.exit_code, &result.stdout, &refspec))
+            .flatten()
+        {
+            reply
         } else if result.quiescent && !result.interrupted && result.access_denied {
             PushReply::AccessDenied
         } else {

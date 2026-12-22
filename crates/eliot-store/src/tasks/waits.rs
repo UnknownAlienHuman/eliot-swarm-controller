@@ -52,12 +52,12 @@ pub(crate) const TASK_LOCAL_INFRA_RETRIES: &str = "SELECT t.id AS task_id,
 // instead needs the original step to remain open for reconciliation.
 pub(crate) const TASK_INTEGRATION_RETRY_READY: &str = "CASE WHEN t.held_reason='infra' THEN
     NOT EXISTS(SELECT 1 FROM integration_steps s
-      WHERE s.task_id=t.id AND s.kind<>'cleanup' AND s.state IN ('sending','unknown','planned'))
+      WHERE s.task_id=t.id AND s.kind NOT IN ('cleanup','checkpoint_branch') AND s.state IN ('sending','unknown','planned'))
     ELSE EXISTS(
     SELECT 1 FROM integration_steps s WHERE s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
-     AND s.state IN ('sending','unknown','planned')
+     AND s.kind<>'checkpoint_branch' AND s.state IN ('sending','unknown','planned')
     ) AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.task_id=t.id
-      AND s.sender_armed=1 AND s.state IN ('sending','unknown','planned')) END";
+      AND s.kind<>'checkpoint_branch' AND s.sender_armed=1 AND s.state IN ('sending','unknown','planned')) END";
 
 pub(crate) const LEGACY_LOCAL_INFRA_KIND: &str = "CASE
     WHEN t.held_reason='infra' AND t.prev_status='checking' AND t.result IS NOT NULL THEN 'checking'

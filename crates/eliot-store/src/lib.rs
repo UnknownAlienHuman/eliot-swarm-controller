@@ -195,21 +195,23 @@ mod task_integration;
 mod tasks;
 pub use task_attempts::{
     PreparedTaskStop, RemoteProviderStateClass, TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission,
-    TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
-    TaskClaimOutcome, TaskControllerAction, TaskCorrectionReadback, TaskDetectorSteer,
-    TaskDispatchState, TaskInfraProbe, TaskInstanceBinding, TaskIntegrationRework, TaskIntentKind, TaskIntentWork,
-    TaskLaunchRefusal, TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent,
-    TaskStopCallback, TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission,
-    TaskTurnCapture, TaskWip, TaskWipPlan, TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
-    TaskWorkspaceHandoff, verdict_assignment_unavailable,
+    TaskAnalysisRoute, TaskCheckpointWatch, TaskClaimBlockerTransition, TaskClaimCandidate,
+    TaskClaimInput, TaskClaimOutcome, TaskControllerAction, TaskCorrectionReadback,
+    TaskDetectorSteer, TaskDispatchState, TaskInfraProbe, TaskInstanceBinding,
+    TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal,
+    TaskRemoteImportBinding, TaskRemoteRuntime, TaskRuntimeIntent, TaskStopCallback,
+    TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture,
+    TaskWip, TaskWipPlan, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    verdict_assignment_unavailable,
 };
 pub use task_integration::{
     FinishedTaskPrReadback, IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput,
-    PublicationRemovalRead, can_park_missing_cleanup_registration,
-    PreparedIntegrationRebuild, TaskCleanupEffect, TaskCleanupStep, TaskExternalCiProbe,
-    TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent,
-    TaskPrReceipt, TaskPublicationCandidate, TaskPublicationText, TaskPublicationWork,
-    TaskPushAdmission, TaskPushTarget,
+    PreparedIntegrationRebuild, PublicationRemovalRead, TaskCheckpointDisposition,
+    TaskCheckpointInput, TaskCheckpointPhase, TaskCheckpointStep, TaskCleanupEffect,
+    TaskCleanupStep, TaskExternalCiProbe, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
+    TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate,
+    TaskPublicationText, TaskPublicationWork, TaskPushAdmission, TaskPushTarget,
+    can_park_missing_cleanup_registration,
 };
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,

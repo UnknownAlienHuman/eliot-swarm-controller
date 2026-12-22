@@ -327,6 +327,7 @@ fn verify_branch_lease(
         )
         .optional());
     if last.as_deref() == Some(old)
+        || checkpoint_owns_old_tip(conn, owner, &step.transport, head, old)?
         || db!(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM integration_steps WHERE task_id=?1 AND gen=?2
            AND kind='merge_test' AND common_dir=?3 AND json_extract(transport,'$.endpoint')=?4

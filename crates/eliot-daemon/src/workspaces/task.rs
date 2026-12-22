@@ -6,8 +6,8 @@ use crate::git_actions::task_publication;
 use crate::git_monitor::{GitBinding, GitProbe};
 use eliot_core::{CommandScope, ProcessIdentity, api::ProjectRegistrationView};
 use eliot_store::{
-    TaskIntegrationRework, TaskRuntimeIntent, TaskStopProof, TaskWip, TaskWorkspaceCustody,
-    TaskWorkspaceHandoff,
+    TaskCheckpointWatch, TaskIntegrationRework, TaskRuntimeIntent, TaskStopProof, TaskWip,
+    TaskWorkspaceCustody, TaskWorkspaceHandoff,
 };
 
 pub(crate) struct TaskWorkspaceResult {
@@ -24,6 +24,104 @@ pub(crate) struct NewerMainCommits {
 }
 
 impl WorkspaceManager {
+    /// Verify the exact managed checkout before attaching a ref observer.
+    /// These directory handles must not outlive the probe: on Windows, doing
+    /// so would prevent the existing Workspace owner from removing it.
+    pub(crate) async fn verify_checkpoint_watch(&self, watch: &TaskCheckpointWatch) -> Result<()> {
+        self.checkpoint_watch_checkout(watch).await.map(|_| ())
+    }
+
+    /// A ref notification carries no OID. Observe only the literal managed
+    /// ref in its verified checkout: never HEAD's peeled replacement or
+    /// another ref which resolves to the same commit.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) async fn read_checkpoint_ref(
+        &self,
+        watch: &TaskCheckpointWatch,
+    ) -> Result<Option<(String, String)>> {
+        let checkout = self.checkpoint_watch_checkout(watch).await?;
+        let output = GitProbe::new()?
+            .workspace_command_bound(
+                &checkout.root.path,
+                &[
+                    "for-each-ref",
+                    "--count=1",
+                    "--format=%(refname)%09%(objectname)%09%(objecttype)%09%(symref)%09%(tree)",
+                    &watch.head_ref,
+                ],
+                checkout.binding(),
+                Instant::now() + CLEANUP_TIME,
+            )
+            .await?;
+        if output.code != 0 {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "Checkpoint ref read failed",
+            ));
+        }
+        let fresh = crate::workspace_git::DiffCheckout::open(
+            &watch.worktree_path,
+            Some(&watch.common_dir),
+        )?;
+        if !checkout.same_identity_checked(&fresh)? {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Checkpoint ref checkout changed during read",
+            ));
+        }
+        parse_checkpoint_ref(&watch.head_ref, &output.stdout)
+    }
+
+    async fn checkpoint_watch_checkout(
+        &self,
+        watch: &TaskCheckpointWatch,
+    ) -> Result<crate::workspace_git::DiffCheckout> {
+        use crate::workspace_git::DiffCheckout;
+        let changed = || {
+            problem(
+                ErrorCode::IdentityChanged,
+                "Task checkpoint Workspace binding changed",
+            )
+        };
+        if !task_workspace_path_matches(
+            &self.inner.data_root,
+            &watch.runtime,
+            eliot_core::AttemptRole::Executor,
+            &watch.worktree_path,
+            false,
+        ) {
+            return Err(changed());
+        }
+        let open = || DiffCheckout::open(&watch.worktree_path, Some(&watch.common_dir));
+        let checkout = open()?;
+        let binding = checkout.binding();
+        if binding.git_dir == binding.common_dir {
+            return Err(changed());
+        }
+        #[cfg(windows)]
+        if let Some(expected) = &watch.worktree_identity
+            && checkout.root.creation_identity()? != *expected
+        {
+            return Err(changed());
+        }
+        let output = GitProbe::new()?
+            .workspace_command_bound(
+                &checkout.root.path,
+                &["symbolic-ref", "--no-recurse", "-q", "HEAD"],
+                binding,
+                Instant::now() + CLEANUP_TIME,
+            )
+            .await?;
+        let branch = std::str::from_utf8(&output.stdout).map_err(|_| changed())?;
+        if output.code != 0
+            || branch.trim_end_matches(['\r', '\n']) != watch.head_ref
+            || !checkout.same_identity_checked(&open()?)?
+        {
+            return Err(changed());
+        }
+        Ok(checkout)
+    }
+
     /// Read the dedicated cloud Task pin. The presence of the object alone is
     /// not evidence that this generation pinned it.
     pub(crate) async fn cloud_task_result_is_pinned(
@@ -922,6 +1020,34 @@ impl WorkspaceManager {
             GIT_TIME,
         )
         .await
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn parse_checkpoint_ref(reference: &str, stdout: &[u8]) -> Result<Option<(String, String)>> {
+    let invalid = || {
+        problem(
+            ErrorCode::SourceIntegrity,
+            "Checkpoint ref proof is invalid",
+        )
+    };
+    let output = std::str::from_utf8(stdout).map_err(|_| invalid())?;
+    let mut lines = output.lines();
+    let Some(line) = lines.next() else {
+        return Ok(None);
+    };
+    let fields = line.split('\t').collect::<Vec<_>>();
+    match fields.as_slice() {
+        [name, oid, "commit", "", tree]
+            if *name == reference
+                && lines.next().is_none()
+                && eliot_core::api::is_git_oid(oid)
+                && eliot_core::api::is_git_oid(tree)
+                && oid.len() == tree.len() =>
+        {
+            Ok(Some((oid.to_string(), tree.to_string())))
+        }
+        _ => Err(invalid()),
     }
 }
 
