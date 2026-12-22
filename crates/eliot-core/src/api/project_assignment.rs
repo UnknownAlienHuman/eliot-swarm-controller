@@ -190,3 +190,115 @@ impl ProjectAssignmentReleaseRequest {
         Ok(())
     }
 }
+
+pub const MAX_PROJECT_OWNER_WORDS_BYTES: usize = 16_384;
+
+/// Historical decision authoring is not a manager delegation. The registration
+/// revision records what the Owner was looking at, not ongoing authorization.
+#[derive(Clone, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectOwnerDecisionEdit {
+    pub id: String,
+    pub project: String,
+    pub registration_revision: i64,
+    pub decision_id: String,
+    /// Zero creates the decision; a change names the exact current revision.
+    pub expected_rev: i64,
+    pub document: String,
+    pub words: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectOwnerDecisionRevision {
+    pub project: String,
+    pub registration_revision: i64,
+    pub decision_id: String,
+    pub rev: i64,
+    pub recorded_at_ms: i64,
+}
+
+#[derive(Clone, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectOwnerDecision {
+    pub revision: ProjectOwnerDecisionRevision,
+    pub document: String,
+    pub words: String,
+}
+
+#[derive(Clone, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectOwnerDecisionGet {
+    pub project: String,
+    pub decision_id: String,
+    pub rev: i64,
+}
+
+impl ProjectOwnerDecisionGet {
+    pub fn validate(&self) -> Result<()> {
+        validate_name(&self.project, "project")?;
+        validate_project_decision_id(&self.decision_id)?;
+        if self.rev < 1 {
+            return Err(Error::invalid_field("rev", "positive decision revision"));
+        }
+        Ok(())
+    }
+    pub fn validate_response(&self, reply: &ProjectOwnerDecision) -> Result<()> {
+        let receipt = &reply.revision;
+        if receipt.project != self.project || receipt.decision_id != self.decision_id
+            || receipt.rev != self.rev || receipt.registration_revision <= 0 || receipt.recorded_at_ms <= 0
+        {
+            return Err(Error::new(crate::ErrorCode::SourceIntegrity, "Owner decision readback has the wrong identity"));
+        }
+        Ok(())
+    }
+}
+
+impl ProjectOwnerDecisionEdit {
+    pub fn validate(&self) -> Result<()> {
+        crate::validate_command_id(&self.id)?;
+        validate_name(&self.project, "project")?;
+        validate_project_decision_id(&self.decision_id)?;
+        if self.registration_revision <= 0 || self.expected_rev < 0 {
+            return Err(Error::invalid_field("revision", "positive registration and nonnegative decision revision"));
+        }
+        if self.document.len() > 512
+            || !self.document.ends_with(".md")
+            || self.document.contains(['\\', ':', '\0'])
+            || self.document.chars().any(char::is_control)
+            || self.document.split('/').any(|p| p.is_empty() || p == "." || p == ".." || p.trim() != p)
+        {
+            return Err(Error::invalid_field("document", "repository-relative Markdown path"));
+        }
+        if self.words.trim().is_empty() || self.words.len() > MAX_PROJECT_OWNER_WORDS_BYTES || self.words.contains('\0') {
+            return Err(Error::invalid_field("words", "nonblank Owner words up to 16384 UTF-8 bytes"));
+        }
+        Ok(())
+    }
+    pub fn validate_response(&self, reply: &ProjectOwnerDecisionRevision) -> Result<()> {
+        if reply.project != self.project || reply.decision_id != self.decision_id
+            || reply.registration_revision != self.registration_revision
+            || self.expected_rev.checked_add(1) != Some(reply.rev) || reply.recorded_at_ms <= 0
+        {
+            return Err(Error::new(crate::ErrorCode::SourceIntegrity, "Owner decision receipt has the wrong identity"));
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_project_decision_id(id: &str) -> Result<()> {
+    if !ulid::Ulid::from_string(id).is_ok_and(|parsed| parsed.to_string() == id) {
+        return Err(Error::invalid_field("decision_id", "canonical ULID"));
+    }
+    Ok(())
+}
+
+#[test]
+fn project_decision_methods_are_owner_only_and_not_exposed_to_remote_grants() {
+    use crate::api::discovery::{MethodPrincipal, method};
+    for name in ["project.owner_policy.edit", "project.owner_policy.get"] {
+        let entry = method(name).unwrap();
+        assert_eq!(entry.principals, &[MethodPrincipal::Owner]);
+        assert!(!entry.remote);
+    }
+}

@@ -990,6 +990,12 @@ macro_rules! swarm_methods {
             CommandCancel: "command.cancel", $crate::api::CommandCancelRequest => $crate::api::CommandCancelResponse,
                 true, [Owner, Agent], false, 30, direct command_cancel(request, principal),
                 "Withdraw one undispatched SEND; Owner for handoff, issuer-manager in scope incl. selector child.", {"id":$crate::api::discovery::EXAMPLE_ID,"command_id":"retained-handoff/send-0"};
+            ProjectOwnerPolicyGet: "project.owner_policy.get", $crate::api::ProjectOwnerDecisionGet => $crate::api::ProjectOwnerDecision,
+                false, [Owner], false, 30, direct project_owner_policy_get(request, principal),
+                checked, "Read one historical Owner decision by exact project, ID and revision. Owner only.", {"project":"project-1","decision_id":$crate::api::discovery::EXAMPLE_ID,"rev":1};
+            ProjectOwnerPolicyEdit: "project.owner_policy.edit", $crate::api::ProjectOwnerDecisionEdit => $crate::api::ProjectOwnerDecisionRevision,
+                true, [Owner], false, 30, direct project_owner_policy_edit(request, principal),
+                checked, "Record the Owner's exact project decision at the expected registration and decision revisions. Owner only.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","registration_revision":1,"decision_id":"01ARZ3NDEKTSV4RRFFQ69G5FAW","expected_rev":0,"document":"docs/swarm/backlog.md","words":"Keep Stage acceptance distinct from CI."};
             ProjectTransfer: "project.transfer", $crate::api::ProjectTransferRequest => $crate::api::ProjectTransferResult,
                 true, [Owner], false, 30, direct project_transfer(request, principal, owner_process),
                 "Drain, transfer or cancel a registered project manager assignment. Owner only.", {"id":$crate::api::discovery::EXAMPLE_ID,"project":"project-1","expected_revision":1,"action":{"kind":"begin"}};

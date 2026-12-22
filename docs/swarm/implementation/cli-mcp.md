@@ -374,6 +374,8 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm project transfer --revision <REVISION> <PROJECT> commit <INTENT> [DESTINATION]` — atomically move the assignment to the exact destination generation.
 - `swarm project transfer --revision <REVISION> <PROJECT> cancel <INTENT>` — cancel the intent and lift the source drain fence.
 
+- `swarm project decision edit <PROJECT> <DECISION_ID> --registration-revision <REV> --expected-rev <REV> --document <REPO_PATH> --words-file <FILE>` — record the literal UTF-8 Owner words (not argv); expected decision revision zero creates the decision. The stored Project registration revision records authoring provenance. The document path is citation metadata: it is neither opened nor changed, and a different document needs a new decision ID.
+- `swarm project decision get <PROJECT> <DECISION_ID> --rev <REV>` — read one exact historical revision as the Owner, even after deregistration. It does not imply that the decision is current for a new registration. Local and remote managers cannot call either method.
 **task**
 - `swarm task done [text]` — record successful completion for the authenticated Task Attempt.
 - `swarm task note [text]` — record a note for the authenticated Task Attempt.

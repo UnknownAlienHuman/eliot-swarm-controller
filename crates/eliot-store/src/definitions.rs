@@ -1320,3 +1320,186 @@ pub(super) fn resolve_route(
         })?;
     Ok(bind(route))
 }
+
+const PROJECT_OWNER_POLICY_EDIT: &str = "project.owner_policy.edit";
+
+impl Store {
+    /// Read exact historical evidence, not the current effective policy.
+    /// The Owner can verify a citation even after deregistration.
+    pub fn project_owner_decision_at(
+        &self,
+        principal: &str,
+        project: &str,
+        decision_id: &str,
+        rev: i64,
+    ) -> Result<Option<core::api::ProjectOwnerDecision>> {
+        require_project_policy_owner(principal)?;
+        core::api::validate_project_decision_id(decision_id)?;
+        self.ensure_committed_reads()?;
+        let row = self.connection.query_row(
+            "SELECT registration_revision,recorded_at_ms,document,words
+             FROM project_owner_policy WHERE project=?1 AND decision_id=?2 AND revision=?3",
+            params![project, decision_id, rev],
+            |row| Ok(core::api::ProjectOwnerDecision {
+                revision: core::api::ProjectOwnerDecisionRevision {
+                    project: project.to_owned(), decision_id: decision_id.to_owned(), rev,
+                    registration_revision: row.get(0)?, recorded_at_ms: row.get(1)?,
+                },
+                document: row.get(2)?, words: row.get(3)?,
+            }),
+        ).optional().map_err(sql_error!())?;
+        Ok(row)
+    }
+
+    /// Retain the Owner's words without publishing them in events or copying
+    /// them into the mutation receipt. Manager readback is a separate contract.
+    pub fn edit_project_owner_decision(
+        &mut self,
+        principal: &str,
+        request: &core::api::ProjectOwnerDecisionEdit,
+        policy: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<core::api::ProjectOwnerDecisionRevision> {
+        require_project_policy_owner(principal)?;
+        request.validate()?;
+        if [&request.words, &request.document].into_iter()
+            .any(|text| policy.contains_text(text) || policy.contains_native_secret(text))
+        {
+            return Err(Error::new(ErrorCode::SecretInPayload, "Owner decision contains a credential"));
+        }
+        self.ensure_writer_healthy()?;
+        let digest = canonical::digest_serializable(request)?;
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        if command_binding(&tx, &request.id)?.is_some() {
+            return Err(Error::new(ErrorCode::IdConflict, "Owner decision edit id belongs to a command"));
+        }
+        if let Some((owner, method, previous, receipt)) = write_binding(&tx, &request.id)? {
+            if owner != principal || method != PROJECT_OWNER_POLICY_EDIT || previous != digest {
+                return Err(Error::new(ErrorCode::IdConflict, "Owner decision edit id is bound to another mutation"));
+            }
+            return parse_definition(&receipt);
+        }
+        validate_external_call_id(&tx, &request.id, now)?;
+        let registered = projects::project_registration_tx(&tx, &request.project)?
+            .is_some_and(|project| project.revision == request.registration_revision);
+        if !registered {
+            return Err(Error::new(ErrorCode::StaleRevision, "Owner decision requires the current Project registration"));
+        }
+        let current: Option<(i64, String)> = tx.query_row(
+            "SELECT revision,document FROM project_owner_policy WHERE project=?1 AND decision_id=?2
+             ORDER BY revision DESC LIMIT 1",
+            params![request.project, request.decision_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(sql_error!())?;
+        let current_rev = current.as_ref().map_or(0, |(rev, _)| *rev);
+        if current_rev != request.expected_rev {
+            return Err(Error::new(ErrorCode::StaleRevision, "Owner decision revision changed"));
+        }
+        if current.is_some_and(|(_, document)| document != request.document) {
+            return Err(Error::new(ErrorCode::Invalid, "Owner decision document is immutable"));
+        }
+        let rev = next_revision(current_rev)?;
+        tx.execute(
+            "INSERT INTO project_owner_policy(project,decision_id,revision,registration_revision,
+                 recorded_at_ms,document,words) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![request.project,request.decision_id,rev,request.registration_revision,now,
+                request.document,request.words],
+        ).map_err(sql_error!())?;
+        let receipt = core::api::ProjectOwnerDecisionRevision {
+            project: request.project.clone(), decision_id: request.decision_id.clone(),
+            registration_revision: request.registration_revision, rev, recorded_at_ms: now,
+        };
+        insert_write_tx(&tx, &request.id, principal, PROJECT_OWNER_POLICY_EDIT,
+            &digest, &encode_json(&receipt)?, now)?;
+        commit_transaction(tx, &self.write_faulted)?;
+        Ok(receipt)
+    }
+}
+
+fn require_project_policy_owner(principal: &str) -> Result<()> {
+    if principal != "owner" {
+        return Err(Error::new(ErrorCode::NotAllowed, "Owner decision requires the Owner"));
+    }
+    Ok(())
+}
+
+#[test]
+fn owner_decision_preserves_words_and_original_registration_across_changes() {
+    use crate::ProjectRegistrationInput;
+    use eliot_core::api::ProjectOwnerDecisionEdit;
+    crate::store_regression_tests::register_test_harness_metadata();
+    let id = || ulid::Ulid::generate().to_string();
+    let now = i64::try_from(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap();
+    let dir = std::env::temp_dir().join(format!("swarm-owner-policy-{}", id()));
+    std::fs::create_dir(&dir).unwrap();
+    let checkout = dir.to_string_lossy().into_owned();
+    let path = dir.join("store.db");
+    let mut store = Store::open(&path).unwrap();
+    let mut project = ProjectRegistrationInput {
+        id: "fixture".into(), checkout: checkout.clone(), repo_common_dir: checkout, git: None,
+        profiles: vec!["first".into()], actions: vec!["launch".into()],
+    };
+    let first_registration = store.upsert_project_registration("owner", &project, now).unwrap().value.0;
+    drop(store);
+    // The new migration must work against a retained registered Project.
+    let prior = Connection::open(&path).unwrap();
+    prior.execute_batch("DROP TABLE project_owner_policy; DELETE FROM schema_migrations WHERE version=233;").unwrap();
+    drop(prior);
+    let mut store = Store::open(&path).unwrap();
+
+    let mut edit = ProjectOwnerDecisionEdit {
+        id: id(), project: project.id.clone(), registration_revision: first_registration.revision,
+        decision_id: id(), expected_rev: 0, document: "docs/swarm/backlog.md".into(),
+        words: "  Точная формулировка владельца.\nВторая строка.\n".into(),
+    };
+    let first_edit = edit.clone();
+    let policy = core::SecretPolicy::default();
+    assert!(store.edit_project_owner_decision("agent:a1:1", &edit, &policy, now).is_err());
+    let mut secret_edit = edit.clone();
+    secret_edit.words = "fixture-test-secret-token".into();
+    let known_secret = core::SecretPolicy::new(["fixture-test-secret-token"]);
+    assert_eq!(store.edit_project_owner_decision("owner", &secret_edit, &known_secret, now).unwrap_err().code,
+        ErrorCode::SecretInPayload);
+    assert!(write_binding(&store.connection, &secret_edit.id).unwrap().is_none());
+    let first = store.edit_project_owner_decision("owner", &edit, &policy, now).unwrap();
+    assert_eq!(first.rev, 1);
+    assert_eq!(first.recorded_at_ms, now);
+    assert!(store.project_owner_decision_at("agent:a1:1", &edit.project, &edit.decision_id, 1).is_err());
+    assert!(store.project_owner_decision_at("owner", "fixture:x", &edit.decision_id, 1).unwrap().is_none());
+
+    project.profiles.push("second".into());
+    let second_registration = store.upsert_project_registration("owner", &project, now + 1).unwrap().value.0;
+    assert!(second_registration.revision > first_registration.revision);
+    assert_eq!(store.edit_project_owner_decision("owner", &first_edit, &policy, now + 2).unwrap(), first);
+    edit.expected_rev = 1;
+    edit.words = "Уточнённое решение".into();
+    assert_eq!(store.edit_project_owner_decision("owner", &edit, &policy, now + 2).unwrap_err().code,
+        ErrorCode::IdConflict);
+    edit.id = id();
+    assert_eq!(store.edit_project_owner_decision("owner", &edit, &policy, now + 2).unwrap_err().code,
+        ErrorCode::StaleRevision);
+    edit.registration_revision = second_registration.revision;
+    let second = store.edit_project_owner_decision("owner", &edit, &policy, now + 2).unwrap();
+    assert_eq!(second.rev, 2);
+    assert_eq!(second.registration_revision, second_registration.revision);
+
+    let first_row = store.project_owner_decision_at("owner", &edit.project, &edit.decision_id, 1)
+        .unwrap().unwrap();
+    assert_eq!(first_row.revision, first);
+    assert_eq!(first_row.words, first_edit.words);
+    let kept = write_binding(&store.connection, &first_edit.id).unwrap().unwrap().3;
+    assert!(!kept.contains("Точная формулировка"));
+    store.remove_project_registrations(&[project.id.clone()]).unwrap();
+    let readded = store.upsert_project_registration("owner", &project, now + 3).unwrap().value.0;
+    assert!(readded.revision > second_registration.revision);
+    edit.id = id();
+    edit.expected_rev = 2;
+    assert_eq!(store.edit_project_owner_decision("owner", &edit, &policy, now + 4).unwrap_err().code,
+        ErrorCode::StaleRevision);
+    assert_eq!(store.project_owner_decision_at("owner", &project.id, &second.decision_id, 2)
+        .unwrap().unwrap().revision, second);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
