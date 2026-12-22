@@ -118,7 +118,7 @@ require a second vendor. Unimplemented features are not advertised.
 
 A cloud Dot/MuseAgent reaches Swarm only as a remote MCP caller through the local
 StreamableHTTP MCP server exposed via `cloudflared` at
-`swarm.iuriilisenkov.cloud`. It is authenticated with Cloudflare Access Managed OAuth
+`swarm.<owner-domain>`. It is authenticated with Cloudflare Access Managed OAuth
 and native JWT validation per the existing account documentation; no new OAuth code is
 required here. The cloud caller carries a remote identity, connection and call binding
 through the existing router/bus. It is not a controlled local native harness and has no

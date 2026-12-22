@@ -473,7 +473,7 @@ Codex or for unrelated adapters.
 
 - [x] **L6.7 Cloud MCP caller.** Connect cloud Dot/MuseAgent as a remote MCP caller via
       the local StreamableHTTP MCP server exposed through `cloudflared` at
-      `swarm.iuriilisenkov.cloud`. Preserve remote identity/connection/call binding
+      `swarm.<owner-domain>`. Preserve remote identity/connection/call binding
       through the existing router/bus and authenticate the endpoint with Cloudflare
       Access Managed OAuth/native JWT validation per the existing account documentation.
       Distinguish this caller from a controlled local native harness/PID. Completion:
