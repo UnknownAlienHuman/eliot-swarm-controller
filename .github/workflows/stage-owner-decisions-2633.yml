@@ -1,0 +1,29 @@
+name: Owner decision Windows validation
+on:
+  push:
+    branches: ['stage/owner-decisions-2633-portable-windows']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: '0df2b3b75e5ed43a042a4acceecc67e29ac598ed'
+          persist-credentials: false
+      - name: Verify exact product source
+        shell: pwsh
+        run: |
+          $actual = git show -s --format="%H %T"
+          Write-Output $actual
+          if ($LASTEXITCODE -ne 0 -or $actual -ne '0df2b3b75e5ed43a042a4acceecc67e29ac598ed e942de92134bb0922fe3d77b2aff1f83e04277bc') { exit 1 }
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo +1.100.1 test --locked -p eliot-core --lib
+      - run: cargo +1.100.1 test --locked -p eliot-store --lib
+      - run: cargo +1.100.1 check --locked -p eliot
