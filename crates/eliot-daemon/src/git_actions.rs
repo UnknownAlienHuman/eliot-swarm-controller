@@ -1434,6 +1434,10 @@ async fn ensure_transport_view(
     cancellation: watch::Receiver<bool>,
 ) -> Result<()> {
     let view = private_view_path(data_root, command_id)?;
+    // A temporarily absent file origin must not reserve an unverified
+    // transport directory that would block the next readback.
+    let protocol = endpoint_protocol(&frozen.endpoint)?;
+    let config = render_transport_config(&transport_environment(&view), frozen)?;
     create_private_environment_root(&view)?;
     let environment = create_transport_environment(&view)?;
     let process = git_process_context(
@@ -1441,7 +1445,7 @@ async fn ensure_transport_view(
         repo,
         &environment,
         frozen.credential_helper.as_ref(),
-        endpoint_protocol(&frozen.endpoint)?,
+        protocol,
         None,
     )
     .await?;
@@ -1471,7 +1475,6 @@ async fn ensure_transport_view(
         ));
     }
 
-    let config = render_transport_config(&environment, frozen)?;
     write_private_file_replace(&view, &view.join("config"), config.as_bytes())?;
     shared_object_directory(&repo.common_dir)?;
     verify_transport_view(data_root, command_id, frozen)
@@ -2152,4 +2155,53 @@ pub(crate) async fn run_cleanup_transport(
     let result = run_owned_git(&process, &view, &argv, &[], cancellation).await;
     cleanup_after_settlement(data_root, &view);
     result
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unavailable_origin_does_not_reserve_private_transport() {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let scratch = Scratch(
+        std::env::temp_dir().join(format!("swarm-transport-preflight-{}", Ulid::generate())),
+    );
+    let data = crate::platform::DataDir::open(&scratch.0).unwrap();
+    let root = std::fs::canonicalize(data.path()).unwrap();
+    let id = Ulid::generate().to_string();
+    let absent = root.join("temporarily-unavailable.git");
+    let repo = Repository {
+        root: root.clone(),
+        git_dir: root.join(".git"),
+        common_dir: root.join(".git"),
+    };
+    let frozen = FrozenGitFetch {
+        repository: "fixture".into(),
+        registration_revision: 1,
+        canonical_checkout: root.to_str().unwrap().into(),
+        common_dir: repo.common_dir.to_str().unwrap().into(),
+        remote: "origin".into(),
+        endpoint: absent.to_str().unwrap().into(),
+        source_ref: "refs/heads/main".into(),
+        advertised_oid: "a".repeat(40),
+        tracking_ref: "refs/remotes/origin/main".into(),
+        expected_old_oid: None,
+        legacy_timeout_ms: (),
+        credential_helper: None,
+        hardened: None,
+    };
+    let expected = endpoint_protocol(&frozen.endpoint).unwrap_err();
+    let (_stop, rx) = watch::channel(false);
+    let result = ensure_transport_view(&root, &id, &GitProbe::new().unwrap(), &repo, &frozen, rx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (result.code, result.message),
+        (expected.code, expected.message)
+    );
+    assert!(!private_view_path(&root, &id).unwrap().exists());
 }
