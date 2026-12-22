@@ -1,13 +1,14 @@
 //! Owner-state commands: provider and project.
 use super::args::{
-    ProjectArgs, ProjectCommand, ProjectDecisionArgs, ProjectDecisionCommand, ProjectShowArgs, ProviderArgs, ProviderClearHoldArgs,
-    ProviderCommand, ProviderHoldsArgs,
+    ProjectArgs, ProjectCommand, ProjectDecisionArgs, ProjectDecisionCommand, ProjectShowArgs,
+    ProviderArgs, ProviderClearHoldArgs, ProviderCommand, ProviderHoldsArgs,
 };
 use super::support::{
     Failure, mutate_and_print, mutation_id, print_value, print_value_or_human, read_and_print,
 };
 use eliot_core::api::{
-    MAX_PROJECT_OWNER_WORDS_BYTES, ProjectOverviewRequest, ProjectOverviewResponse, ProjectOwnerDecisionEdit, ProjectOwnerDecisionGet, ProjectRegistrationView,
+    MAX_PROJECT_OWNER_WORDS_BYTES, ProjectOverviewRequest, ProjectOverviewResponse,
+    ProjectOwnerDecisionEdit, ProjectOwnerDecisionGet, ProjectRegistrationView,
     ProviderClearHoldRequest, ProviderCorrectiveEvidence, ProviderHoldsRequest,
 };
 use serde_json::{Value, json};
@@ -53,22 +54,43 @@ pub(crate) async fn run_project(
             super::project_assignment::transfer(args, &data_dir, json_output, id).await
         }
         ProjectCommand::Decision(ProjectDecisionArgs { command }) => match command {
-            ProjectDecisionCommand::Get { project, decision_id, rev } => {
-                let request = ProjectOwnerDecisionGet { project, decision_id, rev };
+            ProjectDecisionCommand::Get {
+                project,
+                decision_id,
+                rev,
+            } => {
+                let request = ProjectOwnerDecisionGet {
+                    project,
+                    decision_id,
+                    rev,
+                };
                 read_and_print!(&data_dir, json_output, request)
             }
             ProjectDecisionCommand::Edit {
-                project, decision_id, registration_revision, expected_rev, document, words_file,
+                project,
+                decision_id,
+                registration_revision,
+                expected_rev,
+                document,
+                words_file,
             } => {
                 use tokio::io::AsyncReadExt as _;
-                let file = tokio::fs::File::open(words_file).await
+                let file = tokio::fs::File::open(words_file)
+                    .await
                     .map_err(|_| Failure::new(2, "could not open Owner decision words file"))?;
                 let mut words = String::new();
-                file.take((MAX_PROJECT_OWNER_WORDS_BYTES + 1) as u64).read_to_string(&mut words).await
+                file.take((MAX_PROJECT_OWNER_WORDS_BYTES + 1) as u64)
+                    .read_to_string(&mut words)
+                    .await
                     .map_err(|_| Failure::new(2, "Owner decision file must contain UTF-8 text"))?;
                 let request = ProjectOwnerDecisionEdit {
-                    id: mutation_id(id)?, project, registration_revision, decision_id,
-                    expected_rev, document, words,
+                    id: mutation_id(id)?,
+                    project,
+                    registration_revision,
+                    decision_id,
+                    expected_rev,
+                    document,
+                    words,
                 };
                 mutate_and_print!(&data_dir, json_output, request)
             }

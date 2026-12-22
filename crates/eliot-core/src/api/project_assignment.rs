@@ -245,10 +245,16 @@ impl ProjectOwnerDecisionGet {
     }
     pub fn validate_response(&self, reply: &ProjectOwnerDecision) -> Result<()> {
         let receipt = &reply.revision;
-        if receipt.project != self.project || receipt.decision_id != self.decision_id
-            || receipt.rev != self.rev || receipt.registration_revision <= 0 || receipt.recorded_at_ms <= 0
+        if receipt.project != self.project
+            || receipt.decision_id != self.decision_id
+            || receipt.rev != self.rev
+            || receipt.registration_revision <= 0
+            || receipt.recorded_at_ms <= 0
         {
-            return Err(Error::new(crate::ErrorCode::SourceIntegrity, "Owner decision readback has the wrong identity"));
+            return Err(Error::new(
+                crate::ErrorCode::SourceIntegrity,
+                "Owner decision readback has the wrong identity",
+            ));
         }
         Ok(())
     }
@@ -260,27 +266,47 @@ impl ProjectOwnerDecisionEdit {
         validate_name(&self.project, "project")?;
         validate_project_decision_id(&self.decision_id)?;
         if self.registration_revision <= 0 || self.expected_rev < 0 {
-            return Err(Error::invalid_field("revision", "positive registration and nonnegative decision revision"));
+            return Err(Error::invalid_field(
+                "revision",
+                "positive registration and nonnegative decision revision",
+            ));
         }
         if self.document.len() > 512
             || !self.document.ends_with(".md")
             || self.document.contains(['\\', ':', '\0'])
             || self.document.chars().any(char::is_control)
-            || self.document.split('/').any(|p| p.is_empty() || p == "." || p == ".." || p.trim() != p)
+            || self
+                .document
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == ".." || p.trim() != p)
         {
-            return Err(Error::invalid_field("document", "repository-relative Markdown path"));
+            return Err(Error::invalid_field(
+                "document",
+                "repository-relative Markdown path",
+            ));
         }
-        if self.words.trim().is_empty() || self.words.len() > MAX_PROJECT_OWNER_WORDS_BYTES || self.words.contains('\0') {
-            return Err(Error::invalid_field("words", "nonblank Owner words up to 16384 UTF-8 bytes"));
+        if self.words.trim().is_empty()
+            || self.words.len() > MAX_PROJECT_OWNER_WORDS_BYTES
+            || self.words.contains('\0')
+        {
+            return Err(Error::invalid_field(
+                "words",
+                "nonblank Owner words up to 16384 UTF-8 bytes",
+            ));
         }
         Ok(())
     }
     pub fn validate_response(&self, reply: &ProjectOwnerDecisionRevision) -> Result<()> {
-        if reply.project != self.project || reply.decision_id != self.decision_id
+        if reply.project != self.project
+            || reply.decision_id != self.decision_id
             || reply.registration_revision != self.registration_revision
-            || self.expected_rev.checked_add(1) != Some(reply.rev) || reply.recorded_at_ms <= 0
+            || self.expected_rev.checked_add(1) != Some(reply.rev)
+            || reply.recorded_at_ms <= 0
         {
-            return Err(Error::new(crate::ErrorCode::SourceIntegrity, "Owner decision receipt has the wrong identity"));
+            return Err(Error::new(
+                crate::ErrorCode::SourceIntegrity,
+                "Owner decision receipt has the wrong identity",
+            ));
         }
         Ok(())
     }
