@@ -1105,6 +1105,11 @@ impl Router {
                 .evidence
                 .as_deref()
                 .is_some_and(|text| policy.contains_native_secret(text))
+            || request.finding.as_ref().is_some_and(|finding| {
+                [&finding.criterion_id, &finding.file, &finding.substance]
+                    .into_iter()
+                    .any(|text| policy.contains_native_secret(text))
+            })
             || request
                 .split_plan
                 .as_ref()

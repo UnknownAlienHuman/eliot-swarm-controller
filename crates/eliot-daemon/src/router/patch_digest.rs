@@ -99,6 +99,7 @@ pub(super) async fn task_review_input(
         TaskVerdictSubject::CodeCandidate {
             base, tree, commit, ..
         } => {
+            prompt.push_str("\n\nFor a concrete rejection, include finding with criterion_id (from the Task), file (repository-relative path), and substance (the specific defect). If the issue is not tied to a file and criterion, omit finding rather than inventing one.");
             if ![base, tree, commit].iter().all(|oid| is_git_oid(oid)) {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
