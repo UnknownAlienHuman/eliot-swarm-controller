@@ -14,30 +14,43 @@ impl PluginHost {
             store.retired_task_instances(Some(&task))
         })
         .await?;
+        let mut first_error = None;
         for (start, binding) in rows {
-            let key = task_scope_key(&start);
-            let prefix = format!("{key}-g{}-", start.r#gen);
-            let path = Path::new(&binding.leaf);
-            let mut components = path.components();
-            if !matches!(components.next(), Some(std::path::Component::Normal(_)))
-                || components.next().is_some()
-                || !binding.leaf.strip_prefix(&prefix).is_some_and(|leaf| {
-                    Ulid::from_string(leaf).is_ok_and(|id| id.to_string() == leaf)
-                })
-            {
-                return Err(Error::new(ErrorCode::SourceIntegrity, "Invalid retained Task plugin instance name"));
+            if let Err(error) = self.remove_retired_task_instance(&start, &binding).await {
+                first_error.get_or_insert(error);
             }
-            let root = self.plugin_instance_root()?;
-            let target = root.join(&binding.leaf);
-            let parent = binding.parent_identity.clone();
-            let directory = binding.directory_identity.clone();
-            tokio::task::spawn_blocking(move || {
-                script_file::cleanup::remove_task_instance(&target, &parent, &directory)
-            })
-            .await
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "Task instance cleanup stopped"))??;
-            self.state.store.settle_task_instance_removal(&start, &binding).await?;
         }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    #[cfg(windows)]
+    async fn remove_retired_task_instance(
+        &self,
+        start: &eliot_core::CommandScope,
+        binding: &eliot_store::TaskInstanceBinding,
+    ) -> Result<()> {
+        let key = task_scope_key(start);
+        let prefix = format!("{key}-g{}-", start.r#gen);
+        let path = Path::new(&binding.leaf);
+        let mut components = path.components();
+        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || components.next().is_some()
+            || !binding.leaf.strip_prefix(&prefix).is_some_and(|leaf| {
+                Ulid::from_string(leaf).is_ok_and(|id| id.to_string() == leaf)
+            })
+        {
+            return Err(Error::new(ErrorCode::SourceIntegrity, "Invalid retained Task plugin instance name"));
+        }
+        let root = self.plugin_instance_root()?;
+        let target = root.join(&binding.leaf);
+        let parent = binding.parent_identity.clone();
+        let directory = binding.directory_identity.clone();
+        tokio::task::spawn_blocking(move || {
+            script_file::cleanup::remove_task_instance(&target, &parent, &directory)
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "Task instance cleanup stopped"))??;
+        self.state.store.settle_task_instance_removal(start, binding).await?;
         Ok(())
     }
 

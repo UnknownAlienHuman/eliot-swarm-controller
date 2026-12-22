@@ -263,16 +263,7 @@ impl Store {
         let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
         settle_task_stop_on(tx, scope, stop.wip.take(), now)?;
         if let Some(start) = &stop.drained_instance {
-            db!(tx.execute(
-                "UPDATE task_runtime_intents SET instance_drained=1
-                 WHERE op_id=?1 AND scope_json=?2 AND kind='start'
-                   AND instance_binding IS NOT NULL AND instance_drained=0
-                   AND EXISTS (
-                       SELECT 1 FROM task_attempt_custody c JOIN custody_binding b ON b.singleton=1
-                       WHERE c.task_id=?3 AND c.gen=?4 AND c.attempt_id=?5
-                         AND c.custody_namespace=b.namespace)",
-                params![start.op_id, encode_json(start)?, scope.task, scope.r#gen, scope.attempt_id],
-            ));
+            intents::record_drained_task_instance_tx(tx, scope, start)?;
         }
         if scope.rev == state.rev
             && stop_reason.reason.as_deref() == Some("missing_report")
@@ -280,8 +271,15 @@ impl Store {
             && provider_holds::task_route_hold_on(tx, &attempt.route_binding, None)?.is_none()
             && let Some(previous) = detector::previous_manager_omission_on(tx, scope)?
         {
-            let confirmed = events.iter().find(|event| event.kind == "task.stop_confirmed")
-                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Missing Manager stop confirmation"))?;
+            let confirmed = events
+                .iter()
+                .find(|event| event.kind == "task.stop_confirmed")
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Missing Manager stop confirmation",
+                    )
+                })?;
             let analysis = super::analysis::enter_manager_omission_analysis_tx(
                 tx, scope, confirmed, &previous, now,
             )?;
@@ -290,7 +288,8 @@ impl Store {
         if scope.rev == state.rev
             && stop_reason.reason.as_deref() == Some("missing_report")
             && attempt.role == AttemptRole::Analyst
-            && let Some(event) = super::analysis::record_analyst_exit_tx(tx, &transition.state, now)?
+            && let Some(event) =
+                super::analysis::record_analyst_exit_tx(tx, &transition.state, now)?
         {
             events.push(event);
         }

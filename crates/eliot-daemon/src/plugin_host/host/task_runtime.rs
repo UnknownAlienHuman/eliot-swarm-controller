@@ -4,7 +4,7 @@
 use super::{
     PluginEndpoint, PluginHost, RunningPlugin, RuntimeEffect, TaskPluginEntry, TaskPluginProcess,
     TaskSourceReaderExit, build_process_environment, diagnose_error, mcp_sources,
-    open_runtime_journal, prepare_target_path, source_secret_snapshot,
+    open_runtime_journal, prepare_target_path, source_secret_snapshot, task_scope_key,
 };
 use crate::common::{OrJsonError, now_ms};
 use crate::platform;
@@ -65,7 +65,8 @@ pub(crate) enum TaskRuntimeState {
 pub(crate) struct TaskRuntimeReceipt {
     pub scope: CommandScope,
     pub process: Option<ProcessIdentity>,
-    pub pre_native_auth_exit: Option<(ProcessIdentity, i64, String)>,
+    // Process identity, observation time, exact instance drain evidence.
+    pub pre_native_auth_exit: Option<(ProcessIdentity, i64, bool)>,
     pub exit_code: Option<i32>,
     pub native_session: Option<TaskNativeSession>,
     pub first_turn_id: Option<String>,
@@ -855,8 +856,8 @@ impl PluginHost {
                 } else {
                     error
                 };
-                if let Some(harness) = pre_native_auth_refusal(&error)
-                    .filter(|harness| *harness == request.qualification.target.harness)
+                if pre_native_auth_refusal(&error)
+                    .is_some_and(|harness| harness == request.qualification.target.harness)
                     && let Some(identity) = receipt.process.clone()
                 {
                     let auth_exit = async {
@@ -875,11 +876,15 @@ impl PluginHost {
                     .await;
                     match auth_exit {
                         Ok((exit_code, observed_at_ms)) => {
-                            self.retire_task_plugin(&request.scope, &identity)
-                                .await;
+                            #[cfg(windows)]
+                            let drained = self.drained_task_instance(&request.scope, &identity).await
+                                .as_ref() == Some(&request.scope);
+                            #[cfg(not(windows))]
+                            let drained = false;
+                            // The Router settles this exact exit before removing the host entry.
                             receipt.process = None;
                             receipt.pre_native_auth_exit =
-                                Some((identity, observed_at_ms, harness.to_owned()));
+                                Some((identity, observed_at_ms, drained));
                             receipt.exit_code = exit_code;
                         }
                         Err(cleanup_error) => {

@@ -1027,7 +1027,7 @@ mod writer {
             settle_secret_scan(scope: &CommandScope, key: &SecretScanKey, id: &str, outcome: SecretScanOutcome, now: i64) -> Result<(bool, Vec<Event>)>;
             settle_stop_after_proven_exit(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
             settle_stopped(request: &SettleStoppedRequest, now: i64) -> Result<Change<SettleStoppedResponse>>;
-            settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, auth_process_exit: Option<(&ProcessIdentity, i64)>, native_work: NativeWorkEvidence, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
+            settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, auth_process_exit: Option<(&ProcessIdentity, i64, bool)>, native_work: NativeWorkEvidence, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
             settle_task_start_recovery(start: &CommandScope, prepared: Option<PreparedTaskStop>, resume_op_id: &str, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
             settle_unspawned_start(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
             settle_workspace_cancel(stop_command: &str, start_command: &str, target_generation: i64, outcome: WorkspaceCancelOutcome, now: i64) -> Result<Change<WorkspacePreparation>>;
@@ -1274,7 +1274,7 @@ mod writer {
             settle_task_detector_steer(steer: &TaskDetectorSteer, outcome: TaskDispatchState, turn_id: Option<&str>;) -> Vec<Event>;
             settle_task_infra_probe(probe: &TaskInfraProbe, failure: Option<&str>;) -> Vec<Event>;
             settle_task_integration(id: &str, outcome: IntegrationOutcome, observed_oid: Option<&str>, detail: Option<&str>;) -> Vec<Event>;
-            settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, auth_process_exit: Option<(&ProcessIdentity, i64)>, native_work: NativeWorkEvidence, stop_op_id: &str;) -> Change<bool>;
+            settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, auth_process_exit: Option<(&ProcessIdentity, i64, bool)>, native_work: NativeWorkEvidence, stop_op_id: &str;) -> Change<bool>;
             settle_task_revision(request: &eliot_core::TaskRevisionChangedParams;) -> ();
             settle_task_start_adoption(start: &CommandScope, readback: &CommandScope, identity: &ProcessIdentity, session: &eliot_core::TaskNativeSession;) -> Change<bool>;
             settle_trigger(trigger_id: &str, firing: &TriggerFiringView, settlement: TriggerSettlement;) -> ();
