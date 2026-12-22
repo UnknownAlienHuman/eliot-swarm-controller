@@ -31,7 +31,7 @@ wait for the complete adapter catalogue or automation architecture.
 
 On 2026-11-07 the owner additionally clarified that a cloud Dot/MuseAgent must be able to
 connect as an MCP caller through the local StreamableHTTP MCP server, exposed via
-`cloudflared` at `swarm.iuriilisenkov.cloud`, and that Swarm must automatically detect
+`cloudflared` at `swarm.<owner-domain>`, and that Swarm must automatically detect
 and diagnose stalled or unhealthy agents and notify the supervisor/agent. The cloud MCP
 caller is a remote identity/connection/call principal, not a controlled local native
 harness or PID; native process statistics alone do not prove model progress. The cloud
