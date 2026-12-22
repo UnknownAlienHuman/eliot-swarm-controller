@@ -74,14 +74,17 @@ pub(crate) async fn run_project(
                 document,
                 words_file,
             } => {
-                use tokio::io::AsyncReadExt as _;
-                let file = tokio::fs::File::open(words_file)
-                    .await
+                use std::io::Read as _;
+                let file = std::fs::File::open(words_file)
                     .map_err(|_| Failure::new(2, "could not open Owner decision words file"))?;
-                let mut words = String::new();
+                let mut bytes = Vec::new();
                 file.take((MAX_PROJECT_OWNER_WORDS_BYTES + 1) as u64)
-                    .read_to_string(&mut words)
-                    .await
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| Failure::new(2, "could not read Owner decision words file"))?;
+                if bytes.len() > MAX_PROJECT_OWNER_WORDS_BYTES {
+                    return Err(Failure::new(2, "Owner decision words file exceeds 16 KiB"));
+                }
+                let words = String::from_utf8(bytes)
                     .map_err(|_| Failure::new(2, "Owner decision file must contain UTF-8 text"))?;
                 let request = ProjectOwnerDecisionEdit {
                     id: mutation_id(id)?,
