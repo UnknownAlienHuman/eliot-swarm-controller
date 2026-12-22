@@ -651,10 +651,18 @@ mod store_regression_tests {
         drop(store);
         let db = Connection::open(&path).unwrap();
         // Recreate schema 226 on this isolated copy, undoing the additive migrations.
-        db.execute_batch("BEGIN; DROP INDEX task_runtime_intents_first_start;
-            ALTER TABLE task_detector_steers DROP COLUMN applied_turn_id;
+        db.execute_batch("BEGIN;
+            DROP INDEX task_instance_drained;
+            ALTER TABLE task_runtime_intents DROP COLUMN instance_drained;
+            ALTER TABLE task_runtime_intents DROP COLUMN instance_binding;
+            DROP INDEX background_process_wakes_prune;
+            DROP INDEX artifacts_git_resource_deadline;
             DROP INDEX artifacts_git_publication_registration;
-            DELETE FROM schema_migrations WHERE version IN (227,228,229); COMMIT;").unwrap();
+            ALTER TABLE task_detector_steers DROP COLUMN applied_turn_id;
+            DROP INDEX task_runtime_intents_first_start;
+            DELETE FROM schema_migrations WHERE version > 226; COMMIT;").unwrap();
+        let before: i64 = db.query_row("SELECT max(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+        assert_eq!(before, 226);
         let task = ulid::Ulid::generate().to_string();
         let attempt = ulid::Ulid::generate().to_string();
         db.execute("INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
