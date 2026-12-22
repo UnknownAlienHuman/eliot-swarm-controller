@@ -205,8 +205,8 @@
   - **Класс.** heavy.
 
 - [ ] **1b.1 Make every role finish its turn with the required result**
-  - **Факт.** Конец хода без результата обрабатывается только для исполнителя и ревьюера (`crates/eliot-store/src/task_attempts/detector.rs:1163–1170`). Аналитик без вердикта остаётся назначенным: его срок `i64::MAX` (`task_attempts/analysis/admission.rs:303`), `AnalystExpired` запрещён (`crates/eliot-core/src/task_execution.rs:2299`). Codex получает одну инструкцию для всех ролей: «note, done, blocked, завершай через `task.done`» (`plugins/codex/src/host/task_start.rs:5–10`, используется при start и resume). Ревьюеру и аналитику нужен `task.verdict`, менеджеру — `task.plan`.
-  - **Сделать.** Конец хода без результата для аналитика и менеджера обрабатывать так же: одна просьба сдать результат, затем освобождение Attempt и продолжение разбора с сохранёнными фактами. Инструкцию Codex собирать по роли.
+  - **Факт.** В `main` `83f45b5a` подтверждение завершения текущего хода без отчёта даёт аналитику и менеджеру одну просьбу сдать результат; при повторном пропуске существующий Stop освобождает Attempt после подтверждения остановки (`crates/eliot-store/src/task_attempts/detector.rs:1233–1349`, `stop.rs:260–296`). Codex получает инструкцию по роли при start и resume: аналитику и ревьюеру — `task.verdict`, менеджеру — `task.plan` (`plugins/codex/src/host/task_start.rs:13–29, 590–644`). Это проверка кода, не приёмка на stand.
+  - **Сделать.** На stand проверить цепочку завершения хода без отчёта, одной просьбы и подтверждённого Stop с освобождением Attempt. Отдельно проверить инструкцию ревьюера в реальном start и resume.
   - **Не делать.** Не убивать открытый полезный ход по возрасту.
   - **Приёмка.** На stand аналитик завершает ход без вердикта → видна причина, Task не висит на его слоте. Ревьюер на Codex получает в инструкции `task.verdict`, а не `task.done`.
   - **Файлы.** `crates/eliot-store/src/task_attempts/{detector,analysis}.rs`, `crates/eliot-core/src/task_execution.rs`, `plugins/codex/src/host/task_start.rs`.
