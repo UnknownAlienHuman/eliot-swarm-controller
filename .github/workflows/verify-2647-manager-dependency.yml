@@ -1,0 +1,175 @@
+name: Initial Manager dependency scoped proof
+on:
+  push:
+    branches: [verify/2647-manager-dependency]
+permissions:
+  contents: read
+jobs:
+  store:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 20e28e678e0428be872a4f1b1235069a9b78edd0
+      - name: Verify product checkout
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = '20e28e678e0428be872a4f1b1235069a9b78edd0'
+          git show -s --format='%H %T'
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Run untouched Store suite
+        run: cargo test --locked -p eliot-store --lib
+      - name: Verify product and append scratch test only
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = '20e28e678e0428be872a4f1b1235069a9b78edd0'
+          git show -s --format='%H %T'
+          python - <<'PY'
+          from pathlib import Path
+          p = Path('crates/eliot-store/src/lib.rs')
+          src = p.read_text()
+          marker = 'documentation_section: Some("cleanup regression"),'
+          assert src.count(marker) == 1
+          src = src.replace(marker, marker + '\n                            task_route_minimum: (index == 0).then_some([1, 0, 0]),')
+          p.write_text(src)
+          PY
+          cat >> crates/eliot-store/src/lib.rs <<'RUST'
+          #[cfg(test)]
+          #[test]
+          fn scratch_manager_dependency_fanout() {
+              use crate::{ProjectRegistrationInput, ProjectionReaders, SettingsRouteUpdate, Store};
+              use eliot_core::{AcceptedRouteBinding, api::{AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES, WorkflowDefinition}};
+              use rusqlite::{Connection, params};
+              use serde_json::json;
+              use std::{collections::HashSet, time::Instant};
+          
+              crate::store_regression_tests::register_test_harness_metadata();
+              let id = || ulid::Ulid::generate().to_string();
+              let root = std::env::temp_dir().join(format!("swarm-manager-fanout-{}", id()));
+              std::fs::create_dir(&root).unwrap();
+              let path = root.join("eliot.db");
+              let at = ulid::Ulid::generate().timestamp_ms() as i64;
+              let mut store = Store::open(&path).unwrap();
+              let harness = SUPPORTED_HARNESSES[0];
+              let project = "fixture-project";
+              let route = |name: &str, priority, fallback: Vec<String>| RouteDefinition {
+                  id: name.into(), harness: harness.into(), model: name.into(), family: "fixture".into(),
+                  account: name.into(), priority, fallback, price: json!("unknown"),
+                  verified_version: "1.0.0".into(), legacy_profile: None,
+              };
+              let routes = RoutesDefinition {
+                  account: ["initial", "source", "fallback"].into_iter()
+                      .map(|name| (name.to_owned(), AccountDefinition { max_live: 1, reserve: 0 })).collect(),
+                  route: vec![route("initial", 30, vec![]), route("source", 20, vec!["fallback".into()]), route("fallback", 10, vec![])],
+                  ..Default::default()
+              };
+                  let fallback_profile = routes.route[2].qualification_profile().to_owned();
+              assert_ne!(routes.route[0].qualification_profile(), fallback_profile);
+          store.bootstrap_definitions(
+                  Some(&WorkflowDefinition::default()),
+                  Some(SettingsRouteUpdate { expected_rev: 0, definition: routes }),
+                  false, None,
+              ).unwrap();
+              let checkout = root.to_string_lossy().into_owned();
+              store.upsert_project_registration("owner", &ProjectRegistrationInput {
+                  id: project.into(), checkout: checkout.clone(), repo_common_dir: checkout,
+                  git: None, profiles: vec![], actions: vec![],
+              }, at).unwrap();
+          
+              let fallback_task = id();
+              let attempt = id();
+              let frozen = AcceptedRouteBinding {
+                  route_id: "source".into(), routes_rev: 1, harness: harness.into(),
+                  verified_version: "1.0.0".into(), model: "source".into(), account_id: "source".into(),
+                  process_profile_id: "source".into(), process_profile_rev: "fixture-rev".into(),
+              };
+              let mut db = Connection::open(&path).unwrap();
+              let task_sql = "INSERT INTO tasks(id,rev,gen,status,held_reason,request,scope,kind,mode,review,
+                     depends,project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                     counters,created_at,updated_at,current_attempt_id,plan_ready)
+                   VALUES (?1,1,?2,'held','children','fixture','[]','report','aggregate',0,
+                     '[]',?3,?1,1,0,0,'{}',?4,?4,?5,0)";
+              db.execute(task_sql, params![fallback_task, 1, project, at, Some(&attempt)]).unwrap();
+              db.execute(
+                  "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+                     budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+                   VALUES (?1,1,?2,1,'manager',1,'stopped','reserved','confirmed_absent',?3,?4,?3,?3)",
+                  params![fallback_task, attempt, at, serde_json::to_string(&frozen).unwrap()],
+              ).unwrap();
+              db.execute(
+                  "INSERT INTO provider_holds(scope,kind,retry_after,state,updated_at,held_since)
+                   VALUES (?1,'rate_limit',?2,'held',?3,?3)",
+                  params![AcceptedRouteBinding::account_scope("source"), at + 60_000, at],
+              ).unwrap();
+          
+              let readers = ProjectionReaders::new(path);
+              let query = |changed: &str| {
+                  let empty = HashSet::new();
+                  let changed = HashSet::from([changed.to_owned()]);
+                  readers.read(|snapshot| {
+                      snapshot.task_dependency_keys(&changed, &empty, &empty, &empty, false)
+                  }).unwrap().into_iter().collect::<HashSet<_>>()
+              };
+              let initial_ids: HashSet<_> = (0..1_000).map(|_| id()).collect();
+              let expected_fallback = HashSet::from([fallback_task]);
+              for n in [0, 1_000] {
+                  if n != 0 {
+                      let tx = db.transaction().unwrap();
+                      for task in &initial_ids {
+                          tx.execute(task_sql, params![task, 0, project, at, None::<&str>]).unwrap();
+                      }
+                      tx.commit().unwrap();
+                  }
+                  assert_eq!(query("fallback"), expected_fallback, "fallback only, n={n}");
+                  assert_eq!(query("initial"), if n == 0 { HashSet::new() } else { initial_ids.clone() }, "initial only, n={n}");
+                  let mut samples = Vec::new();
+                  for _ in 0..11 {
+                      let started = Instant::now();
+                      let result = query("fallback");
+                      samples.push(started.elapsed().as_micros());
+                      assert_eq!(result, expected_fallback);
+                  }
+                  samples.sort_unstable();
+                  eprintln!("MANAGER_FANOUT n={n} fallback_query_us={samples:?} median_us={}", samples[5]);
+              }
+              let other_project = "fixture-fallback-only";
+              let other_checkout = root.join("other-checkout");
+              std::fs::create_dir(&other_checkout).unwrap();
+              let other_checkout = other_checkout.to_string_lossy().into_owned();
+              store.upsert_project_registration("owner", &ProjectRegistrationInput {
+                  id: other_project.into(), checkout: other_checkout.clone(),
+                  repo_common_dir: other_checkout, git: None,
+                  profiles: vec![fallback_profile], actions: vec![],
+              }, at).unwrap();
+              let other = id();
+              db.execute(task_sql, params![other, 0, other_project, at, None::<&str>]).unwrap();
+              assert_eq!(query("initial"), initial_ids, "project isolation on initial account");
+              let mut expected_both = expected_fallback.clone();
+              expected_both.insert(other.clone());
+              assert_eq!(query("fallback"), expected_both, "project isolation on fallback account");
+          
+              db.execute(
+                  "INSERT INTO provider_holds(scope,kind,retry_after,state,updated_at,held_since)
+                   VALUES (?1,'rate_limit',?2,'held',?3,?3)",
+                  params![AcceptedRouteBinding::account_scope("fallback"), at + 60_000, at],
+              ).unwrap();
+              assert!(store.select_task_manager_routes(expected_fallback.iter().next().unwrap(), project).unwrap().is_empty(),
+                  "a retained Manager with its fallback held must have no route");
+              assert_eq!(query("initial"), initial_ids, "empty fallback must not use the initial project route");
+              assert_eq!(query("fallback"), HashSet::from([other]), "retained fallback is held; initial matching is still a distinct result");
+              eprintln!("MANAGER_PARITY empty_fallback=pass project_isolation=pass");
+              drop(readers);
+              drop(db);
+              drop(store);
+              std::fs::remove_dir_all(root).unwrap();
+          }
+          RUST
+          git diff --stat
+      - name: Verify fallback and project isolation
+        run: cargo test --locked -p eliot-store --lib scratch_manager_dependency_fanout -- --nocapture
