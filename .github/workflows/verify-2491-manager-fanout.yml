@@ -57,7 +57,9 @@ jobs:
                   route: vec![route("initial", 30, vec![]), route("source", 20, vec!["fallback".into()]), route("fallback", 10, vec![])],
                   ..Default::default()
               };
-              store.bootstrap_definitions(
+                  let fallback_profile = routes.route[2].qualification_profile().to_owned();
+              assert_ne!(routes.route[0].qualification_profile(), fallback_profile);
+          store.bootstrap_definitions(
                   Some(&WorkflowDefinition::default()),
                   Some(SettingsRouteUpdate { expected_rev: 0, definition: routes }),
                   false, None,
@@ -124,6 +126,32 @@ jobs:
                   samples.sort_unstable();
                   eprintln!("MANAGER_FANOUT n={n} fallback_query_us={samples:?} median_us={}", samples[5]);
               }
+              let other_project = "fixture-fallback-only";
+              let other_checkout = root.join("other-checkout");
+              std::fs::create_dir(&other_checkout).unwrap();
+              let other_checkout = other_checkout.to_string_lossy().into_owned();
+              store.upsert_project_registration("owner", &ProjectRegistrationInput {
+                  id: other_project.into(), checkout: other_checkout.clone(),
+                  repo_common_dir: other_checkout, git: None,
+                  profiles: vec![fallback_profile], actions: vec![],
+              }, at).unwrap();
+              let other = id();
+              db.execute(task_sql, params![other, 0, other_project, at, None::<&str>]).unwrap();
+              assert_eq!(query("initial"), initial_ids, "project isolation on initial account");
+              let mut expected_both = expected_fallback.clone();
+              expected_both.insert(other.clone());
+              assert_eq!(query("fallback"), expected_both, "project isolation on fallback account");
+          
+              db.execute(
+                  "INSERT INTO provider_holds(scope,kind,retry_after,state,updated_at,held_since)
+                   VALUES (?1,'rate_limit',?2,'held',?3,?3)",
+                  params![AcceptedRouteBinding::account_scope("fallback"), at + 60_000, at],
+              ).unwrap();
+              assert!(store.select_task_manager_routes(expected_fallback.iter().next().unwrap(), project).unwrap().is_empty(),
+                  "a retained Manager with its fallback held must have no route");
+              assert_eq!(query("initial"), initial_ids, "empty fallback must not use the initial project route");
+              assert_eq!(query("fallback"), HashSet::from([other]), "retained fallback is held; initial matching is still a distinct result");
+              eprintln!("MANAGER_PARITY empty_fallback=pass project_isolation=pass");
               drop(readers);
               drop(db);
               drop(store);
