@@ -319,19 +319,33 @@ impl Store {
              UNION ALL SELECT t.id,t.project_id,0 FROM tasks t
                WHERE t.mode='direct' AND t.held_reason IN ('provider','gate:replace_executor')"
         )));
+        let mut initial_matches = std::collections::HashMap::new();
+        let matches_changed = |candidates: Vec<(i64, eliot_core::api::RouteDefinition)>| {
+            candidates.iter().any(|(_, route)| changed.contains(&route.id))
+        };
         let mut rows = db!(query.query([]));
         while let Some(row) = db!(rows.next()) {
             let task: String = db!(row.get(0));
             let project: String = db!(row.get(1));
-            let candidates = if db!(row.get::<_, bool>(2)) {
-                self.select_task_manager_routes(&task, &project)?
-            } else {
-                self.select_task_executor_routes(&task, &project)?
-            };
-            if candidates
-                .iter()
-                .any(|(_, route)| changed.contains(&route.id))
+            let matches = if !db!(row.get::<_, bool>(2)) {
+                matches_changed(self.select_task_executor_routes(&task, &project)?)
+            } else if let Some(candidates) =
+                Self::manager_fallback_routes_on(&self.connection, &task, &project)?
             {
+                matches_changed(candidates)
+            } else {
+                use std::collections::hash_map::Entry;
+                match initial_matches.entry(project) {
+                    Entry::Occupied(hit) => *hit.get(),
+                    Entry::Vacant(miss) => {
+                        let candidates = super::super::admission_gate::initial_manager_routes_on(
+                            &self.connection, miss.key(),
+                        )?;
+                        *miss.insert(matches_changed(candidates))
+                    }
+                }
+            };
+            if matches {
                 keys.push(task);
             }
         }
