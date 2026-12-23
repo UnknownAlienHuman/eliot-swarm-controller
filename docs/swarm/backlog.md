@@ -202,6 +202,7 @@
   - **Факт.** Интегратор отправляет ветку на origin только на шаге интеграции (`push_branch` или `push_main` после пересборки на свежем `main`, `crates/eliot-store/src/task_integration.rs`). До этого коммиты Task есть только в локальной рабочей копии; при её потере работа теряется. Это требование плана владельца от 15.12.
   - **Сделать.** Каждый допущенный коммит Task достижим из её ветки Attempt на origin; один fast-forward может отправить сразу всю цепочку. Отправляет существующий интегратор. Неизвестный исход отправки сверяется по исходному адресу и OID (`reconcile_branch_forge`), а не повторяется. Пробуждение — по коммиту конкретной Task, без общего обхода всех веток (#2537).
   - **Приёмка.** На stand: ответ о записи в репозиторий A потерян, репозиторий B продолжает работу; после восстановления A сверен без повторной отправки.
+  - **Статус.** [#2638](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2638) в `main` (`71c434c7`): существующий интегратор отправляет подтверждённые цепочки коммитов текущих управляемых локальных Executor Attempt для `Change` в ветку Attempt на одобренном origin (Branch/PR, без hardened). [План Stage K](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2638#stage-k-acceptance--pending-not-a-deployment-approval): потеря ответа A, независимая работа B и отсутствие второго `push` пока не подтверждены на стенде.
   - **Файлы.** `crates/eliot-daemon/src/git_actions/`, `crates/eliot-store/src/task_integration/`.
   - **После.** —
   - **Класс.** heavy.
