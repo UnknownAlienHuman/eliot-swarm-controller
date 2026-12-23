@@ -1413,7 +1413,14 @@ mod writer {
         fn statement_for(&self, operation: &'static str) -> eliot_core::Result<WriterLease<'_>> {
             let store = self.store;
             let raw = match store.writer.try_lock() {
-                Ok(raw) => raw,
+                Ok(raw) => {
+                    let _ = STORE_TIMING.try_with(|timing| {
+                        let mut sample = timing.get();
+                        sample.last_acquire = Duration::ZERO;
+                        timing.set(sample);
+                    });
+                    raw
+                }
                 Err(_) => {
                     // A prepared write may have won the race since async admission.
                     // Never park a runtime worker behind its own executor.
