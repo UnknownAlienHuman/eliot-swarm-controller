@@ -269,29 +269,37 @@ impl Store {
         let mut changed = HashSet::new();
         let mut independent = HashSet::new();
         for route in accepted.definition.into_iter().flat_map(|d| d.route) {
-            if !routes.contains(&route.id)
-                && !accounts.contains(&route.account)
-                && !holds.contains(&AcceptedRouteBinding::account_scope(&route.account))
-                && (holds.is_empty()
-                    || !self
-                        .route_qualification(&route.id)?
-                        .and_then(|q| q.binding.accepted_route(accepted.routes_rev))
-                        .map(|binding| binding.scope())
-                        .transpose()?
-                        .is_some_and(|scope| holds.contains(&scope)))
-            {
+            let directly_changed = routes.contains(&route.id)
+                || accounts.contains(&route.account)
+                || holds.contains(&AcceptedRouteBinding::account_scope(&route.account));
+            if !directly_changed && holds.is_empty() {
                 continue;
             }
-            // Independent roles may use any permitted qualified route, including
-            // one outside the executor fallback chain. Resolve room only once
-            // per changed route, before considering individual authors.
-            if route.has_task_model()
+            // Independent roles may use a qualified route outside the executor fallback chain.
+            let independent_route = route.has_task_model()
                 && route.harness != "copilot"
                 && core::api::HarnessCapabilities::of(&route.harness)
                     .task_route_minimum
-                    .is_some()
-                && let Some(record) = self.route_qualification(&route.id)?
-                && let Some(binding) = record.binding.accepted_route(accepted.routes_rev)
+                    .is_some();
+            let qualified = if !directly_changed || independent_route {
+                self.route_qualification(&route.id)?.and_then(|record| {
+                    let binding = record.binding.accepted_route(accepted.routes_rev)?;
+                    Some((record, binding))
+                })
+            } else {
+                None
+            };
+            if !directly_changed
+                && !qualified
+                    .as_ref()
+                    .map(|(_, binding)| binding.scope())
+                    .transpose()?
+                    .is_some_and(|scope| holds.contains(&scope))
+            {
+                continue;
+            }
+            if independent_route
+                && let Some((record, binding)) = qualified
                 && record.binding.target.matches_route(&route)
                 && self.task_route_is_qualified(&binding, &record.binding)?
                 && self.task_route_blocker(&binding)?.is_none()
