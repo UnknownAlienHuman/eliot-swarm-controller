@@ -1,0 +1,90 @@
+name: Exact committing writer wait checks
+on:
+  push:
+    branches: [verify/1e-exact-writer-wait]
+permissions:
+  contents: read
+jobs:
+  fields:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 35919b563401b7e0b7f5c1d6c9839c657449168c
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Exact daemon unit suite before fixture injection
+        run: cargo test --locked -p eliot-daemon --lib
+      - name: Append runner-only StoreLock trace on exact head
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "35919b563401b7e0b7f5c1d6c9839c657449168c"
+          git show -s --format='%H %T'
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('crates/eliot-daemon/src/rpc_latency.rs')
+          s = p.read_text()
+          marker = '\n}\npub(crate) use writer::{'
+          assert s.count(marker) == 1
+          test = r'''
+              #[cfg(test)]
+              #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+              async fn committing_wait_attribution_probe() {
+                  crate::register_test_harness_metadata();
+                  use super::{last_acquire_wait, measure_store_wait, record_admission};
+                  use std::time::Duration;
+                  let path = std::env::temp_dir().join(format!("swarm-timing-probe-{}.db", std::process::id()));
+                  let writer = std::sync::Arc::new(StoreLock::new(Store::open(&path).unwrap(), eliot_store::ProjectionReaders::new(path.clone())));
+                  let current = std::time::Instant::now();
+                  let ((), fast) = measure_store_wait(None, Some(current), async {
+                      let occupied = writer.writer.lock().await;
+                      let mut admission = std::pin::pin!(writer.admission());
+                      assert!(tokio::time::timeout(Duration::from_millis(15), admission.as_mut()).await.is_err());
+                      drop(occupied);
+                      writer.released.notify_waiters();
+                      let admission = admission.await;
+                      assert!(writer.writer.try_lock().is_ok());
+                      drop(admission.statement_for("fixture fast statement").unwrap());
+                      record_admission((std::time::Instant::now(), Duration::ZERO), Duration::ZERO, last_acquire_wait());
+                  }).await;
+                  let ((), slow) = measure_store_wait(None, Some(current), async {
+                      let admission = writer.admission().await;
+                      let (started, seen) = tokio::sync::oneshot::channel();
+                      let (release, wait) = std::sync::mpsc::channel();
+                      let contender = writer.clone();
+                      let thread = std::thread::spawn(move || {
+                          let _guard = contender.writer.blocking_lock();
+                          started.send(()).unwrap();
+                          wait.recv().unwrap();
+                          std::thread::sleep(Duration::from_millis(80));
+                      });
+                      seen.await.unwrap();
+                      assert!(writer.writer.try_lock().is_err());
+                      release.send(()).unwrap();
+                      drop(admission.statement_for("fixture slow statement").unwrap());
+                      record_admission((std::time::Instant::now(), Duration::ZERO), Duration::ZERO, last_acquire_wait());
+                      thread.join().unwrap();
+                  }).await;
+                  let (fast, slow) = (fast.admission.unwrap(), slow.admission.unwrap());
+                  eprintln!("WRITER_ATTRIBUTION fast_total_us={} fast_commit_wait_us={} slow_total_us={} slow_commit_wait_us={}", fast.writer_wait.as_micros(), fast.admission_writer_wait.as_micros(), slow.writer_wait.as_micros(), slow.admission_writer_wait.as_micros());
+                  assert!(fast.writer_wait >= Duration::from_millis(15));
+                  assert!(slow.admission_writer_wait > Duration::from_millis(15));
+                  assert!(slow.writer_wait >= slow.admission_writer_wait);
+                  if std::env::var_os("VERIFY_RESET").is_some() {
+                      assert_eq!(fast.admission_writer_wait, Duration::ZERO);
+                  } else {
+                      assert_eq!(fast.admission_writer_wait, fast.writer_wait);
+                  }
+              }
+          '''
+          p.write_text(s.replace(marker, '\n' + test + marker))
+          PY
+      - name: Verify attribution on exact candidate
+        env:
+          VERIFY_RESET: '1'
+        run: cargo test --locked -p eliot-daemon --lib committing_wait_attribution_probe -- --nocapture
