@@ -44,7 +44,7 @@ jobs:
               let measure = |db: &Connection, sql: &str, done: &str| {
                   let mut statement = db.prepare(sql).unwrap();
                   let keys = statement.query_map(params!["[\"other-account\"]","[]","[]",done,false], |r| r.get::<_, String>(0))
-                      .unwrap().collect::<Result<Vec<String>, _>>().unwrap();
+                      .unwrap().collect::<rusqlite::Result<Vec<String>>>().unwrap();
                   (keys, statement.get_status(StatementStatus::VmStep), statement.get_status(StatementStatus::FullscanStep))
               };
               let baseline = r#"SELECT t.id FROM tasks t JOIN task_admissions r ON r.id=(
