@@ -1077,7 +1077,6 @@ impl Router {
                 } else {
                     at
                 };
-                queue.disarm(&key);
                 queue.armed.insert(key.clone(), at);
                 queue.timers.insert((at, key));
             }
