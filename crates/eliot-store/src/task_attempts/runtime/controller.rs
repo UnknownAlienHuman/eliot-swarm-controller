@@ -240,7 +240,7 @@ impl Store {
                    WHEN 'dependencies' THEN id.value IN (SELECT value FROM json_each(?4))
                  END)
              UNION SELECT t.id FROM tasks t JOIN json_each(t.depends) d
-               WHERE t.mode='aggregate' AND t.held_reason='children' AND t.plan_ready
+               WHERE json_array_length(?4)>0 AND t.mode='aggregate' AND t.held_reason='children' AND t.plan_ready
                  AND d.value IN (SELECT value FROM json_each(?4))"
         ));
         let rows = db!(query.query_map(
