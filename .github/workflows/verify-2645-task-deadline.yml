@@ -1,0 +1,26 @@
+name: Task deadline scoped proof
+on:
+  push:
+    branches: [verify/2645-task-deadline]
+permissions:
+  contents: read
+jobs:
+  daemon:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 264f7957401edcac70563de50c13b39acefe5b4e
+      - name: Verify exact source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = '264f7957401edcac70563de50c13b39acefe5b4e'
+          git show -s --format='%H %T'
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo test --locked -p eliot-daemon --lib
