@@ -8,6 +8,10 @@ mod merge_gate;
 mod queue;
 mod settlement;
 mod train;
+use crate::projects::{
+    publication_registration_unavailable, publication_target_if_registered,
+    verify_finished_pr_readback_target, verify_publication_target,
+};
 use forge::*;
 pub(crate) use queue::queued_publication_blocker_on;
 use queue::*;
@@ -29,9 +33,10 @@ use super::check_runs::{
 };
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
 use super::tasks::{
-    accepted_task_workflow, apply_task_execution_state_tx, set_integration_task_result_tx,
-    set_publication_result_tx, settle_deferred_integration_controls_tx, sync_task_wait_tx,
-    task_owner_wait_on, task_result_on, task_summary,
+    accepted_task_workflow, apply_task_execution_state_tx, integration_control_pending,
+    set_integration_task_result_tx, set_publication_result_tx,
+    settle_deferred_integration_controls_tx, sync_task_wait_tx, task_owner_wait_on, task_result_on,
+    task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -46,6 +51,10 @@ use eliot_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub use super::task_attempts::checkpoint::{
+    TaskCheckpointDisposition, TaskCheckpointInput, TaskCheckpointPhase, TaskCheckpointStep,
+};
+use super::task_attempts::checkpoint::{checkpoint_authorized, checkpoint_step_on};
 pub(crate) use cleanup::task_cleanup_gate_on;
 pub use cleanup::{TaskCleanupEffect, TaskCleanupStep};
 
@@ -137,7 +146,7 @@ impl StepFrom {
             (LocalPlanned, "sending") => "kind IN ('merge_test','squash') AND state='planned'",
             (LocalSending, "done") => "kind IN ('merge_test','squash') AND state='sending'",
             (Unsent, "failed" | "cancelled") => {
-                "kind<>'cleanup' AND
+                "kind NOT IN ('cleanup','checkpoint_branch') AND
                 (state='planned' OR (kind IN ('merge_test','squash') AND state='sending'))"
             }
             (MainPlanned, "sending") => {
@@ -357,6 +366,10 @@ pub enum TaskPublicationWork {
         id: String,
         common_dir: String,
     },
+    Checkpoint {
+        id: String,
+        common_dir: String,
+    },
     Candidate {
         task_id: String,
         project_id: String,
@@ -368,6 +381,7 @@ impl TaskPublicationWork {
     pub fn repository(&self) -> &str {
         match self {
             Self::Step { common_dir, .. }
+            | Self::Checkpoint { common_dir, .. }
             | Self::Candidate { common_dir, .. }
             | Self::ApprovedMerge { common_dir, .. } => common_dir,
         }
@@ -1107,7 +1121,7 @@ impl Store {
         self.task_write(|tx| {
             let count = db!(tx.execute(
                 "UPDATE integration_steps SET sender_process=?2
-                 WHERE id=?1 AND state='sending' AND sender_armed=1 AND sender_process IS NULL",
+                 WHERE id=?1 AND kind<>'checkpoint_branch' AND state='sending' AND sender_armed=1 AND sender_process IS NULL",
                 params![id, encode_json(process)?],
             ));
             require_sender_write(count)
@@ -1118,7 +1132,7 @@ impl Store {
         self.task_write(|tx| {
             let count = db!(tx.execute(
                 "UPDATE integration_steps SET sender_armed=0,sender_process=NULL
-                 WHERE id=?1 AND state IN ('sending','unknown') AND sender_armed=1",
+                 WHERE id=?1 AND kind<>'checkpoint_branch' AND state IN ('sending','unknown') AND sender_armed=1",
                 [id],
             ));
             require_sender_write(count)
@@ -1295,18 +1309,6 @@ fn settle_empty_squash_tx(
         tx, task, true, now,
     )?);
     Ok(events)
-}
-
-fn integration_control_pending(conn: &Connection, task: &str) -> Result<bool> {
-    Ok(db!(conn.query_row(
-        "SELECT pending_edit_id IS NOT NULL OR EXISTS(
-            SELECT 1 FROM json_each(t.pending)
-             WHERE CASE WHEN type='object' THEN json_extract(value,'$.kind') ELSE value END
-                 IN ('cancel','owner_stop'))
-         FROM tasks t WHERE id=?1",
-        [task],
-        |row| row.get(0),
-    )))
 }
 
 fn cancel_preparation_tx(
@@ -1856,4 +1858,622 @@ fn observe_held_push_tx(tx: &Connection, values: impl rusqlite::Params) -> Resul
         values
     ));
     Ok(())
+}
+
+impl Store {
+    pub fn task_checkpoint_step(&self, id: &str) -> Result<Option<TaskCheckpointStep>> {
+        self.ensure_committed_reads()?;
+        checkpoint_step_on(&self.connection, id)
+    }
+
+    /// Reserve the same slot as final publication. A read of the Workspace
+    /// only proposes this intent; current authority is checked again here.
+    pub fn plan_task_checkpoint(
+        &mut self,
+        input: &TaskCheckpointInput,
+        transport: &FrozenGitFetch,
+        tip: &str,
+        now: i64,
+    ) -> Result<bool> {
+        input.validate(tip, transport)?;
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let id = &input.scope.op_id;
+            if let Some(saved) = checkpoint_step_on(tx, id)? {
+                if saved.input == *input && saved.transport == *transport && saved.tip == tip {
+                    return Ok(true);
+                }
+                return Err(stale("Checkpoint operation already has a different intent"));
+            }
+            if !checkpoint_authorized(tx, input, transport)?
+                || tip == input.workspace.comparison_base
+            {
+                return Ok(false);
+            }
+            if checkpoint_repository_busy_on(tx, &transport.common_dir)? {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "Checkpoint is queued behind repository publication",
+                )
+                .with_where("task.checkpoint.repository_slot"));
+            }
+            if checkpoint_owns_old_tip(tx, &input.scope, transport, &input.workspace.head_ref, tip)?
+            {
+                return Ok(false);
+            }
+            db!(tx.execute(
+                "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,
+                    transport,new_oid,admissions,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,'checkpoint_branch','planned',?6,?7,?8,?9,?10)",
+                params![
+                    id,
+                    input.scope.task,
+                    input.scope.rev,
+                    input.scope.r#gen,
+                    transport.common_dir,
+                    encode_json(input)?,
+                    encode_json(transport)?,
+                    tip,
+                    encode_json(&TaskCheckpointPhase::Pin)?,
+                    now
+                ],
+            ));
+            Ok(true)
+        })
+    }
+
+    pub fn checkpoint_repository_busy(&self, repository: &str) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        checkpoint_repository_busy_on(&self.connection, repository)
+    }
+
+    /// The pin uses its own exact lease; an old Candidate sender cannot arm,
+    /// record, or close it by supplying the Step ID.
+    pub fn arm_checkpoint_pin(&mut self, id: &str, boot: &str, now: i64) -> Result<bool> {
+        require_nonempty(boot, "checkpoint sender boot")?;
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let Some(step) = checkpoint_step_on(tx, id)? else {
+                return Ok(false);
+            };
+            if step.phase != TaskCheckpointPhase::Pin
+                || step.sender_started
+                || !checkpoint_authorized(tx, &step.input, &step.transport)?
+            {
+                return Ok(false);
+            }
+            arm_checkpoint_effect(tx, &step, boot, now)
+        })
+    }
+
+    pub fn record_checkpoint_pin_process(
+        &mut self,
+        id: &str,
+        boot: &str,
+        process: &ProcessIdentity,
+        now: i64,
+    ) -> Result<bool> {
+        self.record_checkpoint_process(id, boot, process, CheckpointEffect::Pin, now)
+    }
+
+    /// Called only after the exact local sender is closed and authoritative
+    /// readback proves that its literal pin names the frozen tip.
+    pub fn settle_checkpoint_pin(
+        &mut self,
+        id: &str,
+        boot: &str,
+        process: &ProcessIdentity,
+        observed_tip: &str,
+        now: i64,
+    ) -> Result<bool> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            Ok(db!(tx.execute(
+                "UPDATE integration_steps SET state='planned',admissions=?4,sender_boot=NULL,
+                 sender_process=NULL,sender_armed=0,updated_at=?6
+             WHERE id=?1 AND kind='checkpoint_branch' AND state='sending'
+               AND admissions=?7 AND sender_boot=?2 AND sender_process=?3
+               AND sender_armed=1 AND new_oid=?5",
+                params![
+                    id,
+                    boot,
+                    encode_json(process)?,
+                    encode_json(&TaskCheckpointPhase::Pinned)?,
+                    observed_tip,
+                    now,
+                    encode_json(&TaskCheckpointPhase::Pin)?
+                ],
+            )) == 1)
+        })
+    }
+
+    /// Release only an unchanged, exact pin lease after proven absence.
+    /// None denotes an explicit no-spawn result from the process supervisor;
+    /// an unknown spawn or a live sender must keep the journal row fenced.
+    pub fn refuse_checkpoint_pin(
+        &mut self,
+        id: &str,
+        boot: &str,
+        closed_process: Option<&ProcessIdentity>,
+        now: i64,
+    ) -> Result<bool> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            Ok(db!(tx.execute(
+                "UPDATE integration_steps SET state='failed',admissions=?4,outcome=?5,
+                 sender_boot=NULL,sender_process=NULL,sender_armed=0,updated_at=?6
+             WHERE id=?1 AND kind='checkpoint_branch' AND state='sending'
+               AND admissions=?7 AND sender_boot=?2 AND sender_process IS ?3 AND sender_armed=1",
+                params![
+                    id,
+                    boot,
+                    closed_process.map(encode_json).transpose()?,
+                    encode_json(&TaskCheckpointPhase::PinFailed)?,
+                    if closed_process.is_some() {
+                        "pin_absent"
+                    } else {
+                        "pin_not_spawned"
+                    },
+                    now,
+                    encode_json(&TaskCheckpointPhase::Pin)?
+                ],
+            )) == 1)
+        })
+    }
+
+    /// Freeze the exact remote observation and durable scanner receipt. The
+    /// caller must establish fast-forward eligibility with the registered
+    /// Git transport before entering this phase. No process is armed here.
+    pub fn prepare_task_checkpoint_send(
+        &mut self,
+        id: &str,
+        expected_old: Option<&str>,
+        scan_key: &SecretScanKey,
+        now: i64,
+    ) -> Result<bool> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let Some(step) = checkpoint_step_on(tx, id)? else { return Ok(false); };
+            if step.phase != TaskCheckpointPhase::Pinned
+                || expected_old.is_some_and(|old| !core::api::is_git_oid(old)
+                    || old.len() != step.tip.len() || old == step.tip
+                    || old.bytes().all(|byte| byte == b'0'))
+                || !checkpoint_scan_matches(&step, scan_key)
+                || !checkpoint_authorized(tx, &step.input, &step.transport)?
+                || crate::check_runs::local_scan_custody_open_on(tx, &step.input.scope)?
+            {
+                return Ok(false);
+            }
+            if let Some(old) = expected_old
+                && !checkpoint_owns_old_tip(tx, &step.input.scope, &step.transport, &step.input.workspace.head_ref, old)?
+            {
+                return Ok(false);
+            }
+            let Some(scan_receipt) = clean_secret_scan_receipt_on(tx, scan_key)? else {
+                return Ok(false);
+            };
+            let phase = TaskCheckpointPhase::Send {
+                expected_old: expected_old.map(str::to_owned),
+                scan_key: scan_key.clone(),
+                scan_receipt,
+            };
+            Ok(db!(tx.execute(
+                "UPDATE integration_steps SET admissions=?2,sender_started=0,updated_at=?3
+                 WHERE id=?1 AND kind='checkpoint_branch' AND state='planned'
+                   AND admissions=?4 AND sender_boot IS NULL AND sender_armed=0 AND sender_process IS NULL",
+                params![id,encode_json(&phase)?,now,encode_json(&TaskCheckpointPhase::Pinned)?],
+            )) == 1)
+        })
+    }
+
+    /// Revalidate the registered authority and the same passed scan receipt at
+    /// the exact native send boundary. A readback does not call this again.
+    pub fn arm_task_checkpoint_send(
+        &mut self,
+        id: &str,
+        boot: &str,
+        installed_scan_key: &SecretScanKey,
+        now: i64,
+    ) -> Result<bool> {
+        require_nonempty(boot, "checkpoint sender boot")?;
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let Some(step) = checkpoint_step_on(tx, id)? else {
+                return Ok(false);
+            };
+            let TaskCheckpointPhase::Send {
+                scan_key,
+                scan_receipt,
+                ..
+            } = &step.phase
+            else {
+                return Ok(false);
+            };
+            if step.sender_started
+                || scan_key != installed_scan_key
+                || !checkpoint_authorized(tx, &step.input, &step.transport)?
+                || !checkpoint_scan_matches(&step, scan_key)
+                || !db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM check_runs
+                     WHERE id=?1 AND check_id='secret_scan' AND status='passed' AND command=?2)",
+                    params![scan_receipt, encode_json(scan_key)?],
+                    |row| row.get::<_, bool>(0),
+                ))
+            {
+                return Ok(false);
+            }
+            arm_checkpoint_effect(tx, &step, boot, now)
+        })
+    }
+
+    pub fn record_task_checkpoint_send_process(
+        &mut self,
+        id: &str,
+        boot: &str,
+        process: &ProcessIdentity,
+        now: i64,
+    ) -> Result<bool> {
+        self.record_checkpoint_process(id, boot, process, CheckpointEffect::Send, now)
+    }
+
+    /// The native supervisor proved that no child was ever dispatched.
+    /// An uncertain spawn cannot return the step to its pinned phase.
+    pub fn reset_unspawned_task_checkpoint_send(
+        &mut self,
+        id: &str,
+        boot: &str,
+        now: i64,
+    ) -> Result<bool> {
+        self.task_write(|tx| {
+            Ok(db!(tx.execute(
+                "UPDATE integration_steps SET state='planned',admissions=?3,sender_armed=0,
+                 sender_started=1,sender_boot=NULL,updated_at=?4
+             WHERE id=?1 AND kind='checkpoint_branch' AND state='sending'
+               AND json_extract(admissions,'$.phase')='send'
+               AND sender_boot=?2 AND sender_armed=1 AND sender_process IS NULL",
+                params![id, boot, encode_json(&TaskCheckpointPhase::Pinned)?, now],
+            )) == 1)
+        })
+    }
+
+    /// Readback proves that the original remote ref names the exact tip.
+    /// When the exact value is proved and the recorded sender is already closed,
+    /// only local pin release remains. Do not requalify a changed registration
+    /// or dispatch a retry based on the absence of remote proof.
+    pub fn settle_task_checkpoint_send(
+        &mut self,
+        expected: &TaskCheckpointStep,
+        observed_tip: &str,
+        now: i64,
+    ) -> Result<bool> {
+        self.ensure_task_control_durable()?;
+        if !matches!(&expected.phase, TaskCheckpointPhase::Send { .. })
+            || !expected.sender_armed
+            || !expected.sender_started
+            || expected.sender_process.is_none()
+            || observed_tip != expected.tip
+        {
+            return Ok(false);
+        }
+        self.task_write(|tx| {
+            let id = &expected.input.scope.op_id;
+            if checkpoint_step_on(tx, id)?.as_ref() != Some(expected) { return Ok(false); }
+            let phase = TaskCheckpointPhase::Release { observed_tip: observed_tip.to_owned() };
+            Ok(db!(tx.execute(
+                "UPDATE integration_steps SET state='planned',admissions=?2,observed_oid=?3,
+                     sender_boot=NULL,sender_process=NULL,sender_armed=0,sender_started=0,updated_at=?4
+                 WHERE id=?1 AND kind='checkpoint_branch' AND state IN ('sending','unknown')
+                   AND admissions=?5 AND sender_boot IS ?6 AND sender_process IS ?7 AND sender_armed=1",
+                params![id,encode_json(&phase)?,observed_tip,now,encode_json(&expected.phase)?,
+                    expected.sender_boot,expected.sender_process.as_ref().map(encode_json).transpose()?],
+            )) == 1)
+        })
+    }
+
+    /// A definite native no-effect result closes only the recorded sender;
+    /// the caller must have proved its native family quiescent. It is not
+    /// a publication receipt, even if another actor set the same tip.
+    pub fn settle_unsent_checkpoint_push(
+        &mut self,
+        expected: &TaskCheckpointStep,
+        reason: TaskCheckpointDisposition,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        let outcome = match reason {
+            TaskCheckpointDisposition::LeaseRejected => "checkpoint_lease_rejected",
+            TaskCheckpointDisposition::AlreadyPresent => "checkpoint_already_present",
+            _ => return Ok(Vec::new()),
+        };
+        if !matches!(expected.phase, TaskCheckpointPhase::Send { .. })
+            || !expected.sender_armed
+            || !expected.sender_started
+            || expected.sender_process.is_none()
+        {
+            return Ok(Vec::new());
+        }
+        self.task_write(|tx| {
+            let id = &expected.input.scope.op_id;
+            if checkpoint_step_on(tx, id)?.as_ref() != Some(expected) {
+                return Ok(Vec::new());
+            }
+            let phase = TaskCheckpointPhase::Retained { reason };
+            let changed = db!(tx.execute(
+                "UPDATE integration_steps SET state='failed',outcome=?7,
+                    admissions=?2,observed_oid=NULL,updated_at=?3,sender_boot=NULL,sender_process=NULL,sender_armed=0
+                 WHERE id=?1 AND kind='checkpoint_branch' AND state IN ('sending','unknown')
+                   AND admissions=?4 AND sender_boot IS ?5 AND sender_process IS ?6 AND sender_armed=1",
+                params![id,encode_json(&phase)?,now,encode_json(&expected.phase)?,
+                    expected.sender_boot,expected.sender_process.as_ref().map(encode_json).transpose()?,outcome],
+            ));
+            if changed != 1 { return Ok(Vec::new()); }
+            Ok(vec![insert_task_event(tx, now, "task.checkpoint_disposition", &expected.input.scope.task,
+                json!({"step_id":id, "tip":expected.tip, "disposition":phase}))?])
+        })
+    }
+
+    /// After remote readback, this lease may only remove the exact local pin.
+    pub fn arm_task_checkpoint_release(&mut self, id: &str, boot: &str, now: i64) -> Result<bool> {
+        require_nonempty(boot, "checkpoint release boot")?;
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let Some(step) = checkpoint_step_on(tx, id)? else {
+                return Ok(false);
+            };
+            if !matches!(step.phase, TaskCheckpointPhase::Release { .. })
+                || step.sender_started
+                || crate::check_runs::local_scan_custody_open_on(tx, &step.input.scope)?
+            {
+                return Ok(false);
+            }
+            arm_checkpoint_effect(tx, &step, boot, now)
+        })
+    }
+
+    /// No release child was ever dispatched. The recorded remote proof
+    /// remains ready for a later local attempt.
+    pub fn reset_unspawned_task_checkpoint_release(
+        &mut self,
+        id: &str,
+        boot: &str,
+        now: i64,
+    ) -> Result<bool> {
+        self.task_write(|tx| {
+            Ok(db!(tx.execute(
+                "UPDATE integration_steps SET state='planned',sender_started=0,sender_armed=0,
+                 sender_boot=NULL,updated_at=?3
+             WHERE id=?1 AND kind='checkpoint_branch' AND state='sending'
+               AND json_extract(admissions,'$.phase')='release'
+               AND sender_boot=?2 AND sender_armed=1 AND sender_process IS NULL",
+                params![id, boot, now],
+            )) == 1)
+        })
+    }
+
+    pub fn record_task_checkpoint_release_process(
+        &mut self,
+        id: &str,
+        boot: &str,
+        process: &ProcessIdentity,
+        now: i64,
+    ) -> Result<bool> {
+        self.record_checkpoint_process(id, boot, process, CheckpointEffect::Release, now)
+    }
+
+    /// Caller has closed this exact sender and verified the literal pin absent.
+    pub fn settle_task_checkpoint_release(
+        &mut self,
+        id: &str,
+        boot: &str,
+        process: &ProcessIdentity,
+        now: i64,
+    ) -> Result<bool> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let Some(step) = checkpoint_step_on(tx, id)? else { return Ok(false); };
+            let TaskCheckpointPhase::Release { observed_tip } = &step.phase else { return Ok(false); };
+            if crate::check_runs::local_scan_custody_open_on(tx, &step.input.scope)? {
+                return Ok(false);
+            }
+            let phase = TaskCheckpointPhase::Released { observed_tip: observed_tip.clone() };
+            Ok(db!(tx.execute(
+                "UPDATE integration_steps SET state='done',admissions=?4,outcome='checkpoint_published',
+                     sender_boot=NULL,sender_process=NULL,sender_armed=0,updated_at=?5
+                 WHERE id=?1 AND kind='checkpoint_branch' AND state='sending'
+                   AND sender_boot=?2 AND sender_process=?3 AND sender_armed=1 AND admissions=?6",
+                params![id,boot,encode_json(process)?,encode_json(&phase)?,now,encode_json(&step.phase)?],
+            )) == 1)
+        })
+    }
+
+    /// Stop a provably unsent checkpoint or finish a published checkpoint
+    /// whose local pin cannot be removed safely. This transaction never
+    /// drops the pin and cannot close an armed remote sender.
+    pub fn retain_task_checkpoint(
+        &mut self,
+        expected: &TaskCheckpointStep,
+        closed_local_sender: Option<&ProcessIdentity>,
+        reason: TaskCheckpointDisposition,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        let custody_closed = if expected.sender_armed {
+            closed_local_sender.is_some() && expected.sender_process.as_ref() == closed_local_sender
+        } else {
+            closed_local_sender.is_none() && expected.sender_process.is_none()
+        };
+        if !custody_closed {
+            return Ok(Vec::new());
+        }
+        let (state, outcome, phase) = match &expected.phase {
+            TaskCheckpointPhase::Pin if !expected.sender_started => (
+                "cancelled",
+                "checkpoint_unsent",
+                TaskCheckpointPhase::Skipped { reason },
+            ),
+            TaskCheckpointPhase::Pin | TaskCheckpointPhase::Pinned => (
+                "failed",
+                "checkpoint_retained",
+                TaskCheckpointPhase::Retained { reason },
+            ),
+            TaskCheckpointPhase::Send { .. } if !expected.sender_started => (
+                "failed",
+                "checkpoint_retained",
+                TaskCheckpointPhase::Retained { reason },
+            ),
+            TaskCheckpointPhase::Release { observed_tip } => (
+                "done",
+                "checkpoint_published",
+                TaskCheckpointPhase::PublishedRetained {
+                    observed_tip: observed_tip.clone(),
+                    reason,
+                },
+            ),
+            _ => return Ok(Vec::new()),
+        };
+        self.task_write(|tx| {
+            let id = &expected.input.scope.op_id;
+            if checkpoint_step_on(tx, id)?.as_ref() != Some(expected)
+                || crate::check_runs::local_scan_custody_open_on(tx, &expected.input.scope)?
+            {
+                return Ok(Vec::new());
+            }
+            let changed = db!(tx.execute(
+                "UPDATE integration_steps SET state=?2,outcome=?3,admissions=?4,updated_at=?5,
+                    sender_boot=NULL,sender_process=NULL,sender_armed=0
+                 WHERE id=?1 AND kind='checkpoint_branch' AND state IN ('planned','sending','unknown')
+                   AND admissions=?6 AND sender_boot IS ?7 AND sender_process IS ?8",
+                params![id,state,outcome,encode_json(&phase)?,now,encode_json(&expected.phase)?,
+                    expected.sender_boot,closed_local_sender.map(encode_json).transpose()?],
+            ));
+            if changed == 0 { return Ok(Vec::new()); }
+            Ok(vec![insert_task_event(tx, now, "task.checkpoint_disposition", &expected.input.scope.task,
+                json!({"step_id":id, "tip":expected.tip, "disposition":phase}))?])
+        })
+    }
+
+    fn record_checkpoint_process(
+        &mut self,
+        id: &str,
+        boot: &str,
+        process: &ProcessIdentity,
+        effect: CheckpointEffect,
+        now: i64,
+    ) -> Result<bool> {
+        if process.pid == 0 || process.start_time == 0 || process.host_boot_id.is_empty() {
+            return Err(Error::invalid_field(
+                "process",
+                "exact checkpoint sender identity",
+            ));
+        }
+        self.task_write(|tx| {
+            Ok(db!(tx.execute(
+                "UPDATE integration_steps SET sender_process=?3,updated_at=?4
+             WHERE id=?1 AND kind='checkpoint_branch' AND state='sending'
+               AND json_extract(admissions,'$.phase')=?5 AND sender_boot=?2
+               AND sender_armed=1 AND sender_process IS NULL",
+                params![id, boot, encode_json(process)?, now, effect.name()],
+            )) == 1)
+        })
+    }
+}
+
+enum CheckpointEffect {
+    Pin,
+    Send,
+    Release,
+}
+
+impl CheckpointEffect {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pin => "pin",
+            Self::Send => "send",
+            Self::Release => "release",
+        }
+    }
+}
+
+fn arm_checkpoint_effect(
+    conn: &Connection,
+    step: &TaskCheckpointStep,
+    boot: &str,
+    now: i64,
+) -> Result<bool> {
+    Ok(db!(conn.execute(
+        "UPDATE integration_steps SET state='sending',sender_boot=?2,
+            sender_armed=1,sender_started=1,updated_at=?3
+         WHERE id=?1 AND kind='checkpoint_branch' AND state='planned' AND admissions=?4
+           AND sender_boot IS NULL AND sender_armed=0 AND sender_started=0 AND sender_process IS NULL",
+        params![step.input.scope.op_id,boot,now,encode_json(&step.phase)?],
+    )) == 1)
+}
+
+fn checkpoint_repository_busy_on(conn: &Connection, repository: &str) -> Result<bool> {
+    let active = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM integration_steps
+         WHERE common_dir=?1 AND kind<>'cleanup' AND state IN ('planned','sending','unknown')
+           AND NOT (kind='push_main' AND state='planned' AND outcome IS 'gate_wait'))",
+        [repository],
+        |row| row.get::<_, bool>(0),
+    ));
+    Ok(active || publication_ready_head_on(conn, repository, None)?.is_some())
+}
+
+fn checkpoint_scan_matches(step: &TaskCheckpointStep, key: &SecretScanKey) -> bool {
+    key.base == step.input.workspace.comparison_base
+        && key.tree == step.input.tree
+        && key.tip == step.tip
+}
+
+/// Only a closed checkpoint with its exact publication receipt can prove
+/// ownership of a later final publication's observed old ref.
+pub(crate) fn checkpoint_owns_old_tip(
+    conn: &Connection,
+    owner: &CommandScope,
+    current: &FrozenGitFetch,
+    head: &str,
+    observed: &str,
+) -> Result<bool> {
+    let id: Option<String> = db!(conn.query_row(
+        "SELECT id FROM integration_steps
+         WHERE task_id=?1 AND gen=?2 AND kind='checkpoint_branch'
+           AND state='done' AND outcome='checkpoint_published' AND new_oid=?3 AND observed_oid=new_oid
+           AND sender_armed=0 AND sender_boot IS NULL AND sender_process IS NULL
+           AND common_dir=?4 AND json_extract(input,'$.scope.attempt_id')=?5
+           AND json_extract(input,'$.workspace.head_ref')=?6 AND json_extract(transport,'$.repository')=?7
+           AND json_extract(transport,'$.endpoint')=?8
+           AND json_extract(admissions,'$.phase') IN ('released','published_retained')
+           AND json_extract(admissions,'$.observed_tip')=new_oid
+         ORDER BY updated_at DESC,id DESC LIMIT 1",
+        params![owner.task,owner.r#gen,observed,current.common_dir,owner.attempt_id,head,current.repository,current.endpoint],
+        |row| row.get(0),
+    ).optional());
+    let Some(id) = id else {
+        return Ok(false);
+    };
+    let Some(saved) = checkpoint_step_on(conn, &id)? else {
+        return Ok(false);
+    };
+    if saved.input.scope.task != owner.task
+        || saved.input.scope.r#gen != owner.r#gen
+        || saved.input.scope.attempt_id != owner.attempt_id
+        || saved.transport.common_dir != current.common_dir
+        || saved.transport.canonical_checkout != current.canonical_checkout
+        || saved.transport.repository != current.repository
+        || saved.transport.endpoint != current.endpoint
+        || saved.input.workspace.head_ref != head
+        || saved.tip != observed
+        || !matches!(&saved.phase, TaskCheckpointPhase::Released { observed_tip }
+            | TaskCheckpointPhase::PublishedRetained { observed_tip, .. } if observed_tip == observed)
+    {
+        return Ok(false);
+    }
+    match verify_publication_target(conn, &current.repository, &saved.transport) {
+        Ok(_) => Ok(true),
+        Err(error) if matches!(error.code, ErrorCode::StaleSubject | ErrorCode::Unsupported) => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }

@@ -421,3 +421,264 @@ async fn run_branch_ref_transaction(
         _ => Ok(None),
     }
 }
+
+/// The exact refs of one checkpoint. This value describes a local Git
+/// transaction; the integration step and sender lease still own permission.
+pub(crate) struct CheckpointPin {
+    source: String,
+    pin: String,
+    tip: String,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CheckpointPinAction {
+    Create,
+    Release,
+}
+
+impl CheckpointPin {
+    pub(crate) fn new(step: &str, scope: &eliot_core::CommandScope, tip: &str) -> Result<Self> {
+        scope.validate()?;
+        let canonical =
+            |value: &str| ulid::Ulid::from_string(value).is_ok_and(|id| id.to_string() == value);
+        if step != scope.op_id
+            || !canonical(step)
+            || !canonical(&scope.task)
+            || scope.r#gen <= 0
+            || !eliot_core::api::is_git_oid(tip)
+            || tip.bytes().all(|b| b == b'0')
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid checkpoint ref binding",
+            ));
+        }
+        Ok(Self {
+            source: format!(
+                "refs/heads/{}",
+                scope.workspace_branch(eliot_core::AttemptRole::Executor)
+            ),
+            pin: format!("refs/eliot-checkpoint/{step}"),
+            tip: tip.to_owned(),
+        })
+    }
+
+    /// Send no commit instruction until Git has prepared and locked the
+    /// transaction and the caller confirms an exact, literal direct-ref read.
+    /// Reads before prepare are insufficient: an equal-OID symbolic
+    /// substitution can also satisfy Git's old-OID test.
+    pub(crate) async fn drive_prepared(
+        &self,
+        action: CheckpointPinAction,
+        mut input: impl tokio::io::AsyncWrite + Unpin,
+        mut output: impl tokio::io::AsyncRead + Unpin,
+        confirm_direct_ref: impl AsyncFnOnce(&str, &str) -> Result<bool>,
+    ) -> Result<bool> {
+        use tokio::io::AsyncWriteExt as _;
+        let Self { source, pin, tip } = self;
+        let (commands, required_ref) = match action {
+            CheckpointPinAction::Create => (
+                format!(
+                    "start\noption no-deref\nverify {source} {tip}\noption no-deref\ncreate {pin} {tip}\nprepare\n"
+                ),
+                source,
+            ),
+            CheckpointPinAction::Release => (
+                format!("start\noption no-deref\ndelete {pin} {tip}\nprepare\n"),
+                pin,
+            ),
+        };
+        let pipe = |_| Error::new(ErrorCode::Unknown, "checkpoint ref transaction pipe failed");
+        input.write_all(commands.as_bytes()).await.map_err(pipe)?;
+        input.flush().await.map_err(pipe)?;
+        ref_transaction_ack(&mut output, b"start: ok").await?;
+        ref_transaction_ack(&mut output, b"prepare: ok").await?;
+        let allowed = confirm_direct_ref(required_ref, tip).await;
+        let commit = matches!(&allowed, Ok(true));
+        let (command, ack) = if commit {
+            (b"commit\n".as_slice(), b"commit: ok".as_slice())
+        } else {
+            (b"abort\n".as_slice(), b"abort: ok".as_slice())
+        };
+        input.write_all(command).await.map_err(pipe)?;
+        input.flush().await.map_err(pipe)?;
+        ref_transaction_ack(&mut output, ack).await?;
+        allowed
+    }
+}
+
+/// Create the private pin through the existing bounded Git process supervisor.
+/// An existing same-OID pin cannot prove that this sender created it. An
+/// ambiguous acknowledgement retains the ref for exact recovery, not release.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) async fn run_task_checkpoint_ref(
+    store: &crate::rpc_latency::StoreHandle,
+    step: &eliot_store::TaskCheckpointStep,
+    action: CheckpointPinAction,
+    boot: &str,
+    mut cancellation: watch::Receiver<bool>,
+    deadline: Instant,
+) -> Result<()> {
+    use crate::git_monitor::GitProbe;
+    use crate::scripts::process::{CheckpointRefEffect, GitProcess, git_output};
+    use std::time::Duration;
+
+    let unsettled = || {
+        Error::new(
+            ErrorCode::Unknown,
+            "Task checkpoint pin requires exact readback",
+        )
+    };
+    if !matches!(
+        (action, &step.phase),
+        (
+            CheckpointPinAction::Create,
+            eliot_store::TaskCheckpointPhase::Pin
+        ) | (
+            CheckpointPinAction::Release,
+            eliot_store::TaskCheckpointPhase::Release { .. }
+        )
+    ) {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Task checkpoint local effect phase changed",
+        ));
+    }
+    let id = &step.input.scope.op_id;
+    let pin = CheckpointPin::new(id, &step.input.scope, &step.tip)?;
+    let common = Path::new(&step.transport.common_dir);
+    let repo = step.transport.canonical_checkout.as_str();
+    let probe = GitProbe::new()?;
+    let command = probe
+        .prepare_workspace_command(
+            Path::new(repo),
+            &["update-ref", "--stdin"],
+            GitBinding {
+                git_dir: common,
+                common_dir: common,
+            },
+            deadline,
+        )
+        .await?;
+    if *cancellation.borrow() || cancellation.has_changed().is_err() || Instant::now() >= deadline {
+        return Err(Error::new(
+            ErrorCode::Cancelled,
+            "Task checkpoint pin was not dispatched",
+        ));
+    }
+    let effect = match action {
+        CheckpointPinAction::Create => CheckpointRefEffect::Pin,
+        CheckpointPinAction::Release => CheckpointRefEffect::Release,
+    };
+    let (mut child, sender) =
+        GitProcess::start_checkpoint_ref(command, store, id, boot, effect).await?;
+    let captured = child
+        .capture_protocol(
+            Some(deadline),
+            Some(&mut cancellation),
+            8192,
+            Duration::from_secs(2),
+            |stdin, mut stdout| async {
+                let stdin = stdin.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ProcessPipes,
+                        "Checkpoint pin stdin is unavailable",
+                    )
+                })?;
+                let updated = pin
+                    .drive_prepared(action, stdin, &mut stdout, async |reference, tip| {
+                        Ok(
+                            cleanup_ref_oid(&probe, repo, common, reference, Some(deadline))
+                                .await?
+                                .as_deref()
+                                == Some(tip),
+                        )
+                    })
+                    .await?;
+                git_output(stdout, 8192, "git.checkpoint.stdout").await?;
+                Ok(updated)
+            },
+        )
+        .await;
+    if captured.quiescence_class.is_some() {
+        return Err(unsettled());
+    }
+    let observed = cleanup_ref_oid(
+        &probe,
+        repo,
+        common,
+        &pin.pin,
+        Some(Instant::now() + Duration::from_secs(2)),
+    )
+    .await?;
+    if matches!(action, CheckpointPinAction::Release) {
+        return if observed.is_none()
+            && store
+                .settle_task_checkpoint_release(id, boot, &sender)
+                .await?
+        {
+            Ok(())
+        } else {
+            Err(unsettled())
+        };
+    }
+    if observed.is_none() {
+        if !store.refuse_checkpoint_pin(id, boot, Some(&sender)).await? {
+            return Err(unsettled());
+        }
+        return Err(captured.result.err().unwrap_or_else(|| {
+            Error::new(
+                ErrorCode::IdentityChanged,
+                "Task checkpoint pin did not bind the observed commit",
+            )
+        }));
+    }
+    if !matches!(captured.result, Ok((status, true, _)) if status.success())
+        || observed.as_deref() != Some(step.tip.as_str())
+        || !store
+            .settle_checkpoint_pin(id, boot, &sender, &step.tip)
+            .await?
+    {
+        return Err(unsettled());
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) async fn task_checkpoint_pin_oid(
+    step: &eliot_store::TaskCheckpointStep,
+) -> Result<Option<String>> {
+    let id = &step.input.scope.op_id;
+    let pin = CheckpointPin::new(id, &step.input.scope, &step.tip)?;
+    cleanup_ref_oid(
+        &crate::git_monitor::GitProbe::new()?,
+        &step.transport.canonical_checkout,
+        Path::new(&step.transport.common_dir),
+        &pin.pin,
+        Some(Instant::now() + std::time::Duration::from_secs(2)),
+    )
+    .await
+}
+
+async fn ref_transaction_ack(
+    output: &mut (impl tokio::io::AsyncRead + Unpin),
+    expected: &[u8],
+) -> Result<()> {
+    use tokio::io::AsyncReadExt as _;
+    let invalid = || {
+        Error::new(
+            ErrorCode::Unknown,
+            "checkpoint ref transaction acknowledgement invalid",
+        )
+    };
+    for &byte in expected {
+        if output.read_u8().await.map_err(|_| invalid())? != byte {
+            return Err(invalid());
+        }
+    }
+    match output.read_u8().await.map_err(|_| invalid())? {
+        b'\n' => Ok(()),
+        b'\r' if output.read_u8().await.map_err(|_| invalid())? == b'\n' => Ok(()),
+        _ => Err(invalid()),
+    }
+}

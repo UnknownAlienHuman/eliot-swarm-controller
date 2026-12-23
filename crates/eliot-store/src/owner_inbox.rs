@@ -160,6 +160,7 @@ pub(super) fn project_into(
     project_resume_failures(connection, now, items, &mut liveness, &[])?;
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
+    project_checkpoint_custody(connection, now, items, None)?;
     project_trigger_waits(connection, now, items, &mut liveness, &[])?;
     project_task_scoped_waits(connection, now, items, None)?;
     project_supervisor_waits(connection, now, items, None)?;
@@ -219,6 +220,11 @@ pub(crate) fn project_item(
         return Ok(items.into_iter().find(|item| item.subject == subject));
     }
     if kind == OwnerInboxKind::TaskWait {
+        if let Some(step) = subject.strip_prefix("checkpoint-custody:") {
+            let mut items = Vec::new();
+            project_checkpoint_custody(db, now, &mut items, Some(step))?;
+            return Ok(items.pop());
+        }
         if task_stall_thread(subject) {
             let mut items = Vec::new();
             project_supervisor_waits(db, now, &mut items, Some(subject))?;
@@ -582,6 +588,65 @@ fn project_task_scoped_waits(
         apply_owner_wait(db, &mut entry, delivery, wait)?;
         entry.blocks_work = custody_unknown || check_custody;
         entry.outcome_unknown = entry.blocks_work || row.get(5).map_err(sql_error!())?;
+        items.push(entry);
+    }
+    Ok(())
+}
+
+fn project_checkpoint_custody(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    step: Option<&str>,
+) -> eliot_core::Result<()> {
+    // Exact requests go directly to the journal key; the Inbox list reads
+    // only the open repository index, not completed integration history.
+    let (path, exact) = if step.is_some() {
+        ("", " AND id=?1")
+    } else {
+        (" INDEXED BY integration_steps_repo_open", "")
+    };
+    let mut statement = db
+        .prepare_cached(&format!(
+            "SELECT id,task_id,updated_at FROM integration_steps{path}
+             WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
+               AND NOT (kind='push_main' AND state='planned' AND outcome IS 'gate_wait')
+               AND kind='checkpoint_branch' AND sender_armed=1 AND sender_process IS NULL{exact}"
+        ))
+        .map_err(sql_error!())?;
+    let mut rows = match step {
+        Some(step) => statement.query([step]),
+        None => statement.query([]),
+    }
+    .map_err(sql_error!())?;
+    while let Some(row) = rows.next().map_err(sql_error!())? {
+        let id: String = row.get(0).map_err(sql_error!())?;
+        let task: String = row.get(1).map_err(sql_error!())?;
+        let updated_at: i64 = row.get(2).map_err(sql_error!())?;
+        let reason = "checkpoint_sender_identity_unrecorded";
+        let mut entry = item(
+            OwnerInboxKind::TaskWait,
+            format!("checkpoint-custody:{id}"),
+            updated_at.to_string(),
+            now,
+            updated_at,
+            reason,
+            None,
+            vec![action("inspect", "task.get", json!({"task_id":task}))],
+        );
+        entry.detail = Some(format!("Task {task}, checkpoint {id}."));
+        apply_owner_wait(
+            db,
+            &mut entry,
+            None,
+            OwnerWait {
+                reason: reason.to_owned(),
+                next_step: "Sender identity is not recorded. This repository cannot publish until the outcome is established.".to_owned(),
+                next_at_ms: None,
+                owner_action: None,
+            },
+        )?;
+        entry.outcome_unknown = true;
         items.push(entry);
     }
     Ok(())

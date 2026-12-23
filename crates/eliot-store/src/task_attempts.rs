@@ -13,6 +13,7 @@ pub use runtime::TaskControllerAction;
 mod admission_gate;
 mod adoption;
 mod analysis;
+pub(crate) mod checkpoint;
 mod claim;
 mod claim_admission;
 mod corrections;
@@ -126,7 +127,9 @@ pub use turn_control::TaskTurnAdmission;
 pub(super) use turn_control::validate_turn_control_fact;
 use usage_history::settle_parked_executor_budget_tx;
 pub(crate) use usage_history::{native_child_usage_turn, settle_task_budget_receipt_tx};
-pub use workspaces::{TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff};
+pub use workspaces::{
+    TaskCheckpointWatch, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+};
 pub(crate) use workspaces::{
     TaskWorkspaceReadback, task_cleanup_workspace_on, task_workspace_custody_page_on,
 };

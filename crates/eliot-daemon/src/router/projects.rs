@@ -295,6 +295,7 @@ impl Router {
             change
         };
         // Registration revisions commit without a Task event.
+        self.inner.checkpoint_configuration_changed.notify_one();
         self.inner.publication_wake.notify_one();
         if !change.events.is_empty() || change.value.1 {
             self.signal_progress();

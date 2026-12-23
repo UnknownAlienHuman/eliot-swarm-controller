@@ -324,6 +324,13 @@ impl Router {
         )
         .await?;
         self.publish_locked(&events);
+        if reply.saved
+            && reply
+                .changed_sections
+                .contains(&eliot_core::api::SettingsSection::Projects)
+        {
+            self.inner.checkpoint_configuration_changed.notify_one();
+        }
         if rearmed_cleanup {
             self.signal_progress();
         }

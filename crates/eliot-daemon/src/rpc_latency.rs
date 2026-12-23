@@ -934,6 +934,7 @@ mod writer {
             begin_integration_preparation(id: &str, now: i64) -> Result<()>;
             cancel_unpublished_integration(id: &str, now: i64) -> Result<Option<(Vec<Event>, bool)>>;
             finish_integration_rebuild(id: &str, scan: &SecretScanKey, now: i64) -> Result<(Vec<Event>, Option<String>)>;
+            plan_task_checkpoint(input: &eliot_store::TaskCheckpointInput, transport: &FrozenGitFetch, tip: &str, now: i64) -> Result<bool>;
             plan_task_integration(id: &str, candidate: &TaskPublicationCandidate, transport: &FrozenGitFetch, wake_ticket: Option<i64>, now: i64) -> Result<Option<Event>>;
             recheck_publication_inputs(task: &str, now: i64) -> Result<Vec<Event>>;
             record_integration_current_base(id: &str, next: &str, observed: &str, now: i64) -> Result<(Vec<Event>, Option<String>)>;
@@ -1094,6 +1095,29 @@ mod writer {
             commit_failed_generation_job_exit(snapshot: &FailedGenerationExitSnapshot;) -> Vec<Event>;
             resolve_failed_custody(request: &FailedCustodyResolveRequest, observed: &FailedGenerationExitSnapshot;) -> Change<FailedCustodyResolveResponse>;
             arm_task_integration_sender(id: &str) -> ();
+            #[cfg(any(windows, target_os = "linux"))]
+            arm_checkpoint_pin(id: &str, boot: &str;) -> bool;
+            #[cfg(any(windows, target_os = "linux"))]
+            record_checkpoint_pin_process(id: &str, boot: &str, process: &ProcessIdentity;) -> bool;
+            #[cfg(any(windows, target_os = "linux"))]
+            settle_checkpoint_pin(id: &str, boot: &str, process: &ProcessIdentity, observed_tip: &str;) -> bool;
+            #[cfg(any(windows, target_os = "linux"))]
+            refuse_checkpoint_pin(id: &str, boot: &str, closed_process: Option<&ProcessIdentity>;) -> bool;
+            #[cfg(any(windows, target_os = "linux"))]
+            arm_task_checkpoint_release(id: &str, boot: &str;) -> bool;
+            #[cfg(any(windows, target_os = "linux"))]
+            record_task_checkpoint_release_process(id: &str, boot: &str, process: &ProcessIdentity;) -> bool;
+            #[cfg(any(windows, target_os = "linux"))]
+            reset_unspawned_task_checkpoint_release(id: &str, boot: &str;) -> bool;
+            #[cfg(any(windows, target_os = "linux"))]
+            settle_task_checkpoint_release(id: &str, boot: &str, process: &ProcessIdentity;) -> bool;
+            prepare_task_checkpoint_send(id: &str, expected_old: Option<&str>, scan_key: &eliot_core::api::SecretScanKey;) -> bool;
+            retain_task_checkpoint(expected: &eliot_store::TaskCheckpointStep, closed_local_sender: Option<&ProcessIdentity>, reason: eliot_store::TaskCheckpointDisposition;) -> Vec<Event>;
+            settle_task_checkpoint_send(expected: &eliot_store::TaskCheckpointStep, observed_tip: &str;) -> bool;
+            settle_unsent_checkpoint_push(expected: &eliot_store::TaskCheckpointStep, reason: eliot_store::TaskCheckpointDisposition;) -> Vec<Event>;
+            arm_task_checkpoint_send(id: &str, boot: &str, installed_scan_key: &eliot_core::api::SecretScanKey;) -> bool;
+            record_task_checkpoint_send_process(id: &str, boot: &str, process: &ProcessIdentity;) -> bool;
+            reset_unspawned_task_checkpoint_send(id: &str, boot: &str;) -> bool;
             arm_integration_process(id: &str) -> ();
             record_task_integration_sender(id: &str, process: &ProcessIdentity) -> ();
             record_integration_process(id: &str, process: &ProcessIdentity) -> ();

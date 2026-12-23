@@ -32,7 +32,7 @@ impl Store {
                     AND NOT EXISTS (SELECT 1 FROM check_runs c WHERE c.task_id=s.task_id
                         AND c.rev=s.rev AND c.gen=s.gen AND c.status='running')
                  FROM integration_steps s JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev AND t.gen=s.gen
-                 WHERE s.id=?1 AND s.kind<>'cleanup' AND s.state IN ('planned','sending','unknown')",
+                 WHERE s.id=?1 AND s.kind NOT IN ('cleanup','checkpoint_branch') AND s.state IN ('planned','sending','unknown')",
                 [id], |row| Ok((row.get::<_,String>(0)?, row.get::<_,bool>(1)?))
             ).optional());
             let Some((task, unsent)) = row else { return Ok(Vec::new()) };

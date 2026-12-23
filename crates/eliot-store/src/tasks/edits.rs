@@ -227,7 +227,7 @@ pub(crate) fn held_publication_settled_tx(tx: &Transaction<'_>, task: &str) -> R
 
 pub(crate) fn task_has_open_integration_tx(conn: &Connection, task: &str) -> Result<bool> {
     Ok(db!(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM integration_steps s WHERE kind<>'cleanup'
+        "SELECT EXISTS(SELECT 1 FROM integration_steps s WHERE kind NOT IN ('cleanup','checkpoint_branch')
          AND state IN ('planned','sending','unknown') AND (task_id=?1 OR (
              kind='push_main' AND state<>'planned' AND EXISTS(
              SELECT 1 FROM json_each(s.input,'$.train.members')
@@ -255,6 +255,18 @@ pub(crate) fn is_owner_stop(item: &Value) -> bool {
 pub(crate) fn task_pending_edit_id_tx(tx: &Connection, task: &str) -> Result<Option<String>> {
     Ok(db!(tx.query_row(
         "SELECT pending_edit_id FROM tasks WHERE id=?1",
+        [task],
+        |row| row.get(0),
+    )))
+}
+
+pub(crate) fn integration_control_pending(conn: &Connection, task: &str) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT pending_edit_id IS NOT NULL OR EXISTS(
+            SELECT 1 FROM json_each(t.pending)
+             WHERE CASE WHEN type='object' THEN json_extract(value,'$.kind') ELSE value END
+                 IN ('cancel','owner_stop'))
+         FROM tasks t WHERE id=?1",
         [task],
         |row| row.get(0),
     )))

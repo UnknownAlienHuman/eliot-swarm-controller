@@ -1,5 +1,13 @@
 //! Drives the repository publication journal from committed Task state.
 
+#[cfg(any(windows, target_os = "linux"))]
+mod checkpoint;
+#[cfg(any(windows, target_os = "linux"))]
+mod checkpoint_dispatch;
+#[cfg(any(windows, target_os = "linux"))]
+mod checkpoint_ref_watch;
+#[cfg(any(windows, target_os = "linux"))]
+mod checkpoint_watches;
 mod forge;
 mod prepare;
 use super::task_checks::{CheckPhase, FrozenCheckInput};
@@ -13,7 +21,7 @@ use eliot_store::{
     TaskPublicationCandidate, TaskPublicationText, TaskPublicationWork, TaskPushAdmission,
     TaskPushTarget,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::{
     sync::{broadcast, watch},
     task::JoinSet,
@@ -82,6 +90,13 @@ enum PublicationExit {
     CheckReady(String),
     Rebuilt(String, i64),
     Released(String),
+    CheckpointWaiting(String),
+    CheckpointFinished,
+    #[cfg(any(windows, target_os = "linux"))]
+    CheckpointDeferred {
+        binding: Box<eliot_store::TaskCheckpointWatch>,
+        wait_for_slot: bool,
+    },
 }
 
 impl PublicationExit {
@@ -94,6 +109,9 @@ impl PublicationExit {
         router: &Router,
         repository: &str,
     ) -> Result<Option<(TaskPublicationWork, Option<PublicationHint>)>> {
+        if matches!(self, Self::CheckpointWaiting(_)) {
+            return Ok(None);
+        }
         // A committed check leaves the same Step in the repository slot.
         // The new worker reads its current phase and custody before acting.
         if !matches!(self, Self::CheckReady(_))
@@ -117,7 +135,9 @@ impl PublicationExit {
                     Self::Released(step) => {
                         store.publication_after_released_step(repository, &step)?
                     }
-                    Self::RecheckHead => store.publication_after_unadmitted_wake(repository)?,
+                    Self::RecheckHead | Self::CheckpointFinished => {
+                        store.publication_after_unadmitted_wake(repository)?
+                    }
                     Self::Rebuilt(step, ticket) => {
                         if let Some((project_id, candidate)) =
                             store.publication_after_rebuild(&step, repository, ticket)?
@@ -132,7 +152,11 @@ impl PublicationExit {
                         // An older review ticket may have become eligible meanwhile.
                         store.publication_after_released_step(repository, &step)?
                     }
-                    Self::Waiting(_) => None,
+                    #[cfg(any(windows, target_os = "linux"))]
+                    Self::CheckpointDeferred { .. } => {
+                        store.publication_after_unadmitted_wake(repository)?
+                    }
+                    Self::Waiting(_) | Self::CheckpointWaiting(_) => None,
                 };
                 Ok(next.map(|work| (work, None)))
             })
@@ -151,6 +175,7 @@ struct PublicationDiscovery {
     repairs: HashMap<String, Vec<PublicationRepair>>,
     due: Option<i64>,
     completed: HashMap<String, i64>,
+    retryable_checkpoints: Vec<String>,
 }
 
 #[derive(Default)]
@@ -205,9 +230,46 @@ impl Router {
         let mut completed = HashMap::new();
         let mut discovery = JoinSet::new();
         let wake = &self.inner.publication_wake;
+        let mut checkpoint_deferred: HashSet<String> = HashSet::new();
+        #[cfg(any(windows, target_os = "linux"))]
+        let mut checkpoint_watches = checkpoint_watches::CheckpointWatches::default();
+        #[cfg(any(windows, target_os = "linux"))]
+        let checkpoint_inbox = checkpoint_watches.inbox();
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let checkpoint_inbox = tokio::sync::Notify::new();
+        let mut checkpoint_reload = cfg!(any(windows, target_os = "linux"));
+        let mut past_initial_discovery = false;
         wake.notify_one();
         self.note_worker_task_running(Self::TASK_PUBLICATION);
         while !*shutdown.borrow() {
+            #[cfg(any(windows, target_os = "linux"))]
+            if checkpoint_reload {
+                checkpoint_reload = false;
+                match self
+                    .read_snapshot(eliot_store::Store::active_task_checkpoint_watches)
+                    .await
+                {
+                    Ok(bindings) => {
+                        for (repo, error) in checkpoint_watches.recover(bindings) {
+                            self.publication_error(&repo, error);
+                        }
+                    }
+                    Err(error) => {
+                        self.publication_error("checkpoint current bindings", error);
+                    }
+                }
+            }
+            #[cfg(any(windows, target_os = "linux"))]
+            if past_initial_discovery {
+                while let Some(binding) = checkpoint_watches
+                    .next(|repo| running.contains_key(repo) || checkpoint_deferred.contains(repo))
+                {
+                    if publication_stopping(&shutdown) {
+                        break;
+                    }
+                    self.spawn_checkpoint_hint(binding, &shutdown, &mut workers, &mut running);
+                }
+            }
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -234,6 +296,29 @@ impl Router {
                     let approval = slot.approved_merge_wake.take();
                     running.remove(&repository);
                     let mut readback = false;
+                    match &exit {
+                        PublicationExit::CheckpointWaiting(id) => {
+                            completed.insert(id.clone(), now_ms());
+                            readback = true;
+                        }
+                        PublicationExit::Released(_) => {
+                            checkpoint_deferred.remove(&repository);
+                        }
+                        PublicationExit::CheckpointFinished => {
+                            checkpoint_deferred.remove(&repository);
+                        }
+                        #[cfg(any(windows, target_os = "linux"))]
+                        PublicationExit::CheckpointDeferred { binding, wait_for_slot } => {
+                            if *wait_for_slot {
+                                checkpoint_watches.retry(binding);
+                                checkpoint_deferred.insert(repository.clone());
+                                wake.notify_one();
+                            } else {
+                                checkpoint_watches.park(binding);
+                            }
+                        }
+                        _ => {}
+                    }
                     if let PublicationExit::Waiting(id) | PublicationExit::Released(id) = &exit {
                         completed.insert(id.clone(), now_ms());
                         readback = true;
@@ -262,7 +347,23 @@ impl Router {
                         _ => {}
                     }
                 }
-                received = events.recv(), if events_open => match received {
+                received = events.recv(), if events_open => {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if let Ok(event) = &received
+                        && let Some(task) = checkpoint_dispatch::checkpoint_watch_task(event)
+                        && !publication_stopping(&shutdown)
+                    {
+                        let result = match self.checkpoint_binding(task.to_owned()).await {
+                            Ok(binding) => checkpoint_watches.refresh(
+                                task, binding, event.kind == "task.infra_fixed",
+                            ),
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = result {
+                            self.publication_error(task, error);
+                        }
+                    }
+                    match received {
                     Ok(event) if matches!(
                         event.kind.as_str(),
                         "task.review_accepted" | "task.checks_green" | "task.owner_resumed" | "task.gate_approved"
@@ -281,22 +382,36 @@ impl Router {
                         | "task.gate_superseded" | "task.gate_rejected" | "task.review_rejected"
                         | "task.workflow_recheck"
                     ) => wake.notify_one(),
-                    Err(broadcast::error::RecvError::Lagged(_)) => wake.notify_one(),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        checkpoint_reload = cfg!(any(windows, target_os = "linux"));
+                        wake.notify_one();
+                    },
                     Err(broadcast::error::RecvError::Closed) => events_open = false,
                     _ => {}
-                },
+                    }
+                }
+                () = checkpoint_inbox.notified() => {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    for (repo, error) in checkpoint_watches.collect() {
+                        self.publication_error(&repo, error);
+                    }
+                }
+                () = self.inner.checkpoint_configuration_changed.notified(), if !checkpoint_reload => {
+                    checkpoint_reload = cfg!(any(windows, target_os = "linux"));
+                }
                 // Notify retains a single follow-up while the snapshot is in flight.
                 () = wake.notified(), if discovery.is_empty() => {
                     retry = retry.filter(|at| *at > now_ms());
                     let router = self.clone();
                     let observed = std::mem::take(&mut completed);
-                    discovery.spawn(async move { router.discover_publication(observed).await });
+                    let deferred = checkpoint_deferred.iter().cloned().collect();
+                    discovery.spawn(async move { router.discover_publication(observed, deferred).await });
                 }
                 Some(joined) = discovery.join_next(), if !discovery.is_empty() => {
                     let found = joined.map_err(|_| {
                         Error::new(ErrorCode::WorkerPanicked, "Publication discovery exited")
                     })?;
-                    let PublicationDiscovery {work, repairs, due, completed: observed} = match found {
+                    let PublicationDiscovery {work, repairs, due, completed: observed, retryable_checkpoints} = match found {
                         Ok(found) => found,
                         Err(error) => {
                             self.publication_error("discovery", error);
@@ -305,6 +420,10 @@ impl Router {
                         }
                     };
                     deadline.send_replace(due.into_iter().chain(retry).min());
+                    past_initial_discovery = true;
+                    for repository in retryable_checkpoints {
+                        checkpoint_deferred.remove(&repository);
+                    }
                     for item in work {
                         if publication_stopping(&shutdown) {
                             break;
@@ -312,7 +431,8 @@ impl Router {
                         // A worker can finish during discovery. Its newer wait
                         // wins over an older snapshot of the same operation.
                         let id = match &item {
-                            TaskPublicationWork::Step { id, .. } | TaskPublicationWork::ApprovedMerge { id, .. } => id,
+                            TaskPublicationWork::Step { id, .. } | TaskPublicationWork::ApprovedMerge { id, .. }
+                            | TaskPublicationWork::Checkpoint { id, .. } => id,
                             TaskPublicationWork::Candidate { task_id, .. } => task_id,
                         };
                         if completed.contains_key(id) {
@@ -321,7 +441,7 @@ impl Router {
                         // A retained Step already owns the sender fence. Defer
                         // candidate selection until repairs have committed.
                         if !running.contains_key(item.repository())
-                            && (matches!(item, TaskPublicationWork::Step { .. })
+                            && (matches!(item, TaskPublicationWork::Step { .. } | TaskPublicationWork::Checkpoint { .. })
                                 || !repairs.contains_key(item.repository()))
                         {
                             self.spawn_publication_work(item, None, &shutdown, &mut workers, &mut running);
@@ -488,6 +608,7 @@ impl Router {
     async fn discover_publication(
         &self,
         mut completed: HashMap<String, i64>,
+        deferred: Vec<String>,
     ) -> Result<PublicationDiscovery> {
         crate::logging::record_debug(
             &self.secret_policy_snapshot(),
@@ -523,11 +644,20 @@ impl Router {
             }
             let (work, next) = store.task_publication_work(now, &mut completed)?;
             let due = next.into_iter().chain(review_due).min();
+            let mut retryable_checkpoints = Vec::new();
+            for repository in deferred {
+                if !repairs.contains_key(&repository)
+                    && !store.checkpoint_repository_busy(&repository)?
+                {
+                    retryable_checkpoints.push(repository);
+                }
+            }
             Ok(PublicationDiscovery {
                 work,
                 repairs,
                 due,
                 completed,
+                retryable_checkpoints,
             })
         })
         .await
@@ -599,6 +729,70 @@ impl Router {
             .await
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
+    fn spawn_checkpoint_hint(
+        &self,
+        binding: eliot_store::TaskCheckpointWatch,
+        shutdown: &watch::Receiver<bool>,
+        workers: &mut PublicationWorkers,
+        running: &mut HashMap<String, PublicationSlot>,
+    ) {
+        let repository = binding.common_dir.clone();
+        running.insert(repository.clone(), PublicationSlot::default());
+        let router = self.clone();
+        let stop = shutdown.clone();
+        workers.spawn(async move {
+            let id = match router.admit_checkpoint_hint(binding.clone(), &stop).await {
+                Ok(Some(id)) => id,
+                Ok(None) => return (repository, PublicationExit::RecheckHead, false),
+                Err(error)
+                    if error.code == ErrorCode::Busy
+                        && error.failure_where.as_deref()
+                            == Some("task.checkpoint.repository_slot") =>
+                {
+                    return (
+                        repository,
+                        PublicationExit::CheckpointDeferred {
+                            binding: Box::new(binding),
+                            wait_for_slot: true,
+                        },
+                        false,
+                    );
+                }
+                Err(error) => {
+                    let park = matches!(
+                        error.code,
+                        ErrorCode::Unavailable
+                            | ErrorCode::Timeout
+                            | ErrorCode::Unknown
+                            | ErrorCode::Busy
+                            | ErrorCode::BranchReadFailed
+                            | ErrorCode::GitLeafFenceUnavailable
+                            | ErrorCode::WorkspaceUnavailable
+                    );
+                    router.publication_error(&repository, error);
+                    let exit = if park {
+                        PublicationExit::CheckpointDeferred {
+                            binding: Box::new(binding),
+                            wait_for_slot: false,
+                        }
+                    } else {
+                        PublicationExit::RecheckHead
+                    };
+                    return (repository, exit, false);
+                }
+            };
+            let exit = match router.drive_checkpoint_step(&id, &repository, stop).await {
+                Ok(exit) => exit,
+                Err(error) => {
+                    router.publication_error(&id, error);
+                    PublicationExit::CheckpointWaiting(id)
+                }
+            };
+            (repository, exit, false)
+        });
+    }
+
     fn spawn_publication_work(
         &self,
         work: TaskPublicationWork,
@@ -614,6 +808,22 @@ impl Router {
         workers.spawn(async move {
             let scheduled_step = matches!(work, TaskPublicationWork::Step { .. });
             let (id, result) = match work {
+                TaskPublicationWork::Checkpoint { id, .. } => {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    let exit = match router
+                        .drive_checkpoint_step(&id, &repository, shutdown)
+                        .await
+                    {
+                        Ok(exit) => exit,
+                        Err(error) => {
+                            router.publication_error(&id, error);
+                            PublicationExit::CheckpointWaiting(id)
+                        }
+                    };
+                    #[cfg(not(any(windows, target_os = "linux")))]
+                    let exit = PublicationExit::CheckpointWaiting(id);
+                    return (repository, exit, false);
+                }
                 TaskPublicationWork::ApprovedMerge { id, event, .. } => {
                     let result = router
                         .resume_approved_merge(&id, &repository, &event, shutdown.clone())
