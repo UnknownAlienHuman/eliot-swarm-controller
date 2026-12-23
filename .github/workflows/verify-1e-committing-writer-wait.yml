@@ -28,6 +28,7 @@ jobs:
               #[cfg(test)]
               #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
               async fn committing_wait_attribution_probe() {
+                  crate::register_test_harness_metadata();
                   use super::{last_acquire_wait, measure_store_wait, record_admission};
                   use std::time::Duration;
                   let path = std::env::temp_dir().join(format!("swarm-timing-probe-{}.db", std::process::id()));
