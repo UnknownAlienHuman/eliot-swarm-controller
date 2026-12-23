@@ -1,0 +1,115 @@
+name: Exact aggregate completion checks
+on:
+  push:
+    branches: [verify/2491-exact-empty-completed]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 42562cfa0245038005334c10cd7274a8a9983acf
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Store suite on untouched exact head
+        run: cargo test --locked -p eliot-store --lib
+      - name: Verify exact guarded query on migrated Store
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "42562cfa0245038005334c10cd7274a8a9983acf"
+          git show -s --format='%H %T'
+          grep -F 'WHERE json_array_length(?4)>0 AND t.mode=' crates/eliot-store/src/task_attempts/runtime/controller.rs
+          cat >> crates/eliot-store/src/lib.rs <<'RUST'
+          #[cfg(test)]
+          #[test]
+          fn scratch_empty_completed_union_cost() {
+              use rusqlite::{Connection, StatementStatus, params};
+              use crate::{ProjectRegistrationInput, Store};
+              crate::store_regression_tests::register_test_harness_metadata();
+              let id = || ulid::Ulid::generate().to_string();
+              let root = std::env::temp_dir().join(format!("swarm-aggregate-probe-{}", id()));
+              std::fs::create_dir(&root).unwrap();
+              let path = root.join("eliot.db");
+              let at = ulid::Ulid::generate().timestamp_ms() as i64;
+              let mut store = Store::open(&path).unwrap();
+              let project = "fixture-project";
+              let checkout = root.to_string_lossy().into_owned();
+              store.upsert_project_registration("owner", &ProjectRegistrationInput {
+                  id: project.into(), checkout: checkout.clone(), repo_common_dir: checkout,
+                  git: None, profiles: vec![], actions: vec![],
+              }, at).unwrap();
+              let mut db = Connection::open(&path).unwrap();
+              let child0 = id();
+              let child1 = id();
+              let target = id();
+              let measure = |db: &Connection, sql: &str, done: &str| {
+                  let mut statement = db.prepare(sql).unwrap();
+                  let keys = statement.query_map(params!["[\"other-account\"]","[]","[]",done,false], |r| r.get::<_, String>(0))
+                      .unwrap().collect::<rusqlite::Result<Vec<String>>>().unwrap();
+                  (keys, statement.get_status(StatementStatus::VmStep), statement.get_status(StatementStatus::FullscanStep))
+              };
+              let baseline = r#"SELECT t.id FROM tasks t JOIN task_admissions r ON r.id=(
+                          SELECT id FROM task_admissions WHERE task_id=t.id AND method='task.claim'
+                          ORDER BY created_at DESC,id DESC LIMIT 1)
+                       WHERE t.mode='direct' AND (t.status='ready' OR t.held_reason='gate:claim')
+                         AND json_extract(r.receipt,'$.task.rev')=t.rev
+                         AND EXISTS (SELECT 1 FROM json_each(r.receipt,'$.claim_blockers') b
+                           -- Disk reserve has a retry time but no blocking IDs.
+                           LEFT JOIN json_each(b.value,'$.blocking_ids') id ON true
+                           WHERE CASE json_extract(b.value,'$.reason')
+                             WHEN 'disk_reserve' THEN ?5
+                             WHEN 'capacity' THEN id.value IN (SELECT value FROM json_each(?1))
+                             WHEN 'route_qualification' THEN id.value IN (SELECT value FROM json_each(?2))
+                             WHEN 'hold' THEN id.value IN (SELECT value FROM json_each(?3))
+                             WHEN 'dependencies' THEN id.value IN (SELECT value FROM json_each(?4))
+                           END)
+                       UNION SELECT t.id FROM tasks t JOIN json_each(t.depends) d
+                         WHERE t.mode='aggregate' AND t.held_reason='children' AND t.plan_ready
+                           AND d.value IN (SELECT value FROM json_each(?4))"#;
+              let guarded = baseline.replace("WHERE t.mode='aggregate'", "WHERE json_array_length(?4)>0 AND t.mode='aggregate'");
+              assert_ne!(baseline, guarded);
+              let empty_before = measure(&db, baseline, "[]");
+              let empty_after = measure(&db, &guarded, "[]");
+              assert!(empty_before.0.is_empty() && empty_after.0.is_empty());
+              eprintln!("AGGREGATE_GUARD rows=0 before_vm={} after_vm={}", empty_before.1, empty_after.1);
+              let tx = db.transaction().unwrap();
+              for child in [&child0, &child1] {
+                  tx.execute("INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+                              project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                              counters,created_at,updated_at)
+                          VALUES (?1,1,0,'done','fixture','[]','report','direct',0,'[]',
+                              ?2,?1,1,0,0,'{}',?3,?3)", params![child, project, at]).unwrap();
+              }
+              for i in 0..1000 {
+                  let key = if i == 0 { target.clone() } else { id() };
+                  let child = if i == 0 { &child0 } else { &child1 };
+                  tx.execute("INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+                              project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                              counters,created_at,updated_at,held_reason,plan_ready)
+                          VALUES (?1,1,0,'held','fixture','[]','report','aggregate',0,?4,
+                              ?2,?1,1,0,0,'{}',?3,?3,'children',1)",
+                            params![key, project, at, serde_json::json!([child]).to_string()]).unwrap();
+              }
+              tx.commit().unwrap();
+              let left = measure(&db, baseline, "[]");
+              let right = measure(&db, &guarded, "[]");
+              assert_eq!(left.0, right.0);
+              assert!(left.0.is_empty());
+              let done = serde_json::json!([child0]).to_string();
+              let positive = measure(&db, baseline, &done);
+              let checked = measure(&db, &guarded, &done);
+              assert_eq!(positive.0, checked.0);
+              assert_eq!(positive.0, vec![target]);
+              eprintln!("AGGREGATE_GUARD rows=1000 before_vm={} after_vm={} before_full={} after_full={} completion_before_vm={} completion_after_vm={} matched=1",left.1,right.1,left.2,right.2,positive.1,checked.1);
+              assert!(right.1 < left.1 / 2, "guard is not material on the migrated schema");
+          }
+          
+          RUST
+          cargo test --locked -p eliot-store --lib scratch_empty_completed_union_cost -- --nocapture
