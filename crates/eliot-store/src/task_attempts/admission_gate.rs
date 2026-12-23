@@ -481,6 +481,17 @@ impl Store {
         task: &str,
         project: &str,
     ) -> Result<Vec<(i64, RouteDefinition)>> {
+        match Self::manager_fallback_routes_on(conn, task, project)? {
+            Some(candidates) => Ok(candidates),
+            None => initial_manager_routes_on(conn, project),
+        }
+    }
+
+    pub(super) fn manager_fallback_routes_on(
+        conn: &Connection,
+        task: &str,
+        project: &str,
+    ) -> Result<Option<Vec<(i64, RouteDefinition)>>> {
         let prior: Option<(String, String)> = conn
             .query_row(
                 "SELECT a.attempt_id,a.route_binding_json FROM tasks t JOIN task_attempts a
@@ -494,12 +505,12 @@ impl Store {
         if let Some((attempt, raw)) = prior {
             let binding = decode_runtime_json(&raw)?;
             if provider_holds::task_route_hold_on(conn, &binding, None)?.is_some() {
-                return Ok(
+                return Ok(Some(
                     provider_fallback_routes_on(conn, project, &attempt, "manager")?.candidates,
-                );
+                ));
             }
         }
-        initial_manager_routes_on(conn, project)
+        Ok(None)
     }
 
     pub(crate) fn claim_task_gate_on(
@@ -917,7 +928,7 @@ pub(super) fn executor_choice_current_on(
     )
 }
 
-fn initial_manager_routes_on(
+pub(super) fn initial_manager_routes_on(
     conn: &Connection,
     project: &str,
 ) -> Result<Vec<(i64, RouteDefinition)>> {
