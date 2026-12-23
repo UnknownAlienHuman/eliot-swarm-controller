@@ -1,0 +1,24 @@
+name: Task card 0.8 scoped Windows proof
+on:
+  push:
+    branches: [verify/2644-task-card-windows]
+permissions:
+  contents: read
+jobs:
+  daemon:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 95939e1b1438bcb88a124ce2304e1ecff0a676d4
+      - name: Verify source revision
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne '95939e1b1438bcb88a124ce2304e1ecff0a676d4') { throw 'Unexpected source revision' }
+          git show -s --format='%H %T'
+      - name: Install repository toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Run daemon library tests
+        run: cargo test --locked -p eliot-daemon --lib
