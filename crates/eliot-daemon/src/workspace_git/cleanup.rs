@@ -3,8 +3,9 @@
 use super::repository::{Subject, WorkspaceGit, destination_path, path_text, problem};
 #[cfg(windows)]
 use super::{CheckoutReadStamp, DiffCheckout};
+use crate::git_monitor::is_task_card;
 #[cfg(windows)]
-use crate::git_monitor::{canonical_root, git_path_argument, is_task_card};
+use crate::git_monitor::{canonical_root, git_path_argument};
 #[cfg(windows)]
 use crate::platform::script_file::{Directory, DirectoryLock};
 use eliot_core::api::is_git_oid;
