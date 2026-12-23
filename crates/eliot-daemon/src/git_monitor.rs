@@ -1179,7 +1179,7 @@ impl GitProbe {
             .dirty
             .iter()
             .filter(|entry| {
-                !(skip_task_card && entry.original_path.is_none() && is_task_card(&entry.path))
+                !(skip_task_card && entry.original_path.is_none() && is_task_card(entry.path.as_bytes()))
             })
             .cloned()
             .collect();
@@ -2711,8 +2711,8 @@ fn work_fingerprint_from_parts(head: Option<&str>, dirty_digest: &str) -> String
 
 /// The generated Task card, with Windows case folding, as the done
 /// cleanliness check and Task WIP capture exclude it.
-fn is_task_card(path: &str) -> bool {
-    path == ".swarm/task.md" || cfg!(windows) && path.eq_ignore_ascii_case(".swarm/task.md")
+pub(crate) fn is_task_card(path: &[u8]) -> bool {
+    path == b".swarm/task.md" || cfg!(windows) && path.eq_ignore_ascii_case(b".swarm/task.md")
 }
 
 pub(crate) fn clean_task_turn_fingerprint(tree: &str) -> String {
