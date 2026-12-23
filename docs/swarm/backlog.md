@@ -128,6 +128,7 @@
   - **Факт.** Цикл в `crates/eliot-daemon/src/router/provider_resilience.rs:222–237` вызывает `maintain_task_provider_holds` (`crates/eliot-store/src/task_attempts/providers.rs:92`) и берёт writer около раза в секунду: 23 484 раза за 6,5 часа без работы. Шесть блокировок висят от 5 часов до 9 дней. У одной «probe due since 2026-12-07», проба так и не прошла. Часть маршрутов уже убрана из routing.
   - **Сделать.** Брать writer, только когда у блокировки наступил срок. Блокировки маршрутов, которых нет в routing, закрывать. Просроченную пробу выполнить или показать владельцу, почему её нет.
   - **Приёмка.** Холостой демон не берёт writer ради блокировок; `swarm status` не показывает блокировок несуществующих маршрутов.
+  - **Статус.** [#2622](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2622) подтверждает снятие подходящей блокировки по истечении срока сброса провайдера. [#2640](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2640) пропускает чтение квалификаций, если ни одну пробу не пора запускать. На Stage ещё нужно подтвердить отсутствие лишних writer-транзакций в простое и блокировок удалённых маршрутов.
   - **Файлы.** `crates/eliot-daemon/src/router/provider_resilience.rs`, `crates/eliot-store/src/task_attempts/providers.rs`, `crates/eliot-store/src/provider_holds/`, `crates/eliot-daemon/src/daemon/maintenance_worker.rs`.
   - **После.** —
   - **Класс.** simple.
