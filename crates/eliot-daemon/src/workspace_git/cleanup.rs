@@ -4,7 +4,7 @@ use super::repository::{Subject, WorkspaceGit, destination_path, path_text, prob
 #[cfg(windows)]
 use super::{CheckoutReadStamp, DiffCheckout};
 #[cfg(windows)]
-use crate::git_monitor::{canonical_root, git_path_argument};
+use crate::git_monitor::{canonical_root, git_path_argument, is_task_card};
 #[cfg(windows)]
 use crate::platform::script_file::{Directory, DirectoryLock};
 use eliot_core::api::is_git_oid;
@@ -94,11 +94,6 @@ impl Drop for WipCheckIndex {
     }
 }
 
-/// WIP excludes the generated task card and removal deletes it separately.
-fn is_generated_task_card(path: &[u8]) -> bool {
-    path == b".swarm/task.md" || cfg!(windows) && path.eq_ignore_ascii_case(b".swarm/task.md")
-}
-
 #[cfg(windows)]
 pub(crate) struct ScratchReclaimScan {
     subject: Subject,
@@ -180,7 +175,7 @@ impl WorkspaceGit {
         }
         state
             .changed
-            .retain(|path| !is_generated_task_card(path.as_bytes()));
+            .retain(|path| !is_task_card(path.as_bytes()));
         #[cfg(windows)]
         if !state.changed.is_empty()
             && let Some(caches) = self.verified_tagged_caches(&subject, deadline).await?
@@ -791,7 +786,7 @@ impl WorkspaceGit {
                 && record.starts_with(b"?? ")
                 && let Ok(relative) = std::str::from_utf8(&record[3..])
                 && let Ok(relative) = scratch_relative(relative)
-                && (is_generated_task_card(&record[3..])
+                && (is_task_card(&record[3..])
                     || cache_roots
                         .iter()
                         .any(|dir| root.join(&relative).starts_with(dir)))
