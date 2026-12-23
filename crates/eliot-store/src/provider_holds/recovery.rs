@@ -378,7 +378,6 @@ impl Store {
     /// Linked SEND admission claims the exact Hold before launch dispatch.
     pub fn due_provider_probes(&self, now: i64) -> Result<Vec<ProviderProbeCandidate>> {
         self.ensure_committed_reads()?;
-        let mut routes_by_scope = standalone_probe_routes(&self.connection)?;
         let [now, cutoff] = probe_times(now);
         let mut statement = db!(self.connection.prepare_cached(&format!(
             "SELECT scope, probe_profile, task_only FROM provider_holds h
@@ -387,9 +386,14 @@ impl Store {
         )));
         let mut rows = db!(statement.query(params![now, cutoff]));
         let mut due = Vec::new();
+        let mut routes_by_scope = None;
         while let Some(row) = db!(rows.next()) {
             let scope: String = db!(row.get(0));
-            let route = routes_by_scope.remove(&scope);
+            let routes = match &mut routes_by_scope {
+                Some(routes) => routes,
+                empty @ None => empty.insert(standalone_probe_routes(&self.connection)?),
+            };
+            let route = routes.remove(&scope);
             let profile = if db!(row.get::<_, bool>(2)) {
                 let Some(binding) = &route else { continue };
                 binding.process_profile_id.clone()
