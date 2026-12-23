@@ -31,7 +31,7 @@ jobs:
                   use super::{last_acquire_wait, measure_store_wait, record_admission};
                   use std::time::Duration;
                   let path = std::env::temp_dir().join(format!("swarm-timing-probe-{}.db", std::process::id()));
-                  let writer = std::sync::Arc::new(StoreLock::new(Store::open(&path).unwrap(), eliot_store::ProjectionReaders::new(&path)));
+                  let writer = std::sync::Arc::new(StoreLock::new(Store::open(&path).unwrap(), eliot_store::ProjectionReaders::new(path.clone())));
                   let current = std::time::Instant::now();
                   let ((), fast) = measure_store_wait(None, Some(current), async {
                       let occupied = writer.writer.lock().await;
