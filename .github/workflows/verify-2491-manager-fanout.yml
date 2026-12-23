@@ -1,4 +1,4 @@
-name: Manager dependency fanout baseline
+name: Manager dependency fanout A-B
 on:
   push:
     branches: [verify/2491-manager-fanout]
@@ -133,3 +133,23 @@ jobs:
           git diff --stat
       - run: rustup toolchain install 1.100.1 --profile minimal
       - run: cargo test --release --locked -p eliot-store --lib scratch_manager_dependency_fanout -- --nocapture
+      - name: Apply scratch candidate (runner only)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('crates/eliot-store/src/task_attempts/admission_gate.rs')
+          s = p.read_text()
+          def replace(src, old, new):
+              assert src.count(old) == 1, old[:80]
+              return src.replace(old, new)
+          s = replace(s, "        let prior: Option<(String, String)> = conn\n            .query_row(\n                \"SELECT a.attempt_id,a.route_binding_json FROM tasks t JOIN task_attempts a\n               ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id\n             WHERE t.id=?1 AND a.role='manager'\",", "        match Self::manager_fallback_routes_on(conn, task, project)? {\n            Some(candidates) => Ok(candidates),\n            None => initial_manager_routes_on(conn, project),\n        }\n    }\n\n    pub(super) fn manager_fallback_routes_on(\n        conn: &Connection,\n        task: &str,\n        project: &str,\n    ) -> Result<Option<Vec<(i64, RouteDefinition)>>> {\n        let prior: Option<(String, String)> = conn\n            .query_row(\n                \"SELECT a.attempt_id,a.route_binding_json FROM tasks t JOIN task_attempts a\n               ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id\n             WHERE t.id=?1 AND a.role='manager'\",")
+          s = replace(s, "                return Ok(\n                    provider_fallback_routes_on(conn, project, &attempt, \"manager\")?.candidates,\n                );\n            }\n        }\n        initial_manager_routes_on(conn, project)\n    }", "                return Ok(Some(\n                    provider_fallback_routes_on(conn, project, &attempt, \"manager\")?.candidates,\n                ));\n            }\n        }\n        Ok(None)\n    }")
+          s = replace(s, "fn initial_manager_routes_on(", "pub(super) fn initial_manager_routes_on(")
+          p.write_text(s)
+          p = Path('crates/eliot-store/src/task_attempts/runtime/controller.rs')
+          p.write_text(replace(p.read_text(), "        let mut rows = db!(query.query([]));\n        while let Some(row) = db!(rows.next()) {\n            let task: String = db!(row.get(0));\n            let project: String = db!(row.get(1));\n            let candidates = if db!(row.get::<_, bool>(2)) {\n                self.select_task_manager_routes(&task, &project)?\n            } else {\n                self.select_task_executor_routes(&task, &project)?\n            };\n            if candidates\n                .iter()\n                .any(|(_, route)| changed.contains(&route.id))\n            {\n                keys.push(task);\n            }\n        }", "        let mut initial_matches = std::collections::HashMap::new();\n        let matches_changed = |candidates: Vec<(i64, RouteDefinition)>| {\n            candidates.iter().any(|(_, route)| changed.contains(&route.id))\n        };\n        let mut rows = db!(query.query([]));\n        while let Some(row) = db!(rows.next()) {\n            let task: String = db!(row.get(0));\n            let project: String = db!(row.get(1));\n            let matches = if !db!(row.get::<_, bool>(2)) {\n                matches_changed(self.select_task_executor_routes(&task, &project)?)\n            } else if let Some(candidates) =\n                Self::manager_fallback_routes_on(&self.connection, &task, &project)?\n            {\n                matches_changed(candidates)\n            } else {\n                use std::collections::hash_map::Entry;\n                match initial_matches.entry(project) {\n                    Entry::Occupied(hit) => *hit.get(),\n                    Entry::Vacant(miss) => {\n                        let candidates = super::super::admission_gate::initial_manager_routes_on(\n                            &self.connection, miss.key(),\n                        )?;\n                        *miss.insert(matches_changed(candidates))\n                    }\n                }\n            };\n            if matches {\n                keys.push(task);\n            }\n        }"))
+          PY
+          git diff --stat
+      - name: Test and measure scratch candidate
+        run: cargo test --release --locked -p eliot-store --lib scratch_manager_dependency_fanout -- --nocapture
