@@ -1,0 +1,26 @@
+name: Route qualification scoped proof
+on:
+  push:
+    branches: [verify/2646-route-qualification]
+permissions:
+  contents: read
+jobs:
+  store:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 6de998ab70b398f1a9a239fc3ce62931ad2b967c
+      - name: Verify exact source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = '6de998ab70b398f1a9a239fc3ce62931ad2b967c'
+          git show -s --format='%H %T'
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo test --locked -p eliot-store --lib
