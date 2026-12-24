@@ -44,13 +44,13 @@ jobs:
                            counters,created_at,updated_at,current_attempt_id)
                        VALUES (?1,1,1,'claimed','fixture','[]','report','direct',0,'[]',
                            'fixture-project',?1,1,0,0,'{}',?3,?3,?2)",
-                      params![scope.task,scope.attempt_id,at,serde_json::to_string(&route).unwrap()],
+                      params![scope.task,scope.attempt_id,at],
                   ).unwrap();
                   tx.execute(
                       "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
                            budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
                        VALUES (?1,1,?2,1,'executor',1,'starting','reserved','unknown',?3,?4,?3,?3)",
-                      params![scope.task,scope.attempt_id,at],
+                      params![scope.task,scope.attempt_id,at,serde_json::to_string(&route).unwrap()],
                   ).unwrap();
                   tx.execute(
                       "INSERT OR IGNORE INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,updated_at)
