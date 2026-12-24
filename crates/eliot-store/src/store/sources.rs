@@ -241,14 +241,25 @@ impl Store {
             ));
         }
         let agent_num = parse_agent_id(agent)?;
+        if !closed
+            && self
+                .begin_projection()
+                .and_then(|read| {
+                    let Some(read) = read else { return Ok(false) };
+                    let source = observed_process_source(&read, agent_num, generation, scope)?;
+                    read.commit().map_err(sql_error!())?;
+                    Ok(source.health == health)
+                })
+                .unwrap_or(false)
+        {
+            // Equal health neither changes the source nor publishes an event.
+            return Ok(Vec::new());
+        }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let current = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "process source Agent was not found"))?;
-        validate_process_generation(&tx, &current, generation, scope, false)?;
-        let source = require_process_source(&tx, agent_num, generation, scope)?;
+        let source = observed_process_source(&tx, agent_num, generation, scope)?;
         if closed {
             if matches!(scope, ProcessSourceKind::Workspace) {
                 let workspace = workspace::load_workspace(&tx, agent_num)?.ok_or_else(|| {
@@ -519,6 +530,18 @@ pub(crate) fn process_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Resu
         exit_code: row.get(6)?,
         updated_at: row.get(7)?,
     })
+}
+
+fn observed_process_source(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+    scope: ProcessSourceKind,
+) -> Result<SourceStateRecord> {
+    let current = load_agent_by_num(connection, agent)?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "process source Agent was not found"))?;
+    validate_process_generation(connection, &current, generation, scope, false)?;
+    require_process_source(connection, agent, generation, scope)
 }
 
 pub(crate) fn require_process_source(
