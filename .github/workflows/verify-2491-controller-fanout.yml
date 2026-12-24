@@ -242,3 +242,25 @@ jobs:
           
           RUST
           cargo test --locked -p eliot-daemon --lib scratch_exact_dispatch_coalesced_account -- --nocapture
+          echo FANOUT_BASELINE_END
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/eliot-store/src/task_attempts/runtime/controller.rs")
+          s = p.read_text()
+          pairs = [
+              ("SELECT t.id,t.project_id,1 AS manager FROM tasks t",
+               "SELECT t.id,t.project_id,1 AS manager,t.current_attempt_id IS NOT NULL FROM tasks t"),
+              ("UNION ALL SELECT t.id,t.project_id,0 FROM tasks t",
+               "UNION ALL SELECT t.id,t.project_id,0,0 FROM tasks t"),
+              ("} else if let Some(candidates) =\n                Self::manager_fallback_routes_on",
+               "} else if db!(row.get::<_, bool>(3))\n                && let Some(candidates) = Self::manager_fallback_routes_on"),
+          ]
+          for old, new in pairs:
+              assert s.count(old) == 1, old
+              s = s.replace(old, new)
+          p.write_text(s)
+          PY
+          git diff --check -- crates/eliot-store/src/task_attempts/runtime/controller.rs
+          git diff -- crates/eliot-store/src/task_attempts/runtime/controller.rs
+          echo FANOUT_CANDIDATE_BEGIN
+          cargo test --locked -p eliot-daemon --lib scratch_exact_dispatch_coalesced_account -- --nocapture
