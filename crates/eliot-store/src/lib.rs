@@ -718,6 +718,66 @@ mod store_regression_tests {
 
     #[cfg(test)]
     #[test]
+    fn unchanged_process_health_does_not_begin_a_write_transaction() {
+        register_test_harness_metadata();
+        let path = std::env::temp_dir().join(format!("swarm-os-health-{}.db", ulid::Ulid::generate()));
+        let mut store = crate::Store::open(&path).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO agents(id,generation,project,harness,profile,profile_snapshot,
+                 native_scope,native_ref,state,origin,observe_only,token,parent,root,depth,
+                 control,created_at,updated_at,chat,project_scope)
+             VALUES (1,1,'fixture','fixture','fixture','{}','fixture','fixture',
+                 'starting','native',0,NULL,NULL,NULL,0,'self',10,10,0,'fixture')",
+            [],
+        )
+        .unwrap();
+        store.ensure_process_source("a1", 1, 11).unwrap();
+        let readback = || -> (String, String, i64, i64) {
+            db.query_row(
+                "SELECT state, health, updated_at, (SELECT count(*) FROM events)
+                 FROM source_state WHERE agent=1 AND generation=1 AND source='os'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap()
+        };
+        let before = readback();
+        assert_eq!((&*before.0, &*before.1, before.2), ("open", "ok", 11));
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(
+            store
+                .set_process_source_status("a1", 1, "ok", false, 22)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(readback(), before);
+        db.execute_batch("ROLLBACK").unwrap();
+
+        let wrong = store
+            .set_process_source_status("a1", 2, "ok", false, 23)
+            .unwrap_err();
+        assert_eq!(wrong.code, eliot_core::ErrorCode::StaleGeneration);
+        let changed = store
+            .set_process_source_status("a1", 1, "slow", false, 33)
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].kind, "source.health");
+        assert_eq!(readback(), ("open".into(), "slow".into(), 33, before.3 + 1));
+        let closed = store
+            .set_process_source_status("a1", 1, "slow", true, 44)
+            .unwrap();
+        assert!(closed.iter().any(|event| event.kind == "source.closed"));
+        let state = readback();
+        assert_eq!((&*state.0, &*state.1, state.2), ("closed", "slow", 44));
+
+        drop(db);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(test)]
+    #[test]
     fn context_expiry_probe_only_observes_due_unclaimed_next_input() {
         register_test_harness_metadata();
         let path = std::env::temp_dir().join(format!("swarm-expiry-{}.db", ulid::Ulid::generate()));
