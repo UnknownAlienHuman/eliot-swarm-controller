@@ -1,4 +1,4 @@
-name: Exact Manager fallback parity
+name: Committed Account release reaches Task Router
 on:
   push:
     branches: [verify/2491-controller-fanout]
@@ -12,185 +12,264 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 982c72a6ffd84a7a76e2c5b6d600bd134d1b86c6
+          ref: c84a8870ca6871d8db2d77e892659154b92d1492
       - run: rustup toolchain install 1.100.1 --profile minimal
       - name: Exact controller with isolated runner-only witness
         run: |
-          test "$(git rev-parse HEAD)" = "982c72a6ffd84a7a76e2c5b6d600bd134d1b86c6"
+          test "$(git rev-parse HEAD)" = "c84a8870ca6871d8db2d77e892659154b92d1492"
           git show -s --format='%H %T'
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('crates/eliot-store/src/lib.rs')
-          src = p.read_text()
-          marker = 'documentation_section: Some("cleanup regression"),'
-          assert src.count(marker) == 1
-          src = src.replace(marker, marker + '\n                            task_route_minimum: (index == 0).then_some([1, 0, 0]),')
-          p.write_text(src)
-          PY
           cat >> crates/eliot-store/src/lib.rs <<'RUST'
-          #[cfg(test)]
-          #[test]
-          fn scratch_manager_dependency_fanout() {
-              use crate::{ProjectRegistrationInput, ProjectionReaders, SettingsRouteUpdate, Store};
-              use eliot_core::{AcceptedRouteBinding, api::{AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES, WorkflowDefinition}};
-              use rusqlite::{Connection, params};
-              use serde_json::json;
-              use std::{collections::HashSet, time::Instant};
           
-              crate::store_regression_tests::register_test_harness_metadata();
-              let id = || ulid::Ulid::generate().to_string();
-              let root = std::env::temp_dir().join(format!("swarm-manager-fanout-{}", id()));
-              std::fs::create_dir(&root).unwrap();
-              let path = root.join("eliot.db");
-              let at = ulid::Ulid::generate().timestamp_ms() as i64;
-              let mut store = Store::open(&path).unwrap();
-              let harness = SUPPORTED_HARNESSES[0];
-              let project = "fixture-project";
-              let route = |name: &str, priority, fallback: Vec<String>| RouteDefinition {
-                  id: name.into(), harness: harness.into(), model: name.into(), family: "fixture".into(),
-                  account: name.into(), priority, fallback, price: json!("unknown"),
-                  verified_version: "1.0.0".into(), legacy_profile: None,
-              };
-              let routes = RoutesDefinition {
-                  account: ["initial", "source", "fallback"].into_iter()
-                      .map(|name| (name.to_owned(), AccountDefinition { max_live: 1, reserve: 0 })).collect(),
-                  route: vec![route("initial", 30, vec![]), route("source", 20, vec!["fallback".into()]), route("fallback", 10, vec![])],
-                  ..Default::default()
-              };
-              let fallback_profile = routes.route[2].qualification_profile().to_owned();
-              assert_ne!(routes.route[0].qualification_profile(), fallback_profile);
-              store.bootstrap_definitions(
-                  Some(&WorkflowDefinition::default()),
-                  Some(SettingsRouteUpdate { expected_rev: 0, definition: routes }),
-                  false, None,
-              ).unwrap();
-              let checkout = root.to_string_lossy().into_owned();
-              store.upsert_project_registration("owner", &ProjectRegistrationInput {
-                  id: project.into(), checkout: checkout.clone(), repo_common_dir: checkout,
-                  git: None, profiles: vec![], actions: vec![],
-              }, at).unwrap();
-          
-              let fallback_task = id();
-              let attempt = id();
-              let frozen = AcceptedRouteBinding {
-                  route_id: "source".into(), routes_rev: 1, harness: harness.into(),
-                  verified_version: "1.0.0".into(), model: "source".into(), account_id: "source".into(),
-                  process_profile_id: "source".into(), process_profile_rev: "fixture-rev".into(),
-              };
-              let mut db = Connection::open(&path).unwrap();
-              let task_sql = "INSERT INTO tasks(id,rev,gen,status,held_reason,request,scope,kind,mode,review,
-                     depends,project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
-                     counters,created_at,updated_at,current_attempt_id,plan_ready)
-                   VALUES (?1,1,?2,'held','children','fixture','[]','report','aggregate',0,
-                     '[]',?3,?1,1,0,0,'{}',?4,?4,?5,0)";
-              db.execute(task_sql, params![fallback_task, 1, project, at, Some(&attempt)]).unwrap();
-              db.execute(
-                  "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
-                     budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
-                   VALUES (?1,1,?2,1,'manager',1,'stopped','reserved','confirmed_absent',?3,?4,?3,?3)",
-                  params![fallback_task, attempt, at, serde_json::to_string(&frozen).unwrap()],
-              ).unwrap();
-              db.execute(
-                  "INSERT INTO provider_holds(scope,kind,retry_after,state,updated_at,held_since)
-                   VALUES (?1,'rate_limit',?2,'held',?3,?3)",
-                  params![AcceptedRouteBinding::account_scope("source"), at + 60_000, at],
-              ).unwrap();
-          
-              let readers = ProjectionReaders::new(path);
-              let query = |changed: &str| {
-                  let empty = HashSet::new();
-                  let changed = HashSet::from([changed.to_owned()]);
-                  readers.read(|snapshot| {
-                      snapshot.task_dependency_keys(&changed, &empty, &empty, &empty, false)
-                  }).unwrap().into_iter().collect::<HashSet<_>>()
-              };
-              let initial_ids: HashSet<_> = (0..1_000).map(|_| id()).collect();
-              let expected_fallback = HashSet::from([fallback_task]);
-              for n in [0, 1_000] {
-                  if n != 0 {
-                      let tx = db.transaction().unwrap();
-                      for task in &initial_ids {
-                          tx.execute(task_sql, params![task, 0, project, at, None::<&str>]).unwrap();
-                      }
-                      tx.commit().unwrap();
-                  }
-                  assert_eq!(query("fallback"), expected_fallback, "fallback only, n={n}");
-                  assert_eq!(query("initial"), if n == 0 { HashSet::new() } else { initial_ids.clone() }, "initial only, n={n}");
-                  let mut samples = Vec::new();
-                  for _ in 0..11 {
-                      let started = Instant::now();
-                      let result = query("fallback");
-                      samples.push(started.elapsed().as_micros());
-                      assert_eq!(result, expected_fallback);
-                  }
-                  samples.sort_unstable();
-                  eprintln!("MANAGER_FANOUT n={n} fallback_query_us={samples:?} median_us={}", samples[5]);
+          #[cfg(feature = "provider-clock-test-fixture")]
+          impl Store {
+              pub fn scratch_has_committed_release(&self, seq: i64) -> bool {
+                  self.connection.query_row(
+                      "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1 AND kind='capacity.released'
+                         AND json_extract(data,'$.account_id')='fixture-account')",
+                      [seq], |row| row.get(0),
+                  ).unwrap()
               }
-              let other_project = "fixture-fallback-only";
-              let other_checkout = root.join("other-checkout");
-              std::fs::create_dir(&other_checkout).unwrap();
-              let other_checkout = other_checkout.to_string_lossy().into_owned();
-              store.upsert_project_registration("owner", &ProjectRegistrationInput {
-                  id: other_project.into(), checkout: other_checkout.clone(),
-                  repo_common_dir: other_checkout, git: None,
-                  profiles: vec![fallback_profile], actions: vec![],
-              }, at).unwrap();
-              let other = id();
-              db.execute(task_sql, params![other, 0, other_project, at, None::<&str>]).unwrap();
-              assert_eq!(query("initial"), initial_ids, "project isolation on initial account");
-              let mut expected_both = expected_fallback.clone();
-              expected_both.insert(other.clone());
-              assert_eq!(query("fallback"), expected_both, "project isolation on fallback account");
-          
-              db.execute(
-                  "INSERT INTO provider_holds(scope,kind,retry_after,state,updated_at,held_since)
-                   VALUES (?1,'rate_limit',?2,'held',?3,?3)",
-                  params![AcceptedRouteBinding::account_scope("fallback"), at + 60_000, at],
-              ).unwrap();
-              assert!(store.select_task_manager_routes(expected_fallback.iter().next().unwrap(), project).unwrap().is_empty(),
-                  "a retained Manager with its fallback held must have no route");
-              assert_eq!(query("initial"), initial_ids, "empty fallback must not use the initial project route");
-              assert_eq!(query("fallback"), HashSet::from([other.clone()]), "retained fallback is held; initial matching is still a distinct result");
-              let previously_retained = expected_fallback.iter().next().unwrap();
-              assert_eq!(db.execute(
-                  "UPDATE tasks SET current_attempt_id=NULL WHERE id=?1 AND current_attempt_id IS NOT NULL",
-                  [previously_retained],
-              ).unwrap(), 1);
-              assert_eq!(db.query_row(
-                  "SELECT count(*) FROM task_attempts WHERE task_id=?1 AND role='manager'",
-                  [previously_retained], |row| row.get::<_, i64>(0),
-              ).unwrap(), 1);
-              let mut now_initial = initial_ids.clone();
-              now_initial.insert(previously_retained.clone());
-              assert_eq!(query("initial"), now_initial, "NULL current id ignores historical held Manager");
-              assert_eq!(query("fallback"), HashSet::from([other]), "historical manager never contributes retained fallback");
-              eprintln!("MANAGER_PARITY empty_fallback=pass project_isolation=pass null_with_history=pass");
-              drop(readers);
-              drop(db);
-              drop(store);
-              std::fs::remove_dir_all(root).unwrap();
+              pub fn scratch_seed_planned_start(&mut self, scope: &eliot_core::CommandScope, at: i64, fanout: usize) {
+                  use rusqlite::params;
+                  let namespace = self.custody_namespace().unwrap();
+                  let tx = self.connection.transaction().unwrap();
+                  tx.execute(
+                      "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+                           project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                           counters,created_at,updated_at,current_attempt_id)
+                       VALUES (?1,1,1,'claimed','fixture','[]','report','direct',0,'[]',
+                           'fixture-project',?1,1,0,0,'{}',?3,?3,?2)",
+                      params![scope.task,scope.attempt_id,at],
+                  ).unwrap();
+                  tx.execute(
+                      "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+                           budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+                       VALUES (?1,1,?2,1,'executor',1,'starting','reserved','unknown',?3,'{}',?3,?3)",
+                      params![scope.task,scope.attempt_id,at],
+                  ).unwrap();
+                  tx.execute(
+                      "INSERT OR IGNORE INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,updated_at)
+                       VALUES (?1,1,?2,?3,?4)", params![scope.task,scope.attempt_id,namespace,at],
+                  ).unwrap();
+                  tx.execute(
+                      "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,state,scope_json,created_at,updated_at)
+                       VALUES (?1,?2,1,1,?3,'start','planned',?4,?5,?5)",
+                      params![scope.op_id,scope.task,scope.attempt_id,serde_json::to_string(scope).unwrap(),at],
+                  ).unwrap();
+                  for _ in 0..fanout {
+                      let key = ulid::Ulid::generate().to_string();
+                      tx.execute(
+                          "INSERT INTO tasks(id,rev,gen,status,held_reason,request,scope,kind,mode,review,
+                              depends,project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                              counters,created_at,updated_at,plan_ready)
+                           VALUES (?1,1,0,'held','children','fixture','[]','report','aggregate',0,
+                               '[]','other-project',?1,1,0,0,'{}',?2,?2,0)",
+                          params![key,at],
+                      ).unwrap();
+                  }
+                  tx.commit().unwrap();
+              }
           }
+          
           RUST
-          echo MANAGER_PARITY_BASELINE
-          cargo test --locked -p eliot-store --lib scratch_manager_dependency_fanout -- --nocapture
           python3 - <<'PY'
           from pathlib import Path
-          p = Path("crates/eliot-store/src/task_attempts/runtime/controller.rs")
+          p = Path('crates/eliot-daemon/src/router/command/task_execution/controller.rs')
           s = p.read_text()
-          pairs = [
-              ("SELECT t.id,t.project_id,1 AS manager FROM tasks t",
-               "SELECT t.id,t.project_id,1 AS manager,t.current_attempt_id IS NOT NULL FROM tasks t"),
-              ("UNION ALL SELECT t.id,t.project_id,0 FROM tasks t",
-               "UNION ALL SELECT t.id,t.project_id,0,0 FROM tasks t"),
-              ("} else if let Some(candidates) =\n                Self::manager_fallback_routes_on",
-               "} else if db!(row.get::<_, bool>(3))\n                && let Some(candidates) =\n                    Self::manager_fallback_routes_on"),
-          ]
-          for old, new in pairs:
-              assert s.count(old) == 1, old
-              s = s.replace(old, new)
+          def edit(marker, new):
+              global s
+              assert s.count(marker) == 1, marker
+              s = s.replace(marker, new)
+          edit('                initial = false;', '                initial = false;\n                #[cfg(test)]\n                scratch_signal("boot", None);')
+          before = '            let (next, in_flight) = self\n                .read_task_wakes'
+          edit(before, '''            #[cfg(test)]
+                      if let Some(key) = queue.ready.iter().next() {
+                          scratch_signal(if wakes.accounts.contains("fixture-account") { "mixed" } else { "exact" }, Some(key));
+                      }
+          ''' + before)
+          before = '                    keys = store.task_dependency_keys('
+          edit(before, '''                    #[cfg(test)]
+                              let scratch_mixed = wakes.accounts.contains("fixture-account") && scratch_signal("dependency_enter", None);
+          ''' + before)
+          before = '                        wakes.disk_reclaimed,\n                    )?;'
+          edit(before, before + '''
+                              #[cfg(test)]
+                              if scratch_mixed { scratch_signal("dependency_exit", None); }''')
+          before = '                let worker = reconciles.spawn(async move {'
+          edit(before, before + '''
+                              #[cfg(test)]
+                              scratch_signal("reconcile", Some(&task));''')
+          before = '                                let worker = workers.spawn(async move {'
+          edit(before, before + '''
+                                              #[cfg(test)]
+                                              if scratch_is_scope(&work) { return Ok(false); }
+                                    #[cfg(test)]
+                                    panic!("runner must never dispatch a native effect");''')
+          before = '                                dispatches.insert(worker.id(), (key.clone(), dispatch));'
+          edit(before, before + '''
+                                          #[cfg(test)]
+                                          if scratch_signal("dispatch", Some(&key)) { assert!(scratch_is_scope(&dispatches[&worker.id()].1)); return Ok(()); }''')
           p.write_text(s)
+          
           PY
-          git diff --check -- crates/eliot-store/src/task_attempts/runtime/controller.rs
-          git diff -- crates/eliot-store/src/task_attempts/runtime/controller.rs
-          echo MANAGER_PARITY_CANDIDATE
-          cargo test --locked -p eliot-store --lib scratch_manager_dependency_fanout -- --nocapture
+          cat >> crates/eliot-daemon/src/router/command/task_execution/controller.rs <<'RUST'
+          
+          #[cfg(test)]
+          static SCRATCH_DISPATCH: std::sync::Mutex<Option<(CommandScope, tokio::sync::mpsc::UnboundedSender<&'static str>)>> =
+              std::sync::Mutex::new(None);
+          
+          #[cfg(test)]
+          fn scratch_signal(point: &'static str, task: Option<&str>) -> bool {
+              let guard = SCRATCH_DISPATCH.lock().unwrap();
+              let Some((expected, signal)) = guard.as_ref() else { return false; };
+              if task.is_some_and(|task| task != expected.task) { return false; }
+              let _ = signal.send(point);
+              true
+          }
+          
+          #[cfg(test)]
+          #[tokio::test]
+          async fn scratch_dispatch_with_committed_account_release() {
+              use crate::rpc_latency::StoreLock;
+              use eliot_core::Event;
+              use eliot_core::api::{AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES};
+              use eliot_store::{ProjectionReaders, ProjectRegistrationInput, SettingsRouteUpdate, Store};
+              use std::sync::Arc;
+          
+              crate::register_test_harness_metadata();
+              let id = || ulid::Ulid::generate().to_string();
+              let mut results: std::collections::BTreeMap<(usize, bool), Vec<u128>> = Default::default();
+              for (fanout, mixed) in [(0,false), (1000,true)] {
+                  let root = std::env::temp_dir().join(format!("swarm-wake-dispatch-{}", id()));
+                  std::fs::create_dir(&root).unwrap();
+                  let path = root.join("eliot.db");
+                  let at = now_ms();
+                  let mut db = Store::open(&path).unwrap();
+                  db.upsert_project_registration("owner", &ProjectRegistrationInput {
+                      id: "fixture-project".into(), checkout: root.to_string_lossy().into_owned(),
+                      repo_common_dir: root.to_string_lossy().into_owned(), git: None,
+                      profiles: vec![], actions: vec![],
+                  }, at).unwrap();
+                  let mut routes = RoutesDefinition {
+                      account: [("fixture-account".into(), AccountDefinition { max_live: 1, reserve: 0 })].into(),
+                      route: vec![RouteDefinition {
+                          id: "fixture-route".into(), harness: SUPPORTED_HARNESSES[0].into(),
+                          model: "fixture".into(), family: "fixture".into(), account: "fixture-account".into(),
+                          priority: 0, fallback: vec![], price: serde_json::json!("unknown"),
+                          verified_version: "1".into(), legacy_profile: None,
+                      }],
+                      ..RoutesDefinition::default()
+                  };
+                  let mut other_route = routes.route[0].clone();
+                  other_route.id = "other-route".into();
+                  other_route.model = "other-model".into();
+                  other_route.account = "other-account".into();
+                  let other_profile = other_route.qualification_profile().to_owned();
+                  assert_ne!(routes.route[0].qualification_profile(), other_profile);
+                  routes.account.insert("other-account".into(), AccountDefinition {max_live: 1, reserve: 0});
+                  routes.route.push(other_route);
+                  db.bootstrap_definitions(Some(&eliot_core::api::WorkflowDefinition::default()),
+                      Some(SettingsRouteUpdate { expected_rev: 0, definition: routes }), false, None).unwrap();
+                  let other_root = root.join("other-checkout");
+                  std::fs::create_dir_all(&other_root).unwrap();
+                  let checkout = other_root.to_string_lossy().into_owned();
+                  db.upsert_project_registration("owner", &ProjectRegistrationInput {
+                      id: "other-project".into(), checkout: checkout.clone(), repo_common_dir: checkout,
+                      git: None, profiles: vec![other_profile], actions: vec![],
+                  }, at).unwrap();
+                  let store = Arc::new(StoreLock::new(db, ProjectionReaders::new(path.clone())));
+                  let bus = Bus::new(64);
+                  let (router, workspaces) = Router::new(root, id(), store, bus.clone(),
+                      crate::config::MailConfig::default(), &crate::config::DaemonConfig::default(), None).unwrap();
+                  let scope = CommandScope { task: id(), rev: 1, r#gen: 1, op_id: id(), attempt_id: id() };
+                  let (signal, mut observed) = tokio::sync::mpsc::unbounded_channel();
+                  *SCRATCH_DISPATCH.lock().unwrap() = Some((scope.clone(), signal));
+                  let (end, shutdown) = tokio::sync::watch::channel(false);
+                  let (admit, _inventory) = tokio::sync::mpsc::channel(1);
+                  let controller_bus = bus.clone();
+                  let running = tokio::spawn(async move {
+                      router.run_task_controller(&workspaces, &controller_bus, shutdown, admit).await
+                  });
+                  assert_eq!(tokio::time::timeout(Duration::from_secs(10), observed.recv()).await.unwrap(), Some("boot"));
+                  let mut seed = Store::open(&path).unwrap();
+                  seed.scratch_seed_planned_start(&scope, at, fanout);
+                  let check = ProjectionReaders::new(path.clone());
+                  let empty = std::collections::HashSet::new();
+                  let wake = |account: &str| check.read(|s| s.task_dependency_keys(
+                      &std::collections::HashSet::from([account.to_owned()]), &empty, &empty, &empty, false)).unwrap();
+                  assert!(wake("fixture-account").is_empty());
+                  assert_eq!(wake("other-account").len(), fanout);
+                  let initial = seed.task_runtime_dispatch(&scope.task, now_ms(), |_| true).unwrap().unwrap();
+                  assert_eq!(initial.0, scope);
+                  assert!(!initial.1);
+                  let release = if mixed {
+                      let request: eliot_core::SubmitCommand = serde_json::from_value(serde_json::json!({
+                          "id": id(), "verb": "launch",
+                          "args": {
+                              "project": "fixture-project", "harness": SUPPORTED_HARNESSES[0],
+                              "profile": "fixture-route",
+                              "workspace": path.parent().unwrap().to_string_lossy(),
+                              "profile_snapshot": { "model": "fixture" }
+                          }
+                      })).unwrap();
+                      let admission = seed.submit("owner", request, now_ms()).unwrap();
+                      let agent = admission.command.target.as_deref().unwrap();
+                      assert!(seed.holds_generation_capacity(agent, 1).unwrap());
+                      let settled = seed.settle(&admission.command.id, eliot_core::CommandState::Rejected,
+                          Some(serde_json::json!({"reason":"fixture_refused_before_dispatch"})), now_ms()).unwrap();
+                      assert!(!seed.holds_generation_capacity(agent, 1).unwrap());
+                      let releases: Vec<_> = settled.events.iter()
+                          .filter(|event| event.kind == "capacity.released").collect();
+                      assert_eq!(releases.len(), 1);
+                      let event = releases[0];
+                      assert_eq!(event.data["account_id"], "fixture-account");
+                      assert!(event.seq > 0);
+                      assert!(Store::open(&path).unwrap().scratch_has_committed_release(event.seq));
+                      eprintln!("COMMITTED_ACCOUNT_RELEASE seq={} reserved_before=true reserved_after=false account={}", event.seq, event.data["account_id"]);
+                      settled.events
+                  } else {
+                      Vec::new()
+                  };
+                  drop(seed);
+                  let event = |kind: &str, data| Event {
+                      seq: 0, ts: at, kind: kind.into(), agent: None, subject: None, generation: None,
+                      source: "controller-fixture".into(), native_id: None, data, cause: None,
+                  };
+                  let mut batch = vec![event("task.start_planned", serde_json::json!({"task_id":scope.task}))];
+                  batch.extend(release);
+                  let started = std::time::Instant::now();
+                  bus.publish(&batch);
+                  let mut ordered = Vec::new();
+                  while !ordered.contains(&"dispatch") {
+                      ordered.push(tokio::time::timeout(Duration::from_secs(10), observed.recv()).await.unwrap().unwrap());
+                  }
+                  let elapsed = started.elapsed().as_micros();
+                  results.entry((fanout,mixed)).or_default().push(elapsed);
+                  end.send_replace(true);
+                  running.await.unwrap().unwrap();
+                  *SCRATCH_DISPATCH.lock().unwrap() = None;
+                  if mixed {
+                      assert_eq!(ordered, ["mixed", "dependency_enter", "dependency_exit", "reconcile", "dispatch"]);
+                  } else {
+                      assert_eq!(ordered, ["exact", "reconcile", "dispatch"]);
+                  }
+                  eprintln!("CONTROLLER_FANOUT rows={fanout} mixed={mixed} bus_to_dispatch_us={elapsed} ordered={ordered:?}");
+              }
+              for ((rows,mixed), mut values) in results {
+                  assert_eq!(values.len(),1);
+                  values.sort_unstable();
+                  eprintln!("CONTROLLER_FANOUT_MEDIAN rows={rows} mixed={mixed} median_us={} samples_us={values:?}", values[0]);
+              }
+          }
+          
+          #[cfg(test)]
+          fn scratch_is_scope(work: &TaskDispatch) -> bool {
+              let guard = SCRATCH_DISPATCH.lock().unwrap();
+              match (guard.as_ref(), work) {
+                  (Some((expected, _)), TaskDispatch::Runtime(scope, false, ..)) => scope == expected,
+                  _ => false,
+              }
+          }
+          
+          RUST
+          cargo test --locked -p eliot-daemon --lib scratch_dispatch_with_committed_account_release -- --nocapture
