@@ -314,9 +314,9 @@ impl Store {
         // Manager admission follows its whole route list. Only a parked
         // executor can resume an existing session on its original route.
         let mut query = db!(self.connection.prepare_cached(&format!(
-            "SELECT t.id,t.project_id,1 AS manager FROM tasks t
+            "SELECT t.id,t.project_id,1 AS manager,t.current_attempt_id IS NOT NULL FROM tasks t
                WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0 AND {TASK_MANAGER_AUTO_DUE}
-             UNION ALL SELECT t.id,t.project_id,0 FROM tasks t
+             UNION ALL SELECT t.id,t.project_id,0,0 FROM tasks t
                WHERE t.mode='direct' AND t.held_reason IN ('provider','gate:replace_executor')"
         )));
         let mut initial_matches = std::collections::HashMap::new();
@@ -329,8 +329,9 @@ impl Store {
             let project: String = db!(row.get(1));
             let matches = if !db!(row.get::<_, bool>(2)) {
                 matches_changed(self.select_task_executor_routes(&task, &project)?)
-            } else if let Some(candidates) =
-                Self::manager_fallback_routes_on(&self.connection, &task, &project)?
+            } else if db!(row.get::<_, bool>(3))
+                && let Some(candidates) =
+                    Self::manager_fallback_routes_on(&self.connection, &task, &project)?
             {
                 matches_changed(candidates)
             } else {
