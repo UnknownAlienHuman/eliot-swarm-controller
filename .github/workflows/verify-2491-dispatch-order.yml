@@ -1,0 +1,36 @@
+name: Verify exact Task dispatch ordering
+on:
+  push:
+    branches: [verify/2491-dispatch-order]
+permissions:
+  contents: read
+jobs:
+  ordering:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Prepare pinned fixture and source
+        shell: bash
+        run: |
+          git show HEAD:.github/verify-2491/dispatch-order.patch > "$RUNNER_TEMP/dispatch-order.patch"
+          git show HEAD:.github/verify-2491/fixture.sh > "$RUNNER_TEMP/fixture.sh"
+          git checkout --detach b442ad8fd79cd5850faa14d6c822add9ce63b2c7
+          test "$(git rev-parse HEAD HEAD^{tree} | paste -sd ' ')" = "b442ad8fd79cd5850faa14d6c822add9ce63b2c7 a230aacdf7c1a024590e7c06f3200944a05137e6"
+          git show -s --format='%H %T'
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Compare baseline and candidate
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/fixture.sh"
+          SWARM_ORDER_CANDIDATE=0 cargo test --locked -p eliot-daemon --lib scratch_exact_dispatch_coalesced_account -- --nocapture
+          git restore -- crates/eliot-daemon/src/router/command/task_execution/controller.rs crates/eliot-store/src/lib.rs
+          git apply --check "$RUNNER_TEMP/dispatch-order.patch"
+          git apply "$RUNNER_TEMP/dispatch-order.patch"
+          bash "$RUNNER_TEMP/fixture.sh"
+          SWARM_ORDER_CANDIDATE=1 cargo test --locked -p eliot-daemon --lib scratch_exact_dispatch_coalesced_account -- --nocapture
