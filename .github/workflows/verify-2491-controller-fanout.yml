@@ -1,66 +1,138 @@
-name: Exact main Windows Stage candidate
+name: Windows bound Start corruption witness
 on:
   push:
-    branches: ['verify/2491-controller-fanout']
+    branches: [verify/2491-controller-fanout]
 permissions:
   contents: read
 jobs:
-  verify:
+  witness:
     runs-on: windows-latest
-    timeout-minutes: 75
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 'c84a8870ca6871d8db2d77e892659154b92d1492'
           persist-credentials: false
-      - name: Verify exact product source
-        shell: pwsh
-        run: |
-          $actual = git show -s --format="%H %T"
-          Write-Output $actual
-          if ($LASTEXITCODE -ne 0 -or $actual -ne 'c84a8870ca6871d8db2d77e892659154b92d1492 e37e963d63841d854c2d2f498dce8e37a6424217') { exit 1 }
+          ref: 25fd75a7661be51c67175710cdd36d4fb47aa8c3
       - run: rustup toolchain install 1.100.1 --profile minimal
-      - name: Build exact Windows candidate
-        shell: pwsh
+      - name: Exact Windows production Job reader and recovery code
         run: |
-          if (git status --porcelain --untracked-files=no) { throw 'Dirty source' }
-          cargo +1.100.1 build --release --locked -p eliot --bin swarm
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (git status --porcelain --untracked-files=no) { throw 'Source changed during build' }
-      - name: Verify binary and prepare Stage artifact
-        shell: pwsh
-        run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'swarm-c84a8870'
-          New-Item -ItemType Directory -Path $dir | Out-Null
-          foreach ($file in @('swarm.exe', 'swarm.pdb')) {
-            $src = Join-Path 'target/release' $file
-            if (-not (Test-Path -LiteralPath $src -PathType Leaf) -or (Get-Item -LiteralPath $src).Length -eq 0) { throw "Missing $file" }
-            Copy-Item -LiteralPath $src -Destination $dir
+          test "$(git rev-parse HEAD)" = "25fd75a7661be51c67175710cdd36d4fb47aa8c3"
+          git show -s --format='%H %T'
+          cat >> crates/eliot-store/src/lib.rs <<'RUST'
+
+          
+          #[cfg(feature = "provider-clock-test-fixture")]
+          impl Store {
+              pub fn scratch_seed_sending_start(&mut self, scope: &eliot_core::CommandScope, at: i64) {
+                  use rusqlite::params;
+                  let namespace = self.custody_namespace().unwrap();
+                  assert!(!namespace.trim().is_empty());
+                  let route = eliot_core::AcceptedRouteBinding {
+                      route_id: "fixture-route".into(), routes_rev: 1,
+                      harness: eliot_core::api::SUPPORTED_HARNESSES[0].into(),
+                      verified_version: "1".into(), model: "fixture".into(),
+                      account_id: "fixture-account".into(), process_profile_id: "fixture-route".into(),
+                      process_profile_rev: "fixture".into(),
+                  };
+                  let tx = self.connection.transaction().unwrap();
+                  tx.execute(
+                      "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+                           project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                           counters,created_at,updated_at,current_attempt_id)
+                       VALUES (?1,1,1,'claimed','fixture','[]','report','direct',0,'[]',
+                           'fixture-project',?1,1,0,0,'{}',?3,?3,?2)",
+                      params![scope.task,scope.attempt_id,at,serde_json::to_string(&route).unwrap()],
+                  ).unwrap();
+                  tx.execute(
+                      "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+                           budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+                       VALUES (?1,1,?2,1,'executor',1,'starting','reserved','unknown',?3,?4,?3,?3)",
+                      params![scope.task,scope.attempt_id,at],
+                  ).unwrap();
+                  tx.execute(
+                      "INSERT OR IGNORE INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,updated_at)
+                       VALUES (?1,1,?2,?3,?4)", params![scope.task,scope.attempt_id,namespace,at],
+                  ).unwrap();
+                  tx.execute(
+                      "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,state,scope_json,created_at,updated_at)
+                       VALUES (?1,?2,1,1,?3,'start','sending',?4,?5,?5)",
+                      params![scope.op_id,scope.task,scope.attempt_id,serde_json::to_string(scope).unwrap(),at],
+                  ).unwrap();
+                  tx.commit().unwrap();
+              }
           }
-          $v = & (Join-Path $dir 'swarm.exe') --version
-          if ($LASTEXITCODE -ne 0 -or $v -notmatch '\+gc84a8870\b' -or $v -match 'dirty') { throw "Wrong build: $v" }
-          $manifest = [ordered]@{
-            purpose = 'Stage candidate only; no acceptance or deployment'
-            source = 'c84a8870ca6871d8db2d77e892659154b92d1492'
-            tree = 'e37e963d63841d854c2d2f498dce8e37a6424217'
-            version = "$v"
-            runner_arch = $env:RUNNER_ARCH
-            rustc = (rustc +1.100.1 --version)
-            workflow_carrier = $env:GITHUB_SHA
-            actions_run = $env:GITHUB_RUN_ID
-            exe_sha256 = (Get-FileHash -LiteralPath (Join-Path $dir 'swarm.exe')).Hash
-            pdb_sha256 = (Get-FileHash -LiteralPath (Join-Path $dir 'swarm.pdb')).Hash
+          
+          RUST
+          cat >> crates/eliot-daemon/src/router/command/task_execution.rs <<'RUST'
+
+          #[cfg(all(test, windows))]
+          #[tokio::test]
+          async fn scratch_corrupt_bound_start_parks_exact_intent() {
+              use crate::rpc_latency::StoreLock;
+              use eliot_core::api::{AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES};
+              use eliot_plugin::peer::journal::{Binding, Journal};
+              use eliot_store::{ProjectionReaders, ProjectRegistrationInput, SettingsRouteUpdate, Store};
+              use std::sync::Arc;
+          
+              crate::register_test_harness_metadata();
+              let id = || ulid::Ulid::generate().to_string();
+              let root = std::env::temp_dir().join(format!("swarm-corrupt-stage-check-{}", id()));
+              std::fs::create_dir(&root).unwrap();
+              let path = root.join("eliot.db");
+              let at = now_ms();
+              let mut db = Store::open(&path).unwrap();
+              db.upsert_project_registration("owner", &ProjectRegistrationInput {
+                 id: "fixture-project".into(), checkout: root.to_string_lossy().into_owned(),
+                 repo_common_dir: root.to_string_lossy().into_owned(), git: None,
+                 profiles: vec![], actions: vec![],
+              }, at).unwrap();
+              let routes = RoutesDefinition {
+                 account: [("fixture-account".into(), AccountDefinition { max_live: 1, reserve: 0 })].into(),
+                 route: vec![RouteDefinition { id: "fixture-route".into(), harness: SUPPORTED_HARNESSES[0].into(),
+                   model: "fixture".into(), family: "fixture".into(), account: "fixture-account".into(),
+                   priority: 0, fallback: vec![], price: serde_json::json!("unknown"),
+                   verified_version: "1".into(), legacy_profile: None }],
+                 ..RoutesDefinition::default()
+              };
+              db.bootstrap_definitions(Some(&eliot_core::api::WorkflowDefinition::default()),
+                  Some(SettingsRouteUpdate { expected_rev: 0, definition: routes }), false, None).unwrap();
+              let scope = CommandScope { task: id(), rev: 1, r#gen: 1, op_id: id(), attempt_id: id() };
+              db.scratch_seed_sending_start(&scope, at);
+              let intent = db.task_runtime_intent(&scope).unwrap().unwrap();
+              assert!(!intent.custody_namespace.is_empty());
+              assert!(intent.process_identity.is_none());
+              assert!(!intent.owner_wait);
+              let peek = ProjectionReaders::new(path.clone());
+              let store = Arc::new(StoreLock::new(db, ProjectionReaders::new(path)));
+              let (router, _workspaces) = Router::new(root.clone(), id(), store, Bus::new(64),
+                  crate::config::MailConfig::default(), &crate::config::DaemonConfig::default(), None).unwrap();
+              assert!(!router.inner.plugin_host.task_runtime_job_exists(&intent).unwrap());
+              let binding = Binding::from(&scope);
+              let journal_path = binding.path(&root.join("plugins")).unwrap();
+              std::fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+              let journal = Journal::open(journal_path.clone(), binding, true).await.unwrap().unwrap();
+              assert!(journal.holds_only_binding().await.unwrap());
+              drop(journal);
+              router.inner.plugin_host.prove_task_start_unsent(&scope).await.unwrap();
+              let mut bytes = std::fs::read(&journal_path).unwrap();
+              *bytes.last_mut().unwrap() ^= 1;
+              std::fs::write(&journal_path, &bytes).unwrap();
+              let error = router.inner.plugin_host.prove_task_start_unsent(&scope).await.unwrap_err();
+              assert_eq!(error.code, ErrorCode::SourceIntegrity);
+              assert!(error.message.contains("checksum"));
+              router.reconcile_edited_task_start(&intent).await.unwrap();
+              let parked = peek.read(|s| s.task_runtime_intent(&scope)).unwrap().unwrap();
+              assert!(parked.owner_wait);
+              assert_eq!(parked.scope, scope);
+              assert_eq!(parked.dispatch_state, intent.dispatch_state);
+              assert!(parked.process_identity.is_none());
+              let dispatch = peek.read(|s| s.task_runtime_dispatch(&scope.task, now_ms()+120_000, |_| true)).unwrap();
+              assert!(dispatch.is_none(), "parked Start must not become dispatchable later");
+              eprintln!("CORRUPT_START_WITNESS real_job_absent=true bound_reader_checksum=true owner_wait=true dispatch_after_deadline=false");
           }
-          $json = $manifest | ConvertTo-Json
-          $json | Set-Content -LiteralPath (Join-Path $dir 'build.json') -Encoding utf8
-          Write-Output $json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: swarm-c84a8870-windows-stage
-          path: ${{ runner.temp }}/swarm-c84a8870/
-          if-no-files-found: error
-          retention-days: 7
+          
+          RUST
+          cargo test --locked -p eliot-daemon --lib scratch_corrupt_bound_start_parks_exact_intent -- --nocapture
