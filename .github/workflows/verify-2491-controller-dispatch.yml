@@ -84,11 +84,13 @@ jobs:
           before = '                                let worker = workers.spawn(async move {'
           edit(before, before + '''
                                               #[cfg(test)]
-                                              if scratch_is_scope(&work) { return Ok(false); }''')
+                                              if scratch_is_scope(&work) { return Ok(false); }
+                                    #[cfg(test)]
+                                    panic!("runner must never dispatch a native effect");''')
           before = '                                dispatches.insert(worker.id(), (key.clone(), dispatch));'
           edit(before, before + '''
                                           #[cfg(test)]
-                                          if scratch_signal("dispatch", Some(&key)) { return Ok(()); }''')
+                                          if scratch_signal("dispatch", Some(&key)) { assert!(scratch_is_scope(&dispatches[&worker.id()].1)); return Ok(()); }''')
           p.write_text(s)
           
           PY
