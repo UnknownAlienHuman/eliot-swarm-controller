@@ -1,4 +1,4 @@
-name: Windows bound Start corruption witness
+name: Native Git Task card witness
 on:
   push:
     branches: [verify/2491-controller-fanout]
@@ -6,7 +6,11 @@ permissions:
   contents: read
 jobs:
   witness:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
       run:
@@ -17,122 +21,81 @@ jobs:
           persist-credentials: false
           ref: 25fd75a7661be51c67175710cdd36d4fb47aa8c3
       - run: rustup toolchain install 1.100.1 --profile minimal
-      - name: Exact Windows production Job reader and recovery code
+      - name: Exercise the exact Git status and removal readback boundary
         run: |
           test "$(git rev-parse HEAD)" = "25fd75a7661be51c67175710cdd36d4fb47aa8c3"
           git show -s --format='%H %T'
-          cat >> crates/eliot-store/src/lib.rs <<'RUST'
+          cat >> crates/eliot-daemon/src/workspaces/task.rs <<'RUST'
 
+          #[cfg(test)]
+          mod native_task_card_witness {
+              use super::*;
+              use std::{fs, process::Command};
           
-          #[cfg(feature = "provider-clock-test-fixture")]
-          impl Store {
-              pub fn scratch_seed_sending_start(&mut self, scope: &eliot_core::CommandScope, at: i64) {
-                  use rusqlite::params;
-                  let namespace = self.custody_namespace().unwrap();
-                  assert!(!namespace.trim().is_empty());
-                  let route = eliot_core::AcceptedRouteBinding {
-                      route_id: "fixture-route".into(), routes_rev: 1,
-                      harness: eliot_core::api::SUPPORTED_HARNESSES[0].into(),
-                      verified_version: "1".into(), model: "fixture".into(),
-                      account_id: "fixture-account".into(), process_profile_id: "fixture-route".into(),
-                      process_profile_rev: "fixture".into(),
+              fn git(root: &Path, args: &[&str]) -> String {
+                  let out = Command::new("git").current_dir(root).args(args).output().unwrap();
+                  assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+                  String::from_utf8(out.stdout).unwrap()
+              }
+              fn path(p: &Path) -> String {
+                  p.to_string_lossy().replace(r"\\?\", "").replace('\\', "/")
+              }
+          
+              #[tokio::test]
+              async fn exact_card_absent_from_status_but_present_in_removal_readback() {
+                  let root = std::env::temp_dir().join(format!("swarm-native-card-{}", ulid::Ulid::generate()));
+                  fs::create_dir(&root).unwrap();
+                  let root = fs::canonicalize(root).unwrap();
+                  let repo = root.join("source");
+                  fs::create_dir(&repo).unwrap();
+                  git(&repo, &["init", "-q", "-b", "main"]);
+                  fs::write(repo.join("seed"), "seed\n").unwrap();
+                  git(&repo, &["add", "seed"]);
+                  git(&repo, &["-c", "user.name=Swarm Witness", "-c", "user.email=witness@example.invalid",
+                              "-c", "commit.gpgsign=false", "commit", "-qm", "seed"]);
+                  let tip = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+                  let worktree = root.join("linked");
+                  git(&repo, &["worktree", "add", "-qb", "scratch-card", &path(&worktree), &tip]);
+                  let common = repo.join(".git");
+                  let fixture = WorkspacePreparation {
+                      agent: "fixture".into(), target_generation: 1, start_command_id: "fixture".into(),
+                      project: "fixture".into(), repo_path: path(&repo), repo_common_dir: path(&common),
+                      requested_branch: "scratch-card".into(), base_ref: None, base_oid: tip.clone(),
+                      worktree_path: path(&worktree), frozen_setup: Vec::new(), phase: WorkspacePhase::Ready,
+                      setup_index: 0, outcome: None, updated_at: 0,
                   };
-                  let tx = self.connection.transaction().unwrap();
-                  tx.execute(
-                      "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
-                           project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
-                           counters,created_at,updated_at,current_attempt_id)
-                       VALUES (?1,1,1,'claimed','fixture','[]','report','direct',0,'[]',
-                           'fixture-project',?1,1,0,0,'{}',?3,?3,?2)",
-                      params![scope.task,scope.attempt_id,at],
-                  ).unwrap();
-                  tx.execute(
-                      "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
-                           budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
-                       VALUES (?1,1,?2,1,'executor',1,'starting','reserved','unknown',?3,?4,?3,?3)",
-                      params![scope.task,scope.attempt_id,at,serde_json::to_string(&route).unwrap()],
-                  ).unwrap();
-                  tx.execute(
-                      "INSERT OR IGNORE INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,updated_at)
-                       VALUES (?1,1,?2,?3,?4)", params![scope.task,scope.attempt_id,namespace,at],
-                  ).unwrap();
-                  tx.execute(
-                      "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,state,scope_json,created_at,updated_at)
-                       VALUES (?1,?2,1,1,?3,'start','sending',?4,?5,?5)",
-                      params![scope.op_id,scope.task,scope.attempt_id,serde_json::to_string(scope).unwrap(),at],
-                  ).unwrap();
-                  tx.commit().unwrap();
+                  let porcelain = || git(&worktree, &["status", "--porcelain=v1", "--untracked-files=all"]);
+                  let scratch = [".swarm/task.md".to_owned()];
+                  let workspace = WorkspaceGit::new().unwrap();
+                  let deadline = || Instant::now() + std::time::Duration::from_secs(30);
+          
+                  // Before the production exclusion, the exact same card is reported.
+                  copy_task_definition(&worktree, b"generated\n").unwrap();
+                  assert_eq!(porcelain().lines().collect::<Vec<_>>(), ["?? .swarm/task.md"]);
+                  exclude_task_card(&common).unwrap();
+                  assert!(porcelain().is_empty());
+                  let readback = workspace.task_removal_candidates(&fixture, &scratch, Some(&tip), None, deadline())
+                      .await.expect("generated card must still be enumerated for exact-byte protection");
+                  assert_eq!(readback.files.len(), 1);
+                  assert!(readback.files[0].ends_with(".swarm/task.md"));
+          
+                  fs::write(worktree.join(".swarm/neighbor"), "owner file\n").unwrap();
+                  assert_eq!(porcelain().lines().collect::<Vec<_>>(), ["?? .swarm/neighbor"]);
+                  match workspace.task_removal_candidates(&fixture, &scratch, Some(&tip), None, deadline()).await {
+                      Err(error) => assert_eq!(error.code, ErrorCode::NotAllowed),
+                      Ok(_) => panic!("non-card sibling must not be removable scratch"),
+                  }
+                  fs::remove_file(worktree.join(".swarm/neighbor")).unwrap();
+                  fs::write(worktree.join(".swarm/task.md"), "agent edit\n").unwrap();
+                  assert!(porcelain().is_empty());
+                  let readback = workspace.task_removal_candidates(&fixture, &scratch, Some(&tip), None, deadline())
+                      .await.expect("edited card still needs readback even when status is empty");
+                  assert_eq!(readback.files.len(), 1);
+                  assert_eq!(fs::read(&readback.files[0]).unwrap(), b"agent edit\n");
+                  assert!(worktree.is_dir());
+                  println!("native status excluded exactly the card; sibling denied; edited bytes remained visible to removal");
+                  fs::remove_dir_all(root).unwrap();
               }
           }
-          
           RUST
-          cat >> crates/eliot-daemon/src/router/command/task_execution.rs <<'RUST'
-
-          #[cfg(all(test, windows))]
-          #[tokio::test]
-          async fn scratch_corrupt_bound_start_parks_exact_intent() {
-              use crate::rpc_latency::StoreLock;
-              use eliot_core::api::{AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES};
-              use eliot_plugin::peer::journal::{Binding, Journal};
-              use eliot_store::{ProjectionReaders, ProjectRegistrationInput, SettingsRouteUpdate, Store};
-              use std::sync::Arc;
-          
-              crate::register_test_harness_metadata();
-              let id = || ulid::Ulid::generate().to_string();
-              let root = std::env::temp_dir().join(format!("swarm-corrupt-stage-check-{}", id()));
-              std::fs::create_dir(&root).unwrap();
-              let path = root.join("eliot.db");
-              let at = now_ms();
-              let mut db = Store::open(&path).unwrap();
-              db.upsert_project_registration("owner", &ProjectRegistrationInput {
-                 id: "fixture-project".into(), checkout: root.to_string_lossy().into_owned(),
-                 repo_common_dir: root.to_string_lossy().into_owned(), git: None,
-                 profiles: vec![], actions: vec![],
-              }, at).unwrap();
-              let routes = RoutesDefinition {
-                 account: [("fixture-account".into(), AccountDefinition { max_live: 1, reserve: 0 })].into(),
-                 route: vec![RouteDefinition { id: "fixture-route".into(), harness: SUPPORTED_HARNESSES[0].into(),
-                   model: "fixture".into(), family: "fixture".into(), account: "fixture-account".into(),
-                   priority: 0, fallback: vec![], price: serde_json::json!("unknown"),
-                   verified_version: "1".into(), legacy_profile: None }],
-                 ..RoutesDefinition::default()
-              };
-              db.bootstrap_definitions(Some(&eliot_core::api::WorkflowDefinition::default()),
-                  Some(SettingsRouteUpdate { expected_rev: 0, definition: routes }), false, None).unwrap();
-              let scope = CommandScope { task: id(), rev: 1, r#gen: 1, op_id: id(), attempt_id: id() };
-              db.scratch_seed_sending_start(&scope, at);
-              let intent = db.task_runtime_intent(&scope).unwrap().unwrap();
-              assert!(!intent.custody_namespace.is_empty());
-              assert!(intent.process_identity.is_none());
-              assert!(!intent.owner_wait);
-              let peek = ProjectionReaders::new(path.clone());
-              let store = Arc::new(StoreLock::new(db, ProjectionReaders::new(path)));
-              let (router, _workspaces) = Router::new(root.clone(), id(), store, Bus::new(64),
-                  crate::config::MailConfig::default(), &crate::config::DaemonConfig::default(), None).unwrap();
-              assert!(!router.inner.plugin_host.task_runtime_job_exists(&intent).unwrap());
-              let binding = Binding::from(&scope);
-              let journal_path = binding.path(&root.join("plugins")).unwrap();
-              std::fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
-              let journal = Journal::open(journal_path.clone(), binding, true).await.unwrap().unwrap();
-              assert!(journal.holds_only_binding().await.unwrap());
-              drop(journal);
-              router.inner.plugin_host.prove_task_start_unsent(&scope).await.unwrap();
-              let mut bytes = std::fs::read(&journal_path).unwrap();
-              *bytes.last_mut().unwrap() ^= 1;
-              std::fs::write(&journal_path, &bytes).unwrap();
-              let error = router.inner.plugin_host.prove_task_start_unsent(&scope).await.unwrap_err();
-              assert_eq!(error.code, ErrorCode::SourceIntegrity);
-              assert!(error.message.contains("checksum"));
-              router.reconcile_edited_task_start(&intent).await.unwrap();
-              let parked = peek.read(|s| s.task_runtime_intent(&scope)).unwrap().unwrap();
-              assert!(parked.owner_wait);
-              assert_eq!(parked.scope, scope);
-              assert_eq!(parked.dispatch_state, intent.dispatch_state);
-              assert!(parked.process_identity.is_none());
-              let dispatch = peek.read(|s| s.task_runtime_dispatch(&scope.task, now_ms()+120_000, |_| true)).unwrap();
-              assert!(dispatch.is_none(), "parked Start must not become dispatchable later");
-              eprintln!("CORRUPT_START_WITNESS real_job_absent=true bound_reader_checksum=true owner_wait=true dispatch_after_deadline=false");
-          }
-          
-          RUST
-          cargo test --locked -p eliot-daemon --lib scratch_corrupt_bound_start_parks_exact_intent -- --nocapture
+          cargo +1.100.1 test --locked -p eliot-daemon --lib workspaces::task::native_task_card_witness::exact_card_absent_from_status_but_present_in_removal_readback -- --exact --nocapture
