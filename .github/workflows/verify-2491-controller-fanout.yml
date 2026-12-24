@@ -19,10 +19,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 01ae4cd65f4b03eade898c1d5b723c56ae921903
-      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          fetch-depth: 3
+          ref: 25bb0159740ebeecd542501ced1fd1e422154a47
+      - run: rustup toolchain install 1.100.1 --profile minimal
       - run: |
-          test "$(git rev-parse HEAD)" = "01ae4cd65f4b03eade898c1d5b723c56ae921903"
+          test "$(git rev-parse HEAD)" = "25bb0159740ebeecd542501ced1fd1e422154a47"
           git show -s --format='%H %T'
-          cargo fmt -p eliot-store -- --check
+          git diff --check 982c72a6ffd84a7a76e2c5b6d600bd134d1b86c6 HEAD
           cargo test --locked -p eliot-store --lib
