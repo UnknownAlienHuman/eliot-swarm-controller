@@ -330,7 +330,8 @@ impl Store {
             let matches = if !db!(row.get::<_, bool>(2)) {
                 matches_changed(self.select_task_executor_routes(&task, &project)?)
             } else if db!(row.get::<_, bool>(3))
-                && let Some(candidates) = Self::manager_fallback_routes_on(&self.connection, &task, &project)?
+                && let Some(candidates) =
+                    Self::manager_fallback_routes_on(&self.connection, &task, &project)?
             {
                 matches_changed(candidates)
             } else {
