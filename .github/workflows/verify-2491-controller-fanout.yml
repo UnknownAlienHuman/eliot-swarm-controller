@@ -1,17 +1,17 @@
-name: Native Git Task card witness
+name: Process source health transaction regression
 on:
   push:
     branches: [verify/2491-controller-fanout]
 permissions:
   contents: read
 jobs:
-  witness:
+  test:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     defaults:
       run:
         shell: bash
@@ -19,83 +19,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 25fd75a7661be51c67175710cdd36d4fb47aa8c3
+          ref: d2a458082614387c4be701661f35b6461ab6a796
       - run: rustup toolchain install 1.100.1 --profile minimal
-      - name: Exercise the exact Git status and removal readback boundary
+      - name: Exact test of the SQLite write lock boundary
         run: |
-          test "$(git rev-parse HEAD)" = "25fd75a7661be51c67175710cdd36d4fb47aa8c3"
+          test "$(git rev-parse HEAD)" = "d2a458082614387c4be701661f35b6461ab6a796"
           git show -s --format='%H %T'
-          cat >> crates/eliot-daemon/src/workspaces/task.rs <<'RUST'
-
-          #[cfg(test)]
-          mod native_task_card_witness {
-              use super::*;
-              use std::{fs, process::Command};
-          
-              fn git(root: &Path, args: &[&str]) -> String {
-                  let out = Command::new("git").current_dir(root).args(args).output().unwrap();
-                  assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
-                  String::from_utf8(out.stdout).unwrap()
-              }
-              fn path(p: &Path) -> String {
-                  p.to_string_lossy().replace(r"\\?\", "").replace('\\', "/")
-              }
-          
-              #[tokio::test]
-              async fn exact_card_absent_from_status_but_present_in_removal_readback() {
-                  let root = std::env::temp_dir().join(format!("swarm-native-card-{}", ulid::Ulid::generate()));
-                  fs::create_dir(&root).unwrap();
-                  let root = fs::canonicalize(root).unwrap();
-                  let repo = root.join("source");
-                  fs::create_dir(&repo).unwrap();
-                  git(&repo, &["init", "-q", "-b", "main"]);
-                  fs::write(repo.join("seed"), "seed\n").unwrap();
-                  git(&repo, &["add", "seed"]);
-                  git(&repo, &["-c", "user.name=Swarm Witness", "-c", "user.email=witness@example.invalid",
-                              "-c", "commit.gpgsign=false", "commit", "-qm", "seed"]);
-                  let tip = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
-                  let worktree = root.join("linked");
-                  git(&repo, &["worktree", "add", "-qb", "scratch-card", &path(&worktree), &tip]);
-                  let common = repo.join(".git");
-                  let fixture = WorkspacePreparation {
-                      agent: "fixture".into(), target_generation: 1, start_command_id: "fixture".into(),
-                      project: "fixture".into(), repo_path: path(&repo), repo_common_dir: path(&common),
-                      requested_branch: "scratch-card".into(), base_ref: None, base_oid: tip.clone(),
-                      worktree_path: path(&worktree), frozen_setup: Vec::new(), phase: WorkspacePhase::Ready,
-                      setup_index: 0, outcome: None, updated_at: 0,
-                  };
-                  let porcelain = || git(&worktree, &["status", "--porcelain=v1", "--untracked-files=all"]);
-                  let scratch = [".swarm/task.md".to_owned()];
-                  let workspace = WorkspaceGit::new().unwrap();
-                  let deadline = || Instant::now() + std::time::Duration::from_secs(30);
-          
-                  // Before the production exclusion, the exact same card is reported.
-                  copy_task_definition(&worktree, b"generated\n").unwrap();
-                  assert_eq!(porcelain().lines().collect::<Vec<_>>(), ["?? .swarm/task.md"]);
-                  exclude_task_card(&common).unwrap();
-                  assert!(porcelain().is_empty());
-                  let readback = workspace.task_removal_candidates(&fixture, &scratch, Some(&tip), None, deadline())
-                      .await.expect("generated card must still be enumerated for exact-byte protection");
-                  assert_eq!(readback.files.len(), 1);
-                  assert!(readback.files[0].ends_with(".swarm/task.md"));
-          
-                  fs::write(worktree.join(".swarm/neighbor"), "owner file\n").unwrap();
-                  assert_eq!(porcelain().lines().collect::<Vec<_>>(), ["?? .swarm/neighbor"]);
-                  match workspace.task_removal_candidates(&fixture, &scratch, Some(&tip), None, deadline()).await {
-                      Err(error) => assert_eq!(error.code, ErrorCode::NotAllowed),
-                      Ok(_) => panic!("non-card sibling must not be removable scratch"),
-                  }
-                  fs::remove_file(worktree.join(".swarm/neighbor")).unwrap();
-                  fs::write(worktree.join(".swarm/task.md"), "agent edit\n").unwrap();
-                  assert!(porcelain().is_empty());
-                  let readback = workspace.task_removal_candidates(&fixture, &scratch, Some(&tip), None, deadline())
-                      .await.expect("edited card still needs readback even when status is empty");
-                  assert_eq!(readback.files.len(), 1);
-                  assert_eq!(fs::read(&readback.files[0]).unwrap(), b"agent edit\n");
-                  assert!(worktree.is_dir());
-                  println!("native status excluded exactly the card; sibling denied; edited bytes remained visible to removal");
-                  fs::remove_dir_all(root).unwrap();
-              }
-          }
-          RUST
-          cargo +1.100.1 test --locked -p eliot-daemon --lib workspaces::task::native_task_card_witness::exact_card_absent_from_status_but_present_in_removal_readback -- --exact --nocapture
+          cargo +1.100.1 test --locked -p eliot-store --lib unchanged_process_health_does_not_begin_a_write_transaction -- --nocapture
+          cargo +1.100.1 test --locked -p eliot-store --lib
