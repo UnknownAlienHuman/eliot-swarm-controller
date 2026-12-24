@@ -1,0 +1,54 @@
+name: Linux check process priority probe
+on:
+  push:
+    branches: [verify/07-linux-check-process-priority]
+permissions:
+  contents: read
+jobs:
+  inheritance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: d9b2fb799151e5d6af04f8e283be569cb064a457
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Inspect real check process runner, no Task or model launch
+        run: |
+          test "$(git rev-parse HEAD)" = "d9b2fb799151e5d6af04f8e283be569cb064a457"
+          git show -s --format='%H %T'
+          cat >> crates/eliot-daemon/src/scripts/process.rs <<'RUST'
+          #[cfg(all(test, target_os = "linux"))]
+          #[tokio::test]
+          async fn scratch_check_inherits_nice() {
+              let expected: i32 = std::env::var("EXPECT_NICE").unwrap().parse().unwrap();
+              let mut command = LocalProcessEnvironment::capture().unwrap().command("/usr/bin/python3");
+              command.args(["-c", r#"
+          import os, subprocess, sys
+          grandchild = subprocess.check_output([sys.executable, '-c',
+              'import os; print(os.getpid(), os.getppid(), os.getpriority(os.PRIO_PROCESS, 0))'], text=True)
+          print(os.getpid(), os.getppid(), os.getpriority(os.PRIO_PROCESS, 0), grandchild.strip())
+          "#]);
+              let (_keep_open, cancel) = watch::channel(false);
+              let policy = Arc::new(SecretPolicy::new(std::iter::empty::<&String>()));
+              let outcome = run_check_process(command, vec![], policy, cancel, None, None).await;
+              let ProcessOutcome::Completed(capture) = outcome else { panic!("{outcome:?}"); };
+              assert!(capture.status.success() && capture.stdout_complete);
+              let output = std::str::from_utf8(&capture.stdout).unwrap();
+              let fields: Vec<i32> = output.split_whitespace().map(|x| x.parse().unwrap()).collect();
+              assert_eq!(fields.len(), 6);
+              assert_eq!(fields[1], std::process::id() as i32);
+              assert_eq!(fields[4], fields[0]);
+              assert_ne!(fields[3], fields[0]);
+              assert_eq!((fields[2], fields[5]), (expected, expected));
+              eprintln!("CHECK_NICE test_pid={} check_pid={} grandchild_pid={} nice={}/{}", fields[1], fields[0], fields[3], fields[2], fields[5]);
+          }
+          
+          RUST
+          level=$(ps -o ni= -p $$ | tr -d ' ')
+          test "$level" -eq 0
+          EXPECT_NICE=0 cargo test --locked -p eliot-daemon --lib scratch_check_inherits_nice -- --nocapture
+          for level in 10 15; do
+            EXPECT_NICE="$level" nice -n "$level" cargo test --locked -p eliot-daemon --lib scratch_check_inherits_nice -- --nocapture
+          done
