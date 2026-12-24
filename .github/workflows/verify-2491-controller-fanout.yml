@@ -1,4 +1,4 @@
-name: Committed Account release reaches Task Router
+name: Recover dropped Task wake through existing Bus lag rebuild
 on:
   push:
     branches: [verify/2491-controller-fanout]
@@ -22,13 +22,6 @@ jobs:
           
           #[cfg(feature = "provider-clock-test-fixture")]
           impl Store {
-              pub fn scratch_has_committed_release(&self, seq: i64) -> bool {
-                  self.connection.query_row(
-                      "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1 AND kind='capacity.released'
-                         AND json_extract(data,'$.account_id')='fixture-account')",
-                      [seq], |row| row.get(0),
-                  ).unwrap()
-              }
               pub fn scratch_seed_planned_start(&mut self, scope: &eliot_core::CommandScope, at: i64, fanout: usize) {
                   use rusqlite::params;
                   let namespace = self.custody_namespace().unwrap();
@@ -80,6 +73,8 @@ jobs:
               global s
               assert s.count(marker) == 1, marker
               s = s.replace(marker, new)
+          needle = '                Err(RecvError::Lagged(_)) => {'
+          edit(needle, needle + '\n                    #[cfg(test)]\n                    scratch_signal("lagged", None);')
           edit('                initial = false;', '                initial = false;\n                #[cfg(test)]\n                scratch_signal("boot", None);')
           before = '            let (next, in_flight) = self\n                .read_task_wakes'
           edit(before, '''            #[cfg(test)]
@@ -129,7 +124,7 @@ jobs:
           
           #[cfg(test)]
           #[tokio::test]
-          async fn scratch_dispatch_with_committed_account_release() {
+          async fn scratch_dispatch_after_dropped_task_wake() {
               use crate::rpc_latency::StoreLock;
               use eliot_core::Event;
               use eliot_core::api::{AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES};
@@ -138,8 +133,8 @@ jobs:
           
               crate::register_test_harness_metadata();
               let id = || ulid::Ulid::generate().to_string();
-              let mut results: std::collections::BTreeMap<(usize, bool), Vec<u128>> = Default::default();
-              for (fanout, mixed) in [(0,false), (1000,true)] {
+              for dropped in [false, true] {
+                  let fanout = 0;
                   let root = std::env::temp_dir().join(format!("swarm-wake-dispatch-{}", id()));
                   std::fs::create_dir(&root).unwrap();
                   let path = root.join("eliot.db");
@@ -202,63 +197,31 @@ jobs:
                   let initial = seed.task_runtime_dispatch(&scope.task, now_ms(), |_| true).unwrap().unwrap();
                   assert_eq!(initial.0, scope);
                   assert!(!initial.1);
-                  let release = if mixed {
-                      let request: eliot_core::SubmitCommand = serde_json::from_value(serde_json::json!({
-                          "id": id(), "verb": "launch",
-                          "args": {
-                              "project": "fixture-project", "harness": SUPPORTED_HARNESSES[0],
-                              "profile": "fixture-route",
-                              "workspace": path.parent().unwrap().to_string_lossy(),
-                              "profile_snapshot": { "model": "fixture" }
-                          }
-                      })).unwrap();
-                      let admission = seed.submit("owner", request, now_ms()).unwrap();
-                      let agent = admission.command.target.as_deref().unwrap();
-                      assert!(seed.holds_generation_capacity(agent, 1).unwrap());
-                      let settled = seed.settle(&admission.command.id, eliot_core::CommandState::Rejected,
-                          Some(serde_json::json!({"reason":"fixture_refused_before_dispatch"})), now_ms()).unwrap();
-                      assert!(!seed.holds_generation_capacity(agent, 1).unwrap());
-                      let releases: Vec<_> = settled.events.iter()
-                          .filter(|event| event.kind == "capacity.released").collect();
-                      assert_eq!(releases.len(), 1);
-                      let event = releases[0];
-                      assert_eq!(event.data["account_id"], "fixture-account");
-                      assert!(event.seq > 0);
-                      assert!(Store::open(&path).unwrap().scratch_has_committed_release(event.seq));
-                      eprintln!("COMMITTED_ACCOUNT_RELEASE seq={} reserved_before=true reserved_after=false account={}", event.seq, event.data["account_id"]);
-                      settled.events
-                  } else {
-                      Vec::new()
-                  };
                   drop(seed);
                   let event = |kind: &str, data| Event {
                       seq: 0, ts: at, kind: kind.into(), agent: None, subject: None, generation: None,
                       source: "controller-fixture".into(), native_id: None, data, cause: None,
                   };
                   let mut batch = vec![event("task.start_planned", serde_json::json!({"task_id":scope.task}))];
-                  batch.extend(release);
-                  let started = std::time::Instant::now();
+                  if dropped {
+                      for _ in 0..128 {
+                          batch.push(event("fixture.noop", serde_json::json!({})));
+                      }
+                  }
                   bus.publish(&batch);
                   let mut ordered = Vec::new();
                   while !ordered.contains(&"dispatch") {
                       ordered.push(tokio::time::timeout(Duration::from_secs(10), observed.recv()).await.unwrap().unwrap());
                   }
-                  let elapsed = started.elapsed().as_micros();
-                  results.entry((fanout,mixed)).or_default().push(elapsed);
                   end.send_replace(true);
                   running.await.unwrap().unwrap();
                   *SCRATCH_DISPATCH.lock().unwrap() = None;
-                  if mixed {
-                      assert_eq!(ordered, ["mixed", "dependency_enter", "dependency_exit", "reconcile", "dispatch"]);
+                  if dropped {
+                      assert_eq!(ordered, ["lagged", "reconcile", "dispatch"]);
                   } else {
                       assert_eq!(ordered, ["exact", "reconcile", "dispatch"]);
                   }
-                  eprintln!("CONTROLLER_FANOUT rows={fanout} mixed={mixed} bus_to_dispatch_us={elapsed} ordered={ordered:?}");
-              }
-              for ((rows,mixed), mut values) in results {
-                  assert_eq!(values.len(),1);
-                  values.sort_unstable();
-                  eprintln!("CONTROLLER_FANOUT_MEDIAN rows={rows} mixed={mixed} median_us={} samples_us={values:?}", values[0]);
+                  eprintln!("TASK_WAKE_RECOVERY dropped={dropped} ordered={ordered:?}");
               }
           }
           
@@ -272,4 +235,4 @@ jobs:
           }
           
           RUST
-          cargo test --locked -p eliot-daemon --lib scratch_dispatch_with_committed_account_release -- --nocapture
+          cargo test --locked -p eliot-daemon --lib scratch_dispatch_after_dropped_task_wake -- --nocapture
