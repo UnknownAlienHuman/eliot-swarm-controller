@@ -209,6 +209,18 @@ impl Store {
             .transpose()?;
         self.ensure_writer_healthy()?;
         let result = (|| {
+            if let Some(current) = self.get_harness_check(harness)?
+                && version.as_deref().is_none_or(|version| {
+                    current
+                        .installed_version
+                        .as_deref()
+                        .is_some_and(|installed| {
+                            core::same_harness_version(harness, installed, version)
+                        })
+                })
+            {
+                return Ok(current.check_due(now));
+            }
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
