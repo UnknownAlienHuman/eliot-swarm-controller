@@ -1,0 +1,49 @@
+--- a/crates/eliot-store/src/provider_holds/recovery.rs
++++ b/crates/eliot-store/src/provider_holds/recovery.rs
+@@ -334,24 +334,34 @@
+     pub fn provider_hold_recovery(&self, now: i64) -> Result<Option<ProviderHoldRecovery>> {
+         let _snapshot = self.begin_projection()?;
+         let conn = &self.connection;
++        let definition = if has_route_holds(conn)? {
++            crate::definitions::routes(conn)?.definition
++        } else {
++            None
++        };
++        let retired = definition.as_ref()
++            .map(|definition| removed_route_holds(conn, crate::definitions::routes_revision(conn)?, definition))
++            .transpose()?
++            .unwrap_or_default();
++        let other_work = !retired.is_empty() || db!(
++            conn.query_row(&format!("SELECT EXISTS({RESTORABLE_OUTAGES})"), [], |row| {
++                row.get::<_, bool>(0)
++            })
++        );
++        // Treat every scope as unqualified only to rule out orphan work.
++        // The writer must still get the exact qualification scopes.
++        if !other_work && orphaned_holds(conn, now, "[]")?.is_empty() {
++            return Ok(None);
++        }
+         let routes = recovery_route_version(conn)?;
+-        let mut retired = Vec::new();
+         let mut probe_scopes = String::from("[]");
+         if let Some((revision, _)) = routes
+-            && let Some(definition) = crate::definitions::routes(conn)?.definition
++            && let Some(definition) = definition.as_ref()
+         {
+-            retired = removed_route_holds(conn, revision, &definition)?;
+-            let probes = qualified_probe_routes(conn, revision, &definition)?;
++            let probes = qualified_probe_routes(conn, revision, definition)?;
+             probe_scopes = encode_json(&probes.keys().collect::<Vec<_>>())?;
+         }
+-        if retired.is_empty()
+-            && !db!(
+-                conn.query_row(&format!("SELECT EXISTS({RESTORABLE_OUTAGES})"), [], |row| {
+-                    row.get::<_, bool>(0)
+-                })
+-            )
+-            && orphaned_holds(conn, now, &probe_scopes)?.is_empty()
+-        {
++        if !other_work && orphaned_holds(conn, now, &probe_scopes)?.is_empty() {
+             return Ok(None);
+         }
+         Ok(Some(ProviderHoldRecovery {

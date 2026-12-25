@@ -1,0 +1,38 @@
+name: Verify retained provider Hold recovery work
+on:
+  push:
+    branches: [verify/05-retained-provider-hold-cost]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: carrier
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 5c00de46fb61f98b5c164e1b1fa7368f7501de1e
+          path: subject
+      - name: Run exact baseline and proposed early read exit
+        working-directory: subject
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 5c00de46fb61f98b5c164e1b1fa7368f7501de1e
+          test "$(git hash-object crates/eliot-store/src/provider_holds/recovery.rs)" = c6ad6e7b3be36ee9786e86ee22107173da6df8a0
+          rustup toolchain install 1.100.1 --profile minimal
+          cat ../carrier/.github/validation/05-hold-control.rs >> crates/eliot-store/src/provider_holds/recovery.rs
+          cargo +1.100.1 test --locked -p eliot-store --lib cold_retained_probe_scope_recovery_cost -- --nocapture | tee /tmp/w05-baseline.log
+          grep -Eq 'test result: ok. 1 passed; 0 failed; 0 ignored' /tmp/w05-baseline.log
+          git apply --check ../carrier/.github/validation/05-hold-candidate.patch
+          git apply ../carrier/.github/validation/05-hold-candidate.patch
+          cargo +1.100.1 test --locked -p eliot-store --lib cold_retained_probe_scope_recovery_cost -- --nocapture | tee /tmp/w05-candidate.log
+          grep -Eq 'test result: ok. 1 passed; 0 failed; 0 ignored' /tmp/w05-candidate.log
+          for flavor in baseline candidate; do
+            printf '%s\n' "$flavor"
+            grep '^HOLD_RECOVERY_WORK ' "/tmp/w05-$flavor.log"
+          done
