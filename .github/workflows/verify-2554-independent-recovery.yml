@@ -138,7 +138,11 @@ jobs:
               let journal_b = Journal::open(journal_path_b, binding_b, true).await.unwrap().unwrap();
               assert!(journal_b.holds_only_binding().await.unwrap());
               drop(journal_b);
-              router.reconcile_edited_task_start(&intent_b).await.unwrap();
+              router.inner.plugin_host.prove_task_start_unsent(&scope_b).await.expect("B original binding must prove no native Start");
+              match router.settle_unspawned_task_start(&intent_b).await {
+                  Ok(UnspawnedStart::Settled) => {},
+                  Ok(UnspawnedStart::Unprovable(error)) | Err(error) => panic!("B exact settlement failed: {}: {}", error.code, error.message),
+              }
               let settled_b = peek.read(|s| s.task_runtime_intent(&scope_b)).unwrap().unwrap();
               assert_eq!(settled_b.scope, scope_b);
               assert_eq!(settled_b.dispatch_state, eliot_store::TaskDispatchState::Refused);
