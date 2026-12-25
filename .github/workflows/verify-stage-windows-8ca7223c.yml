@@ -1,0 +1,55 @@
+name: Windows Stage candidate 8ca7223c
+on:
+  push:
+    branches: [verify/stage-windows-8ca7223c]
+permissions:
+  contents: read
+jobs:
+  windows-stage-binary:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8ca7223c2e4e683dc7ca89e8ab5411a9ff6c18ba
+          persist-credentials: false
+      - name: Check source and build release binary with PDB
+        shell: pwsh
+        run: |
+          $actual = git show -s --format="%H %T"
+          Write-Output $actual
+          if ($LASTEXITCODE -ne 0 -or $actual -ne '8ca7223c2e4e683dc7ca89e8ab5411a9ff6c18ba 827a9c87cab4d6dd07fcab1c296846e6eb577865') { exit 1 }
+          rustup toolchain install 1.100.1 --profile minimal
+          if (git status --porcelain --untracked-files=no) { throw 'Dirty source' }
+          cargo +1.100.1 build --release --locked -p eliot --bin swarm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (git status --porcelain --untracked-files=no) { throw 'Source changed during build' }
+          $dir = Join-Path $env:RUNNER_TEMP 'swarm-8ca7223c'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          foreach ($file in @('swarm.exe', 'swarm.pdb')) {
+            $src = Join-Path 'target/release' $file
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf) -or (Get-Item -LiteralPath $src).Length -eq 0) { throw "Missing $file" }
+            Copy-Item -LiteralPath $src -Destination $dir
+          }
+          $v = & (Join-Path $dir 'swarm.exe') --version
+          if ($LASTEXITCODE -ne 0 -or $v -notmatch '\+g8ca7223c\b' -or $v -match 'dirty') { throw "Wrong build: $v" }
+          $manifest = [ordered]@{
+            purpose = 'Stage candidate only; no acceptance or deployment'
+            source = '8ca7223c2e4e683dc7ca89e8ab5411a9ff6c18ba'
+            tree = '827a9c87cab4d6dd07fcab1c296846e6eb577865'
+            version = "$v"
+            runner_arch = $env:RUNNER_ARCH
+            rustc = (rustc +1.100.1 --version)
+            workflow_carrier = $env:GITHUB_SHA
+            actions_run = $env:GITHUB_RUN_ID
+            exe_sha256 = (Get-FileHash -LiteralPath (Join-Path $dir 'swarm.exe')).Hash
+            pdb_sha256 = (Get-FileHash -LiteralPath (Join-Path $dir 'swarm.pdb')).Hash
+          }
+          $json = $manifest | ConvertTo-Json
+          $json | Set-Content -LiteralPath (Join-Path $dir 'build.json') -Encoding utf8
+          Write-Output $json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: swarm-8ca7223c-windows-stage
+          path: ${{ runner.temp }}/swarm-8ca7223c/
+          if-no-files-found: error
+          retention-days: 7
