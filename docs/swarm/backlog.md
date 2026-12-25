@@ -85,6 +85,7 @@
   - **Не делать.** Не запускать шаг 2 на копии production: копия не должна повторять настоящие Git- и API-эффекты.
   - **Приёмка.** Сборка `5700b1f71` (на ней `task.done` не обрабатывался из-за проверки writer на снимке чтения, исправлено в `e5cc093`) не проходит шаг 2. Для текущего `main` записан фактический исход обоих шагов и сценария с `kill -9` — без заранее объявленного результата.
   - **Проверено.** [#2654](https://github.com/UnknownAlienHuman/eliot-swarm-controller/issues/2654#issuecomment-8029886568) на отдельном стенде `25fd75a7`: Report после рестарта, Change с проверенным коммитом в origin и отдельным ревью, Stop → held → Cancel прошли. Drain не завершился сам: процесс жил на 334-й секунде, force на 342-й. Это результат той сборки, не приёмка текущей.
+  - **Проверено в CI 25.12.2026.** [Linux, `227931dc` → `0dc41119`](https://github.com/UnknownAlienHuman/eliot-swarm-controller/actions/runs/51834105412/job/160249459737): штатный update на свежем Store перевёл схему 233 → 234, в `integration_steps` появилась проверка `checkpoint_branch`. Строка ручного плана, созданного через старый CLI, совпала до и после; новый PID достиг `ready`, затем штатно остановился. Это не проверка копии production, переноса существующих `integration_steps` или запуска задач на Stage.
   - **Файлы.** [operations.md](implementation/operations.md), `.agents/skills/swarm-build-test/SKILL.md`; `crates/eliot/src/cli/stand.rs` — только если шага не хватает.
   - **После.** —
   - **Класс.** default.
