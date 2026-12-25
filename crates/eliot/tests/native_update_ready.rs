@@ -56,8 +56,7 @@ fn public_update_ready_discards_verified_snapshot() {
     let old_hash = binary_sha256(old_exe).unwrap();
     assert_ne!(hash, old_hash);
     let fixture = std::env::temp_dir().join(format!("swarmupdate-{}", ulid::Ulid::generate()));
-    let data = DataDir::open(&fixture).unwrap();
-    let mut stand = Stand { root: data.path().to_owned(), exe, old: None };
+    let mut stand = Stand { root: fixture, exe, old: None };
     let log = fs::File::create(stand.root.with_extension("log")).unwrap();
     stand.old = Some(Command::new(old_exe).arg("--data-dir").arg(&stand.root)
         .args(["daemon", "--foreground"]).stdin(Stdio::null())
@@ -77,6 +76,7 @@ fn public_update_ready_discards_verified_snapshot() {
         check_status(&json(status, false), OLD_SHA, &old_hash);
         true
     });
+    stand.root = DataDir::open_existing(&stand.root).unwrap().path().to_owned();
     let old = daemon_info(&stand.root).unwrap().unwrap();
     assert_eq!(old.pid, old_pid);
     assert!(old.process_birth.strip_prefix("windows-creation-filetime:").unwrap().parse::<u64>().unwrap() > 0);
@@ -122,7 +122,6 @@ fn public_update_ready_discards_verified_snapshot() {
     eprintln!("stop={stop}");
     wait_until(|| !daemon_alive(&new).unwrap());
     stand.old = None;
-    drop(data);
     fs::remove_dir_all(&stand.root).unwrap();
     fs::remove_file(stand.root.with_extension("log")).unwrap();
 }
