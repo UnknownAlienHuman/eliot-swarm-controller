@@ -1,0 +1,28 @@
+name: Verify native Linux automatic cleanup quiet hour
+on:
+  push:
+    branches: [verify/wave0-cleanup-quiet-hour-6fccddc8]
+permissions:
+  contents: read
+jobs:
+  quiet-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 105
+    env:
+      GIT_AUTHOR_NAME: Isolated CI
+      GIT_AUTHOR_EMAIL: ci@example.invalid
+      GIT_COMMITTER_NAME: Isolated CI
+      GIT_COMMITTER_EMAIL: ci@example.invalid
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 6fccddc818da61d8aa9f42ae255e74f0795d990c
+          path: product
+      - name: Add only the untracked Rust test
+        run: install -D crates/eliot/tests/quiet_cleanup_hour.rs product/crates/eliot/tests/quiet_cleanup_hour.rs
+      - name: Check native SQLite client
+        run: sqlite3 --version
+      - name: Verify one real hour on a runner-local Store
+        working-directory: product
+        run: cargo +1.100.1 test --locked -p eliot --test quiet_cleanup_hour -- --nocapture
