@@ -1,0 +1,79 @@
+name: Harness inventory transaction control
+on:
+  push:
+    branches: [verify/harness-inventory-noop-e652a2d0]
+permissions:
+  contents: read
+jobs:
+  control:
+    name: Harness inventory on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+      - name: Exact paired Store control
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=crates/eliot-store/src/harness_checks.rs
+          cat > "$RUNNER_TEMP/inventory_control.rs" <<'RUST'
+          #[cfg(test)]
+          #[test]
+          fn scratch_inventory_commit_control() {
+              crate::store_regression_tests::register_test_harness_metadata();
+              let root = std::env::temp_dir().join(format!("swarm-inventory-proof-{}", ulid::Ulid::generate()));
+              std::fs::create_dir(&root).unwrap();
+              let mut store = Store::open(&root.join("eliot.db")).unwrap();
+              let (h,v,new,now) = ("codex","0.177.4","0.177.5",20_000);
+              let expected = std::env::var("INVENTORY_EXPECT_COMMIT").unwrap() == "1";
+              let (r, c) = crate::observe_commit(|| store.note_harness_installed(h,Some(v),now));
+              assert!(r.unwrap());
+              assert!(c.is_some(), "new inventory must commit");
+              for probe in [Some(v), None] {
+                  let (r, c) = crate::observe_commit(|| store.note_harness_installed(h,probe,now+1));
+                  assert!(r.unwrap());
+                  println!("INVENTORY_PROBE probe={probe:?} sql_commit={}", c.is_some());
+                  assert_eq!(c.is_some(),expected);
+                  assert_eq!(store.get_harness_check(h).unwrap().unwrap().updated_at,now);
+              }
+              assert!(store.claim_harness_check(h,v,"inventory-fixture",now+2).unwrap());
+              let (r,c)=crate::observe_commit(|| store.note_harness_installed(h,Some(new),now+3));
+              r.unwrap();
+              assert!(c.is_some());
+              assert_eq!(store.get_harness_check(h).unwrap().unwrap().installed_version.as_deref(),Some(v));
+              store.record_harness_check_failure(h,v,"inventory-fixture",HarnessCheckFailure{
+                  step:"launch",message:"provider_held",key:None,quota:true,preflight:true,auth_pending:false,
+              },now+4).unwrap();
+              let fact=store.get_harness_check(h).unwrap().unwrap();
+              assert_eq!(fact.not_checked_reason.as_deref(),Some("quota"));
+              assert_eq!(fact.updated_at,now+4);
+              let (r,c)=crate::observe_commit(|| store.note_harness_installed(h,Some(v),now+5));
+              assert!(!r.unwrap());
+              assert_eq!(c.is_some(),expected);
+              let (r,c)=crate::observe_commit(|| store.note_harness_installed(h,Some(new),now+6));
+              assert!(r.unwrap());
+              assert!(c.is_some(),"changed inventory must commit");
+              assert_eq!(store.get_harness_check(h).unwrap().unwrap().installed_version.as_deref(),Some(new));
+              drop(store);
+              std::fs::remove_dir_all(&root).unwrap();
+          }
+          RUST
+          for pair in d563973050faf737eb186d05bd09275c1e63a830:1 e652a2d0be866e220e2db1d98f7d04f1d294f553:0; do
+            rev="${pair%:*}"
+            want="${pair##*:}"
+            git checkout "$rev" -- "$file"
+            git log -1 --format='%H %T' "$rev"
+            if [ "$want" = 0 ]; then rustfmt --edition 2024 --check "$file"; fi
+            cat "$RUNNER_TEMP/inventory_control.rs" >> "$file"
+            INVENTORY_EXPECT_COMMIT="$want" cargo test --locked -p eliot-store scratch_inventory_commit_control -- --nocapture
+            git checkout "$rev" -- "$file"
+          done
+          cargo test --locked -p eliot-store --lib
