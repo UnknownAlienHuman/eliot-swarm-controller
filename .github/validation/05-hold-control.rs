@@ -83,7 +83,19 @@ mod recovery_no_work_control {
         // orphaned due Hold. Qualified route skips the owner notice.
         seed.execute("UPDATE provider_holds SET retry_after=NULL, next_probe_at=100 WHERE scope=?1", [&scope]).unwrap();
         assert!(reader.provider_hold_recovery(100).unwrap().is_none());
-        seed.execute("DELETE FROM route_qualifications WHERE route_id=?1", [&routes[0].id]).unwrap();
+        // A real ordinary qualification refusal supersedes a formerly good
+        // result without publishing a qualification event.
+        let id = ulid::Ulid::generate();
+        let at = id.timestamp_ms() as i64;
+        let request = eliot_core::api::RouteQualifyRequest { id: id.to_string(), route_id: routes[0].id.clone() };
+        let mut refusal = qualification(&routes[0], at);
+        refusal.refusal = Some(eliot_core::api::RouteQualificationRefusal::NoStageTwoMinimum);
+        assert!(writer.request_route_qualification(&request, None, &refusal.binding.target, at).unwrap().is_none());
+        assert!(reader.provider_hold_recovery(100).unwrap().is_none(), "pending qualification must not shadow settled success");
+        let (settled, event) = writer.finish_route_qualification(&request, None, refusal).unwrap();
+        assert!(settled.refusal.is_some() && event.is_none(), "ordinary refusal settles without an event");
+        assert_eq!(reader.route_qualification_receipt(&request, None).unwrap(), Some(settled));
+        println!("HOLD_RECOVERY_ORDINARY_REFUSAL settled_without_event");
         let plan = reader.provider_hold_recovery(100).unwrap().expect("missing target");
         let events = writer.prepare_provider_hold_recovery(&plan, 100).unwrap();
         assert!(events.iter().any(|e| e.kind == "provider.hold_recovery_needs_owner"
