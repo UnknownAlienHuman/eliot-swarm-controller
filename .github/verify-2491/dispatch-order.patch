@@ -1,0 +1,163 @@
+--- a/crates/eliot-daemon/src/router/command/task_execution/controller.rs
++++ b/crates/eliot-daemon/src/router/command/task_execution/controller.rs
+@@ -46,10 +46,7 @@
+ 
+ #[derive(Default)]
+ struct Wakes {
+-    accounts: HashSet<String>,
+-    routes: HashSet<String>,
+-    holds: HashSet<String>,
+-    completed: HashSet<String>,
++    dependencies: DependencyWakes,
+     assignments: HashSet<String>,
+     disk_reclaimed: bool,
+     refresh: HashSet<String>,
+@@ -65,6 +62,15 @@
+ }
+ 
+ #[derive(Default)]
++struct DependencyWakes {
++    accounts: HashSet<String>,
++    routes: HashSet<String>,
++    holds: HashSet<String>,
++    completed: HashSet<String>,
++    disk_reclaimed: bool,
++}
++
++#[derive(Default)]
+ struct CommandWakes {
+     rebuild: bool,
+     ids: HashSet<String>,
+@@ -231,17 +237,17 @@
+                             }
+                             "capacity.released" => {
+                                 if let Some(id) = event.data["account_id"].as_str() {
+-                                    wakes.accounts.insert(id.to_owned());
++                                    wakes.dependencies.accounts.insert(id.to_owned());
+                                 }
+                             }
+                             "task.route_qualified" => {
+                                 if let Some(id) = event.data["route_id"].as_str() {
+-                                    wakes.routes.insert(id.to_owned());
++                                    wakes.dependencies.routes.insert(id.to_owned());
+                                 }
+                             }
+                             kind if kind.starts_with("provider.hold_") => {
+                                 if let Some(scope) = event.data["scope"].as_str() {
+-                                    wakes.holds.insert(scope.to_owned());
++                                    wakes.dependencies.holds.insert(scope.to_owned());
+                                 }
+                             }
+                             _ if event.kind == "task.done"
+@@ -250,7 +256,7 @@
+                                     && event.data["status"] == "done" =>
+                             {
+                                 if let Some(id) = task {
+-                                    wakes.completed.insert(id.to_owned());
++                                    wakes.dependencies.completed.insert(id.to_owned());
+                                 }
+                             }
+                             _ => {}
+@@ -309,7 +315,8 @@
+                     ));
+                 }
+             }
+-            if !wakes.has_dependencies()
++            if !wakes.dependencies.pending()
++                && !wakes.disk_reclaimed
+                 && wakes.assignments.is_empty()
+                 && !wakes.inventory
+                 && !wakes.commands.pending()
+@@ -386,6 +393,8 @@
+             ..Wakes::default()
+         };
+         let mut reconciles = JoinSet::new();
++        let mut dependency_read = JoinSet::new();
++        let mut dependencies = DependencyWakes::default();
+         let mut claims = HashMap::new();
+         let mut workers = JoinSet::new();
+         let mut resources = JoinSet::<(String, Result<()>)>::new();
+@@ -427,6 +436,9 @@
+                     });
+                 }
+             }
++            if !wakes.rebuild {
++                dependencies.extend(std::mem::take(&mut wakes.dependencies), wakes.disk_reclaimed);
++            }
+             let mut commands = std::mem::take(&mut wakes.commands);
+             commands.rebuild |= initial;
+             let (next, in_flight) = self
+@@ -529,7 +541,30 @@
+                     sleep_until(Instant::now() + delay).await;
+                 }
+             };
++            if dependency_read.is_empty() && dependencies.pending() {
++                let router = self.clone();
++                let deps = std::mem::take(&mut dependencies);
++                dependency_read.spawn(async move {
++                    router.read_snapshot(move |store| {
++                        store.task_dependency_keys(
++                            &deps.accounts,
++                            &deps.routes,
++                            &deps.holds,
++                            &deps.completed,
++                            deps.disk_reclaimed,
++                        )
++                    }).await
++                });
++            }
+             tokio::select! {
++                Some(result) = dependency_read.join_next(), if !dependency_read.is_empty() => {
++                    let keys = result.map_err(|_| {
++                        Error::new(ErrorCode::WorkerTaskFailed, "Task dependency read did not complete")
++                    })??;
++                    for key in keys {
++                        queue.wake(&key);
++                    }
++                }
+                 () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return Ok(()),
+                 () = deadline, if next.is_some() => {
+                     for common in &resource_wakes.git {
+@@ -943,7 +978,7 @@
+         queue.worktrees.extend(wakes.worktrees.drain());
+         if !rebuild
+             && !wakes.inventory
+-            && !wakes.has_dependencies()
++            && !wakes.disk_reclaimed
+             && wakes.assignments.is_empty()
+             && wakes.children.is_empty()
+             && wakes.check_intents.is_empty()
+@@ -1003,14 +1038,6 @@
+                 };
+                 if wakes.rebuild {
+                     keys.extend(store.due_remote_task_keys(now)?);
+-                } else if wakes.has_dependencies() {
+-                    keys = store.task_dependency_keys(
+-                        &wakes.accounts,
+-                        &wakes.routes,
+-                        &wakes.holds,
+-                        &wakes.completed,
+-                        wakes.disk_reclaimed,
+-                    )?;
+                 }
+                 if rebuild || wakes.disk_reclaimed {
+                     keys.extend(store.task_replacement_disk_wait_keys()?);
+@@ -1206,8 +1233,16 @@
+     }
+ }
+ 
+-impl Wakes {
+-    fn has_dependencies(&self) -> bool {
++impl DependencyWakes {
++    fn extend(&mut self, next: Self, disk_reclaimed: bool) {
++        self.accounts.extend(next.accounts);
++        self.routes.extend(next.routes);
++        self.holds.extend(next.holds);
++        self.completed.extend(next.completed);
++        self.disk_reclaimed |= disk_reclaimed;
++    }
++
++    fn pending(&self) -> bool {
+         self.disk_reclaimed
+             || !(self.accounts.is_empty()
+                 && self.routes.is_empty()
