@@ -1,0 +1,26 @@
+name: Check exact Swarm Task controller
+on:
+  push:
+    branches: [verify/2491-controller-suite]
+permissions:
+  contents: read
+jobs:
+  daemon:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e09efcaeffd484e968a734de86247b77e0fa03b9
+          persist-credentials: false
+      - name: Verify exact product source
+        shell: bash
+        run: |
+          git show -s --format='%H %T'
+          test "$(git show -s --format='%H %T')" = "e09efcaeffd484e968a734de86247b77e0fa03b9 55b79c21f13e756cea7a38b3f1d9a34a3a261c98"
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Run unmodified daemon tests
+        run: cargo +1.100.1 test --locked -p eliot-daemon --lib
