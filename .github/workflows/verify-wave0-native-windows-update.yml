@@ -1,0 +1,31 @@
+name: Verify native Windows update between revisions
+on:
+  push:
+    branches: [verify/wave0-native-windows-update-6fccddc8]
+permissions:
+  contents: read
+jobs:
+  native-windows:
+    runs-on: windows-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 6fccddc818da61d8aa9f42ae255e74f0795d990c
+          path: product
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d563973050faf737eb186d05bd09275c1e63a830
+          path: previous
+      - name: Build exact previous release
+        working-directory: previous
+        run: cargo +1.100.1 build --release --locked -p eliot --bin swarm
+      - name: Add only the untracked test harness
+        shell: bash
+        run: install -D crates/eliot/tests/native_update_ready.rs product/crates/eliot/tests/native_update_ready.rs
+      - name: Exercise native public CLI on a runner-local Store
+        working-directory: product
+        env:
+          SWARM_PREVIOUS_EXE: ${{ github.workspace }}/previous/target/release/swarm.exe
+        run: cargo +1.100.1 test --release --locked -p eliot --test native_update_ready -- --nocapture
