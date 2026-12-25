@@ -1,0 +1,71 @@
+name: Persisted harness quota boundary control
+on:
+  push:
+    branches: [verify/harness-quota-reopen-8ca7223c]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8ca7223c2e4e683dc7ca89e8ab5411a9ff6c18ba
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Exact migrated Store, reopen and retry boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show -s --format='%H %T'
+          test "$(git rev-parse HEAD)" = "8ca7223c2e4e683dc7ca89e8ab5411a9ff6c18ba"
+          cat >> crates/eliot-store/src/harness_checks.rs <<'RUST'
+          #[cfg(test)]
+          #[test]
+          fn scratch_harness_quota_survives_reopen_without_spending_an_attempt() {
+              crate::store_regression_tests::register_test_harness_metadata();
+              let root = std::env::temp_dir().join(format!("swarm-quota-reopen-{}", ulid::Ulid::generate()));
+              std::fs::create_dir(&root).unwrap();
+              let path = root.join("eliot.db");
+              let (h, v, p, now) = ("codex", "0.177.4", "qa-fixture", 20_000);
+              let settled_at = now + 17;
+              let mut store = Store::open(&path).unwrap();
+              assert!(store.note_harness_installed(h, Some(v), now).unwrap());
+              assert!(store.claim_harness_check(h, v, p, now + 1).unwrap());
+              let (result, commit) = crate::observe_commit(|| store.record_harness_check_failure(
+                  h, v, p, HarnessCheckFailure {
+                      step: "launch",
+                      message: "provider_held",
+                      key: None,
+                      quota: true,
+                      preflight: true,
+                      auth_pending: false,
+                  }, settled_at,
+              ));
+              result.unwrap();
+              assert!(commit.is_some());
+              drop(store);
+              let mut store = Store::open(&path).unwrap();
+              let fact = store.get_harness_check(h).unwrap().unwrap();
+              assert_eq!(fact.not_checked_reason.as_deref(), Some("quota"));
+              assert_eq!(fact.checked_at, settled_at);
+              assert_eq!(fact.updated_at, settled_at);
+              let (attempts, retry_at): (i64, i64) = store.connection.query_row(
+                  "SELECT attempts,retry_at FROM harness_check_attempts WHERE harness=?1 AND version_key=?2",
+                  params![h, core::normalize_harness_version(h,v)],
+                  |r| Ok((r.get(0)?, r.get(1)?)),
+              ).unwrap();
+              assert_eq!(attempts, 0);
+              assert_eq!(retry_at, settled_at + HARNESS_CHECK_QUOTA_RETRY_SECS * 1000);
+              assert!(!store.due_harness_checks(retry_at - 1, usize::MAX).unwrap().iter().any(|(a,b)| a==h && b==v));
+              assert!(!store.claim_harness_check(h, v, p, retry_at - 1).unwrap());
+              assert!(store.due_harness_checks(retry_at, usize::MAX).unwrap().iter().any(|(a,b)| a==h && b==v));
+              assert!(store.claim_harness_check(h, v, p, retry_at).unwrap());
+              assert!(!store.claim_harness_check(h, v, p, retry_at).unwrap());
+              println!("QUOTA_CONTROL commit=true persisted_attempts={attempts} retry_delta_ms={} claim_before=false claim_at=true duplicate=false", retry_at-settled_at);
+              drop(store);
+              std::fs::remove_dir_all(&root).unwrap();
+          }
+          RUST
+          cargo test --locked -p eliot-store scratch_harness_quota_survives_reopen_without_spending_an_attempt -- --nocapture
