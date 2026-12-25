@@ -1,0 +1,28 @@
+name: Verify Task dispatch with committed Account release
+on:
+  push:
+    branches: [verify/2491-pinned-account]
+permissions:
+  contents: read
+jobs:
+  ordering:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Prepare exact source and test-only isolation
+        shell: bash
+        run: |
+          git show HEAD:.github/verify-2491/dispatch-order.patch > "$RUNNER_TEMP/dispatch-order.patch"
+          git show HEAD:.github/verify-2491/pinned-fixture.sh > "$RUNNER_TEMP/pinned-fixture.sh"
+          git checkout --detach b442ad8fd79cd5850faa14d6c822add9ce63b2c7
+          test "$(git rev-parse HEAD HEAD^{tree} | paste -sd ' ')" = "b442ad8fd79cd5850faa14d6c822add9ce63b2c7 a230aacdf7c1a024590e7c06f3200944a05137e6"
+          git show -s --format='%H %T'
+          git apply --check "$RUNNER_TEMP/dispatch-order.patch"
+          git apply "$RUNNER_TEMP/dispatch-order.patch"
+          bash "$RUNNER_TEMP/pinned-fixture.sh"
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Read exact Account release and check A and B
+        run: cargo +1.100.1 test --locked -p eliot-daemon --lib scratch_pinned_committed_account_reconciles_dependent -- --nocapture
