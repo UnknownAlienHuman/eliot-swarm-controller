@@ -114,3 +114,56 @@ fn normalized(globs: &[String]) -> Vec<String> {
         .filter_map(|glob| normalize_claim_glob(glob).ok())
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::task_result_finding;
+    use crate::git_monitor::GitProbe;
+    use std::{fs, path::Path, process::Command};
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git").current_dir(root).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit(root: &Path, message: &str) -> String {
+        git(root, &["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", message]);
+        git(root, &["rev-parse", "HEAD"])
+    }
+
+    #[tokio::test]
+    async fn force_added_task_card_is_outside_scope() {
+        let root = std::env::temp_dir().join(format!("swarm-card-scope-{}", ulid::Ulid::generate()));
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        git(&root, &["init", "--template="]);
+        git(&root, &["config", "user.name", "Swarm Test"]);
+        git(&root, &["config", "user.email", "swarm-test@example.invalid"]);
+        let base = commit(&root, "base");
+
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(root.join(".git/info/exclude"), b"/.swarm/task.md\n").unwrap();
+        fs::create_dir(root.join(".swarm")).unwrap();
+        fs::write(root.join(".swarm/task.md"), b"card\n").unwrap();
+        fs::write(root.join(".swarm/neighbor"), b"product\n").unwrap();
+        git(&root, &["check-ignore", "--", ".swarm/task.md"]);
+        git(&root, &["add", "-f", "--", ".swarm/neighbor"]);
+        let sibling = commit(&root, "neighbor");
+
+        let probe = GitProbe::new().unwrap();
+        let paths = probe.scope_committed(&root, &base, &sibling).await.unwrap();
+        assert_eq!(paths, [".swarm/neighbor"]);
+        assert!(task_result_finding(&paths, &[], None, None).is_none());
+
+        git(&root, &["add", "-f", "--", ".swarm/task.md"]);
+        let head = commit(&root, "card");
+        let mut paths = probe.scope_committed(&root, &base, &head).await.unwrap();
+        paths.sort_unstable();
+        assert_eq!(paths, [".swarm/neighbor", ".swarm/task.md"]);
+        let finding = task_result_finding(&paths, &[], None, None).unwrap();
+        assert!(finding.contains("\n- .swarm/task.md"));
+        assert!(!finding.contains(".swarm/neighbor"));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
