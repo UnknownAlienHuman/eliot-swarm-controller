@@ -120,12 +120,14 @@ impl Router {
             ) {
                 continue;
             }
-            let settled = applied.and_then(|response| {
-                response
-                    .items
-                    .iter()
-                    .find(|outcome| outcome.artifact_id == item.artifact.id)
-            });
+            let settled = applied
+                .filter(|_| item.verdict == "safe")
+                .and_then(|response| {
+                    response
+                        .items
+                        .iter()
+                        .find(|outcome| outcome.artifact_id == item.artifact.id)
+                });
             if item.verdict == "safe" {
                 sweep.planned += 1;
             }
@@ -196,8 +198,7 @@ impl Router {
             }
             // Apply receipts also include unselected items and planning failures.
             let Some(effect) = settled.filter(|effect| {
-                item.verdict == "safe"
-                    && matches!(effect.outcome.as_str(), "removed" | "failed")
+                matches!(effect.outcome.as_str(), "removed" | "failed")
                     && effect.reason.as_deref() != Some("already_absent")
             }) else {
                 continue;
