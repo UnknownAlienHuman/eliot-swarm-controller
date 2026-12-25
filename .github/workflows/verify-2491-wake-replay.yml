@@ -1,0 +1,25 @@
+name: Verify replay and Bus overflow during Task dependency read
+on:
+  push:
+    branches: [verify/2491-wake-replay]
+permissions:
+  contents: read
+jobs:
+  controller:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Pin exact draft and install test-only fixture
+        run: |
+          git show HEAD:.github/verify-2491/replay-fixture.sh > "$RUNNER_TEMP/replay-fixture.sh"
+          git checkout --detach e09efcaeffd484e968a734de86247b77e0fa03b9
+          test "$(git rev-parse HEAD HEAD^{tree} | paste -sd ' ')" = "e09efcaeffd484e968a734de86247b77e0fa03b9 55b79c21f13e756cea7a38b3f1d9a34a3a261c98"
+          test "$(git hash-object crates/eliot-daemon/src/router/command/task_execution/controller.rs)" = fd1c58d991b45aac4bd2ff32e239e7cf3079fc0a
+          git show -s --format='%H %T'
+          bash "$RUNNER_TEMP/replay-fixture.sh"
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Assert late release replay and overflow rebuild
+        run: cargo +1.100.1 test --locked -p eliot-daemon --lib scratch_replays_or_rebuilds_second_committed_account_wake -- --nocapture
