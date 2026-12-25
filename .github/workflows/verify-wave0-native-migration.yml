@@ -1,0 +1,32 @@
+name: Verify native Linux Store migration 233 to 234
+on:
+  push:
+    branches: [verify/wave0-native-migration-233-to-234]
+permissions:
+  contents: read
+jobs:
+  native-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0dc4111928886d3b6555d630a5f7214b6981211f
+          path: product
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 227931dce9a35f09d7248c8c0b0b5e218268b480
+          path: previous
+      - name: Check native SQLite client
+        run: sqlite3 --version
+      - name: Build exact previous release
+        working-directory: previous
+        run: cargo +1.100.1 build --release --locked -p eliot --bin swarm
+      - name: Add only the untracked test harness
+        run: install -D crates/eliot/tests/native_migration_233_to_234.rs product/crates/eliot/tests/native_migration_233_to_234.rs
+      - name: Exercise native public CLI on a runner-local Store
+        working-directory: product
+        env:
+          SWARM_PREVIOUS_EXE: ${{ github.workspace }}/previous/target/release/swarm
+        run: cargo +1.100.1 test --release --locked -p eliot --test native_migration_233_to_234 -- --nocapture
