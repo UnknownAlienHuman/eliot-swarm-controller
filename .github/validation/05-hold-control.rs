@@ -53,7 +53,7 @@ mod recovery_no_work_control {
                 VALUES (?1,?1,?2,?3)", params![route.id,
                 serde_json::to_string(&q.binding.target).unwrap(), serde_json::to_string(&q).unwrap()]).unwrap();
         }
-        let reader = Store::open_read_only(&path).unwrap();
+        let mut reader = Store::open_read_only(&path).unwrap();
         let cost = Arc::new(AtomicUsize::new(0));
         let hook = Arc::clone(&cost);
         reader.connection.progress_handler(1, Some(move || {
