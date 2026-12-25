@@ -1,0 +1,73 @@
+name: Native Git Task card visibility control
+on:
+  push:
+    branches: [verify/native-git-task-card-8ca7223c]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8ca7223c2e4e683dc7ca89e8ab5411a9ff6c18ba
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Native Git and exact production Task card functions
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show -s --format='%H %T'
+          test "$(git rev-parse HEAD)" = "8ca7223c2e4e683dc7ca89e8ab5411a9ff6c18ba"
+          git --version
+          cat >> crates/eliot-daemon/src/workspaces/task.rs <<'RUST'
+          #[cfg(test)]
+          #[test]
+          fn scratch_native_linked_worktree_task_card_visibility() {
+              let root = std::env::temp_dir().join(format!("swarm-native-card-{}", ulid::Ulid::generate()));
+              std::fs::create_dir(&root).unwrap();
+              let repo = root.join("repo");
+              let worker = root.join("worker");
+              std::fs::create_dir(&repo).unwrap();
+              let cfg = root.join("empty-git-config");
+              std::fs::write(&cfg, b"").unwrap();
+              let git = |dir: &std::path::Path, args: &[&str]| {
+                  let out = std::process::Command::new("git")
+                      .args(args)
+                      .current_dir(dir)
+                      .env("GIT_CONFIG_NOSYSTEM", "1")
+                      .env("GIT_CONFIG_GLOBAL", &cfg)
+                      .output().unwrap();
+                  assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+                  String::from_utf8(out.stdout).unwrap()
+              };
+              git(&repo, &["init", "--template="]);
+              git(&repo, &["-c", "user.name=Swarm Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "fixture"]);
+              git(&repo, &["worktree", "add", "--detach", worker.to_str().unwrap(), "HEAD"]);
+              let common = std::fs::canonicalize(repo.join(".git")).unwrap();
+              std::fs::create_dir_all(common.join("info")).unwrap();
+              let original = b"# owner rule\r\n/private.tmp";
+              std::fs::write(common.join("info/exclude"), original).unwrap();
+              copy_task_definition(&worker, b"# generated card\n").unwrap();
+              let before = git(&worker, &["status", "--porcelain=v1", "--untracked-files=all"]);
+              assert!(before.lines().any(|line| line == "?? .swarm/task.md"));
+              exclude_task_card(&common).unwrap();
+              let clean = git(&worker, &["status", "--porcelain=v1", "--untracked-files=all"]);
+              assert!(clean.is_empty(), "{clean}");
+              std::fs::write(worker.join(".swarm/owner.md"), b"owner rules").unwrap();
+              std::fs::write(worker.join("private.tmp"), b"excluded by owner").unwrap();
+              std::fs::write(worker.join("scratch.txt"), b"visible").unwrap();
+              let after = git(&worker, &["status", "--porcelain=v1", "--untracked-files=all"]);
+              assert_eq!(after.lines().collect::<Vec<_>>(), ["?? .swarm/owner.md", "?? scratch.txt"]);
+              assert_eq!(std::fs::read(common.join("info/exclude")).unwrap(), b"# owner rule\r\n/private.tmp\n/.swarm/task.md\n");
+              assert_eq!(std::fs::read(worker.join(".swarm/task.md")).unwrap(), b"# generated card\n");
+              println!("TASK_CARD_NATIVE linked=true visible_before=true clean_after=true sibling_visible=true owner_exclude_retained=true");
+              std::fs::remove_dir_all(&root).unwrap();
+          }
+          RUST
+          cargo test --locked -p eliot-daemon --lib scratch_native_linked_worktree_task_card_visibility -- --nocapture
