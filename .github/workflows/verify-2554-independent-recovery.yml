@@ -1,0 +1,156 @@
+name: Windows independent Task Start recovery witness
+on:
+  push:
+    branches: [verify/2554-independent-recovery-d5639730]
+permissions:
+  contents: read
+jobs:
+  witness:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d563973050faf737eb186d05bd09275c1e63a830
+          persist-credentials: false
+      - shell: bash
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          test "$(git rev-parse HEAD)" = "d563973050faf737eb186d05bd09275c1e63a830"
+          git show -s --format='%H %T'
+          cat >> crates/eliot-store/src/lib.rs <<'RUST'
+          
+          
+          #[cfg(feature = "provider-clock-test-fixture")]
+          impl Store {
+              pub fn scratch_seed_sending_start(&mut self, scope: &eliot_core::CommandScope, at: i64) {
+                  use rusqlite::params;
+                  let namespace = self.custody_namespace().unwrap();
+                  assert!(!namespace.trim().is_empty());
+                  let route = eliot_core::AcceptedRouteBinding {
+                      route_id: "fixture-route".into(), routes_rev: 1,
+                      harness: eliot_core::api::SUPPORTED_HARNESSES[0].into(),
+                      verified_version: "1".into(), model: "fixture".into(),
+                      account_id: "fixture-account".into(), process_profile_id: "fixture-route".into(),
+                      process_profile_rev: "fixture".into(),
+                  };
+                  let tx = self.connection.transaction().unwrap();
+                  tx.execute(
+                      "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+                           project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                           counters,created_at,updated_at,current_attempt_id)
+                       VALUES (?1,1,1,'claimed','fixture','[]','report','direct',0,'[]',
+                           'fixture-project',?1,1,0,0,'{}',?3,?3,?2)",
+                      params![scope.task,scope.attempt_id,at],
+                  ).unwrap();
+                  tx.execute(
+                      "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+                           budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+                       VALUES (?1,1,?2,1,'executor',1,'starting','reserved','unknown',?3,?4,?3,?3)",
+                      params![scope.task,scope.attempt_id,at,serde_json::to_string(&route).unwrap()],
+                  ).unwrap();
+                  tx.execute(
+                      "INSERT OR IGNORE INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,updated_at)
+                       VALUES (?1,1,?2,?3,?4)", params![scope.task,scope.attempt_id,namespace,at],
+                  ).unwrap();
+                  tx.execute(
+                      "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,state,scope_json,created_at,updated_at)
+                       VALUES (?1,?2,1,1,?3,'start','sending',?4,?5,?5)",
+                      params![scope.op_id,scope.task,scope.attempt_id,serde_json::to_string(scope).unwrap(),at],
+                  ).unwrap();
+                  tx.commit().unwrap();
+              }
+          }
+          
+          RUST
+          cat >> crates/eliot-daemon/src/router/command/task_execution.rs <<'RUST'
+          
+          #[cfg(all(test, windows))]
+          #[tokio::test]
+          async fn scratch_corrupt_bound_start_parks_exact_intent() {
+              use crate::rpc_latency::StoreLock;
+              use eliot_core::api::{AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES};
+              use eliot_plugin::peer::journal::{Binding, Journal};
+              use eliot_store::{ProjectionReaders, ProjectRegistrationInput, SettingsRouteUpdate, Store};
+              use std::sync::Arc;
+          
+              crate::register_test_harness_metadata();
+              let id = || ulid::Ulid::generate().to_string();
+              let root = std::env::temp_dir().join(format!("swarm-corrupt-stage-check-{}", id()));
+              std::fs::create_dir(&root).unwrap();
+              let path = root.join("eliot.db");
+              let at = now_ms();
+              let mut db = Store::open(&path).unwrap();
+              db.upsert_project_registration("owner", &ProjectRegistrationInput {
+                 id: "fixture-project".into(), checkout: root.to_string_lossy().into_owned(),
+                 repo_common_dir: root.to_string_lossy().into_owned(), git: None,
+                 profiles: vec![], actions: vec![],
+              }, at).unwrap();
+              let routes = RoutesDefinition {
+                 account: [("fixture-account".into(), AccountDefinition { max_live: 1, reserve: 0 })].into(),
+                 route: vec![RouteDefinition { id: "fixture-route".into(), harness: SUPPORTED_HARNESSES[0].into(),
+                   model: "fixture".into(), family: "fixture".into(), account: "fixture-account".into(),
+                   priority: 0, fallback: vec![], price: serde_json::json!("unknown"),
+                   verified_version: "1".into(), legacy_profile: None }],
+                 ..RoutesDefinition::default()
+              };
+              db.bootstrap_definitions(Some(&eliot_core::api::WorkflowDefinition::default()),
+                  Some(SettingsRouteUpdate { expected_rev: 0, definition: routes }), false, None).unwrap();
+              let scope = CommandScope { task: id(), rev: 1, r#gen: 1, op_id: id(), attempt_id: id() };
+              db.scratch_seed_sending_start(&scope, at);
+              let intent = db.task_runtime_intent(&scope).unwrap().unwrap();
+              assert!(!intent.custody_namespace.is_empty());
+              assert!(intent.process_identity.is_none());
+              assert!(!intent.owner_wait);
+              let scope_b = CommandScope { task: id(), rev: 1, r#gen: 1, op_id: id(), attempt_id: id() };
+              db.scratch_seed_sending_start(&scope_b, at);
+              let intent_b = db.task_runtime_intent(&scope_b).unwrap().unwrap();
+              let peek = ProjectionReaders::new(path.clone());
+              let store = Arc::new(StoreLock::new(db, ProjectionReaders::new(path)));
+              let (router, _workspaces) = Router::new(root.clone(), id(), store, Bus::new(64),
+                  crate::config::MailConfig::default(), &crate::config::DaemonConfig::default(), None).unwrap();
+              assert!(!router.inner.plugin_host.task_runtime_job_exists(&intent).unwrap());
+              let binding = Binding::from(&scope);
+              let journal_path = binding.path(&root.join("plugins")).unwrap();
+              std::fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+              let journal = Journal::open(journal_path.clone(), binding, true).await.unwrap().unwrap();
+              assert!(journal.holds_only_binding().await.unwrap());
+              drop(journal);
+              router.inner.plugin_host.prove_task_start_unsent(&scope).await.unwrap();
+              let mut bytes = std::fs::read(&journal_path).unwrap();
+              *bytes.last_mut().unwrap() ^= 1;
+              std::fs::write(&journal_path, &bytes).unwrap();
+              let error = router.inner.plugin_host.prove_task_start_unsent(&scope).await.unwrap_err();
+              assert_eq!(error.code, ErrorCode::SourceIntegrity);
+              assert!(error.message.contains("checksum"));
+              router.reconcile_edited_task_start(&intent).await.unwrap();
+              let parked = peek.read(|s| s.task_runtime_intent(&scope)).unwrap().unwrap();
+              assert!(parked.owner_wait);
+              assert_eq!(parked.scope, scope);
+              assert_eq!(parked.dispatch_state, intent.dispatch_state);
+              assert!(parked.process_identity.is_none());
+              let dispatch = peek.read(|s| s.task_runtime_dispatch(&scope.task, now_ms()+120_000, |_| true)).unwrap();
+              assert!(dispatch.is_none(), "parked Start must not become dispatchable later");
+              assert!(!router.inner.plugin_host.task_runtime_job_exists(&intent_b).unwrap());
+              let binding_b = Binding::from(&scope_b);
+              let journal_path_b = binding_b.path(&root.join("plugins")).unwrap();
+              assert_ne!(journal_path_b, journal_path);
+              std::fs::create_dir_all(journal_path_b.parent().unwrap()).unwrap();
+              let journal_b = Journal::open(journal_path_b, binding_b, true).await.unwrap().unwrap();
+              assert!(journal_b.holds_only_binding().await.unwrap());
+              drop(journal_b);
+              router.reconcile_edited_task_start(&intent_b).await.unwrap();
+              let settled_b = peek.read(|s| s.task_runtime_intent(&scope_b)).unwrap().unwrap();
+              assert_eq!(settled_b.scope, scope_b);
+              assert_eq!(settled_b.dispatch_state, eliot_store::TaskDispatchState::Refused);
+              assert_eq!(settled_b.attempt.native_work, NativeWorkEvidence::ConfirmedAbsent);
+              let still_parked = peek.read(|s| s.task_runtime_intent(&scope)).unwrap().unwrap();
+              assert!(still_parked.owner_wait);
+              assert_eq!(still_parked.scope, parked.scope);
+              assert_eq!(still_parked.dispatch_state, parked.dispatch_state);
+              assert!(peek.read(|s| s.task_runtime_dispatch(&scope.task, now_ms()+120_000, |_| true)).unwrap().is_none());
+              eprintln!("INDEPENDENT_START_RECOVERY a=parked b=refused_no_native_work");
+              eprintln!("CORRUPT_START_WITNESS real_job_absent=true bound_reader_checksum=true owner_wait=true dispatch_after_deadline=false");
+          }
+          
+          RUST
+          cargo +1.100.1 test --locked --features eliot-store/provider-clock-test-fixture -p eliot-daemon --lib scratch_corrupt_bound_start_parks_exact_intent -- --nocapture
