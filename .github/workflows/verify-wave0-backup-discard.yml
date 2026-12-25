@@ -1,0 +1,17 @@
+name: Verify exact Wave 0.9 backup discard
+on:
+  push:
+    branches: [verify/wave0-backup-discard-8ca7223c]
+permissions:
+  contents: read
+jobs:
+  witness:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Exact production backup discard on real private files
+        run: cargo test --locked -p eliot-daemon --lib update_backup::backup_config_tests

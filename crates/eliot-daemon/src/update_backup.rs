@@ -3275,6 +3275,62 @@ mod backup_config_tests {
     }
 
     #[test]
+    fn explicit_update_cleanup_waits_for_matching_runtime_restore() {
+        let id = ulid::Ulid::generate().to_string();
+        let other = ulid::Ulid::generate().to_string();
+        let data = DataDir::open(&std::env::temp_dir().join(format!("swarm-cleanup-{id}"))).unwrap();
+        let root = data.path();
+        let leaves = |id: &str| {
+            let store = update_backup_path(root, id).unwrap();
+            let mut paths: Vec<_> = ["-wal", "-shm", "-journal", ""]
+                .into_iter()
+                .map(|suffix| {
+                    let mut path = store.as_os_str().to_owned();
+                    path.push(suffix);
+                    PathBuf::from(path)
+                })
+                .collect();
+            paths.extend([root.join(backup_manifest_name(id)), root.join(config_backup_name(id))]);
+            paths
+        };
+        let target = leaves(&id);
+        let neighbor = leaves(&other);
+        let store = Store::open(&root.join("eliot.db")).unwrap();
+        create(root, &id, &store).unwrap();
+        create(root, &other, &store).unwrap();
+        drop(store);
+        verify_update_backup(root, &id).unwrap();
+        verify_update_backup(root, &other).unwrap();
+        for path in &target[..3] {
+            create_new_private_file(path).unwrap().write_all(b"test sidecar").unwrap();
+        }
+        let tracked: Vec<_> = target
+            .iter()
+            .chain(&neighbor[3..])
+            .map(|path| (path, fs::read(path).unwrap()))
+            .collect();
+        replace_file_atomically(root, RUNTIME_RESTORE, id.as_bytes(), true).unwrap();
+        let blocked = discard_update_backup(root, &id).unwrap_err();
+        assert_eq!(blocked.code, ErrorCode::SourceIntegrity);
+        assert!(blocked.message.contains("backup cleanup cannot overtake"));
+        for (path, bytes) in &tracked {
+            assert_eq!(&fs::read(path).unwrap(), bytes);
+        }
+        replace_file_atomically(root, RUNTIME_RESTORE, other.as_bytes(), true).unwrap();
+        discard_update_backup(root, &id).unwrap();
+        discard_update_backup(root, &id).unwrap();
+        for path in &target {
+            assert_eq!(fs::symlink_metadata(path).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        }
+        for (path, bytes) in &tracked[target.len()..] {
+            assert_eq!(&fs::read(path).unwrap(), bytes);
+        }
+        verify_update_backup(root, &other).unwrap();
+        assert_eq!(fs::read(root.join(RUNTIME_RESTORE)).unwrap(), other.as_bytes());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn archive_update_evidence_replays_partial_and_rejects_conflicting_manifests() {
         let id = ulid::Ulid::generate().to_string();
         let root = std::env::temp_dir().join(format!("swarm-evidence-{id}"));
