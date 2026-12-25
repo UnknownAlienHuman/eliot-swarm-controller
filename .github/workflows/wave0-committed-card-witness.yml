@@ -1,0 +1,25 @@
+name: Wave 0.8 committed Task card witness
+on:
+  push:
+    branches: [ci/0-8-committed-task-card]
+    paths: [.github/workflows/wave0-committed-card-witness.yml]
+permissions:
+  contents: read
+jobs:
+  witness:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          cargo test --locked -p eliot-daemon --lib router::task_scope::tests::force_added_task_card_is_outside_scope -- --exact 2>&1 | tee witness.log
+          grep -F '1 passed; 0 failed' witness.log
