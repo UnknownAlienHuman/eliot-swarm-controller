@@ -1,0 +1,26 @@
+name: Verify automatic cleanup receipt parity
+on:
+  push:
+    branches: [verify/wave0-cleanup-receipt-parity]
+permissions:
+  contents: read
+jobs:
+  parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        revision: [a38c15ffa539e8d1d521cf3d75ec9f7d8d16187d, 3ab28d8bc8d626f7556540d91a9022ca5f695382]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.revision }}
+          path: product
+      - name: Insert the same temporary Rust control in both revisions
+        shell: bash
+        run: cat .github/fixtures/automatic_cleanup_receipt_parity.rs >> product/crates/eliot-daemon/src/router/cleanup/automatic.rs
+      - name: Run daemon suite including mixed-page receipt parity
+        working-directory: product
+        run: cargo +1.100.1 test --locked -p eliot-daemon --lib -- --nocapture
