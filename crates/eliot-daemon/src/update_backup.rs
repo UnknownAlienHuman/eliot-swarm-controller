@@ -3276,6 +3276,7 @@ mod backup_config_tests {
 
     #[test]
     fn explicit_update_cleanup_waits_for_matching_runtime_restore() {
+        crate::register_test_harness_metadata();
         let id = ulid::Ulid::generate().to_string();
         let other = ulid::Ulid::generate().to_string();
         let data = DataDir::open(&std::env::temp_dir().join(format!("swarm-cleanup-{id}"))).unwrap();
