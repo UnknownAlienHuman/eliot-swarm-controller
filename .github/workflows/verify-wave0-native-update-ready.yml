@@ -1,0 +1,21 @@
+name: Verify native Linux update ready
+on:
+  push:
+    branches: [verify/wave0-native-update-ready-8ca7223c]
+permissions:
+  contents: read
+jobs:
+  native-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 42
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8ca7223c2e4e683dc7ca89e8ab5411a9ff6c18ba
+          path: product
+      - name: Add only the untracked test harness
+        run: install -D crates/eliot/tests/native_update_ready.rs product/crates/eliot/tests/native_update_ready.rs
+      - name: Exercise native public CLI on a runner-local Store
+        working-directory: product
+        run: cargo +1.100.1 test --release --locked -p eliot --test native_update_ready -- --nocapture
