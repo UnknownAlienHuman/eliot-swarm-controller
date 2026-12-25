@@ -65,6 +65,20 @@ mod recovery_no_work_control {
             assert!(reader.provider_hold_recovery(now).unwrap().is_none());
             println!("HOLD_RECOVERY_WORK now={now} routes={} callbacks={}", routes.len(), cost.load(Ordering::Relaxed));
         }
+        // Keep current routes fixed and add settled results for old routes
+        // without a matching Hold. The retired route lookup still does work.
+        for i in 0..2048 {
+            let mut historical = routes[0].clone();
+            historical.id = format!("old-{i}");
+            let q = qualification(&historical, i);
+            seed.execute("INSERT INTO route_qualifications(request_id,route_id,target,result)
+                VALUES (?1,?1,?2,?3)", params![historical.id,
+                serde_json::to_string(&q.binding.target).unwrap(), serde_json::to_string(&q).unwrap()]).unwrap();
+        }
+        cost.store(0, Ordering::Relaxed);
+        assert!(reader.provider_hold_recovery(103).unwrap().is_none());
+        println!("HOLD_RECOVERY_WORK now=103 routes={} history=2048 callbacks={}", routes.len(), cost.load(Ordering::Relaxed));
+
         // Keep exact probe-target classification observable for an otherwise
         // orphaned due Hold. Qualified route skips the owner notice.
         seed.execute("UPDATE provider_holds SET retry_after=NULL, next_probe_at=100 WHERE scope=?1", [&scope]).unwrap();
@@ -75,6 +89,26 @@ mod recovery_no_work_control {
         assert!(events.iter().any(|e| e.kind == "provider.hold_recovery_needs_owner"
             && e.data["reason"] == "probe_target_unavailable" && e.data["scope"] == scope));
         assert!(reader.provider_hold_recovery(101).unwrap().is_none());
+        let mut retired_route = routes[0].clone();
+        retired_route.id = "old-0".into();
+        let historical = qualification(&retired_route, 0);
+        let retired_scope = historical.binding.accepted_route(1).unwrap().scope().unwrap();
+        seed.execute("INSERT INTO provider_holds
+            (scope,kind,retry_after,next_probe_at,state,updated_at,held_since,source,task_only)
+            VALUES (?1,'rate_limit',10000,10000,'held',10,10,NULL,1)", [&retired_scope]).unwrap();
+        seed.execute("INSERT INTO provider_holds
+            (scope,kind,state,updated_at,held_since,probe_profile,task_only)
+            VALUES ('account-id:fixture-account','outage','held',10,10,'fixture-0',0)", []).unwrap();
+        cost.store(0, Ordering::Relaxed);
+        let plan = reader.provider_hold_recovery(104).unwrap().expect("retired and restorable work");
+        println!("HOLD_RECOVERY_WORK now=104 routes={} history=2048 work=positive callbacks={}", routes.len(), cost.load(Ordering::Relaxed));
+        let events = writer.prepare_provider_hold_recovery(&plan, 104).unwrap();
+        assert!(events.iter().any(|e| e.kind == "provider.hold_cleared"
+            && e.data["reason"] == "route_retired" && e.data["scope"] == retired_scope));
+        assert!(events.iter().any(|e| e.kind == "provider.hold_probe_scheduled"
+            && e.data["reason"] == "retained_outage" && e.data["scope"] == "account-id:fixture-account"));
+        assert!(reader.provider_hold_recovery(105).unwrap().is_none());
+        println!("HOLD_RECOVERY_CONTROLS qualified=none unqualified=noticed retired=cleared outage=scheduled");
         drop(seed);
         drop(reader);
         drop(writer);
