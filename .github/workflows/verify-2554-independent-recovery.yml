@@ -39,7 +39,7 @@ jobs:
                            project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
                            counters,created_at,updated_at,current_attempt_id)
                        VALUES (?1,1,1,'claimed','fixture','[]','report','direct',0,'[]',
-                           'fixture-project',?1,1,0,0,'{}',?3,?3,?2)",
+                           'fixture-project',?1,1,0,0,'{"launch_failures":0,"false_done":0}',?3,?3,?2)",
                       params![scope.task,scope.attempt_id,at],
                   ).unwrap();
                   tx.execute(
