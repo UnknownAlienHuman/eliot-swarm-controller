@@ -518,6 +518,52 @@ mod store_regression_tests {
                 }
             }
         }
+        // The same parked start now has an unresolved Stop with a stale retry.
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute("UPDATE tasks SET status='cancelled' WHERE id=?1", [&parked])
+                .unwrap();
+            db.execute(
+                "UPDATE task_attempts SET status='stopping' WHERE attempt_id=?1",
+                [&parked_attempt],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,reason,
+                     state,scope_json,created_at,updated_at)
+                 SELECT ?1,?2,rev,gen,?3,kind,reason,state,
+                     json_set(scope_json,'$.op_id',?1,'$.task',?2,'$.attempt_id',?3),created_at,updated_at
+                 FROM task_runtime_intents WHERE op_id=?4",
+                params![id(), parked, parked_attempt, stop_op],
+            )
+            .unwrap();
+        }
+        let result = store
+            .owner_projection_from_snapshot(
+                due + 1,
+                &Default::default(),
+                Some(OwnerInboxPage {
+                    after: None,
+                    aged_only: false,
+                    limit: 20,
+                }),
+            )
+            .unwrap();
+        let substituted = result
+            .items
+            .iter()
+            .find(|item| item.subject == format!("task:{parked}"))
+            .unwrap();
+        assert_eq!(substituted.wait.as_ref(), Some(custody_wait));
+        assert_eq!(substituted.detail, None);
+        assert!(
+            !result
+                .items
+                .iter()
+                .any(|item| item.subject == custody.subject)
+        );
+        let wait = store.task_current_wait(&parked, due + 1).unwrap();
+        assert_eq!(wait.as_ref(), Some(custody_wait));
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

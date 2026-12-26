@@ -3171,6 +3171,43 @@ fn project_task_owner_wait(
     let kind = row.intent_kind.as_ref().and_then(task_wait_label);
     let state = row.dispatch_state.as_ref().and_then(task_wait_label);
     let outcome_unknown = state.as_deref() == Some("unknown") || row.cloud_orphan.is_some();
+    // A parked Start suspends its whole Attempt, including the Stop's timer.
+    // The current Stop already owns the single visible Task item.
+    let mut detail = row.detail;
+    let parked: Option<(OwnerWait, i64)> = if kind.as_deref() == Some("stop")
+        && state.as_deref() == Some("unknown")
+        && row.status == TaskStatus::Cancelled
+        && row.cloud_orphan.is_none()
+        && row.state_wait.is_none()
+        && let (Some(attempt), Some(generation)) = (row.attempt_id.as_deref(), row.r#gen)
+    {
+        let saved: Option<(Option<String>, Option<i64>)> = db
+            .query_row(
+                "SELECT json_extract(t.counters,'$.waits.task-custody:' || ?2 || '.value'),
+                        json_extract(t.counters,'$.waits.task-custody:' || ?2 || '.since')
+                 FROM tasks t WHERE t.id=?1 AND t.current_attempt_id=?2 AND t.gen=?3 AND EXISTS (
+                   SELECT 1 FROM task_runtime_intents s
+                   WHERE s.task_id=?1 AND s.gen=?3 AND s.attempt_id=?2
+                     AND s.kind='start' AND s.state IN ('sending','unknown')
+                     AND CASE WHEN json_valid(s.reason)
+                       THEN json_extract(s.reason,'$.wait.owner_wait') IS 1 ELSE 0 END)",
+                params![row.task_id, attempt, generation],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        saved
+            .and_then(|(raw, since)| raw.zip(since))
+            .map(|(raw, since)| super::tasks::decode::<OwnerWait>(&raw).map(|wait| (wait, since)))
+            .transpose()?
+            .filter(|(wait, _)| {
+                wait.reason == "task_custody_unproven"
+                    && wait.next_at_ms.is_none()
+                    && wait.owner_action.is_none()
+            })
+    } else {
+        None
+    };
     let (mut wait, delivery, since) = if let Some(raw) = &row.cloud_orphan {
         (
             super::tasks::decode(raw)?,
@@ -3228,6 +3265,9 @@ fn project_task_owner_wait(
             None
         };
         (wait, delivery, current.since_ms)
+    } else if let Some((wait, since)) = parked {
+        detail = None;
+        (wait, None, since)
     } else if let Some(kind) = kind.as_deref() {
         let blocked = if outcome_unknown {
             "unknown"
@@ -3335,7 +3375,6 @@ fn project_task_owner_wait(
         inspect_args["section"] = json!("detail");
     }
     choices.push(action("inspect", "task.get", inspect_args));
-    let mut detail = row.detail;
     let mut executor_gate_id = None;
     let mut executor_can_approve = false;
     let mut executor_route_unavailable = false;
