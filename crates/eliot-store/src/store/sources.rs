@@ -396,9 +396,19 @@ impl Store {
     /// Native model facts and validated file-change causes count at their original timestamps.
     /// Ownership was verified on commit; later handoff cannot erase those facts.
     pub fn last_model_progress(&self, agent: &str, generation: i64) -> Result<Option<i64>> {
+        let (latest, _) = self.model_progress_times(agent, generation)?;
+        Ok(latest)
+    }
+
+    /// Latest overall and native-only progress. Git activity is not manager activity.
+    pub fn model_progress_times(
+        &self,
+        agent: &str,
+        generation: i64,
+    ) -> Result<(Option<i64>, Option<i64>)> {
         let agent_num = parse_agent_id(agent)?;
         if load_agent_record(&self.connection, agent_num)?.is_none() {
-            return Ok(None);
+            return Ok((None, None));
         }
         let native = native_children::native_progress(&self.connection, agent_num, generation)?;
         let git: Option<i64> = self
@@ -408,12 +418,48 @@ impl Store {
             .query_row(params![agent_num, generation], |row| row.get(0))
             .optional()
             .map_err(sql_error!())?;
-        Ok(native.into_iter().chain(git).max())
+        Ok((native.max(git), native))
     }
 }
 
 const GIT_PROGRESS_SQL: &str = "SELECT ts FROM events WHERE agent = ?1 AND generation = ?2
     AND source = 'git' AND kind = 'file.changed' ORDER BY ts DESC LIMIT 1";
+
+#[cfg(test)]
+#[test]
+fn git_advances_model_progress_but_not_native_progress() {
+    crate::store_regression_tests::register_test_harness_metadata();
+    let path = std::env::temp_dir().join(format!("swarm-progress-{}.db", ulid::Ulid::generate()));
+    let store = Store::open(&path).unwrap();
+    store
+        .connection
+        .execute_batch(
+            "INSERT INTO agents(id,generation,project,harness,profile,profile_snapshot,
+                 native_scope,native_ref,state,origin,observe_only,token,parent,root,depth,
+                 control,created_at,updated_at,chat,project_scope)
+             VALUES (1,2,'fixture','fixture','fixture','{}','fixture','fixture',
+                 'idle','native',0,NULL,NULL,NULL,0,'self',1,40,0,'fixture');
+             INSERT INTO events(ts,kind,agent,generation,source,native_id,data) VALUES
+                 (10,'message.completed',1,1,'stream','message-1','{}'),
+                 (30,'file.changed',1,1,'git',NULL,'{}'),
+                 (40,'file.changed',1,2,'git',NULL,'{}');",
+        )
+        .unwrap();
+    crate::ProjectionReaders::new(path.clone())
+        .read(|snapshot| {
+            assert_eq!(
+                snapshot.model_progress_times("a1", 1)?,
+                (Some(30), Some(10))
+            );
+            assert_eq!(snapshot.last_model_progress("a1", 1)?, Some(30));
+            assert_eq!(snapshot.model_progress_times("a1", 2)?, (Some(40), None));
+            assert_eq!(snapshot.model_progress_times("a2", 1)?, (None, None));
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_file(path).unwrap();
+}
 
 impl Store {
     pub fn ensure_git_source(
