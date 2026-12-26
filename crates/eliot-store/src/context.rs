@@ -205,12 +205,11 @@ impl Store {
     /// Check the same indexed predicate as expiry, without admitting a writer.
     pub fn has_due_next_input_contexts(&self, now: i64) -> Result<bool> {
         self.ensure_committed_reads()?;
-        Ok(self
-            .connection
+        self.connection
             .prepare_cached(DUE_NEXT_INPUT_CONTEXTS)
             .map_err(sql_error!())?
             .exists(params![now, 1])
-            .map_err(sql_error!())?)
+            .map_err(sql_error!())
     }
 
     /// Expire a bounded slice of unclaimed next-input items without a SEND.

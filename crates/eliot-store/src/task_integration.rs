@@ -1506,10 +1506,7 @@ fn retain_cleanup_admission_tx(tx: &Connection, values: impl rusqlite::Params) -
 
 /// The ledger owns scheduling and process custody. The publication owner
 /// authenticates the exact receipt and rechecks workflow authority at send.
-fn publication_removal_on(
-    conn: &Connection,
-    row: &GitResource,
-) -> Result<PublicationRemovalRead> {
+fn publication_removal_on(conn: &Connection, row: &GitResource) -> Result<PublicationRemovalRead> {
     let task = row
         .task
         .as_deref()
@@ -1576,7 +1573,11 @@ fn publication_removal_on(
         ),
         _ => return Err(stale("Publication mode changed")),
     };
-    Ok(PublicationRemovalRead::Ready(scope, transport, github))
+    Ok(PublicationRemovalRead::Ready(
+        scope,
+        Box::new(transport),
+        github,
+    ))
 }
 
 fn missing_cleanup_registration_on(
@@ -1610,14 +1611,20 @@ pub fn can_park_missing_cleanup_registration(row: &GitResource) -> bool {
 /// Committed publication cleanup evidence before starting Git. The missing
 /// registration case carries the exact Task project key, not a repository path.
 pub enum PublicationRemovalRead {
-    Ready(CommandScope, FrozenGitFetch, Option<ProjectGitHubCliView>),
-    RegistrationMissing { project: String },
+    Ready(
+        CommandScope,
+        Box<FrozenGitFetch>,
+        Option<ProjectGitHubCliView>,
+    ),
+    RegistrationMissing {
+        project: String,
+    },
 }
 
 impl PublicationRemovalRead {
     fn require_ready(self) -> Result<(CommandScope, FrozenGitFetch, Option<ProjectGitHubCliView>)> {
         match self {
-            Self::Ready(scope, transport, github) => Ok((scope, transport, github)),
+            Self::Ready(scope, transport, github) => Ok((scope, *transport, github)),
             Self::RegistrationMissing { .. } => Err(publication_registration_unavailable()),
         }
     }
