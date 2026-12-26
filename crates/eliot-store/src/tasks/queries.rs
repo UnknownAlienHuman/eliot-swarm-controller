@@ -9,6 +9,8 @@ const TASK_SUMMARY_COLUMNS: &str = "
        ORDER BY p.rev LIMIT 1),
     t.project_id";
 
+pub(crate) const MISSING_REPORT_STOP: &str = "missing-report-stop-";
+
 pub(crate) const PENDING_TASK_DONE: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
     JOIN events e ON json_extract(e.data,'$.task_id')=t.id AND e.seq>t.done_seq

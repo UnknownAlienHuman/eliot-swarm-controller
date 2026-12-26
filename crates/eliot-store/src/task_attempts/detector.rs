@@ -1,7 +1,7 @@
 //! Freezes detector evidence with the native completion and owns its outbox.
 
 use super::{runtime::require_native_key, *};
-use crate::tasks::{PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE};
+use crate::tasks::{MISSING_REPORT_STOP, PENDING_TASK_DONE, TASK_DONE_DISPATCHABLE};
 use eliot_core::{
     TaskBlocker, TaskDetectorAction, TaskDetectorCounters, TaskResultTransition, TaskTurnSnapshot,
 };
@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const MISSING_SUBMISSION_STOP: &str = "missing-submission-stop-";
-const MISSING_REPORT_STOP: &str = "missing-report-stop-";
 const REVIEW_REQUEST: &str = "review-report-";
 const EXECUTOR_REQUEST: &str = "executor-report-";
 const ANALYST_REQUEST: &str = "analyst-report-";
@@ -1849,6 +1848,34 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     let wait = crate::tasks::task_owner_wait_on(&store.connection, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "analysis").unwrap();
     assert_eq!(wait.next_at_ms, None);
     assert!(wait.owner_action.is_some());
+    for (current, analyst, http) in [
+        (true, "analyst-b", 403),
+        (false, "analyst-b", 403),
+        (true, "analyst-a", 403),
+        (true, "analyst-b", 999),
+    ] {
+        let tx = store.connection.transaction().unwrap();
+        let task = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let terminal = json!({
+            "origin":"provider", "outcome":"failure",
+            "provider_restriction":{"kind":"auth", "http_status":http, "code":"private_code"}
+        });
+        tx.execute(
+            "INSERT INTO events(seq,ts,kind,family,source,native_id,task_id,task_rev,task_gen,
+                 attempt_id,runtime_id,current,data)
+             VALUES (204,10,'turn.completed','turn','runtime','second',?1,1,1,?2,?2,?3,?4)",
+            params![task, analyst, current, terminal.to_string()],
+        )
+        .unwrap();
+        let diagnostic = crate::tasks::task_owner_wait_on(&tx, task, "analysis").unwrap();
+        if current && analyst == "analyst-b" && http == 403 {
+            assert!(diagnostic.next_step.contains("auth (HTTP 403)"));
+            assert!(!diagnostic.next_step.contains("private_code"));
+            assert_eq!(diagnostic.owner_action, wait.owner_action);
+        } else {
+            assert_eq!(diagnostic, wait);
+        }
+    }
     let repair = core::api::TaskInfraFixedRequest {
         id: ulid::Ulid::from_parts(12, 1).to_string(), task_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(), expected_rev: 1,
     };
