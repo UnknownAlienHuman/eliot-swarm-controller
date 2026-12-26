@@ -51,6 +51,26 @@ jobs:
             [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_column_int(IntPtr stmt,int index);
             [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_finalize(IntPtr stmt);
             [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_close(IntPtr db);
+            [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)] static extern IntPtr sqlite3_backup_init(IntPtr dest,[MarshalAs(UnmanagedType.LPUTF8Str)] string destName,IntPtr source,[MarshalAs(UnmanagedType.LPUTF8Str)] string sourceName);
+            [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_backup_step(IntPtr backup,int pages);
+            [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_backup_finish(IntPtr backup);
+            public static void Snapshot(string source,string destination) {
+              IntPtr input = IntPtr.Zero, output = IntPtr.Zero;
+              try {
+                int rc = sqlite3_open_v2(source, out input, 1, IntPtr.Zero);
+                if (rc != 0) throw new Exception("read-only source: " + rc);
+                rc = sqlite3_open_v2(destination, out output, 2, IntPtr.Zero);
+                if (rc != 0) throw new Exception("destination: " + rc);
+                var handle = sqlite3_backup_init(output, "main", input, "main");
+                if (handle == IntPtr.Zero) throw new Exception("backup init failed");
+                rc = sqlite3_backup_step(handle, -1);
+                int finish = sqlite3_backup_finish(handle);
+                if (rc != 101 || finish != 0) throw new Exception("backup: " + rc + "/" + finish);
+              } finally {
+                if (output != IntPtr.Zero) sqlite3_close(output);
+                if (input != IntPtr.Zero) sqlite3_close(input);
+              }
+            }
             public static int Scalar(string path,string sql) {
               IntPtr db, stmt = IntPtr.Zero;
               int rc = sqlite3_open_v2(path, out db, 1, IntPtr.Zero);
@@ -87,14 +107,17 @@ jobs:
           $schema = 'SELECT max(version) FROM schema_migrations'
           $constraint = "SELECT count(*) FROM sqlite_schema WHERE name='integration_steps' AND instr(sql,'checkpoint_branch')>0"
           if ([ReadOnlyDb]::Scalar($old,$schema) -ne 233 -or [ReadOnlyDb]::Scalar($old,$constraint) -ne 0) { throw 'Wrong predecessor schema' }
-          if ((Test-Path "$old-wal") -or (Test-Path "$old-shm")) { throw 'Source Store still has WAL sidecars' }
           $original = (Get-FileHash -LiteralPath $old).Hash
-          Copy-Item -LiteralPath $old -Destination $copy
+          $originalWal = if (Test-Path -LiteralPath "$old-wal") { (Get-FileHash -LiteralPath "$old-wal").Hash } else { 'absent' }
+          New-Item -ItemType File $copy | Out-Null
           Set-PrivateFile $copy
-          if ((Get-FileHash -LiteralPath $copy).Hash -ne $original) { throw 'Initial copy mismatched' }
+          [ReadOnlyDb]::Snapshot($old,$copy)
+          if ([ReadOnlyDb]::Scalar($copy,$schema) -ne 233 -or [ReadOnlyDb]::Scalar($copy,$constraint) -ne 0) { throw 'Snapshot is not the old Store' }
           $new = Join-Path $env:RUNNER_TEMP 'candidate-17888326694/swarm.exe'
           & $new --operator-check-store $copy
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ([ReadOnlyDb]::Scalar($copy,$schema) -ne 234 -or [ReadOnlyDb]::Scalar($copy,$constraint) -ne 1) { throw 'Wrong migrated schema' }
           if ((Get-FileHash -LiteralPath $old).Hash -ne $original) { throw 'Original Store changed' }
-          Write-Output 'offline Windows Store 233 -> 234 verified, original SHA unchanged; no daemon or Task'
+          $afterWal = if (Test-Path -LiteralPath "$old-wal") { (Get-FileHash -LiteralPath "$old-wal").Hash } else { 'absent' }
+          if ($afterWal -ne $originalWal) { throw 'Original WAL changed' }
+          Write-Output 'offline Windows Store 233 -> 234 verified, original DB and WAL unchanged; no daemon or Task'
