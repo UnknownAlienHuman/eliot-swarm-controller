@@ -1,0 +1,51 @@
+name: Windows Stage candidate a611648a
+on:
+  push:
+    branches: [ci/windows-stage-package-a611648a]
+    paths: [.github/workflows/stage-package-a611648a.yml]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a611648a24262591cee9182573d985aec446d638
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'a611648a24262591cee9182573d985aec446d638' -or (git status --porcelain --untracked-files=no)) { throw 'Unexpected source' }
+          $tree = git show -s --format=%T
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --release --locked -p eliot --bin swarm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (git status --porcelain --untracked-files=no) { throw 'Tracked source changed' }
+          $dir = Join-Path $env:RUNNER_TEMP 'swarm-a611648a'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          foreach ($file in @('swarm.exe','swarm.pdb')) {
+            $src = Join-Path 'target/release' $file
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf) -or (Get-Item -LiteralPath $src).Length -eq 0) { throw "Missing $file" }
+            Copy-Item -LiteralPath $src -Destination $dir
+          }
+          $v = & (Join-Path $dir 'swarm.exe') --version
+          if ($LASTEXITCODE -ne 0 -or $v -notmatch '\+ga611648a\b' -or $v -match 'dirty') { throw "Wrong version: $v" }
+          $manifest = [ordered]@{
+            purpose = 'Stage candidate only; no acceptance or deployment'
+            source = 'a611648a24262591cee9182573d985aec446d638'
+            tree = $tree
+            rustc = (rustc +1.100.1 --version)
+            version = "$v"
+            exe_sha256 = (Get-FileHash -LiteralPath (Join-Path $dir 'swarm.exe')).Hash
+            pdb_sha256 = (Get-FileHash -LiteralPath (Join-Path $dir 'swarm.pdb')).Hash
+          } | ConvertTo-Json
+          $manifest | Set-Content -LiteralPath (Join-Path $dir 'build.json') -Encoding utf8
+          Write-Output $manifest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: swarm-stage-windows-a611648a
+          path: ${{ runner.temp }}/swarm-a611648a/
+          retention-days: 7
+          if-no-files-found: error
