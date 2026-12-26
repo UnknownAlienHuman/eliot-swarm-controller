@@ -188,8 +188,8 @@ A finished Task's retained PR with no current removal authority can settle from 
 When a registration interval expires, the same readback can settle a retained
 Task branch with no sender. Its published push must match exactly one published
 PR step by candidate, transport and tip. A removed PR artifact alone proves
-neither PR closure nor branch absence. Store rechecks both steps on settlement
-(`task_integration.rs:1640`; `git_cleanup_registration_writer_rechecks_late_matching_commit`).
+neither PR closure nor branch absence. Store rechecks both steps on settlement.
+If the PR receipt changed after observation, the old readback cannot settle the branch.
 
 Clean checkouts use normal Git removal. For covered edits, cleanup moves the
 checkout aside and verifies the staged copy again before forced removal.
