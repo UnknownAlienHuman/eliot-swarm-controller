@@ -362,21 +362,17 @@ impl MusePlugin {
     }
 
     async fn shutdown(&mut self, raw: &Value) -> Result<Value> {
-        if self
-            .binding
-            .as_ref()
-            .is_some_and(|binding| matches!(binding.scope, ExecutionScope::TaskAttempt { .. }))
+        if let Some(binding) = &self.binding
+            && matches!(binding.scope, ExecutionScope::TaskAttempt { .. })
         {
             let scope: eliot_core::CommandScope = decode(raw, "Muse Task Stop scope is invalid")?;
-            let binding = self
-                .binding
-                .as_ref()
-                .expect("Task Runtime has an authenticated binding");
             scope.validate()?;
-            if scope.execution_scope() != binding.scope || Some(scope.rev) != binding.start_rev {
+            // An edit can advance the admitted Stop before the next input.
+            // Keep the Stop's own revision when interrupting this Attempt.
+            if scope.execution_scope() != binding.scope {
                 return Err(Error::new(
                     ErrorCode::ScopeMismatch,
-                    "Muse Task Stop names a different Attempt revision",
+                    "Muse Task Stop names a different Attempt",
                 ));
             }
             return self.stop_task_session(&scope).await;
@@ -450,6 +446,38 @@ impl MusePlugin {
         }
         self.shutdown_paths(false).await
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn task_stop_after_edit_still_requires_the_bound_attempt() {
+    let start = eliot_core::CommandScope {
+        task: "task".into(),
+        r#gen: 1,
+        attempt_id: "attempt".into(),
+        rev: 1,
+        op_id: "start".into(),
+    };
+    let mut plugin = MusePlugin {
+        binding: Some(Binding::from(&start)),
+        ..Default::default()
+    };
+    let mut stop = json!(start);
+    stop["op_id"] = json!("stop");
+    stop["rev"] = json!(2);
+    for (field, other) in [
+        ("task", json!("other")),
+        ("gen", json!(2)),
+        ("attempt_id", json!("other")),
+    ] {
+        let mut wrong = stop.clone();
+        wrong[field] = other;
+        assert_eq!(
+            plugin.shutdown(&wrong).await.unwrap_err().code,
+            ErrorCode::ScopeMismatch
+        );
+    }
+    assert_eq!(plugin.shutdown(&stop).await.unwrap()["state"], "shutdown");
 }
 
 /// Endpoint-scoped native exit text for the snapshot readback: the confirmed
