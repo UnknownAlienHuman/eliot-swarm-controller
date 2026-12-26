@@ -1111,3 +1111,72 @@ fn confirm_missing_source(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod absent_admin_tests {
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git").current_dir(root).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[tokio::test]
+    async fn omitted_damaged_admin_is_not_absence() {
+        let root = std::env::temp_dir().join(format!("swarm-absent-admin-{}", ulid::Ulid::generate()));
+        fs::create_dir_all(root.join("repo")).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let repo = root.join("repo");
+        git(&repo, &["init", "--template="]);
+        git(&repo, &["-c", "user.name=Swarm Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "base"]);
+        git(&repo, &["worktree", "add", "-b", "target-test", "../target"]);
+        git(&repo, &["worktree", "add", "-b", "sibling-test", "../sibling"]);
+        let target = root.join("target");
+        let sibling = root.join("sibling");
+        let common = repo.join(".git");
+        let admin = common.join("worktrees").join("target");
+        let tip = git(&target, &["rev-parse", "HEAD"]);
+        let sibling_tip = git(&sibling, &["rev-parse", "HEAD"]);
+        let work = WorkspacePreparation {
+            agent: "fixture".into(), target_generation: 1, start_command_id: "start".into(),
+            project: "fixture".into(), repo_path: path_text(&repo).unwrap(),
+            repo_common_dir: path_text(&common).unwrap(), requested_branch: "target-test".into(),
+            base_ref: None, base_oid: tip.clone(), worktree_path: path_text(&target).unwrap(),
+            frozen_setup: Vec::new(), phase: WorkspacePhase::Ready, setup_index: 0,
+            outcome: None, updated_at: 0,
+        };
+        let binding = ArtifactView {
+            id: "fixture-artifact".into(), agent: work.agent.clone(), generation: 1,
+            project: work.project.clone(), tree: Vec::new(), path: work.worktree_path.clone(),
+            kind: ArtifactKind::Worktree, purpose: "fixture".into(),
+            identity: worktree_directory_identity(&work).unwrap(), created_at: 0,
+            expires_at: None, state: "live".into(), reconciliation: None,
+            git: Some(CleanupGitBinding {
+                repo: work.repo_path.clone(), common: work.repo_common_dir.clone(),
+                branch: work.requested_branch.clone(), worktree: work.worktree_path.clone(),
+                admin: path_text(&admin).unwrap(),
+                admin_identity: Directory::open(&admin).unwrap().creation_identity().unwrap(),
+                planned_tip: None,
+            }),
+        };
+        let listed = |branch: &str| git(&repo, &["worktree", "list", "--porcelain"])
+            .lines().any(|line| line == format!("branch refs/heads/{branch}"));
+        assert!(listed("target-test"));
+        fs::rename(&target, root.join("target-detached")).unwrap();
+        fs::rename(admin.join("gitdir"), admin.join("gitdir-damaged")).unwrap();
+        assert!(!listed("target-test"));
+        assert!(listed("sibling-test"));
+        let Err(error) = WorkspaceGit::new().unwrap().verify_absent_removal(&work, Some(&binding)).await else {
+            panic!("omitted worktree with surviving admin unexpectedly proved absent");
+        };
+        assert_eq!(error.code, ErrorCode::CustodyUnproven);
+        assert_eq!(error.message, "saved Git worktree admin entry still exists");
+        assert!(admin.join("gitdir-damaged").is_file());
+        assert_eq!(git(&repo, &["rev-parse", "refs/heads/target-test"]), tip);
+        assert_eq!(git(&sibling, &["rev-parse", "HEAD"]), sibling_tip);
+        assert!(listed("sibling-test"));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
