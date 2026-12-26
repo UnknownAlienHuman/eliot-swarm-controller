@@ -287,6 +287,9 @@ pub(crate) fn project_item(
             Some(("restart-capacity", key)) if kind == OwnerInboxKind::Stuck => {
                 (project_restart_capacity, key)
             }
+            Some(("worktree-removal", scope)) if kind == OwnerInboxKind::Stuck => {
+                (project_work_not_in_git, scope)
+            }
             Some(("launch", id)) => (project_launch_intents, id),
             Some((agent, generation))
                 if kind == OwnerInboxKind::Stuck
@@ -341,7 +344,7 @@ pub(crate) fn project_item(
                 &[&agent, &generation, &native_id],
             )?;
         }
-        "work_not_in_git" => {
+        "work_not_in_git" | "worktree-removal" => {
             let mut parts = key.splitn(3, ':');
             let (Some(agent), Some(generation)) = (parts.next(), parts.next()) else {
                 return Ok(None);
@@ -2168,11 +2171,12 @@ fn project_work_not_in_git(
     let mut stmt = projection_query(
         db,
         "SELECT w.agent, w.target_generation, w.updated_at, w.repo_path, w.worktree_path,
-                w.requested_branch, c.checkpoint_ref, w.outcome, c.state IS NULL
+                w.requested_branch, c.checkpoint_ref, w.outcome, c.state IS NULL,
+                CASE WHEN w.phase='ready' THEN w.start_command_id END
          FROM workspaces w JOIN agents a ON a.id = w.agent
          LEFT JOIN git_checkpoints c
              ON c.agent = w.agent AND c.generation = w.target_generation
-         WHERE w.phase = 'removed' AND a.archived = 0
+         WHERE ((w.phase = 'removed' AND a.archived = 0
            AND json_extract(w.outcome,'$.result.directory_absent_before_remove') = 1
            AND (c.state = 'snapshot'
                 OR (json_extract(w.outcome,'$.last_available_git_observation.dirty') = 1
@@ -2180,7 +2184,13 @@ fn project_work_not_in_git(
                          OR json_extract(w.outcome,'$.work_in_git.dirty_digest') IS NOT
                             json_extract(w.outcome,'$.last_available_git_observation.dirty_digest')
                          OR json_extract(w.outcome,'$.work_in_git.head') IS NOT
-                            json_extract(w.outcome,'$.last_available_git_observation.head'))))",
+                            json_extract(w.outcome,'$.last_available_git_observation.head')))))
+            OR (w.phase = 'ready' AND json_valid(w.outcome)
+                AND json_extract(w.outcome,'$.stage') = 'removal'
+                AND json_extract(w.outcome,'$.result.state') = 'failed'
+                AND EXISTS (SELECT 1 FROM artifacts art
+                    WHERE art.agent=w.agent AND art.path=w.worktree_path
+                      AND art.cleanup_rank=1 AND art.cleanup_state='registered')))",
         "w.agent = ?1 AND w.target_generation = ?2",
         bindings,
     )?;
@@ -2196,13 +2206,52 @@ fn project_work_not_in_git(
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, bool>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })
         .map_err(sql_error!())?;
     for row in rows {
-        let (agent, generation, since, repo, worktree, branch, checkpoint, outcome, no_checkpoint) =
-            row.map_err(sql_error!())?;
+        let (
+            agent,
+            generation,
+            since,
+            repo,
+            worktree,
+            branch,
+            checkpoint,
+            outcome,
+            no_checkpoint,
+            failed_start,
+        ) = row.map_err(sql_error!())?;
         let outcome: Value = super::decode_json(&outcome)?;
+        if let Some(start) = failed_start {
+            let Some(id) =
+                crate::Store::failed_worktree_removal_on(db, agent, generation, &start, &outcome)?
+            else {
+                continue;
+            };
+            let mut blocked = item(
+                OwnerInboxKind::Stuck,
+                format!("worktree-removal:a{agent}:g{generation}"),
+                format!("{id}:{since}"),
+                now,
+                since,
+                "prior_cleanup_attempt",
+                None,
+                vec![action("inspect", "command.get", json!({"id": id}))],
+            );
+            let code = outcome["result"]["code"].as_str().unwrap_or("failed");
+            blocked.detail = Some(format!(
+                "Worktree removal {id} for a{agent} generation {generation} failed ({code}). A Git write may have run."
+            ));
+            blocked.instructions = Some(format!(
+                "Inspect swarm cmd show {id}, the archive ref, branch and worktree registration before any further removal."
+            ));
+            blocked.blocks_work = true;
+            blocked.outcome_unknown = true;
+            items.push(blocked);
+            continue;
+        }
         let observed = recorded_missing_work(db, agent, generation, &worktree, &outcome)?;
         let agent = format!("a{agent}");
         let mut choices = vec![action("inspect", "agent.get", json!({"id": &agent}))];

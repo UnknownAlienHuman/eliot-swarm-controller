@@ -346,11 +346,19 @@ impl Router {
             let Some(workspace) = store.get_workspace(agent)? else {
                 return Ok(());
             };
+            if check_worktree_binding(&artifact, &workspace).is_err() {
+                return Ok(());
+            }
+            // A failed removal with an uncertain Git effect already fences
+            // this workspace. The Owner can inspect that exact command.
+            if workspace.phase == WorkspacePhase::Ready
+                && artifact.state == "registered"
+                && store.failed_worktree_removal(&workspace)?.is_some()
+            {
+                return Ok(());
+            }
             (artifact, workspace)
         };
-        if check_worktree_binding(&artifact, &workspace).is_err() {
-            return Ok(());
-        }
         if workspace.phase == WorkspacePhase::Unknown {
             let command = match workspace.outcome.as_ref() {
                 Some(marker)
