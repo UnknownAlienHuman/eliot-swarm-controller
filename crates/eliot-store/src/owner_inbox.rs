@@ -506,7 +506,8 @@ fn project_task_scoped_waits(
     };
     let mut statement = projection_query(
         db,
-        "SELECT w.key,json_extract(w.value,'$.value'),json_extract(w.value,'$.since'),t.id,
+        &format!(
+            "SELECT w.key,json_extract(w.value,'$.value'),json_extract(w.value,'$.since'),t.id,
                 w.key GLOB 'task-custody:*' OR COALESCE(s.state='unknown',0),
                 EXISTS (
              SELECT 1 FROM integration_steps step WHERE step.task_id=t.id
@@ -523,7 +524,22 @@ fn project_task_scoped_waits(
              AND json_extract(w.value,'$.value.owner_action') IS NULL
              AND EXISTS (SELECT 1 FROM task_runtime_intents i
                WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=t.current_attempt_id
-                 AND i.kind='stop' AND i.state IN ('sending','unknown')))",
+                 AND i.kind='stop' AND i.state IN ('sending','unknown')))
+           -- An older release may have stored a retry for this parked cleanup.
+           AND NOT (w.key='task-cleanup:' || t.current_attempt_id
+             AND json_extract(w.value,'$.value.reason') IS 'task_cleanup_agent_not_quiescent'
+             AND json_extract(w.value,'$.value.owner_action') IS NULL
+             AND EXISTS (
+               SELECT 1 FROM integration_steps j JOIN task_attempt_custody c
+                 ON c.task_id=j.task_id AND c.gen=j.gen
+                AND c.attempt_id=json_extract(j.input,'$.scope.attempt_id')
+               WHERE j.task_id=t.id AND j.gen=t.gen AND j.kind='cleanup'
+                 AND j.state IN ('planned','sending','unknown')
+                 AND json_extract(j.input,'$.scope.attempt_id')=t.current_attempt_id
+                 AND json_extract(j.admissions,'$.effect') IS NOT 'remove_remote_branch'
+                 AND {}))",
+            super::task_attempts::PARKED_START_CLEANUP
+        ),
         predicate,
         bindings,
     )?;

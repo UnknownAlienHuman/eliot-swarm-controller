@@ -29,23 +29,53 @@ pub(crate) const RELEASED_TASK_WORKSPACE: &str = released_task_workspace!();
 
 // A parked row has no deadline; exclude it before MIN(deadline) and keep
 // all recovery and restart-clean ownership in the original projection.
-macro_rules! ordinary_outside_root_park {
-    () => {
-        "(j.state IS 'planned' AND j.outcome IS 'workspace_outside_root'
+macro_rules! ordinary_cleanup_park {
+    ($outcome:literal) => {
+        concat!(
+            "(j.state IS 'planned' AND j.outcome IS '",
+            $outcome,
+            "'
            AND j.sender_armed IS 0 AND j.sender_process IS NULL
            AND json_extract(j.admissions,'$.restart_clean_release') IS NULL
            AND json_extract(j.admissions,'$.gate') IS NULL)"
+        )
     };
 }
 
 macro_rules! cleanup_outside_root_filter {
     () => {
-        concat!(" AND NOT (", ordinary_outside_root_park!(), "
+        concat!(
+            " AND NOT (",
+            ordinary_cleanup_park!("workspace_outside_root"),
+            "
            AND json_extract(j.admissions,'$.outside_root.root') IS :cleanup_root
            AND json_extract(j.admissions,'$.outside_root.path')
-               IS json_extract(c.workspace_json,'$.worktree_path'))")
+               IS json_extract(c.workspace_json,'$.worktree_path'))"
+        )
     };
 }
+
+// An ordinary cleanup cannot settle the Start that holds this Attempt.
+macro_rules! parked_start_cleanup {
+    () => {
+        concat!("(", ordinary_cleanup_park!("agent_not_quiescent"), "
+           AND j.sender_started IS 0
+           AND c.process_identity_json IS NULL AND c.stop_proof_json IS NULL
+           AND t.status='cancelled' AND t.gen=c.gen AND t.current_attempt_id IS c.attempt_id
+           AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.reason')
+               IS 'task_custody_unproven'
+           AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.next_at_ms')
+               IS NULL
+           AND EXISTS (SELECT 1 FROM task_runtime_intents parked
+             WHERE parked.state IN ('planned','sending','unknown') AND parked.state<>'planned'
+               AND parked.task_id=c.task_id AND parked.gen=c.gen AND parked.attempt_id=c.attempt_id
+               AND parked.kind='start'
+               AND (CASE WHEN json_valid(parked.reason)
+                         THEN json_extract(parked.reason,'$.wait.owner_wait') END) IS 1))")
+    };
+}
+
+pub(crate) const PARKED_START_CLEANUP: &str = parked_start_cleanup!();
 
 // Discovery finds the original Start in Runtime history. Admission binds
 // that exact receipt by key and rechecks the same live cleanup predicates.
@@ -54,7 +84,7 @@ macro_rules! task_workspace_cleanups {
         concat!("
     SELECT i.scope_json,c.task_id,j.id,j.state,t.rev,
            CASE WHEN j.id IS NULL THEN c.updated_at
-                WHEN ", ordinary_outside_root_park!(), " THEN j.updated_at
+                WHEN ", ordinary_cleanup_park!("workspace_outside_root"), " THEN j.updated_at
                 WHEN j.state='planned' AND (
                     j.outcome IS NULL
                     OR (j.outcome='gate' AND (c.gen<t.gen OR
@@ -129,7 +159,7 @@ macro_rules! task_workspace_cleanups {
               AND pending.state IN ('planned','sending','unknown'))
       ))
       AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))
-", cleanup_outside_root_filter!())
+", cleanup_outside_root_filter!(), " AND NOT ", parked_start_cleanup!())
     };
 }
 
@@ -471,7 +501,9 @@ fn outside_root_filter_does_not_park_recovery_or_restart_clean() {
         "WITH j(state,outcome,admissions,sender_armed,sender_process,updated_at) AS
               (VALUES (?1,'workspace_outside_root',?2,?4,NULL,10)),
               c(workspace_json) AS (VALUES (json_object('worktree_path',?3)))
-         SELECT CASE WHEN ", ordinary_outside_root_park!(), "
+         SELECT CASE WHEN ",
+        ordinary_cleanup_park!("workspace_outside_root"),
+        "
                    THEN j.updated_at ELSE j.updated_at+30000 END FROM j,c WHERE true",
         cleanup_outside_root_filter!()
     );

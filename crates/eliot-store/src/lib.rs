@@ -519,6 +519,9 @@ mod store_regression_tests {
             }
         }
         // The same parked start now has an unresolved Stop with a stale retry.
+        let cleanup = format!("task-cleanup:{parked_attempt}");
+        let step = id();
+        let later = at + 60_000;
         {
             let db = Connection::open(&path).unwrap();
             db.execute("UPDATE tasks SET status='cancelled' WHERE id=?1", [&parked])
@@ -537,10 +540,38 @@ mod store_regression_tests {
                 params![id(), parked, parked_attempt, stop_op],
             )
             .unwrap();
+            db.execute(
+                "INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
+                   requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
+                 VALUES ('task:'||?1,1,'fixture','repo','common','branch',?2,'path','{}','ready',?3)",
+                params![parked_attempt, "a".repeat(40), at],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE task_attempt_custody SET workspace_id='task:'||?1 WHERE attempt_id=?1",
+                [&parked_attempt],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,
+                   transport,admissions,outcome,updated_at)
+                 SELECT ?1,task_id,rev,gen,'common','cleanup','planned',
+                   json_object('scope',json(scope_json)),'{}','{}','agent_not_quiescent',?2
+                 FROM task_runtime_intents WHERE attempt_id=?3 AND kind='start'",
+                params![step, at, parked_attempt],
+            )
+            .unwrap();
+            let retry = json!({"since":at, "value":{"reason":"task_cleanup_agent_not_quiescent",
+                "next_step":"Retry custody", "next_at_ms":at + 30_000, "owner_action":null}});
+            db.execute(
+                "UPDATE tasks SET counters=json_set(counters,?2,json(?3)) WHERE id=?1",
+                params![parked, format!("$.waits.\"{cleanup}\""), retry.to_string()],
+            )
+            .unwrap();
         }
         let result = store
             .owner_projection_from_snapshot(
-                due + 1,
+                later,
                 &Default::default(),
                 Some(OwnerInboxPage {
                     after: None,
@@ -562,8 +593,47 @@ mod store_regression_tests {
                 .iter()
                 .any(|item| item.subject == custody.subject)
         );
-        let wait = store.task_current_wait(&parked, due + 1).unwrap();
+        assert!(!result.items.iter().any(|item| item.subject == cleanup));
+        let wait = store.task_current_wait(&parked, later).unwrap();
         assert_eq!(wait.as_ref(), Some(custody_wait));
+        let due_cleanup = || {
+            store
+                .due_task_cleanup(&parked, later, "", |_| true)
+                .unwrap()
+        };
+        assert!(due_cleanup().is_none());
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute(
+                "UPDATE integration_steps SET sender_armed=1 WHERE id=?1",
+                [&step],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_some());
+            db.execute(
+                "UPDATE integration_steps SET sender_armed=0 WHERE id=?1",
+                [&step],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE tasks SET current_attempt_id=NULL WHERE id=?1",
+                [&parked],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_some());
+            db.execute(
+                "UPDATE tasks SET current_attempt_id=?2 WHERE id=?1",
+                params![parked, parked_attempt],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_none());
+            db.execute(
+                "UPDATE task_runtime_intents SET state='refused' WHERE attempt_id=?1 AND kind='start'",
+                [&parked_attempt],
+            )
+            .unwrap();
+        }
+        assert!(due_cleanup().is_some());
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
