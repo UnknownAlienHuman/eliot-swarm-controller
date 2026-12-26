@@ -564,6 +564,26 @@ impl Router {
                 .await
             {
                 Ok((bytes, absent)) => {
+                    candidate.bytes = Some(bytes);
+                    // Absence bypasses the normal root check, but cannot release
+                    // descendant custody. Admission still rechecks every removal.
+                    if ownership_root && absent {
+                        let root = candidate.artifact.clone();
+                        match self
+                            .read_snapshot(move |s| s.cleanup_root_has_descendants(&root))
+                            .await
+                        {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                candidate.reason = "registered_descendants".to_owned();
+                                return Ok(candidate);
+                            }
+                            Err(error) => {
+                                cleanup_plan_refusal(&mut candidate, bulk, error);
+                                return Ok(candidate);
+                            }
+                        }
+                    }
                     candidate.verdict = "safe".to_owned();
                     candidate.reason = if absent {
                         "already_absent"
@@ -575,7 +595,6 @@ impl Router {
                         "terminal_owned_artifact"
                     }
                     .to_owned();
-                    candidate.bytes = Some(bytes);
                 }
                 Err(error) => cleanup_plan_refusal(&mut candidate, bulk, error),
             }
