@@ -31,22 +31,31 @@ When Linux validation is needed, use a Linux checkout or the `build` stage of `d
 
 ## Private stand: when runtime qualification is enabled
 
-Use a separate Owner process outside the production Swarm session, with no inherited Agent/Attempt credentials. On Windows, use the hidden out-of-job launcher in `swarm-repair`. Keep the entire stand lifecycle in that context and pass its data directory to every RPC. Removing just two variables from a production Agent shell leaves generation and scope bindings behind.
+**Default: use the existing designated private stand.** Use its confirmed `data_dir` for every RPC from a separate Owner process outside the production session, with no inherited Agent/Attempt credentials. Never run `stand up` or `stand down` against existing QA, or start, restart or reconfigure its daemon for the smoke.
+
+**Disposable stand only, with prior explicit authorization:** use `swarm stand up --root <fresh-dir> --binary <candidate> --settings <private.toml> --profile <name> --json` and its returned `data_dir`. Keep the root outside production data and, on Windows, outside AppData; use the hidden out-of-job launcher in `swarm-repair`. In the same turn, even on failure, run `swarm stand down <data_dir>` only for that disposable stand. Report teardown blockers rather than stopping other processes.
+
+**Release smoke ([0.0](../../../docs/swarm/backlog.md#текущий-порядок-работ)).** First run `swarm --data-dir <data_dir> status --json` with the candidate CLI. Stop if the daemon is unavailable or `build_identity.git_sha` and `build_identity.executable_sha256` do not both match the candidate. Then verify Owner identity with `swarm --data-dir <data_dir> identity`. Never run Tasks on the Store copy. Use only stand repositories, credentials and qualified routes (see [swarm-automate](../swarm-automate/SKILL.md)).
+
+Create each direct Task separately. Read back each transition, not just the command receipt:
 
 ```sh
-swarm stand up --root <fresh-dir> --settings <settings.toml> --profile <name>
-swarm --data-dir <fresh-dir> identity
-swarm --data-dir <fresh-dir> launch --profile <name> --chat "prompt"   # needs no project or routes
-swarm --data-dir <fresh-dir> show <agent> --json
-swarm stand down <fresh-dir>          # also: stand list, stand prune
+swarm --data-dir <data_dir> task create --project <project> --definition <file> --json
+swarm --data-dir <data_dir> task get --task-id <id> --section detail --json
 ```
 
-- **Where the root goes.** Never under the production data directory. On Windows it also cannot be under `%LOCALAPPDATA%` when your shell runs inside an MSIX-packaged app: the CLI refuses with `not_allowed` and names the package. Pick another directory, or start the command through a hidden WMI launch (see `swarm-repair`).
-- **Restarting the stand daemon.** Inside a Swarm session (a Windows Job), `swarm daemon` refuses with `process_nested_job`. Restart it the way `stand up` does: a hidden WMI launch of `swarm --data-dir <stand> daemon --foreground`.
-- **`stand down` fails with `busy: ... conflicting Windows handle`.** Stop only the processes whose command line names the stand directory, then rerun.
-- **Clean up in the same turn.** Tear stands down and remove only your own files and processes. Keep long-lived evidence under `ELIOT_ARTIFACT_ROOT`.
+1. **A:** Require `task.status=done` after the executor submits `task done`. A chat reply or an accepted submission is insufficient.
+   - For a smoke without Git publication, use a direct Report (`"kind":"report","review":false`). Have the executor submit a short, verifiable answer via `swarm task done "<answer>"`. This still requires Owner acceptance.
+   - Read `swarm --data-dir <data_dir> task get --task-id <A> --section result --json`. Check the saved answer in `text` and match its `payload_digest` to `detail.gate.subject.result.payload_digest` from the detail read. Only approve that verified open `accept_review` gate with `swarm --data-dir <data_dir> task gate-decide --task-id <A> --expected-rev <rev> --gate-id <gate-id> --json`, then read back A.
+2. **Independent B:** Once `task.status=running`, retain `task.gen` and `attempt.id`. Run `swarm --data-dir <data_dir> --id <stop-ulid> task stop --task-id <B> --expected-rev <rev> --reason "release smoke" --json` with B's current `task.rev`.
+3. **Before Cancel:** Require `task.status=held` and `task.held_reason=blocked:owner_stop`. This pause can precede native shutdown. Check `detail.stop.scope` against B, its generation, Attempt and `op_id=owner-stop-<stop-ulid>`. Require `detail.stop.status=applied` and non-null `detail.stop.proof_at_ms`.
+4. **Cancel:** Use the held readback's `task.rev` in `swarm --data-dir <data_dir> task cancel --task-id <B> --expected-rev <rev> --reason "release smoke" --json`. Read back `task.status=cancelled`.
+
+Record the deployed candidate's Git SHA and executable SHA-256, Task IDs and separate outcomes for the Store copy, smoke and mid-turn daemon crash/recovery (pass, fail or not run). The crash scenario is required for recovery releases listed in 0.0. A Report does not prove Git publication. Keep retained evidence under `ELIOT_ARTIFACT_ROOT`.
 
 ## Release build
+
+If `git diff --name-status <candidate-sha>..origin/main` confirms only documentation changed, record the newer main SHA separately. Do not relabel the candidate or rebuild just to match a docs-only commit. For a new build:
 
 ```sh
 git fetch origin
@@ -61,7 +70,7 @@ If the version shows another commit, you are reading a stale target directory. C
 ## Rollout to production (owner approval required)
 
 1. **Store dry run.** Make a consistent copy of `<data-dir>/eliot.db` (SQLite backup while the daemon runs). Run `<candidate> --operator-check-store <copy>`. Exit 0 means the copy migrated and read back.
-2. **Rehearsal.** Once runtime qualification is enabled, a release touching startup, update or rollback, migration, Runtime adoption or process custody needs the corresponding stand scenario: update from the current production binary to the candidate. A successful copy probe alone does not exercise live journal or retained-backup checks.
+2. **Private stand.** Run the release smoke above for every release. For startup, update or rollback, migration, Runtime adoption or process custody changes, first obtain a separately authorized `daemon update` rehearsal from the current production binary to the candidate on a private stand.
 3. **Update (drain-first).** Start it outside any Swarm Job, hidden, with output captured to a file:
    `swarm --data-dir <data-dir> daemon update <candidate> --wait-seconds 300 --json`
    At the deadline the default is to cancel the update. Add `--interrupt-on-deadline` only if the Owner explicitly approves stopping active turns at that deadline.
