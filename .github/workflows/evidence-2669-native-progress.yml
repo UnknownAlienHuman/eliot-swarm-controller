@@ -1,0 +1,36 @@
+name: Native progress regression (isolated evidence)
+on:
+  push:
+    branches: [evidence/2669-native-progress-regression]
+permissions:
+  contents: read
+jobs:
+  store-regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 29badd0d18f7168e0c952505413364b73362f715
+          persist-credentials: false
+      - name: Verify exact product source
+        shell: pwsh
+        run: |
+          $actual = git rev-parse HEAD
+          if ($actual -ne '29badd0d18f7168e0c952505413364b73362f715') { throw "Unexpected HEAD: $actual" }
+          git show -s --format='%H %T'
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Run only the native progress regression
+        shell: pwsh
+        run: |
+          $output = cargo test --locked -p eliot-store --lib git_advances_model_progress_but_not_native_progress -- --nocapture
+          $result = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          if ($result -ne 0 -or -not ($output -match '^test result: ok\. 1 passed; 0 failed;')) {
+            throw 'The exact regression did not pass once'
+          }
