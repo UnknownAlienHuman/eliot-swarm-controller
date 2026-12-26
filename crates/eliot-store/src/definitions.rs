@@ -1323,7 +1323,98 @@ pub(super) fn resolve_route(
 
 const PROJECT_OWNER_POLICY_EDIT: &str = "project.owner_policy.edit";
 
+fn owner_decision_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<core::api::ProjectOwnerDecision> {
+    Ok(core::api::ProjectOwnerDecision {
+        revision: core::api::ProjectOwnerDecisionRevision {
+            project: row.get(0)?,
+            registration_revision: row.get(1)?,
+            decision_id: row.get(2)?,
+            rev: row.get(3)?,
+            recorded_at_ms: row.get(4)?,
+        },
+        document: row.get(5)?,
+        words: row.get(6)?,
+    })
+}
+
 impl Store {
+    /// Read the grant and the latest revisions in one committed snapshot.
+    /// Never fall back to an older registration, including after re-add.
+    pub fn current_project_decisions(
+        &self,
+        principal: &str,
+        request: &core::api::ProjectOwnerDecisionsCurrent,
+    ) -> Result<core::api::ProjectOwnerDecisionPage> {
+        use eliot_core::api::{PROJECT_DECISIONS_PAGE, ProjectOwnerDecisionPage};
+        request.validate()?;
+        let _snapshot = self.begin_projection()?;
+        let (project, registration_revision) = if principal == "owner" {
+            let id = request
+                .project
+                .as_deref()
+                .ok_or_else(|| Error::invalid_field("project", "Owner must name a Project"))?;
+            let project = self
+                .get_project_registration(principal, id)?
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "Project registration was not found")
+                })?;
+            (project.id, project.revision)
+        } else {
+            let denied = || {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "Current decisions require an active local manager with decision access",
+                )
+            };
+            let assignment =
+                project_assignment::local_project_manager_on(&self.connection, principal)?
+                    .filter(|a| request.project.as_ref().is_none_or(|id| id == &a.project))
+                    .ok_or_else(denied)?;
+            (
+                assignment.project,
+                assignment
+                    .decision_registration_revision
+                    .ok_or_else(denied)?,
+            )
+        };
+        let mut stmt = self.connection.prepare_cached(
+            "SELECT d.project,d.registration_revision,d.decision_id,d.revision,d.recorded_at_ms,d.document,d.words
+             FROM project_owner_policy d
+             WHERE d.project=?1 AND d.registration_revision=?2 AND d.decision_id>?3
+               AND d.revision=(SELECT MAX(p.revision) FROM project_owner_policy p
+                   WHERE p.project=d.project AND p.decision_id=d.decision_id)
+             ORDER BY d.decision_id LIMIT ?4"
+        ).map_err(sql_error!())?;
+        let rows = stmt
+            .query_map(
+                params![
+                    project,
+                    registration_revision,
+                    request.after.as_deref().unwrap_or(""),
+                    PROJECT_DECISIONS_PAGE as i64 + 1
+                ],
+                owner_decision_row,
+            )
+            .map_err(sql_error!())?;
+        let mut decisions = rows
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        let next_after = if decisions.len() > PROJECT_DECISIONS_PAGE {
+            decisions.pop();
+            decisions.last().map(|d| d.revision.decision_id.clone())
+        } else {
+            None
+        };
+        Ok(ProjectOwnerDecisionPage {
+            project,
+            registration_revision,
+            decisions,
+            next_after,
+        })
+    }
+
     /// Read exact historical evidence, not the current effective policy.
     /// The Owner can verify a citation even after deregistration.
     pub fn project_owner_decision_at(
@@ -1336,19 +1427,12 @@ impl Store {
         require_project_policy_owner(principal)?;
         core::api::validate_project_decision_id(decision_id)?;
         self.ensure_committed_reads()?;
-        let row = self.connection.query_row(
-            "SELECT registration_revision,recorded_at_ms,document,words
+        self.connection.query_row(
+            "SELECT project,registration_revision,decision_id,revision,recorded_at_ms,document,words
              FROM project_owner_policy WHERE project=?1 AND decision_id=?2 AND revision=?3",
             params![project, decision_id, rev],
-            |row| Ok(core::api::ProjectOwnerDecision {
-                revision: core::api::ProjectOwnerDecisionRevision {
-                    project: project.to_owned(), decision_id: decision_id.to_owned(), rev,
-                    registration_revision: row.get(0)?, recorded_at_ms: row.get(1)?,
-                },
-                document: row.get(2)?, words: row.get(3)?,
-            }),
-        ).optional().map_err(sql_error!())?;
-        Ok(row)
+            owner_decision_row,
+        ).optional().map_err(sql_error!())
     }
 
     /// Retain the Owner's words without publishing them in events or copying
@@ -1515,6 +1599,17 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
     assert_eq!(second.rev, 2);
     assert_eq!(second.registration_revision, second_registration.revision);
 
+    let current = core::api::ProjectOwnerDecisionsCurrent {
+        project: Some(project.id.clone()),
+        after: None,
+    };
+    let page = store.current_project_decisions("owner", &current).unwrap();
+    current.validate_response(&page).unwrap();
+    assert_eq!(page.decisions.len(), 1);
+    assert_eq!(page.decisions[0].revision, second);
+    assert_eq!(page.decisions[0].words, edit.words);
+    assert!(page.next_after.is_none());
+
     let first_row = store.project_owner_decision_at("owner", &edit.project, &edit.decision_id, 1)
         .unwrap().unwrap();
     assert_eq!(first_row.revision, first);
@@ -1530,6 +1625,29 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
         ErrorCode::StaleRevision);
     assert_eq!(store.project_owner_decision_at("owner", &project.id, &second.decision_id, 2)
         .unwrap().unwrap().revision, second);
+    let empty = store.current_project_decisions("owner", &current).unwrap();
+    assert_eq!(empty.registration_revision, readded.revision);
+    assert!(empty.decisions.is_empty());
+    edit.registration_revision = readded.revision;
+    edit.expected_rev = 0;
+    for _ in 0..=core::api::PROJECT_DECISIONS_PAGE {
+        edit.id = id();
+        edit.decision_id = id();
+        store
+            .edit_project_owner_decision("owner", &edit, &policy, now + 5)
+            .unwrap();
+    }
+    let page = store.current_project_decisions("owner", &current).unwrap();
+    current.validate_response(&page).unwrap();
+    assert_eq!(page.decisions.len(), core::api::PROJECT_DECISIONS_PAGE);
+    let next = core::api::ProjectOwnerDecisionsCurrent {
+        after: page.next_after,
+        ..current
+    };
+    let last = store.current_project_decisions("owner", &next).unwrap();
+    next.validate_response(&last).unwrap();
+    assert_eq!(last.decisions.len(), 1);
+    assert!(last.next_after.is_none());
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }

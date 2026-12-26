@@ -289,6 +289,17 @@ pub(super) fn prepare_target_path(
             "Eliot executable has no parent directory",
         )
     })?;
+    // A staged update image is hash-named. Its directory need not contain
+    // a bare `swarm`, and a later PATH entry can be an older CLI.
+    if environment.contains_key(eliot_client::AGENT_DATA_SCOPE_ENV)
+        && let Some(path) = executable.to_str()
+    {
+        insert_environment(
+            environment,
+            "ELIOT_SWARM_CLI",
+            eliot_core::display_path(path),
+        );
+    }
     // Native shells split PATH without quote awareness (Windows PowerShell
     // ignores the quotes join_paths emits), so a separator in the controller
     // directory can never resolve bare `swarm`. Reject before native spawn

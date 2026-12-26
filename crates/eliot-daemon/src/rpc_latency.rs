@@ -913,7 +913,7 @@ mod writer {
             inference_recover() -> Result<()>;
             inference_rotation_read(client: &str, version: i64, seq: i64) -> Result<()>;
             inference_text(client: &str, version: i64, request: &InferenceTextRequest, route: &Value, now: i64) -> Result<(InferenceReceipt, bool)>;
-            launch_project_manager(request: &ProjectAssignmentLaunchRequest, prepared: Result<(CommandSubmission, Option<WorkspacePreparationInput>)>, owner_process: Option<&OwnerProcess>, now: i64) -> Result<Change<ProjectAssignmentResult>>;
+            launch_project_manager(request: &ProjectAssignmentLaunchRequest, prepared: Result<(CommandSubmission, Option<WorkspacePreparationInput>)>, owner_process: Option<&OwnerProcess>, now: i64) -> Result<(Change<ProjectAssignmentResult>, Option<String>)>;
             mail_send_as_swarm(request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
             mail_send_from_trigger(trigger: eliot_store::TriggerAdmission<'_>, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
             maintain_task_provider_holds(now: i64, after: Option<String>) -> Result<Change<Option<String>>>;

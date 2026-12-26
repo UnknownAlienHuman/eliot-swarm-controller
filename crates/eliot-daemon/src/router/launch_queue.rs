@@ -128,6 +128,7 @@ pub(super) fn reject_launch_derived_keys(args: &Value) -> Result<()> {
         PLAIN_AGENT_LAUNCH,
         "project_assignment_launch",
         eliot_core::api::PROJECT_MANAGER_TASK_AUTHORITY_ARG,
+        eliot_core::api::PROJECT_MANAGER_DECISIONS_ARG,
         "project_transfer_launch",
         "profile_choice",
         "instruction_sources",

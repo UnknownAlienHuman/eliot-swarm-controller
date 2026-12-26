@@ -78,6 +78,7 @@ pub(super) async fn run(
             project,
             profile,
             task_authority,
+            read_decisions,
             adopt_worktree,
             no_policy,
             goal_json,
@@ -89,6 +90,7 @@ pub(super) async fn run(
                 project,
                 profile,
                 task_authority,
+                read_decisions,
                 adopt_worktree,
                 no_policy,
                 goal,
@@ -126,9 +128,17 @@ pub(super) async fn transfer(
         ProjectTransferCommand::Begin { saved_context } => {
             ProjectTransferAction::Begin { saved_context }
         }
-        ProjectTransferCommand::Launch { intent, profile, task_authority } => {
-            ProjectTransferAction::Launch { intent, profile, task_authority }
-        }
+        ProjectTransferCommand::Launch {
+            intent,
+            profile,
+            task_authority,
+            read_decisions,
+        } => ProjectTransferAction::Launch {
+            intent,
+            profile,
+            task_authority,
+            read_decisions,
+        },
         ProjectTransferCommand::Commit {
             intent,
             destination,

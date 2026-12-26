@@ -365,17 +365,18 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm project assignment get <PROJECT>` — read a project's current assignment.
 - `swarm project assignment usage <PROJECT>` — read turn usage for an assignment epoch, or the project's unattributed turns.
 - `swarm project assignment claim <PROJECT> [AGENT]` — claim as the current Agent, or explicitly name a manager at a revision.
-- `swarm project assignment launch --profile <PROFILE> <PROJECT>` — reserve and launch the manager using an approved profile.
+- `swarm project assignment launch --profile <PROFILE> <PROJECT> [--task-authority [--read-decisions]]` — reserve and launch the manager using an approved profile. Reading current decisions requires both flags; Task authority alone does not grant it.
 - `swarm project assignment release --epoch <EPOCH> <PROJECT>` — release an assignment using its current epoch.
 - `swarm project broadcast <PROJECT> [text]` — queue soonest context for every visible working Agent in a project.
 - `swarm project transfer --revision <REVISION> <PROJECT>` — transfer an assignment to another manager.
 - `swarm project transfer --revision <REVISION> <PROJECT> begin` — fence the current manager and report drain blockers.
-- `swarm project transfer --revision <REVISION> <PROJECT> launch --profile <PROFILE> <INTENT>` — select an eligible idle manager or provision a replacement under policy. The Owner may add `--task-authority` to provision an explicitly delegated local successor; no Task methods are granted before exact transfer commit.
+- `swarm project transfer --revision <REVISION> <PROJECT> launch --profile <PROFILE> <INTENT> [--task-authority [--read-decisions]]` — select an eligible idle manager or provision a replacement under policy. Both grants require an explicitly provisioned local successor and take effect only at exact transfer commit.
 - `swarm project transfer --revision <REVISION> <PROJECT> commit <INTENT> [DESTINATION]` — atomically move the assignment to the exact destination generation.
 - `swarm project transfer --revision <REVISION> <PROJECT> cancel <INTENT>` — cancel the intent and lift the source drain fence.
 
 - `swarm project decision edit <PROJECT> <DECISION_ID> --registration-revision <REV> --expected-rev <REV> --document <REPO_PATH> --words-file <FILE>` — record the literal UTF-8 Owner words (not argv); expected decision revision zero creates the decision. The stored Project registration revision records authoring provenance. The document path is citation metadata: it is neither opened nor changed, and a different document needs a new decision ID.
 - `swarm project decision get <PROJECT> <DECISION_ID> --rev <REV>` — read one exact historical revision as the Owner, even after deregistration. It does not imply that the decision is current for a new registration. Local and remote managers cannot call either method.
+- `swarm project decision current [PROJECT] [--after <DECISION_ID>]` (`project.owner_policy.current`) — latest decisions for the current registration only. The Owner names the Project; the authorized manager may omit it. Pass `next_after` as `after` until absent. Each page uses a single Store snapshot. New revisions can appear between calls.
 **task**
 - `swarm task done [text]` — record successful completion for the authenticated Task Attempt.
 - `swarm task note [text]` — record a note for the authenticated Task Attempt.

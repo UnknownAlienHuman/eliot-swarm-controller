@@ -165,6 +165,7 @@ impl Store {
                 transferred: &[],
                 facts: Some(facts),
                 directive: Some(&directive),
+                read_decisions: false,
                 input_principal: None,
                 restart: true,
                 now,
@@ -904,7 +905,10 @@ pub(super) enum HandoffInput<'a> {
     /// Exact payload sized before dispatching the source stop.
     Switch(&'a crate::switch::PreparedSwitchBrief),
     /// The project transfer has proved source custody and performed the team edits.
-    ProjectTransfer { saved_context: Option<&'a str> },
+    ProjectTransfer {
+        saved_context: Option<&'a str>,
+        read_decisions: bool,
+    },
 }
 
 /// Shared transfer transaction. Caller commits, or rolls back the entire transfer.
@@ -1088,6 +1092,7 @@ pub(super) fn handoff_tx(
                 transferred: &originals,
                 facts: Some(facts),
                 directive: None,
+                read_decisions: false,
                 input_principal,
                 restart: false,
                 now,
@@ -1102,7 +1107,10 @@ pub(super) fn handoff_tx(
             }
             plan.brief.clone()
         }
-        HandoffInput::ProjectTransfer { saved_context } => brief::build(
+        HandoffInput::ProjectTransfer {
+            saved_context,
+            read_decisions,
+        } => brief::build(
             tx,
             request,
             task.as_ref(),
@@ -1112,6 +1120,7 @@ pub(super) fn handoff_tx(
                 transferred: &originals,
                 facts: None,
                 directive: None,
+                read_decisions,
                 input_principal,
                 restart: false,
                 now,
