@@ -93,6 +93,8 @@ impl TaskCleanupStep {
 }
 
 impl Store {
+    /// The dispatch key stays the step ID. A planned step can advance to
+    /// another effect or freeze a removal WIP without changing its state.
     pub fn due_task_cleanup(
         &self,
         task: &str,
@@ -102,7 +104,7 @@ impl Store {
     ) -> Result<Option<(CommandScope, String, Option<String>)>> {
         self.ensure_committed_reads()?;
         let mut due = db!(self.connection.prepare_cached(&format!(
-            "SELECT scope_json,COALESCE(id,json_extract(scope_json,'$.op_id')),state FROM ({TASK_WORKSPACE_CLEANUPS})
+            "SELECT scope_json,COALESCE(id,json_extract(scope_json,'$.op_id')),dispatch_phase FROM ({TASK_WORKSPACE_CLEANUPS})
              WHERE task_id=?1 AND deadline<=?2 ORDER BY deadline,scope_json"
         ).replace(":cleanup_root", "?3")));
         let mut rows = db!(due.query(params![task, now, cleanup_root]));
@@ -1062,4 +1064,57 @@ fn cleanup_integrity() -> Error {
         ErrorCode::SourceIntegrity,
         "Cleanup IntegrationStep does not match its retained Workspace",
     )
+}
+
+#[cfg(test)]
+#[test]
+fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
+    crate::store_regression_tests::register_test_harness_metadata();
+    let path = std::env::temp_dir().join(format!("swarm-phase-{}.db", ulid::Ulid::generate()));
+    let store = Store::open(&path).unwrap();
+    let db = &store.connection;
+    db.execute_batch(
+        r#"INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,project_id,
+              budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,counters,created_at,updated_at,current_attempt_id)
+           VALUES ('t',1,1,'done','fixture','[]','report','direct',0,'[]','project','t',1,0,0,'{}',1,1,'a');
+           INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+              budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+           VALUES ('t',1,'a',1,'executor',1,'parked','spent','observed',1,'{}',1,1);
+           INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
+              requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
+           VALUES ('task:a',1,'project','repo','common','branch','base','path','[]','ready',1);
+           INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,workspace_id,updated_at)
+           VALUES ('t',1,'a','task','task:a',1);
+           INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,state,scope_json,created_at,updated_at)
+           VALUES ('start','t',1,1,'a','start','applied','{"task":"t","rev":1,"gen":1,"attempt_id":"a","op_id":"start"}',1,1);
+           INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,transport,admissions,updated_at)
+           SELECT 'step',task_id,rev,gen,'common','cleanup','planned',json_object('scope',json(scope_json)),
+              'null','{"effect":"remove_worktree"}',2 FROM task_runtime_intents;"#,
+    ).unwrap();
+    let due = || {
+        store
+            .due_task_cleanup("t", 10, "", |id| id == "step")
+            .unwrap()
+            .unwrap()
+    };
+    let remove_tree = due();
+    db.execute_batch("UPDATE integration_steps SET updated_at=3")
+        .unwrap();
+    assert_eq!(due(), remove_tree);
+    db.execute_batch(
+        "UPDATE integration_steps SET admissions=json_set(admissions,'$.removal_wip.commit','tip')",
+    )
+    .unwrap();
+    let wip = due();
+    assert_ne!(wip, remove_tree);
+    db.execute_batch(
+        "UPDATE integration_steps SET admissions=json_set(admissions,'$.effect','remove_branch')",
+    )
+    .unwrap();
+    let remove_branch = due();
+    assert_ne!(remove_branch, wip);
+    assert_ne!(remove_branch, remove_tree);
+    assert_eq!(due(), remove_branch);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
 }

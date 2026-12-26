@@ -134,10 +134,10 @@ impl TaskDispatch {
         }
         if admit {
             if wants("cleanup")
-                && let Some((scope, id, state)) =
+                && let Some((scope, id, phase)) =
                     store.due_task_cleanup(task, now, cleanup_root, |id| accept("cleanup", id))?
             {
-                return Ok(Some(Self::Cleanup(scope, id, state)));
+                return Ok(Some(Self::Cleanup(scope, id, phase)));
             }
             if intent.is_some() {
                 return Ok(intent);

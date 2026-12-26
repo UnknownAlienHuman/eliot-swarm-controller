@@ -53,6 +53,9 @@ macro_rules! task_workspace_cleanups {
     ($start:literal) => {
         concat!("
     SELECT i.scope_json,c.task_id,j.id,j.state,t.rev,
+           CASE WHEN j.state='planned'
+                THEN json_extract(j.admissions,'$.effect','$.removal_wip.commit')
+                ELSE j.state END AS dispatch_phase,
            CASE WHEN j.id IS NULL THEN c.updated_at
                 WHEN ", ordinary_outside_root_park!(), " THEN j.updated_at
                 WHEN j.state='planned' AND (
