@@ -60,6 +60,9 @@ macro_rules! task_workspace_cleanups {
                 WHEN ", ordinary_outside_root_park!(), " THEN j.updated_at
                 WHEN j.state='planned' AND (
                     j.outcome IS NULL
+                    -- The unchanged dispatch is suppressed until a Task event.
+                    -- A fresh controller must recheck the repository on boot.
+                    OR j.outcome='worktree_frozen_repository_absent'
                     OR (j.outcome='gate' AND (c.gen<t.gen OR
                         json_extract(j.admissions,'$.effect')='remove_worktree'))
                     OR (j.outcome='update_acceptance' AND ", released_task_workspace!(), ")

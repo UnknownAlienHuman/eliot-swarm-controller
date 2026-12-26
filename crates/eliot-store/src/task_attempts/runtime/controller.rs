@@ -24,25 +24,39 @@ impl Store {
     pub const TASK_RECHECK_MS: i64 = 2_000;
 
     pub fn prepare_task_dispatch_wait(
+        &self,
         task: &str,
         rows: &[(&str, &str, Option<&str>)],
-    ) -> Option<core::api::OwnerWait> {
-        (!rows.is_empty()).then(|| core::api::OwnerWait {
+    ) -> Result<Option<core::api::OwnerWait>> {
+        self.ensure_committed_reads()?;
+        let mut pending = Vec::new();
+        for &(kind, id, failure) in rows {
+            // The exact cleanup already owns an actionable, untimed wait.
+            if kind == "cleanup" && failure.is_none() && db!(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+                 WHERE s.id=?1 AND t.id=?2 AND s.kind='cleanup' AND s.state='planned'
+                   AND s.outcome='worktree_frozen_repository_absent'
+                   AND json_extract(t.counters,'$.waits.task-cleanup:' ||
+                       json_extract(s.input,'$.scope.attempt_id') || '.value.reason')='task_cleanup_worktree_frozen_repository_absent')",
+                params![id,task], |r| r.get::<_,bool>(0)
+            )) {
+                continue;
+            }
+            pending.push(match failure {
+                Some(detail) => format!("kind={kind} op_id={id} ({detail})"),
+                None => format!("kind={kind} op_id={id}"),
+            });
+        }
+        Ok((!pending.is_empty()).then(|| core::api::OwnerWait {
             reason: format!(
                 "Task {task} dispatched without effect: {}",
-                rows.iter()
-                    .map(|(kind, id, failure)| match failure {
-                        Some(detail) => format!("kind={kind} op_id={id} ({detail})"),
-                        None => format!("kind={kind} op_id={id}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                pending.join(", ")
             ),
             next_step: "Swarm will recheck these operations on the next Store event for this Task."
                 .to_owned(),
             next_at_ms: None,
             owner_action: None,
-        })
+        }))
     }
 
     pub fn sync_task_dispatch_wait(

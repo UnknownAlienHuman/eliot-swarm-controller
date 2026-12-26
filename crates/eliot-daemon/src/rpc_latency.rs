@@ -1219,6 +1219,7 @@ mod writer {
             open_task_source(runtime: &CommandScope) -> ();
             plan_task_cleanup(candidate: &CommandScope; update_accepted: bool, cleanup_root: &str) -> Option<String>;
             park_task_cleanup_outside_root(id: &str, scope: &CommandScope, root: &str, path: &str;) -> Change<bool>;
+            park_missing_task_repository(observed: &eliot_store::TaskCleanupStep;) -> Change<bool>;
             plan_task_cleanup_wip(id: &str, wip: TaskWip) -> ();
             project_broadcast(principal: &str, request: &ProjectBroadcastRequest, owner_process: Option<&OwnerProcess>, admission_mode: Result<()>;) -> Change<ProjectBroadcastResponse>;
             prune_owner_inbox_snoozes(rows: &[OwnerInboxItemRef];) -> ();

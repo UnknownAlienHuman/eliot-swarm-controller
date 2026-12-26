@@ -144,7 +144,24 @@ impl WorkspaceManager {
         preparation.phase = WorkspacePhase::Removing;
         let mut git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
         let deadline = Instant::now() + GIT_TIME;
-        let refs = git.refs(deadline).await?;
+        let refs = match git.refs(deadline).await {
+            Err(error)
+                if error.code == ErrorCode::PlatformIo
+                    && !step.reconciling
+                    && matches!(
+                        frozen_worktree_repository_absent(&git.preparation),
+                        Ok(true)
+                    ) =>
+            {
+                let parked = self.inner.store.park_missing_task_repository(step).await?;
+                if !parked.value {
+                    return Err(error);
+                }
+                events.extend(parked.events);
+                return Ok(None);
+            }
+            result => result?,
+        };
         // A reviewer can check out the candidate detached. Archive both tips
         // atomically, keeping the launch branch as the journal's original OID.
         if workspace.attempt.role == eliot_core::AttemptRole::Reviewer

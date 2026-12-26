@@ -69,6 +69,15 @@ pub struct TaskCleanupStep {
 }
 
 impl TaskCleanupStep {
+    fn ordinary_unsent(&self) -> bool {
+        !self.reconciling
+            && !self.sender_armed
+            && self.sender_process.is_none()
+            && self.quiescent
+            && self.admission.restart_clean_release.is_none()
+            && self.admission.gate.is_none()
+    }
+
     /// The Stop WIP is a child of the checked-out tip. A later removal
     /// snapshot never changes either side of this original archive binding.
     pub fn branch_tip<'a>(&'a self, archive_tip: &'a str) -> &'a str {
@@ -515,10 +524,13 @@ impl Store {
             let Some(mut step) = read_active_cleanup(tx, id)? else {
                 return Ok(Change::without_events(false));
             };
-            if step.reconciling || step.sender_armed || step.sender_process.is_some()
-                || !step.quiescent || step.workspace.scope != *scope
-                || step.admission.restart_clean_release.is_some() || step.admission.gate.is_some()
-                || step.workspace.preparation.as_ref().is_none_or(|p| p.worktree_path != path)
+            if !step.ordinary_unsent()
+                || step.workspace.scope != *scope
+                || step
+                    .workspace
+                    .preparation
+                    .as_ref()
+                    .is_none_or(|p| p.worktree_path != path)
                 || !core::task_checkout_outside_root(root, path)
             {
                 return Ok(Change::without_events(false));
@@ -535,6 +547,35 @@ impl Store {
             retain_cleanup_admission_tx(tx, params![id, encode_json(&step.admission)?])?;
             let events = record_cleanup_wait_tx(tx, id, scope, false, "workspace_outside_root", now, false)?;
             Ok(Change { value: true, events })
+        })
+    }
+
+    /// The first refs read failed and both frozen repository paths were
+    /// observed absent. Preserve the step; absence never proves removal.
+    pub fn park_missing_task_repository(
+        &mut self,
+        observed: &TaskCleanupStep,
+        now: i64,
+    ) -> Result<Change<bool>> {
+        self.task_write(|tx| {
+            let Some(step) = read_active_cleanup(tx, &observed.id)? else {
+                return Ok(Change::without_events(false));
+            };
+            if !step.ordinary_unsent()
+                || step.sender_boot.is_some()
+                || step.effect != observed.effect
+                || step.workspace.scope != observed.workspace.scope
+                || step.workspace.preparation != observed.workspace.preparation
+                || !cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
+            {
+                return Ok(Change::without_events(false));
+            }
+            let events =
+                wait_cleanup_tx(tx, &step, "worktree_frozen_repository_absent", now, false)?;
+            Ok(Change {
+                value: true,
+                events,
+            })
         })
     }
 
@@ -1005,6 +1046,12 @@ fn record_cleanup_wait_tx(
             "Swarm is keeping the retained checkout untouched because it belongs outside this daemon's worktree root.",
             Some("Use the daemon root that owns this Workspace; do not move or rebind the checkout."),
         ),
+        "worktree_frozen_repository_absent" => (
+            "Swarm will recheck the original repository on a new Task event or daemon restart.",
+            Some(
+                "Restore the original checkout and its Git common directory before retrying cleanup.",
+            ),
+        ),
         "dirty_workspace" => (
             "Swarm will recheck the archived Workspace.",
             Some("Preserve or remove uncommitted files before cleanup can proceed."),
@@ -1071,7 +1118,7 @@ fn cleanup_integrity() -> Error {
 fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
     crate::store_regression_tests::register_test_harness_metadata();
     let path = std::env::temp_dir().join(format!("swarm-phase-{}.db", ulid::Ulid::generate()));
-    let store = Store::open(&path).unwrap();
+    let mut store = Store::open(&path).unwrap();
     let db = &store.connection;
     db.execute_batch(
         r#"INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,project_id,
@@ -1115,6 +1162,62 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
     assert_ne!(remove_branch, wip);
     assert_ne!(remove_branch, remove_tree);
     assert_eq!(due(), remove_branch);
+
+    // A fresh controller sees the retained operation immediately. During
+    // this boot its ordinary suppression key leaves only the specific wait.
+    db.execute_batch(
+        r#"UPDATE integration_steps SET admissions=json_remove(admissions,'$.removal_wip');
+           UPDATE task_attempts SET route_binding_json='{"route_id":"r","routes_rev":1,"harness":"fixture",
+               "verified_version":"1","model":"m","account_id":"account","process_profile_id":"profile","process_profile_rev":"rev"}';
+           UPDATE task_attempt_custody SET stop_proof_json='{"kind":"confirmed_absent","observed_at_ms":2}';"#,
+    ).unwrap();
+    let observed = store.task_cleanup_step("step").unwrap();
+    db.execute_batch("UPDATE integration_steps SET sender_armed=1")
+        .unwrap();
+    assert!(
+        !store
+            .park_missing_task_repository(&observed, 4)
+            .unwrap()
+            .value
+    );
+    store
+        .connection
+        .execute_batch("UPDATE integration_steps SET sender_armed=0")
+        .unwrap();
+    let parked = store.park_missing_task_repository(&observed, 5).unwrap();
+    assert!(parked.value);
+    assert_eq!(parked.events.len(), 1);
+    assert!(
+        store
+            .park_missing_task_repository(&observed, 6)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+    let cleanup = ("cleanup", "step", None);
+    assert!(
+        store
+            .prepare_task_dispatch_wait("t", &[cleanup])
+            .unwrap()
+            .is_none()
+    );
+    let mixed = store
+        .prepare_task_dispatch_wait("t", &[cleanup, ("runtime", "other", None)])
+        .unwrap()
+        .unwrap();
+    assert!(mixed.reason.contains("other") && !mixed.reason.contains("step"));
+    assert!(
+        store
+            .due_task_cleanup("t", 6, "", |_| true)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .due_task_cleanup("t", 6, "", |id| id != "step")
+            .unwrap()
+            .is_none()
+    );
     drop(store);
     std::fs::remove_file(path).unwrap();
 }
