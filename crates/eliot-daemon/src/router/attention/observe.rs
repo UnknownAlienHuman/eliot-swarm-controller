@@ -153,18 +153,16 @@ fn capture_agent_on(
                 "Agent source state projection is invalid",
             )
         })?;
-    let last_model_progress_at = store.last_model_progress(agent_id, generation)?;
+    let (last_model_progress_at, native_progress_at) =
+        store.model_progress_times(agent_id, generation)?;
     let turn = agent
         .active_turn
         .as_deref()
         .map(|turn_id| store.get_turn(agent_id, generation, turn_id))
         .transpose()?
         .flatten();
-    let manager_progress_at = store
-        .native_model_progress(agent_id, generation)?
-        .into_iter()
-        .chain(turn.as_ref().and_then(|turn| turn.started_at))
-        .max();
+    let manager_progress_at =
+        native_progress_at.max(turn.as_ref().and_then(|turn| turn.started_at));
     let turn_command_id = match agent.active_turn.as_deref() {
         Some(turn_id) => store.turn_command_id(agent_id, generation, turn_id)?,
         None => None,

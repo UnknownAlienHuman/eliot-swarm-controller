@@ -532,10 +532,6 @@ impl Store {
         Ok(NativeChildrenAttentionPage { summary, next })
     }
 
-    pub fn native_model_progress(&self, agent: &str, generation: i64) -> Result<Option<i64>> {
-        native_progress(&self.connection, parse_agent_id(agent)?, generation)
-    }
-
     /// The host supplies the producer from its private connection, not the wire.
     pub fn register_native_child(
         &mut self,
