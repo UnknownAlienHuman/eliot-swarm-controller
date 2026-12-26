@@ -1,0 +1,25 @@
+name: Wave 0.2 damaged worktree admin witness
+on:
+  push:
+    branches: [ci/0-2-damaged-worktree-admin]
+    paths: [.github/workflows/wave0-damaged-admin-witness.yml]
+permissions:
+  contents: read
+jobs:
+  witness:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          cargo test --locked -p eliot-daemon --lib workspace_git::removal::absent_admin_tests::omitted_damaged_admin_is_not_absence -- --exact 2>&1 | tee witness.log
+          grep -F '1 passed; 0 failed' witness.log
