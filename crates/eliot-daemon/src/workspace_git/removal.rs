@@ -1123,7 +1123,7 @@ mod absent_admin_tests {
     }
 
     #[tokio::test]
-    async fn omitted_damaged_admin_is_not_absence() {
+    async fn worktree_absence_requires_physical_admin_removal() {
         let root = std::env::temp_dir().join(format!("swarm-absent-admin-{}", ulid::Ulid::generate()));
         fs::create_dir_all(root.join("repo")).unwrap();
         let root = fs::canonicalize(root).unwrap();
@@ -1177,6 +1177,27 @@ mod absent_admin_tests {
         assert_eq!(git(&repo, &["rev-parse", "refs/heads/target-test"]), tip);
         assert_eq!(git(&sibling, &["rev-parse", "HEAD"]), sibling_tip);
         assert!(listed("sibling-test"));
+        fs::rename(root.join("target-detached"), &target).unwrap();
+        fs::rename(admin.join("gitdir-damaged"), admin.join("gitdir")).unwrap();
+        assert!(listed("target-test"));
+        git(&repo, &["worktree", "remove", "../target"]);
+        assert!(!target.try_exists().unwrap() && !admin.try_exists().unwrap());
+        assert!(!listed("target-test"));
+        let proof = WorkspaceGit::new().unwrap()
+            .reconcile_unwritten_removal(&work, Some(tip.as_str()), Some(&binding))
+            .await.unwrap();
+        let Some(eliot_store::RemovalEvidence::Absent(WorkspaceRemovalOutcome::Removed {
+            repo_common_dir, worktree_path, branch, branch_retained,
+            directory_absent_before_remove, branch_absent_before_remove,
+        })) = proof else { panic!("missing exact positive removal evidence"); };
+        assert!(git_path_matches(Path::new(&repo_common_dir), &common));
+        assert!(git_path_matches(Path::new(&worktree_path), &target));
+        assert_eq!(branch, work.requested_branch);
+        assert!(branch_retained && directory_absent_before_remove && !branch_absent_before_remove);
+        assert_eq!(git(&repo, &["rev-parse", "refs/heads/target-test"]), tip);
+        assert_eq!(git(&sibling, &["rev-parse", "HEAD"]), sibling_tip);
+        assert!(listed("sibling-test"));
+        println!("stock Git removal verified: target and admin absent, exact branch and sibling retained");
         fs::remove_dir_all(root).unwrap();
     }
 }
