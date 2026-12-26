@@ -1,0 +1,100 @@
+name: Windows offline Store 233 to 234 control
+on:
+  push:
+    branches: [ci/windows-offline-store-233-234]
+    paths: [.github/workflows/windows-offline-store-233-234.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  offline-store:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 227931dce9a35f09d7248c8c0b0b5e218268b480
+          persist-credentials: false
+      - name: Build exact predecessor
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '227931dce9a35f09d7248c8c0b0b5e218268b480' -or (git status --porcelain --untracked-files=no)) { throw 'Wrong predecessor source' }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --release --locked -p eliot --bin swarm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $v = & ./target/release/swarm.exe --version
+          if ($LASTEXITCODE -ne 0 -or $v -notmatch '\+g227931dc\b' -or $v -match 'dirty') { throw "Wrong build: $v" }
+          Write-Output $v
+      - name: Retrieve verified candidate from the same repository
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'candidate-17888326694.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'candidate-17888326694'
+          $url = 'https://api.github.com/repos/UnknownAlienHuman/eliot-swarm-controller/actions/artifacts/17888326694/zip'
+          Invoke-WebRequest -Uri $url -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' } -OutFile $zip
+          if ((Get-FileHash -LiteralPath $zip).Hash -ne '9FAACF966F599179A579586A3000662EDE7E2C9FB0A15E664AF3F9CCF1FCA977') { throw 'Archive SHA mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          if ((Get-FileHash -LiteralPath (Join-Path $dir 'swarm.exe')).Hash -ne '4AB618F76EDDB243D4F44E73DE45A755A84F2AA961D75BF26FD40E9363936B27') { throw 'Candidate EXE SHA mismatch' }
+      - name: Run stock offline check against closed private Store copy
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class ReadOnlyDb {
+            [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_open_v2([MarshalAs(UnmanagedType.LPUTF8Str)] string path,out IntPtr db,int flags,IntPtr vfs);
+            [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_prepare_v2(IntPtr db,[MarshalAs(UnmanagedType.LPUTF8Str)] string sql,int bytes,out IntPtr stmt,IntPtr tail);
+            [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_step(IntPtr stmt);
+            [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_column_int(IntPtr stmt,int index);
+            [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_finalize(IntPtr stmt);
+            [DllImport("winsqlite3.dll", CallingConvention=CallingConvention.Cdecl)] static extern int sqlite3_close(IntPtr db);
+            public static int Scalar(string path,string sql) {
+              IntPtr db, stmt = IntPtr.Zero;
+              int rc = sqlite3_open_v2(path, out db, 1, IntPtr.Zero);
+              try {
+                if (rc != 0) throw new Exception("read-only open: " + rc);
+                rc = sqlite3_prepare_v2(db, sql, -1, out stmt, IntPtr.Zero);
+                if (rc != 0) throw new Exception("prepare: " + rc);
+                rc = sqlite3_step(stmt);
+                if (rc != 100) throw new Exception("step: " + rc);
+                return sqlite3_column_int(stmt, 0);
+              } finally {
+                if (stmt != IntPtr.Zero) sqlite3_finalize(stmt);
+                if (db != IntPtr.Zero) sqlite3_close(db);
+              }
+            }
+          }
+          '@
+          function Set-PrivateFile($path) {
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $acl = [Security.AccessControl.FileSecurity]::new()
+            $acl.SetOwner($sid)
+            $acl.SetAccessRuleProtection($true, $false)
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow'))
+            Set-Acl -LiteralPath $path -AclObject $acl
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'isolated-offline-store'
+          New-Item -ItemType Directory $root | Out-Null
+          $old = Join-Path $root '.eliot.db.update-01ARZ3NDEKTSV4RRFFQ69G5FAV.tmp'
+          $copy = Join-Path $root '.eliot.db.update-01ARZ3NDEKTSV4RRFFQ69G5FAW.tmp'
+          New-Item -ItemType File $old | Out-Null
+          Set-PrivateFile $old
+          & ./target/release/swarm.exe --operator-check-store $old
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $schema = 'SELECT max(version) FROM schema_migrations'
+          $constraint = "SELECT count(*) FROM sqlite_schema WHERE name='integration_steps' AND instr(sql,'checkpoint_branch')>0"
+          if ([ReadOnlyDb]::Scalar($old,$schema) -ne 233 -or [ReadOnlyDb]::Scalar($old,$constraint) -ne 0) { throw 'Wrong predecessor schema' }
+          if ((Test-Path "$old-wal") -or (Test-Path "$old-shm")) { throw 'Source Store still has WAL sidecars' }
+          $original = (Get-FileHash -LiteralPath $old).Hash
+          Copy-Item -LiteralPath $old -Destination $copy
+          Set-PrivateFile $copy
+          if ((Get-FileHash -LiteralPath $copy).Hash -ne $original) { throw 'Initial copy mismatched' }
+          $new = Join-Path $env:RUNNER_TEMP 'candidate-17888326694/swarm.exe'
+          & $new --operator-check-store $copy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ([ReadOnlyDb]::Scalar($copy,$schema) -ne 234 -or [ReadOnlyDb]::Scalar($copy,$constraint) -ne 1) { throw 'Wrong migrated schema' }
+          if ((Get-FileHash -LiteralPath $old).Hash -ne $original) { throw 'Original Store changed' }
+          Write-Output 'offline Windows Store 233 -> 234 verified, original SHA unchanged; no daemon or Task'
