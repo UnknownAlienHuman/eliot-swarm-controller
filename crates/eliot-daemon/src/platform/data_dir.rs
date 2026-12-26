@@ -195,8 +195,7 @@ pub(crate) fn repair_startup_data_root(path: &Path) -> Result<Vec<ForeignDataDir
         && repairable_data_dir_acl(&error)
     {
         check_acl_repair_target(path, error)?;
-        validate_root_files_before_repair(path)?;
-        return repair_managed_dir_acl(path);
+        return repair_data_root(path);
     }
     let _ = path;
     Ok(Vec::new())
@@ -205,10 +204,7 @@ pub(crate) fn repair_startup_data_root(path: &Path) -> Result<Vec<ForeignDataDir
 pub(crate) fn repair_live_data_root(path: &Path) -> Result<Vec<ForeignDataDirAce>> {
     match validate_private_root(path) {
         Ok(()) => Ok(Vec::new()),
-        Err(error) if repairable_data_dir_acl(&error) => {
-            validate_root_files_before_repair(path)?;
-            repair_managed_dir_acl(path)
-        }
+        Err(error) if repairable_data_dir_acl(&error) => repair_data_root(path),
         Err(error) if error.code == ErrorCode::UnsafeDataDir && error.failure_where.is_none() => {
             Err(error.with_where(DATA_DIR_ACL_UNREPAIRABLE_LOCATION))
         }
@@ -216,32 +212,48 @@ pub(crate) fn repair_live_data_root(path: &Path) -> Result<Vec<ForeignDataDirAce
     }
 }
 
-fn validate_root_files_before_repair(path: &Path) -> Result<()> {
+fn repair_data_root(path: &Path) -> Result<Vec<ForeignDataDirAce>> {
     let checked = validate_existing_file(&path.join(OWNER_TOKEN_FILE), validate_private_file)
-        .and_then(|()| validate_existing_file(&path.join(DAEMON_LOCK_FILE), validate_private_file))
-        .and_then(|()| validate_store_files(path));
+        .and_then(|()| validate_existing_file(&path.join(DAEMON_LOCK_FILE), validate_private_file));
+    #[cfg(windows)]
+    let checked = checked.and_then(|()| {
+        validate_store_files_with(path, super::windows::validate_store_file_before_root_repair)
+    });
     checked.map_err(|error| {
-        if error.code == ErrorCode::UnsafePrivateFile {
+        if matches!(
+            error.code,
+            ErrorCode::UnsafePrivateFile | ErrorCode::UnsafeDataDir
+        ) {
             error.with_where(DATA_DIR_ACL_UNREPAIRABLE_LOCATION)
         } else {
             error
         }
-    })
+    })?;
+    let removed = repair_managed_dir_acl(path)?;
+    // A repaired parent won't trigger another pass over the files.
+    validate_store_files(path)
+        .map_err(|error| error.with_where(DATA_DIR_ACL_UNREPAIRABLE_LOCATION))?;
+    Ok(removed)
 }
 
-/// Validate existing SQLite files before opening a database or repairing its
-/// directory, where NTFS might otherwise replace inherited file access.
+/// Strict check before opening SQLite and after repairing its parent.
 pub(crate) fn validate_store_files(root: &Path) -> Result<()> {
     #[cfg(windows)]
+    validate_store_files_with(root, super::windows::validate_store_file)?;
+    let _ = root;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn validate_store_files_with(root: &Path, validate: fn(&Path) -> Result<()>) -> Result<()> {
     for name in [
         "eliot.db",
         "eliot.db-wal",
         "eliot.db-shm",
         "eliot.db-journal",
     ] {
-        validate_existing_file(&root.join(name), super::windows::validate_store_file)?;
+        validate_existing_file(&root.join(name), validate)?;
     }
-    let _ = root;
     Ok(())
 }
 
