@@ -185,6 +185,12 @@ A missing managed worktree can be proved from its first missing path component u
 
 A finished Task's retained PR with no current removal authority can settle from readback: the original publication receipt still matches the registered endpoint, Git advertises no exact head ref, and the forge confirms that exact PR is closed (including merged). Before closing the local ledger, Store rechecks the terminal Task, artifact and frozen receipt. This path may confirm a historical receipt across registration revisions, but the current publication binding must match and must not change during the observation. If the current registration still allows Git Credential Manager, the exact head read pins the current helper for its private read-only view; the original receipt stays unchanged. It mutates neither PR nor ref. Missing, contradictory or unreadable evidence keeps one Owner wait without a timer. The daemon rechecks it on boot, accepted Automation updates or restoration of open mode; there is no separate per-record retry command or polling of the forge.
 
+When a registration interval expires, the same readback can settle a retained
+Task branch with no sender. Its published push must match exactly one published
+PR step by candidate, transport and tip. A removed PR artifact alone proves
+neither PR closure nor branch absence. Store rechecks both steps on settlement
+(`task_integration.rs:1640`; `git_cleanup_registration_writer_rechecks_late_matching_commit`).
+
 Clean checkouts use normal Git removal. For covered edits, cleanup moves the
 checkout aside and verifies the staged copy again before forced removal.
 Each index entry must match the parent or WIP, and the files must match the

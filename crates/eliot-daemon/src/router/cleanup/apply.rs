@@ -198,9 +198,12 @@ impl Router {
                 }
             }
             Err(GitRemovalFailure::Failed(error)) => {
+                let historical_branch = error.failure_where.as_deref()
+                    == Some("publication.admission.registration")
+                    && eliot_store::can_park_missing_cleanup_registration(&row);
                 let (error, observation_failed) = if error.code == ErrorCode::StaleSubject
-                    && row.kind == "pull_request"
                     && row.state == "retained"
+                    && (row.kind == "pull_request" || historical_branch)
                 {
                     match self.observe_finished_task_pr(&row).await {
                         Ok(Some(proof)) => {
@@ -275,8 +278,8 @@ impl Router {
         Ok(())
     }
 
-    /// A retained PR can be settled from readback even if removing it is no
-    /// longer authorized. The receipt is a read target, never a write lease.
+    /// A retained PR or its published head can be settled from readback.
+    /// The receipt is a read target, never a write lease.
     async fn observe_finished_task_pr(
         &self,
         row: &eliot_store::GitResource,
