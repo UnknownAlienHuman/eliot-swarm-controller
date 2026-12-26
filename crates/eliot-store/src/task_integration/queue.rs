@@ -1072,11 +1072,8 @@ mod rebuild_fifo_tests {
     #[test]
     fn publication_registration_absence_is_not_missing_policy() {
         crate::store_regression_tests::register_test_harness_metadata();
-        let root = std::env::temp_dir().join(format!(
-            "swarm-publication-registration-{}",
-            ulid::Ulid::generate()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let store = Store::open(&root.join("eliot.db")).unwrap();
         let transport = FrozenGitFetch {
             repository: "project".into(),
@@ -1109,7 +1106,7 @@ mod rebuild_fifo_tests {
         assert_eq!(error.code, ErrorCode::StaleSubject);
         assert_ne!(error.message, publication_registration_unavailable().message);
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        temp.close().unwrap();
     }
 
     #[test]

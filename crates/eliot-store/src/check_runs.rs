@@ -3546,8 +3546,8 @@ pub(super) fn ci_stale(message: &str) -> Error {
 #[test]
 fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence() {
     crate::store_regression_tests::register_test_harness_metadata();
-    let root = std::env::temp_dir().join(format!("swarm-check-series-{}", ulid::Ulid::generate()));
-    std::fs::create_dir(&root).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
     let mut store = Store::open(&root.join("eliot.db")).unwrap();
     let mut workflow = core::api::WorkflowDefinition::default();
     workflow.gate.claim = "owner".into();
@@ -3670,5 +3670,5 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
     }
     assert_ne!(selected[1], selected[2]);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    temp.close().unwrap();
 }

@@ -1136,8 +1136,8 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
             false,
         ),
     ] {
-        let root = std::env::temp_dir().join(format!("swarm-transfer-grant-{}", id()));
-        std::fs::create_dir(&root).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let mut store = Store::open(&root.join("eliot.db")).unwrap();
         let checkout = root.to_string_lossy().into_owned();
         let mut project = ProjectRegistrationInput {
@@ -1368,6 +1368,6 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
             assert!(decisions.is_err_and(|e| e.code == ErrorCode::NotAllowed));
         }
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        temp.close().unwrap();
     }
 }

@@ -1455,8 +1455,8 @@ fn change_admission_requires_registered_origin_but_preserves_report_replay() {
 
     crate::store_regression_tests::register_test_harness_metadata();
     let id = || ulid::Ulid::generate().to_string();
-    let root = std::env::temp_dir().join(format!("swarm-publish-admission-{}", id()));
-    std::fs::create_dir(&root).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
     let path = root.join("eliot.db");
     let at = ulid::Ulid::generate().timestamp_ms() as i64;
     let mut store = Store::open(&path).unwrap();
@@ -1600,5 +1600,5 @@ fn change_admission_requires_registered_origin_but_preserves_report_replay() {
     assert!(!task_control_replay_active(&restored.connection).unwrap());
     drop(restored);
     drop(legacy);
-    std::fs::remove_dir_all(root).unwrap();
+    temp.close().unwrap();
 }

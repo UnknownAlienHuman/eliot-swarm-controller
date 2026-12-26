@@ -1613,8 +1613,8 @@ pub(super) fn write_candidates(plans: &str, recheck: bool) -> String {
 #[test]
 fn released_event_below_snapshot_floor_still_prepares_writer_work() {
     crate::store_regression_tests::register_test_harness_metadata();
-    let root = std::env::temp_dir().join(format!("swarm-retention-event-{}", ulid::Ulid::generate()));
-    std::fs::create_dir(&root).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
     let path = root.join("eliot.db");
     let mut writer = Store::open(&path).unwrap();
     let event = writer.commit_observe_event(
@@ -1643,5 +1643,5 @@ fn released_event_below_snapshot_floor_still_prepares_writer_work() {
     assert!(batches.into_iter().all(|batch| !matches!(batch.0, RetentionOperation::Events { .. })));
     drop(readers);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
+    temp.close().unwrap();
 }

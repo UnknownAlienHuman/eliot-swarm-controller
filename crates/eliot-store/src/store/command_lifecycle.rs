@@ -537,8 +537,8 @@ pub(crate) fn terminalize_generation_commands(
 #[test]
 fn harness_upgrade_resume_requires_latest_proven_unconsumed_stop() {
     crate::store_regression_tests::register_test_harness_metadata();
-    let root = std::env::temp_dir().join(format!("swarm-harness-upgrade-{}", Ulid::generate()));
-    std::fs::create_dir(&root).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
     let path = root.join("eliot.db");
     let store = Store::open(&path).unwrap();
     let readers = crate::ProjectionReaders::new(path);
@@ -613,5 +613,5 @@ fn harness_upgrade_resume_requires_latest_proven_unconsumed_stop() {
     drop(snapshot);
     drop(readers);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    temp.close().unwrap();
 }

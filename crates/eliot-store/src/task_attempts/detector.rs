@@ -1646,8 +1646,8 @@ fn task_check_evidence_on(
 #[cfg(test)]
 #[test]
 fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
-    let root = std::env::temp_dir().join(format!("swarm-detector-receipt-{}", ulid::Ulid::generate()));
-    std::fs::create_dir(&root).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
     let path = root.join("eliot.db");
     let mut store = Store::open(&path).unwrap();
     let scope = CommandScope {
@@ -1934,5 +1934,5 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
         &store.connection, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 1, 1, "analyst-b", &subject.packet_digest,
     ).unwrap(), None);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    temp.close().unwrap();
 }

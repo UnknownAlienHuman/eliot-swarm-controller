@@ -2160,17 +2160,8 @@ pub(crate) async fn run_cleanup_transport(
 #[cfg(test)]
 #[tokio::test]
 async fn unavailable_origin_does_not_reserve_private_transport() {
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    let scratch = Scratch(
-        std::env::temp_dir().join(format!("swarm-transport-preflight-{}", Ulid::generate())),
-    );
-    let data = crate::platform::DataDir::open(&scratch.0).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let data = crate::platform::DataDir::open(scratch.path().join("data")).unwrap();
     let root = std::fs::canonicalize(data.path()).unwrap();
     let id = Ulid::generate().to_string();
     let absent = root.join("temporarily-unavailable.git");

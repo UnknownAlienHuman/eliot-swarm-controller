@@ -163,8 +163,8 @@ mod instance_tests {
 
         crate::store_regression_tests::register_test_harness_metadata();
         let id = || ulid::Ulid::generate().to_string();
-        let root = std::env::temp_dir().join(format!("swarm-instance-start-{}", id()));
-        std::fs::create_dir(&root).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let path = root.join("eliot.db");
         let now = ulid::Ulid::generate().timestamp_ms() as i64;
         let mut store = Store::open(&path).unwrap();
@@ -277,6 +277,6 @@ mod instance_tests {
         assert!(reopened.retired_task_instances(None).unwrap().is_empty());
         drop(db);
         drop(reopened);
-        std::fs::remove_dir_all(root).unwrap();
+        temp.close().unwrap();
     }
 }
