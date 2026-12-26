@@ -1216,6 +1216,112 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
          VALUES (?1,1,?2,'task',?3,1)",
         params![task, attempt, workspace],
     ).unwrap();
+    // A terminal Task may still carry the owner pause in its durable receipt.
+    // Exercise the actual admission fence without issuing a Git command.
+    for case in [
+        "cancelled",
+        "paused",
+        "unsettled",
+        "wrong_attempt",
+        "incomplete",
+        "sender",
+        "stale_sender",
+        "old_oid",
+        "foreign_ref",
+        "cloud_ref",
+        "remote_branch",
+        "pull_request",
+    ] {
+        let tx = store.connection.transaction().unwrap();
+        let op = id();
+        let status = if case == "paused" {
+            "held"
+        } else {
+            "cancelled"
+        };
+        tx.execute(
+            "UPDATE tasks SET status=?2,held_reason='blocked:owner_stop' WHERE id=?1",
+            params![task, status],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,
+                transport,admissions,new_oid,updated_at,outcome)
+             VALUES (?1,?2,1,1,?3,'cleanup',?4,?5,'{}','{}',?6,1,'ok')",
+            params![
+                op,
+                task,
+                checkout,
+                if case == "unsettled" {
+                    "unknown"
+                } else {
+                    "done"
+                },
+                json!({"scope":scope}).to_string(),
+                oid
+            ],
+        )
+        .unwrap();
+        let mut body = json!({
+            "id":"archive", "kind":"archive_ref", "state":"retained", "task":task, "gen":1,
+            "attempt":attempt, "op_id":op, "repo":checkout, "common":checkout,
+            "reference":format!("refs/swarm/archive/{task}-g1"), "oid":oid
+        });
+        match case {
+            "incomplete" => body["removal"] = json!("prior"),
+            "sender" | "stale_sender" => {
+                body["removal"] = json!("prior");
+                body["boot"] = json!("boot");
+                body["armed"] = json!(true);
+            }
+            "wrong_attempt" => body["attempt"] = json!(id()),
+            "foreign_ref" => body["reference"] = json!("refs/eliot/archive/other"),
+            "cloud_ref" | "remote_branch" | "pull_request" => body["kind"] = json!(case),
+            _ => {}
+        }
+        record_git_tx(&tx, "archive", "archive", body.clone()).unwrap();
+        let mut row = serde_json::from_value::<GitResource>(body).unwrap();
+        if case == "old_oid" {
+            row.oid = "b".repeat(40);
+        }
+        if case == "stale_sender" {
+            row.armed = false;
+        }
+        let result = Store::begin_git_removal_tx(&tx, &row, "remove", "boot");
+        if case == "cancelled" {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().code,
+                ErrorCode::IdentityChanged,
+                "{case}"
+            );
+        }
+        let raw: String = tx
+            .query_row("SELECT body FROM artifacts WHERE id='archive'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut current: GitResource = serde_json::from_str(&raw).unwrap();
+        if case != "cancelled" {
+            assert_eq!(current.state, "retained", "{case}");
+            continue;
+        }
+        // Restart before the local CAS, then a failed CAS retained for readback.
+        assert_eq!(current.state, "removing");
+        assert_eq!(current.removal.as_deref(), Some("remove"));
+        Store::begin_git_removal_tx(&tx, &current, "next", "second").unwrap();
+        tx.execute(
+            "UPDATE artifacts SET body=json_set(body,'$.state','retained') WHERE id='archive'",
+            [],
+        )
+        .unwrap();
+        current.state = "retained".into();
+        assert!(Store::begin_git_removal_tx(&tx, &current, "stale", "boot").is_err());
+        current.removal = Some("next".into());
+        current.boot = Some("second".into());
+        Store::begin_git_removal_tx(&tx, &current, "retry", "third").unwrap();
+    }
     let mut rows = Vec::new();
     for path in ["park-first", "commit-first", "sender-first"] {
         let op = id();
@@ -1484,16 +1590,44 @@ impl Store {
         op: &str,
         boot: &str,
     ) -> Result<()> {
+        // Cancellation can retain the former pause reason. Only a completed
+        // cleanup for this Task's local archive can disprove that pause here.
+        let archive_task = row.task.as_deref().filter(|_| {
+            row.kind == "archive_ref"
+                && row.reference.starts_with("refs/swarm/archive/")
+                && row.branch.is_none()
+                && row.remote.is_none()
+                // A failed local ref CAS keeps its operation identity for readback.
+                && row.removal.is_some() == row.boot.is_some()
+                && !row.armed
+                && row.process.is_none()
+        });
         let changed = db!(tx.execute(
             &format!(
                 "UPDATE artifacts SET body=json_set(body,'$.state','removing','$.removal',?4,
                         '$.boot',?5,'$.armed',json('false'),'$.process',NULL)
                  WHERE id IN (SELECT a.id {RELEASED_GIT} AND a.id=?1 AND a.cleanup_state=?2
                   AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=json_extract(a.body,'$.task')
-                    AND t.held_reason='blocked:owner_stop')
+                    AND t.held_reason='blocked:owner_stop'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM integration_steps s
+                      WHERE t.id=?6 AND t.status='cancelled' AND s.task_id=t.id
+                        AND s.id=?9 AND s.id=json_extract(a.body,'$.op_id') AND s.gen=a.generation
+                        AND s.kind='cleanup' AND s.state='done' AND s.outcome='ok'
+                        AND s.sender_armed=0 AND s.sender_process IS NULL AND s.new_oid=?3
+                        AND json_extract(s.input,'$.scope.attempt_id')=json_extract(a.body,'$.attempt')
+                        AND json_extract(a.body,'$.kind')='archive_ref'
+                        AND json_extract(a.body,'$.branch') IS NULL AND json_extract(a.body,'$.workspace') IS NULL
+                        AND json_extract(a.body,'$.remote') IS NULL
+                        AND json_extract(a.body,'$.reference')=?7 AND s.common_dir=?8
+                        AND json_extract(a.body,'$.common')=s.common_dir
+                        AND json_extract(a.body,'$.removal') IS ?10 AND json_extract(a.body,'$.boot') IS ?11
+                        AND json_extract(a.body,'$.process') IS NULL
+                        AND COALESCE(json_extract(a.body,'$.armed'),0)=0))
                   AND json_extract(a.body,'$.oid')=?3)"
             ),
-            params![row.id, row.state, row.oid, op, boot]
+            params![row.id, row.state, row.oid, op, boot, archive_task, row.reference, row.common,
+                row.op_id, row.removal, row.boot]
         ));
         if changed != 1 {
             return Err(Error::new(
