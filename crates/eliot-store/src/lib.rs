@@ -634,6 +634,95 @@ mod store_regression_tests {
             .unwrap();
         }
         assert!(due_cleanup().is_some());
+        // A different case: the process was recorded and a live Stop retry
+        // owns recovery. Its deadline need not match the shared custody wait.
+        let stop_due = later + 10_000;
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute(
+                "UPDATE task_runtime_intents SET state='applied',reason=NULL
+                 WHERE attempt_id=?1 AND kind='start'",
+                [&parked_attempt],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE task_attempt_custody SET process_identity_json=?2 WHERE attempt_id=?1",
+                params![
+                    parked_attempt,
+                    json!({"pid":1,"start_time":10,"host_boot_id":"fixture"}).to_string()
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE tasks SET counters=json_set(counters,?2,?3) WHERE id=?1",
+                params![
+                    parked,
+                    format!("$.waits.task-custody:{parked_attempt}.value.next_at_ms"),
+                    later + 1
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE task_runtime_intents SET reason=json_set(reason,'$.wait.retry_at_ms',?2)
+                 WHERE attempt_id=?1 AND kind='stop'",
+                params![parked_attempt, stop_due],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_none());
+            assert_eq!(
+                store
+                    .task_controller_deadlines(later, &Default::default(), Some(&parked), &[], "")
+                    .unwrap(),
+                vec![(Some(parked.clone()), stop_due)]
+            );
+            let inbox = store
+                .owner_projection_from_snapshot(
+                    later,
+                    &Default::default(),
+                    Some(OwnerInboxPage {
+                        after: None,
+                        aged_only: false,
+                        limit: 20,
+                    }),
+                )
+                .unwrap();
+            assert!(!inbox.items.iter().any(|item| item.subject == cleanup));
+            let active = inbox
+                .items
+                .iter()
+                .find(|item| item.subject == format!("task:{parked}"))
+                .unwrap();
+            assert_eq!(active.detail.as_deref(), Some("Runtime is still draining"));
+            assert_eq!(active.wait.as_ref().unwrap().next_at_ms, Some(stop_due));
+            let (scope, control, kind, state) = store
+                .task_runtime_dispatch(&parked, stop_due, |_| true)
+                .unwrap()
+                .unwrap();
+            assert!(control);
+            assert_eq!(scope.attempt_id, parked_attempt);
+            assert_eq!(kind, crate::TaskIntentKind::Stop);
+            assert_eq!(state, crate::TaskDispatchState::Unknown);
+            // A sender may have acted, or the retry clock may be missing.
+            // Neither is an inert ordinary cleanup behind a proven retry.
+            db.execute(
+                "UPDATE integration_steps SET sender_started=1 WHERE id=?1",
+                [&step],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_some());
+            db.execute(
+                "UPDATE integration_steps SET sender_started=0 WHERE id=?1",
+                [&step],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_none());
+            db.execute(
+                "UPDATE task_runtime_intents SET reason=NULL WHERE attempt_id=?1 AND kind='stop'",
+                [&parked_attempt],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_some());
+        }
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

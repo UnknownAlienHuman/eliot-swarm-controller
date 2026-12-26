@@ -538,7 +538,7 @@ fn project_task_scoped_waits(
                  AND json_extract(j.input,'$.scope.attempt_id')=t.current_attempt_id
                  AND json_extract(j.admissions,'$.effect') IS NOT 'remove_remote_branch'
                  AND {}))",
-            super::task_attempts::PARKED_START_CLEANUP
+            super::task_attempts::CUSTODY_BLOCKED_CLEANUP
         ),
         predicate,
         bindings,

@@ -55,27 +55,44 @@ macro_rules! cleanup_outside_root_filter {
     };
 }
 
-// An ordinary cleanup cannot settle the Start that holds this Attempt.
-macro_rules! parked_start_cleanup {
+// An ordinary cleanup cannot settle this Attempt's parked Start or its
+// independently scheduled Stop. Either blocks task_cleanup_workspace_on.
+macro_rules! custody_blocked_cleanup {
     () => {
         concat!("(", ordinary_cleanup_park!("agent_not_quiescent"), "
-           AND j.sender_started IS 0
-           AND c.process_identity_json IS NULL AND c.stop_proof_json IS NULL
+           AND j.sender_started IS 0 AND c.stop_proof_json IS NULL
            AND t.status='cancelled' AND t.gen=c.gen AND t.current_attempt_id IS c.attempt_id
            AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.reason')
                IS 'task_custody_unproven'
-           AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.next_at_ms')
-               IS NULL
-           AND EXISTS (SELECT 1 FROM task_runtime_intents parked
-             WHERE parked.state IN ('planned','sending','unknown') AND parked.state<>'planned'
-               AND parked.task_id=c.task_id AND parked.gen=c.gen AND parked.attempt_id=c.attempt_id
-               AND parked.kind='start'
-               AND (CASE WHEN json_valid(parked.reason)
-                         THEN json_extract(parked.reason,'$.wait.owner_wait') END) IS 1))")
+           AND ((c.process_identity_json IS NULL
+             AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.next_at_ms') IS NULL
+             AND EXISTS (SELECT 1 FROM task_runtime_intents parked
+               WHERE parked.state IN ('planned','sending','unknown') AND parked.state<>'planned'
+                 AND parked.task_id=c.task_id AND parked.gen=c.gen AND parked.attempt_id=c.attempt_id
+                 AND parked.kind='start'
+                 AND (CASE WHEN json_valid(parked.reason)
+                           THEN json_extract(parked.reason,'$.wait.owner_wait') END) IS 1))
+           OR (c.process_identity_json IS NOT NULL
+             AND json_type(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.next_at_ms') IS 'integer'
+             AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.owner_action') IS NULL
+             AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes rr
+               WHERE rr.swarm_task_id=c.task_id AND rr.gen=c.gen AND rr.attempt_id=c.attempt_id)
+             AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
+               WHERE pending.task_id=c.task_id AND pending.gen=c.gen AND pending.attempt_id=c.attempt_id
+                 AND pending.kind='start' AND pending.state IN ('planned','sending','unknown'))
+             -- A Start readback can refresh the shared wait. Only the Stop's own
+             -- retry clock proves it is still scheduled, even when overdue.
+             AND EXISTS (SELECT 1 FROM task_runtime_intents stop
+               WHERE stop.state IN ('planned','sending','unknown') AND stop.state='unknown'
+                 AND stop.task_id=c.task_id AND stop.gen=c.gen AND stop.attempt_id=c.attempt_id
+                 AND stop.kind='stop' AND CASE WHEN json_valid(stop.reason) THEN
+                   json_type(stop.reason,'$.wait.retry_at_ms') IS 'integer'
+                   AND json_extract(stop.reason,'$.wait.retry_at_ms')>stop.updated_at
+                   AND json_extract(stop.reason,'$.wait.owner_wait') IS NOT 1 END))))")
     };
 }
 
-pub(crate) const PARKED_START_CLEANUP: &str = parked_start_cleanup!();
+pub(crate) const CUSTODY_BLOCKED_CLEANUP: &str = custody_blocked_cleanup!();
 
 // Discovery finds the original Start in Runtime history. Admission binds
 // that exact receipt by key and rechecks the same live cleanup predicates.
@@ -159,7 +176,7 @@ macro_rules! task_workspace_cleanups {
               AND pending.state IN ('planned','sending','unknown'))
       ))
       AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))
-", cleanup_outside_root_filter!(), " AND NOT ", parked_start_cleanup!())
+", cleanup_outside_root_filter!(), " AND NOT ", custody_blocked_cleanup!())
     };
 }
 
