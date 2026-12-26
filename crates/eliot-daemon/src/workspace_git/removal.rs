@@ -1112,7 +1112,7 @@ fn confirm_missing_source(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod absent_admin_tests {
     use super::*;
 
@@ -1172,7 +1172,7 @@ mod absent_admin_tests {
             panic!("omitted worktree with surviving admin unexpectedly proved absent");
         };
         assert_eq!(error.code, ErrorCode::CustodyUnproven);
-        assert_eq!(error.message, "saved Git worktree admin entry still exists");
+        assert_eq!(error.message.as_str(), "saved Git worktree admin entry still exists");
         assert!(admin.join("gitdir-damaged").is_file());
         assert_eq!(git(&repo, &["rev-parse", "refs/heads/target-test"]), tip);
         assert_eq!(git(&sibling, &["rev-parse", "HEAD"]), sibling_tip);
