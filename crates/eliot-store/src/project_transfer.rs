@@ -231,6 +231,7 @@ impl Store {
                         "INSERT INTO project_transfers(project,intent,saved_context) VALUES (?1,?2,?3)",
                         params![request.project, request.id, saved_context],
                     ));
+                    value.assignment = read_assignment(tx, &request.project)?;
                     value.saved_context = saved_context.clone();
                     value.outcome = ProjectTransferOutcome::Draining;
                     if let Some(from) = from {
@@ -246,6 +247,7 @@ impl Store {
                         value.blockers.push(blocker("replacement_custody_open", Some(launch.id)));
                     } else {
                         delete_intent(tx, &request.project)?;
+                        value.assignment = read_assignment(tx, &request.project)?;
                         value.outcome = ProjectTransferOutcome::Cancelled;
                     }
                 }
@@ -1302,6 +1304,49 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
                 store
                     .current_project_decisions("agent:a2:2", &current)
                     .is_err()
+            );
+            // Receipts describe the committed fence, including on exact replay.
+            let intent = id();
+            let begin = ProjectTransferRequest {
+                id: intent.clone(),
+                project: registration.id.clone(),
+                expected_revision: assignment.revision,
+                action: ProjectTransferAction::Begin {
+                    saved_context: None,
+                },
+            };
+            let cancel = ProjectTransferRequest {
+                id: id(),
+                action: ProjectTransferAction::Cancel { intent },
+                ..begin.clone()
+            };
+            let transfer = |store: &mut Store, request: &ProjectTransferRequest| {
+                store
+                    .project_transfer(
+                        request,
+                        None,
+                        &core::SecretPolicy::default(),
+                        MailLimits::default(),
+                        None,
+                        now,
+                    )
+                    .unwrap()
+                    .value
+            };
+            let draining = transfer(&mut store, &begin);
+            assert_eq!(draining.outcome, ProjectTransferOutcome::Draining);
+            assert!(draining.assignment.decision_registration_revision.is_none());
+            assert_eq!(
+                draining.assignment,
+                store.project_assignment("owner", "fixture").unwrap()
+            );
+            let cancelled = transfer(&mut store, &cancel);
+            assert_eq!(cancelled.outcome, ProjectTransferOutcome::Cancelled);
+            assert_eq!(cancelled.assignment, assignment);
+            assert_eq!(transfer(&mut store, &begin), draining);
+            assert_eq!(
+                store.project_assignment("owner", "fixture").unwrap(),
+                assignment
             );
             store
                 .release_project_manager(
