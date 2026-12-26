@@ -1048,7 +1048,7 @@ impl Monitoring {
             store.list_processes(&owner(&agent.id, agent.generation), None, PAGE_LIMIT)?;
         let last_model_progress = store.last_model_progress(&agent.id, agent.generation)?;
         let sources = store.list_source_states(&agent.id, agent.generation);
-        let workspace = Self::read_workspace_facts(store, agent);
+        let workspace = Self::read_workspace_facts(store, agent, sources.as_deref().ok());
         let git = Self::read_git_facts(store, agent);
         let cacheable = sources.is_ok()
             && workspace.is_ok()
@@ -1106,18 +1106,29 @@ impl Monitoring {
 
     /// Workspace observation names the retained preparation target even
     /// when its generation is ahead of the Agent's native generation.
-    fn read_workspace_facts(store: &Store, agent: &Agent) -> Result<Option<WorkspaceFacts>> {
+    fn read_workspace_facts(
+        store: &Store,
+        agent: &Agent,
+        agent_sources: Option<&[Value]>,
+    ) -> Result<Option<WorkspaceFacts>> {
         let Some(preparation) = store.get_workspace(&agent.id)? else {
             return Ok(None);
         };
         let generation = preparation.target_generation;
         let processes =
             store.list_processes(&workspace_owner(&agent.id, generation), None, PAGE_LIMIT)?;
-        let source = store
-            .list_source_states(&agent.id, generation)?
-            .into_iter()
+        let workspace_sources;
+        let states = match agent_sources {
+            Some(states) if generation == agent.generation => states,
+            _ => {
+                workspace_sources = store.list_source_states(&agent.id, generation)?;
+                &workspace_sources
+            }
+        };
+        let source = states
+            .iter()
             .find(|state| state.get("source").and_then(Value::as_str) == Some("workspace_process"))
-            .map(serde_json::from_value::<SourceState>)
+            .map(SourceState::deserialize)
             .transpose()
             .or_json_error(
                 ErrorCode::Internal,
