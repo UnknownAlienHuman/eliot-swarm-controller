@@ -153,15 +153,16 @@ async fn run_cleanup_inventory_discovery(
     Ok(())
 }
 
-/// Run a full pass independently of command and workspace reconciliation.
+/// Restart forgets all waits. The timer checks for changed inputs only.
 async fn run_historical_turn_reconciliation(
     router: crate::router::Router,
     policy: Arc<SecretPolicy>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    let mut scan = Default::default();
     while !*shutdown.borrow() {
         let result = tokio::select! {
-            result = router.reconcile_historical_turn_evidence() => result,
+            result = router.scan_historical_turns(Some(&mut scan)) => result,
             _ = shutdown.changed() => return Ok(()),
         };
         if let Err(error) = result {

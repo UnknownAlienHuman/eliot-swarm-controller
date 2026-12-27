@@ -27,18 +27,30 @@ impl Store {
         binding(&self.connection, parse_agent_id(agent)?, generation, turn)
     }
 
-    /// Page only keys under the writer lock. Resolve the exact binding when
-    /// the reader starts, and recheck it in the settlement transaction.
+    /// Page indexed wake hints, not the history itself. A late native event
+    /// can change the binding or prove a terminal without updating the Agent.
     pub fn historical_unknown_turn_keys(
         &self,
         after: Option<&HistoricalTurnCursor>,
-    ) -> Result<Vec<HistoricalTurnCursor>> {
+    ) -> Result<Vec<(HistoricalTurnCursor, [i64; 4])>> {
         let mut statement = self
             .connection
             .prepare_cached(
-                "SELECT agent,generation,turn_id FROM turns
-             WHERE state='unknown' AND (agent,generation,turn_id) > (?1,?2,?3)
-             ORDER BY agent,generation,turn_id LIMIT ?4",
+                "SELECT t.agent,t.generation,t.turn_id,a.generation,a.updated_at,
+                    COALESCE((SELECT MAX(last_store_seq) FROM source_state
+                        WHERE agent=t.agent AND generation=t.generation
+                          AND source IN ('stream','transcript')),0),
+                    COALESCE((SELECT e.seq FROM events e INDEXED BY owner_inbox_turn_events
+                        WHERE e.agent=t.agent AND e.generation=t.generation
+                          AND json_type(e.data,'$.turn_id')='text'
+                          AND CAST(json_extract(e.data,'$.turn_id') AS TEXT)=t.turn_id
+                        ORDER BY e.seq DESC LIMIT 1),0)
+                 FROM turns t INDEXED BY owner_inbox_unknown_turns
+                 CROSS JOIN agents a ON a.id=t.agent
+                 WHERE t.state='unknown' AND (t.agent,t.generation,t.turn_id) > (?1,?2,?3)
+                   AND (t.generation<a.generation OR
+                        (t.generation=a.generation AND a.active_turn IS NOT t.turn_id))
+                 ORDER BY t.agent,t.generation,t.turn_id LIMIT ?4",
             )
             .map_err(sql_error!())?;
         let after = after.cloned().unwrap_or_default();
@@ -47,9 +59,8 @@ impl Store {
                 params![after.0, after.1, after.2, MAX_PAGE_ENTRIES as i64],
                 |r| {
                     Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
+                        (r.get(0)?, r.get(1)?, r.get(2)?),
+                        [r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?],
                     ))
                 },
             )

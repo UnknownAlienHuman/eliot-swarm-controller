@@ -124,16 +124,49 @@ impl PluginHost {
             .map_err(|_| Error::new(ErrorCode::Unavailable, "Muse custody probe stopped"))?
     }
 
-    /// Skip generations whose native history reader already refused support.
+    /// Watch only session directories selected by the retained environment.
+    /// Paths are wake hints; the adapter still verifies the store and turn.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn history_roots(turn: &eliot_store::HistoricalTurn) -> Vec<std::path::PathBuf> {
+        use std::path::PathBuf;
+        if !eliot_plugin::turn_readback::is_native_uuid(&turn.native_ref) {
+            return Vec::new();
+        }
+        let env = history_environment(&turn.profile);
+        let (home, default, dirs): (_, _, &[&str]) = match turn.agent.harness.as_str() {
+            "codex" => (
+                turn.profile["native_store_binding"]["home"]
+                    .as_str()
+                    .or_else(|| env["CODEX_HOME"].as_str()),
+                ".codex",
+                &["sessions", "archived_sessions"],
+            ),
+            "claude" => (env["CLAUDE_CONFIG_DIR"].as_str(), ".claude", &["projects"]),
+            "muse" => (None, ".muse", &["sessions"]),
+            _ => return Vec::new(),
+        };
+        let homes = match home {
+            Some(path) => vec![PathBuf::from(path)],
+            None => ["HOME", "USERPROFILE"]
+                .into_iter()
+                .filter_map(|name| {
+                    env[name]
+                        .as_str()
+                        .map(|path| PathBuf::from(path).join(default))
+                })
+                .collect(),
+        };
+        homes
+            .into_iter()
+            .filter(|path| path.is_absolute())
+            .flat_map(|home| dirs.iter().map(move |dir| home.join(dir)))
+            .collect()
+    }
+
     pub(crate) async fn historical_turn_evidence(
         &self,
         turn: &eliot_store::HistoricalTurn,
-    ) -> Option<Result<Option<TurnResolveStatus>>> {
-        let key = (turn.agent.id.clone(), turn.generation);
-        let refusals = &self.state.turn_history_unsupported;
-        if refusals.lock_recover().contains_key(&key) {
-            return None;
-        }
+    ) -> Result<Option<TurnResolveStatus>> {
         let request = NativeTurnEvidenceRequest {
             native_scope: turn.native_scope.clone(),
             native_ref: turn.native_ref.clone(),
@@ -142,20 +175,16 @@ impl PluginHost {
             profile: turn.profile.clone(),
             detector_op_id: None,
         };
-        let result = self
-            .native_turn_evidence(
-                "native.turn_evidence",
-                request,
-                eliot_core::ExecutionScope::AgentGeneration {
-                    agent_id: turn.agent.id.clone(),
-                    generation: turn.generation,
-                },
-            )
-            .await;
-        if matches!(&result, Err(error) if error.code.as_str() == "stand_codex_login_unsupported") {
-            refusals.lock_recover().insert(key);
-        }
-        Some(result.map(|evidence| evidence.outcome))
+        self.native_turn_evidence(
+            "native.turn_evidence",
+            request,
+            eliot_core::ExecutionScope::AgentGeneration {
+                agent_id: turn.agent.id.clone(),
+                generation: turn.generation,
+            },
+        )
+        .await
+        .map(|evidence| evidence.outcome)
     }
 
     pub(super) async fn task_turn_evidence(

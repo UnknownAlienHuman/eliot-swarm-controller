@@ -280,7 +280,7 @@ impl Store {
         let op = match family {
             CleanupPlans => cleanup::CleanupPrune::prepare_plans(conn, now, limit)?
                 .map(RetentionOperation::CleanupMetadata),
-            ArtifactTombstones => cleanup::CleanupPrune::prepare_tombstones(conn, limit)?
+            ArtifactTombstones => cleanup::CleanupPrune::prepare_tombstones(conn)?
                 .map(RetentionOperation::CleanupMetadata),
             Writes => {
                 let cutoff = now.saturating_sub(EXTERNAL_CALL_RETENTION_MS);

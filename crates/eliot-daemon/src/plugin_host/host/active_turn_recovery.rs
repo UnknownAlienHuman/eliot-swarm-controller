@@ -6,51 +6,7 @@ use eliot_core::{Agent, Result, SecretPolicy, TurnOutcome};
 use eliot_plugin::sync::LockExt;
 use eliot_store::{ActiveTurnRecovery, RecoveredTurn};
 use serde_json::{Value, json};
-use std::{
-    collections::{HashSet, VecDeque},
-    time::Duration,
-};
-
-/// Historical native-turn readbacks already refused as unsupported, by
-/// (agent, generation): the stand refusal is stable for the generation,
-/// so a retry would only repeat the refused plugin open and its log.
-/// Bounded and in-memory only: caching a newer generation drops that
-/// agent's older generations, entries past the cap evict oldest-first,
-/// and a restart logs each refusal once more.
-#[derive(Default)]
-pub(super) struct TurnHistoryUnsupported {
-    seen: HashSet<(String, i64)>,
-    order: VecDeque<(String, i64)>,
-}
-
-impl TurnHistoryUnsupported {
-    /// Bound on retained refusals; far above one stand's agent generations.
-    const CAPACITY: usize = 4_096;
-
-    pub(super) fn contains_key(&self, key: &(String, i64)) -> bool {
-        self.seen.contains(key)
-    }
-
-    pub(super) fn insert(&mut self, key: (String, i64)) {
-        if !self.seen.insert(key.clone()) {
-            return;
-        }
-        // A newer generation supersedes the agent's older refusals.
-        self.order.retain(|prior| {
-            let superseded = prior.0 == key.0 && prior.1 < key.1;
-            if superseded {
-                self.seen.remove(prior);
-            }
-            !superseded
-        });
-        self.order.push_back(key);
-        while self.order.len() > Self::CAPACITY {
-            if let Some(oldest) = self.order.pop_front() {
-                self.seen.remove(&oldest);
-            }
-        }
-    }
-}
+use std::time::Duration;
 
 const RETRY_DELAYS: [Duration; 4] = [
     Duration::ZERO,

@@ -1945,18 +1945,31 @@ pub(crate) fn transfer_workspace_artifacts_tx(
 pub(crate) const REMOVED_ARTIFACT: &str = "json_extract(a.body, '$.state') = 'removed'";
 pub(crate) const CLEANUP_PLAN_AGE: &str = "json_extract(p.body, '$.created_at') <= :plan_cutoff";
 
-pub(crate) fn artifact_tombstone_select(plans: &str) -> String {
-    tombstones(plans, "")
-}
+// SQLite cannot index the members of a JSON array. Keep a reverse index on
+// the sole writer, transactionally including rollbacks and cross-page apply
+// (which can replace the items). No change to durable plan bodies or replay.
+const REBUILD_PLAN_REFS: &str = "
+    DELETE FROM cleanup_refs;
+    INSERT INTO cleanup_refs
+        SELECT p.id,json_extract(i.value,'$.artifact.id')
+        FROM main.cleanup_plans p, json_each(p.body,'$.items') i;
+    DELETE FROM cleanup_refs_version;
+    INSERT INTO cleanup_refs_version SELECT data_version FROM pragma_data_version;";
 
-fn tombstones(plans: &str, keys: &str) -> String {
+const TOMBSTONES: &str = "SELECT a.id FROM artifacts a INDEXED BY artifacts_removed
+    WHERE a.cleanup_state='removed' AND json_extract(a.body,'$.kind')<>'native_session'
+      AND a.seq < (SELECT MAX(seq) FROM artifacts)";
+const UNPINNED: &str = "NOT EXISTS (SELECT 1 FROM temp.cleanup_refs WHERE artifact=a.id)";
+
+// Offline preview uses a hypothetical ledger without the plans due to expire.
+pub(crate) fn artifact_tombstone_select(plans: &str) -> String {
     format!(
         "WITH refs AS MATERIALIZED (
                  SELECT DISTINCT json_extract(i.value, '$.artifact.id') AS id
                  FROM {plans} p, json_each(p.body, '$.items') i
              )
              SELECT a.id FROM artifacts a
-                 WHERE {keys} a.seq < (SELECT MAX(seq) FROM artifacts)
+                 WHERE a.seq < (SELECT MAX(seq) FROM artifacts)
                    AND {REMOVED_ARTIFACT}
                    AND json_extract(a.body, '$.kind') <> 'native_session'
                    AND NOT EXISTS (SELECT 1 FROM refs WHERE refs.id = a.id)
@@ -2022,15 +2035,15 @@ pub(crate) fn cleanup_metadata_cutoff(now: i64) -> i64 {
     now.saturating_sub(RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS + 1)
 }
 
-/// Prepared on a reader. A newly unpinned artifact is picked up next pass,
-/// so no scan for additional work is needed after a plan is deleted.
+/// The reader checks the partial index for work. Only the writer sees
+/// current plan references, so a pinned prefix cannot hide later candidates.
 pub(crate) enum CleanupPrune {
     Plans {
         cutoff: i64,
         settled: String,
         stale: String,
     },
-    Tombstones(String),
+    Tombstones,
 }
 
 impl CleanupPrune {
@@ -2053,27 +2066,66 @@ impl CleanupPrune {
         }))
     }
 
-    pub(crate) fn prepare_tombstones(db: &Connection, limit: i64) -> Result<Option<Self>> {
-        let ids = db
-            .query_row(
-                &format!(
-                    "SELECT json_group_array(id) FROM ({})",
-                    artifact_tombstone_select("cleanup_plans")
-                ),
-                named_params! { ":tombstone_limit": limit },
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(sql_error!())?;
-        Ok((ids != "[]").then_some(Self::Tombstones(ids)))
+    pub(crate) fn prepare_tombstones(db: &Connection) -> Result<Option<Self>> {
+        let any = db!(
+            db.query_row(&format!("SELECT EXISTS({TOMBSTONES})"), [], |row| row
+                .get::<_, bool>(0))
+        );
+        Ok(any.then_some(Self::Tombstones))
     }
 }
 
 impl Store {
+    pub(crate) fn index_cleanup_plans(&mut self) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error!())?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS artifacts_removed ON artifacts(seq,id)
+                WHERE cleanup_state='removed' AND json_extract(body,'$.kind')<>'native_session';
+             CREATE TEMP TABLE cleanup_refs_version(version INTEGER);
+             CREATE TEMP TABLE cleanup_refs(plan TEXT, artifact TEXT);
+             CREATE INDEX temp.cleanup_refs_plan ON cleanup_refs(plan);
+             CREATE INDEX temp.cleanup_refs_artifact ON cleanup_refs(artifact);
+             CREATE TEMP TRIGGER cleanup_refs_insert AFTER INSERT ON main.cleanup_plans BEGIN
+                 INSERT INTO cleanup_refs SELECT NEW.id,json_extract(value,'$.artifact.id')
+                     FROM json_each(NEW.body,'$.items');
+             END;
+             CREATE TEMP TRIGGER cleanup_refs_update AFTER UPDATE OF body ON main.cleanup_plans
+             WHEN json_extract(OLD.body,'$.items') IS NOT json_extract(NEW.body,'$.items') BEGIN
+                 DELETE FROM cleanup_refs WHERE plan=OLD.id;
+                 INSERT INTO cleanup_refs SELECT NEW.id,json_extract(value,'$.artifact.id')
+                     FROM json_each(NEW.body,'$.items');
+             END;
+             CREATE TEMP TRIGGER cleanup_refs_delete AFTER DELETE ON main.cleanup_plans BEGIN
+                 DELETE FROM cleanup_refs WHERE plan=OLD.id;
+             END;",
+        )
+        .map_err(sql_error!())?;
+        tx.execute_batch(REBUILD_PLAN_REFS).map_err(sql_error!())?;
+        commit_transaction(tx, &self.write_faulted)
+    }
+
     pub(crate) fn prune_cleanup_metadata(
         &mut self,
         batch: CleanupPrune,
         limit: i64,
     ) -> Result<(i64, i64)> {
+        // A reader cannot see TEMP pins. Avoid a write transaction if only
+        // pinned rows remain. A positive hint never authorizes deletion.
+        if matches!(batch, CleanupPrune::Tombstones)
+            && !db!(self.connection.query_row(
+                &format!(
+                    "SELECT version<>data_version OR EXISTS({TOMBSTONES} AND {UNPINNED})
+                          FROM cleanup_refs_version,pragma_data_version"
+                ),
+                [],
+                |row| row.get::<_, bool>(0)
+            ))
+        {
+            return Ok((0, 0));
+        }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2099,17 +2151,23 @@ impl Store {
                     0,
                 )
             }
-            CleanupPrune::Tombstones(ids) => {
-                // Recheck the max sequence, native-session fence and references
-                // in the current plan ledger before deleting any key.
-                let sql = tombstones(
-                    "cleanup_plans",
-                    "a.id IN (SELECT value FROM json_each(:ids)) AND",
-                );
+            CleanupPrune::Tombstones => {
+                // An out-of-band commit bypasses TEMP triggers. Check under
+                // BEGIN IMMEDIATE, before relying on the connection-local index.
+                if !db!(tx.query_row(
+                    "SELECT version=data_version FROM cleanup_refs_version,pragma_data_version",
+                    [],
+                    |row| row.get::<_, bool>(0)
+                )) {
+                    tx.execute_batch(REBUILD_PLAN_REFS).map_err(sql_error!())?;
+                }
                 let deleted = tx
                     .execute(
-                        &format!("DELETE FROM artifacts WHERE id IN ({sql})"),
-                        named_params! { ":ids": ids, ":tombstone_limit": limit },
+                        &format!(
+                            "DELETE FROM artifacts WHERE id IN (
+                            {TOMBSTONES} AND {UNPINNED} ORDER BY a.seq LIMIT ?1)"
+                        ),
+                        [limit],
                     )
                     .map_err(sql_error!())?;
                 (0, deleted as i64)
