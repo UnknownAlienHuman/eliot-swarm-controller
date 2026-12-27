@@ -229,7 +229,7 @@ pub(crate) mod scratch {
         crate::coordination::sync_owner_wait_tx(
             tx,
             &format!("git-integration:{id}"),
-            wait.as_ref(),
+            retained_owner_wait(wait).as_ref(),
             now,
         )
     }
@@ -268,7 +268,7 @@ pub(crate) mod scratch {
         crate::coordination::sync_owner_wait_tx(
             tx,
             &format!("scratch:{}", row.artifact.id),
-            wait.as_ref(),
+            retained_owner_wait(wait).as_ref(),
             now,
         )
     }
@@ -876,6 +876,30 @@ impl GitParkReason {
             Self::OriginSweep => "origin_sweep",
         }
     }
+}
+
+/// One rule for every retained resource (Git refs, scratch): only a wait
+/// that names an owner action reaches the Owner inbox. Anything else stays
+/// readable on the artifact itself; passing `None` closes an already open
+/// Envelope through the ordinary write path.
+fn retained_owner_wait(wait: Option<OwnerWait>) -> Option<OwnerWait> {
+    wait.filter(|wait| wait.owner_action.is_some())
+}
+
+/// First live wait of one creating operation, if any. Every retained sync
+/// for the operation keys off this single read.
+fn retained_pending_tx(tx: &Transaction<'_>, op: &str) -> Result<Option<OwnerWait>> {
+    let pending: Option<String> = db!(tx
+        .query_row(
+            "SELECT json_extract(body,'$.wait') FROM artifacts
+             WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.op_id')=?1
+               AND json_type(body,'$.wait')='object'
+               AND cleanup_state<>'removed' ORDER BY seq LIMIT 1",
+            [op],
+            |r| r.get(0)
+        )
+        .optional());
+    pending.as_deref().map(decode_typed_json).transpose()
 }
 
 #[derive(serde::Deserialize)]
@@ -1628,27 +1652,14 @@ impl Store {
                 )
                 .optional());
             let Some(op) = op else { return Ok(()) };
-            let pending: Option<String> = db!(tx
-                .query_row(
-                    "SELECT json_extract(body,'$.wait') FROM artifacts
-                     WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.op_id')=?1
-                       AND json_type(body,'$.wait')='object'
-                       AND cleanup_state<>'removed' ORDER BY seq LIMIT 1",
-                    [&op],
-                    |r| r.get(0)
-                )
-                .optional());
+            let pending = retained_pending_tx(tx, &op)?;
             crate::coordination::sync_owner_wait_tx(
                 tx,
                 &format!(
                     "git:retention:{}",
                     core::task_revision_digest(op.as_bytes())
                 ),
-                pending
-                    .as_deref()
-                    .map(decode_typed_json)
-                    .transpose()?
-                    .as_ref(),
+                retained_owner_wait(pending).as_ref(),
                 now,
             )?;
             Ok(())
@@ -1919,14 +1930,10 @@ impl Store {
             };
             if changed==0 {return Ok(None);}
             // One wait per creating operation, even for a whole reflog.
-            let pending:Option<String>=db!(tx.query_row(
-                "SELECT json_extract(body,'$.wait') FROM artifacts
-                 WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.op_id')=?1 AND json_type(body,'$.wait')='object'
-                   AND cleanup_state<>'removed' ORDER BY seq LIMIT 1",
-                [&row.op_id],|r|r.get(0)).optional());
+            let pending = retained_pending_tx(tx, &row.op_id)?;
             crate::coordination::sync_owner_wait_tx(tx,
                 &format!("git:retention:{}",core::task_revision_digest(row.op_id.as_bytes())),
-                pending.as_deref().map(decode_typed_json).transpose()?.as_ref(),now)?;
+                retained_owner_wait(pending).as_ref(),now)?;
             terminal.map(|state| {
                 let mut data=json!({"artifact_id":row.id,"op_id":row.op_id,"task_id":row.task,"state":state});
                 // A lost pin is the visible signal of a vanished ref.

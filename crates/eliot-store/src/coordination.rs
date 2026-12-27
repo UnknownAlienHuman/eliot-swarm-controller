@@ -447,6 +447,22 @@ pub(super) fn runtime_adoption_custody_released(
     .map_err(sql_error!())
 }
 
+/// Close retained-resource notices that name no owner action. New writes
+/// never open these (retained syncs keep only waits with an owner action);
+/// this lets already open ones drain on the ordinary restart path, whatever
+/// park reason holds the artifact, without a migration.
+pub(super) fn close_actionless_retained_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE messages SET owner_wait_closed_at=?1
+         WHERE recipient=0 AND owner_wait_closed_at IS NULL
+           AND (thread GLOB 'git:retention:*' OR thread GLOB 'scratch:*'
+                OR thread GLOB 'git-integration:*')
+           AND json_extract(text,'$.owner_action') IS NULL",
+        [now],
+    ));
+    Ok(())
+}
+
 /// Close notices left open despite an exact release of their Runtime custody.
 pub(super) fn close_released_runtime_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
     db!(tx.execute(
