@@ -6,6 +6,7 @@ mod terminal;
 mod tools;
 
 use super::hooks::HookToolFacts;
+use super::{TaskInput, TaskSource};
 use crate::native::types::{InitMcpServer, ResultRecord};
 use crate::native::{ClaudeClient, ClaudeFrame};
 use eliot_core::{ContextItem, Error, ErrorCode, Result, TurnUsage};
@@ -37,6 +38,7 @@ pub(crate) enum SkillPluginLoad {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EventStatus {
+    pub task_input: Option<TaskInput>,
     pub native_drained: bool,
     /// A background notification whose next native init has not been consumed.
     pub background_continuation: bool,
@@ -223,6 +225,8 @@ pub(crate) struct TurnFacts {
 }
 
 pub(crate) struct EventConfig {
+    pub task: Option<TaskSource>,
+    pub sink: CommitSink,
     pub credential: String,
     pub agent_id: String,
     pub generation: i64,
@@ -243,7 +247,10 @@ pub(crate) struct EventHandle {
 pub(crate) enum TurnOutcome {
     /// Bound to this exact turn: its own, or the running native turn the
     /// CLI merged the input into.
-    Associated(String),
+    Associated(
+        String,
+        std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>,
+    ),
     Rejected(String),
     Unknown(String),
 }
@@ -257,6 +264,7 @@ enum Control {
         reply: oneshot::Sender<Result<()>>,
     },
     ExpectTurn {
+        task: Option<TaskInput>,
         command_id: String,
         turn_id: String,
         context: Vec<ContextItem>,
@@ -323,6 +331,7 @@ enum Control {
 }
 
 struct PendingTurn {
+    task: Option<TaskInput>,
     command_id: String,
     turn_id: String,
     overlaps_native: bool,
@@ -494,6 +503,7 @@ struct PendingRateLimitEvent {
 }
 
 struct EventProcessor {
+    task: Option<TaskSource>,
     host: PeerClient,
     progress: eliot_plugin::runtime_progress::RuntimeProgressPulse,
     preview: eliot_plugin::turn_preview::PreviewSender,
@@ -655,6 +665,7 @@ impl EventHandle {
         command_id: String,
         turn_id: String,
         context: Vec<ContextItem>,
+        task: Option<TaskInput>,
         deadline: Instant,
     ) -> Result<oneshot::Receiver<TurnOutcome>> {
         let mut status = self.actor.watch().clone();
@@ -673,6 +684,7 @@ impl EventHandle {
             match self
                 .actor
                 .call_by(deadline, |registered| Control::ExpectTurn {
+                    task: task.clone(),
                     command_id: command_id.clone(),
                     turn_id: turn_id.clone(),
                     context: context.clone(),
@@ -735,6 +747,18 @@ impl EventHandle {
                 reply,
             })
             .await
+    }
+
+    pub async fn wait_for_terminal(&self, turn: &str, deadline: Instant) -> bool {
+        wait_for_status(&mut self.actor.watch().clone(), deadline, |status| {
+            let terminal = status
+                .last_turn
+                .as_ref()
+                .is_some_and(|last| last.turn_id == turn && last.terminal && !last.write_pending);
+            (terminal || status.native_drained).then_some(terminal)
+        })
+        .await
+            == Some(true)
     }
 
     pub async fn mark_interrupted(&self, turn_id: &str) {
@@ -845,11 +869,24 @@ async fn run(
     // `accept_frames`, which only diverts trailing records into the buffer.
     let mut frames_open = true;
     let mut stream_open = true;
+    let mut publication = processor.sink.start_agent_publication(EVENT_DEADLINE);
     loop {
         // Frames win over controls: a queued terminal settles before any
         // `CheckTurn` behind it is answered.
         tokio::select! {
             biased;
+            error = async {
+                match publication.as_mut() {
+                    Some(state) => eliot_plugin::peer::AgentPublicationState::wait_for_failure(state).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                publication = None;
+                processor.writes_blocked = true;
+                processor.status.source_unknown = true;
+                processor.status.batch_unknown |= error.failure_where.as_deref() != Some("plugin.events.put");
+                processor.status.failure.get_or_insert(*error.message);
+            }
             frame = frames.recv(), if frames_open => {
                 let Some(frame) = frame else {
                     frames_open = false;
@@ -926,13 +963,14 @@ async fn dispatch_control(
             let _ = reply.send(result);
         }
         Control::ExpectTurn {
+            task,
             command_id,
             turn_id,
             context,
             registered,
             outcome,
         } => {
-            let result = processor.register_turn(command_id, turn_id, context, outcome);
+            let result = processor.register_turn(command_id, turn_id, context, task, outcome);
             publish(processor, status);
             let _ = registered.send(result);
         }
@@ -1046,7 +1084,6 @@ impl EventProcessor {
         status_tx: watch::Sender<EventStatus>,
         control_actor: EventActor<Control, EventStatus>,
     ) -> Self {
-        let sink = CommitSink::new(host.clone(), config.credential.clone());
         let preview = eliot_plugin::turn_preview::PreviewSender::new(
             host.clone(),
             config.credential.clone(),
@@ -1054,11 +1091,12 @@ impl EventProcessor {
             config.generation,
         );
         Self {
+            task: config.task,
             host,
             progress: eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
             preview,
             preview_message: None,
-            sink,
+            sink: config.sink,
             credential: config.credential,
             agent_id: config.agent_id,
             generation: config.generation,

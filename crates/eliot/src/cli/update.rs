@@ -17,8 +17,7 @@ use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
 use eliot_core::api::discovery::{IdentityRequest, IdentityResponse, MethodHelpRequest};
 use eliot_core::api::{
     AgentGetRequest, AgentGetResponse, CommandGetRequest, DaemonRestartStatusRequest,
-    DaemonRestartStatusResponse, DaemonShutdownRequest, HarnessCapabilities, ShutdownMode,
-    TurnGetRequest,
+    DaemonRestartStatusResponse, DaemonShutdownRequest, ShutdownMode, TurnGetRequest,
 };
 use eliot_core::{
     Agent, AgentState, Command, CommandState, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
@@ -1529,32 +1528,6 @@ async fn read_update_stop(
                 candidate.stop_id
             ),
         ));
-    }
-    if HarnessCapabilities::of(&candidate.agent.harness).restart_requires_idle {
-        let request = TurnGetRequest::new(
-            &candidate.agent.id,
-            candidate.agent.generation,
-            &candidate.turn,
-        );
-        let turn = timeout_at(
-            deadline,
-            crate::cli::support::call_typed(path, "turn.get", &request),
-        )
-        .await
-        .map_err(|_| Failure::timeout())?
-        .map_err(Failure::readback)?;
-        request
-            .validate_response(&turn)
-            .map_err(Failure::readback)?;
-        if turn.state != eliot_core::TurnState::Completed {
-            return Err(Failure::new(
-                4,
-                format!(
-                    "stop {} did not prove terminal turn {}",
-                    candidate.stop_id, candidate.turn
-                ),
-            ));
-        }
     }
     Ok(true)
 }

@@ -665,6 +665,10 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
         #[cfg(any(windows, target_os = "linux"))]
         {
             let result = match command {
+                PluginCommand::Claude => {
+                    eliot_daemon::run_detached_runtime(eliot_plugin_claude::run_attached_claude)
+                        .await
+                }
                 PluginCommand::Codex => {
                     eliot_daemon::run_detached_runtime(eliot_plugin_codex::run_attached_codex).await
                 }

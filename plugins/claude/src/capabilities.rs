@@ -24,10 +24,8 @@ pub fn declaration() -> HarnessCapabilities {
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("anthropic"),
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
         native_route: NativeRoute::FixedCredential("claude-cli-oauth"),
-        // Claude uses daemon-owned custody pending detached Runtime
-        // qualification. After restart, recovery may load the retained
-        // session in a new process once the old family has exited.
-        detached_runtime: false,
+        detached_runtime: true,
+        agent_runtime_deadlines: true,
         profile: ProfileCapabilities {
             fields: &[
                 ProfileFieldDeclaration {
@@ -141,7 +139,6 @@ pub fn declaration() -> HarnessCapabilities {
         project_instruction_read: crate::instructions::PROJECT_READ,
         user_instruction_files: crate::instructions::USER_FILES,
         resume_config: true,
-        restart_requires_idle: true,
         compact: true,
         accepts_send_during_native_turn: true,
         configure_reports_accepted_model: true,

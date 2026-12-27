@@ -1,3 +1,5 @@
+mod task;
+
 use crate::{
     events::{
         self, CompactEnd, CompactionOutcome, EventConfig, EventHandle, EventStatus, TurnOutcome,
@@ -7,11 +9,16 @@ use crate::{
         types::{InitializeReadback, OutboundUserInput, OutboundUserMessage},
     },
 };
-use eliot_core::ErrorCode;
 use eliot_core::{ContextItem, Error, InjectPoint, McpPolicy, Result, SecretPolicy};
+use eliot_core::{ErrorCode, ExecutionScope, TaskAttemptStartParams};
+use eliot_plugin::peer::{
+    RuntimeAttachment,
+    journal::{self, Binding, Journal},
+};
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     InitializeParams, MAX_TEXT_BYTES, Peer, PeerClient, PluginManifest, RpcRequest,
+    native_cli::WORKER_SWARM_MCP_SERVER_NAME,
     native_transport::NativeLaunch,
     protocol::stream_sources,
     session::{
@@ -43,12 +50,16 @@ const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 #[derive(Default)]
 struct ClaudePlugin {
+    runtime: Option<(Binding, RuntimeAttachment)>,
+    start_digest: Option<[u8; 32]>,
+    start_response: Option<Value>,
     initialized: Option<Initialized>,
     session: Option<AgentSession>,
     failed_start: Option<FailedStart>,
 }
 
 struct Initialized {
+    store_root: Option<String>,
     protocol: eliot_plugin::protocol::PluginProtocolVersion,
     credential: String,
     instance_dir: String,
@@ -160,6 +171,7 @@ fn retained_session<'a>(
 }
 
 struct AgentSession {
+    task: Option<events::TaskSource>,
     agent_id: String,
     generation: i64,
     start_command_id: String,
@@ -177,7 +189,7 @@ fn send_unknown(cause: &str, reason: &str) -> Value {
     json!({"state": "unknown", "cause": cause, "reason": reason})
 }
 
-/// Validated start inputs: the frozen profile, Agent-scoped MCP context, and
+/// Validated start inputs: the frozen profile, scoped MCP context, and
 /// minted session id. Built before any spawn; every later start phase reads
 /// from it.
 struct StartPlan {
@@ -223,9 +235,24 @@ struct TargetEnvironment {
 }
 
 pub(crate) async fn run() -> Result<()> {
-    let (request_tx, mut requests) = mpsc::channel(16);
+    let (request_tx, requests) = mpsc::channel(16);
     let reader = tokio::spawn(Peer::stdio().forward_requests(request_tx));
-    let mut plugin = ClaudePlugin::default();
+    let result = run_attached(requests, None).await;
+    reader.abort();
+    let _ = reader.await;
+    result
+}
+
+pub(crate) async fn run_attached(
+    mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
+    runtime: Option<(Binding, RuntimeAttachment)>,
+) -> Result<()> {
+    let attachment = runtime.as_ref().map(|(_, attachment)| attachment.clone());
+    let detached = attachment.is_some();
+    let mut plugin = ClaudePlugin {
+        runtime,
+        ..ClaudePlugin::default()
+    };
     let mut completed_shutdown = false;
     let mut native_endpoint_retired = false;
     let mut native_retirement = Ok(());
@@ -247,6 +274,10 @@ pub(crate) async fn run() -> Result<()> {
                 .is_some_and(|session| session.phase == SessionPhase::Stopped);
             tokio::select! {
                 biased;
+                loss = RuntimeAttachment::wait_if_detached(attachment.as_ref()) => {
+                    let _ = plugin.shutdown_paths(true).await;
+                    return loss.and(Err(Error::new(ErrorCode::TransportClosed, "Claude Runtime daemon-loss deadline elapsed")));
+                }
                 () = eliot_plugin::native_lifecycle::wait_for_native_exit(
                     plugin.session.as_mut().map(|session| &mut session.native.transport)
                 ), if !stopped => {
@@ -260,12 +291,18 @@ pub(crate) async fn run() -> Result<()> {
             break;
         };
         if client.is_retired() {
+            if detached {
+                continue;
+            }
             break;
         }
         let compact = eliot_plugin::is_compact_command(&request);
         let dispatch = Box::pin(plugin.dispatch(&request, &client));
         let result = if compact {
-            dispatch_compact(&mut requests, dispatch).await
+            tokio::select! {
+                result = dispatch_compact(&mut requests, dispatch, detached) => result,
+                _ = RuntimeAttachment::wait_if_detached(attachment.as_ref()) => eliot_plugin::SnapshotDispatch::Preempted(None),
+            }
         } else if request.method == "agent.snapshot" {
             eliot_plugin::preemptible_snapshot(&mut requests, dispatch).await
         } else {
@@ -287,14 +324,16 @@ pub(crate) async fn run() -> Result<()> {
                 Err(Error::new(ErrorCode::Busy, reason))
             }
         };
+        let shutdown = request.method == "shutdown" && (result.is_ok() || !detached);
         if client
             .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
             .await
             .is_err()
+            && !detached
         {
             break;
         }
-        if request.method == "shutdown" {
+        if shutdown {
             completed_shutdown = true;
             break;
         }
@@ -314,8 +353,6 @@ pub(crate) async fn run() -> Result<()> {
     } else if !completed_shutdown {
         let _ = plugin.shutdown_paths(true).await;
     }
-    reader.abort();
-    let _ = reader.await;
     if native_endpoint_retired {
         native_retirement
     } else if completed_shutdown {
@@ -333,6 +370,7 @@ pub(crate) async fn run() -> Result<()> {
 async fn dispatch_compact(
     requests: &mut mpsc::Receiver<(RpcRequest, PeerClient)>,
     dispatch: impl Future<Output = Result<Value>>,
+    detached: bool,
 ) -> eliot_plugin::SnapshotDispatch<Result<Value>, (RpcRequest, PeerClient)> {
     use eliot_plugin::{ControlPoll, SnapshotDispatch};
     let mut dispatch = std::pin::pin!(dispatch);
@@ -353,6 +391,7 @@ async fn dispatch_compact(
                     .respond(other.id, Err(busy), Instant::now() + RPC_TIMEOUT)
                     .await
                     .is_err()
+                    && !detached
                 {
                     return SnapshotDispatch::Preempted(None);
                 }
@@ -364,6 +403,18 @@ async fn dispatch_compact(
 impl ClaudePlugin {
     async fn dispatch(&mut self, request: &RpcRequest, client: &PeerClient) -> Result<Value> {
         let method = request.method.as_str();
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|(binding, _)| matches!(binding.scope, ExecutionScope::TaskAttempt { .. }))
+            && !matches!(method, "initialize" | "runtime.start_readback" | "shutdown")
+            && !method.starts_with("task.")
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Agent RPC cannot address a Claude Task Attempt",
+            ));
+        }
         if matches!(
             method,
             "model.list" | "native.turn_evidence" | "native.delete"
@@ -382,13 +433,17 @@ impl ClaudePlugin {
             )),
             "model.list" => self.model_list(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
-            "agent.start" => self.start(&request.params, client).await,
+            "agent.start" | "task.start" => Box::pin(self.start(request, client)).await,
+            "runtime.start_readback" | "task.start_readback" => self.start_readback(request),
+            "task.initial_send" | "task.initial_readback" | "task.turn_control" => {
+                self.task_dispatch(request).await
+            }
             "agent.command" => self.command(request).await,
             "agent.snapshot" => self.snapshot(&request.params).await,
             "native.turn_evidence" => crate::history::read(&request.params).await,
             "native.delete" => crate::history::delete(&request.params).await,
             "agent.stop" => self.stop(&request.params).await,
-            "shutdown" => self.shutdown_paths(false).await,
+            "shutdown" => self.shutdown(&request.params).await,
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
                 "Claude plugin method is not implemented",
@@ -432,6 +487,7 @@ impl ClaudePlugin {
             if existing.protocol != protocol
                 || existing.credential != params.credential
                 || existing.instance_dir != params.instance_dir
+                || existing.store_root != params.store_root
             {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -440,6 +496,7 @@ impl ClaudePlugin {
             }
         } else {
             self.initialized = Some(Initialized {
+                store_root: params.store_root,
                 protocol,
                 credential: params.credential,
                 instance_dir: params.instance_dir,
@@ -455,18 +512,33 @@ impl ClaudePlugin {
 
     /// Validate the frozen profile and freeze the start inputs. No spawn yet:
     /// every `profile_error` returns before any native process exists.
-    fn plan_start(&self, params: &AgentStartParams) -> Result<StartPlan> {
+    fn plan_start(
+        &self,
+        params: &AgentStartParams,
+        task: Option<&TaskAttemptStartParams>,
+    ) -> Result<StartPlan> {
         let initialized = self
             .initialized
             .as_ref()
             .ok_or_else(|| not_initialized("Claude"))?;
         ensure_no_start_input(params, "Claude")?;
-        let resume_subject = agent_resume_subject(params, "Claude")?;
-        validate_source_plan(
-            "Claude",
-            &["session", "turn", "message", "request", "tool"],
-            params.source_plan.as_ref(),
-        )?;
+        let resume_subject = if let Some(task) = task {
+            task.native_session
+                .as_ref()
+                .map(|native| session::ResumeSubject {
+                    native_scope: native.native_scope.clone(),
+                    native_ref: native.native_ref.clone(),
+                    retained_turn: None,
+                    retained_turn_unknown: false,
+                })
+        } else {
+            validate_source_plan(
+                "Claude",
+                &["session", "turn", "message", "request", "tool"],
+                params.source_plan.as_ref(),
+            )?;
+            agent_resume_subject(params, "Claude")?
+        };
         let profile = frozen_start_profile(params, "Claude", "claude")?;
         // An omitted model omits `--model` so the CLI default applies; the
         // effective model is read back from initialize/stream. Requested
@@ -501,30 +573,58 @@ impl ClaudePlugin {
         let workspace = frozen_start_workspace(params, "Claude")?;
         let program = frozen_start_program(profile, "Claude")?;
         let TargetEnvironment {
-            variables: environment,
+            variables: mut environment,
             mut secrets,
             config_dir,
         } = target_environment(params.target_environment.as_ref(), profile.get("pass_env"))?;
-        let mcp_environment = session::agent_mcp_environment(
-            params.mcp_environment.as_ref(),
-            params.target_environment.as_ref(),
-            params.pass_agent_identity_to_shell,
-            &params.agent_id,
-            params.generation,
-            "Claude",
-        )?;
-        secrets.extend(mcp_environment.secrets.iter().cloned());
+        let (mcp_environment, data_root) = if let Some(task) = task {
+            // A background completion can start a turn outside the Task input journal.
+            environment.push(("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS".into(), "1".into()));
+            secrets.push(task.task_credential.clone());
+            let identity = vec![
+                (
+                    "ELIOT_TASK_CREDENTIAL".into(),
+                    task.task_credential.as_str().into(),
+                ),
+                (
+                    "ELIOT_TASK_DATA_SCOPE".into(),
+                    task.task_data_scope.as_str().into(),
+                ),
+            ];
+            // Never let an uncredentialed shell CLI fall back to Owner authority.
+            environment.push(("ELIOT_SHELL_IDENTITY_DISABLED".into(), "1".into()));
+            if profile
+                .get("pass_agent_identity_to_shell")
+                .and_then(Value::as_bool)
+                != Some(false)
+            {
+                environment.extend_from_slice(&identity);
+                environment.push(("ELIOT_HOME".into(), task.task_data_root.as_str().into()));
+            }
+            (identity, PathBuf::from(&task.task_data_root))
+        } else {
+            let mcp_environment = session::agent_mcp_environment(
+                params.mcp_environment.as_ref(),
+                params.target_environment.as_ref(),
+                params.pass_agent_identity_to_shell,
+                &params.agent_id,
+                params.generation,
+                "Claude",
+            )?;
+            secrets.extend(mcp_environment.secrets.iter().cloned());
+            let data_root = ClaudeMcpConfigFile::require_agent_data_root(
+                &mcp_environment.variables,
+                &params.agent_id,
+                params.generation,
+            )?;
+            (mcp_environment.variables, data_root)
+        };
         check_effort_override(requested_effort.as_deref(), &environment)?;
-        let data_root = ClaudeMcpConfigFile::require_agent_data_root(
-            &mcp_environment.variables,
-            &params.agent_id,
-            params.generation,
-        )?;
         let instance_dir = PathBuf::from(&initialized.instance_dir);
         if !instance_dir.is_absolute() || !instance_dir.is_dir() {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
-                "Claude MCP registration requires its private Agent instance directory",
+                "Claude MCP registration requires its private instance directory",
             ));
         }
         let swarm_binary = std::env::current_exe().map_err(|_| {
@@ -584,7 +684,7 @@ impl ClaudePlugin {
             instance_dir,
             data_root,
             swarm_binary,
-            mcp_environment: mcp_environment.variables,
+            mcp_environment,
             agent_mcp_url,
             program,
             environment,
@@ -650,22 +750,26 @@ impl ClaudePlugin {
             .client()
             .control(
                 "initialize",
-                json!({
-                    "hooks": {
-                        "PreToolUse": [{
-                            "hookCallbackIds": [callback_id.clone()],
-                            "timeout": events::TOOL_HOOK_TIMEOUT_SECONDS,
-                        }],
-                        "PostToolUse": [{
-                            "hookCallbackIds": [callback_id.clone()],
-                            "timeout": events::TOOL_HOOK_TIMEOUT_SECONDS,
-                        }],
-                        "PostToolUseFailure": [{
-                            "hookCallbackIds": [callback_id],
-                            "timeout": events::TOOL_HOOK_TIMEOUT_SECONDS,
-                        }]
-                    }
-                }),
+                if session.task.is_some() {
+                    json!({})
+                } else {
+                    json!({
+                        "hooks": {
+                            "PreToolUse": [{
+                                "hookCallbackIds": [callback_id.clone()],
+                                "timeout": events::TOOL_HOOK_TIMEOUT_SECONDS,
+                            }],
+                            "PostToolUse": [{
+                                "hookCallbackIds": [callback_id.clone()],
+                                "timeout": events::TOOL_HOOK_TIMEOUT_SECONDS,
+                            }],
+                            "PostToolUseFailure": [{
+                                "hookCallbackIds": [callback_id],
+                                "timeout": events::TOOL_HOOK_TIMEOUT_SECONDS,
+                            }]
+                        }
+                    })
+                },
                 Instant::now() + RPC_TIMEOUT,
             )
             .await
@@ -701,7 +805,7 @@ impl ClaudePlugin {
             )
             .await?;
         }
-        if readback.hooks_applied != Some(true) {
+        if session.task.is_none() && readback.hooks_applied != Some(true) {
             return Err(Error::new(
                 ErrorCode::ProfileError,
                 "Claude initialize did not apply the registered tool callbacks",
@@ -821,10 +925,111 @@ impl ClaudePlugin {
         Ok(result)
     }
 
-    async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
-        let params = self.start_params(raw)?;
-        let plan = match self.plan_start(&params) {
+    async fn start(&mut self, request: &RpcRequest, peer: &PeerClient) -> Result<Value> {
+        let raw = &request.params;
+        let task = (request.method == "task.start")
+            .then(|| decode::<TaskAttemptStartParams>(raw, "Invalid Claude Task start"))
+            .transpose()?;
+        let params = if let Some(task) = &task {
+            task.validate()?;
+            let mut start =
+                AgentStartParams::new(&task.scope.task, task.scope.r#gen, &task.scope.op_id);
+            start.workspace = Some(task.workspace.clone());
+            start.profile = Some(task.profile.clone());
+            start.target_environment = Some(task.target_environment.clone());
+            start.deadlines = Some(task.deadlines);
+            start
+        } else {
+            self.start_params(raw)?
+        };
+        let mut peer = peer.clone();
+        let mut source = None;
+        if let Some((binding, attachment)) = &self.runtime {
+            let offered = task.as_ref().map_or_else(
+                || Binding {
+                    scope: ExecutionScope::AgentGeneration {
+                        agent_id: params.agent_id.clone(),
+                        generation: params.generation,
+                    },
+                    start_op_id: params.command_id.clone(),
+                    start_rev: None,
+                },
+                |task| Binding::from(&task.scope),
+            );
+            if *binding != offered {
+                return Err(Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "Claude start differs from its Runtime binding",
+                ));
+            }
+            let digest = journal::digest(raw)?;
+            if let Some(original) = self.start_digest {
+                if digest != original {
+                    return Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "Claude start ID was reused with different input",
+                    ));
+                }
+                return self.start_response.clone().ok_or_else(|| {
+                    Error::new(ErrorCode::Unknown, "Original Claude start is unresolved")
+                });
+            }
+            let root = self
+                .initialized
+                .as_ref()
+                .and_then(|init| init.store_root.as_deref())
+                .map(Path::new)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Claude Runtime journal root is missing",
+                    )
+                })?;
+            if let Some(task) = &task
+                && (!Path::new(&task.workspace).is_absolute()
+                    || !Path::new(&task.task_data_root).is_absolute()
+                    || !session::paths_equal(
+                        root,
+                        &Path::new(&task.task_data_root).join("plugins"),
+                    )
+                    || task.verifies_adopted_workspace())
+            {
+                return Err(Error::new(
+                    ErrorCode::ScopeMismatch,
+                    "Claude Task workspace or data root is not bound to this Runtime",
+                ));
+            }
+            let journal = Journal::open(binding.path(root)?, binding.clone(), false)
+                .await?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Claude Runtime journal is missing",
+                    )
+                })?;
+            if let Some(limits) = params.deadlines {
+                attachment.deadlines.send_replace(limits);
+            }
+            self.start_digest = Some(digest);
+            peer = peer.following(attachment.peer.clone());
+            source = Some((journal, attachment.peer.clone()));
+        } else if task.is_some() {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Claude Task requires its bound Runtime",
+            ));
+        }
+        ensure_fresh_start(
+            self.session.is_some() || self.failed_start.is_some(),
+            "Claude",
+        )?;
+        let plan = match self.plan_start(&params, task.as_ref()) {
             Ok(plan) => plan,
+            Err(error) if task.is_some() => {
+                return Err(error
+                    .with_code(ErrorCode::NativeNotDispatched)
+                    .with_where("task.start.before_session"));
+            }
             Err(error) => {
                 self.failed_start = Some(FailedStart::AwaitingRetirement);
                 return PhaseFailure {
@@ -834,56 +1039,110 @@ impl ClaudePlugin {
                 .report(&params);
             }
         };
-        let session = match launch_session(&plan, &params, peer).await {
+        let mut sink = eliot_plugin::CommitSink::new(peer.clone(), plan.credential.clone());
+        let mut task_source = None;
+        if let Some((journal, daemon)) = source {
+            let policy = SecretPolicy::new(plan.secrets.iter());
+            if let Some(task) = &task {
+                task_source = Some(events::Source::start(
+                    task,
+                    journal,
+                    plan.credential.clone(),
+                    peer.clone(),
+                    daemon,
+                    policy,
+                ));
+            } else {
+                sink.bind_agent_journal(journal, daemon, policy);
+            }
+        }
+        let result = self
+            .start_session(&plan, &params, &peer, sink, task_source)
+            .await?;
+        if result["state"] != "ready" {
+            if task.is_some() {
+                let reason = result["reason"]
+                    .as_str()
+                    .unwrap_or("Claude Task start did not prove a ready native session");
+                return Err(Error::new(ErrorCode::NativeReadback, reason));
+            }
+            return Ok(result);
+        }
+        let result = if task.is_some() {
+            json!({"native_scope":result["native_scope"],"native_ref":result["native_ref"]})
+        } else {
+            result
+        };
+        self.start_response = Some(result.clone());
+        Ok(result)
+    }
+
+    async fn start_session(
+        &mut self,
+        plan: &StartPlan,
+        params: &AgentStartParams,
+        peer: &PeerClient,
+        sink: eliot_plugin::CommitSink,
+        task_source: Option<events::TaskSource>,
+    ) -> Result<Value> {
+        let task = task_source.is_some();
+        let session = match launch_session(plan, params, peer, sink, task_source).await {
             Ok(session) => session,
+            Err(failure) if task && !matches!(failure.phase, StartPhase::PostSpawn) => {
+                return Err(failure
+                    .error
+                    .with_code(ErrorCode::NativeNotDispatched)
+                    .with_where("task.start.before_session"));
+            }
             Err(failure) => {
                 self.failed_start = Some(FailedStart::AwaitingRetirement);
-                return failure.report(&params);
+                return failure.report(params);
             }
         };
-        if let Err(error) = register_native_process(
-            peer,
-            &plan.credential,
-            &session.agent_id,
-            session.generation,
-            session.native.pid(),
-            "Claude",
-            "CLI",
-            "session",
-            RPC_TIMEOUT,
-        )
-        .await
+        if !task
+            && let Err(error) = register_native_process(
+                peer,
+                &plan.credential,
+                &session.agent_id,
+                session.generation,
+                session.native.pid(),
+                "Claude",
+                "CLI",
+                "session",
+                RPC_TIMEOUT,
+            )
+            .await
         {
             return self
-                .reject_start(session, &params, &plan, "register", error)
+                .reject_start(session, params, plan, "register", error)
                 .await;
         }
 
-        let effective = match Self::read_effective_profile(&session, &plan).await {
+        let effective = match Self::read_effective_profile(&session, plan).await {
             Ok(effective) => effective,
             Err(error) => {
                 return self
-                    .reject_start(session, &params, &plan, "initialize", error)
+                    .reject_start(session, params, plan, "initialize", error)
                     .await;
             }
         };
-        self.commit_readiness(session, &params, &plan, effective)
+        self.commit_readiness(session, params, plan, effective)
             .await
     }
 
     fn validate_start(&self, raw: &Value) -> Result<Value> {
+        ensure_fresh_start(
+            self.session.is_some() || self.failed_start.is_some(),
+            "Claude",
+        )?;
         let params = self.start_params(raw)?;
-        self.plan_start(&params)?;
+        self.plan_start(&params, None)?;
         Ok(json!({"validated": true}))
     }
 
     /// The daemon sends agent.start exactly once per freshly spawned plugin
     /// process: a bound or settled plugin never starts again.
     fn start_params(&self, raw: &Value) -> Result<AgentStartParams> {
-        ensure_fresh_start(
-            self.session.is_some() || self.failed_start.is_some(),
-            "Claude",
-        )?;
         let params: AgentStartParams = decode(raw, "Claude agent.start params are invalid")?;
         validate_identity(
             &params.agent_id,
@@ -956,7 +1215,14 @@ impl ClaudePlugin {
             }
             Err(error) => return Err(error),
         };
-        dispatch_send(session, &params.command_id, native_content, params.context).await
+        dispatch_send(
+            session,
+            &params.command_id,
+            native_content,
+            params.context,
+            None,
+        )
+        .await
     }
 
     /// Change the selector only after confirming the owned CLI is idle.
@@ -1351,9 +1617,7 @@ impl ClaudePlugin {
         )? {
             return Ok(json!({"state": "applied"}));
         }
-        // The router owns interrupt/wait and daemon force custody. This
-        // adapter only performs the graceful native close and verifies the
-        // event/source drain; force custody remains in the daemon.
+        // Runtime owns force custody. The adapter closes and drains the CLI.
         terminate_session(session, CloseMode::Graceful).await?;
         Ok(json!({"state": "applied"}))
     }
@@ -1705,6 +1969,7 @@ async fn dispatch_send(
     command_id: &str,
     content: String,
     context: Vec<ContextItem>,
+    task: Option<events::TaskInput>,
 ) -> Result<Value> {
     let deadline = Instant::now() + SEND_TIMEOUT;
     let turn_id = new_uuid();
@@ -1722,7 +1987,13 @@ async fn dispatch_send(
     };
     let outcome = match session
         .events
-        .expect_turn(command_id.to_owned(), turn_id.clone(), context, deadline)
+        .expect_turn(
+            command_id.to_owned(),
+            turn_id.clone(),
+            context,
+            task,
+            deadline,
+        )
         .await
     {
         Ok(outcome) => outcome,
@@ -1740,7 +2011,16 @@ async fn dispatch_send(
         return Ok(send_unknown("claude_input_write_unknown", &error.message));
     }
     Ok(match tokio::time::timeout_at(deadline, outcome).await {
-        Ok(Ok(TurnOutcome::Associated(turn_id))) => json!({"state": "applied", "turn_id": turn_id}),
+        Ok(Ok(TurnOutcome::Associated(turn_id, receipt))) => {
+            match tokio::time::timeout_at(deadline, receipt).await {
+                Ok(Ok(())) => json!({"state": "applied", "turn_id": turn_id}),
+                Ok(Err(error)) => send_unknown("claude_turn_association_unknown", &error.message),
+                Err(_) => send_unknown(
+                    "claude_turn_association_timeout",
+                    "Claude turn ACK was not observed before the deadline",
+                ),
+            }
+        }
         Ok(Ok(TurnOutcome::Rejected(reason))) => rejected_control(&reason),
         Ok(Ok(TurnOutcome::Unknown(reason))) => {
             send_unknown("claude_turn_association_unknown", &reason)
@@ -1761,17 +2041,23 @@ async fn launch_session(
     plan: &StartPlan,
     params: &AgentStartParams,
     peer: &PeerClient,
+    sink: eliot_plugin::CommitSink,
+    task: Option<events::TaskSource>,
 ) -> std::result::Result<AgentSession, PhaseFailure> {
     let token = eliot_plugin::native_cli::unique_environment_value(
         &plan.mcp_environment,
-        "ELIOT_AGENT_TOKEN",
+        if task.is_some() {
+            "ELIOT_TASK_CREDENTIAL"
+        } else {
+            "ELIOT_AGENT_TOKEN"
+        },
     )
     .filter(|token| !token.is_empty())
     .ok_or_else(|| PhaseFailure {
         phase: StartPhase::McpConfig,
         error: Box::new(Error::new(
             ErrorCode::NotAllowed,
-            "Claude Agent MCP credential is missing",
+            "Claude MCP credential is missing",
         )),
     })?;
     let mcp_config = ClaudeMcpConfigFile::create(
@@ -1780,6 +2066,7 @@ async fn launch_session(
         &plan.data_root,
         &plan.mcp_environment,
         plan.agent_mcp_url.as_deref(),
+        task.is_some(),
     )
     .map_err(|error| PhaseFailure {
         phase: StartPhase::McpConfig,
@@ -1819,6 +2106,12 @@ async fn launch_session(
         argv.push(OsString::from("--permission-mode"));
         argv.push(OsString::from(mode));
     }
+    if task.is_some() {
+        argv.push(OsString::from("--allowedTools"));
+        for tool in ["swarm_run", "swarm_search", "swarm_read"] {
+            argv.push(format!("mcp__{WORKER_SWARM_MCP_SERVER_NAME}__{tool}").into());
+        }
+    }
     if let Some(effort) = plan.requested_effort.as_deref() {
         argv.push(OsString::from("--effort"));
         argv.push(OsString::from(effort));
@@ -1835,7 +2128,15 @@ async fn launch_session(
         argv.push(OsString::from("--append-system-prompt-file"));
         argv.push(path.into_os_string());
     }
-    argv.extend(native_subagents_argv(plan.native_subagents_deny));
+    if plan.native_subagents_deny || task.is_some() {
+        argv.push(OsString::from("--disallowedTools"));
+        if plan.native_subagents_deny {
+            argv.push(OsString::from("Task"));
+        }
+        if task.is_some() {
+            argv.push(OsString::from("Monitor"));
+        }
+    }
     argv.extend(mcp_argv(
         plan.requested_mcp_policy,
         mcp_config.path().as_os_str(),
@@ -1907,6 +2208,8 @@ async fn launch_session(
         stream,
         peer.clone(),
         EventConfig {
+            sink,
+            task: task.clone(),
             credential: plan.credential.clone(),
             agent_id: params.agent_id.clone(),
             generation: params.generation,
@@ -1918,6 +2221,7 @@ async fn launch_session(
         },
     );
     Ok(AgentSession {
+        task,
         agent_id: params.agent_id.clone(),
         generation: params.generation,
         start_command_id: params.command_id.clone(),
@@ -2140,18 +2444,6 @@ fn proxy_configured(environment: &[(OsString, OsString)]) -> bool {
                 key.to_string_lossy().eq_ignore_ascii_case(name) && !value.is_empty()
             })
         })
-}
-
-/// Per-session native-subagent mapping for the installed Claude Code CLI
-/// (installed 2.1.278 exposes `--disallowedTools`; the `Task` tool launches
-/// subagents, per `claude --help` and the official subagent docs): `deny`
-/// passes `--disallowedTools Task`, `allow` adds nothing and preserves
-/// today's behavior.
-fn native_subagents_argv(deny: bool) -> Vec<OsString> {
-    if !deny {
-        return Vec::new();
-    }
-    vec![OsString::from("--disallowedTools"), OsString::from("Task")]
 }
 
 fn claude_manifest() -> PluginManifest {

@@ -109,7 +109,12 @@ impl EventProcessor {
         }
         // A message-event gap does not erase text already observed for the
         // terminal payload; the shared final-text boundary bounds that field.
-        self.stream_source().commit_message(native_id, data).await?;
+        if self.task.is_some() {
+            self.commit_event("message.completed", native_id, data)
+                .await?;
+        } else {
+            self.stream_source().commit_message(native_id, data).await?;
+        }
         Ok(())
     }
 
@@ -317,7 +322,8 @@ impl EventProcessor {
     }
 
     async fn commit_tool_facts(&mut self, events: Vec<NativeEvent>) -> Result<()> {
-        if !events.is_empty()
+        if self.task.is_none()
+            && !events.is_empty()
             && let Err(error) = self.stream_source().commit_tool_events(events).await
         {
             if error.failure_where.as_deref() != Some("plugin.events.put") {

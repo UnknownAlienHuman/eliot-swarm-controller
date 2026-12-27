@@ -100,26 +100,18 @@ pub(super) fn has_restart_work_on(
     lossless: bool,
     exited: &[(String, i64)],
 ) -> Result<bool> {
-    let needs_idle = core::api::SUPPORTED_HARNESSES
-        .iter()
-        .filter(|harness| core::api::HarnessCapabilities::of(harness).restart_requires_idle)
-        .collect::<Vec<_>>();
     let exited = encode_json(&exited)?;
     let active: bool = connection
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE observe_only=0 AND
            (state IN ('created','starting') OR
-            ((active_turn IS NOT NULL OR state IN ('busy','waiting'))
-              AND (?1 OR harness IN (SELECT value FROM json_each(?2)))))
-           AND NOT EXISTS (SELECT 1 FROM json_each(?3)
+            (?1 AND (active_turn IS NOT NULL OR state IN ('busy','waiting'))))
+           AND NOT EXISTS (SELECT 1 FROM json_each(?2)
                WHERE json_extract(value,'$[0]')='a'||agents.id
                  AND json_extract(value,'$[1]')=agents.generation))",
         )
         .map_err(sql_error!())?
-        .query_row(
-            params![lossless, encode_json(&needs_idle)?, exited],
-            |row| row.get(0),
-        )
+        .query_row(params![lossless, exited], |row| row.get(0))
         .map_err(sql_error!())?;
     if active {
         return Ok(true);

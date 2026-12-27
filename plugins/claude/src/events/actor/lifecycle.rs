@@ -88,6 +88,7 @@ impl EventProcessor {
         command_id: String,
         turn_id: String,
         context: Vec<ContextItem>,
+        task: Option<super::TaskInput>,
         outcome: oneshot::Sender<TurnOutcome>,
     ) -> Result<()> {
         if !self.status.ready
@@ -127,6 +128,7 @@ impl EventProcessor {
             ));
         }
         self.pending_turn = Some(PendingTurn {
+            task,
             command_id,
             turn_id,
             overlaps_native: self.status.native_unbound || self.status.background_continuation,
@@ -343,6 +345,11 @@ impl EventProcessor {
     /// Commit a turn Claude started by itself. Its id is the native init
     /// record's UUID; it has no command until a send merges into it.
     async fn start_native_turn(&mut self, record: &Value) -> Result<()> {
+        if self.task.is_some() {
+            return self
+                .record_gap("Claude started a native turn without Task input authority")
+                .await;
+        }
         let Some(turn_id) = record
             .get("uuid")
             .and_then(Value::as_str)
@@ -572,8 +579,11 @@ impl EventProcessor {
             ("turn.started", input_id.clone())
         };
         self.status.active_command_id = Some(pending.command_id.clone());
+        self.status.task_input = pending.task.clone();
         self.active_input = Some(input_id.clone());
-        self.publish_now();
+        if self.task.is_none() {
+            self.publish_now();
+        }
         let session_id = self.status.session_id.as_deref().unwrap_or_default();
         let native_id = format!("claude:{session_id}:{input_id}:{kind}");
         let mut data = json!({
@@ -590,13 +600,17 @@ impl EventProcessor {
         if let Err(error) = self.commit_event(kind, native_id, data).await {
             // Rejecting the batch cannot undo the native input.
             let reason = (*error.message).clone();
-            self.stream_source()
-                .note_event_failure(&error, "Claude input association was not confirmed")
-                .await;
+            if self.task.is_none() {
+                self.stream_source()
+                    .note_event_failure(&error, "Claude input association was not confirmed")
+                    .await;
+            }
             self.settle_pending(pending, TurnOutcome::Unknown(reason));
             return Err(error);
         }
-        self.settle_pending(pending, TurnOutcome::Associated(turn_id));
+        // The send caller waits for the Agent ACK, never the native reader.
+        let receipt = Box::pin(self.sink.publication_barrier());
+        self.settle_pending(pending, TurnOutcome::Associated(turn_id, receipt));
         Ok(())
     }
 

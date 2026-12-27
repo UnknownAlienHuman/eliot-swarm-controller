@@ -240,6 +240,23 @@ impl EventProcessor {
                 "Claude can_use_tool omitted its tool name or input",
             ));
         }
+        if self.task.is_some() {
+            let tool = SecretPolicy::new(&self.secrets)
+                .redact_bounded(&body.tool_name, eliot_core::limits::MAX_TOOL_COMMAND_BYTES);
+            let reason = format!(
+                "Claude Task lacks permission for {tool}; interactive approval is unavailable"
+            );
+            self.deny_stray_request_with_message(request_id, &reason)
+                .await;
+            let digest = eliot_core::task_revision_digest(request_id.as_bytes());
+            return self
+                .commit_event(
+                    "turn.notice",
+                    format!("claude:permission:{digest}"),
+                    json!({"turn_id":self.status.active_turn_id, "code":"permission_unavailable", "message":reason}),
+                )
+                .await;
+        }
         if self.permission_admission_fenced {
             return Err(Error::new(
                 ErrorCode::Unknown,

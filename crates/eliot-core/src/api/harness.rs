@@ -573,8 +573,6 @@ pub struct HarnessCapabilities {
     pub reader_executable_discovery: bool,
     /// Resumes with a command-scoped config overlay.
     pub resume_config: bool,
-    /// A busy session must reach a native terminal while the old daemon is writable.
-    pub restart_requires_idle: bool,
     /// Resume preflight uses the newest retained turn across promptless generations.
     pub resume_previous_turn: bool,
     /// Exact Store recovery closes retained tool starts when the stream cannot.

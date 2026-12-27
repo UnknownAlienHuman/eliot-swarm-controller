@@ -693,7 +693,7 @@ impl OpenCodePlugin {
         gate_mcp_inventory(inventory.as_deref())?;
         let documents = http.get_config(phase_deadline(until, RPC_TIMEOUT)).await?;
         let mut argv = vec![executable.to_string_lossy().into_owned()];
-        argv.extend(crate::native::server::managed_mcp_args(
+        argv.extend(eliot_plugin::native_cli::worker_swarm_mcp_args(
             &params.task_data_root,
             true,
         ));

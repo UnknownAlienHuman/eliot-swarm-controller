@@ -126,14 +126,10 @@ impl SwarmMcp {
                 format!("{} MCP data-root path is not UTF-8", super::vendor::label()),
             )
         })?;
-        let mut args = worker_swarm_mcp_args(data_dir);
-        if self.task_attempt {
-            args[3] = "--require-attempt".to_owned();
-        }
         Ok(json!({
             "name": self.name,
             "command": command,
-            "args": args,
+            "args": worker_swarm_mcp_args(data_dir, self.task_attempt),
             "env": self.environment.iter().map(|(name, value)| json!({
                 "name": name.to_string_lossy(),
                 "value": value.to_string_lossy(),

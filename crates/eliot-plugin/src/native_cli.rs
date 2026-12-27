@@ -570,21 +570,20 @@ pub fn require_agent_mcp_root(
         .ok_or_else(|| Error::new(ErrorCode::NotAllowed, data_root_message))
 }
 
-/// Name of the Agent-scoped worker Swarm MCP server: the per-session
-/// `swarm mcp --require-agent` entry every harness offers its worker.
-/// Distinct from the owner-side reserved names
-/// (`eliot_core::SWARM_RESERVED_SERVER_NAMES`): this entry carries the
-/// Agent identity, never the owner's.
+/// Per-session Swarm MCP server carrying Agent or Attempt identity.
 pub const WORKER_SWARM_MCP_SERVER_NAME: &str = "eliot-swarm";
 
-/// The Agent-scoped worker MCP argv tail after the executable:
-/// `--data-dir <root> mcp --require-agent`. `--require-agent` fails closed
-/// without the inherited Agent identity and never falls back to Owner auth.
-pub fn worker_swarm_mcp_args(data_dir: &str) -> [String; 4] {
+/// Require the worker's inherited identity; never fall back to Owner auth.
+pub fn worker_swarm_mcp_args(data_dir: &str, task_attempt: bool) -> [String; 4] {
     [
         "--data-dir".to_owned(),
         data_dir.to_owned(),
         "mcp".to_owned(),
-        "--require-agent".to_owned(),
+        if task_attempt {
+            "--require-attempt"
+        } else {
+            "--require-agent"
+        }
+        .to_owned(),
     ]
 }

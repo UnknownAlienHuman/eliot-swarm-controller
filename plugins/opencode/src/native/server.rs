@@ -241,7 +241,10 @@ fn agent_config_json(input: AgentConfigInput<'_>) -> String {
             })
             .collect::<serde_json::Map<_, _>>();
         let mut command = vec![swarm_executable.to_owned()];
-        command.extend(managed_mcp_args(swarm_data_dir, task_scope));
+        command.extend(eliot_plugin::native_cli::worker_swarm_mcp_args(
+            swarm_data_dir,
+            task_scope,
+        ));
         serde_json::json!({
             "type": "local",
             "command": command,
@@ -262,14 +265,6 @@ fn agent_config_json(input: AgentConfigInput<'_>) -> String {
         document["permission"] = permission;
     }
     document.to_string()
-}
-
-pub(crate) fn managed_mcp_args(data_dir: &str, task_scope: bool) -> [String; 4] {
-    let mut args = eliot_plugin::native_cli::worker_swarm_mcp_args(data_dir);
-    if task_scope {
-        args[3] = "--require-attempt".to_owned();
-    }
-    args
 }
 
 pub(crate) fn provider_config(

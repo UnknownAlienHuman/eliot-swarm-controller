@@ -16,6 +16,9 @@ impl EventProcessor {
             }
             let record = self.buffer.pop_front().expect("buffer head was checked");
             if let Err(error) = self.process_record(record).await {
+                if self.task.is_some() {
+                    return self.record_gap(&error.message).await;
+                }
                 return Err(self
                     .stream_source()
                     .buffered_failure(
@@ -78,6 +81,9 @@ impl EventProcessor {
     }
 
     pub(super) fn preview_record(&mut self, record: &Value, gap: bool) {
+        if self.task.is_some() {
+            return;
+        }
         let Some(session) = self.status.session_id.as_deref() else {
             return;
         };
@@ -146,8 +152,13 @@ impl EventProcessor {
                 .and_then(Value::as_str)
                 .is_none_or(|observed| observed == turn_id)
         {
+            let scope = self
+                .status
+                .task_input
+                .as_ref()
+                .map(|input| serde_json::json!(input.scope));
             self.progress
-                .pulse(Some(self.host.clone()), turn_id, &self.credential, None);
+                .pulse(Some(self.host.clone()), turn_id, &self.credential, scope);
         }
         match kind {
             "system" => self.observe_system(&record).await,
@@ -278,9 +289,13 @@ impl EventProcessor {
         // before `session.ended`.
         self.close_pending_requests(None).await?;
         let session = self.status.session_id.clone();
-        self.stream_source()
-            .commit_session_end(session.as_deref())
-            .await?;
+        if let Some(task) = &self.task {
+            task.publisher.require_settled("Claude").await?;
+        } else {
+            self.stream_source()
+                .commit_session_end(session.as_deref())
+                .await?;
+        }
         if let Some(turn_id) = self.status.active_turn_id.clone() {
             self.status.last_turn = Some(TurnFacts {
                 command_id: self.status.active_command_id.clone(),
@@ -335,6 +350,17 @@ impl EventProcessor {
         native_id: String,
         data: Value,
     ) -> Result<()> {
+        if let Some(task) = &self.task {
+            if self.writes_blocked {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Claude Task source coverage is unresolved",
+                ));
+            }
+            return task
+                .retain(kind, native_id, data, self.status.task_input.as_ref())
+                .await;
+        }
         self.stream_source()
             .commit_event(kind, native_id, data)
             .await?;
@@ -368,6 +394,24 @@ impl EventProcessor {
     }
 
     pub(super) async fn record_gap(&mut self, reason: &str) -> Result<()> {
+        if let Some(task) = &self.task {
+            self.status.source_unknown = true;
+            self.status.failure = Some(reason.into());
+            self.writes_blocked = true;
+            if !self.gap_reported
+                && let Some(turn) = &self.status.active_turn_id
+            {
+                self.gap_reported = true;
+                task.retain(
+                    "turn.unknown",
+                    format!("claude:{turn}:turn.unknown"),
+                    serde_json::json!({"turn_id":turn,"reason":reason}),
+                    self.status.task_input.as_ref(),
+                )
+                .await?;
+            }
+            return Err(Error::new(ErrorCode::SourceIntegrity, reason));
+        }
         self.stream_source().record_gap(reason).await
     }
 
@@ -376,6 +420,9 @@ impl EventProcessor {
         reason: &str,
         families: &[&str],
     ) -> Result<()> {
+        if self.task.is_some() {
+            return self.record_gap(reason).await;
+        }
         self.stream_source()
             .record_coverage_gap(reason, families)
             .await

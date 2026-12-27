@@ -1,10 +1,10 @@
 //! Scoped Task source receipts and the ACP Task operation state.
 
 use crate::{
-    CommitSink, PeerClient,
+    PeerClient,
     peer::{
         journal::{self, Journal},
-        task_source::{self, PublicationErrors},
+        task_source::TaskPublisher,
     },
 };
 use eliot_core::api::{
@@ -12,7 +12,7 @@ use eliot_core::api::{
 };
 use eliot_core::{
     CommandScope, Error, ErrorCode, NativeEvent, Result, SecretPolicy,
-    TaskAttemptInitialSendParams, TaskNativeSession, TaskSourceBatch,
+    TaskAttemptInitialSendParams, TaskNativeSession,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -25,10 +25,7 @@ pub(crate) struct TaskSource {
     input_scopes: Arc<Mutex<HashMap<String, CommandScope>>>,
     turn_scopes: Arc<Mutex<HashMap<String, CommandScope>>>,
     current_rev: Arc<Mutex<i64>>,
-    journal: Journal,
-    sink: Arc<CommitSink>,
-    retained: watch::Sender<u64>,
-    published: watch::Receiver<bool>,
+    publisher: TaskPublisher,
     secrets: SecretPolicy,
 }
 
@@ -50,36 +47,22 @@ impl TaskSource {
                     format!("{} Task Runtime journal is missing", super::vendor::label()),
                 )
             })?;
-        let (retained, retained_rx) = watch::channel(0_u64);
-        let (published, published_rx) = watch::channel(false);
+        let (source_publisher, publisher) = TaskPublisher::start(
+            journal,
+            credential.clone(),
+            peer,
+            daemon,
+            super::host::TIMEOUT,
+            super::vendor::label(),
+        );
         let source = Self {
             current_rev: Arc::new(Mutex::new(scope.rev)),
             scope,
             input_scopes: Arc::new(Mutex::new(HashMap::new())),
             turn_scopes: Arc::new(Mutex::new(HashMap::new())),
-            journal: journal.clone(),
-            sink: Arc::new(CommitSink::new(peer, credential.clone())),
-            retained,
-            published: published_rx,
-            secrets: SecretPolicy::new([credential.clone(), task_credential]),
+            publisher: source_publisher,
+            secrets: SecretPolicy::new([credential, task_credential]),
         };
-        let publisher = tokio::spawn(task_source::publish(
-            journal,
-            credential,
-            retained_rx,
-            daemon,
-            published,
-            super::host::TIMEOUT,
-            PublicationErrors {
-                attachment_closed: format!("{} Runtime attachment closed", super::vendor::label())
-                    .into(),
-                non_task_frame: format!(
-                    "{} Task journal contains a non-Task frame",
-                    super::vendor::label()
-                )
-                .into(),
-            },
-        ));
         Ok((source, publisher))
     }
 
@@ -162,23 +145,17 @@ impl TaskSource {
         native_id: String,
         data: Value,
     ) -> Result<()> {
-        let batch = TaskSourceBatch {
-            batch_id: eliot_core::task_revision_digest(
-                format!("{}\0{native_id}", scope.op_id).as_bytes(),
-            ),
-            scope,
-            cursor: Some(native_id.clone()),
-            events: vec![NativeEvent {
-                kind: kind.to_owned(),
-                native_id,
-                data,
-                ts: None,
-            }],
-        };
-        self.sink.retain_task(batch, &self.journal).await?;
-        self.retained
-            .send_modify(|sequence| *sequence = sequence.wrapping_add(1));
-        Ok(())
+        self.publisher
+            .retain(
+                scope,
+                vec![NativeEvent {
+                    kind: kind.to_owned(),
+                    native_id,
+                    data,
+                    ts: None,
+                }],
+            )
+            .await
     }
 
     fn register_input(&self, operation_id: &str, scope: &CommandScope) -> Result<()> {
@@ -280,16 +257,7 @@ impl TaskSource {
     }
 
     pub(crate) async fn require_settled(&self) -> Result<()> {
-        task_source::require_settled(
-            &self.journal,
-            self.published.clone(),
-            super::host::TIMEOUT,
-            &format!(
-                "{} Task source has unacknowledged facts",
-                super::vendor::label()
-            ),
-        )
-        .await
+        self.publisher.require_settled(super::vendor::label()).await
     }
 }
 

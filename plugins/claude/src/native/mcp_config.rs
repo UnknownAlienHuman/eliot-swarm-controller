@@ -44,6 +44,7 @@ impl ClaudeMcpConfigFile {
         data_root: &Path,
         environment: &[(OsString, OsString)],
         agent_mcp_url: Option<&str>,
+        task: bool,
     ) -> Result<Self> {
         if !instance_dir.is_absolute() || !instance_dir.is_dir() {
             return Err(Error::new(
@@ -76,7 +77,9 @@ impl ClaudeMcpConfigFile {
             .map(|(name, value)| {
                 (
                     name.to_string_lossy().into_owned(),
-                    if name.eq_ignore_ascii_case("ELIOT_AGENT_TOKEN") {
+                    if name.eq_ignore_ascii_case("ELIOT_AGENT_TOKEN")
+                        || name.eq_ignore_ascii_case("ELIOT_TASK_CREDENTIAL")
+                    {
                         json!(token_reference)
                     } else {
                         json!(value.to_string_lossy())
@@ -110,7 +113,8 @@ impl ClaudeMcpConfigFile {
                 "Authorization":format!("Bearer {token_reference}")
             }})
         } else {
-            json!({"command":command,"args":worker_swarm_mcp_args(data_dir),"env":environment_json})
+            let args = worker_swarm_mcp_args(data_dir, task);
+            json!({"command":command,"args":args,"env":environment_json})
         };
         let config = json!({"mcpServers": {WORKER_SWARM_MCP_SERVER_NAME: server}});
         let contents = serde_json::to_vec(&config).map_err(|_| {
