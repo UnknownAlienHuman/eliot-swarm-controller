@@ -658,6 +658,20 @@ fn print_task_detail(response: &TaskGetResponse, detail: &eliot_core::api::TaskD
             outln!("    Next at: {next_at_ms}");
         }
     }
+    if let Some(stop) = &detail.stop {
+        outln!(
+            "  Recorded Stop {:?} revision {} generation {} attempt {} operation {}",
+            stop.status,
+            stop.scope.rev,
+            stop.scope.r#gen,
+            stop.scope.attempt_id,
+            stop.scope.op_id,
+        );
+        match stop.proof_at_ms {
+            Some(at) => outln!("    Proof timestamp (ms): {at}"),
+            None => outln!("    Proof timestamp unavailable in this view."),
+        }
+    }
     if detail.history.attempts.is_empty() {
         outln!("  No retained Task Attempt history.");
     }
