@@ -866,6 +866,59 @@ mod store_regression_tests {
         assert!(!reader.has_expired_provider_holds(100).unwrap());
         assert!(writer.release_expired_provider_holds(100, 64).unwrap().is_empty());
         assert!(reader.has_expired_provider_holds(101).unwrap());
+        // A permanent Hold is not eligible for retirement or a standalone
+        // trial. Its first missing notice still needs the ordinary writer.
+        db.execute(
+            "UPDATE provider_holds SET task_only=1,kind='auth',source=NULL,retry_after=NULL
+             WHERE scope=?1",
+            [future],
+        )
+        .unwrap();
+        let plan = reader.provider_hold_recovery(102).unwrap().unwrap();
+        let events = writer.prepare_provider_hold_recovery(&plan, 102).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "provider.hold_recovery_needs_owner");
+        assert!(reader.provider_hold_recovery(103).unwrap().is_none());
+
+        // An orphaned Task trial keeps its deadline. The earlier notice
+        // explains why no standalone probe was available, not a live claim.
+        db.execute(
+            "UPDATE provider_holds SET kind='outage',updated_at=104,next_probe_at=105 WHERE scope=?1",
+            [future],
+        ).unwrap();
+        let plan = reader.provider_hold_recovery(105).unwrap().unwrap();
+        let events = writer.prepare_provider_hold_recovery(&plan, 105).unwrap();
+        assert_eq!(events[0].data["reason"], "probe_target_unavailable");
+        assert!(reader.provider_hold_recovery(106).unwrap().is_none());
+        let item = || {
+            crate::owner_inbox::project_item(
+                &db,
+                eliot_core::api::OwnerInboxKind::Hold,
+                future,
+                106,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let due = item();
+        let wait = due.owner_wait().unwrap();
+        assert_eq!(wait.reason, "outage");
+        assert_eq!(wait.next_at_ms, Some(105));
+        assert!(wait.next_step.contains("when Swarm sent the notice"));
+        db.execute(
+            "UPDATE provider_holds SET probe_outcome_unknown=1 WHERE scope=?1",
+            [future],
+        )
+        .unwrap();
+        let unknown = item();
+        assert!(unknown.outcome_unknown);
+        assert!(
+            unknown
+                .owner_wait()
+                .unwrap()
+                .next_step
+                .starts_with("Read back")
+        );
         drop(db);
         drop(reader);
         drop(writer);

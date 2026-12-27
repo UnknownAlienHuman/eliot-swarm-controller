@@ -334,22 +334,33 @@ impl Store {
     pub fn provider_hold_recovery(&self, now: i64) -> Result<Option<ProviderHoldRecovery>> {
         let _snapshot = self.begin_projection()?;
         let conn = &self.connection;
+        let needs_routes = has_route_sensitive_hold(conn)?;
+        let restore = db!(conn.query_row(
+            &format!("SELECT EXISTS({RESTORABLE_OUTAGES})"),
+            [],
+            |row| { row.get::<_, bool>(0) }
+        ));
+        // Only a route-sensitive Hold can retire or match a probe scope.
+        // Otherwise check orphans once without parsing qualification history.
+        // Every actual writer plan still needs the full scopes for its recheck.
+        if !needs_routes && !restore && orphaned_holds(conn, now, "[]")?.is_empty() {
+            return Ok(None);
+        }
         let routes = recovery_route_version(conn)?;
         let mut retired = Vec::new();
         let mut probe_scopes = String::from("[]");
         if let Some((revision, _)) = routes
             && let Some(definition) = crate::definitions::routes(conn)?.definition
         {
-            retired = removed_route_holds(conn, revision, &definition)?;
+            if needs_routes {
+                retired = removed_route_holds(conn, revision, &definition)?;
+            }
             let probes = qualified_probe_routes(conn, revision, &definition)?;
             probe_scopes = encode_json(&probes.keys().collect::<Vec<_>>())?;
         }
-        if retired.is_empty()
-            && !db!(
-                conn.query_row(&format!("SELECT EXISTS({RESTORABLE_OUTAGES})"), [], |row| {
-                    row.get::<_, bool>(0)
-                })
-            )
+        if needs_routes
+            && retired.is_empty()
+            && !restore
             && orphaned_holds(conn, now, &probe_scopes)?.is_empty()
         {
             return Ok(None);
@@ -544,6 +555,9 @@ pub(crate) fn release_removed_route_holds_tx(
     routes: &core::api::RoutesDefinition,
     now: i64,
 ) -> Result<Vec<core::Event>> {
+    if !has_route_sensitive_hold(tx)? {
+        return Ok(Vec::new());
+    }
     let retired = removed_route_holds(tx, revision, routes)?;
     release_retired_holds_tx(tx, &retired, now)
 }
@@ -576,6 +590,19 @@ pub(super) const UNUSED_ROUTE_HOLD: &str = "WHERE scope=?1 AND task_only=1 AND m
                                AND NOT (t.status='cancelled' AND i.state='planned'
                                    AND i.kind IN ('start','revision_changed')))))";
 
+// Necessary for either UNUSED_ROUTE_HOLD or a qualification-dependent
+// missing_target in orphaned_holds. The latter includes mapped Holds.
+fn has_route_sensitive_hold(conn: &Connection) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE task_only=1 AND state='held'
+           AND scope GLOB 'route:*'
+           AND kind IN ('outage','breaker','rate_limit','quota')
+           AND task_probe_op IS NULL AND probe_outcome_unknown=0)",
+        [],
+        |row| row.get(0),
+    )))
+}
+
 /// Use retained qualification evidence to recover the exact Hold scopes of
 /// routes absent from the accepted definition.
 fn removed_route_holds(
@@ -583,17 +610,6 @@ fn removed_route_holds(
     revision: i64,
     routes: &core::api::RoutesDefinition,
 ) -> Result<Vec<(String, String)>> {
-    let has_route_holds: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE task_only=1
-               AND state='held' AND scope GLOB 'route:*' AND probe_outcome_unknown=0)",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    if !has_route_holds {
-        return Ok(Vec::new());
-    }
     let route_ids: Vec<_> = routes.route.iter().map(|route| &route.id).collect();
     let mut statement = conn
         .prepare_cached(
