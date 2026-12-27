@@ -1230,6 +1230,29 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
         .unwrap()
         .unwrap();
     assert!(mixed.reason.contains("other") && !mixed.reason.contains("step"));
+    // A lagged controller must recover the same scoped wake as the live bus.
+    let through = store.high_water().unwrap();
+    let completed = |agent: Option<i64>, task: &str| {
+        store
+            .connection
+            .execute(
+                "INSERT INTO events(ts,kind,family,agent,generation,source,data)
+             VALUES (7,'turn.completed','turn',?1,1,'runtime_exit',
+                     json_object('task_id','t','scope',json_object('task',?2)))",
+                params![agent, task],
+            )
+            .unwrap();
+        store.connection.last_insert_rowid()
+    };
+    completed(Some(1), "t");
+    completed(None, "other");
+    assert_eq!(store.task_dispatch_wake_after("t", through).unwrap(), None);
+    let seq = completed(None, "t");
+    assert_eq!(
+        store.task_dispatch_wake_after("t", through).unwrap(),
+        Some(seq)
+    );
+    assert_eq!(store.task_dispatch_wake_after("t", seq).unwrap(), None);
     assert!(
         store
             .due_task_cleanup("t", 6, "", |_| true)

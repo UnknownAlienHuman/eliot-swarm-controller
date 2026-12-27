@@ -79,16 +79,19 @@ impl Store {
         rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
     }
 
-    // Recover a missed keyed wake after broadcast lag. A configuration
-    // rebuild or a Store event for another Task cannot release a dispatch.
+    // Match task_event_key after broadcast lag. A post-exit turn receipt
+    // need not have a companion Task event in its transaction.
     pub fn task_dispatch_wake_after(&self, task: &str, after: i64) -> Result<Option<i64>> {
         self.ensure_committed_reads()?;
         self.connection
             .query_row(
                 "SELECT MAX(seq) FROM events WHERE seq>?1
-             AND (kind GLOB 'task.*' OR kind GLOB 'attempt.*' OR kind GLOB 'custody.*')
-             AND COALESCE(json_extract(data,'$.task_id'),json_extract(data,'$.scope.task'),
-                          json_extract(data,'$.start.task'))=?2",
+             AND CASE
+                  WHEN kind='turn.completed' AND agent IS NULL THEN json_extract(data,'$.scope.task')
+                  WHEN kind GLOB 'task.*' OR kind GLOB 'attempt.*' OR kind GLOB 'custody.*'
+                  THEN COALESCE(json_extract(data,'$.task_id'),json_extract(data,'$.scope.task'),
+                                json_extract(data,'$.start.task'))
+             END=?2",
                 params![after, task],
                 |row| row.get(0),
             )
