@@ -787,7 +787,11 @@ fn prove_retirement(
                         keys.task_commands.push(command.clone());
                     }
                 }
-                RestoreRecord::Source { batch, receipt } => {
+                RestoreRecord::Source {
+                    frame,
+                    batch,
+                    receipt,
+                } => {
                     let (source, id) = runtime_batch_identity(batch);
                     let range = receipt.acknowledged_range();
                     let missing = || {
@@ -795,7 +799,7 @@ fn prove_retirement(
                             "Missing original Store receipt for source {source} batch {id}"
                         ))
                     };
-                    let live_ack = runtime_source_ack(store, start.as_ref(), batch)?
+                    let live_ack = runtime_source_ack(store, start.as_ref(), batch, frame)?
                         .filter(|ack| {
                             range.is_none_or(|range| (ack.first_seq, ack.last_seq) == range)
                         })
@@ -814,7 +818,7 @@ fn prove_retirement(
                                 )),
                             ));
                         }
-                        let ack = runtime_source_ack(&backup.store, start.as_ref(), batch)
+                        let ack = runtime_source_ack(&backup.store, start.as_ref(), batch, frame)
                             .map_err(|error| backup_blocker(backup, error))?;
                         if !ack.is_some_and(|ack| {
                             ack.cursor == live_ack.cursor

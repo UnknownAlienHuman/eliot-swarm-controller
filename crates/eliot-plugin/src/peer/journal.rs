@@ -75,6 +75,16 @@ pub enum Batch {
 }
 
 impl Batch {
+    fn diagnostics_only(&self) -> bool {
+        let events = match self {
+            Self::Agent { batch, .. } | Self::Child { batch, .. } => &batch.events,
+            Self::Task(batch) => &batch.events,
+        };
+        events
+            .iter()
+            .all(|e| e.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT)
+    }
+
     fn belongs_to(&self, binding: &Binding, producer_owned: bool) -> bool {
         match self {
             Self::Agent { batch, .. } => identifies_agent(&binding.scope, batch),
@@ -137,6 +147,7 @@ pub enum RestoreRecord<'a> {
     Start,
     Command(&'a Sending),
     Source {
+        frame: u64,
         batch: &'a Batch,
         receipt: SourceReceipt,
     },
@@ -240,6 +251,7 @@ impl Journal {
             if let Some(ack) = prove(
                 &state.binding,
                 RestoreRecord::Source {
+                    frame: seq,
                     batch: &pending.batch,
                     receipt: SourceReceipt::Pending,
                 },
@@ -396,12 +408,18 @@ impl Journal {
         .await
     }
 
-    pub async fn proves_task_source(&self, binding: Binding, digest: [u8; 32]) -> Result<bool> {
+    pub async fn task_source_frame(
+        &self,
+        binding: Binding,
+        digest: [u8; 32],
+    ) -> Result<Option<u64>> {
         self.access(move |state| {
-            Ok(state.binding == binding
-                && state.pending.values().any(|pending| {
-                    pending.digest == digest && matches!(&pending.batch, Batch::Task(_))
-                }))
+            Ok(state.pending.iter().find_map(|(&frame, pending)| {
+                (state.binding == binding
+                    && pending.digest == digest
+                    && matches!(&pending.batch, Batch::Task(_)))
+                .then_some(frame)
+            }))
         })
         .await
     }
@@ -855,10 +873,15 @@ impl State {
                         "Runtime journal ACK does not identify its exact batch",
                     ));
                 }
-                if let Some(scan) = restore {
+                // A settled counter increment has no Event range to prove.
+                // Pending frames and legacy positive ranges still require Store proof.
+                if let Some(scan) = restore
+                    && !(first_seq == 0 && self.pending[&source_frame].batch.diagnostics_only())
+                {
                     (scan.prove)(
                         &self.binding,
                         RestoreRecord::Source {
+                            frame: source_frame,
                             batch: &self.pending[&source_frame].batch,
                             receipt: SourceReceipt::Acknowledged {
                                 first_seq,
@@ -887,6 +910,7 @@ impl State {
                     (scan.prove)(
                         &self.binding,
                         RestoreRecord::Source {
+                            frame: source_frame,
                             batch: &self.pending[&source_frame].batch,
                             receipt: SourceReceipt::Rejected,
                         },

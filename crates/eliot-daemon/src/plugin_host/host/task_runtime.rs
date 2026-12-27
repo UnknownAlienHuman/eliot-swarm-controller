@@ -1811,7 +1811,8 @@ impl PluginHost {
                     "Task journal contains an unrelated source",
                 ));
             };
-            let prepared = eliot_store::PreparedTaskSourceBatch::new(runtime, batch, &secrets)?;
+            let prepared =
+                eliot_store::PreparedTaskSourceBatch::from_frame(runtime, batch, &secrets, frame)?;
             let change =
                 super::source_intake::commit_task_source(&self.state.store, prepared, None).await?;
             self.state.bus.publish(&change.events);

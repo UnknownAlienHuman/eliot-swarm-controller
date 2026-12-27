@@ -429,7 +429,8 @@ fn supersede_dispatches_tx(
 
 pub(crate) fn record_task_source_cursor_tx(
     tx: &Transaction<'_>,
-    runtime: &CommandScope,
+    runtime_id: &str,
+    runtime_json: &str,
     ack: &BatchAck,
     batch_id: &str,
     digest: &[u8],
@@ -440,13 +441,13 @@ pub(crate) fn record_task_source_cursor_tx(
              source_last_batch_first_seq=?5,source_last_batch_last_seq=?6
          WHERE op_id=?1 AND kind='start' AND source_state='open' AND scope_json=?7",
         params![
-            runtime.op_id,
+            runtime_id,
             ack.cursor,
             batch_id,
             digest,
             ack.first_seq,
             ack.last_seq,
-            encode_json(runtime)?
+            runtime_json
         ],
     ));
     if changed != 1 {

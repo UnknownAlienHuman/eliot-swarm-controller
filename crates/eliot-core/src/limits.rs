@@ -19,7 +19,6 @@ pub const MAX_TOOL_EVENTS_PER_BATCH: usize = 16;
 /// Source batches and total encoded payload per shared writer transaction.
 pub const MAX_TOOL_BATCHES_PER_GROUP: usize = 8;
 pub const MAX_TOOL_GROUP_BYTES: usize = 1024 * 1024;
-pub const MAX_UNCLASSIFIED_NATIVE_FACTS_PER_SESSION: i64 = 64;
 
 /// Continuous absence of native and process-family progress on a bound turn.
 pub const NATIVE_PROGRESS_WINDOW: std::time::Duration = std::time::Duration::from_secs(30 * 60);

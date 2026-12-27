@@ -902,16 +902,16 @@ async fn put_task_events(
             "Task events.put scope does not match the retained runtime",
         ));
     }
-    if !source
+    let Some(frame) = source
         .journal
-        .proves_task_source(runtime.into(), digest)
+        .task_source_frame(runtime.into(), digest)
         .await?
-    {
+    else {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "Task events.put does not match a pending batch in the retained Runtime journal",
         ));
-    }
+    };
 
     // The same exact-turn pulse covers attached pre-upgrade publishers.
     // Never count journal recovery after process exit as live activity.
@@ -949,7 +949,7 @@ async fn put_task_events(
     } else {
         None
     };
-    let prepared = PreparedTaskSourceBatch::new(runtime, batch, exact_secrets)?;
+    let prepared = PreparedTaskSourceBatch::from_frame(runtime, batch, exact_secrets, frame)?;
     let change = match timeout_at(
         until,
         commit_task_source(&source.store, prepared, turn_capture),

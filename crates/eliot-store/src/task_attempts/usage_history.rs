@@ -692,7 +692,8 @@ fn task_native_child_turns(
                json_extract(data,'$.child_session_id'),json_extract(data,'$.child_turn_id'))
          )
          SELECT data,incomplete,MAX(incomplete) OVER ()
-         FROM snapshots WHERE rank=1 ORDER BY seq DESC LIMIT ?4"
+         FROM snapshots WHERE rank=1
+         ORDER BY json_extract(data,'$.usage_frame') DESC,seq DESC LIMIT ?4"
     ));
     let mut rows = db!(query.query(params![
         task,

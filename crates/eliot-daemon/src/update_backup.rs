@@ -1555,7 +1555,11 @@ fn recover_runtime_journal(
                 }
                 Ok(None)
             }
-            RestoreRecord::Source { batch, receipt } => {
+            RestoreRecord::Source {
+                frame,
+                batch,
+                receipt,
+            } => {
                 if matches!(receipt, SourceReceipt::Rejected) {
                     return Ok(None);
                 }
@@ -1574,10 +1578,13 @@ fn recover_runtime_journal(
                     // process custody. Leave any unacknowledged frame intact.
                     return Ok(None);
                 }
-                if let Some(ack) = runtime_source_ack(store, start.as_ref(), batch)?.filter(|ack| {
-                    ack.last_seq <= high_water
-                        && range.is_none_or(|expected| expected == (ack.first_seq, ack.last_seq))
-                }) {
+                if let Some(ack) =
+                    runtime_source_ack(store, start.as_ref(), batch, frame)?.filter(|ack| {
+                        ack.last_seq <= high_water
+                            && range
+                                .is_none_or(|expected| expected == (ack.first_seq, ack.last_seq))
+                    })
+                {
                     return Ok(Some(ack));
                 }
                 if let Some((first, last)) = range
@@ -1679,6 +1686,7 @@ fn runtime_source_ack(
     store: &Store,
     start: Option<&eliot_core::CommandScope>,
     batch: &Batch,
+    frame: u64,
 ) -> Result<Option<eliot_core::BatchAck>> {
     match batch {
         Batch::Agent { batch, refused } => store.restore_agent_source_ack(
@@ -1700,6 +1708,7 @@ fn runtime_source_ack(
         Batch::Task(batch) => store.restore_task_source_ack(
             start.ok_or_else(|| restore_gap("Task journal lacks a Task start"))?,
             batch.clone(),
+            frame,
         ),
     }
 }

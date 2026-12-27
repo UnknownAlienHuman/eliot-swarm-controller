@@ -459,7 +459,17 @@ pub(crate) fn insert_task_native_event(
     runtime_id: &str,
     current: bool,
 ) -> Result<Event> {
-    let data = event.data.as_object_mut().ok_or_else(|| {
+    bind_task_data(&mut event.data, scope, runtime_id, current)?;
+    insert_bound_task_event(tx, event, scope, runtime_id, current, None)
+}
+
+pub(crate) fn bind_task_data(
+    data: &mut Value,
+    scope: &core::CommandScope,
+    runtime_id: &str,
+    current: bool,
+) -> Result<()> {
+    let data = data.as_object_mut().ok_or_else(|| {
         Error::new(
             ErrorCode::Invalid,
             "Task native event data must be an object",
@@ -469,8 +479,49 @@ pub(crate) fn insert_task_native_event(
     data.insert("scope".to_owned(), json!(scope));
     data.insert("runtime_id".to_owned(), json!(runtime_id));
     data.insert("current".to_owned(), Value::Bool(current));
+    Ok(())
+}
+
+// Like a native warning, the first receipt keeps its identity and sequence.
+// Only new journal-bound rows have a replaceable usage annotation.
+pub(crate) fn update_child_usage(
+    tx: &Transaction<'_>,
+    runtime: &core::CommandScope,
+    data: &Value,
+    encoded: &str,
+) -> Result<bool> {
+    Ok(db!(tx.execute(
+        "UPDATE events SET data=CASE
+           WHEN json_extract(data,'$.usage_frame')>json_extract(?7,'$.usage_frame') THEN data
+           ELSE json_set(data,
+               '$.usage_frame', ?7 -> '$.usage_frame',
+               '$.state', ?7 -> '$.state',
+               '$.outcome', ?7 -> '$.outcome',
+               '$.effective_model', ?7 -> '$.effective_model',
+               '$.usage', ?7 -> '$.usage',
+               '$.usage_incomplete', json(CASE WHEN json_type(data,'$.usage_incomplete')='true'
+                   THEN 'true' ELSE ?7 -> '$.usage_incomplete' END)) END
+         WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND runtime_id=?4
+           AND native_id IS NOT NULL AND kind='turn.native_child_usage' AND source='runtime' AND family='turn'
+           AND json_extract(data,'$.child_session_id')=?5 AND json_extract(data,'$.child_turn_id')=?6
+           AND json_extract(data,'$.scope.op_id')=json_extract(?7,'$.scope.op_id')
+           AND json_extract(data,'$.turn_id')=json_extract(?7,'$.turn_id')
+           AND json_extract(data,'$.usage_frame') IS NOT NULL",
+        params![runtime.task,runtime.r#gen,runtime.attempt_id,runtime.op_id,
+            data["child_session_id"].as_str(),data["child_turn_id"].as_str(),encoded]
+    )) != 0)
+}
+
+pub(crate) fn insert_bound_task_event(
+    tx: &Transaction<'_>,
+    mut event: EventInsert<'_>,
+    scope: &core::CommandScope,
+    runtime_id: &str,
+    current: bool,
+    encoded: Option<&str>,
+) -> Result<Event> {
     event.cause = trigger_checkpoints::task_event_cause(tx, &scope.task)?;
-    let stored = insert_event(tx, event)?;
+    let stored = insert_event_inner(tx, event, encoded)?;
     db!(tx.execute(
         "UPDATE events
          SET task_id=?1,task_rev=?2,task_gen=?3,attempt_id=?4,runtime_id=?5,current=?6
@@ -488,8 +539,28 @@ pub(crate) fn insert_task_native_event(
     Ok(stored)
 }
 
-pub(crate) fn insert_event(tx: &Transaction<'_>, mut event: EventInsert<'_>) -> Result<Event> {
+pub(crate) fn encode_event_data(data: &Value) -> Result<String> {
+    let encoded = encode_json(data)?;
+    if encoded.len() > MAX_EVENT_BYTES {
+        return Err(Error::new(
+            ErrorCode::FrameTooLarge,
+            "persisted event data exceeds 64 KiB",
+        ));
+    }
+    Ok(encoded)
+}
+
+pub(crate) fn insert_event(tx: &Transaction<'_>, event: EventInsert<'_>) -> Result<Event> {
+    insert_event_inner(tx, event, None)
+}
+
+fn insert_event_inner(
+    tx: &Transaction<'_>,
+    mut event: EventInsert<'_>,
+    mut encoded: Option<&str>,
+) -> Result<Event> {
     if event.kind == "turn.unknown" {
+        encoded = None;
         let fields = event.data.as_object_mut().ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -525,14 +596,15 @@ pub(crate) fn insert_event(tx: &Transaction<'_>, mut event: EventInsert<'_>) -> 
             "event binding contains a credential",
         ));
     }
-    policy.redact_values(&mut event.data);
-    let data_json = encode_json(&event.data)?;
-    if data_json.len() > MAX_EVENT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "persisted event data exceeds 64 KiB",
-        ));
-    }
+    let fresh;
+    let data_json = if !policy.redact_values(&mut event.data)
+        && let Some(data) = encoded
+    {
+        data
+    } else {
+        fresh = encode_event_data(&event.data)?;
+        &fresh
+    };
     let subject_json = event.subject.as_ref().map(encode_json).transpose()?;
     if let Some(cause) = &event.cause {
         validate_event_cause_shape(cause, None)?;
