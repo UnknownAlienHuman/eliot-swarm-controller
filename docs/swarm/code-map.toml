@@ -5982,8 +5982,6 @@ src = "checked"
 path = "plugins/antigravity/src/install/provenance.rs"
 fate = "delete"
 stage = 12
-target = "plugins/antigravity.md"
-take = "Remove archive download and vendor file matching."
 why = "The configured command is launched directly."
 src = "checked"
 

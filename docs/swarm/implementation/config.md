@@ -65,7 +65,7 @@ The named launch profile selects an executable, model and environment allowlist.
 
 An explicitly adopted proxy or typed local provider uses its selected route and approved environment names. Configured references belonging to other routes are excluded from the launch environment.
 
-Ordinary profiles use the Owner session. Swarm rejects unsupported isolation when saving a profile: any enabled flag under `process_requirements` (OS, network or detached custody) is an error. Unknown requirements, including the retired shell protection option, are rejected. Launch also rejects unsupported requirements retained in an older snapshot. See `config.rs` (`snapshot_from_entry`, `prepare_process_environment`); verify that saving with each flag enabled fails before the settings revision changes.
+Ordinary profiles use the Owner session. Swarm rejects unsupported isolation when saving a profile: any enabled flag under `process_requirements` (OS, network or detached custody) is an error. Unknown requirements, including the retired shell protection option, are rejected. Launch also rejects unsupported requirements retained in an older snapshot. Verify that saving with each flag enabled fails before the settings revision changes.
 
 **Донор:** `crates/eliot-daemon/src/router/catalog.rs` и `crates/eliot-daemon/src/config.rs`.
 Source inspection verified the `process_profile_rev` calculation in `crates/eliot-core/src/api/definitions.rs:73`, the Attempt comparison in `crates/eliot-daemon/src/router/command/task_execution.rs:1817` and the Account check in `crates/eliot-store/src/capacity.rs:1440`.

@@ -186,6 +186,7 @@
   - **Не делать.** Второй supervisor, actor framework, второй реестр.
   - **Приёмка.** На stand `kill -9` демона во время хода и во время проверки → после запуска тот же ход продолжается и завершается, результат проверки прочитан без повторного запуска, interrupt и stop работают. По каждому харнессу раздельно записать: подхват того же живого Runtime/хода, продолжение сохранённой сессии или неподдерживаемый исход. Не заменять неизвестный прежний эффект новым запуском; поздний результат старой Attempt не принимается за текущий.
   - **Требования.** #2537, #2540, #2541, #2542 — замечания к закрытому PR #2535.
+  - **Проверено.** Stage, `cc4488f5`, 27.12.2026: `kill -9` демона во время хода Muse и Codex. Тот же Runtime и та же native session продолжили ход, Task дошла до `main`, второго запуска не было. Не проверены Claude, Antigravity, OpenCode, проверки (CheckRun), interrupt и stop после перезапуска.
   - **Файлы.** `crates/eliot-daemon/src/platform/{windows,unix}/runtime.rs`, `crates/eliot-daemon/src/plugin_host/host/`, `crates/eliot-daemon/src/scripts/process.rs`, `crates/eliot-store/src/check_runs.rs`.
   - **После.** 1a.1.
   - **Класс.** heavy.
@@ -221,6 +222,7 @@
   - **Факт.** Ошибка маршрута одной Task ломает весь `swarm status` и OwnerInbox. Цепочка с `?` на каждом шаге: `project_task_owner_wait` (`crates/eliot-store/src/owner_inbox.rs:3022, 3211`) → `claim_task_gate_on` (`task_attempts/admission_gate.rs:505`) → `gate_current_on` (`:1042`) → `claim_gate_route_current_on` (`:1099`) → `route_basis_on` (`:1108`). Ошибки dispatch раньше проглатывались молча (так 15.12 4,5 часа стоял приём `task.done`); после `e5cc093` они пишутся в журнал, но владелец их не видит. Счётчик «Goals without progress» считает только subject `goal:` (`crates/eliot-store/src/owner_decisions.rs:228`), а таких сейчас никто не создаёт; сейчас он показывает 0 при застрявших Task. Таблица `repeat_failure_alerts` есть в схеме, но её никто не пишет.
   - **Сделать.** Ошибка маршрута делает недоступной только кнопку этой Task, а чтение остального работает; при самом действии проверка полная. Счётчик застоя считает Task. Одна повторяющаяся причина — одна запись владельцу с фактами и следующим шагом. `repeat_failure_alerts` использовать для этого или удалить.
   - **Приёмка.** Каждый отказ dispatch и остановки даёт одну видимую владельцу запись с причиной и следующим шагом, ни один не теряется молча. При сломанном маршруте одной Task `swarm status` работает и показывает её причину. После 0.1 и 0.2 — 0 повторяющихся строк в журнале; при искусственном повторном отказе — одна запись владельцу.
+  - **Код в main.** `6576d9ab`: нечитаемое ожидание одной Task не ломает `swarm status` и Inbox; `swarm status` называет Task, причину и следующий шаг. На production ещё не проверено.
   - **Файлы.** `crates/eliot-store/src/{owner_inbox,owner_decisions}.rs`, `crates/eliot-store/src/task_attempts/admission_gate.rs`, `crates/eliot-daemon/src/router/status.rs`.
   - **После.** 0.1, 0.2 (без них журнал не тихий).
   - **Класс.** default.
@@ -290,6 +292,7 @@
   - **Сделать.** Сначала проверить `swarm task move` на stand посреди работы и записать, что дошло до новой Attempt. Дополнить недостающее: текущее поручение, рабочий результат (ветка Attempt, 1a.4) и причину переноса; перенос — после доказанной остановки прежнего писателя. Если маршрут совместим с живым Runtime, подхватить тот же ход (adoption из 1a.2), а не начинать заново.
   - **Не делать.** Не повторять неизвестный эффект прежней Attempt и не переносить её полномочия на новую.
   - **Приёмка.** На stand Task на Astra переносится на Muse Spark посреди работы: коммиты не потеряны, новая Attempt продолжает с того же места и доводит Task до слияния.
+  - **Проверено.** Production, `cc4488f5`, 27.12.2026: Task перенесена с Astra на DeepSeek посреди работы; новая Attempt начала с последнего коммита прежней, результат влит (`35c0363f`). Не проверено: причина переноса в карточке новой Attempt.
   - **Файлы.** `crates/eliot-store/src/task_attempts/{owner_control,admission_gate}.rs`, `crates/eliot-store/src/task_attempts/admission_gate/replacement.rs`, `crates/eliot-daemon/src/router/task_records.rs`, `crates/eliot-daemon/src/plugin_host/host/`.
   - **После.** 1a.2, 1a.4.
   - **Класс.** heavy.
