@@ -1637,6 +1637,7 @@ pub struct FinishedTaskPrReadback {
     pub transport: FrozenGitFetch,
     pub github: ProjectGitHubCliView,
     pub receipt: TaskPrReceipt,
+    pr_step: String,
     publication_since: i64,
     task_rev: i64,
     task_gen: i64,
@@ -1647,22 +1648,42 @@ pub(crate) fn finished_task_pr_readback_on(
     conn: &Connection,
     row: &GitResource,
 ) -> Result<Option<FinishedTaskPrReadback>> {
-    let (Some(task), Some(number), Some(repository)) =
-        (row.task.as_deref(), row.pr, row.repository_id)
-    else {
+    let Some(task) = row.task.as_deref() else {
         return Ok(None);
     };
-    if row.kind != "pull_request" || row.state != "retained" {
+    let branch = can_park_missing_cleanup_registration(row)
+        && row.repository_id.is_none()
+        && row.branch.is_none();
+    if !branch
+        && (row.kind != "pull_request"
+            || row.state != "retained"
+            || row.pr.is_none()
+            || row.repository_id.is_none())
+    {
         return Ok(None);
     }
-    let raw =
-        db!(conn.query_row(
-        "SELECT t.project_id,t.rev,t.gen,p.transport,json_extract(p.admissions,'$.pr_receipt'),
+    // The FIFO leader owns both steps; the last member can own the ref.
+    // Match the frozen publication as in pr_plan, ignoring only timeout_ms.
+    let raw = db!(conn
+        .query_row(
+            "SELECT t.project_id,t.rev,t.gen,p.transport,json_extract(p.admissions,'$.pr_receipt'),
                 a.generation,CASE WHEN p.task_id=t.id THEN json_extract(p.input,'$.author')
-                     ELSE json_extract(p.input,'$.train.members[#-1].candidate.author') END
+                     ELSE json_extract(p.input,'$.train.members[#-1].candidate.author') END,p.id
          FROM artifacts a
          JOIN tasks t ON t.id=json_extract(a.body,'$.task')
-         LEFT JOIN integration_steps p ON p.id=json_extract(a.body,'$.op_id')
+         LEFT JOIN integration_steps p ON p.id=CASE WHEN ?11='pull_request' THEN ?3 ELSE (
+             SELECT MIN(pr.id) FROM integration_steps b JOIN integration_steps pr
+               ON pr.task_id=b.task_id AND pr.rev=b.rev AND pr.gen=b.gen
+              AND pr.kind='pr' AND pr.state='done' AND pr.outcome='published'
+              AND pr.input=b.input AND pr.new_oid=b.new_oid
+              AND json_remove(pr.transport,'$.timeout_ms')=json_remove(b.transport,'$.timeout_ms')
+             WHERE b.id=?3 AND b.common_dir=?6
+               AND b.kind='push_branch' AND b.state='done' AND b.outcome='published'
+               AND b.new_oid=?4 AND b.observed_oid=b.new_oid
+               AND b.sender_armed=0 AND b.sender_process IS NULL
+               AND (b.sender_started=1 OR json_extract(b.admissions,'$.forge.old_oid')=b.new_oid)
+               AND json_extract(b.admissions,'$.forge.head_ref')=?5
+             HAVING COUNT(*)=1) END
            AND p.kind='pr' AND p.state='done' AND p.outcome='published'
            AND p.new_oid=?4 AND p.observed_oid=p.new_oid
            AND p.common_dir=?6 AND p.sender_armed=0 AND p.sender_process IS NULL
@@ -1670,18 +1691,46 @@ pub(crate) fn finished_task_pr_readback_on(
            AND t.id=?2 AND t.status IN ('done','cancelled')
            AND json_extract(a.body,'$.op_id')=?3 AND json_extract(a.body,'$.oid')=?4
            AND json_extract(a.body,'$.reference')=?5 AND json_extract(a.body,'$.common')=?6
-           AND json_extract(a.body,'$.repo')=?7 AND json_extract(a.body,'$.kind')='pull_request'
-           AND json_extract(a.body,'$.pr')=?8 AND json_extract(a.body,'$.repository_id')=?9
+           AND json_extract(a.body,'$.repo')=?7 AND json_extract(a.body,'$.kind')=?11
+           AND json_extract(a.body,'$.pr') IS ?8 AND json_extract(a.body,'$.repository_id') IS ?9
            AND json_extract(a.body,'$.removal') IS ?10
+           AND (?11='pull_request' OR (json_extract(a.body,'$.remote') IS NULL
+               AND json_extract(a.body,'$.branch') IS NULL AND json_extract(a.body,'$.boot') IS NULL
+               AND json_extract(a.body,'$.process') IS NULL))
            AND COALESCE(json_extract(a.body,'$.armed'),0)=0",
-        params![row.id, task, row.op_id, row.oid, row.reference, row.common, row.repo,
-            i64::try_from(number).map_err(|_| stale("Invalid PR number"))?,
-            i64::try_from(repository).map_err(|_| stale("Invalid PR repository"))?, row.removal],
-        |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,
-            r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,
-            r.get::<_,i64>(5)?,r.get::<_,Option<String>>(6)?))
-    ).optional());
-    let Some((project, task_rev, task_gen, transport, receipt, generation, owner)) = raw else {
+            params![
+                row.id,
+                task,
+                row.op_id,
+                row.oid,
+                row.reference,
+                row.common,
+                row.repo,
+                row.pr
+                    .map(i64::try_from)
+                    .transpose()
+                    .map_err(|_| stale("Invalid PR number"))?,
+                row.repository_id
+                    .map(i64::try_from)
+                    .transpose()
+                    .map_err(|_| stale("Invalid PR repository"))?,
+                row.removal,
+                row.kind
+            ],
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?
+            ))
+        )
+        .optional());
+    let Some((project, task_rev, task_gen, transport, receipt, generation, owner, pr_step)) = raw
+    else {
         return Ok(None);
     };
     let invalid = || stale("Original PR publication receipt is missing or no longer exact");
@@ -1700,8 +1749,11 @@ pub(crate) fn finished_task_pr_readback_on(
     }
     let receipt: TaskPrReceipt = decode_step(&receipt.ok_or_else(invalid)?)?;
     if receipt.id == 0
-        || receipt.number != number
-        || receipt.repository_id != repository
+        || row.pr.is_some_and(|n| receipt.number != n)
+        || row
+            .repository_id
+            .is_some_and(|id| receipt.repository_id != id)
+        || (branch && (receipt.number == 0 || receipt.repository_id == 0))
         || row.reference != format!("refs/heads/{}", receipt.head_ref)
         || receipt.head_oid != row.oid
         || receipt.base_ref != "main"
@@ -1714,6 +1766,9 @@ pub(crate) fn finished_task_pr_readback_on(
     }
     let (publication, publication_since) =
         verify_finished_pr_readback_target(conn, &project, &transport)?;
+    if branch && transport.registration_revision >= publication_since {
+        return Ok(None);
+    }
     if publication.task_publication != TaskPublicationMode::PullRequest {
         return Err(invalid());
     }
@@ -1722,6 +1777,7 @@ pub(crate) fn finished_task_pr_readback_on(
         transport,
         github,
         receipt,
+        pr_step: pr_step.ok_or_else(invalid)?,
         publication_since,
         task_rev,
         task_gen,

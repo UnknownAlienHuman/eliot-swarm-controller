@@ -1371,6 +1371,83 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
     store.settle_git_removal(&rows[1], &outcome, 8).unwrap();
     assert_eq!(due(&store, "park-first"), Some(7));
     assert_eq!(due(&store, "commit-first"), Some(5));
+
+    // Restoring publication opens a new interval, not a deletion lease.
+    let row = &rows[0];
+    let git = serde_json::from_value(json!({"publication":{
+        "remotes":{"origin":transport.endpoint}, "task_publication":"pull_request",
+        "github_cli":{"program":root.join("gh"),"config_dir":root,"host":"github.com",
+            "repository":"owner/name","base_ref":"main"}
+    }}))
+    .unwrap();
+    store
+        .upsert_project_registration(
+            "owner",
+            &crate::ProjectRegistrationInput {
+                id: transport.repository.clone(),
+                checkout: row.repo.clone(),
+                repo_common_dir: row.common.clone(),
+                git: Some(git),
+                profiles: vec![],
+                actions: vec![],
+            },
+            9,
+        )
+        .unwrap();
+    assert!(store.publication_removal_read(row).is_err_and(
+        |err| err.failure_where.as_deref() == Some("publication.admission.registration")
+    ));
+    let pr = id();
+    let receipt = json!({"pr_receipt":{
+        "id":13,"number":7,"repository_id":11,"head_ref":head.strip_prefix("refs/heads/").unwrap(),
+        "head_oid":oid,"base_ref":"main","operation_marker":"marker","candidate_digest":"digest"
+    }});
+    store
+        .connection
+        .execute(
+            "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,
+            transport,admissions,new_oid,observed_oid,updated_at,outcome,sender_started)
+         SELECT ?1,task_id,rev,gen,common_dir,'pr',state,input,transport,?2,new_oid,observed_oid,
+            9,outcome,sender_started FROM integration_steps WHERE id=?3",
+            params![pr, receipt.to_string(), row.op_id],
+        )
+        .unwrap();
+    store.connection.execute(
+        "UPDATE integration_steps SET transport=json_set(transport,'$.timeout_ms',1000) WHERE id=?1",
+        [&row.op_id],
+    ).unwrap();
+    let proof = store.finished_task_pr_readback(row).unwrap().unwrap();
+    assert_eq!(proof.receipt.id, 13);
+    assert!(
+        store
+            .settle_finished_task_pr(&rows[2], &proof, 10)
+            .unwrap()
+            .is_none()
+    );
+    store.connection.execute(
+        "UPDATE integration_steps SET admissions=json_set(admissions,'$.pr_receipt.id',14) WHERE id=?1",
+        [&pr],
+    ).unwrap();
+    assert!(
+        store
+            .settle_finished_task_pr(row, &proof, 11)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(due(&store, "park-first"), Some(7));
+    let current = store.finished_task_pr_readback(row).unwrap().unwrap();
+    assert!(
+        store
+            .settle_finished_task_pr(row, &current, 12)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .settle_finished_task_pr(row, &current, 13)
+            .unwrap()
+            .is_none()
+    );
     drop(store);
     temp.close().unwrap();
 }
