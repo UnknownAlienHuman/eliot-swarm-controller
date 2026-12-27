@@ -64,7 +64,6 @@ pub struct TaskCleanupStep {
     state: String,
     pub sender_boot: Option<String>,
     pub sender_armed: bool,
-    sender_started: bool,
     pub sender_process: Option<ProcessIdentity>,
     task_rev: i64,
     admission: CleanupAdmission,
@@ -81,25 +80,6 @@ impl TaskCleanupStep {
             && self.quiescent
             && self.admission.restart_clean_release.is_none()
             && self.admission.gate.is_none()
-    }
-
-    /// An unknown removal still owes readback. Only its poll can wait;
-    /// sender_started records past dispatch, not a live sender.
-    pub fn can_wait_for_repository(&self) -> bool {
-        self.ordinary_quiescent()
-            && match self.state.as_str() {
-                "planned" => self.sender_boot.is_none(),
-                "unknown" => {
-                    self.effect == TaskCleanupEffect::RemoveWorktree
-                        && self
-                            .sender_boot
-                            .as_ref()
-                            .is_some_and(|boot| !boot.is_empty())
-                        && self.tip.as_deref().is_some_and(is_git_oid)
-                        && self.tip == self.archive_tip
-                }
-                _ => false,
-            }
     }
 
     /// The Stop WIP is a child of the checked-out tip. A later removal
@@ -575,8 +555,9 @@ impl Store {
         })
     }
 
-    /// The first refs read failed and both frozen repository paths were
-    /// observed absent. Preserve the step; absence never proves removal.
+    /// Both the worktree directory and the recorded repository are provably
+    /// absent: the step finishes as done whatever effect it had reached, and
+    /// nothing is touched.
     pub fn park_missing_task_repository(
         &mut self,
         observed: &TaskCleanupStep,
@@ -586,14 +567,40 @@ impl Store {
             let Some(step) = read_active_cleanup(tx, &observed.id)? else {
                 return Ok(Change::without_events(false));
             };
+            // Terminal tasks close as before; released and restart-clean
+            // steps are normally eligible too, so absence ends them as well
+            // instead of deferring another 30 s platform_io retry.
             if step != *observed
-                || !step.can_wait_for_repository()
-                || !cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
+                || !step.quiescent
+                || !(cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
+                    || cleanup_task_eligible_on(
+                        tx,
+                        &step.workspace.scope,
+                        step.task_rev,
+                        step.admission.restart_clean_release.as_ref(),
+                    )?)
             {
                 return Ok(Change::without_events(false));
             }
-            let events =
-                wait_cleanup_tx(tx, &step, "worktree_frozen_repository_absent", now, false)?;
+            let from = if step.reconciling() {
+                StepFrom::CleanupPending
+            } else {
+                StepFrom::CleanupPlanned
+            };
+            let tip = step.tip.as_deref().filter(|tip| is_git_oid(tip));
+            settle_task_cleanup_workspace_tx(tx, &step.workspace.scope, tip, true, now)?;
+            advance(tx, from, "done",
+                "admissions=?2,sender_boot=NULL,sender_armed=0,sender_started=0,sender_process=NULL,
+                 outcome='worktree_and_repository_absent',observed_oid=?3,updated_at=?4",
+                params![step.id.as_str(), encode_json(&step.admission)?, tip, now])?;
+            crate::tasks::sync_task_notice_tx(tx, &wait_key(&step.workspace.scope), None, now)?;
+            let events = vec![integration_event(
+                tx,
+                &step.workspace.scope.task,
+                &step.id,
+                "task.workspace_removed",
+                now,
+            )?];
             Ok(Change {
                 value: true,
                 events,
@@ -783,13 +790,12 @@ fn read_cleanup(conn: &Connection, id: &str) -> Result<TaskCleanupStep> {
 
 fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanupStep>> {
     let row = db!(conn.query_row(
-        "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir,sender_started
+        "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir
          FROM integration_steps WHERE id=?1 AND kind='cleanup' AND state IN ('planned','sending','unknown')",
         [id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,
-            row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?,row.get(9)?)),
+            row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?)),
     ).optional());
-    let Some((input, admission, state, tip, boot, armed, process, rev, common, started)) = row
-    else {
+    let Some((input, admission, state, tip, boot, armed, process, rev, common)) = row else {
         return Ok(None);
     };
     let input: CleanupInput = decode_step(&input)?;
@@ -817,7 +823,6 @@ fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanup
         state,
         sender_boot: boot,
         sender_armed: armed,
-        sender_started: started,
         sender_process: process.as_deref().map(decode_step).transpose()?,
         task_rev: rev,
         admission,
@@ -1070,12 +1075,6 @@ fn record_cleanup_wait_tx(
             "Swarm is keeping the retained checkout untouched because it belongs outside this daemon's worktree root.",
             Some("Use the daemon root that owns this Workspace; do not move or rebind the checkout."),
         ),
-        "worktree_frozen_repository_absent" => (
-            "Swarm will recheck the original repository on a new Task event or daemon restart.",
-            Some(
-                "Restore the original checkout and its Git common directory before retrying cleanup.",
-            ),
-        ),
         "dirty_workspace" => (
             "Swarm will recheck the archived Workspace.",
             Some("Preserve or remove uncommitted files before cleanup can proceed."),
@@ -1196,7 +1195,10 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
            UPDATE task_attempt_custody SET stop_proof_json='{"kind":"confirmed_absent","observed_at_ms":2}';"#,
     ).unwrap();
     let observed = store.task_cleanup_step("step").unwrap();
-    db.execute_batch("UPDATE integration_steps SET sender_armed=1")
+    // A concurrent settlement wins over a stale close: nothing is touched.
+    store
+        .connection
+        .execute_batch("UPDATE integration_steps SET sender_armed=1")
         .unwrap();
     assert!(
         !store
@@ -1204,32 +1206,19 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
             .unwrap()
             .value
     );
-    store
-        .connection
-        .execute_batch("UPDATE integration_steps SET sender_armed=0")
-        .unwrap();
-    let parked = store.park_missing_task_repository(&observed, 5).unwrap();
-    assert!(parked.value);
-    assert_eq!(parked.events.len(), 1);
-    assert!(
-        store
-            .park_missing_task_repository(&observed, 6)
-            .unwrap()
-            .events
-            .is_empty()
-    );
+    // No parked state remains: an active cleanup row is always dispatchable.
     let cleanup = ("cleanup", "step", None);
     assert!(
         store
             .prepare_task_dispatch_wait("t", &[cleanup])
             .unwrap()
-            .is_none()
+            .is_some()
     );
     let mixed = store
         .prepare_task_dispatch_wait("t", &[cleanup, ("runtime", "other", None)])
         .unwrap()
         .unwrap();
-    assert!(mixed.reason.contains("other") && !mixed.reason.contains("step"));
+    assert!(mixed.reason.contains("other") && mixed.reason.contains("step"));
     // A lagged controller must recover the same scoped wake as the live bus.
     let through = store.high_water().unwrap();
     let completed = |agent: Option<i64>, task: &str| {
@@ -1265,52 +1254,39 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
             .unwrap()
             .is_none()
     );
-    // An admitted sender can still arm. A closed one may have removed
-    // the checkout: wait for the original repository without settling it.
-    store.connection.execute_batch(
-        r#"UPDATE workspaces SET archive_oid='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-           UPDATE integration_steps SET state='sending',sender_boot='boot',outcome='platform_io',
-             admissions='{"effect":"remove_worktree"}',new_oid=(SELECT archive_oid FROM workspaces);"#,
-    ).unwrap();
-    assert!(
-        !store
-            .task_cleanup_step("step")
-            .unwrap()
-            .can_wait_for_repository()
-    );
-    store
+    // An armed sender changes nothing when nothing is left to clean: the
+    // planned step finishes as done whatever effect it had reached.
+    let armed = store.task_cleanup_step("step").unwrap();
+    let closed = store.park_missing_task_repository(&armed, 7).unwrap();
+    assert!(closed.value);
+    assert_eq!(closed.events.len(), 1);
+    let row: (String, String, i64) = store
         .connection
-        .execute_batch("UPDATE integration_steps SET state='unknown'")
+        .query_row(
+            "SELECT state,outcome,sender_armed FROM integration_steps WHERE id='step'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
         .unwrap();
-    let prior = store.task_cleanup_step("step").unwrap();
-    assert!(prior.can_wait_for_repository());
-    store
+    assert_eq!(row.0, "done");
+    assert_eq!(row.1, "worktree_and_repository_absent");
+    assert_eq!(row.2, 0);
+    let phase: String = store
         .connection
-        .execute_batch("UPDATE integration_steps SET sender_started=1")
+        .query_row(
+            "SELECT phase FROM workspaces WHERE id='task:a'",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
-    assert!(!store.park_missing_task_repository(&prior, 7).unwrap().value);
-    let unknown = store.task_cleanup_step("step").unwrap();
+    assert_eq!(phase, "removed");
+    // A finished step is never driven again.
+    assert!(!store.park_missing_task_repository(&armed, 8).unwrap().value);
     assert!(
-        store
-            .park_missing_task_repository(&unknown, 8)
-            .unwrap()
-            .value
-    );
-    assert!(store.task_cleanup_step("step").unwrap() == unknown);
-    assert!(
-        store
-            .prepare_task_dispatch_wait("t", &[cleanup])
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
         store
             .due_task_cleanup("t", 8, "", |_| true)
             .unwrap()
-            .unwrap()
-            .2
-            .as_deref(),
-        Some("unknown"),
+            .is_none()
     );
     // A separate recovery owns its post-exit wait, but not another
     // operation's failure or a failure of the recovery dispatch itself.

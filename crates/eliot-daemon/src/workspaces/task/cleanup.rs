@@ -152,20 +152,30 @@ impl WorkspaceManager {
         preparation.phase = WorkspacePhase::Removing;
         let mut git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
         let deadline = Instant::now() + GIT_TIME;
+        // The recorded repository is provably absent. The Task worktree
+        // itself must be provably absent too: observe it the same way the
+        // missing-path preflight does, so a surviving, denied, unreadable
+        // or unmounted worktree keeps the retry below instead of closing.
         let refs = match git.refs(deadline).await {
             Err(error)
                 if error.code == ErrorCode::PlatformIo
-                    && step.can_wait_for_repository()
                     && matches!(
                         frozen_worktree_repository_absent(&git.preparation),
                         Ok(true)
                     ) =>
             {
-                let parked = self.inner.store.park_missing_task_repository(step).await?;
-                if !parked.value {
+                let worktree = Path::new(&git.preparation.worktree_path);
+                let Ok(Some(parent)) = observe_worktree_absence(worktree) else {
+                    return Err(error);
+                };
+                if confirm_worktree_absence(worktree, &parent).is_err() {
                     return Err(error);
                 }
-                events.extend(parked.events);
+                let closed = self.inner.store.park_missing_task_repository(step).await?;
+                if !closed.value {
+                    return Err(error);
+                }
+                events.extend(closed.events);
                 return Ok(None);
             }
             result => result?,

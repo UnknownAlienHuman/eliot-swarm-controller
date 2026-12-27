@@ -195,11 +195,7 @@ impl Store {
             &workspace.start_command_id,
             marker,
         )?;
-        // Missing repositories still need fresh absence checks on a wake.
-        Ok(match failure {
-            Some(RetainedRemoval::CheckGit(id)) => Some(id),
-            _ => None,
-        })
+        Ok(failure.map(|RetainedRemoval::CheckGit(id)| id))
     }
 
     pub(crate) fn failed_worktree_removal_on(
@@ -245,15 +241,7 @@ impl Store {
         if uncertain {
             return Ok(Some(RetainedRemoval::CheckGit(cmd.id)));
         }
-        // Historical markers suffice to fence an uncertain write, but not
-        // to assert that Git never ran. Require both complete receipts.
-        let missing = marker["start_command_id"] == start
-            && marker["generation"] == generation
-            && marker["native_git_write_dispatched"] == false
-            && marker["result"]["code"] == "worktree_frozen_repository_absent"
-            && cmd.args["observe_missing"] == true
-            && cmd.outcome.as_ref() == Some(marker);
-        Ok(missing.then_some(RetainedRemoval::MissingRepository(cmd.id)))
+        Ok(None)
     }
 }
 

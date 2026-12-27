@@ -112,10 +112,6 @@ macro_rules! task_workspace_cleanups {
                         json_extract(j.admissions,'$.effect')='remove_worktree'))
                     OR (j.outcome='update_acceptance' AND ", released_task_workspace!(), ")
                 ) THEN j.updated_at
-                -- Suppress this unchanged dispatch until a Task event, but
-                -- let a fresh controller recheck even an unknown removal.
-                WHEN j.state IN ('planned','unknown')
-                     AND j.outcome='worktree_frozen_repository_absent' THEN j.updated_at
                 WHEN j.state='planned' AND j.outcome='agent_not_quiescent'
                      AND c.updated_at>j.updated_at THEN c.updated_at
                 ELSE j.updated_at+30000 END AS deadline

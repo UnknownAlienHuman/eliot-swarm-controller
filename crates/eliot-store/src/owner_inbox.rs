@@ -35,7 +35,6 @@ pub(crate) const SWITCH_FENCE_NEEDS_OWNER: &str = "switch_checkout_release_needs
 pub(crate) const PROBE_RECOVERY_NEEDS_OWNER: &str = "provider_probe_artifact_unknown";
 pub(crate) const RESTART_CAPACITY_NEEDS_OWNER: &str = "restart_capacity_custody_unproven";
 const CLEANUP_WORKTREES_SUBJECT: &str = "automatic-sweep";
-const MISSING_REPOSITORIES_SUBJECT: &str = "archived-worktrees-missing-repository";
 const ARCHIVED_UNKNOWN_COMMANDS_SUBJECT: &str = "archived-unknown-commands";
 const ARCHIVED_UNKNOWN_TURNS_SUBJECT: &str = "archived-unknown-turns";
 const ARCHIVED_RECEIPTS_LISTED: usize = 8;
@@ -259,10 +258,6 @@ pub(crate) fn project_item(
         OwnerInboxKind::CleanupWorktrees => {
             return if subject == CLEANUP_WORKTREES_SUBJECT {
                 cleanup_worktrees_item(db, now)
-            } else if subject == MISSING_REPOSITORIES_SUBJECT {
-                let mut rows = Vec::new();
-                project_worktree_receipts(db, now, &mut rows, &[])?;
-                Ok(rows.into_iter().find(|item| item.subject == subject))
             } else {
                 Ok(None)
             };
@@ -2203,12 +2198,11 @@ fn project_worktree_receipts(
     bindings: &[&dyn ToSql],
 ) -> eliot_core::Result<()> {
     use crate::workspace::RetainedRemoval;
-    let mut absent = Vec::new();
     let mut stmt = projection_query(
         db,
         "SELECT w.agent, w.target_generation, w.updated_at, w.repo_path, w.worktree_path,
                 w.requested_branch, c.checkpoint_ref, w.outcome, c.state IS NULL,
-                CASE WHEN w.phase='ready' THEN w.start_command_id END, a.archived
+                CASE WHEN w.phase='ready' THEN w.start_command_id END
          FROM workspaces w JOIN agents a ON a.id = w.agent
          LEFT JOIN git_checkpoints c
              ON c.agent = w.agent AND c.generation = w.target_generation
@@ -2243,7 +2237,6 @@ fn project_worktree_receipts(
                 r.get::<_, String>(7)?,
                 r.get::<_, bool>(8)?,
                 r.get::<_, Option<String>>(9)?,
-                r.get::<_, bool>(10)?,
             ))
         })
         .map_err(sql_error!())?;
@@ -2259,7 +2252,6 @@ fn project_worktree_receipts(
             outcome,
             no_checkpoint,
             failed_start,
-            archived,
         ) = row.map_err(sql_error!())?;
         let outcome: Value = super::decode_json(&outcome)?;
         if let Some(start) = failed_start {
@@ -2267,11 +2259,7 @@ fn project_worktree_receipts(
                 db, agent, generation, &start, &outcome,
             )? {
                 Some(RetainedRemoval::CheckGit(id)) => id,
-                Some(RetainedRemoval::MissingRepository(id)) if archived && bindings.is_empty() => {
-                    absent.push((format!("a{agent} g{generation}: {id}"), since));
-                    continue;
-                }
-                _ => continue,
+                None => continue,
             };
             let mut blocked = item(
                 OwnerInboxKind::Stuck,
@@ -2347,17 +2335,6 @@ fn project_worktree_receipts(
         });
         items.push(missing);
     }
-    if !absent.is_empty() {
-        items.push(archived_receipts(
-            OwnerInboxKind::CleanupWorktrees,
-            MISSING_REPOSITORIES_SUBJECT,
-            "worktree_frozen_repository_absent",
-            "archived worktree removals found no source repository",
-            &absent,
-            now,
-            "These commands dispatched no Git writes. Run swarm why <command-id> for a listed receipt. If still missing, restore the original checkout and Git common directory. The branch and registration were not verified.",
-        ));
-    }
     Ok(())
 }
 
@@ -2424,37 +2401,19 @@ fn archived_worktree_keeps_its_fenced_removal_visible() {
          UPDATE workspaces SET outcome=(SELECT outcome FROM commands WHERE id='remove') WHERE agent=1;"
     ).unwrap();
     assert!(matches!(read(), (None, None)));
-    // A complete, no-write absence receipt is not a fence against observing
-    // a restored repository. It remains discoverable without the command ID.
-    let summary = |at| {
-        project_item(
-            db,
-            OwnerInboxKind::CleanupWorktrees,
-            MISSING_REPOSITORIES_SUBJECT,
-            at,
-        )
-        .unwrap()
-    };
-    assert!(summary(30).is_none());
+    // A complete, no-write absence receipt leaves no owner entry.
     db.execute_batch(
         r#"UPDATE commands SET args='{"target_generation":2,"observe_missing":true}',
            outcome=json_set(outcome,'$.start_command_id','start','$.generation',2,
                 '$.result.code','worktree_frozen_repository_absent') WHERE id='remove';"#,
     )
     .unwrap();
-    assert!(summary(30).is_none());
     db.execute("UPDATE workspaces SET outcome=(SELECT outcome FROM commands WHERE id='remove') WHERE agent=1",[]).unwrap();
     assert!(matches!(read(), (None, None)));
-    let group = summary(30).unwrap();
-    assert!(!group.outcome_unknown && !group.blocks_work && group.choices.is_empty());
-    assert!(group.detail.as_deref().unwrap().contains("a1 g2: remove"));
-    assert!(group.instructions.as_deref().unwrap().contains("swarm why"));
-    assert_eq!(group.revision, summary(40).unwrap().revision);
     let mut items = Vec::new();
     project_worktree_receipts(db, 30, &mut items, &[]).unwrap();
-    assert_eq!(items, [group]);
+    assert!(items.is_empty());
     db.execute("UPDATE commands SET outcome=json_set(outcome,'$.native_git_write_dispatched',json('true')) WHERE id='remove'",[]).unwrap();
-    assert!(summary(40).is_none());
     assert!(matches!(read(), (Some(_), Some(_))));
     drop(store);
     std::fs::remove_file(path).unwrap();

@@ -161,7 +161,7 @@ impl StepFrom {
             (ForgePending, "done" | "failed") => {
                 "kind IN ('push_branch','pr') AND state IN ('sending','unknown')"
             }
-            (CleanupPlanned, "planned" | "sending" | "cancelled") => {
+            (CleanupPlanned, "planned" | "sending" | "cancelled" | "done") => {
                 "kind='cleanup' AND state='planned'"
             }
             (CleanupPending, "unknown" | "planned" | "done" | "cancelled" | "failed") => {

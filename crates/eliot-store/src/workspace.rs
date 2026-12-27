@@ -14,7 +14,6 @@ mod removal;
 /// Read-only classification of the exact retained Workspace refusal.
 pub(super) enum RetainedRemoval {
     CheckGit(String),
-    MissingRepository(String),
 }
 
 pub(super) use checkout::{checkout_target_matches, native_branch_checkout};
