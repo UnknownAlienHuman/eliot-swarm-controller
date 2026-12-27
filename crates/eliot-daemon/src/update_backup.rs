@@ -1,8 +1,8 @@
 //! Own the private temporary Store copy and the rollback/admission boundary.
 use crate::platform::data_dir::{
-    DaemonLock, DataDir, MAX_CONFIG_BYTES, create_new_private_file, ensure_private_root, open_private_log_file,
-    read_private_bytes, replace_file, replace_file_atomically, sync_directory,
-    validate_private_file,
+    DaemonLock, DataDir, MAX_CONFIG_BYTES, create_new_private_file, ensure_private_root,
+    open_private_log_file, read_private_bytes, replace_file, replace_file_atomically,
+    sync_directory, validate_private_file,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
@@ -2639,7 +2639,9 @@ fn archive_update_evidence(
     let config_raw = read_private_bytes(&root.join(&config_name), MAX_CONFIG_BACKUP_BYTES)?;
     let (_, observed_config_hash) = ConfigBackup::decode(&config_raw, backup_hash)?;
     if &observed != manifest || observed_config_hash != config_hash {
-        return Err(restore_gap("sealed rollback manifests changed before archival"));
+        return Err(restore_gap(
+            "sealed rollback manifests changed before archival",
+        ));
     }
     let directory = root.join("rollback-evidence");
     ensure_private_root(&directory)?;
@@ -2655,7 +2657,8 @@ fn archive_update_evidence(
                 .map_err(|error| io_error("open sealed rollback evidence", error))?;
             std::io::copy(&mut input, &mut output)
                 .map_err(|error| io_error("copy sealed rollback evidence", error))?;
-            output.sync_all()
+            output
+                .sync_all()
                 .map_err(|error| io_error("sync sealed rollback evidence", error))?;
             drop(output);
             if hash_file(&temporary, "verify copied rollback evidence")? != backup_hash {
@@ -2671,7 +2674,9 @@ fn archive_update_evidence(
     }
     validate_private_file(&backup)?;
     if hash_file(&backup, "verify sealed rollback evidence")? != backup_hash {
-        return Err(restore_gap("archived rollback Store differs from the sealed Store"));
+        return Err(restore_gap(
+            "archived rollback Store differs from the sealed Store",
+        ));
     }
     for (name, raw, bound) in [
         (&manifest_name, manifest_raw, manifest_bound),
@@ -2680,7 +2685,9 @@ fn archive_update_evidence(
         let destination = directory.join(name);
         if existing_store_file(&destination)? {
             if read_private_bytes(&destination, bound)? != raw {
-                return Err(restore_gap("archived rollback manifest differs from sealed evidence"));
+                return Err(restore_gap(
+                    "archived rollback manifest differs from sealed evidence",
+                ));
             }
         } else {
             replace_file_atomically(&directory, name, &raw, true)?;
@@ -2690,7 +2697,9 @@ fn archive_update_evidence(
     let (_, archived_config_hash) =
         ConfigBackup::read_for_store(&directory.join(config_name), backup_hash)?;
     if &archived != manifest || archived_config_hash != config_hash {
-        return Err(restore_gap("archived rollback manifests differ from the verified evidence"));
+        return Err(restore_gap(
+            "archived rollback manifests differ from the verified evidence",
+        ));
     }
     sync_directory(&directory)?;
     sync_directory(root)?;
@@ -2705,13 +2714,17 @@ pub fn archive_verified_update_backup(root: &Path, id: &str) -> Result<Option<Pa
         if existing_store_file(&root.join(backup_manifest_name(id)))?
             || existing_store_file(&root.join(config_backup_name(id)))?
         {
-            return Err(restore_gap("sealed rollback Store is missing; retain remaining evidence"));
+            return Err(restore_gap(
+                "sealed rollback Store is missing; retain remaining evidence",
+            ));
         }
         return Ok(None);
     }
     let point = RuntimeRestorePoint::open(root, id.to_owned())?;
-    let (_, config_hash) =
-        ConfigBackup::read_for_store(&root.join(config_backup_name(id)), &point.manifest.backup_hash)?;
+    let (_, config_hash) = ConfigBackup::read_for_store(
+        &root.join(config_backup_name(id)),
+        &point.manifest.backup_hash,
+    )?;
     let manifest = point.manifest;
     drop(point.store);
     archive_update_evidence(root, id, &manifest, &config_hash).map(Some)
@@ -3400,8 +3413,10 @@ mod backup_config_tests {
         replace_file_atomically(root, &manifest_name, &raw, true).unwrap();
         write_config_backup(root, &id, &manifest.backup_hash).unwrap();
         let (_, config_hash) = ConfigBackup::read_for_store(
-            &root.join(config_backup_name(&id)), &manifest.backup_hash,
-        ).unwrap();
+            &root.join(config_backup_name(&id)),
+            &manifest.backup_hash,
+        )
+        .unwrap();
 
         // A matching DB leaf alone is a recoverable prefix, not a published
         // return value. Conflict in a later leaf must never replace evidence.
@@ -3412,8 +3427,14 @@ mod backup_config_tests {
             .unwrap()
             .write_all(sealed)
             .unwrap();
-        assert_eq!(archive_update_evidence(root, &id, &manifest, &config_hash).unwrap(), archived);
-        assert_eq!(archive_update_evidence(root, &id, &manifest, &config_hash).unwrap(), archived);
+        assert_eq!(
+            archive_update_evidence(root, &id, &manifest, &config_hash).unwrap(),
+            archived
+        );
+        assert_eq!(
+            archive_update_evidence(root, &id, &manifest, &config_hash).unwrap(),
+            archived
+        );
         assert_eq!(fs::read(directory.join(&manifest_name)).unwrap(), raw);
 
         manifest.control_seq += 1;

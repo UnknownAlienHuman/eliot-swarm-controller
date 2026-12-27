@@ -192,7 +192,8 @@ impl Router {
         &self,
         reactions_enabled: bool,
     ) -> Result<HashMap<RecoveryKey, ProviderRecovery>> {
-        self.maintain_provider_holds_at(reactions_enabled, now_ms()).await
+        self.maintain_provider_holds_at(reactions_enabled, now_ms())
+            .await
     }
 
     async fn maintain_provider_holds_at(
@@ -918,11 +919,23 @@ async fn provider_maintenance_ignores_pending_clocks_until_exact_reset() {
     let path = root.path().join("eliot.db");
     let mut store = Store::open(&path).unwrap();
     let (before, reset, future) = (10_000, 20_000, 30_000);
-    let scopes: Vec<String> = ["account:codex.clock-future", "account:retained", "account:codex.clock-reset"]
-        .into_iter().map(str::to_owned).collect();
-    store.fixture_provider_hold_clocks(&scopes[0], "outage", None, Some(future)).unwrap();
-    store.fixture_provider_hold_clocks(&scopes[1], "auth", None, None).unwrap();
-    store.fixture_provider_hold_clocks(&scopes[2], "rate_limit", Some(reset), None).unwrap();
+    let scopes: Vec<String> = [
+        "account:codex.clock-future",
+        "account:retained",
+        "account:codex.clock-reset",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    store
+        .fixture_provider_hold_clocks(&scopes[0], "outage", None, Some(future))
+        .unwrap();
+    store
+        .fixture_provider_hold_clocks(&scopes[1], "auth", None, None)
+        .unwrap();
+    store
+        .fixture_provider_hold_clocks(&scopes[2], "rate_limit", Some(reset), None)
+        .unwrap();
     let store = Arc::new(StoreLock::new(store, ProjectionReaders::new(path)));
     let bus = Bus::new(64);
     let mut events = bus.subscribe();
@@ -934,25 +947,55 @@ async fn provider_maintenance_ignores_pending_clocks_until_exact_reset() {
         crate::config::MailConfig::default(),
         &crate::config::DaemonConfig::default(),
         None,
-    ).unwrap();
+    )
+    .unwrap();
     let mut progress = router.progress_receiver();
     let mut launch = router.inner.launch_wake.subscribe();
-    let hold_counts = || RpcLatencies::default().report(&store)
-        .store_writer_holds.into_iter().map(|site| site.hold_us.count).sum::<u64>();
-    assert!(!store.read(|s| s.has_expired_provider_holds(before)).unwrap());
+    let hold_counts = || {
+        RpcLatencies::default()
+            .report(&store)
+            .store_writer_holds
+            .into_iter()
+            .map(|site| site.hold_us.count)
+            .sum::<u64>()
+    };
+    assert!(
+        !store
+            .read(|s| s.has_expired_provider_holds(before))
+            .unwrap()
+    );
     assert!(store.read(|s| s.has_expired_provider_holds(reset)).unwrap());
     let initial_holds = hold_counts();
     for _ in 0..3 {
-        assert!(router.maintain_provider_holds_at(true, before).await.unwrap().is_empty());
+        assert!(
+            router
+                .maintain_provider_holds_at(true, before)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
-    assert_eq!(hold_counts(), initial_holds, "future/reset/NULL holds acquired a writer");
+    assert_eq!(
+        hold_counts(),
+        initial_holds,
+        "future/reset/NULL holds acquired a writer"
+    );
     assert!(!progress.has_changed().unwrap());
     assert!(!launch.has_changed().unwrap());
-    assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
 
     // Advance the observation clock, not the retained rows or writer.
     let before_due = hold_counts();
-    assert!(router.maintain_provider_holds_at(true, reset).await.unwrap().is_empty());
+    assert!(
+        router
+            .maintain_provider_holds_at(true, reset)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(hold_counts(), before_due + 1);
     assert!(progress.has_changed().unwrap());
     assert!(launch.has_changed().unwrap());
@@ -962,15 +1005,30 @@ async fn provider_maintenance_ignores_pending_clocks_until_exact_reset() {
     assert_eq!(event.kind, "provider.hold_cleared");
     assert_eq!(event.data["scope"].as_str(), Some(scopes[2].as_str()));
     assert_eq!(event.data["reason"], "provider_reset_elapsed");
-    assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
 
-    let retained = store.read(|s| s.provider_holds_for_scopes(&scopes)).unwrap();
+    let retained = store
+        .read(|s| s.provider_holds_for_scopes(&scopes))
+        .unwrap();
     assert_eq!(retained.len(), 2);
     assert_eq!(retained[&scopes[0]].next_probe_at, Some(future));
     assert_eq!(retained[&scopes[1]].retry_after, None);
     assert!(!retained.contains_key(&scopes[2]));
-    assert!(router.maintain_provider_holds_at(true, reset + 1).await.unwrap().is_empty());
-    assert_eq!(hold_counts(), before_due + 1, "settled reset reacquired writer");
+    assert!(
+        router
+            .maintain_provider_holds_at(true, reset + 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        hold_counts(),
+        before_due + 1,
+        "settled reset reacquired writer"
+    );
     assert!(!progress.has_changed().unwrap());
     assert!(!launch.has_changed().unwrap());
 }

@@ -199,8 +199,10 @@ impl Store {
                  ORDER BY task_id",
                 crate::tasks::task_infra_retries()
             );
-        let mut statement = self.connection
-            .prepare_cached(&sql.replace(":cleanup_root", "?4")).map_err(sql_error!())?;
+        let mut statement = self
+            .connection
+            .prepare_cached(&sql.replace(":cleanup_root", "?4"))
+            .map_err(sql_error!())?;
         let mut rows = statement
             .query(params![now, "{}", Option::<&str>::None, cleanup_root])
             .map_err(sql_error!())?;
@@ -300,7 +302,9 @@ impl Store {
         )));
         let mut initial_matches = std::collections::HashMap::new();
         let matches_changed = |candidates: Vec<(i64, eliot_core::api::RouteDefinition)>| {
-            candidates.iter().any(|(_, route)| changed.contains(&route.id))
+            candidates
+                .iter()
+                .any(|(_, route)| changed.contains(&route.id))
         };
         let mut rows = db!(query.query([]));
         while let Some(row) = db!(rows.next()) {
@@ -319,7 +323,8 @@ impl Store {
                     Entry::Occupied(hit) => *hit.get(),
                     Entry::Vacant(miss) => {
                         let candidates = super::super::admission_gate::initial_manager_routes_on(
-                            &self.connection, miss.key(),
+                            &self.connection,
+                            miss.key(),
                         )?;
                         *miss.insert(matches_changed(candidates))
                     }

@@ -64,7 +64,9 @@ impl Store {
         if self.pending_task_control(None)?.is_some() {
             return Ok(false);
         }
-        Ok(self.task_export_row(after, retry_blocked, |_| Ok(()))?.is_none())
+        Ok(self
+            .task_export_row(after, retry_blocked, |_| Ok(()))?
+            .is_none())
     }
 
     fn task_export_row<T>(
@@ -188,13 +190,18 @@ fn task_export_idle_probe_observes_commit_and_ack() {
         )
         .unwrap();
     let readers = crate::ProjectionReaders::new(path);
-    let exhausted = || readers.read(|store| store.task_exports_exhausted("", false)).unwrap();
+    let exhausted = || {
+        readers
+            .read(|store| store.task_exports_exhausted("", false))
+            .unwrap()
+    };
     assert!(exhausted());
     let task = ulid::Ulid::generate().to_string();
     let definition: TaskDefinition = serde_json::from_value(serde_json::json!({
         "project_id": "fixture", "source_request": "fixture", "goal": "fixture",
         "criteria": ["C1: fixture"], "scope": [], "kind": "report"
-    })).unwrap();
+    }))
+    .unwrap();
     let tx = writer.connection.unchecked_transaction().unwrap();
     tx.execute(
         "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
@@ -203,7 +210,8 @@ fn task_export_idle_probe_observes_commit_and_ack() {
          VALUES (?1,1,0,'held','fixture','[]','report','direct',0,'[]',
                  'fixture',?1,1,0,0,'{}',10,10)",
         [&task],
-    ).unwrap();
+    )
+    .unwrap();
     insert_revision(&tx, &task, 1, None, &definition).unwrap();
     assert!(exhausted());
     tx.commit().unwrap();
@@ -212,16 +220,24 @@ fn task_export_idle_probe_observes_commit_and_ack() {
         panic!("committed revision was not selected");
     };
     assert_eq!(row.definition, definition);
-    writer.record_task_export(&task, 1, &"1".repeat(40)).unwrap();
+    writer
+        .record_task_export(&task, 1, &"1".repeat(40))
+        .unwrap();
     assert!(exhausted());
-    writer.connection.execute(
-        "INSERT INTO task_admissions(id,principal,method,digest,task_id,receipt,created_at,
+    writer
+        .connection
+        .execute(
+            "INSERT INTO task_admissions(id,principal,method,digest,task_id,receipt,created_at,
                                      control_seq,control_record)
          VALUES ('fixture-ack','owner','task.edit','fixture',?1,'{}',10,1,'{}')",
-        [&task],
-    ).unwrap();
+            [&task],
+        )
+        .unwrap();
     assert!(!exhausted());
-    assert!(matches!(writer.next_task_export("", false).unwrap(), TaskExportReadiness::AwaitingAck));
+    assert!(matches!(
+        writer.next_task_export("", false).unwrap(),
+        TaskExportReadiness::AwaitingAck
+    ));
     drop(readers);
     drop(writer);
     temp.close().unwrap();

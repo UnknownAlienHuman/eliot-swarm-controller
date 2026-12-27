@@ -413,7 +413,9 @@ impl Router {
             #[cfg(windows)]
             {
                 if wakes.rebuild {
-                    let recovered = self.read_snapshot(|store| store.retired_task_instances(None)).await?;
+                    let recovered = self
+                        .read_snapshot(|store| store.retired_task_instances(None))
+                        .await?;
                     instance_pending.extend(recovered.into_iter().map(|(scope, _)| scope.task));
                 }
                 instance_pending.extend(std::mem::take(&mut wakes.instances));
@@ -425,13 +427,20 @@ impl Router {
                     }
                     let router = self.clone();
                     resources.spawn(async move {
-                        let outcome = router.inner.plugin_host.reconcile_task_instances(task).await;
+                        let outcome = router
+                            .inner
+                            .plugin_host
+                            .reconcile_task_instances(task)
+                            .await;
                         (slot, outcome)
                     });
                 }
             }
             if !wakes.rebuild {
-                dependencies.extend(std::mem::take(&mut wakes.dependencies), wakes.disk_reclaimed);
+                dependencies.extend(
+                    std::mem::take(&mut wakes.dependencies),
+                    wakes.disk_reclaimed,
+                );
             }
             let mut commands = std::mem::take(&mut wakes.commands);
             commands.rebuild |= initial;
@@ -781,7 +790,8 @@ impl Router {
                 {
                     return Ok(None);
                 }
-                let current = TaskDispatch::select(store, &key, true, &[], Some(prior.key()), &cleanup_root)?;
+                let current =
+                    TaskDispatch::select(store, &key, true, &[], Some(prior.key()), &cleanup_root)?;
                 (current.as_ref() == Some(&prior))
                     .then(|| store.high_water())
                     .transpose()
@@ -1012,21 +1022,29 @@ impl Router {
                 .suppressed
                 .get(task)
                 .into_iter()
-                .flat_map(|rows| rows.keys().map(|(kind, id)| (task.clone(), *kind, id.clone())))
+                .flat_map(|rows| {
+                    rows.keys()
+                        .map(|(kind, id)| (task.clone(), *kind, id.clone()))
+                })
                 .collect();
             (active, skipped)
         };
         let scoped_deadlines: Vec<_> = if rebuild {
             Vec::new()
         } else {
-            wakes.refresh.iter().map(|task| (task.clone(), deadline_bindings(task))).collect()
+            wakes
+                .refresh
+                .iter()
+                .map(|task| (task.clone(), deadline_bindings(task)))
+                .collect()
         };
         let suppressed: Vec<_> = if rebuild {
             queue
                 .suppressed
                 .iter()
                 .flat_map(|(task, rows)| {
-                    rows.keys().map(|(kind, id)| (task.clone(), *kind, id.clone()))
+                    rows.keys()
+                        .map(|(kind, id)| (task.clone(), *kind, id.clone()))
                 })
                 .collect()
         } else {
@@ -1075,7 +1093,13 @@ impl Router {
                     }
                 }
                 let deadlines = if rebuild {
-                    store.task_controller_deadlines(now, &in_flight, None, &suppressed, &cleanup_root)?
+                    store.task_controller_deadlines(
+                        now,
+                        &in_flight,
+                        None,
+                        &suppressed,
+                        &cleanup_root,
+                    )?
                 } else {
                     let mut deadlines = Vec::new();
                     for (task, (active, skipped)) in scoped_deadlines {
@@ -1174,9 +1198,10 @@ impl Router {
         let exclude = serde_json::to_string(&git_excluded)
             .map_err(|_| Error::new(ErrorCode::Internal, "resource exclusion cannot encode"))?;
         let now = now_ms();
-        let discovered = self.inner.store.read(|snapshot| {
-            snapshot.git_resource_wakes(now, &exclude, RESOURCE_DISCOVERY_PAGE)
-        });
+        let discovered = self
+            .inner
+            .store
+            .read(|snapshot| snapshot.git_resource_wakes(now, &exclude, RESOURCE_DISCOVERY_PAGE));
         let (heads, git_next) = match discovered {
             Ok(found) => found,
             Err(error) => {

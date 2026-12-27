@@ -878,7 +878,10 @@ fn active_task_stall_owner(db: &Connection, subject: &str) -> eliot_core::Result
                AND a.status='running' AND t.status NOT IN ('done','cancelled')",
             runtime,
         )
-    } else if let Some(check) = subject.strip_prefix("task-check-stall:").filter(|id| !id.is_empty()) {
+    } else if let Some(check) = subject
+        .strip_prefix("task-check-stall:")
+        .filter(|id| !id.is_empty())
+    {
         (
             "SELECT r.task_id FROM check_runs r
              JOIN tasks t ON t.id=r.task_id AND t.rev=r.rev AND t.gen=r.gen
@@ -3443,7 +3446,9 @@ fn project_task_owner_wait(
                 if live.owner_action.is_none()
                     || !matches!(current.reason.as_str(), "infra" | "children" | "analysis")
                 {
-                    live.next_at_ms = live.next_at_ms.or_else(|| saved.and_then(|wait| wait.next_at_ms));
+                    live.next_at_ms = live
+                        .next_at_ms
+                        .or_else(|| saved.and_then(|wait| wait.next_at_ms));
                 }
                 live
             }
@@ -3651,7 +3656,10 @@ fn project_task_owner_wait(
         choices.push(action("reject_executor", "task.gate.decide", json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id,"reject":"Declined executor admission."})));
         executor_gate_id = Some(gate.id);
     }
-    if !executor_route_unavailable && !executor_can_approve && wait.reason == "gate:replace_executor" {
+    if !executor_route_unavailable
+        && !executor_can_approve
+        && wait.reason == "gate:replace_executor"
+    {
         crate::Store::project_task_replacement_wait_on(db, &row.task_id, &mut wait)?;
     }
     if !row.blocking_ids.is_empty() {

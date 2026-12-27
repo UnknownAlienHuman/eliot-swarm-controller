@@ -120,8 +120,15 @@ impl Store {
         let Some((note, evidence, finding)) = row else {
             return Ok(None);
         };
-        let finding = finding.as_deref().map(runtime::decode_runtime_json).transpose()?;
-        Ok(review_findings(note.as_deref(), evidence.as_deref(), finding.as_ref()))
+        let finding = finding
+            .as_deref()
+            .map(runtime::decode_runtime_json)
+            .transpose()?;
+        Ok(review_findings(
+            note.as_deref(),
+            evidence.as_deref(),
+            finding.as_ref(),
+        ))
     }
 }
 
@@ -672,7 +679,8 @@ pub(crate) fn resolve_review_stop_tx(
         _ => None,
     };
     let previous = tasks::replace_settled_review_finding_tx(tx, &scope.task, current.as_ref())?;
-    let repeated = previous.zip(current.as_ref())
+    let repeated = previous
+        .zip(current.as_ref())
         .filter(|(previous, current)| same_finding_on_new_candidate(previous, current))
         .map(|(previous, _)| previous.verdict_id);
     let (has_children, rejects): (bool, i64) = db!(tx.query_row(
@@ -755,10 +763,18 @@ fn same_finding_on_new_candidate(
 ) -> bool {
     let (
         TaskVerdictSubject::CodeCandidate {
-            task_id: previous_task, rev: previous_rev, base: previous_base, tree: previous_tree, ..
+            task_id: previous_task,
+            rev: previous_rev,
+            base: previous_base,
+            tree: previous_tree,
+            ..
         },
         TaskVerdictSubject::CodeCandidate {
-            task_id: current_task, rev: current_rev, base: current_base, tree: current_tree, ..
+            task_id: current_task,
+            rev: current_rev,
+            base: current_base,
+            tree: current_tree,
+            ..
         },
     ) = (&previous.subject, &current.subject)
     else {
@@ -809,7 +825,10 @@ fn review_findings(
         (None, None) => None,
     };
     let Some(finding) = finding else { return text };
-    let finding = format!("Criterion: {}\nFile: {}\nFinding: {}", finding.criterion_id, finding.file, finding.substance);
+    let finding = format!(
+        "Criterion: {}\nFile: {}\nFinding: {}",
+        finding.criterion_id, finding.file, finding.substance
+    );
     Some(match text {
         Some(text) => format!("{text}\n\n{finding}"),
         None => finding,
@@ -820,24 +839,42 @@ fn review_findings(
 fn review_findings_keeps_both_accepted_fields_in_full() {
     let note = "n".repeat(eliot_core::api::MAX_TASK_REASON_BYTES);
     let evidence = "e".repeat(eliot_core::api::MAX_TASK_REASON_BYTES);
-    assert_eq!(review_findings(Some(&note), Some(&evidence), None),
-        Some(format!("Note:\n{note}\n\nEvidence:\n{evidence}")));
+    assert_eq!(
+        review_findings(Some(&note), Some(&evidence), None),
+        Some(format!("Note:\n{note}\n\nEvidence:\n{evidence}"))
+    );
     assert_eq!(review_findings(Some(&note), None, None), Some(note.clone()));
-    assert_eq!(review_findings(None, Some(&evidence), None), Some(evidence.clone()));
-    assert_eq!(review_findings(Some(&note), Some(&note), None), Some(note.clone()));
+    assert_eq!(
+        review_findings(None, Some(&evidence), None),
+        Some(evidence.clone())
+    );
+    assert_eq!(
+        review_findings(Some(&note), Some(&note), None),
+        Some(note.clone())
+    );
     assert_eq!(review_findings(None, None, None), None);
     let finding = core::api::TaskReviewFinding {
-        criterion_id: "C1".into(), file: "src/lib.rs".into(), substance: "drops result".into(),
+        criterion_id: "C1".into(),
+        file: "src/lib.rs".into(),
+        substance: "drops result".into(),
     };
     assert_eq!(
         review_findings(Some(&note), Some(&evidence), Some(&finding)),
-        Some(format!("Note:\n{note}\n\nEvidence:\n{evidence}\n\nCriterion: C1\nFile: src/lib.rs\nFinding: drops result"))
+        Some(format!(
+            "Note:\n{note}\n\nEvidence:\n{evidence}\n\nCriterion: C1\nFile: src/lib.rs\nFinding: drops result"
+        ))
     );
 }
 
 #[test]
 fn repeated_review_needs_the_same_finding_on_a_new_candidate() {
-    fn retained(rev: i64, generation: i64, commit: &str, verdict: &str, finding: u8) -> tasks::SettledReviewFinding {
+    fn retained(
+        rev: i64,
+        generation: i64,
+        commit: &str,
+        verdict: &str,
+        finding: u8,
+    ) -> tasks::SettledReviewFinding {
         tasks::SettledReviewFinding {
             subject: TaskVerdictSubject::CodeCandidate {
                 task_id: "task".to_owned(),
@@ -853,23 +890,44 @@ fn repeated_review_needs_the_same_finding_on_a_new_candidate() {
     }
 
     let first = retained(1, 1, "a", "verdict-a", 1);
-    assert!(same_finding_on_new_candidate(&first, &retained(1, 1, "b", "verdict-b", 1)));
-    assert!(same_finding_on_new_candidate(&first, &retained(1, 2, "b", "verdict-b", 1)));
-    assert!(!same_finding_on_new_candidate(&first, &retained(1, 1, "a", "verdict-b", 1)));
-    assert!(!same_finding_on_new_candidate(&first, &retained(1, 2, "a", "verdict-b", 1)));
+    assert!(same_finding_on_new_candidate(
+        &first,
+        &retained(1, 1, "b", "verdict-b", 1)
+    ));
+    assert!(same_finding_on_new_candidate(
+        &first,
+        &retained(1, 2, "b", "verdict-b", 1)
+    ));
+    assert!(!same_finding_on_new_candidate(
+        &first,
+        &retained(1, 1, "a", "verdict-b", 1)
+    ));
+    assert!(!same_finding_on_new_candidate(
+        &first,
+        &retained(1, 2, "a", "verdict-b", 1)
+    ));
     let mut empty_recommit = retained(1, 2, "b", "verdict-b", 1);
     if let TaskVerdictSubject::CodeCandidate { tree, .. } = &mut empty_recommit.subject {
         *tree = "tree-a".to_owned();
     }
     assert!(!same_finding_on_new_candidate(&first, &empty_recommit));
-    assert!(!same_finding_on_new_candidate(&first, &retained(1, 1, "b", "verdict-a", 1)));
-    assert!(!same_finding_on_new_candidate(&first, &retained(1, 1, "b", "verdict-b", 2)));
-    assert!(!same_finding_on_new_candidate(&first, &retained(2, 1, "b", "verdict-b", 1)));
+    assert!(!same_finding_on_new_candidate(
+        &first,
+        &retained(1, 1, "b", "verdict-a", 1)
+    ));
+    assert!(!same_finding_on_new_candidate(
+        &first,
+        &retained(1, 1, "b", "verdict-b", 2)
+    ));
+    assert!(!same_finding_on_new_candidate(
+        &first,
+        &retained(2, 1, "b", "verdict-b", 1)
+    ));
 }
 
 #[test]
 fn settled_repeat_enters_analysis_before_counter_limit() {
-    use eliot_core::api::{TaskReviewFinding, TaskMutationResponse};
+    use eliot_core::api::{TaskMutationResponse, TaskReviewFinding};
 
     crate::store_regression_tests::register_test_harness_metadata();
     let temp = tempfile::tempdir().unwrap();
@@ -877,7 +935,9 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
     let mut store = Store::open(&dir.join("eliot.db")).unwrap();
     let mut workflow = core::api::WorkflowDefinition::default();
     workflow.gate.claim = "owner".into();
-    store.bootstrap_definitions(Some(&workflow), None, false, None).unwrap();
+    store
+        .bootstrap_definitions(Some(&workflow), None, false, None)
+        .unwrap();
     let id = || ulid::Ulid::generate().to_string();
     let binding = json!({"route_id":"fixture","routes_rev":1,
         "harness":core::api::SUPPORTED_HARNESSES[0],"verified_version":"1","model":"fixture",
@@ -897,46 +957,98 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
                  created_at,updated_at,current_attempt_id)
              VALUES (?1,1,'ready',1,'{}','[]','change','direct',1,'[]',?1,1,1,0,?2,1,1,NULL)",
             params![task, tasks::initial_task_counters().unwrap()],
-        ).unwrap();
+        )
+        .unwrap();
         tx.execute(
             "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
                  budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
              VALUES (?1,1,?2,1,'executor',1,'parked','spent','observed',0,?3,1,1)",
             params![task, executor, binding.to_string()],
-        ).unwrap();
+        )
+        .unwrap();
         tx.commit().unwrap();
 
         for (n, verdict_id, oid) in [(1_i64, &first_verdict, "a"), (2, &second_verdict, "b")] {
             let reviewer = id();
-            let stop = CommandScope { task: task.clone(), rev: 1, r#gen: 1,
-                attempt_id: reviewer.clone(), op_id: format!("verdict-stop-{verdict_id}") };
-            let author = CommandScope { task: task.clone(), rev: 1, r#gen: 1,
-                attempt_id: executor.clone(), op_id: id() };
-            let scan = core::api::SecretScanKey {
-                base: "0".repeat(40), tree: oid.repeat(40), tip: oid.repeat(40),
-                command_digest: "1".repeat(64), environment_digest: "2".repeat(64), rules_digest: "3".repeat(64),
+            let stop = CommandScope {
+                task: task.clone(),
+                rev: 1,
+                r#gen: 1,
+                attempt_id: reviewer.clone(),
+                op_id: format!("verdict-stop-{verdict_id}"),
             };
-            let subject = TaskVerdictSubject::CodeCandidate { task_id: task.clone(), rev: 1, r#gen: 1,
-                base: scan.base.clone(), tree: scan.tree.clone(), commit: scan.tip.clone() };
-            let result = TaskResult::Change { scope: author, base: scan.base.clone(),
-                tree: scan.tree.clone(), commit: scan.tip.clone(), workflow_rev: 1,
-                check_run_id: None, check_run_ids: Some(vec![]), secret_scan: Some(Box::new(scan.clone())) };
+            let author = CommandScope {
+                task: task.clone(),
+                rev: 1,
+                r#gen: 1,
+                attempt_id: executor.clone(),
+                op_id: id(),
+            };
+            let scan = core::api::SecretScanKey {
+                base: "0".repeat(40),
+                tree: oid.repeat(40),
+                tip: oid.repeat(40),
+                command_digest: "1".repeat(64),
+                environment_digest: "2".repeat(64),
+                rules_digest: "3".repeat(64),
+            };
+            let subject = TaskVerdictSubject::CodeCandidate {
+                task_id: task.clone(),
+                rev: 1,
+                r#gen: 1,
+                base: scan.base.clone(),
+                tree: scan.tree.clone(),
+                commit: scan.tip.clone(),
+            };
+            let result = TaskResult::Change {
+                scope: author,
+                base: scan.base.clone(),
+                tree: scan.tree.clone(),
+                commit: scan.tip.clone(),
+                workflow_rev: 1,
+                check_run_id: None,
+                check_run_ids: Some(vec![]),
+                secret_scan: Some(Box::new(scan.clone())),
+            };
             let verdict = RecordedVerdict {
-                request: TaskVerdictRequest { id: verdict_id.clone(), kind: TaskVerdictKind::Review,
-                    subject, verdict: TaskVerdictDecision::Reject, note: Some(note.clone()), evidence: Some(evidence.clone()),
+                request: TaskVerdictRequest {
+                    id: verdict_id.clone(),
+                    kind: TaskVerdictKind::Review,
+                    subject,
+                    verdict: TaskVerdictDecision::Reject,
+                    note: Some(note.clone()),
+                    evidence: Some(evidence.clone()),
                     finding: None,
                     split_plan: None,
                     edit: None,
                 },
                 edit: None,
-                finding: Some(TaskReviewFinding { criterion_id: "C1".into(), file: "src/lib.rs".into(),
-                    substance: if n == 2 && !same_finding { "different" } else { "drops receipt" }.into() }),
-                author_attempt_id: reviewer.clone(), independence: RouteIndependence::OtherFamily,
-                gate: None, plan_pending_id: None, owner_approval: None,
+                finding: Some(TaskReviewFinding {
+                    criterion_id: "C1".into(),
+                    file: "src/lib.rs".into(),
+                    substance: if n == 2 && !same_finding {
+                        "different"
+                    } else {
+                        "drops receipt"
+                    }
+                    .into(),
+                }),
+                author_attempt_id: reviewer.clone(),
+                independence: RouteIndependence::OtherFamily,
+                gate: None,
+                plan_pending_id: None,
+                owner_approval: None,
             };
             let receipt = VerdictReceipt::Recorded {
-                response: TaskMutationResponse { id: verdict_id.clone(), task_id: task.clone(),
-                    rev: 1, status: TaskStatus::Review, held_reason: None, plan_ready: false, edit_disposition: None },
+                response: TaskMutationResponse {
+                    id: verdict_id.clone(),
+                    task_id: task.clone(),
+                    rev: 1,
+                    status: TaskStatus::Review,
+                    held_reason: None,
+                    plan_ready: false,
+                    edit_disposition: None,
+                },
                 verdict: Box::new(verdict),
             };
             let serialized = serde_json::to_value(&receipt).unwrap();
@@ -949,8 +1061,11 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
                  VALUES (?1,1,?2,1,'reviewer',?3,'stopped','released','observed',0,?4,1,1,'other_family')",
                 params![task, reviewer, n, binding.to_string()],
             ).unwrap();
-            tx.execute("UPDATE tasks SET status='review',result=?2,current_attempt_id=?3 WHERE id=?1",
-                params![task, encode_json(&result).unwrap(), reviewer]).unwrap();
+            tx.execute(
+                "UPDATE tasks SET status='review',result=?2,current_attempt_id=?3 WHERE id=?1",
+                params![task, encode_json(&result).unwrap(), reviewer],
+            )
+            .unwrap();
             let encoded_scan = encode_json(&scan).unwrap();
             tx.execute(
                 "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,finished_at)
@@ -958,22 +1073,52 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
                 params![id(), task, executor, core::task_revision_digest(encoded_scan.as_bytes()), n, encoded_scan],
             ).unwrap();
             tasks::record_review_decision_tx(&tx, &task, false, false, n).unwrap();
-            tasks::insert_task_admission_tx(&tx, verdict_id, &format!("attempt:{reviewer}:1"),
-                "task.verdict", &[1_u8;32], &task, &receipt, n).unwrap();
+            tasks::insert_task_admission_tx(
+                &tx,
+                verdict_id,
+                &format!("attempt:{reviewer}:1"),
+                "task.verdict",
+                &[1_u8; 32],
+                &task,
+                &receipt,
+                n,
+            )
+            .unwrap();
             let events = resolve_review_stop_tx(&tx, &stop, n).unwrap();
             let repeated = n == 2 && same_finding;
-            let rejected = events.iter().find(|e| e.kind == "task.review_rejected").unwrap();
+            let rejected = events
+                .iter()
+                .find(|e| e.kind == "task.review_rejected")
+                .unwrap();
             assert_eq!(rejected.data["note"].as_str(), Some(note.as_str()));
             assert_eq!(rejected.data["evidence"].as_str(), Some(evidence.as_str()));
             assert_eq!(rejected.data["review_rejects"].as_i64(), Some(n));
-            assert_eq!(rejected.data["repeated_review_verdict_id"].as_str(), repeated.then_some(first_verdict.as_str()));
-            assert_eq!(events.iter().filter(|e| e.kind == "task.analysis_requested").count(), if repeated { 1 } else { 0 });
-            assert_eq!(load_task_execution_state_on(&tx, &task).unwrap().status,
-                if repeated { TaskStatus::Held } else { TaskStatus::Ready });
+            assert_eq!(
+                rejected.data["repeated_review_verdict_id"].as_str(),
+                repeated.then_some(first_verdict.as_str())
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.kind == "task.analysis_requested")
+                    .count(),
+                if repeated { 1 } else { 0 }
+            );
+            assert_eq!(
+                load_task_execution_state_on(&tx, &task).unwrap().status,
+                if repeated {
+                    TaskStatus::Held
+                } else {
+                    TaskStatus::Ready
+                }
+            );
             if repeated {
                 let packet: String = tx.query_row("SELECT evidence FROM task_analysis_subjects WHERE task_id=?1 AND closed_at IS NULL",
                     [&task], |row| row.get(0)).unwrap();
-                assert_eq!(serde_json::from_str::<Value>(&packet).unwrap()["stop"], rejected.data);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&packet).unwrap()["stop"],
+                    rejected.data
+                );
             }
             assert!(resolve_review_stop_tx(&tx, &stop, n).unwrap().is_empty());
             tx.commit().unwrap();

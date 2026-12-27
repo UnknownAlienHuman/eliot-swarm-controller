@@ -1180,7 +1180,9 @@ impl GitProbe {
             .dirty
             .iter()
             .filter(|entry| {
-                !(skip_task_card && entry.original_path.is_none() && is_task_card(entry.path.as_bytes()))
+                !(skip_task_card
+                    && entry.original_path.is_none()
+                    && is_task_card(entry.path.as_bytes()))
             })
             .cloned()
             .collect();

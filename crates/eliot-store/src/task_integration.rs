@@ -1594,7 +1594,9 @@ fn missing_cleanup_registration_on(
         return Ok(false);
     }
     match publication_removal_on(conn, row) {
-        Ok(PublicationRemovalRead::RegistrationMissing { project: current }) => Ok(current == project),
+        Ok(PublicationRemovalRead::RegistrationMissing { project: current }) => {
+            Ok(current == project)
+        }
         Ok(PublicationRemovalRead::Ready(..)) => Ok(false),
         Err(error) if error.code == ErrorCode::StaleSubject => Ok(false),
         Err(error) => Err(error),

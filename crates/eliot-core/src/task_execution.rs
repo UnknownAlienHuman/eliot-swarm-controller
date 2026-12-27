@@ -2074,7 +2074,9 @@ pub fn reduce_task_execution(
             let manager = validate_current_attempt(&state, scope)?;
             if manager.role != AttemptRole::Manager
                 || manager.status != AttemptStatus::Stopped
-                || !manager.role.matches_task(state.status, state.held_reason.as_deref())
+                || !manager
+                    .role
+                    .matches_task(state.status, state.held_reason.as_deref())
             {
                 return Err(invalid_transition("analysis lacks settled Manager custody"));
             }
@@ -2216,7 +2218,11 @@ pub fn reduce_task_execution(
                 state.status = TaskStatus::Ready;
             }
         }
-        TaskExecutionEvent::ReportMissing { scope, repeated, stop_op_id } => {
+        TaskExecutionEvent::ReportMissing {
+            scope,
+            repeated,
+            stop_op_id,
+        } => {
             let current = validate_current_attempt(&state, scope)?;
             if current.status != AttemptStatus::Running {
                 return Err(invalid_transition(

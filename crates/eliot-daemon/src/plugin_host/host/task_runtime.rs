@@ -862,8 +862,11 @@ impl PluginHost {
                     match plugin_exit {
                         Ok((exit_code, observed_at_ms)) => {
                             #[cfg(windows)]
-                            let drained = self.drained_task_instance(&request.scope, &identity).await
-                                .as_ref() == Some(&request.scope);
+                            let drained = self
+                                .drained_task_instance(&request.scope, &identity)
+                                .await
+                                .as_ref()
+                                == Some(&request.scope);
                             #[cfg(not(windows))]
                             let drained = false;
                             // The Router settles this exact exit before removing the host entry.
@@ -1657,7 +1660,8 @@ impl PluginHost {
             })
             .await?
             .is_some_and(|binding| {
-                instance_dir.file_name().and_then(|leaf| leaf.to_str()) == Some(binding.leaf.as_str())
+                instance_dir.file_name().and_then(|leaf| leaf.to_str())
+                    == Some(binding.leaf.as_str())
             })
         };
         let credential = bootstrap.source_credential();
@@ -2089,7 +2093,7 @@ impl PluginHost {
         let process = process.lock().await;
         (process.family_closed
             && *process.source_reader_exit.borrow() == Some(TaskSourceReaderExit::Drained))
-            .then_some(start)
+        .then_some(start)
     }
 
     pub(crate) async fn retire_task_plugin(

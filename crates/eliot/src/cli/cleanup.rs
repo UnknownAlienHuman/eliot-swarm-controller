@@ -42,8 +42,9 @@ fn prune_update_image_paths(
         let path = match entry {
             Ok(path) => path,
             Err(error) => {
-                return Err(first_error
-                    .unwrap_or_else(|| format!("read staged image directory: {error}")));
+                return Err(
+                    first_error.unwrap_or_else(|| format!("read staged image directory: {error}"))
+                );
             }
         };
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -84,7 +85,9 @@ fn busy_staged_image_does_not_block_other_images() {
     let directory = eliot_daemon::operator::update_images_directory(&root).unwrap();
     let image = |bytes: &[u8]| {
         let digest = eliot_core::api::inference::sha256_hex(bytes);
-        let path = directory.path().join(format!(".swarm-release-{digest}.exe"));
+        let path = directory
+            .path()
+            .join(format!(".swarm-release-{digest}.exe"));
         std::fs::write(&path, bytes).unwrap();
         (path, digest)
     };

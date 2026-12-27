@@ -498,7 +498,10 @@ mod tests {
             .unwrap();
         let unpublished = task_profiles_on(&conn, "default", None).unwrap_err();
         assert_eq!(unpublished.code, ErrorCode::Conflict);
-        assert_eq!(unpublished.failure_where.as_deref(), Some(TASK_ROUTING_INPUT));
+        assert_eq!(
+            unpublished.failure_where.as_deref(),
+            Some(TASK_ROUTING_INPUT)
+        );
 
         routing.publish(1, 1, Ok(core::RoutingConfig::default()));
         assert!(task_profiles_on(&conn, "default", None).unwrap().is_empty());

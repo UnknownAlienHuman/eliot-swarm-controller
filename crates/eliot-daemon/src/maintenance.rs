@@ -137,7 +137,14 @@ pub(crate) async fn run_now(
     now: i64,
 ) -> Result<RetentionReport> {
     let report = run_sweep(
-        store, readers, data_root, retention, policy, now, true, || false,
+        store,
+        readers,
+        data_root,
+        retention,
+        policy,
+        now,
+        true,
+        || false,
     )
     .await?;
     crate::work_truth_repo::collect_garbage(data_root).await?;
@@ -147,7 +154,10 @@ pub(crate) async fn run_now(
 /// Drain the existing Store owners without reopening an exhausted family.
 /// Age is frozen once per wake. Scheduled work yields between transactions;
 /// only an owner's explicit maintenance request uses the one-pass budget.
-#[allow(clippy::too_many_arguments, reason = "The explicit maintenance bound and shutdown have different semantics.")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The explicit maintenance bound and shutdown have different semantics."
+)]
 pub(crate) async fn run_sweep(
     store: &crate::rpc_latency::StoreLock,
     readers: &Arc<ProjectionReaders>,
@@ -166,8 +176,9 @@ pub(crate) async fn run_sweep(
         }
         let start = std::time::Instant::now();
         let manual_limit_reached = |report: &RetentionReport| {
-            manual && (report.work_count() >= RETENTION_TICK_ROW_BUDGET
-                || start.elapsed() >= RETENTION_TICK_TIME_BUDGET)
+            manual
+                && (report.work_count() >= RETENTION_TICK_ROW_BUDGET
+                    || start.elapsed() >= RETENTION_TICK_TIME_BUDGET)
         };
         let mut history = true;
         let mut history_limit = 16;
@@ -192,10 +203,17 @@ pub(crate) async fn run_sweep(
                 }
                 if history {
                     let pass = run_history_pass(
-                        store, readers, retention, &mut cursor, policy, now, &mut history_limit,
+                        store,
+                        readers,
+                        retention,
+                        &mut cursor,
+                        policy,
+                        now,
+                        &mut history_limit,
                     )
                     .await?;
-                    history = pass.rows_deleted() > 0 || pass.command_scan_more || pass.process_scan_more;
+                    history =
+                        pass.rows_deleted() > 0 || pass.command_scan_more || pass.process_scan_more;
                     total.pruned_through = total.pruned_through.max(pass.pruned_through);
                     total.command_scan_more = pass.command_scan_more;
                     total.process_scan_more = pass.process_scan_more;
@@ -216,7 +234,9 @@ pub(crate) async fn run_sweep(
             // On a bounded owner request, give downstream families one
             // opportunity before returning even if the releaser has more.
             if !plans.pending || closing {
-                tombstones.step(store, readers, policy, now, &mut total).await?;
+                tombstones
+                    .step(store, readers, policy, now, &mut total)
+                    .await?;
             }
             if stop_requested() {
                 return Ok(total);
@@ -351,7 +371,11 @@ struct RetentionDrain {
 
 impl RetentionDrain {
     fn new(family: RetentionFamily) -> Self {
-        Self { family, pending: true, limit: 16 }
+        Self {
+            family,
+            pending: true,
+            limit: 16,
+        }
     }
 
     async fn step(
@@ -442,7 +466,10 @@ async fn run_history_pass(
         reader.retention_batches(events, processes, mail, now, batch_limit)
     })
     .await?;
-    let mut pass = RetentionReport { pruned_through, ..Default::default() };
+    let mut pass = RetentionReport {
+        pruned_through,
+        ..Default::default()
+    };
     let commands = cursor.as_mut().map(eliot_store::CommandRetention::batch);
     for batch in commands.into_iter().chain(batches) {
         let report = apply_retention_batch(store, policy, batch, limit).await?;
@@ -478,17 +505,34 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     writer.compact_to_incremental().unwrap();
     // More than one logical pass and far more than four pages of live events.
     for _ in 0..64 {
-        writer.commit_observe_event(
-            None, None, "agent.restart_resume_blocked",
-            serde_json::json!({"fixture": "x".repeat(16 * 1024)}), 10,
-        ).unwrap();
+        writer
+            .commit_observe_event(
+                None,
+                None,
+                "agent.restart_resume_blocked",
+                serde_json::json!({"fixture": "x".repeat(16 * 1024)}),
+                10,
+            )
+            .unwrap();
     }
     let store = crate::rpc_latency::StoreLock::new(writer, ProjectionReaders::new(path));
     let policy = Arc::new(SecretPolicy::default());
-    let retention = RetentionConfig { events_seconds: Some(1), ..Default::default() };
+    let retention = RetentionConfig {
+        events_seconds: Some(1),
+        ..Default::default()
+    };
     let logical = run_sweep(
-        &store, store.readers(), &root, &retention, &policy, 100_000, false, || false,
-    ).await.unwrap();
+        &store,
+        store.readers(),
+        &root,
+        &retention,
+        &policy,
+        100_000,
+        false,
+        || false,
+    )
+    .await
+    .unwrap();
     assert_eq!(logical.events_deleted, 64);
     assert!(logical.freelist_pages > 4, "{logical:?}");
     assert!((1..=4).contains(&logical.pages_reclaimed), "{logical:?}");
@@ -502,8 +546,17 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     };
     let before_idle = holds();
     let idle = run_sweep(
-        &store, store.readers(), &root, &retention, &policy, 100_000, false, || false,
-    ).await.unwrap();
+        &store,
+        store.readers(),
+        &root,
+        &retention,
+        &policy,
+        100_000,
+        false,
+        || false,
+    )
+    .await
+    .unwrap();
     assert_eq!(idle.rows_deleted(), 0);
     assert!((1..=4).contains(&idle.pages_reclaimed), "{idle:?}");
     assert!(idle.freelist_pages > 0, "{idle:?}");
@@ -511,7 +564,8 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     assert_eq!(idle.pruned_through, logical.pruned_through);
     assert!(idle.pruned_through > 0);
     // An empty sweep acquires Mail, ProcessesDisabled, and Reclaim only.
-    let idle_acquisitions: u64 = idle_holds.iter()
+    let idle_acquisitions: u64 = idle_holds
+        .iter()
         .map(|(site, count)| count - before_idle.get(site).unwrap_or(&0))
         .sum();
     assert_eq!(idle_acquisitions, 3, "{idle_holds:?}");
@@ -519,23 +573,36 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     // Exercise the real Store owner and writer from an idle history with
     // several cleanup pages. More plan pages must not multiply history work.
     let empty_plan = |plan_id: String| eliot_core::api::CleanupPlan {
-            plan_id,
-            created_at: 10,
-            items: Vec::new(),
-            worktree_caches: Vec::new(),
-            held_worktrees: Vec::new(),
-            inventory_issues: Vec::new(),
-            truncated: false,
-            continuation: None,
+        plan_id,
+        created_at: 10,
+        items: Vec::new(),
+        worktree_caches: Vec::new(),
+        held_worktrees: Vec::new(),
+        inventory_issues: Vec::new(),
+        truncated: false,
+        continuation: None,
     };
     for _ in 0..13 {
         let plan = empty_plan(ulid::Ulid::generate().to_string());
-        store.admission().await.retain_cleanup_plan("owner", &plan).unwrap();
+        store
+            .admission()
+            .await
+            .retain_cleanup_plan("owner", &plan)
+            .unwrap();
     }
     let before_drain = holds();
     let drained = run_sweep(
-        &store, store.readers(), &root, &retention, &policy, 100_000_000, false, || false,
-    ).await.unwrap();
+        &store,
+        store.readers(),
+        &root,
+        &retention,
+        &policy,
+        100_000_000,
+        false,
+        || false,
+    )
+    .await
+    .unwrap();
     assert_eq!(drained.cleanup_plans_deleted, 13);
     assert_eq!(drained.rows_deleted(), 13);
     let after = holds();
@@ -546,7 +613,8 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
             "{site}",
         );
     }
-    let cleanup_holds: u64 = after.iter()
+    let cleanup_holds: u64 = after
+        .iter()
         .filter(|(site, _)| !idle_holds.contains_key(*site))
         .map(|(site, count)| count - before_drain.get(site).unwrap_or(&0))
         .sum();
@@ -566,11 +634,22 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
         };
         let mut writer = store.admission().await;
         writer.retain_cleanup_plan("owner", &plan).unwrap();
-        writer.begin_cleanup_apply("owner", &request, applied_at as i64, false).unwrap();
+        writer
+            .begin_cleanup_apply("owner", &request, applied_at as i64, false)
+            .unwrap();
     }
     let manual = run_sweep(
-        &store, store.readers(), &root, &retention, &policy, 1_000_000_005, true, || false,
-    ).await.unwrap();
+        &store,
+        store.readers(),
+        &root,
+        &retention,
+        &policy,
+        1_000_000_005,
+        true,
+        || false,
+    )
+    .await
+    .unwrap();
     assert_eq!(manual.cleanup_plans_deleted, 13);
     assert_eq!(manual.writes_deleted, 1);
     drop(store);

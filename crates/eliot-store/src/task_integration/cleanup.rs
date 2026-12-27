@@ -540,18 +540,30 @@ impl Store {
             {
                 return Ok(Change::without_events(false));
             }
-            if step.admission.outside_root.as_ref().is_some_and(|park| park.root == root && park.path == path)
+            if step
+                .admission
+                .outside_root
+                .as_ref()
+                .is_some_and(|park| park.root == root && park.path == path)
                 && db!(tx.query_row(
                     "SELECT outcome IS 'workspace_outside_root' FROM integration_steps WHERE id=?1",
-                    [id], |row| row.get::<_, bool>(0),
+                    [id],
+                    |row| row.get::<_, bool>(0),
                 ))
             {
                 return Ok(Change::without_events(true));
             }
-            step.admission.outside_root = Some(OutsideCleanupRoot { root: root.to_owned(), path: path.to_owned() });
+            step.admission.outside_root = Some(OutsideCleanupRoot {
+                root: root.to_owned(),
+                path: path.to_owned(),
+            });
             retain_cleanup_admission_tx(tx, params![id, encode_json(&step.admission)?])?;
-            let events = record_cleanup_wait_tx(tx, id, scope, false, "workspace_outside_root", now, false)?;
-            Ok(Change { value: true, events })
+            let events =
+                record_cleanup_wait_tx(tx, id, scope, false, "workspace_outside_root", now, false)?;
+            Ok(Change {
+                value: true,
+                events,
+            })
         })
     }
 
@@ -1073,7 +1085,9 @@ fn record_cleanup_wait_tx(
         ),
         "workspace_outside_root" => (
             "Swarm is keeping the retained checkout untouched because it belongs outside this daemon's worktree root.",
-            Some("Use the daemon root that owns this Workspace; do not move or rebind the checkout."),
+            Some(
+                "Use the daemon root that owns this Workspace; do not move or rebind the checkout.",
+            ),
         ),
         "dirty_workspace" => (
             "Swarm will recheck the archived Workspace.",

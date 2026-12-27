@@ -199,7 +199,10 @@ impl Store {
                 let mut events = Vec::new();
                 if let Some(stop_id) = analyst_stop {
                     events.push(insert_task_event(
-                        tx, now, "task.analyst_repair_acknowledged", &request.task_id,
+                        tx,
+                        now,
+                        "task.analyst_repair_acknowledged",
+                        &request.task_id,
                         json!({"task_id":request.task_id, "rev":request.expected_rev,
                             "repair_id":request.id,"stop_id":stop_id}),
                     )?);

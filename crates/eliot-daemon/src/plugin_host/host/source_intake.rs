@@ -1712,7 +1712,14 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
     workflow.gate.claim = "auto".into();
     let harness = SUPPORTED_HARNESSES[0];
     let routes = RoutesDefinition {
-        account: [("fixture".into(), AccountDefinition { max_live: 1, reserve: 0 })].into(),
+        account: [(
+            "fixture".into(),
+            AccountDefinition {
+                max_live: 1,
+                reserve: 0,
+            },
+        )]
+        .into(),
         route: vec![RouteDefinition {
             id: "fixture".into(),
             harness: harness.into(),
@@ -1860,10 +1867,15 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
     let binding = journal::Binding::from(&runtime);
     let journal_path = binding.path(&root).unwrap();
     let journal = journal::Journal::open(journal_path.clone(), binding.clone(), true)
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     let mut params = serde_json::to_value(&batch).unwrap();
     let digest = journal::digest(&params).unwrap();
-    journal.source(journal::Batch::Task(batch), digest).await.unwrap();
+    journal
+        .source(journal::Batch::Task(batch), digest)
+        .await
+        .unwrap();
     params["credential"] = serde_json::json!("fixture-credential");
 
     // Drop only the reply pipe. The inbound request and source reader still
@@ -1875,25 +1887,35 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
     let (reader_exit, observed_exit) = watch::channel(None);
     let bus = Bus::new(8);
     let mut published = bus.subscribe();
-    let task = tokio::spawn(serve_plugin_requests(connection, TaskEventSource {
-        store: Arc::clone(&store),
-        bus,
-        source_credentials: Arc::from(Vec::<String>::new()),
-        state: Weak::new(),
-        runtime: runtime.clone(),
-        expected_credential: "fixture-credential".into(),
-        journal: journal.clone(),
-        reader_exit,
-    }));
+    let task = tokio::spawn(serve_plugin_requests(
+        connection,
+        TaskEventSource {
+            store: Arc::clone(&store),
+            bus,
+            source_credentials: Arc::from(Vec::<String>::new()),
+            state: Weak::new(),
+            runtime: runtime.clone(),
+            expected_credential: "fixture-credential".into(),
+            journal: journal.clone(),
+            reader_exit,
+        },
+    ));
     let request = serde_json::json!({
         "jsonrpc":"2.0", "id":1, "method":"events.put", "params":params,
     });
-    sender.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    sender
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
     sender.shutdown().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), task)
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     assert!(*observed_exit.borrow() == Some(TaskSourceReaderExit::Unsettled));
-    let event = published.try_recv().expect("receipt follows a committed event");
+    let event = published
+        .try_recv()
+        .expect("receipt follows a committed event");
     assert_eq!(event.kind, "turn.notice");
     assert_eq!(event.data["scope"]["op_id"], runtime.op_id);
     assert!(published.try_recv().is_err());
@@ -1901,11 +1923,12 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
     drop(store);
 
     let reopened = journal::Journal::open(journal_path, binding, false)
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     let pending = reopened.pending().await.unwrap();
     assert_eq!(pending.len(), 1);
-    let (frame, retained_digest, journal::Batch::Task(batch)) =
-        pending.into_iter().next().unwrap()
+    let (frame, retained_digest, journal::Batch::Task(batch)) = pending.into_iter().next().unwrap()
     else {
         panic!("expected the original Task journal frame");
     };
@@ -1915,17 +1938,25 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
         eliot_store::ProjectionReaders::new(path.clone()),
     ));
     let prepared = PreparedTaskSourceBatch::new(&runtime, batch, &[]).unwrap();
-    let replay = commit_task_source(&reopened_store, prepared, None).await.unwrap();
+    let replay = commit_task_source(&reopened_store, prepared, None)
+        .await
+        .unwrap();
     assert!(replay.events.is_empty());
-    assert_eq!((replay.value.first_seq, replay.value.last_seq), (event.seq, event.seq));
+    assert_eq!(
+        (replay.value.first_seq, replay.value.last_seq),
+        (event.seq, event.seq)
+    );
     reopened.ack(frame, digest, &replay.value).await.unwrap();
     assert!(reopened.pending().await.unwrap().is_empty());
     let reader = eliot_store::Store::open_read_only(&path).unwrap();
     let events = reader.read_retained_events(scan_after, 64, None).unwrap();
-    let count = events.iter().filter(|row| {
-        row.native_id.as_deref() == Some("fixture-native-event")
-            && row.data["scope"]["task"] == runtime.task
-    }).count();
+    let count = events
+        .iter()
+        .filter(|row| {
+            row.native_id.as_deref() == Some("fixture-native-event")
+                && row.data["scope"]["task"] == runtime.task
+        })
+        .count();
     assert_eq!(count, 1);
     drop(reader);
     drop(reopened);

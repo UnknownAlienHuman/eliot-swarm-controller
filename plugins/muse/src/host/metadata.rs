@@ -283,12 +283,13 @@ impl MusePlugin {
                 let identity_value = client
                     .call(
                         "initialize",
-                        serde_json::to_value(native_initialize_params(true, Some("userShell"))).map_err(|_| {
-                            Error::new(
-                                ErrorCode::Internal,
-                                "Muse initialize params could not be encoded",
-                            )
-                        })?,
+                        serde_json::to_value(native_initialize_params(true, Some("userShell")))
+                            .map_err(|_| {
+                                Error::new(
+                                    ErrorCode::Internal,
+                                    "Muse initialize params could not be encoded",
+                                )
+                            })?,
                         deadline,
                     )
                     .await?;
@@ -395,8 +396,11 @@ impl MusePlugin {
                     };
                     Error::new(ErrorCode::CustodyUnproven, detail)
                 })?;
-                let locked_view = read_owned_session_value(&client, &probe.native.native_ref, deadline).await?;
-                if locked_view.pointer("/session/path").and_then(Value::as_str)
+                let locked_view =
+                    read_owned_session_value(&client, &probe.native.native_ref, deadline).await?;
+                if locked_view
+                    .pointer("/session/path")
+                    .and_then(Value::as_str)
                     .is_none_or(|path| Path::new(path) != reported_session_path)
                 {
                     return Err(Error::new(
