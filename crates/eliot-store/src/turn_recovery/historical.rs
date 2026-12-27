@@ -175,10 +175,12 @@ fn binding(
     {
         return Ok(None);
     }
+    // A generation's native rows are few: seek them instead of walking the
+    // Agent's whole history for two session rows.
     let mut statement = db
         .prepare_cached(
             "SELECT DISTINCT json_extract(data,'$.native_scope'),json_extract(data,'$.native_ref')
-         FROM events INDEXED BY events_agent
+         FROM events INDEXED BY events_native
          WHERE agent=?1 AND generation=?2 AND kind='session.ready' AND source='stream'
            AND native_id IS NOT NULL
            AND json_type(data,'$.native_scope')='text' AND json_type(data,'$.native_ref')='text'
@@ -195,9 +197,11 @@ fn binding(
     let [(scope, reference)] = subjects.as_slice() else {
         return Ok(None);
     };
+    // The turn-endpoint index seeks this turn's start rows directly instead
+    // of walking the Agent's whole history.
     let mut starts = db
         .prepare_cached(
-            "SELECT DISTINCT json_extract(data,'$.command_id') FROM events INDEXED BY events_agent
+            "SELECT DISTINCT json_extract(data,'$.command_id') FROM events INDEXED BY attention_turn_endpoints
          WHERE agent=?1 AND generation=?2 AND kind='turn.started'
            AND (source='stream' OR (?4 AND source='transcript'))
            AND native_id IS NOT NULL AND json_extract(data,'$.turn_id')=?3
@@ -217,7 +221,7 @@ fn binding(
     let mut terminals = db
         .prepare_cached(
             "SELECT seq,json_extract(data,'$.status'),json_extract(data,'$.outcome')
-         FROM events INDEXED BY events_agent
+         FROM events INDEXED BY attention_turn_endpoints
          WHERE agent=?1 AND generation=?2 AND kind='turn.completed'
            AND (source='stream' OR (?5 AND source='transcript'))
            AND native_id IS NOT NULL AND json_extract(data,'$.turn_id')=?3

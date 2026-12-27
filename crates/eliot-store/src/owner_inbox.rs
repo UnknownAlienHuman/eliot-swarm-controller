@@ -509,15 +509,29 @@ fn project_task_scoped_waits(
         Some((task, None)) => ("t.id=?1 LIMIT 32", &[task]),
         None => ("", &[]),
     };
+    // Both EXISTS lookups below run once per wait. Read their small driving
+    // sides a single time (a held stop intent or an open cleanup step is
+    // rare) instead of scanning whole tables per wait row. Each coarse
+    // predicate repeats the index predicate verbatim and is a superset of
+    // the correlated one, so the same rows match.
     let mut statement = projection_query(
         db,
         &format!(
-            "SELECT w.key,json_extract(w.value,'$.value'),json_extract(w.value,'$.since'),t.id,
+            "WITH stop_intents AS MATERIALIZED (
+               SELECT task_id,gen,attempt_id,state FROM task_runtime_intents
+                 INDEXED BY task_runtime_intents_pending
+               WHERE state IN ('planned','sending','unknown') AND kind='stop'
+             ),
+             cleanup_open AS MATERIALIZED (
+               SELECT task_id,json_extract(input,'$.scope.attempt_id') AS attempt_id,state
+               FROM integration_steps INDEXED BY integration_steps_workspace_open
+               WHERE kind='cleanup' AND state IN ('planned','sending','unknown')
+             )
+             SELECT w.key,json_extract(w.value,'$.value'),json_extract(w.value,'$.since'),t.id,
                 w.key GLOB 'task-custody:*' OR COALESCE(s.state='unknown',0),
                 EXISTS (
-             SELECT 1 FROM integration_steps step WHERE step.task_id=t.id
-               AND step.kind='cleanup' AND step.state='unknown'
-               AND 'task-cleanup:' || json_extract(step.input,'$.scope.attempt_id')=w.key)
+             SELECT 1 FROM cleanup_open o WHERE o.task_id=t.id AND o.state='unknown'
+               AND 'task-cleanup:' || o.attempt_id=w.key)
          FROM tasks t, json_each(t.counters,'$.waits') w
          LEFT JOIN task_detector_steers s ON w.key GLOB 'task-steer:*'
            AND s.op_id=substr(w.key,length('task-steer:')+1)
@@ -527,9 +541,9 @@ fn project_task_scoped_waits(
            -- Attempts and separate Owner decisions remain visible.
            AND NOT (w.key='task-custody:' || t.current_attempt_id
              AND json_extract(w.value,'$.value.owner_action') IS NULL
-             AND EXISTS (SELECT 1 FROM task_runtime_intents i
+             AND EXISTS (SELECT 1 FROM stop_intents i
                WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=t.current_attempt_id
-                 AND i.kind='stop' AND i.state IN ('sending','unknown')))
+                 AND i.state IN ('sending','unknown')))
            -- An older release may have stored a retry for this parked cleanup.
            AND NOT (w.key='task-cleanup:' || t.current_attempt_id
              AND json_extract(w.value,'$.value.reason') IS 'task_cleanup_agent_not_quiescent'
@@ -679,9 +693,12 @@ fn project_supervisor_waits(
     items: &mut dyn OwnerInboxItemSink,
     exact: Option<&str>,
 ) -> eliot_core::Result<()> {
+    // The open-owner-wait partial index covers exactly this filter: scan
+    // the few hundred open waits instead of every owner mailbox row.
     let mut statement = db
         .prepare_cached(
             "SELECT thread,delivery_id,admitted_at,text FROM messages
+             INDEXED BY messages_open_owner_wait
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
                 OR thread GLOB 'scratch:*'
@@ -1536,15 +1553,18 @@ fn project_restart_capacity(
     _stats: &mut SwarmLiveness,
     bindings: &[&dyn ToSql],
 ) -> eliot_core::Result<()> {
+    // A retained capacity reservation is rare: drive the outer scan from
+    // the small reserved-capacity side and the event lookup from the rare
+    // kind side instead of walking every lost Agent's full history.
     let query = format!(
         "SELECT a.id,a.generation,COALESCE(e.ts,a.updated_at),COALESCE(e.seq,0),
                 json_extract(e.data,'$.missing')
-         FROM agents a LEFT JOIN events e ON e.seq=(
-           SELECT retained.seq FROM events retained
-           WHERE retained.agent=a.id AND retained.generation=a.generation
-             AND retained.kind='capacity.retained' AND retained.source='daemon'
+         FROM agents a INDEXED BY agents_capacity_reserved LEFT JOIN events e ON e.seq=(
+           SELECT retained.seq FROM events retained INDEXED BY events_kind
+           WHERE retained.kind='capacity.retained' AND retained.agent=a.id AND retained.generation=a.generation
+             AND retained.source='daemon'
            ORDER BY retained.seq DESC LIMIT 1)
-         WHERE {}",
+         WHERE a.capacity_generation IS NOT NULL AND a.capacity_generation=a.generation AND {}",
         super::capacity::RESTART_RETAINED_RESERVATION,
     );
     let mut statement = projection_query(db, &query, "a.id=?1 AND a.generation=?2", bindings)?;
@@ -3797,6 +3817,7 @@ fn project_trigger_waits(
     let mut statement = projection_query(
         db,
         "SELECT thread, delivery_id, admitted_at FROM messages
+           INDEXED BY messages_open_owner_wait
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND thread GLOB 'trigger:*' AND read_at IS NULL",
         "thread=?1",
