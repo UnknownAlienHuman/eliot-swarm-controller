@@ -31,7 +31,20 @@ impl Store {
         self.ensure_committed_reads()?;
         let mut pending = Vec::new();
         for &(kind, id, failure) in rows {
-            // The exact cleanup already owns an actionable, untimed wait.
+            // An exact operation can already own an actionable custody or
+            // cleanup wait. Do not advertise an additional dispatch failure.
+            if kind == "runtime" && failure.is_none() && db!(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i JOIN tasks t
+                    ON t.id=i.task_id AND t.gen=i.gen AND t.current_attempt_id=i.attempt_id
+                 WHERE i.op_id=?1 AND i.task_id=?2 AND t.status='cancelled'
+                   AND ((i.kind='start' AND i.state='applied') OR (i.kind='stop' AND i.state='unknown'))
+                   AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.wait.owner_wait') IS 1 END
+                   AND json_extract(t.counters,'$.waits.task-custody:' ||
+                       i.attempt_id || '.value.reason')='task_custody_unproven')",
+                params![id,task], |r| r.get::<_,bool>(0)
+            )) {
+                continue;
+            }
             if kind == "cleanup" && failure.is_none() && db!(self.connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM integration_steps s JOIN tasks t ON t.id=s.task_id
                  WHERE s.id=?1 AND t.id=?2 AND s.kind='cleanup' AND s.state IN ('planned','unknown')

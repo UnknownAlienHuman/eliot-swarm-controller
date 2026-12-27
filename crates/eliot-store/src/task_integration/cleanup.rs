@@ -1312,6 +1312,36 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
             .as_deref(),
         Some("unknown"),
     );
+    // A separate recovery owns its post-exit wait, but not another
+    // operation's failure or a failure of the recovery dispatch itself.
+    store
+        .connection
+        .execute_batch(
+            r#"UPDATE tasks SET status='cancelled',
+           counters=json_set(counters,'$.waits.task-custody:a',
+             json('{"value":{"reason":"task_custody_unproven","next_at_ms":null}}')) WHERE id='t';
+           UPDATE task_runtime_intents SET reason='{"wait":{"owner_wait":true,"retry_at_ms":8,
+             "recover_start":true,"failures":1,"detail":"missing journal"}}' WHERE op_id='start';"#,
+        )
+        .unwrap();
+    let parked = ("runtime", "start", None);
+    assert!(
+        store
+            .prepare_task_dispatch_wait("t", &[parked])
+            .unwrap()
+            .is_none()
+    );
+    let mixed = store
+        .prepare_task_dispatch_wait("t", &[parked, ("runtime", "other", None)])
+        .unwrap()
+        .unwrap();
+    assert!(mixed.reason.contains("other") && !mixed.reason.contains("start"));
+    assert!(
+        store
+            .prepare_task_dispatch_wait("t", &[("runtime", "start", Some("failed"))])
+            .unwrap()
+            .is_some()
+    );
     drop(store);
     std::fs::remove_file(path).unwrap();
 }
