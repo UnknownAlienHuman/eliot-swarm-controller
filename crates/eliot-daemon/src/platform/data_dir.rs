@@ -390,8 +390,12 @@ impl DataDir {
     }
 
     /// Open or initialize a private data root and its persistent owner token.
+    /// The serving root keeps one spelling on every platform: the verbatim
+    /// `\\?\` form on Windows, unchanged elsewhere. The logon entry and the
+    /// updater pass the verbatim form while an ordinary command passes the
+    /// plain form; every stored row and derived path below keeps this one.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = absolute_path(path.as_ref())?;
+        let path = eliot_core::verbatim_path(&absolute_path(path.as_ref())?);
         refuse_package_redirected(&path)?;
         if read_only_stand_exists(&path)? {
             return Err(Error::new(
@@ -426,10 +430,12 @@ impl DataDir {
     }
 
     /// Validate an existing root before using server or offline operator APIs.
+    /// The root keeps the same single spelling as [`DataDir::open`].
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         let existing = eliot_client::DataDir::open_existing(path)?;
+        let root = existing.into_path();
         Ok(Self {
-            path: existing.into_path(),
+            path: eliot_core::verbatim_path(&root),
             owner_token: None,
         })
     }

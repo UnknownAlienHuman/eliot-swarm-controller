@@ -141,10 +141,26 @@ pub(super) fn runtime_directory_name(name: &str) -> bool {
 #[cfg(windows)]
 fn runtime_leaf<'a>(parent: &Path, row: &'a ScratchArtifact) -> Result<&'a str> {
     let path = Path::new(&row.artifact.path);
-    path.file_name()
+    let leaf = path
+        .file_name()
         .and_then(|s| s.to_str())
-        .filter(|name| path.parent() == Some(parent) && runtime_directory_name(name))
-        .ok_or_else(|| Error::new(ErrorCode::IdentityChanged, "Runtime scratch path changed"))
+        .filter(|name| runtime_directory_name(name))
+        .ok_or_else(|| Error::new(ErrorCode::IdentityChanged, "Runtime scratch path changed"))?;
+    // Stored rows keep the spelling of the daemon that wrote them: a verbatim
+    // `\\?\` parent and its plain spelling name the same directory.
+    let same_parent = match (path.parent().and_then(Path::to_str), parent.to_str()) {
+        (Some(actual), Some(expected)) => {
+            eliot_core::workspace_path_key(actual) == eliot_core::workspace_path_key(expected)
+        }
+        _ => path.parent() == Some(parent),
+    };
+    if !same_parent {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "Runtime scratch path changed",
+        ));
+    }
+    Ok(leaf)
 }
 
 #[derive(PartialEq, serde::Deserialize, serde::Serialize)]

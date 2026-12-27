@@ -299,8 +299,13 @@ pub(crate) mod scratch {
                 return Err(changed());
             }
             if let Some(row) = self.active_scratch(&owner)? {
-                return if Path::new(&row.artifact.path) == path && row.artifact.identity == identity
-                {
+                // Stored rows keep the spelling of the daemon that wrote
+                // them; compare through the spelling-insensitive key.
+                let same_path = path.to_str().is_some_and(|current| {
+                    core::workspace_path_key(&row.artifact.path)
+                        == core::workspace_path_key(current)
+                });
+                return if same_path && row.artifact.identity == identity {
                     Ok(())
                 } else {
                     Err(changed())

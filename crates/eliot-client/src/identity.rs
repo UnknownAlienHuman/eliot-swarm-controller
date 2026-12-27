@@ -41,6 +41,24 @@ const OWNER_IDENTITY_ENV: [&str; 3] = [
 /// place so the comparison safely misses instead of escaping the root.
 pub fn normalize_identity_data_dir(path: &Path) -> PathBuf {
     use std::path::Component;
+    #[cfg(windows)]
+    let owned: Option<PathBuf> = path
+        .to_str()
+        .and_then(|text| text.strip_prefix("\\\\?\\"))
+        .map(|rest| {
+            match rest
+                .strip_prefix("UNC\\")
+                .or_else(|| rest.strip_prefix("unc\\"))
+            {
+                // The verbatim prefix names the same directory as the plain
+                // spelling: a supervisor-started daemon and an ordinary command
+                // compare as one identity.
+                Some(server) => PathBuf::from(format!("\\\\{server}")),
+                None => PathBuf::from(rest),
+            }
+        });
+    #[cfg(windows)]
+    let path = owned.as_ref().map_or(path, PathBuf::as_path);
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
