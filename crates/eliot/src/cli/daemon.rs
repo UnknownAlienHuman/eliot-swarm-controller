@@ -59,6 +59,20 @@ pub(crate) async fn run_daemon(
             "--foreground is only valid when starting the daemon",
         ));
     }
+    #[cfg(windows)]
+    if matches!(
+        args.action,
+        Some(DaemonAction::Install { dry_run: false } | DaemonAction::Uninstall { dry_run: false })
+    ) {
+        // A packaged shell can see its own private HKCU writes, but Explorer cannot.
+        eliot_client::platform::windows::account_local_app_data()
+            .and_then(|path| eliot_client::data_dir::refuse_unverified_write(&path))
+            .map_err(|error| {
+                Failure::for_mutation(error.with_message(
+                    "Cannot verify that Explorer will see the logon change. Run this command from an ordinary terminal outside a packaged app.",
+                ))
+            })?;
+    }
     if args.action.is_none()
         && !eliot_client::client_is_owner(&data_dir).map_err(Failure::for_read)?
     {
@@ -192,6 +206,7 @@ pub(crate) async fn run_daemon(
                             ErrorCode::ProfileError | ErrorCode::Invalid | ErrorCode::Unsupported,
                         ) => RestartManager::CONFIGURATION,
                         (Some("daemon.startup.store_schema"), _) => RestartManager::STORE_SCHEMA,
+                        (_, ErrorCode::ProcessNestedJob) => RestartManager::NESTED_JOB,
                         _ => return Failure::for_read(error),
                     };
                     Failure {
@@ -477,7 +492,7 @@ fn print_offline_restart_failures(data_dir: &Path, json_output: bool) -> Result<
                     "id": failure.id,
                     "manager": failure.manager,
                     "occurred_at": failure.occurred_at,
-                    "reason": failure.manager.reason(),
+                    "reason": failure.reason(),
                     "recovery_action": failure.manager.recovery_action(),
                 })
             })
@@ -489,7 +504,7 @@ fn print_offline_restart_failures(data_dir: &Path, json_output: bool) -> Result<
     } else {
         outln!("Daemon: unavailable");
         for failure in failures {
-            outln!("{} ({})", failure.manager.reason(), failure.id);
+            outln!("{} ({})", failure.reason(), failure.id);
             outln!("{}", failure.manager.recovery_action());
         }
     }

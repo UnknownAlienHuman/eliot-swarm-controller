@@ -11,7 +11,7 @@ mod windows;
 #[cfg(any(windows, target_os = "linux"))]
 use eliot_daemon::{
     DataDir,
-    crash::RestartManager,
+    crash::{LaunchFailure, RestartManager},
     operator::{binary_sha256, lock_transition},
 };
 #[cfg(windows)]
@@ -178,7 +178,7 @@ pub(super) async fn run_scheduled_daemon(root: &Path) -> Result<u8, Failure> {
         }
         #[expect(
             clippy::disallowed_methods,
-            reason = "The scheduled action owns daemon starts."
+            reason = "The supervisor owns daemon starts."
         )]
         #[expect(
             clippy::disallowed_types,
@@ -217,10 +217,11 @@ pub(super) async fn run_scheduled_daemon(root: &Path) -> Result<u8, Failure> {
         drop(transition);
         #[cfg(windows)]
         drop(pin);
-        let code = match child {
-            Ok(mut child) => child.wait().await.ok().and_then(|status| status.code()),
-            Err(_) => None,
+        let status = match child {
+            Ok(mut child) => child.wait().await,
+            Err(error) => Err(error),
         };
+        let code = status.as_ref().ok().and_then(|s| s.code());
         if let Some(cause) = RestartManager::permanent(code) {
             let fact = cause.input(root);
             // A rollback can replace the failed selection before wait reports
@@ -235,7 +236,12 @@ pub(super) async fn run_scheduled_daemon(root: &Path) -> Result<u8, Failure> {
         } else if code == Some(RestartManager::RESTART.into()) {
             delay = Duration::ZERO;
         } else {
-            delay = RestartManager::next_delay(root, delay, started.elapsed());
+            let failure = match status {
+                Err(error) => error.raw_os_error().map(LaunchFailure::Os),
+                Ok(_) if cfg!(windows) => code.map(LaunchFailure::Exit),
+                Ok(_) => None,
+            };
+            delay = RestartManager::next_delay(root, delay, started.elapsed(), failure);
         }
         retry = Instant::now() + delay;
     }

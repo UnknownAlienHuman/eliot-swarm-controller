@@ -2115,8 +2115,14 @@ supervisor for that private directory. Run install again from the desired
 release to upgrade an older registration or move the supervisor. Keep the
 registered executable available even after a daemon update.
 
-On Windows the Task Scheduler trigger is **user logon**, not system boot.
-`daemon uninstall` removes the verified task even when the data directory is absent.
+On Windows, install writes one value per data directory under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It starts the supervisor
+immediately outside the caller's Job and at **user logon**, not system boot,
+with the console hidden. The [Windows Run command](https://learn.microsoft.com/windows/win32/setupapi/run-and-runonce-registry-keys)
+must fit in 260 characters. Both install and uninstall remove the matching
+legacy scheduled task. Uninstall removes only this directory's value, even
+if the directory is absent. A running daemon is not stopped; the supervisor
+exits after the daemon stops.
 
 On Linux, `daemon install` writes a per-user unit under
 `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user` and enables it for the user's
@@ -2135,14 +2141,13 @@ launches the supervisor detached if its lock is free. Crashes retry with a
 growing pause, reset after a stable run. A configuration or Store schema
 refusal waits for a changed input. Read `swarm status` for the reason and action.
 
-Both commands accept `--dry-run`. Install previews include the Task Scheduler
-XML or the complete systemd unit and systemctl commands. Uninstall previews
-identify the task or unit selected for removal. Dry-run performs no scheduler, systemd, or
-filesystem mutations. Installing, uninstalling and dry-run require an Owner
+Both commands accept `--dry-run`. Windows previews show the registry key,
+value name and exact command line; Linux previews show the unit and systemctl
+commands. Dry-run makes no changes. Installing, uninstalling and dry-run require an Owner
 CLI outside an Agent session. The daemon lock admits one instance per data
 directory. Windows demand-start detaches from the console and requests Job
-breakaway. When a caller in a Job gets access denied with breakaway, demand-start
-retries inside that Job. The daemon then shares the caller Job's lifetime.
+breakaway. A daemon inside a Job is refused. After repeated launch failures,
+`swarm status` and the recovered Owner notice include the OS error when available.
 Unix demand-start starts the daemon in a separate session with standard
 streams disconnected.
 

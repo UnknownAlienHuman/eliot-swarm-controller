@@ -24,10 +24,12 @@
 //! stderr pipe. Permanent startup failures retain their own incident identity.
 
 use crate::common::now_ms;
+pub use crate::platform::data_dir::{
+    LaunchFailure, RestartFailure, RestartManager, crash_dir, restart_failures,
+};
 use crate::platform::data_dir::{
     MAX_MARKERS_PER_CODE, restart_evidence_error, restart_failure_name,
 };
-pub use crate::platform::data_dir::{RestartFailure, RestartManager, crash_dir, restart_failures};
 use eliot_core::ErrorCode;
 use eliot_core::{
     SecretPolicy,
@@ -110,7 +112,7 @@ pub(crate) fn import_restart_failures(
     for record in restart_failures(data_root)? {
         let id = ulid::Ulid::from_string(&record.id).map_err(|_| restart_evidence_error())?;
         let wait = eliot_core::api::OwnerWait {
-            reason: policy.redact_text(record.manager.reason()),
+            reason: policy.redact_text(&record.reason()),
             next_step: policy
                 .redact_text("The daemon has restarted. Swarm will reconcile its retained work."),
             next_at_ms: None,

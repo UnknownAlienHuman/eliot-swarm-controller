@@ -208,7 +208,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                     }
                     eprintln!("Swarm supervisor could not start daemon: {error}");
                     restart_delay =
-                        RestartManager::next_delay(&root, restart_delay, Duration::ZERO);
+                        RestartManager::next_delay(&root, restart_delay, Duration::ZERO, None);
                     retry_at = tokio::time::Instant::now() + restart_delay;
                 }
             }
@@ -259,7 +259,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                                 retry_at = tokio::time::Instant::now();
                                 restart_delay = Duration::ZERO;
                             } else {
-                                restart_delay = RestartManager::next_delay(&root, restart_delay, started.elapsed());
+                                restart_delay = RestartManager::next_delay(&root, restart_delay, started.elapsed(), None);
                                 retry_at = tokio::time::Instant::now() + restart_delay;
                             }
                         }

@@ -421,12 +421,10 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "tokio-util",
  "tower-service",
  "ulid",
- "windows",
  "windows-sys 0.101.0",
 ]
 

@@ -14,7 +14,7 @@
 
 **Зависит от.** [store.md](store.md), [runtime.md](runtime.md), [task-controller.md](task-controller.md), [integrator.md](integrator.md).
 
-**Статус.** Runtime adoption and platform stop evidence are Stage 6 targets. Current boot recovery reads committed Task intents before dispatch and uses the retained custody proof and same-session resume path. The Windows daemon runs as a per-user scheduled task. [Measured status](../STATUS.md).
+**Статус.** Runtime adoption and platform stop evidence are Stage 6 targets. Current boot recovery reads committed Task intents before dispatch and uses the retained custody proof and same-session resume path. [Measured status](../STATUS.md).
 
 Донор: событийное пробуждение и платформенные операции — [карта переноса](../code-map.toml).
 
@@ -22,14 +22,16 @@
 
 | Участник | Что наблюдает | При отказе |
 | --- | --- | --- |
-| Scheduled action or container supervisor | Процесс демона | Растущая пауза после сбоя; подтверждённый постоянный отказ ждёт изменения входа |
+| User or container supervisor | Процесс демона | Растущая пауза после сбоя; подтверждённый постоянный отказ ждёт изменения входа |
 | Демон | Writer, контроллеры, API | Отказ writer закрывает dispatch и завершает демон; прочие акторы перезапускаются независимо |
 | Harness supervisor | Actor и Runtime каждого immutable ExecutionScope | Переподключение либо подтверждение смерти и resume |
 | Интегратор на репозиторий | Очередь и check runner | Сверка незавершённого шага; чужие репозитории продолжают |
 | Runtime вне дерева демона | Харнесс, его процессы и дедлайны | Контракт A: смерть runtime прерывает исполнение, работа остаётся в Task и Git |
 | Forge process | Короткий forge/Git вызов | Изолированная Git-конфигурация и явно выбранная auth; ответ или unknown по записанному шагу |
 
-On Windows, the Owner CLI uses local Task Scheduler COM for the current user's logon task. The task uses an interactive token with least privilege. A dry run never registers or deletes a task. Update and removal require an exact owned name, description and principal; the CLI reads back the registered properties or confirmed absence and does not retry an uncertain mutation.
+On Windows the Owner CLI registers one hidden supervisor per canonical data directory under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Install starts it immediately outside the caller's Job. At user logon (not boot) Windows starts it without the scheduler's Job, which denied breakaway on Windows 11 (27.12.2026, release 25594de9). An entry disabled in Startup Apps stays disabled. Windows ignores the Run value in Safe Mode.
+
+Install and uninstall retire the matching legacy task only after checking its identity and principal. The CLI confirms the Run value or its absence; dry-run displays the exact registration without mutation. Uninstall leaves a running daemon alone and its supervisor exits when that daemon stops.
 
 In the supported Linux image, the in-container supervisor starts the foreground daemon and detached Runtimes separately. A daemon-only replacement uses the shared readback in [runtime.md](runtime.md#граница-отказа). Docker's restart policy applies to the container as a whole. The native user unit retains systemd’s default group-wide teardown. [docker/Dockerfile:84](../../../docker/Dockerfile#L84), [docker/README.md:25](../../../docker/README.md#L25), [systemd.kill](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html#KillMode=).
 
@@ -37,9 +39,9 @@ In the supported Linux image, the in-container supervisor starts the foreground 
 
 Стартовые пределы: агент — не больше 3 падений за скользящие 10 минут. Это политика, не измеренный оптимум. Исчерпание лимита агента даёт Stop restart_limit, Hold cooldown и разбор, а не бесконечный локальный retry.
 
-Install starts `daemon run-scheduled-daemon` through Task Scheduler or the systemd user unit. Future starts are at user logon (not Windows boot) or the user default target. Neither service manager retries the daemon. The action holds `supervisor.lock`, waits out a different daemon holding `daemon.lock`, and checks for a new Owner stop before each launch. On demand, CLI and desktop start the installed supervisor detached if its lock is free, never the daemon directly. Runtime only reconnects.
+On Linux install enables and starts the systemd user unit for the user default target. On both platforms only `daemon run-scheduled-daemon` restarts the daemon. It holds `supervisor.lock`, waits out a different daemon holding `daemon.lock`, and checks for a new Owner stop before each launch. On demand, CLI and desktop start the installed supervisor detached if its lock is free, never the daemon directly. Runtime only reconnects.
 
-Restart or writer stall exits 75 for a live supervisor. Other crashes retry after a growing delay without a start budget. Three consecutive short runs or failed launches produce one notice, not a stop. A run lasting the startup window resets the delay.
+Restart or writer stall exits 75 for a live supervisor. Other crashes retry after a growing delay without a start budget. Three consecutive short runs or failed launches produce one notice, not a stop. On Windows the daemon exits 80 if it is inside a Job. The notice includes the OS launch error or exit code when available, never raw child output. A run lasting the startup window resets the delay.
 
 Configuration refusal (78) and incompatible Store schema (79) wait for a change to the relevant configuration, Store/WAL or release selection. Unverifiable image evidence waits for a new selection. `swarm status` reads the single pending reason and recovery action while offline; recovery imports it by identity as an Owner Envelope. Older exhaustion records remain readable. Verify on Stage per backlog 1a.3, including more than four crashes, an unchanged invalid config followed by correction, and an incompatible Store on a disposable root.
 
@@ -118,4 +120,4 @@ graph TD
 
 ## Приёмка
 
-Сценарии [1–3, 6–7, 12, 16, 22–24](scenarios.md): демон переживает отдельный отказ actor; рестарт не заменяет живые Attempt; поздний запуск не пишет в чужое место; независимый репозиторий продолжает при проблеме одного интегратора. Qualify scheduled-task restart and Runtime custody on Windows. In the supported Linux image qualify daemon-only replacement and recovery after container restart.
+Сценарии [1–3, 6–7, 12, 16, 22–24](scenarios.md): демон переживает отдельный отказ actor; рестарт не заменяет живые Attempt; поздний запуск не пишет в чужое место; независимый репозиторий продолжает при проблеме одного интегратора. Qualify logon startup, supervisor restart and Runtime custody on Windows. In the supported Linux image qualify daemon-only replacement and recovery after container restart.

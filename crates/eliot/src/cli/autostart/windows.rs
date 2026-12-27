@@ -1,211 +1,325 @@
+//! Current-user logon registration. The supervisor owns all daemon restarts.
+#![allow(unsafe_code, reason = "Win32 registry and invariant case mapping APIs")]
+
 use super::super::support::{Failure, print_value};
 use super::{canonical_data_dir, canonical_path, io_failure};
-use serde_json::Value;
+use eliot_client::platform::windows::{current_user_sid_string, windows_command_line};
+use eliot_client::startup::{STARTUP_RPC_TIMEOUT, pause_before_probe};
+use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use tokio::time::Instant;
+use windows_sys::Win32::{
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+    Globalization::{LCMAP_UPPERCASE, LCMapStringEx},
+    System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
+        RegSetKeyValueW,
+    },
+};
 
-mod scheduler;
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+// Windows limits Run and RunOnce command lines to 260 characters.
+const RUN_CHARS: usize = 260;
 
-pub(crate) async fn install(
-    data_dir: &Path,
+pub(crate) async fn install(root: &Path, json: bool, dry_run: bool) -> Result<u8, Failure> {
+    register(root, json, dry_run, true).await
+}
+
+pub(crate) async fn uninstall(root: &Path, json: bool, dry_run: bool) -> Result<u8, Failure> {
+    register(root, json, dry_run, false).await
+}
+
+async fn register(
+    root: &Path,
     json_output: bool,
     dry_run: bool,
+    install: bool,
 ) -> Result<u8, Failure> {
-    let (root, executable, arguments) = canonical_action(data_dir, !dry_run)?;
-    let result = scheduler::run(root, Some((executable, arguments)), dry_run).await?;
-    report_result(&result, json_output);
-    Ok(0)
-}
-
-pub(crate) async fn uninstall(
-    data_dir: &Path,
-    json_output: bool,
-    dry_run: bool,
-) -> Result<u8, Failure> {
-    let root = uninstall_data_root(data_dir)?;
-    let result = scheduler::run(root, None, dry_run).await?;
-    report_result(&result, json_output);
-    Ok(0)
-}
-
-fn uninstall_data_root(data_dir: &Path) -> Result<PathBuf, Failure> {
-    canonical_data_dir(data_dir, false, true, |error| {
-        Failure::new(
-            1,
-            format!(
-                "cannot validate the private data directory for autostart: {} ({})",
-                error.message, error.code
-            ),
-        )
-    })
-}
-
-fn canonical_action(
-    data_dir: &Path,
-    create_data_dir: bool,
-) -> Result<(PathBuf, PathBuf, String), Failure> {
-    let root = canonical_data_dir(data_dir, create_data_dir, true, data_dir_failure)?;
-    let current_executable =
-        std::env::current_exe().map_err(|error| io_failure("locate Swarm executable", error))?;
-    let executable = canonical_path(&current_executable, "Swarm executable")?;
-    if !executable.is_file() {
-        return Err(Failure::new(
-            1,
-            "the current Swarm executable is unavailable",
-        ));
-    }
-    let arguments = daemon_arguments(&executable, &root)?;
-    let console_host = conhost_executable()?;
-    Ok((root, console_host, arguments))
-}
-
-fn conhost_executable() -> Result<PathBuf, Failure> {
-    let system_root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .ok_or_else(|| Failure::new(1, "Windows system directory is unavailable"))?;
-    let executable = PathBuf::from(system_root)
-        .join("System32")
-        .join("conhost.exe");
-    let executable = canonical_path(&executable, "Windows console host")?;
-    if !executable.is_file() {
-        return Err(Failure::new(1, "Windows console host is unavailable"));
-    }
-    Ok(executable)
-}
-
-fn data_dir_failure(error: eliot_core::Error) -> Failure {
-    Failure::new(
-        1,
-        format!(
-            "cannot open the private data directory for autostart: {} ({})",
-            error.message, error.code
-        ),
+    let root = canonical_data_dir(root, install && !dry_run, true, Failure::for_read)?;
+    let sid = current_user_sid_string().map_err(Failure::for_read)?;
+    let hash = registration_hash(&root, &sid)?;
+    let name = format!("Eliot Swarm Daemon {hash}");
+    let system = PathBuf::from(
+        std::env::var_os("SystemRoot")
+            .ok_or_else(|| Failure::new(1, "Windows system directory is unavailable"))?,
     )
+    .join("System32");
+    let key = wide(RUN);
+    let value = wide(&name);
+    let previous = read_value(&key, &value)?;
+    let argv = [
+        "--data-dir".as_ref(),
+        root.as_os_str(),
+        "daemon".as_ref(),
+        "run-scheduled-daemon".as_ref(),
+    ];
+    let executable = std::env::current_exe().map_err(|e| io_failure("locate Swarm", e))?;
+    let command = if install {
+        let args = windows_command_line(&argv).map_err(Failure::for_read)?;
+        let args = String::from_utf16(&args[..args.len() - 1]).expect("validated Unicode paths");
+        let host = canonical_path(&system.join("conhost.exe"), "Windows console host")?;
+        let host = eliot_core::display_path(host.to_str().expect("validated path"));
+        let binary = canonical_path(&executable, "Swarm executable")?;
+        let line = format!(r#""{host}" --headless "{}" {args}"#, binary.display());
+        if line.encode_utf16().count() > RUN_CHARS {
+            return Err(Failure::new(
+                2,
+                "logon command exceeds the Windows Run limit of 260 characters",
+            ));
+        }
+        Some(line)
+    } else {
+        None
+    };
+
+    let state = if dry_run {
+        "dry_run"
+    } else {
+        let legacy = remove_legacy(&system, &name, &hash, &sid, install).await?;
+        if previous != command {
+            write_value(&key, &value, command.as_deref())?;
+            if read_value(&key, &value)? != command {
+                return Err(Failure::new(4, "cannot confirm the Windows Run value"));
+            }
+        }
+        if install {
+            super::select_installed_image(&root)?;
+            let data = eliot_daemon::DataDir::open_existing(&root).map_err(Failure::for_read)?;
+            // schtasks /End can return before the old supervisor releases its lock.
+            let deadline = Instant::now() + STARTUP_RPC_TIMEOUT;
+            let start = loop {
+                let free = data
+                    .try_supervisor_lock()
+                    .map_err(Failure::for_read)?
+                    .is_some();
+                if free || !legacy {
+                    break free;
+                }
+                if Instant::now() >= deadline {
+                    return Err(Failure::new(
+                        5,
+                        "supervisor lock still held after legacy task removal; retry install",
+                    ));
+                }
+                pause_before_probe(deadline).await;
+            };
+            if start {
+                // WMI creates the process outside the installer's Job, even
+                // when the Job does not permit a direct child to break away.
+                eliot_daemon::operator::start_detached_in_directory(
+                    &executable,
+                    executable.parent().expect("current executable"),
+                    &argv,
+                    true,
+                    None,
+                )
+                .await
+                .and_then(|process| process.require_outside_job())
+                .map_err(Failure::for_mutation)?;
+            }
+            match previous {
+                None => "installed",
+                _ if previous == command => "already_installed",
+                _ => "updated",
+            }
+        } else if previous.is_some() || legacy {
+            "removed"
+        } else {
+            "not_installed"
+        }
+    };
+    let operation = if install { "install" } else { "uninstall" };
+    let line = command.as_ref().or(previous.as_ref());
+    if json_output {
+        print_value(
+            &json!({
+                "state": state, "operation": operation, "scope": "current_user", "trigger": "logon",
+                "key": format!(r"HKCU\{RUN}"), "name": name, "value": line, "os_mutations": !dry_run,
+            }),
+            true,
+        );
+    } else {
+        outln!(r"{state}: {operation} HKCU\{RUN}\{name}");
+        if let Some(line) = line {
+            outln!("{line}");
+        }
+    }
+    Ok(0)
 }
 
 pub(super) fn validate_path(path: &Path, label: &str) -> Result<PathBuf, Failure> {
-    if !path.is_absolute() {
-        return Err(Failure::new(2, format!("{label} must be an absolute path")));
-    }
-    let text = path.to_str().ok_or_else(|| {
-        Failure::new(
-            2,
-            format!("{label} cannot be represented losslessly for Task Scheduler"),
-        )
-    })?;
-    if text.chars().any(char::is_control) {
+    if !path.is_absolute()
+        || !path
+            .to_str()
+            .is_some_and(|s| !s.contains(['%', '"']) && !s.contains(char::is_control))
+    {
         return Err(Failure::new(
             2,
-            format!("{label} contains unsupported control characters"),
-        ));
-    }
-    if text.contains('%') {
-        return Err(Failure::new(
-            2,
-            format!("{label} contains a percent sign that Task Scheduler could expand"),
+            format!("invalid {label} for Windows logon"),
         ));
     }
     Ok(path.to_path_buf())
 }
 
-fn daemon_arguments(executable: &Path, root: &Path) -> Result<String, Failure> {
-    let executable = executable.to_str().ok_or_else(|| {
-        Failure::new(
-            2,
-            "Swarm executable cannot be represented losslessly for Task Scheduler",
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn registry_error(status: u32) -> Failure {
+    io_failure(
+        "access Windows Run value",
+        std::io::Error::from_raw_os_error(status as i32),
+    )
+}
+
+fn read_value(key: &[u16], name: &[u16]) -> Result<Option<String>, Failure> {
+    let mut data = [0u16; RUN_CHARS + 1];
+    let mut bytes = size_of_val(&data) as u32;
+    // SAFETY: terminated names, writable buffer with its size in bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ | RRF_NOEXPAND,
+            null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut bytes,
         )
-    })?;
-    let root = root.to_str().ok_or_else(|| {
-        Failure::new(
-            2,
-            "data directory cannot be represented losslessly for Task Scheduler",
+    };
+    match status {
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        ERROR_SUCCESS => String::from_utf16(&data[..(bytes as usize / 2).saturating_sub(1)])
+            .map(Some)
+            .map_err(|_| Failure::new(1, "invalid Windows Run value")),
+        _ => Err(registry_error(status)),
+    }
+}
+
+fn write_value(key: &[u16], name: &[u16], command: Option<&str>) -> Result<(), Failure> {
+    // SAFETY: all UTF-16 buffers are terminated and live through the call.
+    let status = unsafe {
+        if let Some(command) = command {
+            let data = wide(command);
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                REG_SZ,
+                data.as_ptr().cast(),
+                size_of_val(data.as_slice()) as u32,
+            )
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr())
+        }
+    };
+    if status != ERROR_SUCCESS {
+        return Err(registry_error(status));
+    }
+    Ok(())
+}
+
+// Preserve the exact SID + invariant-uppercase canonical path of older releases.
+fn registration_hash(root: &Path, sid: &str) -> Result<String, Failure> {
+    let path = root
+        .to_str()
+        .expect("validated path")
+        .trim_end_matches(['\\', '/']);
+    let source: Vec<_> = format!("{sid}\n{path}").encode_utf16().collect();
+    let mut mapped = vec![0; source.len()];
+    // SAFETY: the invariant locale is the empty string, and the buffers are disjoint.
+    let size = unsafe {
+        LCMapStringEx(
+            windows_sys::w!(""),
+            LCMAP_UPPERCASE,
+            source.as_ptr(),
+            source.len() as i32,
+            mapped.as_mut_ptr(),
+            mapped.len() as i32,
+            null(),
+            null(),
+            0,
         )
-    })?;
-    let arguments = [
-        "--headless",
-        executable,
-        "--data-dir",
-        root,
-        "daemon",
-        "run-scheduled-daemon",
-    ]
-    .iter()
-    .map(|argument| quote_windows_argument(argument))
-    .collect::<Vec<_>>()
-    .join(" ");
-    if arguments.encode_utf16().count() >= 32_767 {
+    };
+    if size as usize != mapped.len() {
+        return Err(Failure::new(1, "cannot map Windows autostart identity"));
+    }
+    let key =
+        String::from_utf16(&mapped).map_err(|_| Failure::new(1, "invalid autostart identity"))?;
+    Ok(eliot_core::api::inference::sha256_hex(key.as_bytes()).to_ascii_uppercase())
+}
+
+async fn remove_legacy(
+    system: &Path,
+    name: &str,
+    hash: &str,
+    sid: &str,
+    install: bool,
+) -> Result<bool, Failure> {
+    let tool = system.join("schtasks.exe");
+    let run = async |args: &[&str]| {
+        let args: Vec<_> = args.iter().copied().map(std::ffi::OsString::from).collect();
+        let output = eliot_client::process::bounded_output(
+            &tool,
+            &args,
+            None,
+            eliot_client::MAX_RPC_FRAME_BYTES,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .map_err(Failure::for_mutation)?;
+        if !output.status.success() {
+            return Err(Failure::new(
+                1,
+                format!(
+                    "legacy task {} failed: {}",
+                    args[0].to_string_lossy(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).replace('\0', ""))
+    };
+    // A failed single-task query cannot distinguish absence from access denied.
+    let entry = format!(r#""\{name}""#);
+    let present = async || {
+        Ok::<_, Failure>(
+            run(&["/Query", "/FO", "CSV", "/NH"])
+                .await?
+                .lines()
+                .any(|row| row.starts_with(&entry)),
+        )
+    };
+    if !present().await? {
+        return Ok(false);
+    }
+    let xml = run(&["/Query", "/TN", name, "/XML"]).await?;
+    // A logon trigger can also have a UserId. Verify only the principal.
+    // The scheduler omits RunLevel for the default (least privilege).
+    let principal = xml
+        .split_once("<Principals>")
+        .and_then(|(_, rest)| rest.split_once("</Principals>"))
+        .map_or("", |(value, _)| value);
+    if !xml.contains(&format!(
+        "<Description>Eliot per-user daemon autostart v1:{hash}</Description>"
+    )) || !principal.contains(&format!("<UserId>{sid}</UserId>"))
+        || !principal.contains("<LogonType>InteractiveToken</LogonType>")
+        || (principal.contains("<RunLevel>")
+            && !principal.contains("<RunLevel>LeastPrivilege</RunLevel>"))
+    {
         return Err(Failure::new(
-            2,
-            "daemon arguments exceed the Windows process limit",
+            1,
+            "the legacy task identity or principal differs",
         ));
     }
-    Ok(arguments)
-}
-
-fn quote_windows_argument(argument: &str) -> String {
-    let mut output = String::from("\"");
-    let mut backslashes = 0usize;
-    for character in argument.chars() {
-        if character == '\\' {
-            backslashes += 1;
-            continue;
-        }
-        if character == '"' {
-            output.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
-            output.push('"');
-        } else {
-            output.extend(std::iter::repeat_n('\\', backslashes));
-            output.push(character);
-        }
-        backslashes = 0;
+    if install {
+        // Deleting a running registration alone leaves its supervisor holding the lock.
+        run(&["/End", "/TN", name]).await?;
     }
-    output.extend(std::iter::repeat_n('\\', backslashes * 2));
-    output.push('"');
-    output
-}
-
-fn report_result(result: &Value, json_output: bool) {
-    if json_output {
-        print_value(result, true);
-        return;
+    run(&["/Delete", "/TN", name, "/F"]).await?;
+    if present().await? {
+        return Err(Failure::new(4, "cannot confirm legacy task removal"));
     }
-    let state = result
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let task = result
-        .get("task")
-        .and_then(Value::as_str)
-        .unwrap_or("<unknown>");
-    match state {
-        "dry_run" => {
-            let operation = result
-                .get("operation")
-                .and_then(Value::as_str)
-                .unwrap_or("autostart");
-            let task = result
-                .get("task")
-                .and_then(Value::as_str)
-                .unwrap_or("<unknown>");
-            let would = result
-                .get("would")
-                .and_then(Value::as_str)
-                .unwrap_or("review the verified task");
-            outln!(
-                "dry run: would {operation} Task Scheduler task {task} ({would}); no OS mutations performed"
-            );
-            if let Some(xml) = result.get("task_xml").and_then(Value::as_str) {
-                outln!("{xml}");
-            }
-        }
-        "installed" => outln!("installed current-user logon task {task}"),
-        "already_installed" => {
-            outln!("daemon autostart already installed for the current user: {task}")
-        }
-        "updated" => outln!("updated verified daemon autostart task {task}"),
-        "removed" => outln!("removed verified daemon autostart task {task}"),
-        "not_installed" => {
-            outln!("no daemon autostart task is installed for this data directory")
-        }
-        _ => outln!("Windows Task Scheduler returned state {state} for {task}"),
-    }
+    Ok(true)
 }

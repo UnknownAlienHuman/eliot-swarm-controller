@@ -5756,18 +5756,15 @@ path = "crates/eliot/src/cli/autostart/windows.rs"
 fate = "keep"
 stage = 6
 target = "daemon.md"
-take = "Keep canonical action construction, Owner CLI presentation and the existing Windows scheduled daemon supervisor."
-why = "Keep interactive per-user startup and bounded restart policy; qualify restart and breakaway separately in Stage 6."
+take = "Per-user Run registration, Owner preview and removal of the matching legacy task."
+why = "The logon entry starts the sole supervisor without the scheduler's enclosing Job."
 src = "checked"
-edits = [{ stage = 12, what = "P5a: switch both commands to the local Task Scheduler COM adapter; remove PowerShell, interpreter lookup and helper wire parsing.", refs = ["crates/eliot/src/cli/autostart/windows.rs:17", "crates/eliot/src/cli/autostart/windows.rs:28", "crates/eliot/src/cli/autostart/windows.rs:136", "crates/eliot/src/cli/autostart/windows/scheduler.rs:45"], symbols = ["run_scheduled_daemon"] }]
 
 [[entry]]
 path = "crates/eliot/src/cli/autostart/windows/scheduler.rs"
-fate = "keep"
+fate = "delete"
 stage = 12
-target = "daemon.md"
-take = "P5a: one local Task Scheduler COM adapter for dry-run, owned install/update/readback and uninstall; keep canonical root/SID identity, interactive token and least-privilege principal."
-why = "The existing CLI owns registration and removal; no interpreter child process or alternate Task Scheduler owner is needed."
+why = "Replaced the COM registration path with a current-user logon entry."
 src = "checked"
 
 [[entry]]

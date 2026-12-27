@@ -455,7 +455,7 @@ impl DataDir {
             .expect("owner token is present when opened for daemon")
     }
 
-    /// Only the scheduled action holds this lock. The daemon lock still
+    /// Only the supervisor holds this lock. The daemon lock still
     /// exclusively authorizes opening the Store.
     pub fn try_supervisor_lock(&self) -> Result<Option<File>> {
         let path = self.path.join(eliot_client::data_dir::SUPERVISOR_LOCK);
@@ -1155,6 +1155,7 @@ impl RestartManager {
     pub const RESTART: u8 = 75;
     pub const CONFIGURATION: u8 = 78;
     pub const STORE_SCHEMA: u8 = 79;
+    pub const NESTED_JOB: u8 = 80;
 
     pub fn permanent(code: Option<i32>) -> Option<Self> {
         match u8::try_from(code?).ok()? {
@@ -1165,6 +1166,10 @@ impl RestartManager {
     }
 
     pub fn report_once(self, root: &Path) -> Result<()> {
+        self.report(root, None)
+    }
+
+    fn report(self, root: &Path, failure: Option<LaunchFailure>) -> Result<()> {
         validate_private_root(root)?;
         if restart_failures(root)?.iter().any(|f| f.manager == self) {
             return Ok(());
@@ -1179,6 +1184,7 @@ impl RestartManager {
             id: id.to_string(),
             manager: self,
             occurred_at: now_ms(),
+            failure,
         })
         .map_err(|_| restart_evidence_error())?;
         replace_private_file(&dir, &restart_failure_name(id), &bytes)
@@ -1198,7 +1204,12 @@ impl RestartManager {
         [source, sidecar, stamp(SUPERVISOR_IMAGE)]
     }
 
-    pub fn next_delay(root: &Path, delay: Duration, uptime: Duration) -> Duration {
+    pub fn next_delay(
+        root: &Path,
+        delay: Duration,
+        uptime: Duration,
+        failure: Option<LaunchFailure>,
+    ) -> Duration {
         let next = if uptime >= eliot_client::startup::STARTUP_WAIT {
             Duration::from_secs(1)
         } else {
@@ -1206,14 +1217,14 @@ impl RestartManager {
         };
         // One notice per streak, even if a later start imports the marker.
         if next == Duration::from_secs(3)
-            && let Err(error) = Self::CrashLoop.report_once(root)
+            && let Err(error) = Self::CrashLoop.report(root, failure)
         {
             eprintln!("Cannot record repeated daemon failures: {error}");
         }
         next
     }
 
-    pub fn reason(self) -> &'static str {
+    fn reason(self) -> &'static str {
         match self {
             Self::Configuration => "Daemon startup rejected the configuration.",
             Self::StoreSchema => "The daemon cannot open this Store schema.",
@@ -1246,9 +1257,7 @@ impl RestartManager {
             Self::Systemd => {
                 "Review the Swarm user unit in the journal, correct the failure, then reset its failed state and start it."
             }
-            Self::WindowsTaskScheduler => {
-                "Review the daemon log and the Swarm task in Task Scheduler, correct the failure, then run the task again."
-            }
+            Self::WindowsTaskScheduler => "Reinstall daemon autostart from the current release.",
             Self::ContainerSupervisor => {
                 "Review the container logs, correct the failure, then start the container."
             }
@@ -1256,14 +1265,41 @@ impl RestartManager {
     }
 }
 
-/// Evidence from an external manager. Only a stable identity, time and a
-/// fixed reason enter the crash record. Native logs and paths stay local.
+/// Only typed causes cross the supervisor boundary, never child output or paths.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchFailure {
+    Os(i32),
+    Exit(i32),
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestartFailure {
     pub id: String,
     pub manager: RestartManager,
     pub occurred_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<LaunchFailure>,
+}
+
+impl RestartFailure {
+    pub fn reason(&self) -> String {
+        let reason = self.manager.reason();
+        match self.failure {
+            Some(LaunchFailure::Os(code)) => {
+                format!("{reason} {}", std::io::Error::from_raw_os_error(code))
+            }
+            Some(LaunchFailure::Exit(code)) if code == i32::from(RestartManager::NESTED_JOB) => {
+                format!(
+                    "{reason} Exit code: {code}. {}",
+                    Error::windows_nested_job()
+                )
+            }
+            Some(LaunchFailure::Exit(code)) => format!("{reason} Exit code: {code}."),
+            None => reason.to_owned(),
+        }
+    }
 }
 
 pub(crate) fn restart_failure_name(id: ulid::Ulid) -> String {

@@ -29,7 +29,16 @@ use tokio::sync::oneshot;
 pub struct ObservedDetachedProcess {
     pub pid: u32,
     pub birth: u64,
-    _process: eliot_client::platform::windows::ProcessHandle,
+    process: eliot_client::platform::windows::ProcessHandle,
+}
+
+impl ObservedDetachedProcess {
+    pub fn require_outside_job(&self) -> Result<()> {
+        if super::process_in_job(&self.process, std::ptr::null_mut())? {
+            return Err(Error::windows_nested_job());
+        }
+        Ok(())
+    }
 }
 
 fn windows_launch_filetime() -> u64 {
@@ -78,7 +87,7 @@ fn observe_detached_process(
     Ok(ObservedDetachedProcess {
         pid,
         birth,
-        _process: process,
+        process,
     })
 }
 
