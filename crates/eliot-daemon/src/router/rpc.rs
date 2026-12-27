@@ -476,10 +476,12 @@ impl Router {
         mutation_id: Option<&str>,
         process: &OwnerProcess,
     ) -> Result<()> {
-        let mut store = if operation.handler == MethodHandler::TaskGateDecide {
-            self.inner.store.owner_admission().await?
-        } else {
-            self.inner.store.admission().await
+        let mut store = match operation.handler {
+            MethodHandler::TaskStop | MethodHandler::TaskCancel => {
+                self.inner.store.owner_control_admission().await
+            }
+            MethodHandler::TaskGateDecide => self.inner.store.owner_admission().await?,
+            _ => self.inner.store.admission().await,
         };
         self.commit_owner_submission_locked(&mut store, operation.name, mutation_id, process)
     }

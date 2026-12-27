@@ -10,9 +10,7 @@ use crate::{
 };
 use eliot_core::{
     Error, ErrorCode, Result, SecretPolicy,
-    api::{
-        OwnerInboxItemRef, TaskControlResponse, TaskMoveRequest, TaskResumeRequest, TaskStopRequest,
-    },
+    api::{TaskControlResponse, TaskMoveRequest, TaskResumeRequest, TaskStopRequest},
 };
 use eliot_plugin::sync::LockExt;
 use eliot_store::Change;
@@ -66,7 +64,6 @@ async fn wait_for_witness(job: JoinHandle<ControlWitness>) -> Result<ControlWitn
 
 pub(crate) struct TaskControlContext {
     pub(crate) caller: AdmissionCaller,
-    pub(crate) inbox_decision: Option<(OwnerInboxItemRef, String)>,
     pub(crate) data_root: PathBuf,
     pub(crate) secrets: Arc<Mutex<HashSet<String>>>,
     pub(crate) bus: Bus,
@@ -80,15 +77,6 @@ impl StoreAdmission<'_> {
     }
 }
 
-impl TaskControlContext {
-    fn check_decision(&self, store: &impl crate::rpc_latency::StoreChecks) -> Result<()> {
-        if let Some((item, action_id)) = &self.inbox_decision {
-            store.check_owner_decision(item, action_id, now_ms())?;
-        }
-        Ok(())
-    }
-}
-
 impl StoreLock {
     pub(crate) async fn commit_task_stop(
         self: &Arc<Self>,
@@ -99,13 +87,10 @@ impl StoreLock {
         let id =
             matches!(&context.caller, AdmissionCaller::Local(_)).then_some(request.id.as_str());
         let (change, boundary) = {
-            let (mut store, admission) = self.lock_task_control_admission().await;
-            context.check_decision(&store)?;
+            let (mut store, admission) = self.lock_task_control_admission(&context.caller).await;
             // Admit the pause behind earlier pending records. The dispatcher
             // must see the committed fact even if the journal append fails.
-            let change = measure_admission(|| {
-                store.stop_task(&context.caller, &request, &policy, now_ms())
-            })?;
+            let change = measure_admission(|| store.stop_task(&context.caller, &request, &policy))?;
             self.task_control_journal.stop_committed.send_replace(());
             drop(admission);
 
@@ -190,7 +175,7 @@ impl StoreLock {
                 {
                     through
                 } else {
-                    context.check_decision(&store)?;
+                    crate::rpc_latency::command_submissions::check_binding(&store)?;
                     let change = measure_admission(|| operation(&mut store))?;
                     break (change, store.into_task_control_boundary(id));
                 }
@@ -211,16 +196,18 @@ impl StoreLock {
         Ok(change.value)
     }
 
-    async fn lock_task_control_admission(&self) -> (StoreAdmission<'_>, MutexGuard<'_, ()>) {
-        let store = self.admission().await;
-        if let Ok(admission) = self.task_control_journal.admission.try_lock() {
-            return (store, admission);
-        }
-        // A preflush owns admission and may need the writer to settle its
-        // predecessors. Wait outside Store, then keep our place at admission.
-        drop(store);
+    pub(crate) async fn lock_task_control_admission(
+        &self,
+        caller: &AdmissionCaller,
+    ) -> (StoreAdmission<'_>, MutexGuard<'_, ()>) {
+        // A predecessor may still need the writer for its journal ACK.
+        // Take our place at the journal before competing for the writer.
         let admission = self.task_control_journal.admission.lock().await;
-        (self.admission().await, admission)
+        let store = match caller {
+            AdmissionCaller::Local(name) if name == "owner" => self.owner_control_admission().await,
+            _ => self.admission().await,
+        };
+        (store, admission)
     }
 
     pub(crate) async fn lock_after_task_controls<'a>(

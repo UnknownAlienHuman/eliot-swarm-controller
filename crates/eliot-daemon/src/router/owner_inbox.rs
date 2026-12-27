@@ -9,8 +9,8 @@ use eliot_core::{
     Error, Result,
     api::{
         LIVENESS_MAIL_THREAD_PREFIX, MailMode, MailSendRequest, OwnerDecideRequest,
-        OwnerDecideResponse, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxRequest,
-        OwnerInboxResponse, SWARM_MAIL_SENDER, discovery::decode_params,
+        OwnerDecideResponse, OwnerInboxKind, OwnerInboxRequest, OwnerInboxResponse,
+        SWARM_MAIL_SENDER, discovery::decode_params,
     },
 };
 use eliot_plugin::sync::LockExt;
@@ -371,10 +371,4 @@ impl Router {
         self.mail_send_finish(&request, change).await?;
         Ok(())
     }
-}
-
-pub(super) fn active_decision_scope() -> Option<(OwnerInboxItemRef, String)> {
-    OWNER_DECISION
-        .try_with(|binding| (binding.item.clone(), binding.action_id.clone()))
-        .ok()
 }

@@ -726,11 +726,14 @@ mod writer {
         // Only these statements may act for a delegated principal. The caller
         // supplies a binding and data, never code to run with Owner authority.
         macro_rules! delegated {
-        ($($name:ident(principal: &str, $($arg:ident: $ty:ty),*) -> $result:ty;)*) => {
+        ($($name:ident(principal: &str, $($arg:ident: $ty:ty),* $(; $now:ident)?) -> $result:ty;)*) => {
             impl super::StoreAdmission<'_> {
                 $(
                     pub(crate) fn $name(&mut self, caller: &super::AdmissionCaller, $($arg: $ty,)*) -> $result {
-                        self.authorized(caller, |store, principal| store.$name(principal, $($arg,)*))
+                        self.authorized(caller, |store, principal| {
+                            $(let $now = crate::common::now_ms();)?
+                            store.$name(principal, $($arg,)* $($now)?)
+                        })
                     }
                 )*
             }
@@ -739,13 +742,13 @@ mod writer {
         delegated! {
             admit_task_interrupt(principal: &str, request: &TaskInterruptRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskTurnAdmission>>;
             admit_task_steer(principal: &str, request: &TaskSteerRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskTurnAdmission>>;
-            cancel_task(principal: &str, request: &TaskCancelRequest, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
+            cancel_task(principal: &str, request: &TaskCancelRequest, policy: &eliot_core::SecretPolicy; now) -> Result<Change<TaskMutationResponse>>;
             decide_task_gate(principal: &str, request: &TaskGateDecisionRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             edit_task(principal: &str, request: &TaskEditRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             mail_send(principal: &str, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
             resume_task(principal: &str, request: &TaskResumeRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskControlResponse>>;
             move_task(principal: &str, request: &TaskMoveRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskControlResponse>>;
-            stop_task(principal: &str, request: &TaskStopRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskControlResponse>>;
+            stop_task(principal: &str, request: &TaskStopRequest, secrets: &eliot_core::SecretPolicy; now) -> Result<Change<TaskControlResponse>>;
         }
 
         pub(crate) enum ManagerStart {
@@ -1363,7 +1366,13 @@ mod writer {
         managers: Option<ManagerPolicy>,
         // Ordinary admissions share this fence. Only shutdown changes mode.
         _mode: Option<tokio::sync::RwLockReadGuard<'a, ()>>,
-        immediate: bool,
+        wait: WriterWait,
+    }
+
+    enum WriterWait {
+        Immediate,
+        Ordinary,
+        OwnerControl,
     }
 
     impl StoreAdmission<'_> {
@@ -1410,15 +1419,20 @@ mod writer {
                     raw
                 }
                 Err(_) => {
-                    // A prepared write may have won the race since async admission.
-                    // Never park a runtime worker behind its own executor.
+                    // Only a ready Owner control queues on the FIFO mutex. Its
+                    // handoff excludes every ordinary try_lock, including from
+                    // statements prepared before the control arrived.
                     let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
-                    match (self.immediate, tokio::runtime::Handle::try_current()) {
+                    let immediate = matches!(self.wait, WriterWait::Immediate);
+                    match (immediate, tokio::runtime::Handle::try_current()) {
                         (false, Ok(handle))
                             if handle.runtime_flavor()
                                 == tokio::runtime::RuntimeFlavor::MultiThread =>
                         {
-                            tokio::task::block_in_place(|| store.writer.blocking_lock())
+                            tokio::task::block_in_place(|| match self.wait {
+                                WriterWait::OwnerControl => store.writer.blocking_lock(),
+                                _ => handle.block_on(store.available()),
+                            })
                         }
                         (false, Err(_)) => store.writer.blocking_lock(),
                         _ => {
@@ -1440,6 +1454,10 @@ mod writer {
             // Release the pinned WAL reader before queueing for the mutation.
             self.snapshot.take();
             let mut lease = self.statement_for(std::any::type_name_of_val(&apply))?;
+            // An Inbox choice must still be current after the writer wait.
+            if matches!(self.wait, WriterWait::OwnerControl) {
+                command_submissions::check_binding(lease.current())?;
+            }
             // The policy is fixed before admission and cleared on release.
             lease
                 .writer()
@@ -1703,6 +1721,15 @@ mod writer {
         }
 
         #[track_caller]
+        pub(crate) fn owner_control_admission(&self) -> impl Future<Output = StoreAdmission<'_>> {
+            let site = Location::caller();
+            async move {
+                let mode = self.mode_fence.read().await;
+                self.preparation(site, Some(mode), WriterWait::OwnerControl)
+            }
+        }
+
+        #[track_caller]
         pub(crate) fn control_ack(&self) -> impl Future<Output = StoreAdmission<'_>> {
             self.prepare_admission(Location::caller(), None, true)
         }
@@ -1725,14 +1752,14 @@ mod writer {
                 None => None,
             };
             self.wait_for_release().await;
-            self.preparation(site, Some(mode), false)
+            self.preparation(site, Some(mode), WriterWait::Ordinary)
         }
 
         fn preparation<'a>(
             &'a self,
             site: &'static Location<'static>,
             mode: Option<tokio::sync::RwLockReadGuard<'a, ()>>,
-            immediate: bool,
+            wait: WriterWait,
         ) -> StoreAdmission<'a> {
             StoreAdmission {
                 store: self,
@@ -1741,7 +1768,7 @@ mod writer {
                 remote: None,
                 managers: None,
                 _mode: mode,
-                immediate,
+                wait,
             }
         }
 
@@ -1754,7 +1781,7 @@ mod writer {
                 sample.last_acquire = Duration::ZERO;
                 timing.set(sample);
             });
-            Ok(self.preparation(Location::caller(), Some(mode), true))
+            Ok(self.preparation(Location::caller(), Some(mode), WriterWait::Immediate))
         }
 
         /// Only the FIFO fast-path selection is nonblocking. The probe drops
@@ -1763,7 +1790,7 @@ mod writer {
         #[track_caller]
         pub(super) fn try_command_admission(&self) -> Result<StoreAdmission<'_>, TryLockError> {
             let mut admission = self.try_admission()?;
-            admission.immediate = false;
+            admission.wait = WriterWait::Ordinary;
             Ok(admission)
         }
 
@@ -1776,7 +1803,7 @@ mod writer {
             async move {
                 let mode = self.mode_fence.write().await;
                 self.wait_for_release().await;
-                (self.preparation(site, None, false), mode)
+                (self.preparation(site, None, WriterWait::Ordinary), mode)
             }
         }
 

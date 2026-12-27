@@ -866,13 +866,12 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let caller = principal.task_caller();
         let (change, boundary) = {
-            let admission = self.inner.store.task_control_journal.admission.lock().await;
-            let mut store = self.inner.store.admission().await;
-            super::check_binding(&store)?;
+            let (mut store, admission) =
+                self.inner.store.lock_task_control_admission(&caller).await;
             // Owner cancellation must still reach Store when an earlier journal
             // record is pending. Store sequences the new obligation after it.
             let change = crate::rpc_latency::measure_admission(|| {
-                store.cancel_task(&caller, &request, &policy, now_ms())
+                store.cancel_task(&caller, &request, &policy)
             })?;
             drop(admission);
             let boundary = store.into_task_control_boundary(None);
@@ -933,7 +932,6 @@ impl Router {
     fn task_control_context(&self, principal: &Principal) -> TaskControlContext {
         TaskControlContext {
             caller: principal.task_caller(),
-            inbox_decision: super::owner_inbox::active_decision_scope(),
             data_root: self.inner.data_root.clone(),
             secrets: Arc::clone(&self.inner.secrets),
             bus: self.inner.bus.clone(),
