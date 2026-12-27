@@ -226,7 +226,11 @@ impl Router {
                     Ok((candidate, prose))
                 })
                 .await?;
-            if !self.member_in_scope(git, &candidate, &rebuilt).await? {
+            if self
+                .member_scope_finding(git, &candidate, &rebuilt)
+                .await?
+                .is_some()
+            {
                 break;
             }
             let (commit, message_bytes) = git
@@ -255,12 +259,12 @@ impl Router {
         Ok(members)
     }
 
-    pub(super) async fn member_in_scope(
+    pub(super) async fn member_scope_finding(
         &self,
         git: &PublicationGit,
         candidate: &TaskPublicationCandidate,
         rebuilt: &IntegrationRebuildInput,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         let task = candidate.author.task.clone();
         let (definition, frozen_check_inputs) = self
             .read_snapshot(move |store| {
@@ -283,8 +287,7 @@ impl Router {
             &definition.scope,
             project.policy.as_ref(),
             frozen_check_inputs.as_deref(),
-        )
-        .is_none())
+        ))
     }
 
     pub(super) async fn drive_merge_test(
@@ -373,12 +376,11 @@ impl Router {
                     return Ok(PublicationProgress::Idle);
                 }
             };
-            if !self
-                .member_in_scope(&git, &step.candidate, &rebuild)
+            if let Some(finding) = self
+                .member_scope_finding(&git, &step.candidate, &rebuild)
                 .await?
             {
-                self.finish_publication(step, IntegrationOutcome::Rejected, Some(&base), true)
-                    .await?;
+                self.reject_scope(step, Some(&base), &finding).await?;
                 return Ok(PublicationProgress::Idle);
             }
             rebuild
@@ -525,6 +527,13 @@ impl Router {
                             )
                             .await?
                         else {
+                            // Admission may have found an already rejected
+                            // input. Settle it without waiting for a process wake.
+                            let next = self.inner.store.read(|s| s.integration_check_work(step))?;
+                            if matches!(next, TaskCheckStep::Rejected(_)) {
+                                work = next;
+                                continue;
+                            }
                             return Ok(PublicationProgress::Idle);
                         };
                         (&*run, outcome)

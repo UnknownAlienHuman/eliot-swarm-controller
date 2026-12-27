@@ -184,10 +184,10 @@ impl Router {
         if let Some(work) = self
             .inner
             .store
-            .read(|store| store.task_integration_rework(scope))?
+            .read(|store| store.executor_rework(scope))?
         {
             prompt.push_str("\n\n");
-            prompt.push_str(&work.instructions());
+            prompt.push_str(&self.secret_policy_snapshot().redact_text(&work));
         }
         if prompt.len() > MAX_PROMPT_BYTES || self.secret_policy_snapshot().contains_text(&prompt) {
             return self

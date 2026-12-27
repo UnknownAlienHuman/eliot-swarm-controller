@@ -578,7 +578,7 @@ impl Store {
                 params![id,task,source.rev,source.r#gen,transport.common_dir,
                     encode_json(candidate)?,encode_json(&transport)?,main,now],
             ));
-            settlement::reject_for_rework_tx(tx, &started.state, &id, Some(main), detail, now)
+            settlement::reject_for_rework_tx(tx, &started.state, &id, source, detail, now)
         })
     }
 
@@ -765,13 +765,14 @@ impl Store {
         id: &str,
         run: &TaskCheckRun,
         environment_digest: &str,
-        receipt: &TaskCheckReceipt,
+        diagnostic_digest: &str,
+        receipt: &mut TaskCheckReceipt,
         now: i64,
     ) -> Result<Option<String>> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
-            require_rebuild(&step)?;
+            let rebuild = require_rebuild(&step)?;
             if integration_control_pending(tx, &step.candidate.author.task)? {
                 return Ok(None);
             }
@@ -780,7 +781,12 @@ impl Store {
             if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && !current.running) {
                 return Ok(None);
             }
-            begin_frozen_check_tx(tx, run, environment_digest, receipt, now)
+            let scope = rebuild_scope(&step);
+            let subject = rebuild_check_subject(&scope, rebuild, step.candidate.workflow_rev);
+            receipt.failure_series = crate::check_runs::check_failure_series_on(
+                tx, run, &scope, &subject, diagnostic_digest,
+            )?;
+            begin_frozen_check_tx(tx, run, &step.rebuild_checks, environment_digest, receipt, now)
         })
     }
 

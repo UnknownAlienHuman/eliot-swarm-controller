@@ -1327,29 +1327,21 @@ impl Router {
         };
         if step.candidate.train_members().next().is_some() {
             for (candidate, rebuilt) in step.candidate.train_members() {
-                if !self.member_in_scope(&git, candidate, rebuilt).await? {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "Train member exceeds its current write scope",
-                    )
-                    .with_where("publication.admission.scope"));
+                if let Some(finding) = self.member_scope_finding(&git, candidate, rebuilt).await? {
+                    return Err(Error::new(ErrorCode::NotAllowed, finding)
+                        .with_where("publication.admission.scope"));
                 }
             }
         } else {
             let paths = git.changed_paths(&step.candidate.base, new_oid).await?;
-            if super::task_scope::task_result_finding(
+            if let Some(finding) = super::task_scope::task_result_finding(
                 &paths,
                 &definition.scope,
                 project.policy.as_ref(),
                 frozen_check_inputs.as_deref(),
-            )
-            .is_some()
-            {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "Publication exceeds the current write scope",
-                )
-                .with_where("publication.admission.scope"));
+            ) {
+                return Err(Error::new(ErrorCode::NotAllowed, finding)
+                    .with_where("publication.admission.scope"));
             }
         }
         git.qualify_hardened(step.phase, self.secret_policy_snapshot())
@@ -1456,9 +1448,7 @@ impl Router {
             return Ok(());
         }
         if location == Some("publication.admission.scope") && !step.origin_wait_expired {
-            return self
-                .finish_publication(step, IntegrationOutcome::Rejected, None, true)
-                .await;
+            return self.reject_scope(step, None, &error.message).await;
         }
         let error = self.publication_error(&step.id, error);
         let Some(reason) = publication_wait_reason(&error) else {
@@ -1540,6 +1530,29 @@ impl Router {
         };
         self.finish_publication(step, outcome, observed.as_deref(), gone)
             .await
+    }
+
+    async fn reject_scope(
+        &self,
+        step: &TaskIntegrationStep,
+        observed: Option<&str>,
+        finding: &str,
+    ) -> Result<()> {
+        let safe = self.secret_policy_snapshot().redact_text(finding);
+        let detail = eliot_core::fence_untrusted_text(&safe);
+        let events = self
+            .inner
+            .store
+            .settle_task_integration(
+                &step.id,
+                IntegrationOutcome::Rejected,
+                observed,
+                Some(&detail),
+            )
+            .await?;
+        self.publish_locked(&events);
+        self.cleanup_publication_view(&step.id);
+        Ok(())
     }
 
     async fn finish_publication(

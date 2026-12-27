@@ -115,7 +115,7 @@ impl Router {
             input.base,
         )?;
         let now = now_ms();
-        let receipt = TaskCheckReceipt {
+        let mut receipt = TaskCheckReceipt {
             job_id,
             boot_id: boot_id()?,
             deadline_at: i64::MAX,
@@ -148,7 +148,8 @@ impl Router {
                         step,
                         run,
                         &environment_digest,
-                        &receipt,
+                        &diagnostic_digest,
+                        &mut receipt,
                         now,
                     )?
                     else {

@@ -83,30 +83,6 @@ pub(super) fn launch_failure_on(conn: &Connection, task: &str) -> Result<Option<
         .and_then(|retry| retry.failed_profile))
 }
 
-impl Store {
-    pub fn previous_executor_failure(&self, scope: &CommandScope) -> Result<Option<String>> {
-        self.ensure_committed_reads()?;
-        if let Some((route, detail)) = launch_failure_on(&self.connection, &scope.task)? {
-            return Ok(Some(format!(
-                "Previous executor launch failed on route {route}. {detail}"
-            )));
-        }
-        // A result without a resumable session returns to Ready. The next
-        // executor gets the same evidence as a parked continuation.
-        Ok(db!(self
-            .connection
-            .query_row(
-                "SELECT CASE WHEN status='failed' AND exit_code IS NULL
-                    AND json_extract(local_receipt,'$.completed.Rejected')=findings THEN findings END
-                 FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3-1
-                   AND status IN ('passed','failed','error') ORDER BY finished_at DESC LIMIT 1",
-                params![scope.task, scope.rev, scope.r#gen],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()).flatten())
-    }
-}
-
 pub struct TaskInfraProbe {
     pub scope: CommandScope,
     pub registration: Option<ProjectRegistrationView>,
