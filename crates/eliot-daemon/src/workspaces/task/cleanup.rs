@@ -119,18 +119,26 @@ impl WorkspaceManager {
             return Err(identity_changed());
         }
         if !task_workspace_path_matches(
-                &self.inner.data_root,
-                &workspace.scope,
-                workspace.attempt.role,
-                &input.worktree_path,
-                bound,
-            )
-        {
+            &self.inner.data_root,
+            &workspace.scope,
+            workspace.attempt.role,
+            &input.worktree_path,
+            bound,
+        ) {
             let root = super::super::task_cleanup_root_key(&self.inner.data_root);
-            if !step.reconciling && eliot_core::task_checkout_outside_root(&root, &input.worktree_path) {
-                let change = self.inner.store.park_task_cleanup_outside_root(
-                    &step.id, &workspace.scope, &root, &input.worktree_path,
-                ).await?;
+            if !step.reconciling()
+                && eliot_core::task_checkout_outside_root(&root, &input.worktree_path)
+            {
+                let change = self
+                    .inner
+                    .store
+                    .park_task_cleanup_outside_root(
+                        &step.id,
+                        &workspace.scope,
+                        &root,
+                        &input.worktree_path,
+                    )
+                    .await?;
                 if change.value {
                     events.extend(change.events);
                     return Ok(None);
@@ -144,7 +152,24 @@ impl WorkspaceManager {
         preparation.phase = WorkspacePhase::Removing;
         let mut git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
         let deadline = Instant::now() + GIT_TIME;
-        let refs = git.refs(deadline).await?;
+        let refs = match git.refs(deadline).await {
+            Err(error)
+                if error.code == ErrorCode::PlatformIo
+                    && step.can_wait_for_repository()
+                    && matches!(
+                        frozen_worktree_repository_absent(&git.preparation),
+                        Ok(true)
+                    ) =>
+            {
+                let parked = self.inner.store.park_missing_task_repository(step).await?;
+                if !parked.value {
+                    return Err(error);
+                }
+                events.extend(parked.events);
+                return Ok(None);
+            }
+            result => result?,
+        };
         // A reviewer can check out the candidate detached. Archive both tips
         // atomically, keeping the launch branch as the journal's original OID.
         if workspace.attempt.role == eliot_core::AttemptRole::Reviewer
@@ -166,7 +191,7 @@ impl WorkspaceManager {
                 git.workspace.pin_detached_cleanup(head);
             }
         }
-        if step.reconciling {
+        if step.reconciling() {
             return git.reconcile(self, step).await.map(Some);
         }
 

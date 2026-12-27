@@ -24,25 +24,52 @@ impl Store {
     pub const TASK_RECHECK_MS: i64 = 2_000;
 
     pub fn prepare_task_dispatch_wait(
+        &self,
         task: &str,
         rows: &[(&str, &str, Option<&str>)],
-    ) -> Option<core::api::OwnerWait> {
-        (!rows.is_empty()).then(|| core::api::OwnerWait {
+    ) -> Result<Option<core::api::OwnerWait>> {
+        self.ensure_committed_reads()?;
+        let mut pending = Vec::new();
+        for &(kind, id, failure) in rows {
+            // An exact operation can already own an actionable custody or
+            // cleanup wait. Do not advertise an additional dispatch failure.
+            if kind == "runtime" && failure.is_none() && db!(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i JOIN tasks t
+                    ON t.id=i.task_id AND t.gen=i.gen AND t.current_attempt_id=i.attempt_id
+                 WHERE i.op_id=?1 AND i.task_id=?2 AND t.status='cancelled'
+                   AND ((i.kind='start' AND i.state='applied') OR (i.kind='stop' AND i.state='unknown'))
+                   AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.wait.owner_wait') IS 1 END
+                   AND json_extract(t.counters,'$.waits.task-custody:' ||
+                       i.attempt_id || '.value.reason')='task_custody_unproven')",
+                params![id,task], |r| r.get::<_,bool>(0)
+            )) {
+                continue;
+            }
+            if kind == "cleanup" && failure.is_none() && db!(self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+                 WHERE s.id=?1 AND t.id=?2 AND s.kind='cleanup' AND s.state IN ('planned','unknown')
+                   AND s.outcome='worktree_frozen_repository_absent'
+                   AND json_extract(t.counters,'$.waits.task-cleanup:' ||
+                       json_extract(s.input,'$.scope.attempt_id') || '.value.reason')='task_cleanup_worktree_frozen_repository_absent')",
+                params![id,task], |r| r.get::<_,bool>(0)
+            )) {
+                continue;
+            }
+            pending.push(match failure {
+                Some(detail) => format!("kind={kind} op_id={id} ({detail})"),
+                None => format!("kind={kind} op_id={id}"),
+            });
+        }
+        Ok((!pending.is_empty()).then(|| core::api::OwnerWait {
             reason: format!(
                 "Task {task} dispatched without effect: {}",
-                rows.iter()
-                    .map(|(kind, id, failure)| match failure {
-                        Some(detail) => format!("kind={kind} op_id={id} ({detail})"),
-                        None => format!("kind={kind} op_id={id}"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                pending.join(", ")
             ),
             next_step: "Swarm will recheck these operations on the next Store event for this Task."
                 .to_owned(),
             next_at_ms: None,
             owner_action: None,
-        })
+        }))
     }
 
     pub fn sync_task_dispatch_wait(
@@ -65,16 +92,19 @@ impl Store {
         rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
     }
 
-    // Recover a missed keyed wake after broadcast lag. A configuration
-    // rebuild or a Store event for another Task cannot release a dispatch.
+    // Match task_event_key after broadcast lag. A post-exit turn receipt
+    // need not have a companion Task event in its transaction.
     pub fn task_dispatch_wake_after(&self, task: &str, after: i64) -> Result<Option<i64>> {
         self.ensure_committed_reads()?;
         self.connection
             .query_row(
                 "SELECT MAX(seq) FROM events WHERE seq>?1
-             AND (kind GLOB 'task.*' OR kind GLOB 'attempt.*' OR kind GLOB 'custody.*')
-             AND COALESCE(json_extract(data,'$.task_id'),json_extract(data,'$.scope.task'),
-                          json_extract(data,'$.start.task'))=?2",
+             AND CASE
+                  WHEN kind='turn.completed' AND agent IS NULL THEN json_extract(data,'$.scope.task')
+                  WHEN kind GLOB 'task.*' OR kind GLOB 'attempt.*' OR kind GLOB 'custody.*'
+                  THEN COALESCE(json_extract(data,'$.task_id'),json_extract(data,'$.scope.task'),
+                                json_extract(data,'$.start.task'))
+             END=?2",
                 params![after, task],
                 |row| row.get(0),
             )

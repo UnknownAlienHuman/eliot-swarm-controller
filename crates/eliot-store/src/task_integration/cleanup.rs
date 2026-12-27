@@ -18,7 +18,7 @@ pub enum TaskCleanupEffect {
     RemoveBranch,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct CleanupAdmission {
     effect: TaskCleanupEffect,
     workflow_rev: Option<i64>,
@@ -34,13 +34,13 @@ struct CleanupAdmission {
     outside_root: Option<OutsideCleanupRoot>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct OutsideCleanupRoot {
     root: String,
     path: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct CleanupGate {
     view: TaskGateView,
     writer_basis: String,
@@ -52,6 +52,7 @@ struct CleanupInput {
     scope: CommandScope,
 }
 
+#[derive(PartialEq)]
 pub struct TaskCleanupStep {
     pub id: String,
     pub workspace: TaskWorkspaceCustody,
@@ -60,15 +61,47 @@ pub struct TaskCleanupStep {
     pub archive_tip: Option<String>,
     pub tip: Option<String>,
     pub effect: TaskCleanupEffect,
-    pub reconciling: bool,
+    state: String,
     pub sender_boot: Option<String>,
     pub sender_armed: bool,
+    sender_started: bool,
     pub sender_process: Option<ProcessIdentity>,
     task_rev: i64,
     admission: CleanupAdmission,
 }
 
 impl TaskCleanupStep {
+    pub fn reconciling(&self) -> bool {
+        self.state != "planned"
+    }
+
+    fn ordinary_quiescent(&self) -> bool {
+        !self.sender_armed
+            && self.sender_process.is_none()
+            && self.quiescent
+            && self.admission.restart_clean_release.is_none()
+            && self.admission.gate.is_none()
+    }
+
+    /// An unknown removal still owes readback. Only its poll can wait;
+    /// sender_started records past dispatch, not a live sender.
+    pub fn can_wait_for_repository(&self) -> bool {
+        self.ordinary_quiescent()
+            && match self.state.as_str() {
+                "planned" => self.sender_boot.is_none(),
+                "unknown" => {
+                    self.effect == TaskCleanupEffect::RemoveWorktree
+                        && self
+                            .sender_boot
+                            .as_ref()
+                            .is_some_and(|boot| !boot.is_empty())
+                        && self.tip.as_deref().is_some_and(is_git_oid)
+                        && self.tip == self.archive_tip
+                }
+                _ => false,
+            }
+    }
+
     /// The Stop WIP is a child of the checked-out tip. A later removal
     /// snapshot never changes either side of this original archive binding.
     pub fn branch_tip<'a>(&'a self, archive_tip: &'a str) -> &'a str {
@@ -81,7 +114,7 @@ impl TaskCleanupStep {
 
     pub fn can_capture_removal_wip(&self) -> bool {
         self.effect == TaskCleanupEffect::RemoveWorktree
-            && !self.reconciling
+            && !self.reconciling()
             && self.admission.gate.is_none()
             && self.admission.restart_clean_release.is_none()
             && self.removal_wip().is_none()
@@ -93,6 +126,8 @@ impl TaskCleanupStep {
 }
 
 impl Store {
+    /// The dispatch key stays the step ID. A planned step can advance to
+    /// another effect or freeze a removal WIP without changing its state.
     pub fn due_task_cleanup(
         &self,
         task: &str,
@@ -102,7 +137,7 @@ impl Store {
     ) -> Result<Option<(CommandScope, String, Option<String>)>> {
         self.ensure_committed_reads()?;
         let mut due = db!(self.connection.prepare_cached(&format!(
-            "SELECT scope_json,COALESCE(id,json_extract(scope_json,'$.op_id')),state FROM ({TASK_WORKSPACE_CLEANUPS})
+            "SELECT scope_json,COALESCE(id,json_extract(scope_json,'$.op_id')),dispatch_phase FROM ({TASK_WORKSPACE_CLEANUPS})
              WHERE task_id=?1 AND deadline<=?2 ORDER BY deadline,scope_json"
         ).replace(":cleanup_root", "?3")));
         let mut rows = db!(due.query(params![task, now, cleanup_root]));
@@ -289,7 +324,7 @@ impl Store {
             let Some(mut step) = read_active_cleanup(tx, id)? else {
                 return Ok(Change::without_events(false));
             };
-            if step.reconciling || step.effect != effect {
+            if step.reconciling() || step.effect != effect {
                 return Ok(Change::without_events(false));
             }
             if !update_accepted
@@ -406,7 +441,7 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let mut step = read_cleanup(tx, id)?;
-            if !step.reconciling {
+            if !step.reconciling() {
                 return Err(cleanup_integrity());
             }
             require_cleanup_workspace_tx(tx, &step, true)?;
@@ -513,10 +548,14 @@ impl Store {
             let Some(mut step) = read_active_cleanup(tx, id)? else {
                 return Ok(Change::without_events(false));
             };
-            if step.reconciling || step.sender_armed || step.sender_process.is_some()
-                || !step.quiescent || step.workspace.scope != *scope
-                || step.admission.restart_clean_release.is_some() || step.admission.gate.is_some()
-                || step.workspace.preparation.as_ref().is_none_or(|p| p.worktree_path != path)
+            if step.reconciling()
+                || !step.ordinary_quiescent()
+                || step.workspace.scope != *scope
+                || step
+                    .workspace
+                    .preparation
+                    .as_ref()
+                    .is_none_or(|p| p.worktree_path != path)
                 || !core::task_checkout_outside_root(root, path)
             {
                 return Ok(Change::without_events(false));
@@ -533,6 +572,32 @@ impl Store {
             retain_cleanup_admission_tx(tx, params![id, encode_json(&step.admission)?])?;
             let events = record_cleanup_wait_tx(tx, id, scope, false, "workspace_outside_root", now, false)?;
             Ok(Change { value: true, events })
+        })
+    }
+
+    /// The first refs read failed and both frozen repository paths were
+    /// observed absent. Preserve the step; absence never proves removal.
+    pub fn park_missing_task_repository(
+        &mut self,
+        observed: &TaskCleanupStep,
+        now: i64,
+    ) -> Result<Change<bool>> {
+        self.task_write(|tx| {
+            let Some(step) = read_active_cleanup(tx, &observed.id)? else {
+                return Ok(Change::without_events(false));
+            };
+            if step != *observed
+                || !step.can_wait_for_repository()
+                || !cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
+            {
+                return Ok(Change::without_events(false));
+            }
+            let events =
+                wait_cleanup_tx(tx, &step, "worktree_frozen_repository_absent", now, false)?;
+            Ok(Change {
+                value: true,
+                events,
+            })
         })
     }
 
@@ -718,12 +783,13 @@ fn read_cleanup(conn: &Connection, id: &str) -> Result<TaskCleanupStep> {
 
 fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanupStep>> {
     let row = db!(conn.query_row(
-        "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir
+        "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir,sender_started
          FROM integration_steps WHERE id=?1 AND kind='cleanup' AND state IN ('planned','sending','unknown')",
         [id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,
-            row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?)),
+            row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?,row.get(9)?)),
     ).optional());
-    let Some((input, admission, state, tip, boot, armed, process, rev, common)) = row else {
+    let Some((input, admission, state, tip, boot, armed, process, rev, common, started)) = row
+    else {
         return Ok(None);
     };
     let input: CleanupInput = decode_step(&input)?;
@@ -748,9 +814,10 @@ fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanup
         archive_tip,
         tip,
         effect: admission.effect,
-        reconciling: state != "planned",
+        state,
         sender_boot: boot,
         sender_armed: armed,
+        sender_started: started,
         sender_process: process.as_deref().map(decode_step).transpose()?,
         task_rev: rev,
         admission,
@@ -820,7 +887,7 @@ fn require_cleanup_workspace_tx(
         step.admission.restart_clean_release.as_ref(),
     )?;
     let settling_previous_effect = allow_reconciled_effect
-        && step.reconciling
+        && step.reconciling()
         && step.admission.restart_clean_release.is_some();
     if !(eligible || settling_previous_effect) || !step.quiescent {
         return Err(Error::new(
@@ -959,7 +1026,7 @@ fn wait_cleanup_tx(
         tx,
         &step.id,
         &step.workspace.scope,
-        step.reconciling,
+        step.reconciling(),
         reason,
         now,
         absent,
@@ -1002,6 +1069,12 @@ fn record_cleanup_wait_tx(
         "workspace_outside_root" => (
             "Swarm is keeping the retained checkout untouched because it belongs outside this daemon's worktree root.",
             Some("Use the daemon root that owns this Workspace; do not move or rebind the checkout."),
+        ),
+        "worktree_frozen_repository_absent" => (
+            "Swarm will recheck the original repository on a new Task event or daemon restart.",
+            Some(
+                "Restore the original checkout and its Git common directory before retrying cleanup.",
+            ),
         ),
         "dirty_workspace" => (
             "Swarm will recheck the archived Workspace.",
@@ -1062,4 +1135,213 @@ fn cleanup_integrity() -> Error {
         ErrorCode::SourceIntegrity,
         "Cleanup IntegrationStep does not match its retained Workspace",
     )
+}
+
+#[cfg(test)]
+#[test]
+fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
+    crate::store_regression_tests::register_test_harness_metadata();
+    let path = std::env::temp_dir().join(format!("swarm-phase-{}.db", ulid::Ulid::generate()));
+    let mut store = Store::open(&path).unwrap();
+    let db = &store.connection;
+    db.execute_batch(
+        r#"INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,project_id,
+              budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,counters,created_at,updated_at,current_attempt_id)
+           VALUES ('t',1,1,'done','fixture','[]','report','direct',0,'[]','project','t',1,0,0,'{}',1,1,'a');
+           INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+              budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
+           VALUES ('t',1,'a',1,'executor',1,'parked','spent','observed',1,'{}',1,1);
+           INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
+              requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
+           VALUES ('task:a',1,'project','repo','common','branch','base','path','[]','ready',1);
+           INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,workspace_id,updated_at)
+           VALUES ('t',1,'a','task','task:a',1);
+           INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,state,scope_json,created_at,updated_at)
+           VALUES ('start','t',1,1,'a','start','applied','{"task":"t","rev":1,"gen":1,"attempt_id":"a","op_id":"start"}',1,1);
+           INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,transport,admissions,updated_at)
+           SELECT 'step',task_id,rev,gen,'common','cleanup','planned',json_object('scope',json(scope_json)),
+              'null','{"effect":"remove_worktree"}',2 FROM task_runtime_intents;"#,
+    ).unwrap();
+    let due = || {
+        store
+            .due_task_cleanup("t", 10, "", |id| id == "step")
+            .unwrap()
+            .unwrap()
+    };
+    let remove_tree = due();
+    db.execute_batch("UPDATE integration_steps SET updated_at=3")
+        .unwrap();
+    assert_eq!(due(), remove_tree);
+    db.execute_batch(
+        "UPDATE integration_steps SET admissions=json_set(admissions,'$.removal_wip.commit','tip')",
+    )
+    .unwrap();
+    let wip = due();
+    assert_ne!(wip, remove_tree);
+    db.execute_batch(
+        "UPDATE integration_steps SET admissions=json_set(admissions,'$.effect','remove_branch')",
+    )
+    .unwrap();
+    let remove_branch = due();
+    assert_ne!(remove_branch, wip);
+    assert_ne!(remove_branch, remove_tree);
+    assert_eq!(due(), remove_branch);
+
+    // A fresh controller sees the retained operation immediately. During
+    // this boot its ordinary suppression key leaves only the specific wait.
+    db.execute_batch(
+        r#"UPDATE integration_steps SET admissions=json_remove(admissions,'$.removal_wip');
+           UPDATE task_attempts SET route_binding_json='{"route_id":"r","routes_rev":1,"harness":"fixture",
+               "verified_version":"1","model":"m","account_id":"account","process_profile_id":"profile","process_profile_rev":"rev"}';
+           UPDATE task_attempt_custody SET stop_proof_json='{"kind":"confirmed_absent","observed_at_ms":2}';"#,
+    ).unwrap();
+    let observed = store.task_cleanup_step("step").unwrap();
+    db.execute_batch("UPDATE integration_steps SET sender_armed=1")
+        .unwrap();
+    assert!(
+        !store
+            .park_missing_task_repository(&observed, 4)
+            .unwrap()
+            .value
+    );
+    store
+        .connection
+        .execute_batch("UPDATE integration_steps SET sender_armed=0")
+        .unwrap();
+    let parked = store.park_missing_task_repository(&observed, 5).unwrap();
+    assert!(parked.value);
+    assert_eq!(parked.events.len(), 1);
+    assert!(
+        store
+            .park_missing_task_repository(&observed, 6)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+    let cleanup = ("cleanup", "step", None);
+    assert!(
+        store
+            .prepare_task_dispatch_wait("t", &[cleanup])
+            .unwrap()
+            .is_none()
+    );
+    let mixed = store
+        .prepare_task_dispatch_wait("t", &[cleanup, ("runtime", "other", None)])
+        .unwrap()
+        .unwrap();
+    assert!(mixed.reason.contains("other") && !mixed.reason.contains("step"));
+    // A lagged controller must recover the same scoped wake as the live bus.
+    let through = store.high_water().unwrap();
+    let completed = |agent: Option<i64>, task: &str| {
+        store
+            .connection
+            .execute(
+                "INSERT INTO events(ts,kind,family,agent,generation,source,data)
+             VALUES (7,'turn.completed','turn',?1,1,'runtime_exit',
+                     json_object('task_id','t','scope',json_object('task',?2)))",
+                params![agent, task],
+            )
+            .unwrap();
+        store.connection.last_insert_rowid()
+    };
+    completed(Some(1), "t");
+    completed(None, "other");
+    assert_eq!(store.task_dispatch_wake_after("t", through).unwrap(), None);
+    let seq = completed(None, "t");
+    assert_eq!(
+        store.task_dispatch_wake_after("t", through).unwrap(),
+        Some(seq)
+    );
+    assert_eq!(store.task_dispatch_wake_after("t", seq).unwrap(), None);
+    assert!(
+        store
+            .due_task_cleanup("t", 6, "", |_| true)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .due_task_cleanup("t", 6, "", |id| id != "step")
+            .unwrap()
+            .is_none()
+    );
+    // An admitted sender can still arm. A closed one may have removed
+    // the checkout: wait for the original repository without settling it.
+    store.connection.execute_batch(
+        r#"UPDATE workspaces SET archive_oid='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+           UPDATE integration_steps SET state='sending',sender_boot='boot',outcome='platform_io',
+             admissions='{"effect":"remove_worktree"}',new_oid=(SELECT archive_oid FROM workspaces);"#,
+    ).unwrap();
+    assert!(
+        !store
+            .task_cleanup_step("step")
+            .unwrap()
+            .can_wait_for_repository()
+    );
+    store
+        .connection
+        .execute_batch("UPDATE integration_steps SET state='unknown'")
+        .unwrap();
+    let prior = store.task_cleanup_step("step").unwrap();
+    assert!(prior.can_wait_for_repository());
+    store
+        .connection
+        .execute_batch("UPDATE integration_steps SET sender_started=1")
+        .unwrap();
+    assert!(!store.park_missing_task_repository(&prior, 7).unwrap().value);
+    let unknown = store.task_cleanup_step("step").unwrap();
+    assert!(
+        store
+            .park_missing_task_repository(&unknown, 8)
+            .unwrap()
+            .value
+    );
+    assert!(store.task_cleanup_step("step").unwrap() == unknown);
+    assert!(
+        store
+            .prepare_task_dispatch_wait("t", &[cleanup])
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .due_task_cleanup("t", 8, "", |_| true)
+            .unwrap()
+            .unwrap()
+            .2
+            .as_deref(),
+        Some("unknown"),
+    );
+    // A separate recovery owns its post-exit wait, but not another
+    // operation's failure or a failure of the recovery dispatch itself.
+    store
+        .connection
+        .execute_batch(
+            r#"UPDATE tasks SET status='cancelled',
+           counters=json_set(counters,'$.waits.task-custody:a',
+             json('{"value":{"reason":"task_custody_unproven","next_at_ms":null}}')) WHERE id='t';
+           UPDATE task_runtime_intents SET reason='{"wait":{"owner_wait":true,"retry_at_ms":8,
+             "recover_start":true,"failures":1,"detail":"missing journal"}}' WHERE op_id='start';"#,
+        )
+        .unwrap();
+    let parked = ("runtime", "start", None);
+    assert!(
+        store
+            .prepare_task_dispatch_wait("t", &[parked])
+            .unwrap()
+            .is_none()
+    );
+    let mixed = store
+        .prepare_task_dispatch_wait("t", &[parked, ("runtime", "other", None)])
+        .unwrap()
+        .unwrap();
+    assert!(mixed.reason.contains("other") && !mixed.reason.contains("start"));
+    assert!(
+        store
+            .prepare_task_dispatch_wait("t", &[("runtime", "start", Some("failed"))])
+            .unwrap()
+            .is_some()
+    );
+    drop(store);
+    std::fs::remove_file(path).unwrap();
 }

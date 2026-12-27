@@ -933,7 +933,12 @@ impl Router {
             let waits = self
                 .read_snapshot(move |store| {
                     let mut waits = Vec::new();
-                    for task in store.task_dispatch_wait_keys()? {
+                    // A suppressed cleanup can own its wait directly. Its
+                    // fence still needs missed-event readback after lag.
+                    let mut keys: BTreeSet<_> =
+                        store.task_dispatch_wait_keys()?.into_iter().collect();
+                    keys.extend(fences.keys().cloned());
+                    for task in keys {
                         let seq = if let Some(after) = fences.get(&task) {
                             let Some(seq) = store.task_dispatch_wake_after(&task, *after)? else {
                                 continue;
@@ -968,7 +973,13 @@ impl Router {
                 })
                 .collect();
             rows.sort_unstable();
-            let wait = eliot_store::Store::prepare_task_dispatch_wait(&task, &rows);
+            let wait = if rows.is_empty() {
+                None
+            } else {
+                self.inner
+                    .store
+                    .read(|store| store.prepare_task_dispatch_wait(&task, &rows))?
+            };
             self.inner
                 .store
                 .sync_task_dispatch_wait(&task, wait.as_ref())
