@@ -359,13 +359,15 @@ async fn run_update(
     let backup = StoreBackup {
         restart_id: &prepare.id,
         id: &commit.id,
+        binary: &launch_binary,
+        sha256: &sha256,
         path: update_backup_path(&startup_path, &commit.id).map_err(Failure::for_read)?,
     };
     let previous_schema = previous.store_schema;
     let mut cancel = DaemonShutdownRequest::new(mutation_id(None)?, ShutdownMode::CancelRestart);
     cancel.restart_id = Some(prepare.id.clone());
     #[cfg(target_os = "linux")]
-    let supervised = eliot_daemon::stage_container_update(
+    let container = eliot_daemon::stage_container_update(
         &startup_path,
         &old,
         eliot_daemon::ContainerUpdate {
@@ -380,7 +382,33 @@ async fn run_update(
     .await
     .map_err(Failure::for_read)?;
     #[cfg(not(target_os = "linux"))]
-    let supervised = false;
+    let container = false;
+    let data = eliot_daemon::DataDir::open_existing(&startup_path).map_err(Failure::for_read)?;
+    let scheduled = data.supervisor_installed().map_err(Failure::for_read)?;
+    // Older daemons spawn a replacement themselves on writer stall, including
+    // after rollback. Refuse that mixed ownership before closing admission.
+    if scheduled
+        && [&previous, &candidate].iter().any(|release| {
+            release.supervisor_restart_exit != Some(eliot_daemon::crash::RestartManager::RESTART)
+        })
+    {
+        return Err(Failure::new(
+            3,
+            "both releases must support scheduled daemon restart handoff",
+        ));
+    }
+    if scheduled
+        && (container
+            || data
+                .try_supervisor_lock()
+                .map_err(Failure::for_read)?
+                .is_some())
+    {
+        return Err(Failure::new(
+            3,
+            "start the installed daemon supervisor before updating this data directory",
+        ));
+    }
     // Releases that predate the reader-version advertisement but ship a
     // schema from which every release reads adoption frames are reader 1.
     let control_reader = previous.control_reader_version.max(u8::from(
@@ -400,7 +428,8 @@ async fn run_update(
                 .unwrap_or(LEGACY_WORKTREE_ACL_READER_BYTES),
         },
         #[cfg(target_os = "linux")]
-        supervised,
+        container,
+        scheduled: scheduled.then_some(&data),
     };
 
     let mut stopped = Vec::new();
@@ -500,7 +529,7 @@ async fn run_update(
         );
         return Ok(error.exit_code);
     }
-    if !supervised
+    if !container
         && let Err(error) = lock_offline(&startup_path)
             .and_then(|_offline| verify_update_backup(&startup_path, backup.id))
     {
@@ -525,14 +554,31 @@ async fn run_update(
     }
     let next_release = async {
         #[cfg(target_os = "linux")]
-        if supervised {
+        if container {
             let since = eliot_client::startup::daemon_now_ms();
             let pid = eliot_daemon::supervised_update_pid(&startup_path, backup.id)
                 .await
                 .map_err(Failure::for_read)?;
             return super::operator::wait_for_supervised_daemon(
                 &startup_path,
-                pid,
+                Some(pid),
+                &old,
+                true,
+                since,
+            )
+            .await;
+        }
+        if scheduled {
+            let since = daemon_now_ms();
+            data.select_supervisor_image(
+                &launch_binary,
+                &sha256,
+                Some((backup.restart_id, backup.id)),
+            )
+            .map_err(Failure::for_mutation)?;
+            return super::operator::wait_for_supervised_daemon(
+                &startup_path,
+                None,
                 &old,
                 true,
                 since,
@@ -637,6 +683,7 @@ async fn run_update(
     let mut health_record = json!({
         "restart_id": prepare.id, "state": decision, "candidate_pid": replacement.pid,
         "startup_health": startup_health, "backup": backup.retained(),
+        "binary": launch_binary, "sha256": sha256,
     });
     let decision_failed = decision != "rollback_requested"
         && persist_health_decision(&startup_path, &prepare.id, &mut health_record);
@@ -672,7 +719,7 @@ async fn run_update(
     }
     let health_uncertain = !startup_health.is_ready();
     #[cfg(target_os = "linux")]
-    if supervised && !health_uncertain && !decision_failed {
+    if container && !health_uncertain && !decision_failed {
         eliot_daemon::accept_container_update(&startup_path, backup.id)
             .await
             .map_err(Failure::for_read)?;
@@ -753,7 +800,8 @@ struct PreviousRelease<'a> {
     plan: UpdatePlan,
     readers: RollbackReaders,
     #[cfg(target_os = "linux")]
-    supervised: bool,
+    container: bool,
+    scheduled: Option<&'a eliot_daemon::DataDir>,
 }
 
 enum RollbackStore<'a> {
@@ -785,6 +833,8 @@ struct DrainAgents<'a> {
 struct StoreBackup<'a> {
     restart_id: &'a str,
     id: &'a str,
+    binary: &'a Path,
+    sha256: &'a str,
     path: PathBuf,
 }
 
@@ -1774,6 +1824,7 @@ async fn retain_candidate(
     };
     let mut report = json!({
         "state": if current { "candidate_current" } else { "candidate_unconfirmed" },
+        "binary": backup.binary, "sha256": backup.sha256,
         "restart_id": backup.restart_id,
         "pid": current.then_some(candidate.pid),
         "candidate_pid": candidate.pid,
@@ -1871,7 +1922,7 @@ async fn rollback(
                 true
             };
             #[cfg(target_os = "linux")]
-            if previous.supervised {
+            if previous.container {
                 eliot_daemon::verify_container_rollback_release(path, backup.id, previous.sha256)
                     .await
                     .map_err(|error| rollback_preflight_failure(
@@ -1905,16 +1956,27 @@ async fn rollback(
         } else if matches!(store, RollbackStore::Current) {
             previous.readers.check_worktree_acl(&live_store).map_err(rollback_journal_failure)?;
         }
+        if let Some(data) = previous.scheduled {
+            let since = daemon_now_ms();
+            data.select_supervisor_image(previous.binary, previous.sha256, None)
+                .map_err(Failure::for_mutation)?;
+            drop(offline);
+            let last = published.unwrap_or(previous.daemon);
+            let info =
+                super::operator::wait_for_supervised_daemon(path, None, last, false, since).await?;
+            verify_running_release(path, &info, previous.sha256)?;
+            return Ok(info.pid);
+        }
         drop(offline);
         #[cfg(target_os = "linux")]
-        if previous.supervised {
+        if previous.container {
             let since = eliot_client::startup::daemon_now_ms();
             let verified_hash = matches!(store, RollbackStore::Unpublished).then_some(previous.sha256);
             let pid = eliot_daemon::rollback_container_update(path, backup.id, verified_hash)
                 .await
                 .map_err(Failure::for_read)?;
             let old = published.unwrap_or(previous.daemon);
-            return super::operator::wait_for_supervised_daemon(path, pid, old, false, since)
+            return super::operator::wait_for_supervised_daemon(path, Some(pid), old, false, since)
                 .await
                 .map(|info| info.pid);
         }
@@ -2001,6 +2063,12 @@ async fn rollback(
             "run swarm daemon update with a healthy release that supports the current Store schema"
         } else { "boot recovery applies the configured on_restart policy" },
     });
+    // The published candidate retains the Store even if it exited during
+    // health checks. Only a successful rollback replaces its identity.
+    if previous.scheduled.is_some() && retained_candidate.is_some() && pid.is_none() {
+        reply["binary"] = json!(backup.binary);
+        reply["sha256"] = json!(backup.sha256);
+    }
     persist_health_decision(path, backup.restart_id, &mut reply);
     print_update_value(&reply, json_output);
     if pid.is_some() { 1 } else { 4 }
@@ -2166,7 +2234,10 @@ fn prepare_update_image(
 /// validation. Allowing readers lets the image loader run; denying write/delete
 /// prevents replacement of the verified path while the update is in flight.
 #[cfg(windows)]
-fn pin_update_release(path: &Path, expected_sha256: &str) -> Result<std::fs::File, Failure> {
+pub(super) fn pin_update_release(
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<std::fs::File, Failure> {
     use std::os::windows::fs::OpenOptionsExt;
 
     let pin = std::fs::OpenOptions::new()
@@ -2197,6 +2268,7 @@ struct ReleaseInfo {
     worktree_acl_journal_bytes: Option<u32>,
     #[serde(default)]
     update_readiness_v1: bool,
+    supervisor_restart_exit: Option<u8>,
     #[cfg(target_os = "linux")]
     #[serde(default)]
     container_runtime_protocol: u8,

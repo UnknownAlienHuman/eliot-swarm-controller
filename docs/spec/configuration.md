@@ -176,8 +176,8 @@ pauses while the window is minimized. When nothing answers and the
 marker is present, the desktop starts nothing: the main area says Swarm was stopped
 and offers Start, and the list's cadence asks `daemon.status` so a daemon started
 elsewhere is reconnected. When nothing answers and there is no marker, the daemon
-failed: the desktop runs its startup path again (it starts a daemon only when none
-is reachable). A restart is tried again only for `unavailable`, `platform_io`,
+failed: the desktop runs its startup path again. With [autostart](#daemon-autostart)
+installed it only reconnects. Otherwise a restart is tried again only for `unavailable`, `platform_io`,
 `data_dir_unavailable` and `daemon_already_running`, at most five attempts with 1,
 2, 4 and 8 s pauses. A restarted daemon that stops again within 60 s of answering
 continues the same chain (the next attempt, its pause, the cap); only one that stayed
@@ -2110,24 +2110,30 @@ becomes implemented; absent later features return `unsupported`, not a hidden su
 
 ### Daemon autostart
 
-On Windows, `swarm --data-dir DIR daemon install` registers a Task Scheduler
-entry for the current OS user and selected private data directory. It starts at
-user logon and restarts after failure up to three times at 60-second intervals.
-After moving the executable, run `daemon install` from its new location to
-refresh the verified task. `daemon uninstall` removes the verified task even
-when the data directory is absent.
+`swarm --data-dir DIR daemon install` registers and starts the current user's
+supervisor for that private directory. Run install again from the desired
+release to upgrade an older registration or move the supervisor. Keep the
+registered executable available even after a daemon update.
+
+On Windows the Task Scheduler trigger is **user logon**, not system boot.
+`daemon uninstall` removes the verified task even when the data directory is absent.
 
 On Linux, `daemon install` writes a per-user unit under
 `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user` and enables it for the user's
-`default.target`. The unit starts with the user systemd manager, runs the
-canonical Swarm executable against the selected data directory, and restarts
-after failure with a 60-second delay and a limit of four starts per four minutes.
-The unit passes the
+`default.target`. The unit passes the
 executable and data directory as literal arguments, including `$` and `%` in
 paths. `daemon uninstall`
 disables and removes only a unit carrying Eliot's ownership marker for that
 data directory; it does not stop an already-running daemon. The user systemd
 manager must be available when these commands are run.
+
+Both start `daemon run-scheduled-daemon`. Only the supervisor restarts the
+daemon, using the selected image and its verified update decision. CLI and
+desktop never substitute their own daemon image. A deliberate `daemon stop --drain`
+ends supervision. The next Owner command requiring startup or desktop Start
+launches the supervisor detached if its lock is free. Crashes retry with a
+growing pause, reset after a stable run. A configuration or Store schema
+refusal waits for a changed input. Read `swarm status` for the reason and action.
 
 Both commands accept `--dry-run`. Install previews include the Task Scheduler
 XML or the complete systemd unit and systemctl commands. Uninstall previews

@@ -18,6 +18,10 @@ pub const AGENT_MCP_PORT_FILE: &str = "agent-mcp-port";
 /// Present from an Owner's `daemon.shutdown` until the next daemon start:
 /// the daemon stopped because the Owner asked, not because it failed.
 pub const OWNER_STOP_FILE: &str = "owner-stop";
+/// Written by `daemon install` and the updater: the installed scheduled
+/// supervisor owns starting the selected daemon image.
+pub const SUPERVISOR_IMAGE: &str = "supervisor-image.json";
+pub const SUPERVISOR_LOCK: &str = "supervisor.lock";
 const MAX_SELECTED_ROOT_BYTES: usize = 32 * 1024;
 pub const AGENT_ROOT_LOCATOR: &str = "swarm-data-root";
 

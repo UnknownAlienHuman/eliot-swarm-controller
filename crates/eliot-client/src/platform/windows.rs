@@ -177,13 +177,17 @@ pub fn try_acquire_global_event(name: &str) -> Result<Option<OwnedHandle>> {
     Ok((error != ERROR_ALREADY_EXISTS).then_some(handle))
 }
 
-pub fn start_background_daemon_executable(executable: &Path, data_dir: &Path) -> Result<()> {
+pub fn start_background_daemon_executable(
+    executable: &Path,
+    data_dir: &Path,
+    action: &str,
+) -> Result<()> {
     let command_line = windows_command_line(&[
         executable.as_os_str(),
         OsStr::new("--data-dir"),
         data_dir.as_os_str(),
         OsStr::new("daemon"),
-        OsStr::new("--foreground"),
+        OsStr::new(action),
     ])?;
     let application = wide_path(executable);
     let startup = STARTUPINFOW {

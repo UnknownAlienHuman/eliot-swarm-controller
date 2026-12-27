@@ -168,29 +168,6 @@ struct TaskAction {
     arguments: BSTR,
 }
 
-struct Restart {
-    count: i32,
-    seconds: u64,
-    interval: BSTR,
-}
-
-impl Restart {
-    fn daemon() -> Self {
-        let limit = eliot_daemon::crash::DAEMON_RESTART_LIMIT;
-        let seconds = limit.retry_delay().as_secs();
-        Self {
-            count: i32::try_from(limit.burst.saturating_sub(1))
-                .expect("fixed daemon restart limit fits i32"),
-            seconds,
-            interval: BSTR::from(if seconds.is_multiple_of(60) {
-                format!("PT{}M", seconds / 60)
-            } else {
-                format!("PT{seconds}S")
-            }),
-        }
-    }
-}
-
 fn operation(
     root: &Path,
     action: Option<(PathBuf, String)>,
@@ -208,15 +185,10 @@ fn operation(
         executable: BSTR::from_wide(&executable.as_os_str().encode_wide().collect::<Vec<_>>()),
         arguments: BSTR::from(arguments),
     });
-    let restart = Restart::daemon();
     let mut result = json!({
         "task": identity.name.display().to_string(),
         "scope": "current_user",
         "trigger": "logon",
-        "restart_on_failure": {
-            "interval_seconds": restart.seconds,
-            "max_restarts": restart.count
-        }
     });
 
     if dry_run {
@@ -225,7 +197,7 @@ fn operation(
             // SAFETY: this worker owns the connected apartment and definition.
             let xml = unsafe {
                 let task = api(
-                    definition(&scheduler.service, &identity, &action, &restart),
+                    definition(&scheduler.service, &identity, &action),
                     "build the dry-run definition",
                 )?;
                 api(read(|out| task.XmlText(out)), "read the dry-run definition")?
@@ -262,10 +234,10 @@ fn operation(
         // SAFETY: all COM interfaces stay within the initialized apartment.
         result["state"] = json!(unsafe {
             apply(
+                root,
                 &scheduler.service,
                 &identity,
                 action.as_ref(),
-                &restart,
                 before_mutation,
             )
         }?);
@@ -333,10 +305,10 @@ fn api<T>(result: ::windows::core::Result<T>, action: &str) -> Result<T, Failure
 }
 
 unsafe fn apply(
+    root: &Path,
     service: &ITaskService,
     identity: &Identity,
     action: Option<&TaskAction>,
-    restart: &Restart,
     before_mutation: impl Fn() -> Result<(), Failure>,
 ) -> Result<&'static str, Failure> {
     // SAFETY: the calling worker initialized COM; all interfaces are owned
@@ -346,6 +318,11 @@ unsafe fn apply(
         let folder = api(service.GetFolder(&BSTR::from("\\")), "open the root folder")?;
         let existing = api(task(&folder, &identity.name), "look up the exact task name")?;
         let state = if let Some(action) = action {
+            let start = |task: &IRegisteredTask| {
+                before_mutation()?;
+                super::super::select_installed_image(root)?;
+                api(task.Run(&empty), "start the verified supervisor task")
+            };
             let (mode, state) = if let Some(existing) = &existing {
                 let definition = api(owned_definition(existing, identity), "verify task ownership")?
                     .ok_or_else(|| Failure::new(1, "the deterministic task name is occupied by a different task; it was not changed"))?;
@@ -355,10 +332,10 @@ unsafe fn apply(
                         &definition,
                         identity,
                         action,
-                        restart,
                     ),
                     "verify the current task definition",
                 )? {
+                    start(existing)?;
                     return Ok("already_installed");
                 }
                 (TASK_UPDATE, "updated")
@@ -366,12 +343,12 @@ unsafe fn apply(
                 (TASK_CREATE, "installed")
             };
             let definition = api(
-                definition(service, identity, action, restart),
+                definition(service, identity, action),
                 "build the requested definition",
             )?;
             let user = UserVariant::new(&identity.sid);
             before_mutation()?;
-            api(
+            let registered = api(
                 folder.RegisterTaskDefinition(
                     &identity.name,
                     &definition,
@@ -390,7 +367,7 @@ unsafe fn apply(
                 let Some(definition) = owned_definition(&task, identity)? else {
                     return Ok(false);
                 };
-                expected(task.Enabled()?, &definition, identity, action, restart)
+                expected(task.Enabled()?, &definition, identity, action)
             })();
             if !api(
                 postcondition,
@@ -401,6 +378,7 @@ unsafe fn apply(
                     "Task Scheduler did not retain the exact requested task definition",
                 ));
             }
+            start(&registered)?;
             state
         } else if let Some(existing) = existing {
             if api(
@@ -468,7 +446,6 @@ unsafe fn definition(
     service: &ITaskService,
     identity: &Identity,
     action: &TaskAction,
-    restart: &Restart,
 ) -> ::windows::core::Result<ITaskDefinition> {
     // SAFETY: all interfaces and BSTR inputs stay live on this apartment.
     unsafe {
@@ -491,8 +468,6 @@ unsafe fn definition(
         settings.SetDisallowStartIfOnBatteries(VARIANT_FALSE)?;
         settings.SetStopIfGoingOnBatteries(VARIANT_FALSE)?;
         settings.SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)?;
-        settings.SetRestartCount(restart.count)?;
-        settings.SetRestartInterval(&restart.interval)?;
         settings.SetExecutionTimeLimit(&BSTR::from(EXECUTION_TIME_LIMIT))?;
 
         let target: IExecAction = definition.Actions()?.Create(TASK_ACTION_EXEC)?.cast()?;
@@ -541,7 +516,6 @@ unsafe fn expected(
     definition: &ITaskDefinition,
     identity: &Identity,
     action: &TaskAction,
-    restart: &Restart,
 ) -> ::windows::core::Result<bool> {
     // SAFETY: all interfaces and getter out parameters stay live on this apartment.
     unsafe {
@@ -580,8 +554,7 @@ unsafe fn expected(
             && read(|out| settings.DisallowStartIfOnBatteries(out))? == VARIANT_FALSE
             && read(|out| settings.StopIfGoingOnBatteries(out))? == VARIANT_FALSE
             && read(|out| settings.MultipleInstances(out))? == TASK_INSTANCES_IGNORE_NEW
-            && read(|out| settings.RestartCount(out))? == restart.count
-            && read(|out| settings.RestartInterval(out))? == restart.interval
+            && read(|out| settings.RestartCount(out))? == 0
             && read(|out| settings.ExecutionTimeLimit(out))? == EXECUTION_TIME_LIMIT)
     }
 }

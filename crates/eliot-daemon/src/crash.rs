@@ -21,16 +21,13 @@
 //! Daemon startup commits an Owner Envelope with redacted evidence for each
 //! valid daemon marker before consuming it. Status and diagnosis can display
 //! the latest committed panic. Plugin error settlement reads only the exact owned plugin's
-//! stderr pipe. Restart exhaustion has its own manager evidence and identity.
+//! stderr pipe. Permanent startup failures retain their own incident identity.
 
 use crate::common::now_ms;
-pub use crate::platform::data_dir::{
-    DAEMON_RESTART_LIMIT, DaemonRestartBudget, DaemonRestartLimit, RestartFailure, RestartManager,
-    crash_dir, record_restart_failure, restart_failures,
-};
 use crate::platform::data_dir::{
     MAX_MARKERS_PER_CODE, restart_evidence_error, restart_failure_name,
 };
+pub use crate::platform::data_dir::{RestartFailure, RestartManager, crash_dir, restart_failures};
 use eliot_core::ErrorCode;
 use eliot_core::{
     SecretPolicy,

@@ -16,14 +16,13 @@
 
 **Статус.** Runtime adoption and platform stop evidence are Stage 6 targets. Current boot recovery reads committed Task intents before dispatch and uses the retained custody proof and same-session resume path. The Windows daemon runs as a per-user scheduled task. [Measured status](../STATUS.md).
 
-Донор: `crates/eliot-daemon/src/router/goals.rs`, `automation.rs` (событийное пробуждение), `platform/`, `crates/eliot-client/src/startup.rs`, `workspaces.rs` (платформенные операции); границы переноса — [code-map.toml](../code-map.toml). Stage 6 source anchors at the opening base are `crates/eliot-daemon/src/router/command/task_execution.rs:80`, `crates/eliot-daemon/src/router/command/task_execution.rs:514`, `crates/eliot/src/cli/autostart/windows.rs:96`. Restart exhaustion uses the shared limit at `crates/eliot-daemon/src/crash.rs:114`, the systemd unit at `crates/eliot/src/cli/autostart/linux.rs:320`, the scheduled action at `crates/eliot/src/cli/autostart/windows.rs:28`, and the container exit at `crates/eliot-daemon/src/platform/unix/supervisor.rs:620`. Check the maintenance wake in `crates/eliot-daemon/src/daemon/maintenance_worker.rs:527` and registration and readback in `crates/eliot-daemon/src/daemon/restart_recovery.rs:31` and `crates/eliot-daemon/src/daemon/restart_recovery.rs:162`.
-The native Linux installation enables the optional user unit at [autostart/linux.rs:65](../../../crates/eliot/src/cli/autostart/linux.rs#L65) and writes the daemon-only foreground command and retry policy at [autostart/linux.rs:290](../../../crates/eliot/src/cli/autostart/linux.rs#L290). The daemon takes the exclusive data-directory lock at [daemon.rs:236](../../../crates/eliot-daemon/src/daemon.rs#L236).
+Донор: событийное пробуждение и платформенные операции — [карта переноса](../code-map.toml).
 
 ## Дерево супервизии
 
 | Участник | Что наблюдает | При отказе |
 | --- | --- | --- |
-| OS service or container supervisor | Процесс демона | Перезапуск с лимитом, затем независимое уведомление |
+| Scheduled action or container supervisor | Процесс демона | Растущая пауза после сбоя; подтверждённый постоянный отказ ждёт изменения входа |
 | Демон | Writer, контроллеры, API | Отказ writer закрывает dispatch и завершает демон; прочие акторы перезапускаются независимо |
 | Harness supervisor | Actor и Runtime каждого immutable ExecutionScope | Переподключение либо подтверждение смерти и resume |
 | Интегратор на репозиторий | Очередь и check runner | Сверка незавершённого шага; чужие репозитории продолжают |
@@ -32,15 +31,17 @@ The native Linux installation enables the optional user unit at [autostart/linux
 
 On Windows, the Owner CLI uses local Task Scheduler COM for the current user's logon task. The task uses an interactive token with least privilege. A dry run never registers or deletes a task. Update and removal require an exact owned name, description and principal; the CLI reads back the registered properties or confirmed absence and does not retry an uncertain mutation.
 
-In the supported Linux image, the in-container supervisor starts the foreground daemon and detached Runtimes separately. A daemon-only replacement uses the shared readback in [runtime.md](runtime.md#граница-отказа). Docker's restart policy applies to the container as a whole. The optional native Linux installer enables a foreground daemon unit under the user's systemd manager with its default group-wide teardown. [docker/Dockerfile:84](../../../docker/Dockerfile#L84), [docker/README.md:25](../../../docker/README.md#L25), [systemd.kill](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html#KillMode=).
+In the supported Linux image, the in-container supervisor starts the foreground daemon and detached Runtimes separately. A daemon-only replacement uses the shared readback in [runtime.md](runtime.md#граница-отказа). Docker's restart policy applies to the container as a whole. The native user unit retains systemd’s default group-wide teardown. [docker/Dockerfile:84](../../../docker/Dockerfile#L84), [docker/README.md:25](../../../docker/README.md#L25), [systemd.kill](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html#KillMode=).
 
 В локальном профиле Runtime и forge process запускаются отдельными процессами под той же учётной записью; отдельная ОС-учётка не требуется и не заявляется как граница. При настроенном App token он остаётся в forge process и не передаётся агенту, но отдельный процесс того же пользователя не защищён от произвольного hostile same-user кода. Hardened deployment может выделить forge process отдельную ОС-учётку. macOS не допускается до платформенной квалификации этапа 6.
 
 Стартовые пределы: агент — не больше 3 падений за скользящие 10 минут. Это политика, не измеренный оптимум. Исчерпание лимита агента даёт Stop restart_limit, Hold cooldown и разбор, а не бесконечный локальный retry.
 
-Daemon supervision shares a limit of four starts in four minutes. The systemd user unit waits 48 seconds after failure so that the request beyond the burst can reach the native limit within the window. With systemd 251 or later, its `OnFailure` service records `start-limit-hit` using the failed invocation ID. The Windows scheduled action supervises its foreground daemon at 60-second intervals and stops after recording exhaustion. The image supervisor keeps its existing backoff and exits nonzero after recording exhaustion in the data volume. Docker then applies the container's restart policy. [systemd service restart scheduling](https://github.com/systemd/systemd/blob/v257/src/core/service.c), [systemd.exec](https://manpages.debian.org/trixie/systemd/systemd.exec.5.en.html).
+Install starts `daemon run-scheduled-daemon` through Task Scheduler or the systemd user unit. Future starts are at user logon (not Windows boot) or the user default target. Neither service manager retries the daemon. The action holds `supervisor.lock`, waits out a different daemon holding `daemon.lock`, and checks for a new Owner stop before each launch. On demand, CLI and desktop start the installed supervisor detached if its lock is free, never the daemon directly. Runtime only reconnects.
 
-`swarm daemon install` updates an existing owned Windows task or systemd user unit to use the new reporting path. `swarm status` reads the private record with the reason and recovery action while the daemon is down. On recovery the Store imports one redacted Owner Envelope by the crash identity before Swarm removes the pending file.
+Restart or writer stall exits 75 for a live supervisor. Other crashes retry after a growing delay without a start budget. Three consecutive short runs or failed launches produce one notice, not a stop. A run lasting the startup window resets the delay.
+
+Configuration refusal (78) and incompatible Store schema (79) wait for a change to the relevant configuration, Store/WAL or release selection. Unverifiable image evidence waits for a new selection. `swarm status` reads the single pending reason and recovery action while offline; recovery imports it by identity as an Owner Envelope. Older exhaustion records remain readable. Verify on Stage per backlog 1a.3, including more than four crashes, an unchanged invalid config followed by correction, and an incompatible Store on a disposable root.
 
 ### Локальный канал Windows
 

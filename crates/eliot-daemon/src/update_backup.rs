@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use eliot_client::DaemonInfo;
+use eliot_client::data_dir::SUPERVISOR_IMAGE;
 
 mod retention;
 pub(crate) use retention::{
@@ -55,6 +56,92 @@ pub const ADOPT_CONTROL_SCHEMA_VERSION: i64 = 198;
 const RUNTIME_RESTORE: &str = "runtime-restore";
 const UPDATE_CANDIDATE_ATTEMPT: &str = "update-candidate-attempt.json";
 const UPDATE_ACCEPTED_CANDIDATE: &str = "update-accepted-candidate.json";
+
+/// Written by install or the updater under the operator lock. An upgrade
+/// additionally needs its sealed backup until the matching health decision.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupervisorImage {
+    pub id: String,
+    pub binary: PathBuf,
+    pub sha256: String,
+    pub attempt: Option<String>,
+}
+
+impl DataDir {
+    pub fn supervisor_installed(&self) -> Result<bool> {
+        existing_store_file(&self.path().join(SUPERVISOR_IMAGE))
+    }
+
+    pub fn select_supervisor_image(
+        &self,
+        binary: &Path,
+        sha256: &str,
+        upgrade: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let image = SupervisorImage {
+            id: upgrade.map_or_else(|| ulid::Ulid::generate().to_string(), |(id, _)| id.into()),
+            binary: binary.into(),
+            sha256: sha256.into(),
+            attempt: upgrade.map(|(_, attempt)| attempt.into()),
+        };
+        let bytes = serde_json::to_vec(&image)
+            .map_err(|_| restore_gap("cannot encode the approved supervisor image"))?;
+        replace_file_atomically(self.path(), SUPERVISOR_IMAGE, &bytes, true)
+    }
+
+    pub fn remove_supervisor_image(&self) -> Result<()> {
+        if self.supervisor_installed()? {
+            fs::remove_file(self.path().join(SUPERVISOR_IMAGE))
+                .map_err(|error| io_error("remove supervisor image selection", error))?;
+            sync_directory(self.path())?;
+        }
+        Ok(())
+    }
+
+    pub fn supervisor_image(&self) -> Result<SupervisorImage> {
+        let root = self.path();
+        let bytes = read_private_bytes(&root.join(SUPERVISOR_IMAGE), 128 * 1024)?;
+        let mut image: SupervisorImage = serde_json::from_slice(&bytes)
+            .map_err(|_| restore_gap("invalid supervisor image selection"))?;
+        eliot_core::parse_mutation_id(&image.id)?;
+        if !image.binary.is_absolute()
+            || image.binary.parent().is_none()
+            || !eliot_core::is_lowercase_hex(&image.sha256, 64)
+        {
+            return Err(restore_gap("invalid supervised release identity"));
+        }
+        if let Some(attempt) = &image.attempt {
+            let backup = update_backup_path(root, attempt)?;
+            let name = format!("update-health-{}.json", image.id);
+            if existing_store_file(&root.join(&name))? {
+                let bytes =
+                    read_private_bytes(&root.join(name), eliot_client::MAX_RPC_FRAME_BYTES)?;
+                let decision: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| restore_gap("invalid supervisor health decision"))?;
+                if matches!(
+                    decision["state"].as_str(),
+                    None | Some("rollback_requested" | "recovery_required")
+                ) || decision["restart_id"] != image.id
+                    || decision["sha256"] != image.sha256
+                    || decision["binary"] != image.binary.to_str().unwrap_or_default()
+                    || decision["backup"]
+                        .as_str()
+                        .and_then(|p| Path::new(p).file_name())
+                        != backup.file_name()
+                {
+                    return Err(restore_gap(
+                        "supervised update has no matching health decision",
+                    ));
+                }
+                image.attempt = None;
+            } else if !existing_store_file(&backup)? {
+                return Err(restore_gap("missing supervisor approval and sealed backup"));
+            }
+        }
+        Ok(image)
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -141,11 +141,7 @@ pub(crate) async fn run_daemon(
             }
             super::autostart::uninstall(&data_dir, json_output, dry_run).await
         }
-        #[cfg(target_os = "linux")]
-        Some(DaemonAction::ReportRestartFailure) => {
-            super::autostart::report_restart_failure(&data_dir)
-        }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         Some(DaemonAction::RunScheduledDaemon) => {
             super::autostart::run_scheduled_daemon(&data_dir).await
         }
@@ -185,10 +181,24 @@ pub(crate) async fn run_daemon(
                     .map_err(|message| eliot_core::Error::new(ErrorCode::Unavailable, message))?;
                 Ok((bridge.port(), Some(tokio::spawn(bridge.serve()))))
             };
+            use eliot_daemon::crash::RestartManager;
             eliot_daemon::run_with_agent_mcp(data_dir, args.upgrade_attempt.as_deref(), bridge)
                 .await
-                .map_err(Failure::for_read)?;
-            Ok(0)
+                .map(|restart| if restart { RestartManager::RESTART } else { 0 })
+                .map_err(|error| {
+                    let exit = match (error.failure_where.as_deref(), &error.code) {
+                        (
+                            Some(eliot_client::startup::CONFIG_STARTUP_LOCATION),
+                            ErrorCode::ProfileError | ErrorCode::Invalid | ErrorCode::Unsupported,
+                        ) => RestartManager::CONFIGURATION,
+                        (Some("daemon.startup.store_schema"), _) => RestartManager::STORE_SCHEMA,
+                        _ => return Failure::for_read(error),
+                    };
+                    Failure {
+                        exit_code: exit,
+                        ..Failure::for_read(error)
+                    }
+                })
         }
         None => {
             let exit_code = start_daemon(&data_dir, json_output).await?;
@@ -897,7 +907,7 @@ pub(crate) async fn start_daemon(data_dir: &Path, json_output: bool) -> Result<u
     }
     let executable = std::env::current_exe()
         .map_err(|error| Failure::new(1, format!("cannot locate Eliot executable: {error}")))?;
-    let start_ms = eliot_client::startup::start_daemon_process(&executable, data_dir)
+    let (start_ms, _) = eliot_client::startup::start_daemon_process(&executable, data_dir)
         .await
         .map_err(Failure::for_read)?;
     let log_path = data_dir.join("logs").join("daemon.log");

@@ -195,7 +195,9 @@ fn compact_store_with_preflight(
 /// Open the private local daemon, recover durable state without replaying any
 /// external effects, and serve concurrent local RPC connections.
 pub async fn run(path: PathBuf) -> Result<()> {
-    run_with_update(path, None, std::future::ready(Ok(None))).await
+    run_with_update(path, None, std::future::ready(Ok(None)))
+        .await
+        .map(|_| ())
 }
 
 type AgentMcpStartup = (
@@ -209,7 +211,7 @@ pub async fn run_with_agent_mcp(
     path: PathBuf,
     attempt: Option<&str>,
     start_bridge: impl Future<Output = Result<AgentMcpStartup>>,
-) -> Result<()> {
+) -> Result<bool> {
     run_with_update(path, attempt, async { start_bridge.await.map(Some) }).await
 }
 
@@ -217,7 +219,7 @@ async fn run_with_update(
     path: PathBuf,
     attempt: Option<&str>,
     start_bridge: impl Future<Output = Result<Option<AgentMcpStartup>>>,
-) -> Result<()> {
+) -> Result<bool> {
     eliot_core::api::HarnessCapabilities::require_registered()?;
     #[cfg(windows)]
     if eliot_client::platform::windows::current_process_in_job()? {
@@ -268,6 +270,20 @@ async fn run_with_update(
     let _log = logging::init(&data_dir, &daemon_lock)?;
     let policy = Arc::new(SecretPolicy::new([data_dir.owner_token()]));
     let build_identity = crate::build_identity::current();
+    // An updater may have retired this request while the child waited for
+    // daemon.lock. Never let a late spawn open a different generation's Store.
+    if let Ok(id) = std::env::var("ELIOT_SUPERVISOR_LAUNCH") {
+        let image = data_dir.supervisor_image()?;
+        if image.id != id
+            || image.attempt.as_deref() != attempt
+            || Some(image.sha256.as_str()) != build_identity.executable_sha256.as_deref()
+        {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "superseded supervisor launch",
+            ));
+        }
+    }
     crate::update_backup::resume_store_replacement(
         &data_dir,
         &daemon_lock,
@@ -345,7 +361,10 @@ async fn run_with_update(
         );
         failure
     })?;
-    crate::logging::set_log_level(crate::logging::LogLevel::parse(&daemon_config.log_level)?);
+    crate::logging::set_log_level(
+        crate::logging::LogLevel::parse(&daemon_config.log_level)
+            .map_err(startup_config_failure)?,
+    );
     logging::record(&policy, "daemon.starting", &[], None);
     if let Err(error) =
         crate::platform::data_dir::remove_abandoned_mcp_temps(&data_dir, &daemon_lock)
@@ -418,7 +437,7 @@ async fn run_owned(
     daemon_config: crate::config::DaemonConfig,
     removed: Vec<crate::platform::ForeignDataDirAce>,
     agent_mcp_url: Option<String>,
-) -> Result<()> {
+) -> Result<bool> {
     let runtime = initialize_runtime(
         data_dir,
         policy,
@@ -435,7 +454,9 @@ async fn run_owned(
     let supervision = spawn_workers(data_dir, daemon_lock, runtime, attempt).await?;
     let (outcome, supervision) = supervise(supervision, data_dir.path()).await;
     drop(watchdog);
-    shutdown_supervision(supervision, outcome).await
+    let restart = supervision.router.is_restart_requested();
+    shutdown_supervision(supervision, outcome).await?;
+    Ok(restart)
 }
 
 const WRITER_STALL: &str = "store-writer-stall.json";
@@ -544,7 +565,7 @@ fn watch_writer(root: &Path, runtime: &DaemonRuntime) -> Result<std::sync::mpsc:
                     );
                     continue;
                 }
-                std::process::exit(1);
+                std::process::exit(crate::crash::RestartManager::RESTART.into());
             }
         })
         .map_err(|error| {
@@ -557,6 +578,12 @@ fn watch_writer(root: &Path, runtime: &DaemonRuntime) -> Result<std::sync::mpsc:
 }
 
 fn restart_after_stall(root: &Path) -> Result<()> {
+    if DataDir::open_existing(root)?
+        .try_supervisor_lock()?
+        .is_none()
+    {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     if std::env::var_os("ELIOT_CONTAINER_SUPERVISOR").is_some()
         || std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string())
@@ -571,9 +598,13 @@ fn restart_after_stall(root: &Path) -> Result<()> {
     };
     let executable = std::env::current_exe().map_err(failure)?;
     #[cfg(windows)]
-    eliot_client::platform::windows::start_background_daemon_executable(&executable, root)?;
+    eliot_client::platform::windows::start_background_daemon_executable(
+        &executable,
+        root,
+        "--foreground",
+    )?;
     #[cfg(not(windows))]
-    eliot_client::start_detached_daemon(&executable, root).map_err(failure)?;
+    eliot_client::start_detached_daemon(&executable, root, "--foreground").map_err(failure)?;
     Ok(())
 }
 
@@ -693,7 +724,13 @@ async fn initialize_runtime(
                 backup = plan.before_migration(&root, store)?;
                 Ok(())
             },
-        )?;
+        )
+        .map_err(|error| match error.code {
+            ErrorCode::Unsupported | ErrorCode::InvalidStore => {
+                error.with_where("daemon.startup.store_schema")
+            }
+            _ => error,
+        })?;
         if rollback {
             crate::update_backup::check_store_readback(&store)?;
         }
@@ -755,10 +792,11 @@ async fn initialize_runtime(
         );
     }
     store.retire_completed_review_assignments()?;
-    crate::config::load_automation_config(data_dir.path())?;
+    crate::config::load_automation_config(data_dir.path()).map_err(startup_config_failure)?;
     // Validate owner policy here. Project operations resolve each checkout
     // independently, and dispatch rechecks the selected registration.
-    crate::config::load_project_registration_config(data_dir.path())?;
+    crate::config::load_project_registration_config(data_dir.path())
+        .map_err(startup_config_failure)?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     store.orphan_foreign_scratch(now_ms())?;
     // Native readers have no reattachable process handle after daemon exit.

@@ -5,9 +5,7 @@
     reason = "Signals are restricted to the supervisor's own child."
 )]
 
-use super::super::data_dir::{
-    DaemonRestartBudget, RestartManager, record_restart_failure, restart_failures,
-};
+use super::super::data_dir::RestartManager;
 use super::super::runtime_protocol::{Bootstrap, read_record, write_record};
 use eliot_client::data_dir::{DaemonInfo, OWNER_STOP_FILE, read_existing_owner_token};
 use eliot_core::{Error, ErrorCode, ProcessIdentity, Result, task_revision_digest};
@@ -30,7 +28,6 @@ use tokio::process::Child;
 use tokio::process::Command;
 
 const MAX_ENVIRONMENT: usize = 256;
-const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 const SIGNAL_GRACE: Duration = Duration::from_secs(10);
 const RUNTIME_CLEANUP_BOUND: Duration = Duration::from_secs(2);
@@ -140,11 +137,12 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
     let mut cwd = std::env::current_dir()
         .map_err(|error| io_error("locate supervisor working directory", error))?;
     let mut handoff: Option<Handoff> = None;
-    let mut restart_budget = DaemonRestartBudget::default();
+    let mut held = None;
     let mut daemon: Option<Child> = None;
     let mut runtimes: Vec<RuntimeChild> = Vec::new();
     let mut retry_at = tokio::time::Instant::now();
-    let mut restart_delay = Duration::from_millis(250);
+    let mut started = retry_at;
+    let mut restart_delay = Duration::ZERO;
     let mut stopping = false;
     let mut owner_stop_pending = false;
     let prior_owner_stop = owner_stop_marker(&root);
@@ -159,6 +157,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
     loop {
         if daemon.is_none()
             && !stopping
+            && held.is_none()
             && !owner_stop_pending
             && signal_stop_at.is_none()
             && tokio::time::Instant::now() >= retry_at
@@ -169,10 +168,6 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
             let candidate = handoff
                 .as_ref()
                 .filter(|plan| plan.phase == UpdatePhase::Committed);
-            let candidate_start = candidate.is_some();
-            if !candidate_start {
-                restart_budget.record_start();
-            }
             let result = if let Some(plan) = candidate {
                 let update = &plan.update;
                 verify_candidate(update).and_then(|()| {
@@ -201,6 +196,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                             )
                         })?);
                     }
+                    started = tokio::time::Instant::now();
                     daemon = Some(child);
                 }
                 Err(error) => {
@@ -210,16 +206,10 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                     {
                         plan.phase = UpdatePhase::Held;
                     }
-                    if !candidate_start
-                        && !owner_stop_pending
-                        && signal_stop_at.is_none()
-                        && restart_budget.exhausted()
-                    {
-                        return daemon_restart_exhausted(&root);
-                    }
                     eprintln!("Swarm supervisor could not start daemon: {error}");
+                    restart_delay =
+                        RestartManager::next_delay(&root, restart_delay, Duration::ZERO);
                     retry_at = tokio::time::Instant::now() + restart_delay;
-                    restart_delay = (restart_delay * 2).min(MAX_RESTART_DELAY);
                 }
             }
         }
@@ -239,17 +229,18 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                 owner_stop_pending |= owner_stop_marker(&root)
                     .is_some_and(|marker| Some(marker) != prior_owner_stop);
                 reap(&mut runtimes).await;
+                if let Some((cause, fact)) = held
+                    && RestartManager::input(cause, &root) != fact
+                {
+                    held = None;
+                }
                 if daemon.is_none() && owner_stop_pending {
                     stopping = true;
                 }
                 if let Some(child) = daemon.as_mut() {
                     match child.try_wait() {
-                        Ok(Some(_)) => {
+                        Ok(Some(status)) => {
                             daemon = None;
-                            let candidate_exit = matches!(
-                                handoff.as_ref().map(|plan| plan.phase),
-                                Some(UpdatePhase::Candidate(_))
-                            );
                             match handoff.as_ref().map(|plan| plan.phase) {
                                 Some(UpdatePhase::Staged) => handoff = None,
                                 Some(UpdatePhase::Candidate(_)) => {
@@ -261,11 +252,15 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                             }
                             if owner_stop_pending || signal_stop_at.is_some() {
                                 stopping = true;
-                            } else if !candidate_exit && restart_budget.exhausted() {
-                                return daemon_restart_exhausted(&root);
+                            } else if let Some(cause) = RestartManager::permanent(status.code()) {
+                                cause.report_once(&root)?;
+                                held = Some((cause, cause.input(&root)));
+                            } else if status.code() == Some(RestartManager::RESTART.into()) {
+                                retry_at = tokio::time::Instant::now();
+                                restart_delay = Duration::ZERO;
                             } else {
+                                restart_delay = RestartManager::next_delay(&root, restart_delay, started.elapsed());
                                 retry_at = tokio::time::Instant::now() + restart_delay;
-                                restart_delay = (restart_delay * 2).min(MAX_RESTART_DELAY);
                             }
                         }
                         Ok(None) => {}
@@ -329,8 +324,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                                 let update = handoff.take().expect("candidate was matched").update;
                                 executable = update.binary;
                                 cwd = update.cwd;
-                                restart_delay = Duration::from_millis(250);
-                                restart_budget = DaemonRestartBudget::default();
+                                restart_delay = Duration::ZERO;
                                 Ok(daemon_pid)
                             }
                             UpdateAction::VerifyRollback { attempt, previous_sha256 }
@@ -348,11 +342,11 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                                 match verified.and_then(|()| spawn_daemon(&executable, &cwd, &root, &mcp_url, self_birth, None)) {
                                     Ok(child) => {
                                         let pid = child.id();
+                                        started = tokio::time::Instant::now();
                                         daemon = Some(child);
                                         handoff = None;
-                                        restart_delay = Duration::from_millis(250);
-                                        restart_budget = DaemonRestartBudget::default();
-                                        restart_budget.record_start();
+                                        restart_delay = Duration::ZERO;
+                                        held = None;
                                         Ok(pid)
                                     }
                                     Err(error) => Err(error),
@@ -365,7 +359,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                     _ => {}
                 }
             }
-            _ = tokio::time::sleep_until(retry_at), if daemon.is_none() && !stopping && !owner_stop_pending && signal_stop_at.is_none() && handoff.as_ref().is_none_or(|plan| plan.phase != UpdatePhase::Held) => {}
+            _ = tokio::time::sleep_until(retry_at), if daemon.is_none() && held.is_none() && !stopping && !owner_stop_pending && signal_stop_at.is_none() && handoff.as_ref().is_none_or(|plan| plan.phase != UpdatePhase::Held) => {}
         }
 
         if stopping {
@@ -676,20 +670,6 @@ fn verify_candidate(update: &ContainerUpdate) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn daemon_restart_exhausted(root: &Path) -> Result<()> {
-    let manager = RestartManager::ContainerSupervisor;
-    // Retain one unresolved exhaustion identity across automatic restarts:
-    // a persistent failure must not mint a new marker per container cycle.
-    // Only a recovered daemon run imports (and clears) the record.
-    let retained = restart_failures(root)
-        .map(|records| records.iter().any(|record| record.manager == manager))
-        .unwrap_or(false);
-    if !retained {
-        record_restart_failure(root, ulid::Ulid::generate(), manager)?;
-    }
-    Err(Error::new(ErrorCode::Internal, manager.reason()))
 }
 
 fn update_unconfirmed() -> Error {

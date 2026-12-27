@@ -21,7 +21,7 @@
 
 - Уведомление только сообщает; авторизация и изменение состояния требуют отдельной команды владельца.
 - Каждый текст проходит SecretScan/redaction до отправки. Ошибка redaction не даёт отправить тело.
-- For a channel attached to an Envelope, commit the Envelope before sending its signal. The service manager or container supervisor records restart exhaustion while the daemon is down. `swarm status` reads the bounded record with the reason and recovery action. Startup imports the stable crash identity into one owner Envelope, then retires the pending record.
+- For a channel attached to an Envelope, commit the Envelope before sending its signal. While the daemon is down the supervisor records a permanent startup refusal once. `swarm status` shows the reason and recovery action. Startup imports the incident into one Owner Envelope, then retires the pending record.
 - Никакой канал не обязан иметь доступ к живому демону, чтобы ОС сохранить crash record; создание Envelope и inbox Delivery происходит после восстановления Store.
 - Системный сигнал и внешние каналы необязательны. Их секреты хранятся только при включённом канале; локальный режим может работать без отдельного почтового или мессенджерного аккаунта.
 - Если внешний канал включён, его credential используется только каналом и не копируется агенту. В локальном режиме под одной ОС-учёткой это не защита от произвольного кода того же владельца.

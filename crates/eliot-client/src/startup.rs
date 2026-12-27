@@ -58,7 +58,7 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
             "a read-only Store stand cannot start a daemon",
         ));
     }
-    let _startup = match startup_guard(data_dir, acl_problem.as_ref()) {
+    let startup = match startup_guard(data_dir, acl_problem.as_ref()) {
         Ok(guard) => guard,
         Err(error) if error.code == ErrorCode::OperatorBusy => {
             let deadline = tokio::time::Instant::now() + STARTUP_WAIT;
@@ -77,7 +77,11 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
     if acl_problem.is_none() && probe(data_dir).await? {
         return Ok(false);
     }
-    let started = start_daemon_process(swarm_executable, data_dir).await?;
+    let (started, supervised) = start_daemon_process(swarm_executable, data_dir).await?;
+    if supervised {
+        // The supervisor needs the operator lock to start its selected image.
+        drop(startup);
+    }
     let deadline = tokio::time::Instant::now() + STARTUP_WAIT;
     loop {
         if daemon_ready(data_dir).await {
@@ -124,7 +128,11 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
             }
             return Err(Error::new(
                 ErrorCode::Unavailable,
-                "daemon did not become ready within 30 seconds",
+                if supervised {
+                    "the installed daemon supervisor did not start the daemon within 30 seconds; run `swarm status` for the pending reason"
+                } else {
+                    "daemon did not become ready within 30 seconds"
+                },
             ));
         }
         pause_before_probe(deadline).await;
@@ -228,8 +236,25 @@ pub async fn pause_before_probe(deadline: tokio::time::Instant) {
     .await;
 }
 
-/// Start the supplied Swarm executable and return the start time for diagnostics.
-pub async fn start_daemon_process(executable: &Path, data_dir: &Path) -> Result<u128> {
+fn supervisor_running(root: &Path) -> Result<bool> {
+    let path = root.join(crate::data_dir::SUPERVISOR_LOCK);
+    if crate::symlink_probe(&path, "inspect daemon supervisor lock")?.is_none() {
+        return Ok(false);
+    }
+    crate::data_dir::validate_private_file(&path)?;
+    let file = std::fs::File::open(path)
+        .map_err(|error| crate::io_error("open daemon supervisor lock", error))?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(crate::io_error("probe daemon supervisor lock", error))
+        }
+    }
+}
+
+/// Return the diagnostic start time and whether the supervisor owns startup.
+pub async fn start_daemon_process(executable: &Path, data_dir: &Path) -> Result<(u128, bool)> {
     // Owner stop is acknowledged before the daemon releases its lock. Read the
     // recorded identity before the marker, which the next daemon clears before
     // publishing its own identity.
@@ -251,12 +276,31 @@ pub async fn start_daemon_process(executable: &Path, data_dir: &Path) -> Result<
     }
 
     let started = daemon_now_ms();
+    let supervised = crate::symlink_probe(
+        &data_dir.join(crate::data_dir::SUPERVISOR_IMAGE),
+        "inspect installed daemon supervisor",
+    )?
+    .is_some();
+    let action = if supervised {
+        // After Owner stop the supervisor can still be reaping its child.
+        let deadline = tokio::time::Instant::now() + STARTUP_RPC_TIMEOUT;
+        while supervisor_running(data_dir)? {
+            if !crate::owner_stopped(data_dir) || tokio::time::Instant::now() >= deadline {
+                return Ok((started, true));
+            }
+            pause_before_probe(deadline).await;
+        }
+        // Concurrent starts still contend for the exclusive lock in the child.
+        "run-scheduled-daemon"
+    } else {
+        "--foreground"
+    };
     #[cfg(windows)]
-    crate::platform::windows::start_background_daemon_executable(executable, data_dir)?;
+    crate::platform::windows::start_background_daemon_executable(executable, data_dir, action)?;
     #[cfg(not(windows))]
-    crate::start_detached_daemon(executable, data_dir)
+    crate::start_detached_daemon(executable, data_dir, action)
         .map_err(|error| crate::io_error("start background daemon", error))?;
-    Ok(started)
+    Ok((started, supervised))
 }
 
 /// The separate operator transition fence coordinates with update and cleanup.

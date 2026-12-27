@@ -4,8 +4,8 @@ use crate::common::now_ms;
 use eliot_client::data_dir::check_acl_repair_target;
 use eliot_client::data_dir::{
     AGENT_ROOT_LOCATOR, DAEMON_INFO_FILE, DATA_DIR_ACL_UNREPAIRABLE_LOCATION,
-    DATA_DIR_OWNER_LOCATION, OWNER_STOP_FILE, OWNER_TOKEN_FILE, absolute_path, default_data_dir,
-    read_existing_owner_token, read_only_stand_exists, refuse_package_redirected,
+    DATA_DIR_OWNER_LOCATION, OWNER_STOP_FILE, OWNER_TOKEN_FILE, SUPERVISOR_IMAGE, absolute_path,
+    default_data_dir, read_existing_owner_token, read_only_stand_exists, refuse_package_redirected,
     refuse_unverified_write, repairable_data_dir_acl, selected_root_pointer_dir, unavailable,
     unsafe_data_dir_error, validate_private_root, validate_text,
 };
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) use eliot_store::MAX_CONFIG_BYTES;
 
@@ -188,7 +188,7 @@ pub(crate) fn unrepairable_root_acl(error: &Error) -> bool {
     )
 }
 
-pub(crate) fn repair_startup_data_root(path: &Path) -> Result<Vec<ForeignDataDirAce>> {
+pub fn repair_startup_data_root(path: &Path) -> Result<Vec<ForeignDataDirAce>> {
     // DataDir::open handles a new root and reports any other refusal.
     #[cfg(windows)]
     if let Err(error) = DataDir::open_existing(path)
@@ -453,6 +453,21 @@ impl DataDir {
         self.owner_token
             .as_deref()
             .expect("owner token is present when opened for daemon")
+    }
+
+    /// Only the scheduled action holds this lock. The daemon lock still
+    /// exclusively authorizes opening the Store.
+    pub fn try_supervisor_lock(&self) -> Result<Option<File>> {
+        let path = self.path.join(eliot_client::data_dir::SUPERVISOR_LOCK);
+        let file = open_or_create_lock_file(&path)?;
+        validate_private_file(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => {
+                Err(io_error("lock daemon supervisor", error))
+            }
+        }
     }
 
     /// Acquire the single-daemon lock. The returned guard releases it on drop.
@@ -1124,58 +1139,88 @@ pub fn crash_dir(data_root: &Path) -> PathBuf {
     data_root.join("crashes")
 }
 
-pub struct DaemonRestartLimit {
-    pub burst: u32,
-    pub interval: Duration,
-}
-
-pub const DAEMON_RESTART_LIMIT: DaemonRestartLimit = DaemonRestartLimit {
-    burst: 4,
-    interval: Duration::from_secs(4 * 60),
-};
-
-impl DaemonRestartLimit {
-    pub fn retry_delay(&self) -> Duration {
-        self.interval / self.burst
-    }
-}
-
-/// An external supervisor's start window. It counts attempts to start the
-/// daemon, including a launch that fails before a process exists.
-#[derive(Default)]
-pub struct DaemonRestartBudget {
-    window: Option<(Instant, u32)>,
-}
-
-impl DaemonRestartBudget {
-    pub fn record_start(&mut self) {
-        if let Some((first, starts)) = &mut self.window
-            && first.elapsed() < DAEMON_RESTART_LIMIT.interval
-        {
-            *starts = starts.saturating_add(1);
-        } else {
-            self.window = Some((Instant::now(), 1));
-        }
-    }
-
-    pub fn exhausted(&self) -> bool {
-        self.window.is_some_and(|(first, starts)| {
-            first.elapsed() < DAEMON_RESTART_LIMIT.interval && starts >= DAEMON_RESTART_LIMIT.burst
-        })
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestartManager {
     Systemd,
     WindowsTaskScheduler,
     ContainerSupervisor,
+    Configuration,
+    StoreSchema,
+    Release,
+    CrashLoop,
 }
 
 impl RestartManager {
+    pub const RESTART: u8 = 75;
+    pub const CONFIGURATION: u8 = 78;
+    pub const STORE_SCHEMA: u8 = 79;
+
+    pub fn permanent(code: Option<i32>) -> Option<Self> {
+        match u8::try_from(code?).ok()? {
+            Self::CONFIGURATION => Some(Self::Configuration),
+            Self::STORE_SCHEMA => Some(Self::StoreSchema),
+            _ => None,
+        }
+    }
+
+    pub fn report_once(self, root: &Path) -> Result<()> {
+        validate_private_root(root)?;
+        if restart_failures(root)?.iter().any(|f| f.manager == self) {
+            return Ok(());
+        }
+        let dir = crash_dir(root);
+        ensure_private_root(&dir)?;
+        if restart_failure_ids(root)?.len() == MAX_MARKERS_PER_CODE {
+            return Err(restart_evidence_error());
+        }
+        let id = ulid::Ulid::generate();
+        let bytes = serde_json::to_vec(&RestartFailure {
+            id: id.to_string(),
+            manager: self,
+            occurred_at: now_ms(),
+        })
+        .map_err(|_| restart_evidence_error())?;
+        replace_private_file(&dir, &restart_failure_name(id), &bytes)
+    }
+
+    pub fn input(self, root: &Path) -> [Option<std::time::SystemTime>; 3] {
+        let stamp = |name| {
+            fs::metadata(root.join(name))
+                .and_then(|m| m.modified())
+                .ok()
+        };
+        let (source, sidecar) = match self {
+            Self::Configuration => (stamp("config.toml"), None),
+            Self::StoreSchema => (stamp("eliot.db"), stamp("eliot.db-wal")),
+            _ => (None, None),
+        };
+        [source, sidecar, stamp(SUPERVISOR_IMAGE)]
+    }
+
+    pub fn next_delay(root: &Path, delay: Duration, uptime: Duration) -> Duration {
+        let next = if uptime >= eliot_client::startup::STARTUP_WAIT {
+            Duration::from_secs(1)
+        } else {
+            delay.saturating_add(Duration::from_secs(1))
+        };
+        // One notice per streak, even if a later start imports the marker.
+        if next == Duration::from_secs(3)
+            && let Err(error) = Self::CrashLoop.report_once(root)
+        {
+            eprintln!("Cannot record repeated daemon failures: {error}");
+        }
+        next
+    }
+
     pub fn reason(self) -> &'static str {
         match self {
+            Self::Configuration => "Daemon startup rejected the configuration.",
+            Self::StoreSchema => "The daemon cannot open this Store schema.",
+            Self::Release => "The approved daemon image or update decision cannot be verified.",
+            Self::CrashLoop => {
+                "The daemon repeatedly failed to start or exited shortly after launch."
+            }
             Self::Systemd => {
                 "The user systemd manager rejected the Swarm daemon start (start-limit-hit)."
             }
@@ -1190,6 +1235,14 @@ impl RestartManager {
 
     pub fn recovery_action(self) -> &'static str {
         match self {
+            Self::Configuration => "Correct config.toml using the daemon startup diagnostic.",
+            Self::StoreSchema => "Install a compatible release or restore a verified Store backup.",
+            Self::Release => {
+                "Preserve the Store and update evidence; verify the release and reinstall daemon autostart."
+            }
+            Self::CrashLoop => {
+                "Check the daemon log and crash evidence. The supervisor keeps retrying."
+            }
             Self::Systemd => {
                 "Review the Swarm user unit in the journal, correct the failure, then reset its failed state and start it."
             }
@@ -1215,37 +1268,6 @@ pub struct RestartFailure {
 
 pub(crate) fn restart_failure_name(id: ulid::Ulid) -> String {
     format!("{RESTART_FAILURE_PREFIX}{id}.json")
-}
-
-pub fn record_restart_failure(
-    data_root: &Path,
-    id: ulid::Ulid,
-    manager: RestartManager,
-) -> eliot_core::Result<()> {
-    eliot_client::data_dir::validate_private_root(data_root)?;
-    let dir = crash_dir(data_root);
-    ensure_private_root(&dir)?;
-    let name = restart_failure_name(id);
-    if dir
-        .join(&name)
-        .try_exists()
-        .map_err(|_| restart_evidence_error())?
-    {
-        return Ok(());
-    }
-    if restart_failure_ids(data_root)?.len() == MAX_MARKERS_PER_CODE {
-        return Err(eliot_core::Error::new(
-            ErrorCode::SourceIntegrity,
-            "Unimported daemon restart evidence has reached its file limit",
-        ));
-    }
-    let marker = RestartFailure {
-        id: id.to_string(),
-        manager,
-        occurred_at: now_ms(),
-    };
-    let bytes = serde_json::to_vec(&marker).map_err(|_| restart_evidence_error())?;
-    replace_private_file(&dir, &name, &bytes)
 }
 
 pub(crate) fn restart_evidence_error() -> eliot_core::Error {

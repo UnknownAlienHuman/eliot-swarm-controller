@@ -466,10 +466,9 @@ pub(super) async fn start_update(
     .await
 }
 
-#[cfg(target_os = "linux")]
 pub(super) async fn wait_for_supervised_daemon(
     data_dir: &Path,
-    pid: u32,
+    pid: Option<u32>,
     previous: &DaemonInfo,
     publication_only: bool,
     since_ms: u128,
@@ -591,7 +590,7 @@ async fn start_owned_inner(
     let mut stderr = StartupStderr::default();
     let result = wait_for_ready(
         data_dir,
-        pid,
+        Some(pid),
         previous.as_ref(),
         start_ms,
         use_stand_owner,
@@ -744,7 +743,7 @@ impl StartupStderr {
 
 async fn wait_for_ready(
     data_dir: &Path,
-    pid: u32,
+    pid: Option<u32>,
     previous: Option<&DaemonInfo>,
     start_ms: u128,
     use_stand_owner: bool,
@@ -757,7 +756,9 @@ async fn wait_for_ready(
         if let Some(current) = daemon_info(data_dir).map_err(Failure::for_read)?
             && Some(&current) != previous
         {
-            if current.pid != pid {
+            if let Some(pid) = pid
+                && current.pid != pid
+            {
                 return Err(Failure::new(
                     4,
                     format!(
@@ -787,11 +788,19 @@ async fn wait_for_ready(
             return Err(startup_failure(failure, data_dir, &log_path));
         }
         check_process()?;
-        if Instant::now() >= deadline {
+        // A scheduled candidate has no CLI-owned process handle. While it
+        // holds daemon.lock it can still publish, so it is not a failed start.
+        if Instant::now() >= deadline
+            && !(pid.is_none()
+                && publication_only
+                && eliot_daemon::DataDir::open_existing(data_dir)
+                    .and_then(|data| data.acquire_daemon_lock())
+                    .is_err_and(|error| error.code == ErrorCode::DaemonAlreadyRunning))
+        {
             return Err(Failure::new(
                 5,
                 format!(
-                    "release daemon PID {pid} did not become ready; read {}",
+                    "release daemon did not become ready; read {}",
                     log_path.display()
                 ),
             ));

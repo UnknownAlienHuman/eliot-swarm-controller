@@ -171,7 +171,11 @@ async fn read_child_stream(stream: impl AsyncRead + Unpin, limit: usize) -> Resu
     unsafe_code,
     reason = "The child calls async-signal-safe setsid before exec to leave the caller's session."
 )]
-pub fn start_detached_daemon(executable: &Path, data_dir: &Path) -> std::io::Result<()> {
+pub fn start_detached_daemon(
+    executable: &Path,
+    data_dir: &Path,
+    action: &str,
+) -> std::io::Result<()> {
     #[expect(
         clippy::disallowed_methods,
         clippy::disallowed_types,
@@ -182,7 +186,7 @@ pub fn start_detached_daemon(executable: &Path, data_dir: &Path) -> std::io::Res
         .arg("--data-dir")
         .arg(data_dir)
         .arg("daemon")
-        .arg("--foreground")
+        .arg(action)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
