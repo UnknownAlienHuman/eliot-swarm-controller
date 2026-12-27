@@ -28,115 +28,34 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Worker-local invalidation only. Neither an inconclusive read nor a watch
-/// notification changes the Store's unknown turn or its reason.
+/// Worker-local invalidation only. An inconclusive read never changes the
+/// Store's unknown turn or its reason: it only arms this wait, so the turn
+/// is probed again after a Store change of its Agent, generation or turn,
+/// a daemon restart, or an explicit Owner `maintenance.run`.
 #[derive(Default)]
 pub(crate) struct HistoryScan {
     waiting: Arc<Mutex<HashMap<HistoricalTurnCursor, HistoryWait>>>,
-    #[cfg(any(windows, target_os = "linux"))]
-    roots: HashMap<std::path::PathBuf, Option<crate::fs_invalidation::WorkspaceInvalidation>>,
 }
 
 struct HistoryWait {
     revision: Option<[i64; 4]>,
-    #[cfg(any(windows, target_os = "linux"))]
-    source: Option<(String, Vec<std::path::PathBuf>)>,
 }
 
 impl HistoryScan {
     // Subscribe before native I/O. Only a completed probe can suppress a
-    // future one, and only if no notification removed its entry meanwhile.
+    // future one.
     fn observe(
         &mut self,
         key: &HistoricalTurnCursor,
         revision: [i64; 4],
         turn: Option<&HistoricalTurn>,
     ) {
-        #[cfg(any(windows, target_os = "linux"))]
-        let source = turn.map(|turn| {
-            let roots = super::PluginHost::history_roots(turn);
-            for root in &roots {
-                self.watch(root);
-            }
-            (turn.native_ref.clone(), roots)
-        });
         self.waiting.lock_recover().insert(
             key.clone(),
             HistoryWait {
                 revision: turn.is_none().then_some(revision),
-                #[cfg(any(windows, target_os = "linux"))]
-                source,
             },
         );
-    }
-
-    #[cfg(any(windows, target_os = "linux"))]
-    fn watch(&mut self, root: &std::path::Path) -> bool {
-        use crate::fs_invalidation::{WatchChange, WorkspaceInvalidation};
-        use notify::{EventKind, event::ModifyKind};
-        if self.roots.contains_key(root) {
-            return false;
-        }
-        let waiting = self.waiting.clone();
-        let path = root.to_owned();
-        let watch = tokio::task::block_in_place(|| {
-            if !root.is_dir() {
-                return None;
-            }
-            WorkspaceInvalidation::watch_paths(
-                vec![(root.to_owned(), notify::RecursiveMode::Recursive)],
-                || {},
-                move |file, kind| {
-                    // A restored subtree need not report individual files.
-                    if file == path
-                        || matches!(kind, EventKind::Modify(ModifyKind::Name(_))) && file.is_dir()
-                    {
-                        return WatchChange::Rebind;
-                    }
-                    let name = file.to_string_lossy();
-                    waiting.lock_recover().retain(|_, wait| {
-                        !wait.source.as_ref().is_some_and(|(id, roots)| {
-                            roots.contains(&path) && name.contains(id.as_str())
-                        })
-                    });
-                    WatchChange::Ignore
-                },
-            )
-            .ok()
-        });
-        let connected = watch.is_some();
-        self.roots.insert(root.to_owned(), watch);
-        connected
-    }
-
-    #[cfg(any(windows, target_os = "linux"))]
-    fn refresh(&mut self) {
-        let roots: HashSet<_> = self
-            .waiting
-            .lock_recover()
-            .values()
-            .filter_map(|wait| wait.source.as_ref())
-            .flat_map(|(_, roots)| roots.iter().cloned())
-            .collect();
-        self.roots.retain(|root, _| roots.contains(root));
-        for root in roots {
-            // A lost watch or restoration of a missing directory leaves a
-            // gap. Rebind before reading so changes during I/O stay pending.
-            let lost = match self.roots.get(&root) {
-                Some(Some(watch)) if watch.revision().is_some() => continue,
-                Some(Some(_)) => true,
-                _ => false,
-            };
-            self.roots.remove(&root);
-            if self.watch(&root) || lost {
-                self.waiting.lock_recover().retain(|_, wait| {
-                    !wait
-                        .source
-                        .as_ref()
-                        .is_some_and(|(_, roots)| roots.contains(&root))
-                });
-            }
-        }
     }
 }
 
@@ -213,10 +132,6 @@ impl Router {
         use std::sync::atomic::Ordering;
         let mut after = None;
         let mut live = HashSet::new();
-        #[cfg(any(windows, target_os = "linux"))]
-        if let Some(scan) = scan.as_mut() {
-            scan.refresh();
-        }
         let mut readers = tokio::task::JoinSet::new();
         let mut failure = None;
         while self.inner.mode.load(Ordering::SeqCst) == super::MODE_OPEN {
@@ -262,8 +177,8 @@ impl Router {
                 let Some(turn) = turn else { continue };
                 let router = self.clone();
                 readers.spawn(async move {
-                    router.reconcile_historical_turn(&turn).await?;
-                    Ok::<_, Error>((key, revision))
+                    let finished = router.reconcile_historical_turn(&turn).await?;
+                    Ok::<_, Error>((key, revision, finished))
                 });
                 // Binding lookup is synchronous. Let sibling maintenance
                 // workers and shutdown run during a large startup pass.
@@ -285,8 +200,9 @@ impl Router {
                     &error,
                 ))
             }) {
-                Ok((key, revision)) => {
-                    if let Some(scan) = scan.as_ref()
+                Ok((key, revision, finished)) => {
+                    if finished
+                        && let Some(scan) = scan.as_ref()
                         && self.inner.mode.load(Ordering::SeqCst) == super::MODE_OPEN
                         && let Some(wait) = scan.waiting.lock_recover().get_mut(&key)
                     {
@@ -301,20 +217,26 @@ impl Router {
         failure.map_or(Ok(()), Err)
     }
 
-    pub(super) async fn reconcile_historical_turn(&self, turn: &HistoricalTurn) -> Result<()> {
+    /// A completed probe returns `true`: its inconclusive outcome arms the
+    /// wait until the next Store change. A read that failed with
+    /// `native_readback` or `unavailable` returns `false` after logging, so
+    /// it counts as unfinished and never arms the wait.
+    pub(super) async fn reconcile_historical_turn(&self, turn: &HistoricalTurn) -> Result<bool> {
         use eliot_core::api::harness::TurnHistoryReadback;
         use std::sync::atomic::Ordering;
         if self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN {
-            return Ok(());
+            return Ok(true);
         }
         let reader =
             eliot_core::api::HarnessCapabilities::of(&turn.agent.harness).turn_history_readback;
-        let status = if let Some((_, status)) = turn.retained_terminal {
-            Some(status)
+        let (status, finished) = if let Some((_, status)) = turn.retained_terminal {
+            (Some(status), true)
         } else if reader == Some(TurnHistoryReadback::HistoryFile) {
             let result = self.inner.plugin_host.historical_turn_evidence(turn).await;
-            self.historical_readback(turn, "native.turn_evidence", result)
-                .flatten()
+            match self.historical_readback(turn, "native.turn_evidence", result) {
+                Ok(outcome) => (outcome.flatten(), true),
+                Err(_) => (None, false),
+            }
         } else if reader == Some(TurnHistoryReadback::OwnedSnapshot)
             && turn.agent.generation == turn.generation
             && turn.agent.native_scope.as_deref() == Some(turn.native_scope.as_str())
@@ -328,32 +250,38 @@ impl Router {
                 .plugin_host
                 .snapshot_turn(&turn.agent, command, &turn.turn_id)
                 .await;
-            self.historical_readback(turn, "agent.snapshot", result)
-                .filter(|snapshot| {
-                    snapshot["command_id"].as_str() == Some(command)
-                        && snapshot["last_turn"]["command_id"].as_str() == Some(command)
-                        && snapshot["native_ref"].as_str() == Some(turn.native_ref.as_str())
-                        && turn_inactive_proof(
-                            snapshot,
-                            &turn.agent.id,
-                            turn.generation,
-                            &turn.turn_id,
-                        )
-                        .is_some()
-                })
-                .and_then(|snapshot| {
-                    eliot_core::api::TurnResolveStatus::parse(
-                        snapshot["last_turn"]["status"].as_str()?,
-                    )
-                    .ok()
-                })
+            match self.historical_readback(turn, "agent.snapshot", result) {
+                Ok(snapshot) => (
+                    snapshot
+                        .filter(|snapshot| {
+                            snapshot["command_id"].as_str() == Some(command)
+                                && snapshot["last_turn"]["command_id"].as_str() == Some(command)
+                                && snapshot["native_ref"].as_str() == Some(turn.native_ref.as_str())
+                                && turn_inactive_proof(
+                                    snapshot,
+                                    &turn.agent.id,
+                                    turn.generation,
+                                    &turn.turn_id,
+                                )
+                                .is_some()
+                        })
+                        .and_then(|snapshot| {
+                            eliot_core::api::TurnResolveStatus::parse(
+                                snapshot["last_turn"]["status"].as_str()?,
+                            )
+                            .ok()
+                        }),
+                    true,
+                ),
+                Err(_) => (None, false),
+            }
         } else {
-            None
+            (None, true)
         };
         if let Some(status) = status {
             let mut store = self.inner.store.admission().await;
             if self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN {
-                return Ok(());
+                return Ok(true);
             }
             let events = store.settle_historical_turn(turn, status, now_ms())?;
             self.publish_locked(&events);
@@ -361,7 +289,7 @@ impl Router {
                 self.signal_progress();
             }
         }
-        Ok(())
+        Ok(finished)
     }
 
     fn historical_readback<T>(
@@ -369,9 +297,9 @@ impl Router {
         turn: &HistoricalTurn,
         method: &str,
         read: Result<T>,
-    ) -> Option<T> {
+    ) -> Result<Option<T>> {
         match read {
-            Ok(result) => Some(result),
+            Ok(result) => Ok(Some(result)),
             Err(error) => {
                 let policy = self.secret_policy_snapshot();
                 let detail = eliot_plugin::turn_readback::history_failure_for_log(&error);
@@ -390,7 +318,14 @@ impl Router {
                     ],
                     detail.as_ref(),
                 );
-                None
+                if matches!(
+                    error.code,
+                    ErrorCode::NativeReadback | ErrorCode::Unavailable
+                ) {
+                    Err(error)
+                } else {
+                    Ok(None)
+                }
             }
         }
     }

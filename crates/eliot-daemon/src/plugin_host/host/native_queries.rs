@@ -124,45 +124,6 @@ impl PluginHost {
             .map_err(|_| Error::new(ErrorCode::Unavailable, "Muse custody probe stopped"))?
     }
 
-    /// Watch only session directories selected by the retained environment.
-    /// Paths are wake hints; the adapter still verifies the store and turn.
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) fn history_roots(turn: &eliot_store::HistoricalTurn) -> Vec<std::path::PathBuf> {
-        use std::path::PathBuf;
-        if !eliot_plugin::turn_readback::is_native_uuid(&turn.native_ref) {
-            return Vec::new();
-        }
-        let env = history_environment(&turn.profile);
-        let (home, default, dirs): (_, _, &[&str]) = match turn.agent.harness.as_str() {
-            "codex" => (
-                turn.profile["native_store_binding"]["home"]
-                    .as_str()
-                    .or_else(|| env["CODEX_HOME"].as_str()),
-                ".codex",
-                &["sessions", "archived_sessions"],
-            ),
-            "claude" => (env["CLAUDE_CONFIG_DIR"].as_str(), ".claude", &["projects"]),
-            "muse" => (None, ".muse", &["sessions"]),
-            _ => return Vec::new(),
-        };
-        let homes = match home {
-            Some(path) => vec![PathBuf::from(path)],
-            None => ["HOME", "USERPROFILE"]
-                .into_iter()
-                .filter_map(|name| {
-                    env[name]
-                        .as_str()
-                        .map(|path| PathBuf::from(path).join(default))
-                })
-                .collect(),
-        };
-        homes
-            .into_iter()
-            .filter(|path| path.is_absolute())
-            .flat_map(|home| dirs.iter().map(move |dir| home.join(dir)))
-            .collect()
-    }
-
     pub(crate) async fn historical_turn_evidence(
         &self,
         turn: &eliot_store::HistoricalTurn,

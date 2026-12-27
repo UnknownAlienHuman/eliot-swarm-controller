@@ -1952,9 +1952,7 @@ const REBUILD_PLAN_REFS: &str = "
     DELETE FROM cleanup_refs;
     INSERT INTO cleanup_refs
         SELECT p.id,json_extract(i.value,'$.artifact.id')
-        FROM main.cleanup_plans p, json_each(p.body,'$.items') i;
-    DELETE FROM cleanup_refs_version;
-    INSERT INTO cleanup_refs_version SELECT data_version FROM pragma_data_version;";
+        FROM main.cleanup_plans p, json_each(p.body,'$.items') i;";
 
 const TOMBSTONES: &str = "SELECT a.id FROM artifacts a INDEXED BY artifacts_removed
     WHERE a.cleanup_state='removed' AND json_extract(a.body,'$.kind')<>'native_session'
@@ -2084,7 +2082,6 @@ impl Store {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS artifacts_removed ON artifacts(seq,id)
                 WHERE cleanup_state='removed' AND json_extract(body,'$.kind')<>'native_session';
-             CREATE TEMP TABLE cleanup_refs_version(version INTEGER);
              CREATE TEMP TABLE cleanup_refs(plan TEXT, artifact TEXT);
              CREATE INDEX temp.cleanup_refs_plan ON cleanup_refs(plan);
              CREATE INDEX temp.cleanup_refs_artifact ON cleanup_refs(artifact);
@@ -2116,10 +2113,7 @@ impl Store {
         // pinned rows remain. A positive hint never authorizes deletion.
         if matches!(batch, CleanupPrune::Tombstones)
             && !db!(self.connection.query_row(
-                &format!(
-                    "SELECT version<>data_version OR EXISTS({TOMBSTONES} AND {UNPINNED})
-                          FROM cleanup_refs_version,pragma_data_version"
-                ),
+                &format!("SELECT EXISTS({TOMBSTONES} AND {UNPINNED})"),
                 [],
                 |row| row.get::<_, bool>(0)
             ))
@@ -2152,15 +2146,9 @@ impl Store {
                 )
             }
             CleanupPrune::Tombstones => {
-                // An out-of-band commit bypasses TEMP triggers. Check under
-                // BEGIN IMMEDIATE, before relying on the connection-local index.
-                if !db!(tx.query_row(
-                    "SELECT version=data_version FROM cleanup_refs_version,pragma_data_version",
-                    [],
-                    |row| row.get::<_, bool>(0)
-                )) {
-                    tx.execute_batch(REBUILD_PLAN_REFS).map_err(sql_error!())?;
-                }
+                // The connection-local index is built once at Store open
+                // and maintained by the TEMP triggers above; the
+                // pin check below stays inside this deleting transaction.
                 let deleted = tx
                     .execute(
                         &format!(
