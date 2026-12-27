@@ -271,7 +271,7 @@ pub enum TaskLaunchRefusal<'a> {
 
 pub const TASK_ADOPTION_PROJECT_DRIFT: &str = "task.adoption.project_drift";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum TaskIntentWork {
     Dispatch,
     Readback,
@@ -280,6 +280,39 @@ pub enum TaskIntentWork {
     /// The cause cannot change by itself. Keep one Owner-visible reason and
     /// no timer; an Owner action, a restart or a new fact re-evaluates it.
     AwaitOwner,
+    /// Family exit was proved, but the original journal or WIP source is gone.
+    /// This is a scheduling observation, never a Stop proof.
+    MissingAfterExit(ProcessIdentity),
+}
+
+fn cancelled_exit_wait_on(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    kind: &str,
+    process: &ProcessIdentity,
+) -> Result<bool> {
+    validate_process_identity(process)?;
+    Ok(db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_attempts a
+           ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
+         JOIN task_attempt_custody c ON c.task_id=t.id AND c.gen=t.gen AND c.attempt_id=a.attempt_id
+         WHERE t.id=?1 AND t.gen=?2 AND a.attempt_id=?3 AND t.status='cancelled'
+           AND a.status IN ('stopping','lost') AND c.stop_proof_json IS NULL
+           AND c.process_identity_json=?4
+           AND c.custody_namespace=(SELECT namespace FROM custody_binding WHERE singleton=1)
+           AND NOT EXISTS(SELECT 1 FROM task_remote_runtimes r
+               WHERE r.swarm_task_id=t.id AND r.gen=t.gen AND r.attempt_id=a.attempt_id)
+           AND NOT EXISTS(SELECT 1 FROM task_runtime_intents p WHERE p.task_id=t.id AND p.gen=t.gen
+               AND p.attempt_id=a.attempt_id AND p.kind='start' AND p.state IN ('planned','sending','unknown'))
+           AND EXISTS(SELECT 1 FROM task_runtime_intents s WHERE s.task_id=t.id AND s.gen=t.gen
+               AND s.attempt_id=a.attempt_id AND s.kind='stop' AND s.state='unknown'
+               AND (?6='start' OR s.op_id=?5))
+           AND EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=t.id AND i.gen=t.gen
+               AND i.attempt_id=a.attempt_id AND i.kind='start' AND i.state='applied'
+               AND i.source_state='open' AND (?6='stop' OR i.op_id=?5)))",
+        params![scope.task, scope.r#gen, scope.attempt_id, encode_runtime_json(process)?,scope.op_id,kind],
+        |r| r.get(0)
+    )))
 }
 pub(super) fn settle_remote_start_intent_tx(
     tx: &Transaction<'_>,
@@ -735,14 +768,22 @@ impl Store {
                     return Ok(Vec::new());
                 }
                 let mut reason = TaskIntentReason::read(reason)?;
-                let owner_wait = work == TaskIntentWork::AwaitOwner;
-                if owner_wait
+                let (work, missing) = match work {
+                    TaskIntentWork::MissingAfterExit(process) => {
+                        let missing = matches!((kind.as_str(),state.as_str()), ("start","applied") | ("stop","unknown"))
+                            && cancelled_exit_wait_on(tx,scope,&kind,&process)?;
+                        let work = if kind == "start" { TaskIntentWork::RecoverStart } else { TaskIntentWork::Readback };
+                        (work, missing)
+                    }
+                    work => (work,false),
+                };
+                let owner_wait = missing || work == TaskIntentWork::AwaitOwner;
+                let unchanged = owner_wait
                     && reason
                         .wait
                         .as_ref()
-                        .is_some_and(|wait| wait.owner_wait && wait.detail == detail)
-                {
-                    // The same unprovable cause is already shown; nothing changed.
+                        .is_some_and(|wait| wait.owner_wait && wait.detail == detail);
+                if unchanged && !missing {
                     return Ok(Vec::new());
                 }
                 let failures = reason.wait.as_ref().map_or(0, |wait| wait.failures);
@@ -752,7 +793,11 @@ impl Store {
                 let previous_expiry = reason.wait.as_ref().and_then(|wait| wait.expire_at_ms);
                 // The same unproven cause waits longer each time; a new fact
                 // (process exit, restart, owner action) wakes the intent.
-                let retry_at_ms = now.saturating_add((2_000_i64 << failures.min(4)).min(30_000));
+                // Leave an unchanged operation due: the controller fences this
+                // exact key until a newer Task fact, and reopens it on boot.
+                let retry_at_ms = if missing { now } else {
+                    now.saturating_add((2_000_i64 << failures.min(4)).min(30_000))
+                };
                 reason.wait = Some(TaskIntentWait {
                     detail: detail.to_owned(),
                     failures: failures.saturating_add(1),
@@ -772,7 +817,7 @@ impl Store {
                     advance(tx, &[Sending], Unknown, "reason=?2,updated_at=?3",
                         "op_id=?1 AND kind='revision_changed'",
                         params![scope.op_id, encode_runtime_json(&reason)?, now])?;
-                } else {
+                } else if !unchanged {
                     if readback {
                         NativeOperation::task(tx, scope, read_runtime_enum(&kind)?)?.transition(tx, CommandState::Unknown, now)?;
                     }
@@ -790,10 +835,38 @@ impl Store {
                     )) {
                         return Ok(events);
                     }
+                    // The two operations share one notice, not one deadline.
+                    // A newly parked operation must not hide a timed sibling.
                     crate::tasks::sync_task_notice_tx(
                         tx,
                         &task_custody_wait_thread(scope),
-                        Some(&if owner_wait {
+                        Some(&if missing {
+                            let (sibling, other): (Option<i64>, Option<String>) = db!(tx.query_row(
+                                &format!("{TASK_RUNTIME_DISPATCH}
+                                  SELECT MIN(CASE WHEN parked IS NOT 1 THEN deadline END),
+                                         MIN(CASE WHEN parked IS 1 THEN detail END)
+                                  FROM (SELECT d.deadline,
+                                          CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.wait.owner_wait') END parked,
+                                          CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.wait.detail') END detail
+                                        FROM dispatch d JOIN task_runtime_intents i ON i.op_id=d.op_id
+                                        WHERE d.op_id<>?1 AND d.task_id=?3 AND i.gen=?4 AND i.attempt_id=?5
+                                          AND d.kind IN ('start','stop'))"),
+                                params![scope.op_id,"{}",scope.task,scope.r#gen,scope.attempt_id],
+                                |row|Ok((row.get(0)?, row.get(1)?))));
+                            // Preserve both observations in Stop/Start order,
+                            // independent of the order of boot recovery.
+                            let cause = match other.as_deref() {
+                                Some(other) if other != detail && kind == "start" => format!("{other}. {detail}"),
+                                Some(other) if other != detail => format!("{detail}. {other}"),
+                                _ => detail.to_owned(),
+                            };
+                            core::api::OwnerWait {
+                                reason: "task_custody_unproven".into(),
+                                next_step: format!("{cause}. Restore the original evidence and restart Swarm. This cancelled Attempt remains reserved. Swarm rechecks on restart or a new Task fact."),
+                                next_at_ms: sibling,
+                                owner_action: None,
+                            }
+                        } else if owner_wait {
                             core::api::OwnerWait {
                                 reason: "task_custody_unproven".into(),
                                 next_step: format!("{detail}. No evidence left can prove that this start did no native work, so Swarm does not recheck it by itself. It waits for an Owner decision on this exact Attempt or for a new fact. Its Workspace and capacity stay reserved until custody closes."),

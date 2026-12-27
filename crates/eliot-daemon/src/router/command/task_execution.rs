@@ -584,6 +584,16 @@ impl Router {
         let _ = adopt;
         let mut readback_scope = None;
         let mut readback_error = None;
+        let mut missing_journal = false;
+        // Shutdown, an explicit exit notification and Stop-owned readback
+        // pass adopt=false. They must keep their own error handling.
+        let independent_recovery = adopt
+            && intent.intent_kind == TaskIntentKind::Start
+            && intent.dispatch_state == TaskDispatchState::Applied
+            && matches!(
+                intent.attempt.status,
+                AttemptStatus::Stopping | AttemptStatus::Lost
+            );
         let proof = if intent.process_identity.is_some() {
             let readback = {
                 let mut store = self.inner.store.admission().await;
@@ -637,6 +647,17 @@ impl Router {
                             .await?;
                         Some(proof)
                     }
+                    Ok(receipt)
+                        if receipt.scope == readback.scope
+                            && receipt.state == TaskRuntimeState::MissingJournalAfterExit =>
+                    {
+                        missing_journal = true;
+                        readback_error = Some(Error::new(
+                            ErrorCode::ProcessCustodyUnproven,
+                            "Task source recovery needs the original Runtime journal",
+                        ));
+                        None
+                    }
                     Ok(_) => None,
                     Err(error) => {
                         readback_error = Some(error);
@@ -648,12 +669,29 @@ impl Router {
             None
         };
         let wip = match &proof {
-            Some(proof) => {
-                self.inner
-                    .workspaces
-                    .capture_stopped_task(intent, proof, self.operation_cancellation_receiver())
-                    .await?
-            }
+            Some(proof) => match self
+                .inner
+                .workspaces
+                .capture_stopped_task(intent, proof, self.operation_cancellation_receiver())
+                .await
+            {
+                Err(error)
+                    if error.failure_where.as_deref()
+                        == Some(WorkspaceManager::MISSING_WIP_SOURCE)
+                        && independent_recovery
+                        && let TaskStopProof::ProcessExited { identity, .. } = proof =>
+                {
+                    return self
+                        .defer_task_intent(
+                            &intent.scope,
+                            TaskIntentWork::MissingAfterExit(identity.clone()),
+                            "task.recovery_blocked",
+                            &error,
+                        )
+                        .await;
+                }
+                result => result?,
+            },
             None => None,
         };
         let proven = proof.is_some();
@@ -702,12 +740,26 @@ impl Router {
                 .await;
         }
         if unproven {
-            return Err(readback_error.unwrap_or_else(|| {
+            let error = readback_error.unwrap_or_else(|| {
                 Error::new(
                     ErrorCode::ProcessCustodyUnproven,
                     "Task start readback has not yet proved closed Runtime custody",
                 )
-            }));
+            });
+            if missing_journal
+                && independent_recovery
+                && let Some(identity) = &intent.process_identity
+            {
+                return self
+                    .defer_task_intent(
+                        &intent.scope,
+                        TaskIntentWork::MissingAfterExit(identity.clone()),
+                        "task.recovery_blocked",
+                        &error,
+                    )
+                    .await;
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -930,7 +982,11 @@ impl Router {
                                 "Task stop failure did not match its scope",
                             ));
                         }
-                        if failure.receipt.state == TaskRuntimeState::CustodyRetained {
+                        if matches!(
+                            failure.receipt.state,
+                            TaskRuntimeState::CustodyRetained
+                                | TaskRuntimeState::MissingJournalAfterExit
+                        ) {
                             let events = self
                                 .inner
                                 .store
@@ -938,13 +994,16 @@ impl Router {
                                 .await?;
                             self.publish_locked(&events);
                         }
-                        self.defer_task_intent(
-                            scope,
-                            TaskIntentWork::Readback,
-                            "task.stop_unconfirmed",
-                            &failure.error,
-                        )
-                        .await
+                        let work = if failure.receipt.state
+                            == TaskRuntimeState::MissingJournalAfterExit
+                            && let Some(process) = failure.receipt.process
+                        {
+                            TaskIntentWork::MissingAfterExit(process)
+                        } else {
+                            TaskIntentWork::Readback
+                        };
+                        self.defer_task_intent(scope, work, "task.stop_unconfirmed", &failure.error)
+                            .await
                     }
                 }
             }
@@ -968,13 +1027,16 @@ impl Router {
         {
             Ok(wip) => wip,
             Err(error) => {
+                let work = if error.failure_where.as_deref()
+                    == Some(WorkspaceManager::MISSING_WIP_SOURCE)
+                    && let TaskStopProof::ProcessExited { identity, .. } = proof
+                {
+                    TaskIntentWork::MissingAfterExit(identity.clone())
+                } else {
+                    TaskIntentWork::Readback
+                };
                 return self
-                    .defer_task_intent(
-                        scope,
-                        TaskIntentWork::Readback,
-                        "task.stop_wip_unconfirmed",
-                        &error,
-                    )
+                    .defer_task_intent(scope, work, "task.stop_wip_unconfirmed", &error)
                     .await;
             }
         };

@@ -3187,8 +3187,8 @@ fn project_task_owner_wait(
     let kind = row.intent_kind.as_ref().and_then(task_wait_label);
     let state = row.dispatch_state.as_ref().and_then(task_wait_label);
     let outcome_unknown = state.as_deref() == Some("unknown") || row.cloud_orphan.is_some();
-    // A parked Start suspends its whole Attempt, including the Stop's timer.
-    // The current Stop already owns the single visible Task item.
+    // A parked Start can suspend the whole Attempt. A stopped family missing
+    // evidence can also park the exact Stop. Both own the same custody item.
     let mut detail = row.detail;
     let parked: Option<(OwnerWait, i64)> = if kind.as_deref() == Some("stop")
         && state.as_deref() == Some("unknown")
@@ -3204,10 +3204,12 @@ fn project_task_owner_wait(
                  FROM tasks t WHERE t.id=?1 AND t.current_attempt_id=?2 AND t.gen=?3 AND EXISTS (
                    SELECT 1 FROM task_runtime_intents s
                    WHERE s.task_id=?1 AND s.gen=?3 AND s.attempt_id=?2
-                     AND s.kind='start' AND s.state IN ('sending','unknown')
+                     AND ((s.kind='start' AND s.state IN ('sending','unknown')
+                           AND json_extract(t.counters,'$.waits.task-custody:' || ?2 || '.value.next_at_ms') IS NULL)
+                          OR (s.kind='stop' AND s.state='unknown' AND s.op_id=?4))
                      AND CASE WHEN json_valid(s.reason)
                        THEN json_extract(s.reason,'$.wait.owner_wait') IS 1 ELSE 0 END)",
-                params![row.task_id, attempt, generation],
+                params![row.task_id, attempt, generation, row.intent_id],
                 |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
             )
             .optional()
@@ -3217,9 +3219,7 @@ fn project_task_owner_wait(
             .map(|(raw, since)| super::tasks::decode::<OwnerWait>(&raw).map(|wait| (wait, since)))
             .transpose()?
             .filter(|(wait, _)| {
-                wait.reason == "task_custody_unproven"
-                    && wait.next_at_ms.is_none()
-                    && wait.owner_action.is_none()
+                wait.reason == "task_custody_unproven" && wait.owner_action.is_none()
             })
     } else {
         None
@@ -3282,7 +3282,9 @@ fn project_task_owner_wait(
         };
         (wait, delivery, current.since_ms)
     } else if let Some((wait, since)) = parked {
-        detail = None;
+        if wait.next_at_ms.is_none() {
+            detail = None;
+        }
         (wait, None, since)
     } else if let Some(kind) = kind.as_deref() {
         let blocked = if outcome_unknown {

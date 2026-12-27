@@ -59,6 +59,8 @@ pub(crate) enum TaskRuntimeState {
     Refused,
     Stopped,
     CustodyRetained,
+    /// The process family exited, but its original source cannot be drained.
+    MissingJournalAfterExit,
 }
 
 #[derive(Clone, Debug)]
@@ -869,7 +871,12 @@ impl PluginHost {
                             Error::new(ErrorCode::NotFound, "Task start intent was not found")
                         })?;
                         let exit_code = self
-                            .recover_task_exit(&intent, Some(&request.scope), &identity)
+                            .recover_task_exit(
+                                &intent,
+                                Some(&request.scope),
+                                &identity,
+                                &mut receipt.state,
+                            )
                             .await?;
                         Ok::<_, Error>((exit_code, now_ms()))
                     }
@@ -1346,7 +1353,7 @@ impl PluginHost {
                     .store
                     .read(|snapshot| snapshot.task_source_runtime(&scope))?;
                 let exit_code = self
-                    .recover_task_exit(&intent, runtime.as_ref(), identity)
+                    .recover_task_exit(&intent, runtime.as_ref(), identity, &mut receipt.state)
                     .await?;
                 eliot_store::TaskStopProof::ProcessExited {
                     identity: identity.clone(),
@@ -1368,11 +1375,13 @@ impl PluginHost {
         match result {
             Ok(proof) => Ok((receipt, proof)),
             Err(error) => {
-                receipt.state = if error.code == ErrorCode::NativeNotDispatched {
-                    TaskRuntimeState::Refused
-                } else {
-                    TaskRuntimeState::CustodyRetained
-                };
+                if receipt.state != TaskRuntimeState::MissingJournalAfterExit {
+                    receipt.state = if error.code == ErrorCode::NativeNotDispatched {
+                        TaskRuntimeState::Refused
+                    } else {
+                        TaskRuntimeState::CustodyRetained
+                    };
+                }
                 Err(Box::new(TaskRuntimeError { error, receipt }))
             }
         }
@@ -1748,7 +1757,7 @@ impl PluginHost {
             return Ok(receipt);
         };
         let recovered = self
-            .recover_task_exit(intent, Some(original_start), identity)
+            .recover_task_exit(intent, Some(original_start), identity, &mut receipt.state)
             .await;
         #[cfg(windows)]
         let detached = self.detached_runtime_enabled(&intent.attempt.route_binding.harness);
@@ -1761,6 +1770,9 @@ impl PluginHost {
         {
             self.report_runtime_custody(&intent.scope.execution_scope(), identity, error)
                 .await?;
+        }
+        if receipt.state == TaskRuntimeState::MissingJournalAfterExit {
+            return Ok(receipt);
         }
         receipt.exit_code = recovered?;
         receipt.native_session = task_native_session(&intent.native_scope, &intent.native_ref)?;
@@ -1775,6 +1787,7 @@ impl PluginHost {
         intent: &eliot_store::TaskRuntimeIntent,
         runtime: Option<&CommandScope>,
         exited: &ProcessIdentity,
+        state: &mut TaskRuntimeState,
     ) -> Result<Option<i32>> {
         let scope = &intent.scope;
         let (exit_code, reader_exit) = self
@@ -1803,9 +1816,12 @@ impl PluginHost {
             return Ok(exit_code);
         };
         let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
-        let journal = open_runtime_journal(&self.state.data_root, runtime.into(), false)
-            .await?
-            .ok_or_else(missing_journal)?;
+        let Some(journal) =
+            open_runtime_journal(&self.state.data_root, runtime.into(), false).await?
+        else {
+            *state = TaskRuntimeState::MissingJournalAfterExit;
+            return Err(missing_journal());
+        };
         // Family exit is already proven. A retained correction receipt can
         // settle the send and identify the exact turn for terminal proof.
         for (frame, digest, batch) in journal.pending().await? {

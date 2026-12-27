@@ -475,13 +475,28 @@ mod store_regression_tests {
                 let reason = json!({"reason": null, "wait": {
                     "detail": diagnosis, "failures": 1, "retry_at_ms": due, "owner_wait": parked_wait
                 }});
-                let scope = json!({"task": task, "rev": 1, "gen": 1, "op_id": op, "attempt_id": attempt});
+                let scope = eliot_core::CommandScope {
+                    op_id: op,
+                    task: task.clone(),
+                    rev: 1,
+                    r#gen: 1,
+                    attempt_id: attempt.clone(),
+                };
                 db.execute(
                     "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,reason,
                          state,scope_json,created_at,updated_at)
                      VALUES (?1,?2,1,1,?3,?4,?5,'unknown',?6,?7,?7)",
-                    params![op, task, attempt, kind, reason.to_string(), scope.to_string(), at],
-                ).unwrap();
+                    params![
+                        scope.op_id,
+                        task,
+                        attempt,
+                        kind,
+                        reason.to_string(),
+                        serde_json::to_string(&scope).unwrap(),
+                        at
+                    ],
+                )
+                .unwrap();
             }
         }
         let result = store.owner_projection_from_snapshot(at, &Default::default(), Some(OwnerInboxPage {
@@ -722,6 +737,168 @@ mod store_regression_tests {
             )
             .unwrap();
             assert!(due_cleanup().is_some());
+        }
+        // Neither post-exit observation settles the other. Only the original
+        // process and both independently parked keys can silence this Attempt.
+        {
+            use crate::TaskIntentWork;
+            let db = Connection::open(&path).unwrap();
+            let process = eliot_core::ProcessIdentity {
+                host_boot_id: "fixture".into(),
+                pid: 1,
+                start_time: 10,
+            };
+            db.execute(
+                "UPDATE task_attempts SET status='stopped' WHERE attempt_id=?1",
+                [&stopping_attempt],
+            )
+            .unwrap();
+            db.execute("UPDATE task_attempt_custody SET custody_namespace=?2, process_identity_json=?3 WHERE attempt_id=?1",
+                params![parked_attempt,store.custody_namespace().unwrap(),serde_json::to_string(&process).unwrap()]).unwrap();
+            db.execute("UPDATE task_runtime_intents SET source_state='open' WHERE attempt_id=?1 AND kind='start'",
+                [&parked_attempt]).unwrap();
+            let scope = |kind: &str| -> eliot_core::CommandScope {
+                let body: String = db.query_row("SELECT scope_json FROM task_runtime_intents WHERE attempt_id=?1 AND kind=?2",
+                    params![parked_attempt,kind],|row| row.get(0)).unwrap();
+                let scope: eliot_core::CommandScope = serde_json::from_str(&body).unwrap();
+                assert_eq!(serde_json::to_string(&scope).unwrap(), body);
+                scope
+            };
+            let stop = scope("stop");
+            let start = scope("start");
+            let wrong = eliot_core::ProcessIdentity {
+                start_time: 11,
+                ..process.clone()
+            };
+            store
+                .defer_task_runtime_intent(
+                    &stop,
+                    TaskIntentWork::MissingAfterExit(wrong),
+                    "unproven",
+                    later,
+                )
+                .unwrap();
+            assert!(
+                store
+                    .task_current_wait(&parked, later)
+                    .unwrap()
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
+            let missing = "Original Runtime journal is missing";
+            let start_reason = "The original WIP worktree is missing";
+            let work = TaskIntentWork::MissingAfterExit(process);
+            store
+                .defer_task_runtime_intent(&stop, work.clone(), missing, stop_due)
+                .unwrap();
+            assert!(store.has_active_work().unwrap());
+            store
+                .defer_task_runtime_intent(&start, work.clone(), start_reason, stop_due)
+                .unwrap();
+            let wait = store.task_current_wait(&parked, stop_due).unwrap().unwrap();
+            assert_eq!(wait.next_at_ms, None);
+            assert!(wait.next_step.contains(missing) && wait.next_step.contains(start_reason));
+            assert!(!store.has_active_work().unwrap());
+            assert!(
+                store
+                    .due_task_cleanup(&parked, stop_due, "", |_| true)
+                    .unwrap()
+                    .is_none()
+            );
+            let mut keys = Vec::new();
+            let changes = store.connection.total_changes();
+            let through = store.high_water().unwrap();
+            for (operation, cause) in [(&stop, missing), (&start, start_reason)] {
+                let next = store
+                    .task_runtime_dispatch(&parked, stop_due, |id| id == operation.op_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&next.0, operation);
+                keys.push((parked.clone(), "runtime", operation.op_id.clone()));
+                store
+                    .defer_task_runtime_intent(operation, work.clone(), cause, stop_due + 1)
+                    .unwrap();
+                let updated: i64 = db
+                    .query_row(
+                        "SELECT updated_at FROM task_runtime_intents WHERE op_id=?1",
+                        [&operation.op_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(updated, stop_due);
+            }
+            assert_eq!(store.high_water().unwrap(), through);
+            assert_eq!(store.connection.total_changes(), changes);
+            assert_eq!(
+                store.task_current_wait(&parked, stop_due + 1).unwrap(),
+                Some(wait)
+            );
+            assert!(
+                store
+                    .task_controller_deadlines(
+                        stop_due,
+                        &Default::default(),
+                        Some(&parked),
+                        &keys,
+                        ""
+                    )
+                    .unwrap()
+                    .is_empty()
+            );
+            // A transient Start read must keep its independent clock even if
+            // the Stop reports the same missing evidence again afterwards.
+            let at = stop_due + 2;
+            store
+                .defer_task_runtime_intent(&start, TaskIntentWork::RecoverStart, "busy", at)
+                .unwrap();
+            let timer = store
+                .task_current_wait(&parked, at)
+                .unwrap()
+                .unwrap()
+                .next_at_ms
+                .unwrap();
+            assert!(timer > at);
+            store
+                .defer_task_runtime_intent(&stop, work.clone(), missing, at + 1)
+                .unwrap();
+            assert_eq!(
+                store
+                    .task_current_wait(&parked, at + 1)
+                    .unwrap()
+                    .unwrap()
+                    .next_at_ms,
+                Some(timer)
+            );
+            assert_eq!(
+                store
+                    .task_controller_deadlines(
+                        at + 1,
+                        &Default::default(),
+                        Some(&parked),
+                        &keys[..1],
+                        ""
+                    )
+                    .unwrap(),
+                vec![(Some(parked.clone()), timer)]
+            );
+            assert!(store.has_active_work().unwrap());
+            store
+                .defer_task_runtime_intent(&start, work, missing, timer)
+                .unwrap();
+            assert!(!store.has_active_work().unwrap());
+            store
+                .defer_task_runtime_intent(&stop, TaskIntentWork::Readback, "transient", timer + 1)
+                .unwrap();
+            assert!(store.has_active_work().unwrap());
+            assert!(
+                store
+                    .task_current_wait(&parked, timer + 1)
+                    .unwrap()
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
         }
         drop(store);
         std::fs::remove_dir_all(root).unwrap();

@@ -73,22 +73,23 @@ macro_rules! custody_blocked_cleanup {
                  AND (CASE WHEN json_valid(parked.reason)
                            THEN json_extract(parked.reason,'$.wait.owner_wait') END) IS 1))
            OR (c.process_identity_json IS NOT NULL
-             AND json_type(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.next_at_ms') IS 'integer'
              AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.owner_action') IS NULL
              AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes rr
                WHERE rr.swarm_task_id=c.task_id AND rr.gen=c.gen AND rr.attempt_id=c.attempt_id)
              AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
                WHERE pending.task_id=c.task_id AND pending.gen=c.gen AND pending.attempt_id=c.attempt_id
                  AND pending.kind='start' AND pending.state IN ('planned','sending','unknown'))
-             -- A Start readback can refresh the shared wait. Only the Stop's own
-             -- retry clock proves it is still scheduled, even when overdue.
+             -- The Stop itself must either own the wait after family exit
+             -- or have a real retry clock, even when overdue.
              AND EXISTS (SELECT 1 FROM task_runtime_intents stop
                WHERE stop.state IN ('planned','sending','unknown') AND stop.state='unknown'
                  AND stop.task_id=c.task_id AND stop.gen=c.gen AND stop.attempt_id=c.attempt_id
                  AND stop.kind='stop' AND CASE WHEN json_valid(stop.reason) THEN
-                   json_type(stop.reason,'$.wait.retry_at_ms') IS 'integer'
-                   AND json_extract(stop.reason,'$.wait.retry_at_ms')>stop.updated_at
-                   AND json_extract(stop.reason,'$.wait.owner_wait') IS NOT 1 END))))")
+                   json_extract(stop.reason,'$.wait.owner_wait') IS 1 OR (
+                     json_type(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.next_at_ms') IS 'integer'
+                     AND json_type(stop.reason,'$.wait.retry_at_ms') IS 'integer'
+                     AND json_extract(stop.reason,'$.wait.retry_at_ms')>stop.updated_at)
+                   END))))")
     };
 }
 
