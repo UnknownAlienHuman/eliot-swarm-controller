@@ -119,18 +119,26 @@ impl WorkspaceManager {
             return Err(identity_changed());
         }
         if !task_workspace_path_matches(
-                &self.inner.data_root,
-                &workspace.scope,
-                workspace.attempt.role,
-                &input.worktree_path,
-                bound,
-            )
-        {
+            &self.inner.data_root,
+            &workspace.scope,
+            workspace.attempt.role,
+            &input.worktree_path,
+            bound,
+        ) {
             let root = super::super::task_cleanup_root_key(&self.inner.data_root);
-            if !step.reconciling && eliot_core::task_checkout_outside_root(&root, &input.worktree_path) {
-                let change = self.inner.store.park_task_cleanup_outside_root(
-                    &step.id, &workspace.scope, &root, &input.worktree_path,
-                ).await?;
+            if !step.reconciling()
+                && eliot_core::task_checkout_outside_root(&root, &input.worktree_path)
+            {
+                let change = self
+                    .inner
+                    .store
+                    .park_task_cleanup_outside_root(
+                        &step.id,
+                        &workspace.scope,
+                        &root,
+                        &input.worktree_path,
+                    )
+                    .await?;
                 if change.value {
                     events.extend(change.events);
                     return Ok(None);
@@ -147,7 +155,7 @@ impl WorkspaceManager {
         let refs = match git.refs(deadline).await {
             Err(error)
                 if error.code == ErrorCode::PlatformIo
-                    && !step.reconciling
+                    && step.can_wait_for_repository()
                     && matches!(
                         frozen_worktree_repository_absent(&git.preparation),
                         Ok(true)
@@ -183,7 +191,7 @@ impl WorkspaceManager {
                 git.workspace.pin_detached_cleanup(head);
             }
         }
-        if step.reconciling {
+        if step.reconciling() {
             return git.reconcile(self, step).await.map(Some);
         }
 

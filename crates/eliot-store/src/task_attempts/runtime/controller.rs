@@ -34,7 +34,7 @@ impl Store {
             // The exact cleanup already owns an actionable, untimed wait.
             if kind == "cleanup" && failure.is_none() && db!(self.connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM integration_steps s JOIN tasks t ON t.id=s.task_id
-                 WHERE s.id=?1 AND t.id=?2 AND s.kind='cleanup' AND s.state='planned'
+                 WHERE s.id=?1 AND t.id=?2 AND s.kind='cleanup' AND s.state IN ('planned','unknown')
                    AND s.outcome='worktree_frozen_repository_absent'
                    AND json_extract(t.counters,'$.waits.task-cleanup:' ||
                        json_extract(s.input,'$.scope.attempt_id') || '.value.reason')='task_cleanup_worktree_frozen_repository_absent')",

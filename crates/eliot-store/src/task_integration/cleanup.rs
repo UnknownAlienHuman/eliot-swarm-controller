@@ -18,7 +18,7 @@ pub enum TaskCleanupEffect {
     RemoveBranch,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct CleanupAdmission {
     effect: TaskCleanupEffect,
     workflow_rev: Option<i64>,
@@ -34,13 +34,13 @@ struct CleanupAdmission {
     outside_root: Option<OutsideCleanupRoot>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct OutsideCleanupRoot {
     root: String,
     path: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct CleanupGate {
     view: TaskGateView,
     writer_basis: String,
@@ -52,6 +52,7 @@ struct CleanupInput {
     scope: CommandScope,
 }
 
+#[derive(PartialEq)]
 pub struct TaskCleanupStep {
     pub id: String,
     pub workspace: TaskWorkspaceCustody,
@@ -60,22 +61,45 @@ pub struct TaskCleanupStep {
     pub archive_tip: Option<String>,
     pub tip: Option<String>,
     pub effect: TaskCleanupEffect,
-    pub reconciling: bool,
+    state: String,
     pub sender_boot: Option<String>,
     pub sender_armed: bool,
+    sender_started: bool,
     pub sender_process: Option<ProcessIdentity>,
     task_rev: i64,
     admission: CleanupAdmission,
 }
 
 impl TaskCleanupStep {
-    fn ordinary_unsent(&self) -> bool {
-        !self.reconciling
-            && !self.sender_armed
+    pub fn reconciling(&self) -> bool {
+        self.state != "planned"
+    }
+
+    fn ordinary_quiescent(&self) -> bool {
+        !self.sender_armed
             && self.sender_process.is_none()
             && self.quiescent
             && self.admission.restart_clean_release.is_none()
             && self.admission.gate.is_none()
+    }
+
+    /// An unknown removal still owes readback. Only its poll can wait;
+    /// sender_started records past dispatch, not a live sender.
+    pub fn can_wait_for_repository(&self) -> bool {
+        self.ordinary_quiescent()
+            && match self.state.as_str() {
+                "planned" => self.sender_boot.is_none(),
+                "unknown" => {
+                    self.effect == TaskCleanupEffect::RemoveWorktree
+                        && self
+                            .sender_boot
+                            .as_ref()
+                            .is_some_and(|boot| !boot.is_empty())
+                        && self.tip.as_deref().is_some_and(is_git_oid)
+                        && self.tip == self.archive_tip
+                }
+                _ => false,
+            }
     }
 
     /// The Stop WIP is a child of the checked-out tip. A later removal
@@ -90,7 +114,7 @@ impl TaskCleanupStep {
 
     pub fn can_capture_removal_wip(&self) -> bool {
         self.effect == TaskCleanupEffect::RemoveWorktree
-            && !self.reconciling
+            && !self.reconciling()
             && self.admission.gate.is_none()
             && self.admission.restart_clean_release.is_none()
             && self.removal_wip().is_none()
@@ -300,7 +324,7 @@ impl Store {
             let Some(mut step) = read_active_cleanup(tx, id)? else {
                 return Ok(Change::without_events(false));
             };
-            if step.reconciling || step.effect != effect {
+            if step.reconciling() || step.effect != effect {
                 return Ok(Change::without_events(false));
             }
             if !update_accepted
@@ -417,7 +441,7 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let mut step = read_cleanup(tx, id)?;
-            if !step.reconciling {
+            if !step.reconciling() {
                 return Err(cleanup_integrity());
             }
             require_cleanup_workspace_tx(tx, &step, true)?;
@@ -524,7 +548,8 @@ impl Store {
             let Some(mut step) = read_active_cleanup(tx, id)? else {
                 return Ok(Change::without_events(false));
             };
-            if !step.ordinary_unsent()
+            if step.reconciling()
+                || !step.ordinary_quiescent()
                 || step.workspace.scope != *scope
                 || step
                     .workspace
@@ -561,11 +586,8 @@ impl Store {
             let Some(step) = read_active_cleanup(tx, &observed.id)? else {
                 return Ok(Change::without_events(false));
             };
-            if !step.ordinary_unsent()
-                || step.sender_boot.is_some()
-                || step.effect != observed.effect
-                || step.workspace.scope != observed.workspace.scope
-                || step.workspace.preparation != observed.workspace.preparation
+            if step != *observed
+                || !step.can_wait_for_repository()
                 || !cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
             {
                 return Ok(Change::without_events(false));
@@ -761,12 +783,13 @@ fn read_cleanup(conn: &Connection, id: &str) -> Result<TaskCleanupStep> {
 
 fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanupStep>> {
     let row = db!(conn.query_row(
-        "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir
+        "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir,sender_started
          FROM integration_steps WHERE id=?1 AND kind='cleanup' AND state IN ('planned','sending','unknown')",
         [id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,
-            row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?)),
+            row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?,row.get(9)?)),
     ).optional());
-    let Some((input, admission, state, tip, boot, armed, process, rev, common)) = row else {
+    let Some((input, admission, state, tip, boot, armed, process, rev, common, started)) = row
+    else {
         return Ok(None);
     };
     let input: CleanupInput = decode_step(&input)?;
@@ -791,9 +814,10 @@ fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanup
         archive_tip,
         tip,
         effect: admission.effect,
-        reconciling: state != "planned",
+        state,
         sender_boot: boot,
         sender_armed: armed,
+        sender_started: started,
         sender_process: process.as_deref().map(decode_step).transpose()?,
         task_rev: rev,
         admission,
@@ -863,7 +887,7 @@ fn require_cleanup_workspace_tx(
         step.admission.restart_clean_release.as_ref(),
     )?;
     let settling_previous_effect = allow_reconciled_effect
-        && step.reconciling
+        && step.reconciling()
         && step.admission.restart_clean_release.is_some();
     if !(eligible || settling_previous_effect) || !step.quiescent {
         return Err(Error::new(
@@ -1002,7 +1026,7 @@ fn wait_cleanup_tx(
         tx,
         &step.id,
         &step.workspace.scope,
-        step.reconciling,
+        step.reconciling(),
         reason,
         now,
         absent,
@@ -1217,6 +1241,53 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
             .due_task_cleanup("t", 6, "", |id| id != "step")
             .unwrap()
             .is_none()
+    );
+    // An admitted sender can still arm. A closed one may have removed
+    // the checkout: wait for the original repository without settling it.
+    store.connection.execute_batch(
+        r#"UPDATE workspaces SET archive_oid='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+           UPDATE integration_steps SET state='sending',sender_boot='boot',outcome='platform_io',
+             admissions='{"effect":"remove_worktree"}',new_oid=(SELECT archive_oid FROM workspaces);"#,
+    ).unwrap();
+    assert!(
+        !store
+            .task_cleanup_step("step")
+            .unwrap()
+            .can_wait_for_repository()
+    );
+    store
+        .connection
+        .execute_batch("UPDATE integration_steps SET state='unknown'")
+        .unwrap();
+    let prior = store.task_cleanup_step("step").unwrap();
+    assert!(prior.can_wait_for_repository());
+    store
+        .connection
+        .execute_batch("UPDATE integration_steps SET sender_started=1")
+        .unwrap();
+    assert!(!store.park_missing_task_repository(&prior, 7).unwrap().value);
+    let unknown = store.task_cleanup_step("step").unwrap();
+    assert!(
+        store
+            .park_missing_task_repository(&unknown, 8)
+            .unwrap()
+            .value
+    );
+    assert!(store.task_cleanup_step("step").unwrap() == unknown);
+    assert!(
+        store
+            .prepare_task_dispatch_wait("t", &[cleanup])
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .due_task_cleanup("t", 8, "", |_| true)
+            .unwrap()
+            .unwrap()
+            .2
+            .as_deref(),
+        Some("unknown"),
     );
     drop(store);
     std::fs::remove_file(path).unwrap();
