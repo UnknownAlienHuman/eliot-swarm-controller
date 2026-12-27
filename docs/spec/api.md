@@ -550,6 +550,7 @@ Agent Goal records through `goal.get`.
 | `swarm.handoff`, `command.cancel` | atomic task transfer to an existing Agent; Owner or issuing-manager withdrawal of undispatched SEND |
 | `command.children` | implemented scoped, paged child readback for a retained expansion |
 | `project.list/get` | owner-only read of registered project authority |
+| `project.move` | Owner only. Verify the same repository at a new path and change its registration. See [project moves](configuration.md#moving-a-registered-project). |
 | `launch.enqueue` | Owner or Agent submits an explicit durable launch intent |
 | `launch.intent.get` | Read the exact intent and its current state |
 | `launch.queue` | Read one page of scoped interactive launch intents and their wait reasons |
@@ -3858,6 +3859,7 @@ swarm inbox [AGENT] [--after A] [--limit N] [--thread LABEL] [--reply-to DELIVER
 swarm var set KEY [VALUE | --value-file PATH] [--as-json] [...] | var get ... | var list ... | who [--project P] [--history]
 swarm claim set GLOB [AGENT] [--note TEXT] [--ttl-secs N] | claim list [AGENT] [--project P] | claim release GLOB [AGENT]
 swarm project list | show ID | overview [--project P] [--after C]
+swarm project move PROJECT CHECKOUT --revision REV [--dry-run]
 swarm project assignment get PROJECT | usage PROJECT [--epoch E] [--after A] | release PROJECT --epoch E
 swarm project transfer PROJECT --revision REV (begin|launch|commit|cancel) ...
 swarm triggers get | edit FILE | --inline TOML --expected-rev REV | folder-intake TRIGGER --expected-rev REV [--include BRIEF]

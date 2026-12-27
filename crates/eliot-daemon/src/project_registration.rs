@@ -110,7 +110,7 @@ pub(crate) async fn project_registration_inputs(
     Ok((inputs, missing))
 }
 
-fn missing_checkout(path: &str) -> bool {
+pub(crate) fn missing_checkout(path: &str) -> bool {
     reject_links(Path::new(path)).is_ok()
         && fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }

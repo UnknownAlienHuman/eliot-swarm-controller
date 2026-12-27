@@ -964,7 +964,15 @@ fn native_endpoint_argument(endpoint: &str) -> Result<String> {
 }
 
 async fn repository_binding(checkout: &str, common_dir: &str) -> Result<Repository> {
-    let repo = WorkspaceGit::new()?.repository(checkout, None).await?;
+    repository_binding_at(checkout, common_dir, None).await
+}
+
+async fn repository_binding_at(
+    checkout: &str,
+    common_dir: &str,
+    deadline: Option<Instant>,
+) -> Result<Repository> {
+    let repo = WorkspaceGit::new()?.repository(checkout, deadline).await?;
     let (canonical_checkout, canonical_common) = repo.checkout_and_common()?;
     if canonical_checkout != checkout || canonical_common != common_dir {
         return Err(Error::new(
@@ -973,6 +981,103 @@ async fn repository_binding(checkout: &str, common_dir: &str) -> Result<Reposito
         ));
     }
     Ok(repo)
+}
+
+/// Local evidence for moving an existing registration, never a transport
+/// authorization. The caller owns the old registration and its revision fence.
+pub(crate) async fn verify_moved_checkout(
+    input: &eliot_store::ProjectRegistrationInput,
+    archives: &[(String, String)],
+    published_main: Option<&str>,
+) -> Result<crate::workspace_git::ProjectMoveStamp> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let git = GitProbe::new()?;
+    let publication = input.git.as_ref().and_then(|git| git.publication.as_ref());
+    if published_main.is_some() && publication.is_none_or(|p| !p.remotes.contains_key("origin")) {
+        return Err(not_allowed("published main has no approved origin"));
+    }
+    let repo =
+        repository_binding_at(&input.checkout, &input.repo_common_dir, Some(deadline)).await?;
+    let stamp = crate::workspace_git::ProjectMoveStamp::read(
+        &input.checkout,
+        &input.repo_common_dir,
+        archives,
+    )?;
+    let binding = GitBinding {
+        git_dir: &repo.git_dir,
+        common_dir: &repo.common_dir,
+    };
+    if let Some(publication) = publication {
+        for (remote, endpoint) in &publication.remotes {
+            let push = verify_fetch_urls(&git, &repo, remote, endpoint, Some(deadline)).await?;
+            // An included or inherited pushurl can itself be rewritten. Check
+            // its raw value even when the repository has no local pushurl.
+            let push_key = format!("remote.{remote}.pushurl");
+            let all_push =
+                read_config_values(&git, &repo, "--includes", &push_key, Some(deadline)).await?;
+            // Without pushurl Git uses url, but pushInsteadOf can still rewrite it.
+            let effective = git
+                .workspace_command_bound(
+                    &repo.root,
+                    &["remote", "get-url", "--push", "--all", remote],
+                    binding,
+                    deadline,
+                )
+                .await?;
+            if [push, all_push]
+                .iter()
+                .any(|urls| !urls.is_empty() && urls.as_slice() != std::slice::from_ref(endpoint))
+                || effective.code != 0
+                || one_line(&effective.stdout)? != *endpoint
+            {
+                return Err(not_allowed("project push URL differs from its approval"));
+            }
+        }
+    }
+    // A successful integration does not advance the user's local main
+    // or origin/main. Check the exact published commit, not those caches.
+    let commits: Vec<_> = stamp
+        .present
+        .iter()
+        .map(|&index| archives[index].1.as_str())
+        .chain(published_main)
+        .collect();
+    verify_moved_commits(&git, &repo, &commits, deadline).await?;
+    Ok(stamp)
+}
+
+/// A 40-hex input can abbreviate a SHA-256 object. Require the full name
+/// and the exact type, not a tag that merely peels to a commit.
+async fn verify_moved_commits(
+    git: &GitProbe,
+    repo: &Repository,
+    commits: &[&str],
+    deadline: Instant,
+) -> Result<()> {
+    let git_dir = format!("--git-dir={}", git_path_argument(&repo.git_dir)?);
+    let args = [
+        git_dir.as_str(),
+        "cat-file",
+        "--batch-check=%(objectname) %(objecttype)",
+    ];
+    let mut input = commits.join("\n");
+    input.push('\n');
+    let output = git
+        .workspace_input_command(&repo.root, &args, input.as_bytes(), deadline)
+        .await?;
+    let rows = line_records(&output.stdout)?;
+    if output.code != 0
+        || rows.len() != commits.len()
+        || rows
+            .iter()
+            .zip(commits)
+            .any(|(row, oid)| row.strip_suffix(" commit") != Some(*oid))
+    {
+        return Err(not_allowed(
+            "recorded project commit missing or not a commit",
+        ));
+    }
+    Ok(())
 }
 
 async fn read_git_line(git: &GitProbe, root: &Path, args: &[&str]) -> Result<String> {
@@ -1004,14 +1109,20 @@ fn one_line(bytes: &[u8]) -> Result<String> {
     Ok(value.to_owned())
 }
 
-async fn read_config_values(git: &GitProbe, repo: &Repository, key: &str) -> Result<Vec<String>> {
-    let args = ["config", "--local", "--null", "--get-all", key];
+async fn read_config_values(
+    git: &GitProbe,
+    repo: &Repository,
+    scope: &str,
+    key: &str,
+    deadline: Option<Instant>,
+) -> Result<Vec<String>> {
+    let args = ["config", scope, "--null", "--get-all", key];
     let binding = GitBinding {
         git_dir: &repo.git_dir,
         common_dir: &repo.common_dir,
     };
     let output = git
-        .workspace_command_bound(&repo.root, &args, binding, None)
+        .workspace_command_bound(&repo.root, &args, binding, deadline)
         .await?;
     if output.code == 1 && output.stdout.is_empty() {
         return Ok(Vec::new());
@@ -1058,11 +1169,24 @@ async fn verify_remote_configuration(
     remote: &str,
     approved_endpoint: &str,
 ) -> Result<()> {
+    verify_fetch_urls(git, repo, remote, approved_endpoint, None).await?;
+    endpoint_protocol(approved_endpoint)?;
+    Ok(())
+}
+
+/// Return the independent push URLs to callers that also need publication
+/// continuity. An ordinary fetch never takes authority from a push URL.
+async fn verify_fetch_urls(
+    git: &GitProbe,
+    repo: &Repository,
+    remote: &str,
+    approved_endpoint: &str,
+    deadline: Option<Instant>,
+) -> Result<Vec<String>> {
     let fetch_key = format!("remote.{remote}.url");
     let push_key = format!("remote.{remote}.pushurl");
-    let fetch_urls = read_config_values(git, repo, &fetch_key).await?;
-    // Read pushurls independently; a push endpoint is never a fetch fallback.
-    let _push_urls = read_config_values(git, repo, &push_key).await?;
+    let fetch_urls = read_config_values(git, repo, "--local", &fetch_key, deadline).await?;
+    let push_urls = read_config_values(git, repo, "--local", &push_key, deadline).await?;
     if fetch_urls.len() != 1 || fetch_urls[0] != approved_endpoint {
         return Err(Error::new(
             ErrorCode::NotAllowed,
@@ -1078,7 +1202,7 @@ async fn verify_remote_configuration(
             &repo.root,
             &["remote", "get-url", "--all", remote],
             binding,
-            None,
+            deadline,
         )
         .await?;
     if effective.code != 0 {
@@ -1094,8 +1218,7 @@ async fn verify_remote_configuration(
             "fetch URL rewrite is not the approved direct endpoint",
         ));
     }
-    endpoint_protocol(approved_endpoint)?;
-    Ok(())
+    Ok(push_urls)
 }
 
 fn line_records(bytes: &[u8]) -> Result<Vec<String>> {

@@ -50,6 +50,20 @@ pub(crate) async fn run_project(
     id: Option<String>,
 ) -> Result<u8, Failure> {
     match command {
+        ProjectCommand::Move {
+            project,
+            checkout,
+            revision,
+            dry_run,
+        } => {
+            let request = eliot_core::api::discovery::ProjectMoveRequest {
+                project,
+                checkout,
+                expected_revision: revision,
+                dry_run,
+            };
+            mutate_and_print!(&data_dir, json_output, request)
+        }
         ProjectCommand::Transfer(args) => {
             super::project_assignment::transfer(args, &data_dir, json_output, id).await
         }

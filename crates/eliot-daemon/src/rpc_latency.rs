@@ -1665,6 +1665,20 @@ mod writer {
             })
         }
 
+        /// A project move also excludes admissions that do not consult the
+        /// settings file (notably direct Task creation). Never queue for
+        /// this fence while holding settings publication or the SQL writer.
+        pub(crate) fn fence_project_move(
+            &self,
+        ) -> eliot_core::Result<tokio::sync::RwLockWriteGuard<'_, ()>> {
+            self.mode_fence.try_write().map_err(|_| {
+                eliot_core::Error::new(
+                    eliot_core::ErrorCode::Busy,
+                    "admission in progress; retry the project move",
+                )
+            })
+        }
+
         #[track_caller]
         pub(crate) fn admission(&self) -> impl Future<Output = StoreAdmission<'_>> {
             self.admission_with_managers(None)

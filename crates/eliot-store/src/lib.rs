@@ -66,7 +66,7 @@ pub use handoff::{
     AGENT_HANDED_OFF, BriefFacts, CompactedTaskOmissions, HandoffAdmission, MAX_HANDOFF_TASK_BYTES,
     TaskInputs, TaskInstruction, TaskOmissionObservation,
 };
-pub use projects::ProjectRegistrationInput;
+pub use projects::{ProjectMoveEvidence, ProjectRegistrationInput};
 pub use resolution::{
     ConfigureReadback, RemovalEvidence, TurnInactiveProof, WorkspaceLaunchCleanup,
 };

@@ -2222,6 +2222,18 @@ pub(crate) enum ProjectCommand {
     List,
     /// Show one owner-registered project readback.
     Show(ProjectShowArgs),
+    /// Verify a moved repository and update its registration. Moves no files.
+    Move {
+        project: String,
+        /// Absolute path of the replacement checkout.
+        checkout: String,
+        /// Current registration revision from project list.
+        #[arg(long)]
+        revision: i64,
+        /// Verify the move without saving settings.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Read one project team or every team with fleet totals.
     Overview {
         /// Registered project id; omitted means every visible project.

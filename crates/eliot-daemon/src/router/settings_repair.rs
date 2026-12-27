@@ -11,8 +11,13 @@ use eliot_core::{Error, Result, SecretPolicy};
 use crate::config::{ProjectRegistrationConfig, profiles_edit, settings};
 use crate::platform::DataDir;
 use crate::platform::data_dir::DaemonLock;
-use crate::project_registration::{project_registration_inputs, retained_registration};
+use crate::project_registration::{
+    missing_checkout, project_registration_inputs, retained_registration,
+};
 use crate::rpc_latency::StoreLock;
+use eliot_core::api::discovery::ProjectMoveRequest;
+use eliot_core::workspace_path_key;
+use eliot_store::{ProjectMoveEvidence, ProjectRegistrationInput};
 
 /// Read the settings document with the normal validator while the daemon is offline.
 pub fn read_settings_for_repair(path: &Path) -> Result<SettingsReadResponse> {
@@ -65,10 +70,102 @@ fn open_offline(path: &Path) -> Result<(DataDir, DaemonLock, SecretPolicy)> {
     Ok((root, lock, policy))
 }
 
-type PreparedProjects = (settings::ResolvedProjects, Vec<ProjectRegistrationConfig>);
+pub(super) struct PreparedProjects {
+    resolved: settings::ResolvedProjects,
+    missing: Vec<ProjectRegistrationConfig>,
+    relocation: Option<VerifiedMove>,
+}
+
+struct VerifiedMove {
+    evidence: ProjectMoveEvidence,
+    stamp: crate::workspace_git::ProjectMoveStamp,
+}
+
+/// Build the edit from the Owner's current file. Clients supply no grants,
+/// policy, expected Git identities or replacement Project definition.
+pub(super) async fn prepare_move(
+    data_root: &Path,
+    store: &StoreLock,
+    request: &ProjectMoveRequest,
+    policy: &SecretPolicy,
+) -> Result<(SettingsSaveRequest, PreparedProjects)> {
+    let snapshot = settings::read_snapshot(data_root, Some(&[SettingsSection::Projects]), policy)?;
+    let mut file = store.read(|reader| snapshot.into_response(reader))?;
+    let path = file
+        .sections
+        .get_mut(&SettingsSection::Projects)
+        .and_then(|projects| projects.get_mut(&request.project))
+        .and_then(|project| project.get_mut("path"))
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "project checkout is not configured"))?;
+    let previous = std::mem::replace(path, request.checkout.clone().into());
+    let save = SettingsSaveRequest {
+        expected_revision: file.revision,
+        sections: file.sections,
+        dry_run: request.dry_run,
+        client: eliot_core::api::SettingsClientSource::Cli,
+    };
+    save.validate()?;
+    let mut projects = resolve_projects_for_save(data_root, &save, policy)
+        .await?
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "missing project settings"))?;
+    let input = projects
+        .resolved
+        .inputs
+        .iter()
+        .find(|row| row.id == request.project)
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "new project checkout must resolve"))?;
+    let evidence = store
+        .readers()
+        .snapshot()?
+        .project_move_evidence(input, request.expected_revision)?;
+    let old = &evidence.registration;
+    if previous
+        .as_str()
+        .is_none_or(|path| workspace_path_key(path) != workspace_path_key(&old.checkout))
+        || !missing_checkout(&old.checkout)
+        || !missing_checkout(&old.repo_common_dir)
+        || input.profiles != old.profiles
+        || input.actions != old.actions
+        || input.git != old.git
+    {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "move requires a missing original repository and unchanged registered authority",
+        ));
+    }
+    let stamp = crate::git_actions::verify_moved_checkout(
+        input,
+        &evidence.archives,
+        evidence.published_main.as_deref(),
+    )
+    .await?;
+    projects.relocation = Some(VerifiedMove { evidence, stamp });
+    Ok((save, projects))
+}
+
+impl VerifiedMove {
+    fn recheck(&self, store: &eliot_store::Store, input: &ProjectRegistrationInput) -> Result<()> {
+        let old = &self.evidence.registration;
+        if !missing_checkout(&old.checkout)
+            || !missing_checkout(&old.repo_common_dir)
+            || crate::workspace_git::ProjectMoveStamp::read(
+                &input.checkout,
+                &input.repo_common_dir,
+                &self.evidence.archives,
+            )? != self.stamp
+            || store.project_move_evidence(input, old.revision)? != self.evidence
+        {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "project move evidence changed; retry verification",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Bind any Git resolution to the validated source and candidate revisions.
-pub(crate) async fn resolve_projects_for_save(
+pub(super) async fn resolve_projects_for_save(
     data_root: &Path,
     request: &SettingsSaveRequest,
     policy: &SecretPolicy,
@@ -102,7 +199,11 @@ pub(crate) async fn resolve_projects_for_save(
         candidate_revision: profiles_edit::revision_of(&candidate),
         inputs,
     };
-    Ok(Some((resolved, missing)))
+    Ok(Some(PreparedProjects {
+        resolved,
+        missing,
+        relocation: None,
+    }))
 }
 
 /// Both callers hold the publication gate or the offline daemon lock. Never
@@ -114,8 +215,17 @@ pub(super) async fn save(
     policy: &SecretPolicy,
     mut projects: Option<PreparedProjects>,
 ) -> Result<(SettingsSaveResponse, Vec<eliot_core::Event>, bool)> {
-    if let Some((resolved, missing)) = &mut projects
-        && !missing.is_empty()
+    let _admissions =
+        if !request.dry_run && projects.as_ref().is_some_and(|p| p.relocation.is_some()) {
+            Some(store.fence_project_move()?)
+        } else {
+            None
+        };
+    if let Some(PreparedProjects {
+        resolved,
+        missing,
+        relocation,
+    }) = &mut projects
     {
         if settings::current_revision(data_root)? != resolved.source_revision {
             return Err(Error::new(
@@ -124,12 +234,30 @@ pub(super) async fn save(
             ));
         }
         let reader = store.readers().snapshot()?;
+        for input in &resolved.inputs {
+            if let Some(moved) = relocation
+                .as_ref()
+                .filter(|m| m.evidence.registration.id == input.id)
+            {
+                moved.recheck(&reader, input)?;
+            } else if let Some(old) = reader.get_project_registration("owner", &input.id)?
+                && (workspace_path_key(&old.repo_common_dir)
+                    != workspace_path_key(&input.repo_common_dir)
+                    || (workspace_path_key(&old.checkout) != workspace_path_key(&input.checkout)
+                        && missing_checkout(&old.checkout)))
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "use swarm project move to relocate a missing registered checkout",
+                ));
+            }
+        }
         for project in missing {
             resolved
                 .inputs
                 .push(retained_registration(project, &reader)?);
         }
     }
-    let resolved = projects.as_ref().map(|(resolved, _)| resolved);
+    let resolved = projects.as_ref().map(|projects| &projects.resolved);
     settings::save(data_root, store, request, policy, resolved).await
 }

@@ -360,6 +360,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 **project**
 - `swarm project list` — list owner-registered projects and their authority bounds.
 - `swarm project show <ID>` — show one owner-registered project readback.
+- `swarm project move <ID> <CHECKOUT> --revision <REV> [--dry-run]` — Owner-only `project.move` after the repository moved. [Verify continuity](../../spec/configuration.md#moving-a-registered-project) before changing the registered path; do not move files or retarget historical work.
 - `swarm project overview` — read one project team or every team with fleet totals.
 - `swarm project assignment` — read or change current project manager assignments.
 - `swarm project assignment get <PROJECT>` — read a project's current assignment.

@@ -296,6 +296,7 @@ impl Router {
                 if !self.background_admission_open() {
                     return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
                 }
+                let scope = Self::bind_task_scope(&store, &request.definition, scope);
                 let change =
                     store.create_task_from_trigger(trigger, &request, scope, &policy, now_ms())?;
                 self.publish_locked(&change.events);

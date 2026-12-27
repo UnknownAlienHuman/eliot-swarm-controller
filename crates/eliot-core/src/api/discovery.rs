@@ -100,6 +100,51 @@ pub struct ProjectGetRequest {
     pub include_git_state: bool,
 }
 
+/// Point one existing registration at the same repository after a move.
+/// The revision is the registration revision, not the settings file digest.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMoveRequest {
+    pub project: String,
+    #[schemars(range(min = 1))]
+    pub expected_revision: i64,
+    pub checkout: String,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl ProjectMoveRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.project.trim().is_empty() || self.expected_revision < 1 {
+            return Err(Error::invalid_field(
+                "project.move",
+                "a project ID and a positive registration revision",
+            ));
+        }
+        super::ProjectDiscoverRequest {
+            workspace: self.checkout.clone(),
+        }
+        .validate()
+    }
+
+    pub fn validate_response(&self, reply: &super::SettingsSaveResponse) -> Result<()> {
+        if reply.saved == self.dry_run
+            || reply.changed_sections != [super::SettingsSection::Projects]
+            || !reply.restart_required.is_empty()
+            || reply.history_revision.is_some() != reply.saved
+            || !reply.revision.as_deref().is_some_and(|revision| {
+                crate::is_lowercase_hex(revision, super::CONFIG_REVISION_HEX_LEN)
+            })
+        {
+            return Err(Error::invalid_field(
+                "project.move",
+                "a projects-only settings receipt",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Empty request for clients using the original list reply.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1020,6 +1065,9 @@ macro_rules! swarm_methods {
             ProjectGet: "project.get", $crate::api::discovery::ProjectGetRequest => $crate::api::ProjectRegistrationView,
                 false, [Owner], false, 30, direct project_get(request, principal),
                 "Read one approved project registration.", {"id":"project-1"};
+            ProjectMove: "project.move", $crate::api::discovery::ProjectMoveRequest => $crate::api::SettingsSaveResponse,
+                true, [Owner], false, 30, direct project_move(request, principal),
+                checked, "Verify a moved repository and change only its registered checkout.", {"project":"project-1","expected_revision":1,"checkout":"C:/work/repo","dry_run":true};
             ProjectOverview: "project.overview", $crate::api::ProjectOverviewRequest => $crate::api::ProjectOverviewResponse,
                 false, [Owner, Agent, RemoteManager], true, 30, direct project_overview(request, principal),
                 "Read project teams, authorized workspace Git status, token usage and queue totals. Remote managers receive totals for the requested Project.", {"project":"project-1"};
