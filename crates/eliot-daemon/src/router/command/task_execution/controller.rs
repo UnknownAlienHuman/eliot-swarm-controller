@@ -863,6 +863,12 @@ impl Router {
             .store
             .rearm_parked_git_resources(None, GitParkReason::NotAllowed)
             .await?;
+        // Boot also re-arms the finished Task origin sweep: one origin read
+        // per project answers every retained ref without a timer.
+        self.inner
+            .store
+            .rearm_parked_git_resources(None, GitParkReason::OriginSweep)
+            .await?;
         for (task, scopes) in by_task {
             queue.reconciling.insert(task.clone(), false);
             self.spawn_task_recovery(workers, task, scopes);

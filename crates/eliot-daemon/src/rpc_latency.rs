@@ -1206,6 +1206,7 @@ mod writer {
             plan_task_cleanup(candidate: &CommandScope; update_accepted: bool, cleanup_root: &str) -> Option<String>;
             park_task_cleanup_outside_root(id: &str, scope: &CommandScope, root: &str, path: &str;) -> Change<bool>;
             park_missing_task_repository(observed: &eliot_store::TaskCleanupStep;) -> Change<bool>;
+            park_origin_sweep_project(project: &str;) -> ();
             plan_task_cleanup_wip(id: &str, wip: TaskWip) -> ();
             project_broadcast(principal: &str, request: &ProjectBroadcastRequest, owner_process: Option<&OwnerProcess>, admission_mode: Result<()>;) -> Change<ProjectBroadcastResponse>;
             prune_owner_inbox_snoozes(rows: &[OwnerInboxItemRef];) -> ();
@@ -1275,7 +1276,6 @@ mod writer {
             set_workspace_process_source_status(agent: &str, target_generation: i64, health: &str, closed: bool;) -> Vec<Event>;
             settle_cleanup_item(principal: &str, request: &CleanupApplyRequest, response: &mut CleanupApplyResponse, artifact: &ArtifactView, outcome: &CleanupItemOutcome, preserved_archive: Option<&str>) -> ();
             settle_git_removal(row: &GitResource, outcome: &GitRemovalOutcome;) -> Option<Event>;
-            settle_finished_task_pr(row: &GitResource, proof: &eliot_store::FinishedTaskPrReadback;) -> Option<Event>;
             rearm_parked_git_resources(common: Option<&str>, parked: GitParkReason;) -> usize;
             settle_integration_forge(id: &str, outcome: TaskForgeOutcome;) -> (Vec<Event>, Option<String>);
             settle_interrupted_local_scan(writer: &LocalScanWriter;) -> Vec<Event>;

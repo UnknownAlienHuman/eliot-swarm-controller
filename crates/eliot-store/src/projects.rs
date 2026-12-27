@@ -1761,30 +1761,6 @@ pub(crate) fn publication_target_if_registered(
     verify_exact_publication_target(&project, transport).map(Some)
 }
 
-// Observing completed publication is not authority to send or delete.
-pub(crate) fn verify_finished_pr_readback_target(
-    conn: &Connection,
-    project_id: &str,
-    transport: &FrozenGitFetch,
-) -> Result<(ProjectGitPublicationView, i64)> {
-    let publication_since =
-        crate::projects::publication_revision(conn, project_id)?.ok_or_else(|| {
-            publication_stale("Publication registration boundary is unavailable")
-                .with_where("publication.target.registration")
-        })?;
-    let project = registered_publication_project(conn, project_id)?;
-    let publication = verify_exact_publication_target(&project, transport)?;
-    Ok((publication, publication_since))
-}
-
-fn registered_publication_project(
-    conn: &Connection,
-    project_id: &str,
-) -> Result<core::api::ProjectRegistrationView> {
-    crate::projects::project_registration_tx(conn, project_id)?
-        .ok_or_else(publication_registration_unavailable)
-}
-
 pub(crate) fn publication_registration_unavailable() -> Error {
     publication_stale("Publication project registration is unavailable")
         .with_where("publication.target.registration")

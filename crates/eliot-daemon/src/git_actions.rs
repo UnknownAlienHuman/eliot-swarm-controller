@@ -39,6 +39,7 @@ use eliot_core::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     env,
     ffi::OsString,
     fs,
@@ -667,6 +668,43 @@ fn parse_remote_ref(bytes: &[u8], expected_ref: &str) -> Result<Option<String>> 
         ));
     }
     Ok(Some(oid.to_owned()))
+}
+
+/// Parse every advertised head of one origin read. Any malformed line
+/// fails the whole read: an incomplete view must never close a record.
+pub(crate) fn parse_remote_heads(bytes: &[u8]) -> Result<HashSet<String>> {
+    if bytes.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Git remote heads readback is not UTF-8",
+        )
+    })?;
+    let table = text.strip_suffix('\n').ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Git remote heads readback is truncated",
+        )
+    })?;
+    let mut heads = HashSet::new();
+    for line in table.lines() {
+        let (oid, found) = line.split_once('\t').ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Git remote heads readback is malformed",
+            )
+        })?;
+        if !is_git_oid(oid) || !found.starts_with("refs/heads/") || !heads.insert(found.to_owned())
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Git remote heads readback is invalid",
+            ));
+        }
+    }
+    Ok(heads)
 }
 
 pub(crate) fn cleanup_after_settlement(data_root: &Path, view: &Path) {
@@ -2171,7 +2209,7 @@ pub(crate) enum CleanupTransportOp {
     FetchPrune,
     /// Read the upstream HEAD symref and its object id.
     ListSymrefHead,
-    /// List the remote branch head, if it still exists.
+    /// List remote heads: the named branch when given, every head otherwise.
     ListHeads,
 }
 
@@ -2179,8 +2217,8 @@ pub(crate) enum CleanupTransportOp {
 /// the approved fetch action: a private view working directory, an isolated
 /// HOME and global config, no credentials, `protocol.allow=never` as the base
 /// with only the endpoint scheme opened, and only file/HTTPS/HTTP/git
-/// transports. `endpoint` is the exact remote URL already read back from
-/// local repository config; `checkout` is any checkout of the target
+/// transports. `endpoint` is the exact remote URL from the project
+/// registration or read back from local repository config; `checkout` is any checkout of the target
 /// repository, typically the project root rather than an Agent worktree that
 /// cleanup may already have removed. The repository binding is re-read and
 /// validated before every
@@ -2268,11 +2306,11 @@ pub(crate) async fn run_cleanup_transport(
         CleanupTransportOp::ListHeads => {
             argv.push(OsString::from("ls-remote"));
             argv.push(OsString::from("--heads"));
+            argv.push(OsString::from("--refs"));
             argv.push(endpoint_arg);
-            argv.push(
-                branch_arg
-                    .ok_or_else(|| Error::new(ErrorCode::Invalid, "cleanup list needs a branch"))?,
-            );
+            if let Some(branch) = branch_arg {
+                argv.push(branch);
+            }
         }
     }
     let result = run_owned_git(&process, &view, &argv, &[], cancellation).await;

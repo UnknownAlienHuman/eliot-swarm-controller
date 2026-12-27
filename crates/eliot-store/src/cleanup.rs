@@ -34,7 +34,7 @@ pub(super) use ledger::{
 };
 pub use ledger::{
     DueGitResourceHead, GitParkReason, GitRemovalOutcome, GitResource, ModelCatalogueArtifact,
-    ModelCatalogueSettlement,
+    ModelCatalogueSettlement, OriginSweepInput,
 };
 pub(crate) use ledger::{backfill_task_remote_resources_tx, record_git_tx, reserve_task_ref_tx};
 use native::{

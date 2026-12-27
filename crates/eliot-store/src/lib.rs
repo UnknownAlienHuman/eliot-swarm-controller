@@ -31,8 +31,8 @@ mod cleanup;
 pub use cleanup::scratch::{ScratchArtifact, ScratchOutcome, ScratchOwner};
 pub use cleanup::{
     CleanupInventoryPage, CleanupJobReceipt, DueGitResourceHead, GitParkReason, GitRemovalOutcome,
-    GitResource, ModelCatalogueArtifact, ModelCatalogueSettlement, RegisteredBranches,
-    WorktreeScratchBinding, cleanup_worktree_command_id,
+    GitResource, ModelCatalogueArtifact, ModelCatalogueSettlement, OriginSweepInput,
+    RegisteredBranches, WorktreeScratchBinding, cleanup_worktree_command_id,
 };
 mod git_integration_custody;
 mod projects;
@@ -205,13 +205,12 @@ pub use task_attempts::{
     verdict_assignment_unavailable,
 };
 pub use task_integration::{
-    FinishedTaskPrReadback, IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput,
-    PreparedIntegrationRebuild, PublicationRemovalRead, TaskCheckpointDisposition,
-    TaskCheckpointInput, TaskCheckpointPhase, TaskCheckpointStep, TaskCleanupEffect,
-    TaskCleanupStep, TaskExternalCiProbe, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
-    TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate,
-    TaskPublicationText, TaskPublicationWork, TaskPushAdmission, TaskPushTarget,
-    can_park_missing_cleanup_registration,
+    IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, PreparedIntegrationRebuild,
+    PublicationRemovalRead, TaskCheckpointDisposition, TaskCheckpointInput, TaskCheckpointPhase,
+    TaskCheckpointStep, TaskCleanupEffect, TaskCleanupStep, TaskExternalCiProbe,
+    TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent,
+    TaskPrReceipt, TaskPublicationCandidate, TaskPublicationText, TaskPublicationWork,
+    TaskPushAdmission, TaskPushTarget, can_park_missing_cleanup_registration,
 };
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,

@@ -860,6 +860,7 @@ pub enum GitRemovalOutcome {
 pub enum GitParkReason {
     MergeProof,
     NotAllowed,
+    OriginSweep,
 }
 
 impl GitParkReason {
@@ -867,6 +868,7 @@ impl GitParkReason {
         match self {
             Self::MergeProof => "merge_proof",
             Self::NotAllowed => "not_allowed",
+            Self::OriginSweep => "origin_sweep",
         }
     }
 }
@@ -1397,57 +1399,61 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
     assert!(store.publication_removal_read(row).is_err_and(
         |err| err.failure_where.as_deref() == Some("publication.admission.registration")
     ));
-    let pr = id();
-    let receipt = json!({"pr_receipt":{
-        "id":13,"number":7,"repository_id":11,"head_ref":head.strip_prefix("refs/heads/").unwrap(),
-        "head_oid":oid,"base_ref":"main","operation_marker":"marker","candidate_digest":"digest"
-    }});
-    store
+    // One origin read answers every retained ref of the project, whatever
+    // folder each was recorded with. The active sender row stays out.
+    let input = store.origin_sweep_input_for_row(row).unwrap().unwrap();
+    assert_eq!(input.project, "missing");
+    assert_eq!(input.endpoint, transport.endpoint);
+    assert_eq!(input.rows.len(), 2);
+    // A retained ref that keeps failing settles without a timer.
+    let stale = GitRemovalOutcome::Retained {
+        wait: OwnerWait {
+            reason: "stale".into(),
+            next_step: "wait".into(),
+            next_at_ms: Some(60_000),
+            owner_action: None,
+        },
+        parked: None,
+    };
+    store.settle_git_removal(&rows[1], &stale, 10).unwrap();
+    assert_eq!(due(&store, "commit-first"), None);
+    let parked: Option<String> = store
         .connection
-        .execute(
-            "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,
-            transport,admissions,new_oid,observed_oid,updated_at,outcome,sender_started)
-         SELECT ?1,task_id,rev,gen,common_dir,'pr',state,input,transport,?2,new_oid,observed_oid,
-            9,outcome,sender_started FROM integration_steps WHERE id=?3",
-            params![pr, receipt.to_string(), row.op_id],
+        .query_row(
+            "SELECT json_extract(body,'$.parked') FROM artifacts WHERE id='commit-first'",
+            [],
+            |r| r.get(0),
         )
         .unwrap();
-    store.connection.execute(
-        "UPDATE integration_steps SET transport=json_set(transport,'$.timeout_ms',1000) WHERE id=?1",
-        [&row.op_id],
-    ).unwrap();
-    let proof = store.finished_task_pr_readback(row).unwrap().unwrap();
-    assert_eq!(proof.receipt.id, 13);
-    assert!(
-        store
-            .settle_finished_task_pr(&rows[2], &proof, 10)
-            .unwrap()
-            .is_none()
-    );
-    store.connection.execute(
-        "UPDATE integration_steps SET admissions=json_set(admissions,'$.pr_receipt.id',14) WHERE id=?1",
-        [&pr],
-    ).unwrap();
-    assert!(
-        store
-            .settle_finished_task_pr(row, &proof, 11)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(due(&store, "park-first"), Some(7));
-    let current = store.finished_task_pr_readback(row).unwrap().unwrap();
-    assert!(
-        store
-            .settle_finished_task_pr(row, &current, 12)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        store
-            .settle_finished_task_pr(row, &current, 13)
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(parked.as_deref(), Some("origin_sweep"));
+    // An absent origin ref closes the local record.
+    store
+        .settle_git_removal(&rows[1], &GitRemovalOutcome::Removed, 11)
+        .unwrap();
+    let state: String = store
+        .connection
+        .query_row(
+            "SELECT json_extract(body,'$.state') FROM artifacts WHERE id='commit-first'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "removed");
+    // A present or unreachable ref parks without a timer; the armed sender
+    // row is untouched.
+    store.park_origin_sweep_project("missing", 11).unwrap();
+    let (due_at, parked): (Option<i64>, Option<String>) = store
+        .connection
+        .query_row(
+            "SELECT json_extract(body,'$.due_at'),json_extract(body,'$.parked')
+         FROM artifacts WHERE id='park-first'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(due_at, None);
+    assert_eq!(parked.as_deref(), Some("origin_sweep"));
+    assert_eq!(due(&store, "sender-first"), Some(5));
     drop(store);
     temp.close().unwrap();
 }
@@ -1643,6 +1649,125 @@ impl Store {
             Ok(())
         })
     }
+}
+
+/// One finished Task's retained refs with the live origin that answers
+/// them all. The recorded folder never matters, only the registered
+/// origin and the exact ref.
+pub struct OriginSweepInput {
+    pub project: String,
+    pub checkout: String,
+    pub endpoint: String,
+    pub rows: Vec<GitResource>,
+}
+
+fn is_finished_task_git_row(tx: &Connection, row: &GitResource) -> Result<bool> {
+    if !matches!(row.kind.as_str(), "remote_branch" | "pull_request") {
+        return Ok(false);
+    }
+    let Some(task) = row.task.as_deref() else {
+        return Ok(false);
+    };
+    let current: Option<bool> = db!(tx
+        .query_row(
+            "SELECT status IN ('done','cancelled') FROM tasks WHERE id=?1",
+            [task],
+            |row| row.get::<_, bool>(0)
+        )
+        .optional());
+    Ok(current.unwrap_or(false))
+}
+
+impl Store {
+    /// Every retained branch or PR ref of finished Tasks in the row's
+    /// project, with the project's currently registered origin. None when
+    /// this row is not a finished Task's retained ref or the project has
+    /// no registered origin to read.
+    pub fn origin_sweep_input_for_row(
+        &self,
+        row: &GitResource,
+    ) -> Result<Option<OriginSweepInput>> {
+        if row.state != "retained" || !matches!(row.kind.as_str(), "remote_branch" | "pull_request")
+        {
+            return Ok(None);
+        }
+        let Some(task) = row.task.as_deref() else {
+            return Ok(None);
+        };
+        self.ensure_committed_reads()?;
+        let project: Option<String> = db!(self
+            .connection
+            .query_row(
+                "SELECT project_id FROM tasks WHERE id=?1 AND status IN ('done','cancelled')",
+                [task],
+                |row| row.get(0)
+            )
+            .optional());
+        let Some(project) = project else {
+            return Ok(None);
+        };
+        self.origin_sweep_input(&project)
+    }
+
+    fn origin_sweep_input(&self, project: &str) -> Result<Option<OriginSweepInput>> {
+        let registration: Option<(String, Option<String>)> = db!(self
+            .connection
+            .query_row(
+                "SELECT checkout,json_extract(git,'$.publication.remotes.origin')
+                 FROM project_registrations WHERE id=?1",
+                [project],
+                |row| Ok((row.get(0)?, row.get(1)?))
+            )
+            .optional());
+        let Some((checkout, Some(endpoint))) = registration else {
+            return Ok(None);
+        };
+        let mut stmt = db!(self.connection.prepare(
+            "SELECT a.id,json_set(a.body,'$.id',a.id) FROM artifacts a
+             JOIN tasks t ON t.id=json_extract(a.body,'$.task')
+             WHERE a.agent IS NULL AND json_valid(a.body)
+               AND json_extract(a.body,'$.kind') IN ('remote_branch','pull_request')
+               AND json_extract(a.body,'$.state')='retained'
+               AND t.project_id=?1 AND t.status IN ('done','cancelled')
+             ORDER BY a.seq"
+        ));
+        let mut rows = db!(stmt.query([project]));
+        let mut refs = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            let raw: String = db!(row.get(1));
+            refs.push(serde_json::from_str::<GitResource>(&raw).map_err(|_| {
+                Error::new(ErrorCode::SourceIntegrity, "Git resource row cannot decode")
+            })?);
+        }
+        if refs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(OriginSweepInput {
+            project: project.to_owned(),
+            checkout,
+            endpoint,
+            rows: refs,
+        }))
+    }
+
+    /// Park every retained finished ref of a project after an origin read
+    /// that answered nothing new. No due instant: the next boot or
+    /// registration change re-arms the sweep.
+    pub fn park_origin_sweep_project(&mut self, project: &str, _now: i64) -> Result<()> {
+        self.task_write(|tx| {
+            db!(tx.execute(
+                "UPDATE artifacts
+                 SET body=json_remove(json_set(body,'$.due_at',NULL,'$.parked',?2),'$.wait.next_at_ms')
+                 WHERE agent IS NULL AND json_valid(body)
+                   AND json_extract(body,'$.kind') IN ('remote_branch','pull_request')
+                   AND json_extract(body,'$.state')='retained'
+                   AND json_extract(body,'$.task') IN
+                       (SELECT id FROM tasks WHERE project_id=?1 AND status IN ('done','cancelled'))",
+                params![project, GitParkReason::OriginSweep.as_str()]
+            ));
+            Ok(())
+        })
+    }
 
     pub fn bind_git_sender(
         &mut self,
@@ -1743,7 +1868,21 @@ impl Store {
                     params![row.id, state, row.oid, row.state]
                 ))
             } else {
+                // A finished Task's retained ref never retries on a clock.
+                // One origin sweep at boot or after a registration change
+                // answers every retained ref of its project at once.
+                let finished = is_finished_task_git_row(tx, row)?;
+                let coerced;
                 let (wait, parked, project) = match outcome {
+                    GitRemovalOutcome::Retained { wait, .. } if finished => {
+                        coerced = OwnerWait {
+                            reason: wait.reason.clone(),
+                            next_step: wait.next_step.clone(),
+                            next_at_ms: None,
+                            owner_action: wait.owner_action.clone(),
+                        };
+                        (&coerced, Some(GitParkReason::OriginSweep.as_str()), None)
+                    }
                     GitRemovalOutcome::Retained { wait, parked } => {
                         (wait, parked.map(GitParkReason::as_str), None)
                     }
@@ -1797,20 +1936,29 @@ impl Store {
     }
 
     /// Rearm the exact parked project on the same registration transaction.
+    /// The origin sweep rows of every project re-arm too: one changed
+    /// registration may restore the origin any of them reads.
     /// Run the original publication/custody verifier before any Git I/O.
     pub(crate) fn rearm_publication_registration_tx(
         tx: &Transaction<'_>,
         project: &str,
         now: i64,
     ) -> Result<bool> {
-        Ok(db!(tx.execute(
+        let rearmed = db!(tx.execute(
             "UPDATE artifacts INDEXED BY artifacts_git_publication_registration
              SET body=json_remove(json_set(body,'$.due_at',?2),'$.parked','$.parked_project')
              WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.kind')='remote_branch'
                AND cleanup_state='retained' AND json_extract(body,'$.parked')='publication_registration'
                AND json_extract(body,'$.parked_project')=?1",
             params![project, now],
-        )) > 0)
+        ));
+        let swept = db!(tx.execute(
+            "UPDATE artifacts SET body=json_remove(json_set(body,'$.due_at',?1),'$.parked')
+             WHERE agent IS NULL AND json_valid(body)
+               AND cleanup_state='retained' AND json_extract(body,'$.parked')='origin_sweep'",
+            params![now],
+        ));
+        Ok(rearmed + swept > 0)
     }
 
     /// Re-arm parked rows whose deciding input just landed: an integration
