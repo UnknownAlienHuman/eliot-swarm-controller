@@ -38,6 +38,7 @@ const MAIN: &str = "refs/heads/main";
 #[cfg(any(windows, target_os = "linux"))]
 const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
 const PUBLIC_GOAL_MAX_BYTES: usize = 280;
+const PUBLIC_TITLE_MAX_CHARS: usize = 72;
 
 fn local_identity() -> Vec<String> {
     [
@@ -71,43 +72,74 @@ fn goal_sentence(goal: &str) -> &str {
         .trim_end_matches('.')
 }
 
-fn fits_title(text: &str) -> bool {
-    text.chars().nth(72).is_none()
+/// First sentence of the accepted goal for the squash subject and PR title.
+/// Control characters and newlines are removed. A pure function of the goal,
+/// so retrying the same operation reproduces the same title instead of
+/// a second commit. The caller neutralizes closing references, cuts the
+/// result at a word boundary to [`PUBLIC_TITLE_MAX_CHARS`] characters,
+/// then screens it before publishing.
+fn goal_title(goal: &str) -> String {
+    let collapsed: String = goal
+        .chars()
+        .map(|c| {
+            if c.is_control() || is_bidi_control(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = collapsed.trim_start_matches(['#', '-', '*', ' ']);
+    let sentence = first_sentence(collapsed);
+    sentence.trim().trim_end_matches(['.', '!', '?']).to_owned()
 }
 
-fn changed_paths_title(paths: &[String]) -> String {
-    let Some((first, rest)) = paths.split_first() else {
-        return "Update repository files".to_owned();
-    };
-    if rest.is_empty() {
-        return format!("Update {first}");
+/// First sentence of the goal with original characters preserved, for the
+/// pre-normalization screen: line breaks are folded to spaces, but controls
+/// and bidirectional marks are kept so `public_prose` can refuse them
+/// instead of watching them laundered into spaces.
+fn raw_goal_sentence(goal: &str) -> String {
+    let folded = goal.lines().collect::<Vec<_>>().join(" ");
+    let folded = folded.trim_start_matches(['#', '-', '*', ' ']);
+    let sentence = first_sentence(folded);
+    sentence.trim().trim_end_matches(['.', '!', '?']).to_owned()
+}
+
+fn first_sentence(text: &str) -> &str {
+    let mut end = text.len();
+    for (index, c) in text.char_indices() {
+        if matches!(c, '.' | '!' | '?')
+            && text[index + c.len_utf8()..]
+                .chars()
+                .next()
+                .is_none_or(|next| next.is_whitespace())
+        {
+            end = index;
+            break;
+        }
     }
-    let parent = first.rsplit_once('/').map(|(dir, _)| dir);
-    let common = std::iter::successors(parent, |dir| dir.rsplit_once('/').map(|(dir, _)| dir))
-        .find(|dir| {
-            rest.iter().all(|path| {
-                path.strip_prefix(*dir)
-                    .is_some_and(|tail| tail.starts_with('/'))
-            })
-        });
-    let count = paths.len();
-    common.map_or_else(
-        || format!("Update {count} files"),
-        |dir| format!("Update {count} files in {dir}"),
-    )
+    text[..end].trim_end()
 }
 
-fn automatic_title(paths: &[String], local_identity: &[String], policy: &SecretPolicy) -> String {
-    let title = changed_paths_title(paths);
-    if fits_title(&title)
-        && !CLOSING_REFERENCE.is_match(&title)
-        && public_prose(&title, local_identity, policy).is_some()
-    {
-        title
-    } else if paths.len() == 1 {
-        "Update 1 file".to_owned()
-    } else {
-        format!("Update {} files", paths.len())
+fn truncate_words(text: &str, max_chars: usize) -> Option<String> {
+    if text.chars().count() <= max_chars {
+        return Some(text.to_owned());
+    }
+    let truncated: String = text.chars().take(max_chars).collect();
+    // A cut right before a space already ends at a word boundary: keep the
+    // complete word. Otherwise cut back to the previous space; when no
+    // whole word fits there is no title to return.
+    if text.chars().nth(max_chars).is_none_or(|next| next == ' ') {
+        let trimmed = truncated.trim_end();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    match truncated.rfind(' ') {
+        Some(index) => {
+            let cut = truncated[..index].trim_end();
+            (!cut.is_empty()).then(|| cut.to_owned())
+        }
+        None => None,
     }
 }
 
@@ -117,6 +149,7 @@ fn publication_text(
     checks: &[String],
     paths: &[String],
     policy: &SecretPolicy,
+    task: &str,
 ) -> TaskPublicationText {
     let local_identity = local_identity();
     let files = paths.len();
@@ -129,12 +162,21 @@ fn publication_text(
         .then(|| goal_sentence(&definition.goal))
         .and_then(|goal| public_prose(goal, &local_identity, policy))
         .filter(|goal| goal.len() <= PUBLIC_GOAL_MAX_BYTES);
-    let title = goal
-        .as_deref()
-        .map(|goal| CLOSING_REFERENCE.replace_all(goal, "Refs $1"))
-        .filter(|goal| fits_title(goal))
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|| automatic_title(paths, &local_identity, policy));
+    // Neutralize closing references before the word-boundary cut so the
+    // published subject never exceeds the limit. Screen the original first
+    // sentence before normalization so controls and bidi marks cannot be
+    // laundered into spaces, then screen the full neutralized sentence so
+    // a private tail cannot be truncated away to pass. A sentence the
+    // screen refuses, or with no whole word inside the limit, becomes
+    // `Swarm Task <task id>` instead of failing or stopping a train.
+    let raw = raw_goal_sentence(&definition.goal);
+    let sentence = goal_title(&definition.goal);
+    let neutralized = CLOSING_REFERENCE.replace_all(&sentence, "Refs $1");
+    let title = public_prose(&raw, &local_identity, policy)
+        .and_then(|_| public_prose(&neutralized, &local_identity, policy))
+        .and_then(|screened| truncate_words(&screened, PUBLIC_TITLE_MAX_CHARS))
+        .and_then(|short| public_prose(&short, &local_identity, policy))
+        .unwrap_or_else(|| format!("Swarm Task {task}"));
     let mut description = match goal {
         Some(goal) => format!("{goal}. {file_summary}"),
         None => file_summary,
@@ -695,7 +737,14 @@ impl PublicationGit {
         let paths = self
             .changed_paths(&candidate.base, &candidate.commit)
             .await?;
-        let text = publication_text(definition, done, checks, &paths, policy);
+        let text = publication_text(
+            definition,
+            done,
+            checks,
+            &paths,
+            policy,
+            &step.candidate.author.task,
+        );
         let message = format!(
             "{}\n\n{}\n\n{}\n",
             text.title,
