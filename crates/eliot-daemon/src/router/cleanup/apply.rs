@@ -610,7 +610,7 @@ impl Router {
                         CleanupApplyMode::ChildCompletion(job) => {
                             self.child_completion_effect_gate(job, &item.artifact).await
                         }
-                        _ => self.automatic_cleanup_effect_gate(item).await,
+                        _ => self.automatic_cleanup_effect_gate(item),
                     };
                     let result = match gate {
                         Ok(()) => self.cleanup_remove(name, item, request, true).await,
@@ -741,6 +741,8 @@ impl Router {
                     return Err(error);
                 }
                 page_error.get_or_insert(error);
+            } else if !automatic && outcome.outcome == "removed" {
+                self.cleanup_wake().notify_one();
             }
         }
         page_error.map_or(Ok(()), Err)
@@ -844,7 +846,6 @@ impl Router {
         }
         let owned_path = self
             .require_cleanup_ownership(artifact)
-            .await
             .map_err(|error| before_native_cascade_dispatch(item, error))?;
         if artifact.kind == ArtifactKind::Branch {
             let git = artifact
@@ -1011,21 +1012,20 @@ impl Router {
                 })?
                 .require_identity(&artifact.identity)?;
         }
-        let agent = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.get_agent(&artifact.agent))?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
-        let path = self
-            .checked_cleanup_artifact_path(&agent, artifact, true)
-            .await?;
+        let (path, workspace) = self.inner.store.read(|store| {
+            let agent = store
+                .get_agent(&artifact.agent)?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
+            let path = self.checked_cleanup_artifact_path(store, &agent, artifact, true)?;
+            let workspace = Self::cleanup_git_workspace(
+                store,
+                &agent,
+                retired_store || artifact.is_owned_cleanup_child(),
+            )?;
+            Ok((path, workspace))
+        })?;
         let owned_path = require_same_cleanup_path(owned_path, &path)?;
-        self.cleanup_check_git(
-            &agent,
-            &path,
-            retired_store || artifact.is_owned_cleanup_child(),
-        )
-        .await?;
+        Self::check_cleanup_git_paths(&path, workspace).await?;
         if is_stand_artifact(artifact) {
             Self::cleanup_check_daemon_lock(Path::new(&artifact.path))?;
             {
@@ -1142,16 +1142,14 @@ impl Router {
             reason: "retirement_preflight".to_owned(),
             detail: None,
         };
-        if let Err(error) = self.require_cleanup_ownership(&candidate.artifact).await {
+        if let Err(error) = self.require_cleanup_ownership(&candidate.artifact) {
             candidate.reason = error.code.as_str().to_owned();
             return candidate;
         }
         if candidate.artifact.kind == ArtifactKind::Worktree {
             self.classify_worktree(
                 &mut candidate,
-                false,
-                true,
-                false,
+                None,
                 Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
             )
             .await;

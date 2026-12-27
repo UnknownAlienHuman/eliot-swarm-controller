@@ -96,7 +96,9 @@ impl Router {
         let mut store = self.inner.store.admission().await;
         self.check_cleanup_worker_shutdown()?;
         ownership::require_native_cleanup_ownership(&store, &artifact)?;
-        store.settle_native_session_readback(&artifact, present, now_ms())
+        store.settle_native_session_readback(&artifact, present, now_ms())?;
+        self.cleanup_wake().notify_one();
+        Ok(())
     }
 
     pub(crate) async fn reconcile_native_sessions(
@@ -159,7 +161,7 @@ impl Router {
         &self,
         artifact: &ArtifactView,
     ) -> Result<Option<ArtifactView>> {
-        let _owned = self.require_cleanup_ownership(artifact).await?;
+        let _owned = self.require_cleanup_ownership(artifact)?;
         let Some((missing, parent)) = self.observe_cleanup_directory_absence(artifact)? else {
             return Ok(None);
         };
@@ -244,7 +246,7 @@ impl Router {
                 .await?;
                 absence = Some(observed);
             } else {
-                present = self.require_cleanup_ownership(&artifact).await?;
+                present = self.require_cleanup_ownership(&artifact)?;
             }
         }
         let mut store = self.inner.store.admission().await;
@@ -258,11 +260,13 @@ impl Router {
         if let Some(path) = &present {
             path.require_identity(&artifact.identity)?;
         }
-        cleanup_reply(store.reconcile_cleanup_artifact(
+        let settled = store.reconcile_cleanup_artifact(
             &artifact,
             &request,
             native_absent || absence.is_some(),
             now_ms(),
-        )?)
+        )?;
+        self.cleanup_wake().notify_one();
+        cleanup_reply(settled)
     }
 }

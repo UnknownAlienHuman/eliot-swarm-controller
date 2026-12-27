@@ -1,9 +1,11 @@
-use crate::{bus::Bus, logging, project_registration::resolve_registrations, router::Router};
+use crate::{
+    bus::Bus, common::now_ms, logging, project_registration::resolve_registrations, router::Router,
+};
 use eliot_core::api::AutomaticCleanupPolicy;
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     sync::{broadcast, watch},
@@ -27,13 +29,19 @@ pub(super) async fn run_project_operations(
     launches.mark_changed();
     let mut reconcile = tokio::time::interval(PROJECT_OPERATIONS_INTERVAL);
     reconcile.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut cleanup_task: Option<JoinHandle<Option<String>>> = None;
-    let mut scratch_task: Option<JoinHandle<()>> = None;
-    let mut cleanup_after = None;
-    let mut last_cleanup_at: Option<Instant> = None;
-    let mut last_scratch_at: Option<Instant> = None;
+    let mut cleanup_task: Option<JoinHandle<Result<Option<i64>>>> = None;
+    let mut cleanup_due: Option<i64> = None;
+    let cleanup_wake = router.cleanup_wake();
+    let mut scratch_task: Option<JoinHandle<Result<()>>> = None;
+    let mut scratch_requested = true;
+    let mut scratch_failed = false;
+    let mut runtime_task: Option<JoinHandle<Result<()>>> = None;
+    // Journal retention advances one filesystem chain per turn, independently
+    // of the Store's artifact inventory and its retention deadlines.
+    let mut runtime_turn = tokio::time::interval(Duration::from_secs(60));
+    runtime_turn.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut config_error = None;
-    let mut cleanup_enabled = load_cleanup_enabled(&data_root, &policy, &mut config_error);
+    let mut cleanup_config = load_cleanup_config(&data_root, &policy, &mut config_error);
     let mut accepted_project_revision = None;
     let mut project_config_error = None;
     reconcile_project_configuration(
@@ -44,7 +52,7 @@ pub(super) async fn run_project_operations(
         &mut project_config_error,
     )
     .await;
-    let mut cleanup_requested = false;
+    let mut cleanup_requested = cleanup_config.is_some();
     router.note_worker_task_running("project_operations");
 
     let result = loop {
@@ -69,16 +77,37 @@ pub(super) async fn run_project_operations(
                     &mut accepted_project_revision,
                     &mut project_config_error,
                 ).await;
-                let refreshed =
-                    load_cleanup_enabled(&data_root, &policy, &mut config_error);
-                if cleanup_enabled && !refreshed {
-                    cleanup_requested = false;
-                    cleanup_after = None;
-                    last_cleanup_at = None;
+                let refreshed = load_cleanup_config(&data_root, &policy, &mut config_error);
+                if cleanup_config != refreshed {
+                    cleanup_requested = refreshed.is_some();
+                    cleanup_due = None;
+                    cleanup_config = refreshed;
                 }
-                cleanup_enabled = refreshed;
-                if cleanup_enabled && last_cleanup_at.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
-                    cleanup_requested = true;
+                if cfg!(windows) && scratch_task.is_none() {
+                    // An interrupted discovery needs a fresh page. A retained
+                    // refusal alone is not work: poll only its OS notifications.
+                    scratch_requested |= scratch_failed;
+                    if !scratch_requested {
+                        let changed = router.terminal_scratch_changes();
+                        if !changed.is_empty() {
+                            let router = router.clone();
+                            scratch_task = Some(tokio::spawn(async move {
+                                router.retry_terminal_scratch(&changed).await
+                            }));
+                        }
+                    }
+                }
+            }
+            _ = runtime_turn.tick(), if runtime_task.is_none() => {
+                if cleanup_config.is_some() {
+                    let router = router.clone();
+                    runtime_task = Some(tokio::spawn(async move { router.sweep_runtime_retention().await }));
+                }
+            }
+            completed = wait_for_task(&mut runtime_task) => {
+                runtime_task = None;
+                if let Ok(Err(error)) = completed {
+                    logging::record(&policy, "daemon.runtime_retention_failed", &[], Some(&error));
                 }
             }
             changed = launches.changed() => {
@@ -120,70 +149,129 @@ pub(super) async fn run_project_operations(
                     }
                     // Coalesce bursts into a fresh inventory snapshot. A wake
                     // during a sweep survives until its final page settles.
-                    if cleanup_enabled && matches!(event.kind.as_str(),
-                        "agent.stopped" | "agent.failed" | "agent.archived" | "capacity.released")
-                    {
-                        cleanup_requested = true;
+                    if changes_cleanup_eligibility(&event) {
+                        cleanup_requested = cleanup_config.is_some();
+                        scratch_requested = true;
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // A lost release must not strand an intent until the next one.
                     launches.mark_changed();
-                    cleanup_requested = cleanup_enabled;
+                    cleanup_requested = cleanup_config.is_some();
+                    scratch_requested = true;
                     router.clear_terminal_unknown_cache().await;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     break Err(Error::new(ErrorCode::Unavailable, "event bus is closed"));
                 }
             },
-            completed = async {
-                match cleanup_task.as_mut() {
-                    Some(task) => Some(task.await),
-                    None => std::future::pending::<Option<std::result::Result<Option<String>, tokio::task::JoinError>>>().await,
-                }
-            } => {
+            _ = cleanup_wake.notified() => {
+                cleanup_requested = cleanup_config.is_some();
+                scratch_requested = true;
+            }
+            completed = wait_for_task(&mut cleanup_task) => {
                 cleanup_task = None;
-                cleanup_after = if cleanup_enabled {
-                    completed.and_then(std::result::Result::ok).unwrap_or(None)
-                } else {
-                    None
+                cleanup_due = match completed {
+                    _ if cleanup_config.is_none() => None,
+                    Ok(Ok(next)) => next,
+                    failure => {
+                        if let Ok(Err(error)) = failure {
+                            logging::record(&policy, "daemon.cleanup_sweep_failed", &[], Some(&error));
+                        }
+                        // An incomplete sweep has no trustworthy next deadline.
+                        Some(now_ms().saturating_add(60_000))
+                    }
                 };
             }
-            _ = async {
-                match scratch_task.as_mut() {
-                    Some(task) => { let _ = task.await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
+            completed = wait_for_task(&mut scratch_task) => {
                 scratch_task = None;
+                scratch_failed = !matches!(completed, Ok(Ok(())));
+                if let Ok(Err(error)) = completed {
+                    logging::record(&policy, "daemon.terminal_workspace_scratch_cleanup_failed", &[], Some(&error));
+                }
             }
+            _ = async {
+                if let Some(at) = cleanup_due {
+                    let delay = Duration::from_millis(at.saturating_sub(now_ms()).max(0) as u64);
+                    tokio::time::sleep_until(tokio::time::Instant::now() + delay).await;
+                }
+            }, if cleanup_due.is_some() => {}
         }
 
-        if cleanup_enabled && cleanup_requested && cleanup_task.is_none() {
+        // Recheck UTC on every wake as well as timer expiry (resume or clock adjustment).
+        if cleanup_due.is_some_and(|at| at <= now_ms()) {
+            cleanup_due = None;
+            cleanup_requested = true;
+        }
+        if cleanup_requested && cleanup_task.is_none() && router.background_admission_open() {
             cleanup_requested = false;
-            last_cleanup_at = Some(Instant::now());
-            let mut after = cleanup_after.take();
+            cleanup_due = None;
             let cleanup_router = router.clone();
             cleanup_task = Some(tokio::spawn(async move {
-                cleanup_router.auto_cleanup_worktrees(&mut after).await;
-                after
+                cleanup_router.auto_cleanup_worktrees().await
             }));
         }
-        if cfg!(windows)
-            && scratch_task.is_none()
-            && last_scratch_at.is_none_or(|last| last.elapsed() >= PROJECT_OPERATIONS_INTERVAL)
-        {
-            last_scratch_at = Some(Instant::now());
+        if cfg!(windows) && scratch_requested && scratch_task.is_none() {
+            scratch_requested = false;
             let scratch_router = router.clone();
             scratch_task = Some(tokio::spawn(async move {
-                scratch_router.auto_reclaim_terminal_scratch().await;
+                scratch_router.auto_reclaim_terminal_scratch().await
             }));
         }
     };
 
     join_project_cleanup(cleanup_task).await;
     join_project_cleanup(scratch_task).await;
+    join_project_cleanup(runtime_task).await;
     result
+}
+
+fn changes_cleanup_eligibility(event: &eliot_core::Event) -> bool {
+    match event.kind.as_str() {
+        // A manager Stop may settle after session.ended. Its command
+        // result admits the deferred child cleanup.
+        "command.applied" | "command.failed" | "command.rejected" | "turn.completed" => {
+            let outcome = &event.data["outcome"];
+            event.agent.is_some()
+                && outcome["stage"] != "removal"
+                && (event.subject.as_ref().is_none_or(|s| s.state.is_terminal())
+                    || outcome.get("stop_basis").is_some()
+                    || outcome.get("process_custody_exit_proven").is_some())
+        }
+        // Failed removal can restore the previous phase. Do not immediately
+        // resubmit the cleanup that produced that refusal.
+        "workspace.ready" | "workspace.failed" => event.data["outcome"]["stage"] != "removal",
+        // Account slots wake admission, not cleanup: a Task can retain its
+        // workspace after releasing the slot. Its removal wakes us without
+        // an Agent binding, when the source worktree can actually be freed.
+        "capacity.released" => event.agent.is_some(),
+        "task.workspace_checkout_removed" | "task.workspace_removed" => true,
+        "agent.starting"
+        | "agent.stopped"
+        | "agent.failed"
+        | "agent.lost"
+        | "agent.custody_resolved"
+        | "agent.handed_off"
+        | "agent.reparented"
+        | "session.ended"
+        | "process.exited"
+        | "source.closed"
+        | "turn.resolved"
+        | "goal.check_custody_closed"
+        | "switch.checkout_released"
+        | "project.transferred"
+        | "command.resolved"
+        | "command.cancelled"
+        | "workspace.removed"
+        | "artifact.custody_rebound"
+        | "artifact.removed"
+        | "task.artifact_removed"
+        | "task.step_merged"
+        | "task.done"
+        | "task.cancelled"
+        | "task.integration_cancel_applied" => true,
+        _ => false,
+    }
 }
 
 async fn reconcile_project_configuration(
@@ -256,15 +344,17 @@ fn report_project_configuration_error(
     }
 }
 
-fn load_cleanup_enabled(
+fn load_cleanup_config(
     data_root: &Path,
     policy: &SecretPolicy,
     last_error: &mut Option<String>,
-) -> bool {
+) -> Option<(AutomaticCleanupPolicy, String)> {
     match crate::config::load_automation_config(data_root) {
         Ok(config) => {
             *last_error = None;
-            config.auto_cleanup_policy() != AutomaticCleanupPolicy::Disabled
+            let policy = config.auto_cleanup_policy();
+            (policy != AutomaticCleanupPolicy::Disabled)
+                .then_some((policy, config.auto_cleanup_after))
         }
         Err(error) => {
             let current_error = error.message.to_string();
@@ -277,8 +367,17 @@ fn load_cleanup_enabled(
                 );
                 *last_error = Some(current_error);
             }
-            false
+            None
         }
+    }
+}
+
+async fn wait_for_task<T>(
+    task: &mut Option<JoinHandle<T>>,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
     }
 }
 

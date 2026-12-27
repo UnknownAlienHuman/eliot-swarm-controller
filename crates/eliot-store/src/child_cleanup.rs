@@ -386,9 +386,15 @@ impl Store {
     ) -> Result<Vec<ChildCleanupJob>> {
         let limit = i64::try_from(limit)
             .map_err(|_| Error::new(ErrorCode::Invalid, "child cleanup limit is too large"))?;
+        // A notice expires with its binding. Keep the original row (not a
+        // fictitious delivery); an explicit transfer can bind a new manager.
         let sql = format!(
             "{CHILD_CLEANUP_SELECT} WHERE not_before <= ?1
             AND (state = 'pending' OR (state = 'kept' AND notice_delivered = 0))
+            AND (state = 'pending' OR EXISTS (
+                SELECT 1 FROM agents ch JOIN agents p ON p.id = ch.parent
+                WHERE ch.id = child_cleanup.child AND ch.generation = child_cleanup.child_generation
+                  AND p.id = child_cleanup.parent AND p.generation = child_cleanup.parent_generation))
             AND (not_before, child, child_generation) > (?3, ?4, ?5)
             ORDER BY not_before, child, child_generation LIMIT ?2"
         );

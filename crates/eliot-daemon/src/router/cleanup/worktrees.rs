@@ -25,23 +25,33 @@ fn check_worktree_artifact(
     Ok(())
 }
 
+pub(super) struct WorktreeProbe {
+    pub workspace: eliot_core::WorkspacePreparation,
+    pub early_reclaim: bool,
+    pub stopped: bool,
+}
+
 impl Router {
     pub(super) async fn classify_worktree(
         &self,
         candidate: &mut CleanupCandidate,
-        automatic: bool,
-        measure: bool,
-        early_reclaim: bool,
+        automatic: Option<&WorktreeProbe>,
         deadline: Instant,
     ) {
-        let measure_bytes = measure && !automatic;
+        let measure_bytes = automatic.is_none();
         if candidate.artifact.state != "registered" {
             candidate.reason = candidate.artifact.state.clone();
             return;
         }
-        let preflight = self
-            .worktree_cleanup_preflight(&candidate.artifact, !automatic, deadline)
-            .await;
+        let preflight = match automatic {
+            Some(probe) => {
+                Self::worktree_tip(&candidate.artifact, &probe.workspace, false, deadline).await
+            }
+            None => {
+                self.worktree_cleanup_preflight(&candidate.artifact, true, deadline)
+                    .await
+            }
+        };
         match preflight {
             Ok(None) => {
                 candidate.verdict = "safe".to_owned();
@@ -49,25 +59,9 @@ impl Router {
                 candidate.bytes = Some(0);
             }
             Ok(Some(tip)) => {
-                if early_reclaim
-                    && let Err(error) = self
-                        .early_reclaim_worktree_merged(&candidate.artifact, &tip)
-                        .await
-                {
-                    candidate.reason = error.code.as_str().to_owned();
-                    candidate.detail = Some(
-                        self.secret_policy_snapshot()
-                            .redact_bounded(&error.message, 512),
-                    );
-                    if measure_bytes {
-                        candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
-                    }
-                    return;
-                }
-                if !early_reclaim
-                    && let Err(error) = self
-                        .clean_worktree_push_proof(&candidate.artifact, &tip)
-                        .await
+                if let Err(error) = self
+                    .worktree_push_proof(&candidate.artifact, &tip, automatic)
+                    .await
                 {
                     candidate.reason = error.code.as_str().to_owned();
                     candidate.detail = Some(
@@ -83,7 +77,7 @@ impl Router {
                     git.planned_tip = Some(tip);
                 }
                 candidate.verdict = "safe".to_owned();
-                candidate.reason = if early_reclaim {
+                candidate.reason = if automatic.is_some_and(|probe| probe.early_reclaim) {
                     EARLY_RECLAIM
                 } else {
                     "clean_worktree"
@@ -98,15 +92,7 @@ impl Router {
                     self.secret_policy_snapshot()
                         .redact_bounded(&error.message, 512),
                 );
-                candidate.reason = if !measure
-                    && error.code == ErrorCode::Unavailable
-                    && Instant::now() >= deadline
-                {
-                    candidate.verdict = "unmeasured".to_owned();
-                    PREFLIGHT_UNMEASURED.to_owned()
-                } else {
-                    error.code.as_str().to_owned()
-                };
+                candidate.reason = error.code.as_str().to_owned();
                 if measure_bytes {
                     candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
                 }
@@ -241,61 +227,60 @@ impl Router {
     /// unpushed commit keeps the worktree with a report instead of deleting
     /// it. Same proof as stopped retirement, applied to every worktree
     /// verdict past retention.
-    async fn clean_worktree_push_proof(
+    async fn worktree_push_proof(
         &self,
         artifact: &ArtifactView,
         expected_tip: &str,
+        automatic: Option<&WorktreeProbe>,
     ) -> Result<()> {
-        let agent = artifact.agent.clone();
-        let preparation = self
-            .read_snapshot(move |store| store.workspace_removal_eligibility(&agent, now_ms()))
-            .await?;
-        check_worktree_artifact(artifact, &preparation)?;
-        let git = crate::workspace_git::WorkspaceGit::new()?;
+        let current;
+        let preparation = if let Some(probe) = automatic {
+            &probe.workspace
+        } else {
+            let agent = artifact.agent.clone();
+            current = self
+                .read_snapshot(move |store| store.workspace_removal_eligibility(&agent, now_ms()))
+                .await?;
+            &current
+        };
+        check_worktree_artifact(artifact, preparation)?;
         let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-        require_stopped_worktree_retirement(
-            &git,
-            &self.inner.data_root,
-            &preparation,
-            expected_tip,
-            deadline,
-        )
-        .await
+        if let Some(probe) = automatic.filter(|probe| probe.early_reclaim) {
+            if !probe.stopped {
+                return Err(Error::new(
+                    ErrorCode::RetentionAge,
+                    "early reclaim requires a stopped Agent generation",
+                ));
+            }
+            let git = crate::workspace_git::WorkspaceGit::new()?;
+            require_early_reclaim_merge(
+                &git,
+                &self.inner.data_root,
+                preparation,
+                expected_tip,
+                deadline,
+            )
+            .await
+        } else {
+            self.verify_stopped_retirement(preparation, expected_tip, deadline)
+                .await
+        }
     }
 
-    /// Reclaiming a worktree before its retention period still requires a
-    /// fresh proof against the remote default branch.
-    async fn early_reclaim_worktree_merged(
-        &self,
+    pub(super) fn worktree_preparation(
+        store: &eliot_store::Store,
         artifact: &ArtifactView,
-        expected_tip: &str,
-    ) -> Result<()> {
-        let owner = artifact.agent.clone();
-        let generation = artifact.generation;
-        let preparation = self
-            .read_snapshot(move |store| {
-                if !store.get_agent(&owner)?.is_some_and(|agent| {
-                    agent.generation == generation && agent.state == AgentState::Stopped
-                }) {
-                    return Err(Error::new(
-                        ErrorCode::RetentionAge,
-                        "early reclaim requires a stopped Agent generation",
-                    ));
-                }
-                store.workspace_removal_eligibility(&owner, now_ms())
-            })
-            .await?;
-        check_worktree_artifact(artifact, &preparation)?;
-        let git = crate::workspace_git::WorkspaceGit::new()?;
-        let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
-        require_early_reclaim_merge(
-            &git,
-            &self.inner.data_root,
-            &preparation,
-            expected_tip,
-            deadline,
-        )
-        .await
+        next_check: &mut Option<i64>,
+    ) -> Result<eliot_core::WorkspacePreparation> {
+        crate::workspaces::require_worktree_removal_support()?;
+        let preparation = store.workspace_removal_check(&artifact.agent, now_ms(), next_check)?;
+        if !store.cleanup_agent_quiescent(artifact)? {
+            return Err(Error::new(
+                ErrorCode::AgentNotQuiescent,
+                "workspace owner is not quiescent",
+            ));
+        }
+        Ok(preparation)
     }
 
     pub(super) async fn worktree_cleanup_preflight(
@@ -304,31 +289,29 @@ impl Router {
         observe_missing: bool,
         deadline: Instant,
     ) -> Result<Option<String>> {
-        self.require_cleanup_ownership(artifact).await?;
-        crate::workspaces::require_worktree_removal_support()?;
+        self.require_cleanup_ownership(artifact)?;
         let candidate = artifact.clone();
         let preparation = self
-            .read_snapshot(move |store| {
-                let preparation =
-                    store.workspace_removal_eligibility(&candidate.agent, now_ms())?;
-                if !store.cleanup_agent_quiescent(&candidate)? {
-                    return Err(Error::new(
-                        ErrorCode::AgentNotQuiescent,
-                        "workspace owner is not quiescent",
-                    ));
-                }
-                Ok(preparation)
-            })
+            .read_snapshot(move |store| Self::worktree_preparation(store, &candidate, &mut None))
             .await?;
+        Self::worktree_tip(artifact, &preparation, observe_missing, deadline).await
+    }
+
+    async fn worktree_tip(
+        artifact: &ArtifactView,
+        preparation: &eliot_core::WorkspacePreparation,
+        observe_missing: bool,
+        deadline: Instant,
+    ) -> Result<Option<String>> {
         if observe_missing
             && crate::workspace_git::observe_worktree_absence(Path::new(&artifact.path))?.is_some()
         {
-            check_worktree_binding(artifact, &preparation)?;
+            check_worktree_binding(artifact, preparation)?;
             return Ok(None);
         }
-        check_worktree_artifact(artifact, &preparation)?;
+        check_worktree_artifact(artifact, preparation)?;
         let git = crate::workspace_git::WorkspaceGit::new()?;
-        git.terminal_cleanup_tip(&preparation, deadline)
+        git.terminal_cleanup_tip(preparation, deadline)
             .await
             .map(Some)
     }
@@ -442,38 +425,38 @@ impl Router {
         Ok(())
     }
 
-    pub(super) async fn cleanup_check_git(
-        &self,
+    pub(super) fn cleanup_git_workspace(
+        store: &eliot_store::Store,
         agent: &Agent,
-        path: &Path,
         independent: bool,
-    ) -> Result<()> {
-        let canonical = std::fs::canonicalize(path)
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "artifact directory unavailable"))?;
-        let path = canonical.as_path();
-        let workspace = if independent {
-            None
+    ) -> Result<Option<(String, bool)>> {
+        if independent {
+            Ok(None)
         } else {
             let workspace = agent.workspace.as_deref().ok_or_else(|| {
                 Error::new(ErrorCode::Unavailable, "artifact Agent has no workspace")
             })?;
-            let retained = self
-                .inner
-                .store
-                .read(|snapshot| snapshot.get_workspace(&agent.id))?;
             let root = if Path::new(workspace).is_dir() {
                 workspace.to_owned()
             } else {
-                retained
-                    .as_ref()
-                    .map(|w| w.repo_path.as_str())
+                store
+                    .get_workspace(&agent.id)?
+                    .map(|w| w.repo_path)
                     .ok_or_else(|| {
                         Error::new(ErrorCode::Unavailable, "artifact Git workspace unavailable")
                     })?
-                    .to_owned()
             };
-            Some(root)
-        };
+            Ok(Some((root, !agent.chat)))
+        }
+    }
+
+    pub(super) async fn check_cleanup_git_paths(
+        path: &Path,
+        workspace: Option<(String, bool)>,
+    ) -> Result<()> {
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "artifact directory unavailable"))?;
+        let path = canonical.as_path();
         let probe = crate::git_monitor::GitProbe::new()?;
         let deadline = Instant::now() + Duration::from_secs(10);
         // Check both the retained workspace and the candidate's actual containing
@@ -488,8 +471,8 @@ impl Router {
         // same query again.
         let mut prior_ls_files: Option<(PathBuf, i32, Vec<u8>)> = None;
         for (location, required) in workspace
-            .as_deref()
-            .map(|root| (Path::new(root), !agent.chat))
+            .as_ref()
+            .map(|(root, required)| (Path::new(root), *required))
             .into_iter()
             .chain(std::iter::once((path, false)))
         {

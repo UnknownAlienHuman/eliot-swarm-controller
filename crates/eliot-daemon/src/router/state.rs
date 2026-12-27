@@ -273,6 +273,8 @@ impl Router {
     }
 
     pub(super) fn signal_task_assignment(&self, project: &str) {
+        // A release or rebind can drop a worktree hold without a Bus event.
+        self.cleanup_wake().notify_one();
         self.inner
             .task_policy
             .lock_recover()

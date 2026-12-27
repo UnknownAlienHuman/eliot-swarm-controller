@@ -3,6 +3,12 @@ use eliot_core::FailureOrigin;
 
 pub(super) const CLEANUP_BACKFILL_BUDGET: Duration = Duration::from_secs(8);
 
+struct ArtifactInputs {
+    worktree: Option<eliot_core::WorkspacePreparation>,
+    known: Vec<ArtifactView>,
+    branches: Vec<ArtifactView>,
+}
+
 pub(super) const SWARM_PLUGIN_INSTANCE_PURPOSE: &str = "Swarm plugin instance directory";
 pub(super) const SWARM_ARTIFACT_ROOT_PURPOSE: &str = "Swarm artifact root";
 
@@ -291,77 +297,69 @@ impl Router {
     }
 
     pub(in crate::router) async fn record_agent_artifacts(&self, agent: &Agent) -> Result<()> {
-        match self.backfill_agent_artifacts(agent, false).await? {
+        let inputs = self
+            .inner
+            .store
+            .read(|store| self.artifact_inputs(store, agent, false))?;
+        match self.backfill_agent_artifacts(agent, inputs, true).await? {
             Some((_, error)) if error.code != ErrorCode::AlreadyAbsent => Err(error),
             _ => Ok(()),
         }
     }
 
-    async fn backfill_agent_artifacts(
+    // Project the whole discovery page before starting any Git probes. These
+    // facts select work only; the writer still verifies the exact registration.
+    fn artifact_inputs(
         &self,
+        store: &eliot_store::Store,
         agent: &Agent,
         planning: bool,
-    ) -> Result<Option<(String, Error)>> {
-        let subject = agent.clone();
-        let (workspace, worktree_recorded, session) = self
-            .read_snapshot(move |store| {
-                let agent = &subject;
-                let workspace = store.get_workspace(&agent.id)?;
-                let worktree_recorded = if planning && let Some(workspace) = &workspace {
-                    let worktree = store.known_artifact_path(&workspace.worktree_path)?;
-                    if let Some(worktree) = worktree.filter(|row| {
-                        row.agent == agent.id
-                            && row.generation == agent.generation
-                            && row.kind == ArtifactKind::Worktree
-                            && row.state == "registered"
-                    }) && let Ok(git) = check_worktree_binding(&worktree, workspace)
-                    {
-                        let branch = format!("{}::refs/heads/{}", git.common, git.branch);
-                        store.known_artifact_path(&branch)?.is_some_and(|row| {
-                            row.agent == agent.id
-                                && row.generation == agent.generation
-                                && row.state == "registered"
-                                && row.kind == ArtifactKind::Branch
-                        })
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                let mut session = native_session_artifact(agent);
-                if planning
-                    && let Some(expected) = &session
-                    && store
-                        .automatic_inventory_registered(expected)
-                        .unwrap_or(false)
-                {
-                    session = None;
-                }
-                Ok((workspace, worktree_recorded, session))
-            })
-            .await?;
+    ) -> Result<ArtifactInputs> {
+        let workspace = store.get_workspace(&agent.id)?;
+        let worktree_recorded = if planning && let Some(workspace) = &workspace {
+            let worktree = store.known_artifact_path(&workspace.worktree_path)?;
+            if let Some(worktree) = worktree.filter(|row| {
+                row.agent == agent.id
+                    && row.generation == agent.generation
+                    && row.kind == ArtifactKind::Worktree
+                    && row.state == "registered"
+            }) && let Ok(git) = check_worktree_binding(&worktree, workspace)
+            {
+                let branch = format!("{}::refs/heads/{}", git.common, git.branch);
+                store.known_artifact_path(&branch)?.is_some_and(|row| {
+                    row.agent == agent.id
+                        && row.generation == agent.generation
+                        && row.state == "registered"
+                        && row.kind == ArtifactKind::Branch
+                })
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let mut session = native_session_artifact(agent);
+        if planning
+            && let Some(expected) = &session
+            && store
+                .automatic_inventory_registered(expected)
+                .unwrap_or(false)
+        {
+            session = None;
+        }
         let mut known = Vec::new();
-        let mut issue = None;
+        let mut worktree = None;
         if let Some(workspace) = workspace
             && workspace.target_generation == agent.generation
             && (workspace.phase == WorkspacePhase::Ready
                 || workspace.phase == WorkspacePhase::Failed
                     && std::fs::symlink_metadata(&workspace.worktree_path).is_ok())
         {
-            let path = workspace.worktree_path.clone();
-            if !worktree_recorded
-                && let Err(error) = self
-                    .collect_worktree_artifacts(agent, workspace, &mut known)
-                    .await
-            {
-                issue = Some((path, error));
+            if !worktree_recorded {
+                worktree = Some(workspace);
             }
         } else if let Some(root) = &agent.workspace
-            && self
-                .inner
-                .store
-                .read(|snapshot| snapshot.artifact_workspace_exclusive(root))?
+            && store.artifact_workspace_exclusive(root)?
         {
             for relative in agent
                 .profile_snapshot
@@ -373,9 +371,7 @@ impl Router {
             {
                 let path = Path::new(root).join(relative);
                 if let Ok(identity) = directory_identity(&path)
-                    && let Ok(path) = self
-                        .checked_artifact_path(agent, &path.to_string_lossy())
-                        .await
+                    && let Ok(path) = self.artifact_path(store, agent, &path.to_string_lossy())
                 {
                     known.push(ArtifactView {
                         reconciliation: None,
@@ -420,9 +416,7 @@ impl Router {
             };
             if outside
                 && let Ok(identity) = directory_identity(target_path)
-                && let Ok(path) = self
-                    .checked_artifact_path(agent, &target_path.to_string_lossy())
-                    .await
+                && let Ok(path) = self.artifact_path(store, agent, &target_path.to_string_lossy())
             {
                 known.push(ArtifactView {
                     reconciliation: None,
@@ -445,15 +439,15 @@ impl Router {
         if let Some(session) = session {
             known.push(session);
         }
-        // Branches outlive their worktree: re-resolve every retained tip
-        // through its own binding so the ledger tracks the live branch even
-        // after cleanup removed the checkout apply verifies against.
-        // Undecodable ledger rows come back fenced with a count instead of
-        // failing the listing; report the count and reconcile the rest.
-        let retained = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.registered_branches(&agent.id, agent.generation))?;
+        if planning {
+            known.retain(|artifact| {
+                artifact.kind != ArtifactKind::Build
+                    || !store
+                        .automatic_inventory_registered(artifact)
+                        .unwrap_or(false)
+            });
+        }
+        let retained = store.registered_branches(&agent.id, agent.generation)?;
         if retained.unusable > 0 {
             let error = Error::new(
                 ErrorCode::SourceIntegrity,
@@ -473,21 +467,45 @@ impl Router {
                 Some(&error),
             );
         }
-        let mut branch_updates = Vec::new();
+        let mut branches = Vec::new();
         for row in retained.rows {
-            let Some(git) = row.git.clone() else { continue };
-            if planning {
-                // This only selects Git probes. The writer rechecks the exact
-                // branch registration before recording a changed tip.
-                let candidate = row.clone();
-                if !self
-                    .read_snapshot(move |store| store.cleanup_agent_quiescent(&candidate))
-                    .await?
-                {
-                    continue;
-                }
+            if !planning || store.cleanup_agent_quiescent(&row)? {
+                branches.push(row);
             }
-            if self.require_cleanup_ownership(&row).await.is_err() {
+        }
+        Ok(ArtifactInputs {
+            worktree,
+            known,
+            branches,
+        })
+    }
+
+    async fn backfill_agent_artifacts(
+        &self,
+        agent: &Agent,
+        inputs: ArtifactInputs,
+        wake_cleanup: bool,
+    ) -> Result<Option<(String, Error)>> {
+        let ArtifactInputs {
+            worktree,
+            mut known,
+            branches,
+        } = inputs;
+        let mut issue = None;
+        if let Some(workspace) = worktree {
+            let path = workspace.worktree_path.clone();
+            if let Err(error) = self
+                .collect_worktree_artifacts(agent, workspace, &mut known)
+                .await
+            {
+                issue = Some((path, error));
+            }
+        }
+        // Branches outlive their worktree; resolve the retained tip independently.
+        let mut branch_updates = Vec::new();
+        for row in branches {
+            let Some(git) = row.git.clone() else { continue };
+            if self.require_cleanup_ownership(&row).is_err() {
                 continue;
             }
             let probe = crate::git_monitor::GitProbe::new()?;
@@ -514,19 +532,16 @@ impl Router {
             }
             branch_updates.push((row, tip));
         }
-        if planning && known.iter().any(|row| row.kind == ArtifactKind::Build) {
-            known = self
-                .read_snapshot(move |store| {
-                    known.retain(|artifact| {
-                        artifact.kind != ArtifactKind::Build
-                            || !store.automatic_inventory_registered(artifact).unwrap_or(false)
-                    });
-                    Ok(known)
-                })
-                .await?;
-        }
         for artifact in known {
+            let eligible = agent.is_terminal()
+                && !matches!(
+                    artifact.kind,
+                    ArtifactKind::NativeSession | ArtifactKind::Branch
+                );
             self.inner.store.record_known_artifact(artifact).await?;
+            if wake_cleanup && eligible {
+                self.cleanup_wake().notify_one();
+            }
         }
         for (branch, tip) in branch_updates {
             if let Err(error) = self
@@ -705,9 +720,12 @@ impl Router {
                 "Agent generation changed",
             ));
         }
-        let path = self.checked_artifact_path(&agent, &request.path).await?;
+        let (path, workspace) = self.inner.store.read(|store| {
+            let path = self.artifact_path(store, &agent, &request.path)?;
+            Ok((path, Self::cleanup_git_workspace(store, &agent, false)?))
+        })?;
         let identity = directory_identity(&path)?;
-        self.cleanup_check_git(&agent, &path, false).await?;
+        Self::check_cleanup_git_paths(&path, workspace).await?;
         let mut store = self.inner.store.admission().await;
         cleanup_reply(
             store.register_artifact(
@@ -731,6 +749,8 @@ impl Router {
     ) -> Result<Option<String>> {
         let deadline = Instant::now() + CLEANUP_BACKFILL_BUDGET;
         let secrets = self.secret_policy_snapshot();
+        // An explicit plan refresh consumes its own discoveries.
+        let wake_cleanup = !request.refresh_inventory;
         let mut probes = futures_util::stream::FuturesUnordered::new();
         let mut more = true;
         loop {
@@ -753,8 +773,11 @@ impl Router {
                             || !store.cleanup_visible_agent(principal, &agent)? {
                             continue;
                         }
+                        let inputs = self.artifact_inputs(&store, &agent, true);
                         probes.push(async move {
-                            let result = timeout(CLEANUP_BACKFILL_BUDGET, self.backfill_agent_artifacts(&agent, true)).await;
+                            let result = timeout(CLEANUP_BACKFILL_BUDGET, async {
+                                self.backfill_agent_artifacts(&agent, inputs?, wake_cleanup).await
+                            }).await;
                             (agent, result)
                         });
                     }

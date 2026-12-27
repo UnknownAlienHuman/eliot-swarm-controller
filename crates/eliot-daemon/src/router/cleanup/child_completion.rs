@@ -8,9 +8,9 @@ use eliot_store::{ChildCleanupJob, ChildCleanupOutcome, ChildCleanupState};
 const CHILD_CLEANUP_RECHECK_MS: i64 = 60_000;
 
 impl Router {
-    pub(super) async fn sweep_child_worktree_cleanup(&self) -> Result<()> {
+    pub(super) async fn sweep_child_worktree_cleanup(&self) -> Result<Option<i64>> {
         if !self.child_cleanup_enabled()? {
-            return Ok(());
+            return Ok(None);
         }
         let now = now_ms();
         let mut after = None;
@@ -41,7 +41,16 @@ impl Router {
                 }
             }
         }
-        failure.map_or(Ok(()), Err)
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        // Include deferrals and pending notices written during this pass.
+        self.inner.store.read(|store| {
+            Ok(store
+                .child_cleanup_due(i64::MAX, None, 1)?
+                .first()
+                .map(|job| job.not_before))
+        })
     }
 
     async fn cleanup_due_child(&self, job: ChildCleanupJob) -> Result<()> {
@@ -98,7 +107,9 @@ impl Router {
                 }
             }
         }
-        if let Err(error) = self.send_child_cleanup_notice(&job).await {
+        if let Err(error) = self.send_child_cleanup_notice(&job).await
+            && error.code != ErrorCode::StaleGeneration
+        {
             self.defer_child_cleanup(&job, error.code.as_str()).await?;
         }
         Ok(())

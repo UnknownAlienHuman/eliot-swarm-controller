@@ -116,25 +116,25 @@ impl Router {
         Ok(anchor)
     }
 
-    pub(super) async fn require_cleanup_ownership(
+    pub(super) fn require_cleanup_ownership(
         &self,
         artifact: &ArtifactView,
     ) -> Result<Option<CleanupPath>> {
-        self.cleanup_ownership(artifact, false).await
+        self.cleanup_ownership(artifact, false, None)
     }
 
-    pub(super) async fn cleanup_measurement_path(
-        &self,
-        artifact: &ArtifactView,
-    ) -> Result<Option<CleanupPath>> {
-        self.cleanup_ownership(artifact, true).await
-    }
-
-    async fn cleanup_ownership(
+    pub(super) fn cleanup_ownership(
         &self,
         artifact: &ArtifactView,
         measurement: bool,
+        snapshot: Option<&eliot_store::Store>,
     ) -> Result<Option<CleanupPath>> {
+        let fresh = || {
+            snapshot
+                .is_none()
+                .then(|| self.inner.store.readers().snapshot())
+                .transpose()
+        };
         let open = if measurement {
             CleanupPath::open_for_measurement
         } else {
@@ -142,7 +142,8 @@ impl Router {
         };
         let data_root = &self.inner.data_root;
         if is_retired_opencode_store(artifact) {
-            let store = self.inner.store.readers().snapshot()?;
+            let reader = fresh()?;
+            let store = snapshot.or(reader.as_deref()).expect("cleanup reader");
             let anchor = store.retired_native_store_anchor(&artifact.agent)?;
             if anchor.generation != artifact.generation
                 || !store.artifact_registered_here(artifact)?
@@ -152,7 +153,6 @@ impl Router {
                     "retired store has no matching local custody record",
                 ));
             }
-            drop(store);
             let path = self.retired_store_path_with(&anchor, open)?;
             if !paths_equal(path.path(), Path::new(&artifact.path)) {
                 return Err(Error::new(
@@ -185,8 +185,9 @@ impl Router {
                     .map(|()| None);
             }
             ArtifactKind::NativeSession => {
-                let store = self.inner.store.readers().snapshot()?;
-                require_native_cleanup_ownership(&store, artifact)?;
+                let reader = fresh()?;
+                let store = snapshot.or(reader.as_deref()).expect("cleanup reader");
+                require_native_cleanup_ownership(store, artifact)?;
                 return Ok(None);
             }
             ArtifactKind::ProjectRegistration => return Ok(None),
@@ -209,7 +210,8 @@ impl Router {
             return Ok(Some(path));
         }
         let root = {
-            let store = self.inner.store.readers().snapshot()?;
+            let reader = fresh()?;
+            let store = snapshot.or(reader.as_deref()).expect("cleanup reader");
             if store.artifact_registered_here(artifact)? {
                 return Ok(Some(path));
             }

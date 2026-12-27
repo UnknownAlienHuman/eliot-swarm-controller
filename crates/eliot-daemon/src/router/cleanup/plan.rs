@@ -16,6 +16,12 @@ pub(super) fn empty_cleanup_plan() -> CleanupPlan {
     }
 }
 
+enum AutomaticProbe {
+    Keep(String),
+    Worktree(Box<worktrees::WorktreeProbe>),
+    Directory(Option<paths::DirectoryProbe>),
+}
+
 impl Router {
     pub(in crate::router) async fn cleanup_plan(
         &self,
@@ -70,7 +76,7 @@ impl Router {
     pub(super) async fn auto_cleanup_plan(
         &self,
         params: &Value,
-        retention_ms: i64,
+        automatic: &mut paths::AutomaticPlan,
         retain_for_apply: bool,
     ) -> Result<CleanupPlan> {
         let request = coordination::decode_coordination_request(
@@ -82,7 +88,7 @@ impl Router {
         self.cleanup_plan_page(
             request,
             &Principal::Owner,
-            Some(retention_ms),
+            Some(automatic),
             retain_for_apply,
             None,
         )
@@ -93,12 +99,12 @@ impl Router {
         &self,
         mut request: CleanupPlanRequest,
         principal: &Principal,
-        auto_cleanup_after_ms: Option<i64>,
+        mut automatic: Option<&mut paths::AutomaticPlan>,
         retain_automatic_plan: bool,
         bulk_tally: Option<&mut CleanupTally>,
     ) -> Result<CleanupPlan> {
         let bulk = bulk_tally.is_some();
-        let auto_cleanup = auto_cleanup_after_ms.is_some();
+        let auto_cleanup = automatic.is_some();
         let manual_listing = !auto_cleanup && !bulk;
         let owner = matches!(principal, Principal::Owner);
         let refresh = manual_listing && owner && request.refresh_inventory;
@@ -309,6 +315,7 @@ impl Router {
         }
         let artifact_limit = MAX_CLEANUP_ITEMS - shown_safe.len();
         let mut inventory_cursor = page.clone();
+        let mut probes = Vec::new();
         let eliot_store::CleanupInventoryPage {
             artifacts,
             inventory_issues,
@@ -338,14 +345,24 @@ impl Router {
                 .map_err(|_| Error::new(ErrorCode::Internal, "cleanup inventory reader failed"))??
             } else {
                 self.inner.store.read(|reader| {
-                    reader.cleanup_inventory(
+                    let mut inventory = reader.cleanup_inventory(
                         &name,
                         &request,
                         &inventory_cursor,
                         artifact_limit,
                         auto_cleanup,
                         bulk,
-                    )
+                    )?;
+                    if let Some(automatic) = automatic.as_deref_mut() {
+                        // Project all planning facts in the inventory's snapshot.
+                        // No reader survives the subsequent Git or tree probes.
+                        for item in inventory.artifacts.drain(..) {
+                            self.check_cleanup_worker_shutdown()?;
+                            let probe = self.automatic_probe(reader, &item.artifact, automatic);
+                            probes.push((item.artifact, probe));
+                        }
+                    }
+                    Ok(inventory)
                 })?
             };
             if !manual_listing
@@ -363,24 +380,23 @@ impl Router {
             tokio::task::yield_now().await;
         };
         plan.inventory_issues.extend(inventory_issues);
-        // The Store page is also the durable plan/receipt boundary. Start all
-        // its read-only probes together and restore ledger order for the cursor.
         let deadline = (Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT).min(call_deadline);
-        let middle = futures_util::future::try_join_all(artifacts.into_iter().map(|item| async {
-            if manual_listing {
-                self.classify_manual_cleanup(item.artifact, deadline, &name)
-                    .await
-            } else {
-                self.classify_cleanup_candidate(
-                    item.artifact,
-                    auto_cleanup_after_ms,
-                    bulk,
-                    call_deadline,
-                )
-                .await
-            }
-        }))
-        .await?;
+        let middle = if auto_cleanup {
+            futures_util::future::join_all(probes.into_iter().map(|(artifact, probe)| {
+                self.finish_automatic_probe(artifact, probe, call_deadline)
+            }))
+            .await
+        } else {
+            futures_util::future::try_join_all(artifacts.into_iter().map(|item| async {
+                if manual_listing {
+                    self.classify_manual_cleanup(item.artifact, deadline, &name)
+                        .await
+                } else {
+                    self.classify_bulk_cleanup(item.artifact).await
+                }
+            }))
+            .await?
+        };
         let (items, safe_shown, kept_shown) =
             merge_cleanup_page(shown_safe, middle, kept_projects, page.kept_skipped);
         plan.items = items;
@@ -462,142 +478,139 @@ impl Router {
         Ok(plan)
     }
 
-    async fn classify_cleanup_candidate(
+    fn automatic_probe(
+        &self,
+        store: &eliot_store::Store,
+        artifact: &ArtifactView,
+        automatic: &mut paths::AutomaticPlan,
+    ) -> Result<AutomaticProbe> {
+        use AutomaticProbe::Keep;
+        if artifact.state != "registered"
+            && !(artifact.kind == ArtifactKind::Other
+                && artifact.state == "ownership_root"
+                && artifact.purpose == SWARM_ARTIFACT_ROOT_PURPOSE)
+        {
+            return Ok(Keep(artifact.state.clone()));
+        }
+        if matches!(
+            artifact.kind,
+            ArtifactKind::Branch | ArtifactKind::NativeSession
+        ) {
+            return Ok(Keep("manual_only".to_owned()));
+        }
+        let owned = self.cleanup_ownership(artifact, false, Some(store))?;
+        let reason = self.automatic_cleanup_keep_reason(store, artifact, automatic, false)?;
+        let early_reclaim =
+            artifact.kind == ArtifactKind::Worktree && reason == Some(ErrorCode::RetentionAge);
+        if let Some(reason) = reason
+            && !early_reclaim
+        {
+            return Ok(Keep(reason.as_str().to_owned()));
+        }
+        if artifact.kind == ArtifactKind::Worktree {
+            let workspace = Self::worktree_preparation(store, artifact, &mut automatic.next_at)?;
+            let stopped = early_reclaim
+                && store.get_agent(&artifact.agent)?.is_some_and(|agent| {
+                    agent.generation == artifact.generation && agent.state == AgentState::Stopped
+                });
+            return Ok(AutomaticProbe::Worktree(Box::new(
+                worktrees::WorktreeProbe {
+                    workspace,
+                    early_reclaim,
+                    stopped,
+                },
+            )));
+        }
+        if let Some(reason) = cleanup_hold(store, artifact)? {
+            return Ok(Keep(reason));
+        }
+        let probe = self.directory_probe(store, artifact, owned)?;
+        // An absent ownership root still cannot release its descendants.
+        if (artifact.state == "ownership_root" || probe.is_some() && !is_stand_artifact(artifact))
+            && store.cleanup_root_has_descendants(artifact)?
+        {
+            return Ok(Keep(
+                if probe.is_none() {
+                    "registered_descendants"
+                } else {
+                    ErrorCode::ArtifactRootHasDescendants.as_str()
+                }
+                .to_owned(),
+            ));
+        }
+        Ok(AutomaticProbe::Directory(probe))
+    }
+
+    async fn finish_automatic_probe(
         &self,
         artifact: ArtifactView,
-        auto_cleanup_after_ms: Option<i64>,
-        bulk: bool,
+        probe: Result<AutomaticProbe>,
         call_deadline: Instant,
-    ) -> Result<CleanupCandidate> {
-        let auto_cleanup = auto_cleanup_after_ms.is_some();
+    ) -> CleanupCandidate {
         let mut candidate = cleanup_candidate(artifact);
-        let ownership_root = auto_cleanup
-            && candidate.artifact.kind == ArtifactKind::Other
-            && candidate.artifact.state == "ownership_root"
-            && candidate.artifact.purpose == SWARM_ARTIFACT_ROOT_PURPOSE;
-        if candidate.artifact.state != "registered" && !ownership_root {
-            return Ok(candidate);
-        }
-        if let Err(error) = self.require_cleanup_ownership(&candidate.artifact).await {
-            cleanup_plan_refusal(&mut candidate, bulk, error);
-            return Ok(candidate);
-        }
-        let mut retention_reason = None;
-        if let Some(retention_ms) = auto_cleanup_after_ms {
-            match self
-                .automatic_cleanup_keep_reason(&candidate.artifact, retention_ms, now_ms(), false)
-                .await
-            {
-                Ok(Some(reason)) => {
-                    if auto_cleanup
-                        && candidate.artifact.kind == ArtifactKind::Worktree
-                        && reason == ErrorCode::RetentionAge
-                    {
-                        // Classify age-ineligible worktrees too, so dirty
-                        // and unmerged work remains visible with its size.
-                        retention_reason = Some(reason);
-                    } else {
-                        candidate.reason = reason.as_str().to_owned();
-                        return Ok(candidate);
-                    }
-                }
-                Err(error) => {
-                    candidate.reason = error.code.as_str().to_owned();
-                    return Ok(candidate);
-                }
-                Ok(None) => {}
+        match probe {
+            Err(error) => cleanup_plan_refusal(&mut candidate, false, error),
+            Ok(AutomaticProbe::Keep(reason)) => candidate.reason = reason,
+            Ok(AutomaticProbe::Worktree(probe)) => {
+                self.classify_worktree(
+                    &mut candidate,
+                    Some(&probe),
+                    Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
+                )
+                .await;
+            }
+            Ok(AutomaticProbe::Directory(probe)) => {
+                let budget = call_deadline.saturating_duration_since(Instant::now());
+                let result = self
+                    .finish_directory_probe(&candidate.artifact, probe, Some(budget))
+                    .await;
+                directory_verdict(&mut candidate, result, false);
             }
         }
-        if auto_cleanup
-            && matches!(
-                candidate.artifact.kind,
-                ArtifactKind::Branch | ArtifactKind::NativeSession
-            )
-        {
-            candidate.reason = "manual_only".to_owned();
+        candidate
+    }
+
+    async fn classify_bulk_cleanup(&self, artifact: ArtifactView) -> Result<CleanupCandidate> {
+        let mut candidate = cleanup_candidate(artifact);
+        if candidate.artifact.state != "registered" {
+            return Ok(candidate);
+        }
+        if let Err(error) = self.require_cleanup_ownership(&candidate.artifact) {
+            cleanup_plan_refusal(&mut candidate, true, error);
             return Ok(candidate);
         }
         if candidate.artifact.kind == ArtifactKind::Worktree {
             self.classify_worktree(
                 &mut candidate,
-                auto_cleanup,
-                true,
-                retention_reason.is_some(),
+                None,
                 Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
             )
             .await;
-            if bulk && cleanup_operation_failed(&candidate.reason) {
+            if cleanup_operation_failed(&candidate.reason) {
                 candidate.verdict = "failed".to_owned();
             }
-            if candidate.verdict == "safe"
-                && candidate.reason != EARLY_RECLAIM
-                && let Some(reason) = retention_reason
-            {
-                candidate.verdict = "keep".to_owned();
-                candidate.reason = reason.as_str().to_owned();
-            }
         } else if candidate.artifact.kind == ArtifactKind::Branch {
-            if !self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
+            if !self.cleanup_plan_agent_gate(&mut candidate, true).await? {
                 return Ok(candidate);
             }
             if let Err(error) = self.classify_cleanup_branch(&mut candidate).await {
-                cleanup_plan_refusal(&mut candidate, bulk, error);
+                cleanup_plan_refusal(&mut candidate, true, error);
             }
         } else if candidate.artifact.kind == ArtifactKind::NativeSession {
-            if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
+            if self.cleanup_plan_agent_gate(&mut candidate, true).await? {
                 match self.prepare_native_cleanup("owner", &mut candidate).await {
                     Ok(()) => candidate.verdict = "safe".to_owned(),
                     Err(error) => {
                         candidate.verdict = "failed".to_owned();
-                        cleanup_plan_refusal(&mut candidate, bulk, error);
+                        cleanup_plan_refusal(&mut candidate, true, error);
                     }
                 }
             }
-        } else if self.cleanup_plan_agent_gate(&mut candidate, bulk).await? {
-            let scan_budget = if bulk {
-                Duration::from_secs(120)
-            } else {
-                call_deadline.saturating_duration_since(Instant::now())
-            };
-            match self
-                .cleanup_preflight(&candidate.artifact, scan_budget)
-                .await
-            {
-                Ok((bytes, absent)) => {
-                    candidate.bytes = Some(bytes);
-                    // Absence bypasses the normal root check, but cannot release
-                    // descendant custody. Admission still rechecks every removal.
-                    if ownership_root && absent {
-                        let root = candidate.artifact.clone();
-                        match self
-                            .read_snapshot(move |s| s.cleanup_root_has_descendants(&root))
-                            .await
-                        {
-                            Ok(false) => {}
-                            Ok(true) => {
-                                candidate.reason = "registered_descendants".to_owned();
-                                return Ok(candidate);
-                            }
-                            Err(error) => {
-                                cleanup_plan_refusal(&mut candidate, bulk, error);
-                                return Ok(candidate);
-                            }
-                        }
-                    }
-                    candidate.verdict = "safe".to_owned();
-                    candidate.reason = if absent {
-                        "already_absent"
-                    } else if ownership_root {
-                        "terminal_owned_artifact_root"
-                    } else if is_stand_artifact(&candidate.artifact) {
-                        "expired_stand"
-                    } else {
-                        "terminal_owned_artifact"
-                    }
-                    .to_owned();
-                }
-                Err(error) => cleanup_plan_refusal(&mut candidate, bulk, error),
-            }
+        } else if self.cleanup_plan_agent_gate(&mut candidate, true).await? {
+            let result = self
+                .cleanup_preflight(&candidate.artifact, Duration::from_secs(120))
+                .await;
+            directory_verdict(&mut candidate, result, true);
         }
         Ok(candidate)
     }
@@ -652,12 +665,11 @@ impl Router {
         }
         let classify = async {
             if candidate.artifact.kind != ArtifactKind::Worktree {
-                self.require_cleanup_ownership(&candidate.artifact).await?;
+                self.require_cleanup_ownership(&candidate.artifact)?;
             }
             match candidate.artifact.kind {
                 ArtifactKind::Worktree => {
-                    self.classify_worktree(&mut candidate, false, true, false, deadline)
-                        .await;
+                    self.classify_worktree(&mut candidate, None, deadline).await;
                 }
                 ArtifactKind::Branch => {
                     self.classify_cleanup_branch(&mut candidate).await?;
@@ -732,13 +744,8 @@ impl Router {
                 }
                 .to_owned();
             }
-            if let Some(reason) = store.cleanup_agent_hold(&candidate.artifact)? {
-                candidate.reason =
-                    if store.cleanup_has_retained_unknown_turn(&candidate.artifact)? {
-                        "retained_unknown_turn".to_owned()
-                    } else {
-                        reason
-                    };
+            if let Some(reason) = cleanup_hold(store, &candidate.artifact)? {
+                candidate.reason = reason;
                 return Ok(false);
             }
             Ok(true)
@@ -864,6 +871,34 @@ fn merge_cleanup_page(
         kept_shown += 1;
     }
     (items, safe_shown, kept_shown)
+}
+
+fn cleanup_hold(store: &eliot_store::Store, artifact: &ArtifactView) -> Result<Option<String>> {
+    let reason = store.cleanup_agent_hold(artifact)?;
+    if reason.is_some() && store.cleanup_has_retained_unknown_turn(artifact)? {
+        return Ok(Some("retained_unknown_turn".to_owned()));
+    }
+    Ok(reason)
+}
+
+fn directory_verdict(candidate: &mut CleanupCandidate, result: Result<(u64, bool)>, bulk: bool) {
+    match result {
+        Ok((bytes, absent)) => {
+            candidate.verdict = "safe".to_owned();
+            candidate.reason = if absent {
+                "already_absent"
+            } else if candidate.artifact.state == "ownership_root" {
+                "terminal_owned_artifact_root"
+            } else if is_stand_artifact(&candidate.artifact) {
+                "expired_stand"
+            } else {
+                "terminal_owned_artifact"
+            }
+            .to_owned();
+            candidate.bytes = Some(bytes);
+        }
+        Err(error) => cleanup_plan_refusal(candidate, bulk, error),
+    }
 }
 
 fn cleanup_candidate(artifact: ArtifactView) -> CleanupCandidate {
