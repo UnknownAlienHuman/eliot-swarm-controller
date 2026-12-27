@@ -13,9 +13,14 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::task::JoinSet;
+use tokio::{
+    sync::{Semaphore, SemaphorePermit, oneshot},
+    task::JoinSet,
+};
 
 const PAGE_SIZE: usize = 128;
+// Match the reusable connections in ProjectionReaders::recycle.
+const SWEEP_READERS: usize = 4;
 
 #[derive(Clone, Copy)]
 pub(super) enum Scan {
@@ -30,6 +35,7 @@ type Candidates = HashMap<AgentKey, Trigger>;
 /// incidents and one coalesced follow-up with the loop.
 pub(super) struct Checks {
     agents: HashMap<AgentKey, Arc<Mutex<AttentionState>>>,
+    sweep_readers: Arc<Semaphore>,
     config: crate::config::AttentionConfig,
     suspicion_window: Duration,
 }
@@ -38,6 +44,7 @@ impl Checks {
     pub(super) fn new(config: crate::config::AttentionConfig, suspicion_window: Duration) -> Self {
         Self {
             agents: HashMap::new(),
+            sweep_readers: Arc::new(Semaphore::new(SWEEP_READERS)),
             config,
             suspicion_window,
         }
@@ -67,13 +74,17 @@ impl Checks {
         };
         let mut guard = CheckGuard {
             state: Arc::clone(state),
+            sweep_readers: None,
             armed: true,
         };
         let router = router.clone();
         let window = self.suspicion_window;
+        let readers = Arc::clone(&self.sweep_readers);
         tasks.spawn(async move {
             while let Some(trigger) = next {
-                if let Err(error) = run_check(&router, &guard.state, &key, window, trigger).await {
+                guard.sweep_readers =
+                    matches!(trigger, Trigger::Sweep).then(|| Arc::clone(&readers));
+                if let Err(error) = run_check(&router, &guard, &key, window, trigger).await {
                     record_error("daemon.attention_check_failed", &error);
                 }
                 next = guard.follow_up();
@@ -113,6 +124,11 @@ impl Checks {
 
 impl AttentionState {
     fn queue(&mut self, trigger: Trigger) {
+        if !matches!(trigger, Trigger::Sweep)
+            && let Some(wake) = self.sweep_waiter.take()
+        {
+            let _ = wake.send(());
+        }
         self.pending = Some(
             self.pending
                 .map_or(trigger, |old| merge_trigger(old, trigger)),
@@ -127,12 +143,40 @@ impl AttentionState {
     }
 }
 
-struct CheckGuard {
-    state: Arc<Mutex<AttentionState>>,
+pub(super) struct CheckGuard {
+    pub(super) state: Arc<Mutex<AttentionState>>,
+    sweep_readers: Option<Arc<Semaphore>>,
     armed: bool,
 }
 
 impl CheckGuard {
+    /// An event for this generation must not wait behind unrelated sweeps.
+    /// Promote its current read; the worker still drains the exact pending trigger.
+    pub(super) async fn read_slot(&self) -> Option<SemaphorePermit<'_>> {
+        let readers = self.sweep_readers.as_ref()?;
+        let state = &self.state;
+        if let Ok(slot) = readers.try_acquire() {
+            return Some(slot);
+        }
+        let (wake, event) = oneshot::channel();
+        {
+            let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.pending.is_some_and(|t| !matches!(t, Trigger::Sweep)) {
+                return None;
+            }
+            state.sweep_waiter = Some(wake);
+        }
+        let slot = tokio::select! {
+            permit = readers.acquire() => Some(permit.expect("sweep readers stay open")),
+            _ = event => None,
+        };
+        state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .sweep_waiter = None;
+        slot
+    }
+
     fn follow_up(&mut self) -> Option<Trigger> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.pending.is_some() {
@@ -273,11 +317,12 @@ async fn scan_agents(router: &Router, scan: Scan, due: &mut Candidates) -> Resul
 
 async fn run_check(
     router: &Router,
-    state: &Arc<Mutex<AttentionState>>,
+    check: &CheckGuard,
     key: &AgentKey,
     suspicion_window: Duration,
     trigger: Trigger,
 ) -> Result<()> {
+    let state = &check.state;
     let active = !state
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -289,7 +334,7 @@ async fn run_check(
     }
     inspect_agent(
         router,
-        Arc::clone(state),
+        check,
         &key.agent,
         key.generation,
         suspicion_window,

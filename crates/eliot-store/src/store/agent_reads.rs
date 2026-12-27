@@ -135,6 +135,7 @@ impl Store {
                          CROSS JOIN agents a
                          WHERE r.producer > ?1 AND a.id = r.producer
                            AND a.generation = r.producer_generation AND a.observe_only = 0
+                           AND a.state NOT IN ('stopped', 'failed')
                          GROUP BY r.producer ORDER BY r.producer LIMIT ?2
                      )
                  )
