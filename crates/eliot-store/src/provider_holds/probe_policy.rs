@@ -22,16 +22,34 @@ pub(crate) fn probe_times(now: i64) -> [i64; 2] {
 }
 
 // Recheck the same eligibility at claim time after releasing the scan lock.
+// A Task held for a provider always carries its wait scope: every transition
+// into held(provider) stores one, and no transition clears it while staying
+// held(provider). So the NULL-scope arm of the old query could never match,
+// and the partial index tasks_provider_wait drives the whole query.
+// INDEXED BY pins the small side first: held provider Tasks are rare, so each
+// tick scans only them and probes the exact Attempt by primary key instead of
+// scanning every Attempt row with its route blob for a Task match.
 pub(crate) fn recoverable_provider_tasks() -> String {
     format!(
-        "FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+        "FROM tasks t INDEXED BY tasks_provider_wait CROSS JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                 AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev AND a.role='executor'
              LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
-             WHERE t.status='held' AND t.held_reason='provider'
+             WHERE t.status='held' AND t.held_reason='provider' AND t.provider_wait_scope IS NOT NULL
                AND t.provider_wait_scope IS NOT ?3
                AND ((a.status='parked' AND (h.scope IS NULL OR (h.task_only=1 AND {PROBE_DUE})))
                  OR (a.status='lost' AND a.native_work='confirmed_absent' AND h.scope IS NULL))"
     )
+}
+
+/// Exact early return for the recoverable query: with no Task held for a
+/// provider it would return nothing. The partial index answers in a few
+/// pages because a held-for-provider Task always carries a wait scope.
+pub(super) fn has_held_provider_tasks(conn: &Connection) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE status='held' AND held_reason='provider' AND provider_wait_scope IS NOT NULL)",
+        [],
+        |row| row.get::<_, bool>(0),
+    )))
 }
 
 pub(super) fn background_probe_due(conn: &Connection, scope: &str, now: i64) -> Result<bool> {

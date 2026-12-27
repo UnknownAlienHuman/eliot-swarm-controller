@@ -529,15 +529,29 @@ fn decode_task_route(raw: &str) -> Result<core::AcceptedRouteBinding> {
 /// Only the exact probe may continue on its held route. Use the current
 /// authorized revision even if the Runtime started before an edit.
 pub(crate) fn held_executors_on(conn: &Connection) -> Result<Vec<(core::CommandScope, String)>> {
+    // No Hold means no executor can be held. Return before touching Attempts.
+    if !db!(
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM provider_holds)", [], |row| row
+            .get::<_, bool>(0),)
+    ) {
+        return Ok(Vec::new());
+    }
+    // Start from the small indexed side: running executor Attempts are rare,
+    // so each tick walks the status partial index instead of scanning every
+    // Attempt row with its route blob. Same joins and predicates as before;
+    // the redundant IN list matches the partial index predicate verbatim,
+    // which is what lets SQLite prove the index applies.
     let mut statement = db!(conn.prepare_cached(
         "SELECT i.op_id,t.id,t.rev,t.gen,a.attempt_id,a.route_binding_json
-         FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
-           AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
+         FROM task_attempts a INDEXED BY task_attempts_account_occupied
+         JOIN tasks t ON t.id=a.task_id AND t.gen=a.gen AND t.current_attempt_id=a.attempt_id
+           AND t.rev=a.authorized_rev
          JOIN task_runtime_intents i ON i.op_id=(
-             SELECT op_id FROM task_runtime_intents WHERE attempt_id=a.attempt_id
+             SELECT op_id FROM task_runtime_intents
+              WHERE task_id=a.task_id AND gen=a.gen AND attempt_id=a.attempt_id
                AND kind='start' AND state='applied' ORDER BY created_at DESC,op_id DESC LIMIT 1)
-         WHERE t.status='running' AND a.role='executor' AND a.status='running'
-           AND EXISTS(SELECT 1 FROM provider_holds)"
+         WHERE a.role='executor' AND a.status='running' AND t.status='running'
+           AND a.status IN ('starting','running','stopping','lost')"
     ));
     let mut rows = db!(statement.query([]));
     let mut affected = Vec::new();

@@ -366,6 +366,9 @@ impl Store {
 
     pub fn due_provider_tasks(&self, now: i64) -> Result<Vec<(String, Option<String>)>> {
         self.ensure_committed_reads()?;
+        if !super::probe_policy::has_held_provider_tasks(&self.connection)? {
+            return Ok(Vec::new());
+        }
         let [now, cutoff] = probe_times(now);
         let mut stmt = db!(self.connection.prepare_cached(&format!(
             "SELECT t.id,h.scope {} ORDER BY h.next_probe_at,t.updated_at,t.id",
