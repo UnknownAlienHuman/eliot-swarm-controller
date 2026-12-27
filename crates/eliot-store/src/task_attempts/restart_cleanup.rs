@@ -524,16 +524,41 @@ fn outside_root_filter_does_not_park_recovery_or_restart_clean() {
             sql,
             rusqlite::params![state, admissions.to_string(), new_path, armed, root],
             |row| row.get::<_, i64>(0),
-        )).unwrap()
+        ))
+        .unwrap()
     };
-    assert_eq!(evaluate("planned", None, "/current/w", "/old/worktrees", 0), None);
-    assert_eq!(evaluate("planned", None, "/current/w", "/current/worktrees", 0), Some(10));
-    assert_eq!(evaluate("planned", None, "/new/path", "/old/worktrees", 0), Some(10));
+    assert_eq!(
+        evaluate("planned", None, "/current/w", "/old/worktrees", 0),
+        None
+    );
+    assert_eq!(
+        evaluate("planned", None, "/current/w", "/current/worktrees", 0),
+        Some(10)
+    );
+    assert_eq!(
+        evaluate("planned", None, "/new/path", "/old/worktrees", 0),
+        Some(10)
+    );
     for state in ["unknown", "sending"] {
-        assert_eq!(evaluate(state, None, "/current/w", "/old/worktrees", 0), Some(30_010));
+        assert_eq!(
+            evaluate(state, None, "/current/w", "/old/worktrees", 0),
+            Some(30_010)
+        );
     }
     for authority in ["restart_clean_release", "gate"] {
-        assert_eq!(evaluate("planned", Some(authority), "/current/w", "/old/worktrees", 0), Some(30_010));
+        assert_eq!(
+            evaluate(
+                "planned",
+                Some(authority),
+                "/current/w",
+                "/old/worktrees",
+                0
+            ),
+            Some(30_010)
+        );
     }
-    assert_eq!(evaluate("planned", None, "/current/w", "/old/worktrees", 1), Some(30_010));
+    assert_eq!(
+        evaluate("planned", None, "/current/w", "/old/worktrees", 1),
+        Some(30_010)
+    );
 }

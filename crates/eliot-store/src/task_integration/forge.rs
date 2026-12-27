@@ -933,12 +933,7 @@ fn settle_forge(
         }
         sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
     } else {
-        settlement::apply_publication_outcome_tx(
-            tx,
-            &state,
-            IntegrationTaskOutcome::Blocked,
-            now,
-        )?;
+        settlement::apply_publication_outcome_tx(tx, &state, IntegrationTaskOutcome::Blocked, now)?;
     }
     Ok((events, successor))
 }

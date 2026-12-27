@@ -126,10 +126,7 @@ async fn run_cleanup_inventory_discovery(
 ) -> Result<()> {
     let mut cursor = eliot_core::api::PlanContinuation::default();
     while !*shutdown.borrow() {
-        let delay = match router
-            .refresh_cleanup_inventory_slice(&mut cursor)
-            .await
-        {
+        let delay = match router.refresh_cleanup_inventory_slice(&mut cursor).await {
             Ok(false) => {
                 tokio::task::yield_now().await;
                 continue;

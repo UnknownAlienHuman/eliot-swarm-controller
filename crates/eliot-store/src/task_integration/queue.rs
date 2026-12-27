@@ -1091,11 +1091,16 @@ mod rebuild_fifo_tests {
             hardened: None,
         };
         let conn = &store.connection;
-        assert!(publication_target_if_registered(conn, "project", &transport)
-            .unwrap()
-            .is_none());
+        assert!(
+            publication_target_if_registered(conn, "project", &transport)
+                .unwrap()
+                .is_none()
+        );
         let error = verify_publication_target(conn, "project", &transport).unwrap_err();
-        assert_eq!(error.message, publication_registration_unavailable().message);
+        assert_eq!(
+            error.message,
+            publication_registration_unavailable().message
+        );
         conn.execute(
             "INSERT INTO project_registrations(revision,id,checkout,repo_common_dir,profiles,actions)
              VALUES (1,'project','checkout','common','[]','[]')",
@@ -1104,7 +1109,10 @@ mod rebuild_fifo_tests {
         .unwrap();
         let error = publication_target_if_registered(conn, "project", &transport).unwrap_err();
         assert_eq!(error.code, ErrorCode::StaleSubject);
-        assert_ne!(error.message, publication_registration_unavailable().message);
+        assert_ne!(
+            error.message,
+            publication_registration_unavailable().message
+        );
         drop(store);
         temp.close().unwrap();
     }

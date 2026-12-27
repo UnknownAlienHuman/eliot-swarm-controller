@@ -49,7 +49,9 @@ pub fn task_checkout_outside_root(root_key: &str, path: &str) -> bool {
     ordinary_lexical_checkout_key(root_key)
         && ordinary_lexical_checkout_key(&key)
         && key != root_key
-        && !key.strip_prefix(root_key).is_some_and(|rest| rest.starts_with('/'))
+        && !key
+            .strip_prefix(root_key)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 // Do not turn a path with platform aliases or unresolved lexical components
@@ -85,23 +87,48 @@ fn ordinary_lexical_checkout_key(key: &str) -> bool {
 #[cfg(test)]
 #[test]
 fn task_cleanup_root_is_component_bounded() {
-    let root = if cfg!(windows) { "c:/data/worktrees" } else { "/data/worktrees" };
+    let root = if cfg!(windows) {
+        "c:/data/worktrees"
+    } else {
+        "/data/worktrees"
+    };
     let local = format!("{root}/swarm/task-g1");
     let foreign = format!("{root}-other/swarm/task-g1");
     assert!(!task_checkout_outside_root(root, &local));
     assert!(task_checkout_outside_root(root, &foreign));
     assert!(!task_checkout_outside_root("", &foreign));
     assert!(!task_checkout_outside_root(root, "relative/worktree"));
-    assert!(!task_checkout_outside_root(root, &format!("{root}-other/../worktrees/x")));
-    assert!(!task_checkout_outside_root(root, &format!("{root}-other/./x")));
+    assert!(!task_checkout_outside_root(
+        root,
+        &format!("{root}-other/../worktrees/x")
+    ));
+    assert!(!task_checkout_outside_root(
+        root,
+        &format!("{root}-other/./x")
+    ));
     #[cfg(windows)]
     {
-        assert!(!task_checkout_outside_root(root, r"\\?\C:\DATA\worktrees\swarm\task-g1"));
+        assert!(!task_checkout_outside_root(
+            root,
+            r"\\?\C:\DATA\worktrees\swarm\task-g1"
+        ));
         let unc = workspace_path_key(r"\\SERVER\Share\worktrees");
-        assert!(!task_checkout_outside_root(&unc, r"\\?\UNC\SERVER\Share\Worktrees\swarm\task-g1"));
-        assert!(!task_checkout_outside_root(root, r"C:\DATA.\worktrees\swarm\task-g1"));
-        assert!(!task_checkout_outside_root(root, r"\\.\C:\data\worktrees\swarm\task-g1"));
-        assert!(!task_checkout_outside_root(root, r"C:\DATARO~1\worktrees\swarm\task-g1"));
+        assert!(!task_checkout_outside_root(
+            &unc,
+            r"\\?\UNC\SERVER\Share\Worktrees\swarm\task-g1"
+        ));
+        assert!(!task_checkout_outside_root(
+            root,
+            r"C:\DATA.\worktrees\swarm\task-g1"
+        ));
+        assert!(!task_checkout_outside_root(
+            root,
+            r"\\.\C:\data\worktrees\swarm\task-g1"
+        ));
+        assert!(!task_checkout_outside_root(
+            root,
+            r"C:\DATARO~1\worktrees\swarm\task-g1"
+        ));
     }
 }
 

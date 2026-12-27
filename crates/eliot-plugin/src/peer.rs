@@ -1600,7 +1600,10 @@ mod runtime_receipt_tests {
                 panic!("expected the retained Task frame");
             };
             assert_eq!(frozen_digest, digest);
-            assert_eq!(batch_params(&original).unwrap(), batch_params(&batch).unwrap());
+            assert_eq!(
+                batch_params(&original).unwrap(),
+                batch_params(&batch).unwrap()
+            );
             assert_eq!(*frame_id.get_or_insert(frame), frame);
 
             let reader = tokio::spawn(async move { peer.next_request().await });
@@ -1612,7 +1615,11 @@ mod runtime_receipt_tests {
                 assert_eq!(request.method, "events.put");
                 let mut payload = request.params;
                 assert_eq!(
-                    payload.as_object_mut().unwrap().remove("credential").unwrap(),
+                    payload
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("credential")
+                        .unwrap(),
                     "fixture-credential"
                 );
                 assert_eq!(journal::digest(&payload).unwrap(), digest);
@@ -1649,7 +1656,10 @@ mod runtime_receipt_tests {
                 assert_eq!((ack.first_seq, ack.last_seq), (41, 41));
                 assert!(retained.pending().await.unwrap().is_empty());
             } else {
-                assert!(outcome.is_err(), "a missing reply must not acknowledge a frame");
+                assert!(
+                    outcome.is_err(),
+                    "a missing reply must not acknowledge a frame"
+                );
                 assert_eq!(retained.pending().await.unwrap().len(), 1);
                 wire_id = Some(payload);
                 drop(retained);

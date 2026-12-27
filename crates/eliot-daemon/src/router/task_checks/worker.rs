@@ -420,11 +420,21 @@ async fn run_prepared_check(
 fn detached_check_rejects_cross_job_and_partial_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let root = crate::platform::data_dir::ensure_private_data_dir(dir.path().join("data")).unwrap();
-    let exact_key = scoped_mac("fixture-owner", b"eliot.check-worker.v1\n", b"run\0subject\0job");
-    let other_key = scoped_mac("fixture-owner", b"eliot.check-worker.v1\n", b"run\0subject\0other");
-    assert!(read_evidence::<u32>(&root, RESULT, RESULT_DOMAIN, &exact_key)
-        .unwrap()
-        .is_none());
+    let exact_key = scoped_mac(
+        "fixture-owner",
+        b"eliot.check-worker.v1\n",
+        b"run\0subject\0job",
+    );
+    let other_key = scoped_mac(
+        "fixture-owner",
+        b"eliot.check-worker.v1\n",
+        b"run\0subject\0other",
+    );
+    assert!(
+        read_evidence::<u32>(&root, RESULT, RESULT_DOMAIN, &exact_key)
+            .unwrap()
+            .is_none()
+    );
     write_evidence(&root, RESULT, RESULT_DOMAIN, &exact_key, &7_u32).unwrap();
     assert_eq!(
         read_evidence::<u32>(&root, RESULT, RESULT_DOMAIN, &exact_key).unwrap(),
@@ -432,7 +442,9 @@ fn detached_check_rejects_cross_job_and_partial_receipts() {
     );
     for (domain, key) in [(RESULT_DOMAIN, &other_key), (STALL_DOMAIN, &exact_key)] {
         assert_eq!(
-            read_evidence::<u32>(&root, RESULT, domain, key).unwrap_err().code,
+            read_evidence::<u32>(&root, RESULT, domain, key)
+                .unwrap_err()
+                .code,
             ErrorCode::SourceIntegrity
         );
     }

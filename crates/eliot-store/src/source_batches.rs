@@ -696,7 +696,10 @@ fn retained_task_ack_replays_only_the_same_native_fact() {
     .unwrap();
 
     let ack = frozen.replay(&db).unwrap().unwrap();
-    assert_eq!((ack.first_seq, ack.last_seq, ack.cursor), (41, 41, batch.cursor.clone()));
+    assert_eq!(
+        (ack.first_seq, ack.last_seq, ack.cursor),
+        (41, 41, batch.cursor.clone())
+    );
 
     // When a later batch owns the current receipt, replay still finds the
     // original event under the same runtime, native ID, digest and cursor.
@@ -706,7 +709,10 @@ fn retained_task_ack_replays_only_the_same_native_fact() {
     )
     .unwrap();
     let ack = frozen.replay(&db).unwrap().unwrap();
-    assert_eq!((ack.first_seq, ack.last_seq, ack.cursor), (41, 41, batch.cursor.clone()));
+    assert_eq!(
+        (ack.first_seq, ack.last_seq, ack.cursor),
+        (41, 41, batch.cursor.clone())
+    );
 
     let mut changed = batch.clone();
     changed.events[0].data["outcome"] = json!("failure");
@@ -719,7 +725,12 @@ fn retained_task_ack_replays_only_the_same_native_fact() {
     foreign_batch.scope = foreign.clone();
     let foreign = PreparedTaskSourceBatch::new(&foreign, foreign_batch, &[]).unwrap();
     assert!(matches!(foreign.replay(&db), Err(error) if error.code == ErrorCode::NotFound));
-    assert_eq!(db.query_row("SELECT count(*) FROM events", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM events", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
 }
 
 fn validate_source_batch(batch: &SourceBatch, refused: &[usize]) -> Result<()> {

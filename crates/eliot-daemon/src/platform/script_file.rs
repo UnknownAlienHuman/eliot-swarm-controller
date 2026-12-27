@@ -2023,10 +2023,9 @@ fn cleanup_open_error(error: std::io::Error) -> Error {
 
 #[cfg(windows)]
 fn update_cleanup_error(phase: &str, error: std::io::Error) -> Error {
-    let detail = error.raw_os_error().map_or_else(
-        || error.to_string(),
-        |code| format!("Windows error {code}"),
-    );
+    let detail = error
+        .raw_os_error()
+        .map_or_else(|| error.to_string(), |code| format!("Windows error {code}"));
     cleanup_open_error(error).with_message(format!("{phase}: {detail}"))
 }
 
@@ -2042,10 +2041,16 @@ fn updater_cleanup_preserves_windows_failure_details() {
                 .ends_with(&format!("open: Windows error {os_code}"))
         );
     }
-    let error =
-        update_cleanup_error("open", std::io::Error::other("NtCreateFile status 0xc0000022"));
+    let error = update_cleanup_error(
+        "open",
+        std::io::Error::other("NtCreateFile status 0xc0000022"),
+    );
     assert_eq!(error.code, ErrorCode::NotAllowed);
-    assert!(error.to_string().ends_with("open: NtCreateFile status 0xc0000022"));
+    assert!(
+        error
+            .to_string()
+            .ends_with("open: NtCreateFile status 0xc0000022")
+    );
 }
 
 /// Existing directory identity with every ancestor pinned and no links followed.

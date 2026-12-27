@@ -237,7 +237,10 @@ impl CleanupPlanRequest {
                 || self.retire_native_store.is_some()
                 || self.worktree_cache_boot.is_some())
         {
-            return Err(Error::invalid_field("refresh_inventory", "ordinary all or project preview"));
+            return Err(Error::invalid_field(
+                "refresh_inventory",
+                "ordinary all or project preview",
+            ));
         }
         if let Some(agent) = &self.retire_native_store {
             crate::parse_agent_id(agent)?;

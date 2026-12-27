@@ -1102,12 +1102,24 @@ impl Store {
                 return Ok(None);
             }
             let (scope, ids) = match &result {
-                TaskResult::Change { scope, check_run_ids: Some(ids), .. }
-                | TaskResult::NoChange { scope, check_run_ids: Some(ids), .. } => (scope, ids),
+                TaskResult::Change {
+                    scope,
+                    check_run_ids: Some(ids),
+                    ..
+                }
+                | TaskResult::NoChange {
+                    scope,
+                    check_run_ids: Some(ids),
+                    ..
+                } => (scope, ids),
                 _ => return Ok(None),
             };
             receipt.failure_series = check_failure_series_on(
-                tx, run, scope, &check_result_subject(&result), diagnostic_digest,
+                tx,
+                run,
+                scope,
+                &check_result_subject(&result),
+                diagnostic_digest,
             )?;
             begin_frozen_check_tx(tx, run, ids, environment_digest, &receipt, now)
         })?;
@@ -2507,13 +2519,17 @@ pub(super) fn check_failure_series_on(
         return Ok(None);
     }
     let binding = super::tasks::task_launch_check_binding_on(conn, &scope.task)?;
-    let inputs = binding.as_ref()
+    let inputs = binding
+        .as_ref()
         .filter(|binding| binding.check_id == run.check_id)
         .map(|binding| &binding.check_inputs);
-    let key = core::task_revision_digest(encode_json(&json!({
-        "base":subject["base"],"workflow_rev":subject["workflow_rev"],"check_id":run.check_id,
-        "command":run.command,"inputs":inputs,"environment":diagnostic_digest,
-    }))?.as_bytes());
+    let key = core::task_revision_digest(
+        encode_json(&json!({
+            "base":subject["base"],"workflow_rev":subject["workflow_rev"],"check_id":run.check_id,
+            "command":run.command,"inputs":inputs,"environment":diagnostic_digest,
+        }))?
+        .as_bytes(),
+    );
     // The integrator can mint a new commit for the same tree and parent.
     // Compare the check range, not the job, Attempt or commit timestamp.
     let candidate = core::task_revision_digest(
@@ -2544,27 +2560,46 @@ fn prior_matching_check_failure_on(
     let Some(digest) = output_digest.filter(|digest| valid_output_digest(digest)) else {
         return Ok(None);
     };
-    let Some(series) = run.local_receipt.as_ref().and_then(|receipt| receipt.failure_series.as_ref()) else {
+    let Some(series) = run
+        .local_receipt
+        .as_ref()
+        .and_then(|receipt| receipt.failure_series.as_ref())
+    else {
         return Ok(None);
     };
-    Ok(db!(conn.query_row(
-        "SELECT p.id,p.status,p.exit_code,p.output_digest,p.local_receipt FROM check_runs p
+    Ok(db!(conn
+        .query_row(
+            "SELECT p.id,p.status,p.exit_code,p.output_digest,p.local_receipt FROM check_runs p
           JOIN check_runs c ON p.task_id=c.task_id AND p.rev=c.rev AND p.check_id=c.check_id
           WHERE c.id=?1 AND p.id<>c.id AND p.finished_at<=c.started_at
             AND p.status IN ('passed','failed','error')
           ORDER BY p.finished_at DESC,p.started_at DESC,p.id DESC LIMIT 1",
-        [&run.id],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-            row.get::<_, Option<i32>>(2)?,row.get::<_, Option<String>>(3)?,row.get::<_, Option<String>>(4)?)),
-    ).optional()).map(|(id,status,exit,output,raw)| -> Result<Option<String>> {
-        if status != "failed" || exit != Some(exit_code) || output.as_deref() != Some(digest) {
-            return Ok(None);
-        }
-        let receipt: Option<TaskCheckReceipt> = raw.as_deref().map(decode).transpose()?;
-        Ok(receipt.and_then(|r| r.failure_series).filter(|prior| {
-            prior.key == series.key && prior.submission_id != series.submission_id
-        }).map(|_| id))
-    }).transpose()?.flatten())
+            [&run.id],
+            |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i32>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?
+            )),
+        )
+        .optional())
+    .map(
+        |(id, status, exit, output, raw)| -> Result<Option<String>> {
+            if status != "failed" || exit != Some(exit_code) || output.as_deref() != Some(digest) {
+                return Ok(None);
+            }
+            let receipt: Option<TaskCheckReceipt> = raw.as_deref().map(decode).transpose()?;
+            Ok(receipt
+                .and_then(|r| r.failure_series)
+                .filter(|prior| {
+                    prior.key == series.key && prior.submission_id != series.submission_id
+                })
+                .map(|_| id))
+        },
+    )
+    .transpose()?
+    .flatten())
 }
 
 pub(super) fn begin_frozen_check_tx(
@@ -2840,7 +2875,10 @@ fn read_required_run(
                     });
                 }
             }
-            "superseded" if let Some(prior) = reason.as_deref().and_then(|r| r.strip_prefix("duplicate:")) => {
+            "superseded"
+                if let Some(prior) =
+                    reason.as_deref().and_then(|r| r.strip_prefix("duplicate:")) =>
+            {
                 return Ok(TaskCheckStep::Rejected(format!(
                     "Unchanged candidate and inputs for failed CheckRun {prior}."
                 )));
@@ -3539,11 +3577,19 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
     let mut store = Store::open(&root.join("eliot.db")).unwrap();
     let mut workflow = core::api::WorkflowDefinition::default();
     workflow.gate.claim = "owner".into();
-    workflow.checks.insert("verify".into(), core::api::CheckDefinition {
-        run: "check".into(), gate: "merge".into(), artifact: "subject.commit".into(),
-        exclusive: None, evidence: None,
-    });
-    store.bootstrap_definitions(Some(&workflow), None, false, None).unwrap();
+    workflow.checks.insert(
+        "verify".into(),
+        core::api::CheckDefinition {
+            run: "check".into(),
+            gate: "merge".into(),
+            artifact: "subject.commit".into(),
+            exclusive: None,
+            evidence: None,
+        },
+    );
+    store
+        .bootstrap_definitions(Some(&workflow), None, false, None)
+        .unwrap();
     let tx = store.connection.transaction().unwrap();
     let binding = serde_json::json!({
         "route_id":"fixture","routes_rev":1,"harness":core::api::SUPPORTED_HARNESSES[0],
@@ -3556,28 +3602,44 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
              created_at,updated_at,current_attempt_id)
          VALUES ('fixture',1,'checking',1,'{}','[]','change','direct',0,'[]',
              'fixture',1,1,0,'{}',1,1,'executor');",
-    ).unwrap();
-    tx.execute("UPDATE tasks SET counters=?1 WHERE id='fixture'",
-        [super::tasks::initial_task_counters().unwrap()]).unwrap();
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE tasks SET counters=?1 WHERE id='fixture'",
+        [super::tasks::initial_task_counters().unwrap()],
+    )
+    .unwrap();
     tx.execute(
         "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
              budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
          VALUES ('fixture',1,'executor',1,'executor',1,'parked','spent','observed',0,?1,1,1)",
         [binding.to_string()],
-    ).unwrap();
+    )
+    .unwrap();
     tx.execute(
         "INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
            native_scope,native_ref,stop_proof_json,updated_at)
-         VALUES ('fixture',1,'executor','task','fixture','fixture','{}',1)", [],
-    ).unwrap();
+         VALUES ('fixture',1,'executor','task','fixture','fixture','{}',1)",
+        [],
+    )
+    .unwrap();
     tx.commit().unwrap();
     let receipt = TaskCheckReceipt {
-        job_id: "fixture".into(), boot_id: "fixture".into(), deadline_at: i64::MAX,
-        cargo_cache_key: None, failure_series: None, cleanup_pending: false, armed: false,
-        detached_worker: false, process: None, completed: None,
+        job_id: "fixture".into(),
+        boot_id: "fixture".into(),
+        deadline_at: i64::MAX,
+        cargo_cache_key: None,
+        failure_series: None,
+        cleanup_pending: false,
+        armed: false,
+        detached_worker: false,
+        process: None,
+        completed: None,
     };
     let command = ProjectPolicyCheck {
-        argv: vec!["check".into()], deadline_ms: None, check_timeout_retry_safe: false,
+        argv: vec!["check".into()],
+        deadline_ms: None,
+        check_timeout_retry_safe: false,
         at_turn_end: None,
     };
     let mut selected = Vec::new();
@@ -3595,64 +3657,137 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
              UPDATE task_attempt_custody SET stop_proof_json='{}' WHERE attempt_id='executor';
              UPDATE task_runtime_intents SET state='applied',source_state='closed'
                WHERE attempt_id='executor' AND kind='start' AND state='planned';",
-        ).unwrap();
+        )
+        .unwrap();
         let scope = CommandScope {
-            task: "fixture".into(), rev: 1, r#gen: 1,
-            attempt_id: "executor".into(), op_id: submission.into(),
+            task: "fixture".into(),
+            rev: 1,
+            r#gen: 1,
+            attempt_id: "executor".into(),
+            op_id: submission.into(),
         };
         let id = format!("{submission}-verify");
         let result = TaskResult::Change {
-            scope: scope.clone(), base: "0".repeat(40), tree: commit.repeat(40), commit: commit.repeat(40),
-            workflow_rev: 1, check_run_ids: Some(vec![id.clone()]), check_run_id: None, secret_scan: None,
+            scope: scope.clone(),
+            base: "0".repeat(40),
+            tree: commit.repeat(40),
+            commit: commit.repeat(40),
+            workflow_rev: 1,
+            check_run_ids: Some(vec![id.clone()]),
+            check_run_id: None,
+            secret_scan: None,
         };
-        tx.execute("UPDATE tasks SET result=?1 WHERE id='fixture'", [encode_json(&result).unwrap()]).unwrap();
+        tx.execute(
+            "UPDATE tasks SET result=?1 WHERE id='fixture'",
+            [encode_json(&result).unwrap()],
+        )
+        .unwrap();
         tx.execute(
             "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command)
              VALUES (?1,'fixture',1,1,'executor',?2,'verify',1,'queued',?3)",
             params![id,commit,encode_json(&command).unwrap()],
         ).unwrap();
         let mut run = TaskCheckRun {
-            id, check_id: "verify".into(), subject_key: commit.into(), command: command.clone(),
-            running: false, local_receipt: None, output_limit: 1024, shared_cargo: false,
-            evidence: None, last: true,
+            id,
+            check_id: "verify".into(),
+            subject_key: commit.into(),
+            command: command.clone(),
+            running: false,
+            local_receipt: None,
+            output_limit: 1024,
+            shared_cargo: false,
+            evidence: None,
+            last: true,
         };
         tx.commit().unwrap();
-        assert!(store.begin_task_check(
-            "fixture", &mut run, &commit.repeat(64), &env.repeat(64), receipt.clone(), n * 10,
-        ).unwrap());
+        assert!(
+            store
+                .begin_task_check(
+                    "fixture",
+                    &mut run,
+                    &commit.repeat(64),
+                    &env.repeat(64),
+                    receipt.clone(),
+                    n * 10,
+                )
+                .unwrap()
+        );
         let tx = store.connection.transaction().unwrap();
         let digest = "d".repeat(64);
         let prior = prior_matching_check_failure_on(&tx, &run, 7, Some(&digest)).unwrap();
         assert_eq!(prior.as_deref(), (n == 3).then_some("done-b-verify"));
         if n == 3 {
-            let original = run.local_receipt.as_mut().unwrap().failure_series.as_mut().unwrap();
+            let original = run
+                .local_receipt
+                .as_mut()
+                .unwrap()
+                .failure_series
+                .as_mut()
+                .unwrap();
             original.submission_id = "done-b".into();
-            assert_eq!(prior_matching_check_failure_on(&tx, &run, 7, Some(&digest)).unwrap(), None);
-            run.local_receipt.as_mut().unwrap().failure_series.as_mut().unwrap().submission_id = submission.into();
+            assert_eq!(
+                prior_matching_check_failure_on(&tx, &run, 7, Some(&digest)).unwrap(),
+                None
+            );
+            run.local_receipt
+                .as_mut()
+                .unwrap()
+                .failure_series
+                .as_mut()
+                .unwrap()
+                .submission_id = submission.into();
         }
-        assert_eq!(prior_matching_check_failure_on(&tx, &run, 8, Some(&digest)).unwrap(), None);
-        assert_eq!(prior_matching_check_failure_on(&tx, &run, 7, Some(&"c".repeat(64))).unwrap(), None);
+        assert_eq!(
+            prior_matching_check_failure_on(&tx, &run, 8, Some(&digest)).unwrap(),
+            None
+        );
+        assert_eq!(
+            prior_matching_check_failure_on(&tx, &run, 7, Some(&"c".repeat(64))).unwrap(),
+            None
+        );
         tx.commit().unwrap();
         let outcome = TaskCheckOutcome::Failed {
-            exit_code: 7, findings: "same required verification failure".into(),
+            exit_code: 7,
+            findings: "same required verification failure".into(),
             output_digest: Some(digest),
         };
-        let events = store.settle_task_check("fixture", Some((&run, outcome.clone())), None, n * 10 + 1)
+        let events = store
+            .settle_task_check("fixture", Some((&run, outcome.clone())), None, n * 10 + 1)
             .unwrap();
-        let red = events.iter().find(|event| event.kind == "task.checks_red").unwrap();
+        let red = events
+            .iter()
+            .find(|event| event.kind == "task.checks_red")
+            .unwrap();
         let state = load_task_execution_state_on(&store.connection, "fixture").unwrap();
-        assert_eq!(state.status, if n == 3 { TaskStatus::Held } else { TaskStatus::Running });
+        assert_eq!(
+            state.status,
+            if n == 3 {
+                TaskStatus::Held
+            } else {
+                TaskStatus::Running
+            }
+        );
         assert_eq!(state.current_attempt.unwrap().id, "executor");
         if n == 3 {
             assert_eq!(red.data["prior_check_run_id"], "done-b-verify");
-            assert_eq!(events.iter().filter(|event| event.kind == "task.analysis_requested").count(), 1);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.kind == "task.analysis_requested")
+                    .count(),
+                1
+            );
             assert!(store.task_analysis_subject("fixture").unwrap().is_some());
         } else {
             assert!(red.data.get("prior_check_run_id").is_none());
             assert!(store.task_analysis_subject("fixture").unwrap().is_none());
         }
-        assert!(store.settle_task_check("fixture", Some((&run, outcome)), None, n * 10 + 2)
-            .unwrap().is_empty());
+        assert!(
+            store
+                .settle_task_check("fixture", Some((&run, outcome)), None, n * 10 + 2)
+                .unwrap()
+                .is_empty()
+        );
         selected.push(run.subject_key);
     }
     assert_ne!(selected[1], selected[2]);

@@ -253,8 +253,10 @@ impl Router {
         // and custody on the writer before performing an effect.
         let task = task_id.to_owned();
         let cleanup_root = crate::workspaces::task_cleanup_root_key(&self.inner.data_root);
-        self.read_snapshot(move |store| TaskDispatch::select(store, &task, admit, &skipped, None, &cleanup_root))
-            .await
+        self.read_snapshot(move |store| {
+            TaskDispatch::select(store, &task, admit, &skipped, None, &cleanup_root)
+        })
+        .await
     }
 
     async fn claim_task_aggregate_reviewer(
@@ -263,12 +265,11 @@ impl Router {
     ) -> Result<()> {
         self.ensure_disk_reserve_for_new_claim(&candidate.project_id)
             .await?;
-        let choices = self
-            .task_independent_route_choices(
-                &candidate.project_id,
-                &candidate.author_route,
-                candidate.author_family.as_deref(),
-            )?;
+        let choices = self.task_independent_route_choices(
+            &candidate.project_id,
+            &candidate.author_route,
+            candidate.author_family.as_deref(),
+        )?;
 
         match self
             .inner
@@ -324,12 +325,11 @@ impl Router {
         else {
             return Ok(());
         };
-        let choices = self
-            .task_independent_route_choices(
-                &admission.route.project_id,
-                &admission.route.executor,
-                admission.route.executor_family.as_deref(),
-            )?;
+        let choices = self.task_independent_route_choices(
+            &admission.route.project_id,
+            &admission.route.executor,
+            admission.route.executor_family.as_deref(),
+        )?;
 
         let result = self
             .inner
@@ -360,12 +360,11 @@ impl Router {
         };
         self.ensure_disk_reserve_for_new_claim(&admission.project_id)
             .await?;
-        let choices = self
-            .task_independent_route_choices(
-                &admission.project_id,
-                &admission.executor,
-                admission.executor_family.as_deref(),
-            )?;
+        let choices = self.task_independent_route_choices(
+            &admission.project_id,
+            &admission.executor,
+            admission.executor_family.as_deref(),
+        )?;
         let (task, rev, r#gen) = admission.subject.coordinates();
         let scope = CommandScope {
             task: task.to_owned(),
@@ -684,14 +683,19 @@ impl Router {
         let prepared = if let Some(proof) = proof {
             #[cfg(windows)]
             let drained_instance = if let TaskStopProof::ProcessExited { identity, .. } = &proof {
-                self.inner.plugin_host.drained_task_instance(&intent.scope, identity).await
+                self.inner
+                    .plugin_host
+                    .drained_task_instance(&intent.scope, identity)
+                    .await
             } else {
                 None
             };
             let start = intent.scope.clone();
-            let prepared = self.read_snapshot(move |reader| {
-                reader.prepare_task_stop_proof(&start, &proof, wip.as_ref())
-            }).await?;
+            let prepared = self
+                .read_snapshot(move |reader| {
+                    reader.prepare_task_stop_proof(&start, &proof, wip.as_ref())
+                })
+                .await?;
             #[cfg(windows)]
             let prepared = prepared.with_drained_instance(drained_instance);
             Some(prepared)
@@ -1091,7 +1095,12 @@ impl Router {
         };
         #[cfg(windows)]
         let stop = if let TaskStopProof::ProcessExited { identity, .. } = proof {
-            stop.with_drained_instance(self.inner.plugin_host.drained_task_instance(scope, identity).await)
+            stop.with_drained_instance(
+                self.inner
+                    .plugin_host
+                    .drained_task_instance(scope, identity)
+                    .await,
+            )
         } else {
             stop
         };
@@ -2104,28 +2113,30 @@ impl Router {
             .as_ref()
             .map(|(identity, observed_at_ms, drained)| (identity, *observed_at_ms, *drained));
         let detail;
-        let refusal = if error.failure_where.as_deref()
-            == Some(eliot_store::TASK_ADOPTION_PROJECT_DRIFT)
-        {
-            TaskLaunchRefusal::AdoptionProject
-        } else if let Some(kind) = task_provider_launch_failure(error) {
-            TaskLaunchRefusal::Provider(kind)
-        } else if error.code == ErrorCode::NativeSpawnRefused || pre_native_exit.is_some() {
-            detail = self
-                .secret_policy_snapshot()
-                .redact_bounded(&error.message, 512);
-            TaskLaunchRefusal::Harness(&detail)
-        } else if refusal == TaskLaunchRefusal::Other
-            && (!error.code.is_transient()
-                || matches!(error.code, ErrorCode::UnsupportedEffort | ErrorCode::UnknownModel))
-        {
-            detail = self
-                .secret_policy_snapshot()
-                .redact_bounded(&error.message, 512);
-            TaskLaunchRefusal::Permanent(&detail)
-        } else {
-            refusal
-        };
+        let refusal =
+            if error.failure_where.as_deref() == Some(eliot_store::TASK_ADOPTION_PROJECT_DRIFT) {
+                TaskLaunchRefusal::AdoptionProject
+            } else if let Some(kind) = task_provider_launch_failure(error) {
+                TaskLaunchRefusal::Provider(kind)
+            } else if error.code == ErrorCode::NativeSpawnRefused || pre_native_exit.is_some() {
+                detail = self
+                    .secret_policy_snapshot()
+                    .redact_bounded(&error.message, 512);
+                TaskLaunchRefusal::Harness(&detail)
+            } else if refusal == TaskLaunchRefusal::Other
+                && (!error.code.is_transient()
+                    || matches!(
+                        error.code,
+                        ErrorCode::UnsupportedEffort | ErrorCode::UnknownModel
+                    ))
+            {
+                detail = self
+                    .secret_policy_snapshot()
+                    .redact_bounded(&error.message, 512);
+                TaskLaunchRefusal::Permanent(&detail)
+            } else {
+                refusal
+            };
         self.prepare_task_routing().await?;
         let settled = {
             let mut store = self.inner.store.admission().await;

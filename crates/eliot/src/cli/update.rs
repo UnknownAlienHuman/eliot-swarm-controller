@@ -26,11 +26,10 @@ use eliot_daemon::operator::{
     ACL_ROLLBACK_UNREADABLE, ADOPT_CONTROL_SCHEMA_VERSION, LEGACY_WORKTREE_ACL_READER_BYTES,
     RESTART_CONTINUATION_BRIEF_SCHEMA, RollbackReaderCheck, RollbackReaders,
     STORE_REPLACEMENT_PROTOCOL, UpdatePlan, archive_verified_update_backup, binary_sha256,
-    check_rollback_readers,
-    continue_after_restart, copy_rollback_store_for_update_check, copy_store_for_update_check,
-    discard_update_backup, lock_offline, lock_update_transition, record_update_health_decision,
-    replacement_data_dir, restore_update_backup, running_binary, update_backup_path,
-    verify_update_backup, verify_update_unpublished,
+    check_rollback_readers, continue_after_restart, copy_rollback_store_for_update_check,
+    copy_store_for_update_check, discard_update_backup, lock_offline, lock_update_transition,
+    record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
+    update_backup_path, verify_update_backup, verify_update_unpublished,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};

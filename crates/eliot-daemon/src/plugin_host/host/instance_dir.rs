@@ -35,11 +35,15 @@ impl PluginHost {
         let mut components = path.components();
         if !matches!(components.next(), Some(std::path::Component::Normal(_)))
             || components.next().is_some()
-            || !binding.leaf.strip_prefix(&prefix).is_some_and(|leaf| {
-                Ulid::from_string(leaf).is_ok_and(|id| id.to_string() == leaf)
-            })
+            || !binding
+                .leaf
+                .strip_prefix(&prefix)
+                .is_some_and(|leaf| Ulid::from_string(leaf).is_ok_and(|id| id.to_string() == leaf))
         {
-            return Err(Error::new(ErrorCode::SourceIntegrity, "Invalid retained Task plugin instance name"));
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Invalid retained Task plugin instance name",
+            ));
         }
         let root = self.plugin_instance_root()?;
         let target = root.join(&binding.leaf);
@@ -50,7 +54,10 @@ impl PluginHost {
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Unavailable, "Task instance cleanup stopped"))??;
-        self.state.store.settle_task_instance_removal(start, binding).await?;
+        self.state
+            .store
+            .settle_task_instance_removal(start, binding)
+            .await?;
         Ok(())
     }
 

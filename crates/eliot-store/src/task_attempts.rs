@@ -191,7 +191,10 @@ mod instance_tests {
             op_id: id(),
             attempt_id: id(),
         };
-        let other = CommandScope { op_id: id(), ..scope.clone() };
+        let other = CommandScope {
+            op_id: id(),
+            ..scope.clone()
+        };
         {
             let db = Connection::open(&path).unwrap();
             db.execute(
@@ -201,21 +204,29 @@ mod instance_tests {
                  VALUES (?1,1,1,'claimed','fixture','[]','report','direct',0,'[]',
                      ?2,?1,1,0,0,'{}',?3,?3,?4)",
                 params![scope.task, project, now, scope.attempt_id],
-            ).unwrap();
+            )
+            .unwrap();
             db.execute(
                 "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
                      budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
                  VALUES (?1,1,?2,1,'executor',1,'starting','reserved','unknown',?3,'{}',?3,?3)",
                 params![scope.task, scope.attempt_id, now],
-            ).unwrap();
+            )
+            .unwrap();
             for start in [&scope, &other] {
                 db.execute(
                     "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,
                          state,scope_json,created_at,updated_at)
                      VALUES (?1,?2,1,1,?3,'start','sending',?4,?5,?5)",
-                    params![start.op_id, start.task, start.attempt_id,
-                        serde_json::to_string(start).unwrap(), now],
-                ).unwrap();
+                    params![
+                        start.op_id,
+                        start.task,
+                        start.attempt_id,
+                        serde_json::to_string(start).unwrap(),
+                        now
+                    ],
+                )
+                .unwrap();
             }
         }
         let binding = TaskInstanceBinding {
@@ -223,56 +234,109 @@ mod instance_tests {
             parent_identity: "parent-at-creation".to_owned(),
             directory_identity: "directory-at-creation".to_owned(),
         };
-        let changed = TaskInstanceBinding { directory_identity: id(), ..binding.clone() };
+        let changed = TaskInstanceBinding {
+            directory_identity: id(),
+            ..binding.clone()
+        };
         let digest = "a".repeat(64);
-        store.bind_task_credential(&scope, &digest, Some(&binding)).unwrap();
-        store.bind_task_credential(&scope, &digest, Some(&binding)).unwrap();
-        assert!(store.bind_task_credential(&scope, &digest, Some(&changed)).is_err());
-        store.bind_task_credential(&other, &"b".repeat(64), None).unwrap();
+        store
+            .bind_task_credential(&scope, &digest, Some(&binding))
+            .unwrap();
+        store
+            .bind_task_credential(&scope, &digest, Some(&binding))
+            .unwrap();
+        assert!(
+            store
+                .bind_task_credential(&scope, &digest, Some(&changed))
+                .is_err()
+        );
+        store
+            .bind_task_credential(&other, &"b".repeat(64), None)
+            .unwrap();
         drop(store);
 
         let mut reopened = Store::open(&path).unwrap();
-        assert_eq!(reopened.task_instance_binding(&scope).unwrap(), Some(binding.clone()));
+        assert_eq!(
+            reopened.task_instance_binding(&scope).unwrap(),
+            Some(binding.clone())
+        );
         assert_eq!(reopened.task_instance_binding(&other).unwrap(), None);
-        let wrong = CommandScope { rev: 2, ..scope.clone() };
+        let wrong = CommandScope {
+            rev: 2,
+            ..scope.clone()
+        };
         assert_eq!(reopened.task_instance_binding(&wrong).unwrap(), None);
 
         let db = Connection::open(&path).unwrap();
-        let status = |status: &str| db.execute(
-            "UPDATE tasks SET status=?1 WHERE id=?2",
-            params![status, scope.task],
-        ).unwrap();
+        let status = |status: &str| {
+            db.execute(
+                "UPDATE tasks SET status=?1 WHERE id=?2",
+                params![status, scope.task],
+            )
+            .unwrap()
+        };
         let local = reopened.custody_namespace().unwrap();
-        let stop = CommandScope { op_id: id(), ..scope.clone() };
+        let stop = CommandScope {
+            op_id: id(),
+            ..scope.clone()
+        };
         db.execute(
             "INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,updated_at)
              VALUES (?1,?2,?3,'foreign-fixture',?4)",
-            params![scope.task,scope.r#gen,scope.attempt_id,now],
-        ).unwrap();
+            params![scope.task, scope.r#gen, scope.attempt_id, now],
+        )
+        .unwrap();
         // Call the real writer with synthetic closure evidence (not a native OS exit).
         status("done");
-        assert!(reopened.retired_task_instances(Some(&scope.task)).unwrap().is_empty());
-        reopened.task_write(|tx| super::intents::record_drained_task_instance_tx(tx, &stop, &scope)).unwrap();
+        assert!(
+            reopened
+                .retired_task_instances(Some(&scope.task))
+                .unwrap()
+                .is_empty()
+        );
+        reopened
+            .task_write(|tx| super::intents::record_drained_task_instance_tx(tx, &stop, &scope))
+            .unwrap();
         assert!(reopened.retired_task_instances(None).unwrap().is_empty());
         db.execute(
             "UPDATE task_attempt_custody SET custody_namespace=?1 WHERE attempt_id=?2",
             params![local, scope.attempt_id],
-        ).unwrap();
-        reopened.task_write(|tx| super::intents::record_drained_task_instance_tx(tx, &stop, &wrong)).unwrap();
-        reopened.task_write(|tx| super::intents::record_drained_task_instance_tx(tx, &stop, &other)).unwrap();
+        )
+        .unwrap();
+        reopened
+            .task_write(|tx| super::intents::record_drained_task_instance_tx(tx, &stop, &wrong))
+            .unwrap();
+        reopened
+            .task_write(|tx| super::intents::record_drained_task_instance_tx(tx, &stop, &other))
+            .unwrap();
         assert!(reopened.retired_task_instances(None).unwrap().is_empty());
-        reopened.task_write(|tx| super::intents::record_drained_task_instance_tx(tx, &stop, &scope)).unwrap();
-        assert_eq!(reopened.retired_task_instances(Some(&scope.task)).unwrap(),
-            vec![(scope.clone(), binding.clone())]);
+        reopened
+            .task_write(|tx| super::intents::record_drained_task_instance_tx(tx, &stop, &scope))
+            .unwrap();
+        assert_eq!(
+            reopened.retired_task_instances(Some(&scope.task)).unwrap(),
+            vec![(scope.clone(), binding.clone())]
+        );
         status("claimed");
         assert!(reopened.retired_task_instances(None).unwrap().is_empty());
         status("cancelled");
-        assert_eq!(reopened.retired_task_instances(None).unwrap(),
-            vec![(scope.clone(), binding.clone())]);
-        assert!(reopened.retired_task_instances(Some(&id())).unwrap().is_empty());
-        reopened.settle_task_instance_removal(&scope, &changed).unwrap();
+        assert_eq!(
+            reopened.retired_task_instances(None).unwrap(),
+            vec![(scope.clone(), binding.clone())]
+        );
+        assert!(
+            reopened
+                .retired_task_instances(Some(&id()))
+                .unwrap()
+                .is_empty()
+        );
+        reopened
+            .settle_task_instance_removal(&scope, &changed)
+            .unwrap();
         assert_eq!(reopened.retired_task_instances(None).unwrap().len(), 1);
-        reopened.settle_task_instance_removal(&scope, &binding).unwrap();
+        reopened
+            .settle_task_instance_removal(&scope, &binding)
+            .unwrap();
         assert!(reopened.retired_task_instances(None).unwrap().is_empty());
         // A terminal row cannot exclude a sender prepared in this boot.
         // After reopen, both Starts need inspection, even with a tied timestamp.

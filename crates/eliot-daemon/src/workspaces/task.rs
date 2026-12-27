@@ -1491,7 +1491,8 @@ mod card_exclude_tests {
 
     #[test]
     fn task_card_exclusion_preserves_local_rules_and_does_not_duplicate() {
-        let root = std::env::temp_dir().join(format!("swarm-card-exclude-{}", ulid::Ulid::generate()));
+        let root =
+            std::env::temp_dir().join(format!("swarm-card-exclude-{}", ulid::Ulid::generate()));
         fs::create_dir(&root).unwrap();
         let root = fs::canonicalize(root).unwrap();
 

@@ -1464,7 +1464,14 @@ fn change_admission_requires_registered_origin_but_preserves_report_replay() {
     workflow.gate.claim = "owner".into();
     let harness = SUPPORTED_HARNESSES[0];
     let routes = RoutesDefinition {
-        account: [("fixture".into(), AccountDefinition { max_live: 1, reserve: 0 })].into(),
+        account: [(
+            "fixture".into(),
+            AccountDefinition {
+                max_live: 1,
+                reserve: 0,
+            },
+        )]
+        .into(),
         route: vec![RouteDefinition {
             id: "fixture".into(),
             harness: harness.into(),
@@ -1482,21 +1489,30 @@ fn change_admission_requires_registered_origin_but_preserves_report_replay() {
     store
         .bootstrap_definitions(
             Some(&workflow),
-            Some(SettingsRouteUpdate { expected_rev: 0, definition: routes }),
+            Some(SettingsRouteUpdate {
+                expected_rev: 0,
+                definition: routes,
+            }),
             false,
             None,
         )
         .unwrap();
     let project = "fixture-project";
     let checkout = root.to_string_lossy().into_owned();
-    store.upsert_project_registration("owner", &ProjectRegistrationInput {
-        id: project.into(),
-        checkout: checkout.clone(),
-        repo_common_dir: checkout,
-        git: None,
-        profiles: vec!["fixture".into()],
-        actions: vec![],
-    }, at).unwrap();
+    store
+        .upsert_project_registration(
+            "owner",
+            &ProjectRegistrationInput {
+                id: project.into(),
+                checkout: checkout.clone(),
+                repo_common_dir: checkout,
+                git: None,
+                profiles: vec!["fixture".into()],
+                actions: vec![],
+            },
+            at,
+        )
+        .unwrap();
 
     let report = TaskCreateRequest {
         id: id(),
@@ -1538,7 +1554,10 @@ fn change_admission_requires_registered_origin_but_preserves_report_replay() {
         .create_task(
             "owner",
             &report,
-            Err(Error::new(ErrorCode::Internal, "replay must not recheck scope")),
+            Err(Error::new(
+                ErrorCode::Internal,
+                "replay must not recheck scope",
+            )),
             &secrets,
             at + 1,
         )
@@ -1577,22 +1596,33 @@ fn change_admission_requires_registered_origin_but_preserves_report_replay() {
     let restored_path = restored_dir.join("eliot.db");
     std::fs::copy(&path, &restored_path).unwrap();
     let mut legacy = Store::open(&path).unwrap();
-    legacy.connection.execute_batch(&format!(
-        "CREATE TEMP TRIGGER {CONTROL_REPLAY_GUARD}
+    legacy
+        .connection
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER {CONTROL_REPLAY_GUARD}
          BEFORE UPDATE OF control_hash ON main.task_admissions WHEN 0 BEGIN
              SELECT RAISE(ABORT, 'legacy fixture');
          END;"
-    )).unwrap();
+        ))
+        .unwrap();
     let old = legacy
         .create_task("owner", &change, Ok(()), &secrets, at + 3)
         .unwrap();
-    let seq = legacy.pending_task_control(Some(&change.id)).unwrap().unwrap();
+    let seq = legacy
+        .pending_task_control(Some(&change.id))
+        .unwrap()
+        .unwrap();
     let (_, _, frame) = legacy.next_task_control(seq - 1).unwrap().unwrap();
 
     let mut restored = Store::open(&restored_path).unwrap();
     let (prior, _) = restored.task_definition(&report.id).unwrap();
     assert_eq!(prior.rev, accepted.value.rev);
-    assert!(restored.pending_task_control(Some(&change.id)).unwrap().is_none());
+    assert!(
+        restored
+            .pending_task_control(Some(&change.id))
+            .unwrap()
+            .is_none()
+    );
     restored.replay_task_control(&frame, &secrets).unwrap();
     let (summary, _) = restored.task_definition(&change.id).unwrap();
     assert_eq!(summary.rev, old.value.rev);

@@ -73,7 +73,11 @@ impl WorkspaceManager {
         let id = self
             .inner
             .store
-            .plan_task_cleanup(scope, update_accepted, &super::super::task_cleanup_root_key(&self.inner.data_root))
+            .plan_task_cleanup(
+                scope,
+                update_accepted,
+                &super::super::task_cleanup_root_key(&self.inner.data_root),
+            )
             .await?;
         let Some(id) = id else { return Ok(false) };
         // Read the committed journal entry and its Runtime, WIP and custody

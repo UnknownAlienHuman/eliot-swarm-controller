@@ -245,22 +245,27 @@ mod store_regression_tests {
                 inventory_rank: 0,
                 primary_rank: 0,
             }];
-            eliot_core::api::register_harness_capabilities(SUPPORTED_HARNESSES.iter().enumerate().map(
-                |(index, &name)| {
-                    (
-                        name,
-                        HarnessCapabilities {
-                            documentation_section: Some("cleanup regression"),
-                            instruction_inventory: if index == 0 { INVENTORY } else { &[] },
-                            profile: ProfileCapabilities {
-                                native_subagents_policy: Some(NativeSubagentsPolicy::deny_by_default()),
+            eliot_core::api::register_harness_capabilities(
+                SUPPORTED_HARNESSES
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &name)| {
+                        (
+                            name,
+                            HarnessCapabilities {
+                                documentation_section: Some("cleanup regression"),
+                                instruction_inventory: if index == 0 { INVENTORY } else { &[] },
+                                profile: ProfileCapabilities {
+                                    native_subagents_policy: Some(
+                                        NativeSubagentsPolicy::deny_by_default(),
+                                    ),
+                                    ..Default::default()
+                                },
                                 ..Default::default()
                             },
-                            ..Default::default()
-                        },
-                    )
-                },
-            ))
+                        )
+                    }),
+            )
             .unwrap();
         });
     }
@@ -268,11 +273,13 @@ mod store_regression_tests {
     #[cfg(test)]
     #[test]
     fn owner_inbox_keeps_other_tasks_during_routing_publication() {
-        use eliot_core::api::{
-            AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES, SettingsSection,
-            TaskGateDecisionRequest, WorkflowDefinition,
+        use crate::{
+            OwnerInboxPage, ProjectRegistrationInput, ProjectionReaders, SettingsRouteUpdate, Store,
         };
-        use crate::{OwnerInboxPage, ProjectRegistrationInput, ProjectionReaders, SettingsRouteUpdate, Store};
+        use eliot_core::api::{
+            AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES,
+            SettingsSection, TaskGateDecisionRequest, WorkflowDefinition,
+        };
         use rusqlite::{Connection, params};
         use serde_json::json;
 
@@ -287,7 +294,14 @@ mod store_regression_tests {
         workflow.gate.claim = "owner".into();
         let harness = SUPPORTED_HARNESSES[0];
         let routes = RoutesDefinition {
-            account: [("fixture".into(), AccountDefinition { max_live: 1, reserve: 0 })].into(),
+            account: [(
+                "fixture".into(),
+                AccountDefinition {
+                    max_live: 1,
+                    reserve: 0,
+                },
+            )]
+            .into(),
             route: vec![RouteDefinition {
                 id: "fixture".into(),
                 harness: harness.into(),
@@ -305,21 +319,30 @@ mod store_regression_tests {
         store
             .bootstrap_definitions(
                 Some(&workflow),
-                Some(SettingsRouteUpdate { expected_rev: 0, definition: routes }),
+                Some(SettingsRouteUpdate {
+                    expected_rev: 0,
+                    definition: routes,
+                }),
                 false,
                 None,
             )
             .unwrap();
         let project = "fixture-project";
         let checkout = root.to_string_lossy().into_owned();
-        store.upsert_project_registration("owner", &ProjectRegistrationInput {
-            id: project.into(),
-            checkout: checkout.clone(),
-            repo_common_dir: checkout,
-            git: None,
-            profiles: vec!["fixture".into()],
-            actions: vec![],
-        }, at).unwrap();
+        store
+            .upsert_project_registration(
+                "owner",
+                &ProjectRegistrationInput {
+                    id: project.into(),
+                    checkout: checkout.clone(),
+                    repo_common_dir: checkout,
+                    git: None,
+                    profiles: vec!["fixture".into()],
+                    actions: vec![],
+                },
+                at,
+            )
+            .unwrap();
 
         let affected = id();
         let neighbor = id();
@@ -350,47 +373,96 @@ mod store_regression_tests {
                      VALUES (?1,1,0,'held','fixture','[]','report','direct',0,'[]',
                          ?2,?1,1,0,0,'{}',?3,?3,?4,?5)",
                     params![task, project, at, reason, gate],
-                ).unwrap();
+                )
+                .unwrap();
                 db.execute(
                     "INSERT INTO export_pending(task_id,rev,definition) VALUES (?1,1,'{}')",
                     [task],
-                ).unwrap();
+                )
+                .unwrap();
             }
         }
         let readers = ProjectionReaders::new(path);
-        readers.bind_task_routing(&store, Ok(Default::default())).unwrap();
+        readers
+            .bind_task_routing(&store, Ok(Default::default()))
+            .unwrap();
         let read = || {
-            readers.read_with_task_routing(|snapshot| {
-                snapshot.owner_projection_from_snapshot(at, &Default::default(), Some(OwnerInboxPage {
-                    after: None,
-                    aged_only: false,
-                    limit: 20,
-                }))
-            }).unwrap().items
+            readers
+                .read_with_task_routing(|snapshot| {
+                    snapshot.owner_projection_from_snapshot(
+                        at,
+                        &Default::default(),
+                        Some(OwnerInboxPage {
+                            after: None,
+                            aged_only: false,
+                            limit: 20,
+                        }),
+                    )
+                })
+                .unwrap()
+                .items
         };
         let before = read();
-        let revision = store.prepare_settings_history(
-            None, &"a".repeat(64), &[SettingsSection::Routing], "owner", at, None,
-        ).unwrap();
+        let revision = store
+            .prepare_settings_history(
+                None,
+                &"a".repeat(64),
+                &[SettingsSection::Routing],
+                "owner",
+                at,
+                None,
+            )
+            .unwrap();
         let during = read();
         let select = |items: Vec<eliot_core::api::OwnerInboxItem>, task: &str| {
-            items.into_iter().find(|item| item.subject == format!("task:{task}")).unwrap()
+            items
+                .into_iter()
+                .find(|item| item.subject == format!("task:{task}"))
+                .unwrap()
         };
-        assert_eq!(select(before.clone(), &neighbor), select(during.clone(), &neighbor));
-        assert_ne!(select(before, &affected).detail.as_deref(), Some("Executor route could not be verified."));
+        assert_eq!(
+            select(before.clone(), &neighbor),
+            select(during.clone(), &neighbor)
+        );
+        assert_ne!(
+            select(before, &affected).detail.as_deref(),
+            Some("Executor route could not be verified.")
+        );
         let item = select(during, &affected);
-        assert_eq!(item.detail.as_deref(), Some("Executor route could not be verified."));
-        assert!(item.choices.iter().any(|choice| choice.method == "task.get"));
-        assert!(!item.choices.iter().any(|choice| choice.method == "task.gate.decide"));
-        let error = store.decide_task_gate("owner", &TaskGateDecisionRequest {
-            id: id(),
-            task_id: affected,
-            expected_rev: 1,
-            gate_id,
-            reject: None,
-        }, &Default::default(), at).expect_err("writer must reject while routing is pending");
+        assert_eq!(
+            item.detail.as_deref(),
+            Some("Executor route could not be verified.")
+        );
+        assert!(
+            item.choices
+                .iter()
+                .any(|choice| choice.method == "task.get")
+        );
+        assert!(
+            !item
+                .choices
+                .iter()
+                .any(|choice| choice.method == "task.gate.decide")
+        );
+        let error = store
+            .decide_task_gate(
+                "owner",
+                &TaskGateDecisionRequest {
+                    id: id(),
+                    task_id: affected,
+                    expected_rev: 1,
+                    gate_id,
+                    reject: None,
+                },
+                &Default::default(),
+                at,
+            )
+            .expect_err("writer must reject while routing is pending");
         assert_eq!(error.code, eliot_core::ErrorCode::Conflict, "{error:?}");
-        assert_eq!(error.failure_where.as_deref(), Some("settings.task_routing.input"));
+        assert_eq!(
+            error.failure_where.as_deref(),
+            Some("settings.task_routing.input")
+        );
         assert!(revision > 0);
         drop(readers);
         drop(store);
@@ -413,14 +485,20 @@ mod store_regression_tests {
         let mut store = Store::open(&path).unwrap();
         let project = "fixture-project";
         let checkout = root.to_string_lossy().into_owned();
-        store.upsert_project_registration("owner", &ProjectRegistrationInput {
-            id: project.into(),
-            checkout: checkout.clone(),
-            repo_common_dir: checkout,
-            git: None,
-            profiles: vec![],
-            actions: vec![],
-        }, at).unwrap();
+        store
+            .upsert_project_registration(
+                "owner",
+                &ProjectRegistrationInput {
+                    id: project.into(),
+                    checkout: checkout.clone(),
+                    repo_common_dir: checkout,
+                    git: None,
+                    profiles: vec![],
+                    actions: vec![],
+                },
+                at,
+            )
+            .unwrap();
 
         let parked = id();
         let parked_attempt = id();
@@ -439,10 +517,30 @@ mod store_regression_tests {
         {
             let db = Connection::open(&path).unwrap();
             for (task, attempt, kind, attempt_status, diagnosis, parked_wait, counters) in [
-                (&parked, &parked_attempt, "start", "starting", detail, true, parked_counters),
-                (&stopping, &stopping_attempt, "stop", "stopping", "Runtime is still draining", false, json!({})),
+                (
+                    &parked,
+                    &parked_attempt,
+                    "start",
+                    "starting",
+                    detail,
+                    true,
+                    parked_counters,
+                ),
+                (
+                    &stopping,
+                    &stopping_attempt,
+                    "stop",
+                    "stopping",
+                    "Runtime is still draining",
+                    false,
+                    json!({}),
+                ),
             ] {
-                let op = if task == &stopping { stop_op.clone() } else { id() };
+                let op = if task == &stopping {
+                    stop_op.clone()
+                } else {
+                    id()
+                };
                 db.execute(
                     "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
                          project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
@@ -450,11 +548,13 @@ mod store_regression_tests {
                      VALUES (?1,1,1,'claimed','fixture','[]','report','direct',0,'[]',
                          ?2,?1,1,0,0,?3,?4,?4,?5)",
                     params![task, project, counters.to_string(), at, attempt],
-                ).unwrap();
+                )
+                .unwrap();
                 db.execute(
                     "INSERT INTO export_pending(task_id,rev,definition) VALUES (?1,1,'{}')",
                     [task],
-                ).unwrap();
+                )
+                .unwrap();
                 db.execute(
                     "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
                          budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
@@ -493,18 +593,40 @@ mod store_regression_tests {
                 .unwrap();
             }
         }
-        let result = store.owner_projection_from_snapshot(at, &Default::default(), Some(OwnerInboxPage {
-            after: None,
-            aged_only: false,
-            limit: 20,
-        })).unwrap();
-        let custody = result.items.iter().find(|item| item.subject == custody).unwrap();
+        let result = store
+            .owner_projection_from_snapshot(
+                at,
+                &Default::default(),
+                Some(OwnerInboxPage {
+                    after: None,
+                    aged_only: false,
+                    limit: 20,
+                }),
+            )
+            .unwrap();
+        let custody = result
+            .items
+            .iter()
+            .find(|item| item.subject == custody)
+            .unwrap();
         let custody_wait = custody.wait.as_ref().unwrap();
         assert_eq!(custody_wait.next_at_ms, None);
         assert_eq!(custody_wait.next_step, detail);
-        assert!(!result.items.iter().any(|item| item.subject == format!("task:{parked}")));
-        let live_stop = result.items.iter().find(|item| item.subject == format!("task:{stopping}")).unwrap();
-        assert_eq!(live_stop.detail.as_deref(), Some("Runtime is still draining"));
+        assert!(
+            !result
+                .items
+                .iter()
+                .any(|item| item.subject == format!("task:{parked}"))
+        );
+        let live_stop = result
+            .items
+            .iter()
+            .find(|item| item.subject == format!("task:{stopping}"))
+            .unwrap();
+        assert_eq!(
+            live_stop.detail.as_deref(),
+            Some("Runtime is still draining")
+        );
         assert_eq!(live_stop.wait.as_ref().unwrap().next_at_ms, Some(due));
         // Run the production deadline projection with both the old full
         // inputs and the exact inputs a keyed refresh now builds.
@@ -514,16 +636,43 @@ mod store_regression_tests {
                     (0..size).map(|n| (format!("other-{n}"), true)).collect();
                 all_active.insert(stopping.clone(), active);
                 let one_active = [(stopping.clone(), active)].into_iter().collect();
-                for (kind, expected) in [("result", if active { Vec::new() } else { vec![(Some(stopping.clone()), due)] }), ("runtime", Vec::new())] {
+                for (kind, expected) in [
+                    (
+                        "result",
+                        if active {
+                            Vec::new()
+                        } else {
+                            vec![(Some(stopping.clone()), due)]
+                        },
+                    ),
+                    ("runtime", Vec::new()),
+                ] {
                     let mut all_skipped: Vec<_> = (0..size)
-                        .map(|n| (format!("other-{n}"), "runtime", stop_op.clone())).collect();
+                        .map(|n| (format!("other-{n}"), "runtime", stop_op.clone()))
+                        .collect();
                     let one_skipped = [(stopping.clone(), kind, stop_op.clone())];
                     all_skipped.extend(one_skipped.iter().cloned());
-                    let query = |in_flight, suppressed: &[_]| store.task_controller_deadlines(
-                        at, in_flight, Some(&stopping), suppressed, ""
-                    ).unwrap();
-                    assert_eq!(query(&all_active, &all_skipped), expected, "full: size={size} active={active} kind={kind}");
-                    assert_eq!(query(&one_active, &one_skipped), expected, "keyed: size={size} active={active} kind={kind}");
+                    let query = |in_flight, suppressed: &[_]| {
+                        store
+                            .task_controller_deadlines(
+                                at,
+                                in_flight,
+                                Some(&stopping),
+                                suppressed,
+                                "",
+                            )
+                            .unwrap()
+                    };
+                    assert_eq!(
+                        query(&all_active, &all_skipped),
+                        expected,
+                        "full: size={size} active={active} kind={kind}"
+                    );
+                    assert_eq!(
+                        query(&one_active, &one_skipped),
+                        expected,
+                        "keyed: size={size} active={active} kind={kind}"
+                    );
                 }
             }
         }
@@ -901,8 +1050,8 @@ mod store_regression_tests {
     #[cfg(test)]
     #[test]
     fn owner_inbox_projects_only_live_task_stall_envelopes() {
-        use eliot_core::{api::OwnerInboxKind, limits::NATIVE_PROGRESS_STALLED_REASON};
         use crate::{OwnerInboxPage, ProjectRegistrationInput, Store};
+        use eliot_core::{api::OwnerInboxKind, limits::NATIVE_PROGRESS_STALLED_REASON};
         use rusqlite::{Connection, params};
         use serde_json::json;
 
@@ -915,14 +1064,20 @@ mod store_regression_tests {
         let mut store = Store::open(&path).unwrap();
         let project = "fixture-project";
         let checkout = root.to_string_lossy().into_owned();
-        store.upsert_project_registration("owner", &ProjectRegistrationInput {
-            id: project.into(),
-            checkout: checkout.clone(),
-            repo_common_dir: checkout,
-            git: None,
-            profiles: vec![],
-            actions: vec![],
-        }, at).unwrap();
+        store
+            .upsert_project_registration(
+                "owner",
+                &ProjectRegistrationInput {
+                    id: project.into(),
+                    checkout: checkout.clone(),
+                    repo_common_dir: checkout,
+                    git: None,
+                    profiles: vec![],
+                    actions: vec![],
+                },
+                at,
+            )
+            .unwrap();
 
         let task = id();
         let attempt = id();
@@ -939,32 +1094,39 @@ mod store_regression_tests {
              VALUES (?1,2,1,'running','fixture','[]','report','direct',0,'[]',
                  ?2,?1,1,0,0,'{}',?3,?3,?4)",
             params![task, project, at, attempt],
-        ).unwrap();
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO export_pending(task_id,rev,parent_rev,definition)
              VALUES (?1,1,NULL,'{}'),(?1,2,1,'{}')",
             [&task],
-        ).unwrap();
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
                  budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
              VALUES (?1,1,?2,2,'executor',1,'running','spent','observed',?3,'{}',?3,?3)",
             params![task, attempt, at],
-        ).unwrap();
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,
                  state,scope_json,created_at,updated_at,source_state)
              VALUES (?1,?2,2,1,?3,'start','applied','{}',?4,?4,'open')",
             params![runtime, task, attempt, at],
-        ).unwrap();
+        )
+        .unwrap();
         for (check_run, rev) in [(&check, 2), (&stale, 1)] {
             db.execute(
                 "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,
                      attempt_n,status,command,started_at)
                  VALUES (?1,?2,?3,1,?4,'fixture','probe',1,'running','{}',?5)",
                 params![check_run, task, rev, attempt, at],
-            ).unwrap();
-            store.record_task_check_stall(check_run, "probe", 60_000, 0, 0, 0, 0, at).unwrap();
+            )
+            .unwrap();
+            store
+                .record_task_check_stall(check_run, "probe", 60_000, 0, 0, 0, 0, at)
+                .unwrap();
         }
         // Seed a retained turn Envelope; the check Envelopes above use the real writer.
         let evidence = json!({"reason":NATIVE_PROGRESS_STALLED_REASON,
@@ -973,21 +1135,50 @@ mod store_regression_tests {
             "INSERT INTO messages(delivery_id,sender,recipient,recipient_generation,
                  thread,mode,text,content_digest,admitted_at,wake)
              VALUES (?1,'swarm',0,0,?2,'queue',?3,zeroblob(32),?4,0)",
-            params![format!("{}/owner", id()), turn_subject, evidence.to_string(), at],
-        ).unwrap();
+            params![
+                format!("{}/owner", id()),
+                turn_subject,
+                evidence.to_string(),
+                at
+            ],
+        )
+        .unwrap();
 
-        let read = |store: &Store| store.owner_projection_from_snapshot(at, &Default::default(),
-            Some(OwnerInboxPage { after: None, aged_only: false, limit: 20 })).unwrap();
+        let read = |store: &Store| {
+            store
+                .owner_projection_from_snapshot(
+                    at,
+                    &Default::default(),
+                    Some(OwnerInboxPage {
+                        after: None,
+                        aged_only: false,
+                        limit: 20,
+                    }),
+                )
+                .unwrap()
+        };
         let projection = read(&store);
         assert_eq!(projection.tasks_without_progress, 1);
-        assert_eq!(store.owner_projection_from_snapshot(at, &Default::default(), None)
-            .unwrap().tasks_without_progress, 1);
+        assert_eq!(
+            store
+                .owner_projection_from_snapshot(at, &Default::default(), None)
+                .unwrap()
+                .tasks_without_progress,
+            1
+        );
         let items = projection.items;
-        let mut stalls: Vec<_> = items.iter()
-            .filter(|item| item.reason == NATIVE_PROGRESS_STALLED_REASON).collect();
+        let mut stalls: Vec<_> = items
+            .iter()
+            .filter(|item| item.reason == NATIVE_PROGRESS_STALLED_REASON)
+            .collect();
         stalls.sort_by(|left, right| left.subject.cmp(&right.subject));
-        assert_eq!(stalls.iter().map(|item| item.subject.as_str()).collect::<Vec<_>>(),
-            vec![check_subject.as_str(), turn_subject.as_str()]);
+        assert_eq!(
+            stalls
+                .iter()
+                .map(|item| item.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec![check_subject.as_str(), turn_subject.as_str()]
+        );
         for item in stalls {
             assert_eq!(item.kind, OwnerInboxKind::TaskWait);
             assert!(!item.blocks_work);
@@ -996,11 +1187,19 @@ mod store_regression_tests {
             assert_eq!(item.choices[0].args["task_id"], json!(task));
         }
         store.clear_task_check_stall(&check, at + 1).unwrap();
-        db.execute("UPDATE task_runtime_intents SET source_state='closed' WHERE op_id=?1",
-            [&runtime]).unwrap();
+        db.execute(
+            "UPDATE task_runtime_intents SET source_state='closed' WHERE op_id=?1",
+            [&runtime],
+        )
+        .unwrap();
         let projection = read(&store);
         assert_eq!(projection.tasks_without_progress, 0);
-        assert!(!projection.items.iter().any(|item| item.reason == NATIVE_PROGRESS_STALLED_REASON));
+        assert!(
+            !projection
+                .items
+                .iter()
+                .any(|item| item.reason == NATIVE_PROGRESS_STALLED_REASON)
+        );
         drop(db);
         drop(store);
         temp.close().unwrap();
@@ -1018,18 +1217,25 @@ mod store_regression_tests {
         let path = root.join("eliot.db");
         let mut store = Store::open(&path).unwrap();
         let checkout = root.to_string_lossy().into_owned();
-        store.upsert_project_registration("owner", &ProjectRegistrationInput {
-            id: "fixture-project".into(),
-            checkout: checkout.clone(),
-            repo_common_dir: checkout,
-            git: None,
-            profiles: vec![],
-            actions: vec![],
-        }, 10).unwrap();
+        store
+            .upsert_project_registration(
+                "owner",
+                &ProjectRegistrationInput {
+                    id: "fixture-project".into(),
+                    checkout: checkout.clone(),
+                    repo_common_dir: checkout,
+                    git: None,
+                    profiles: vec![],
+                    actions: vec![],
+                },
+                10,
+            )
+            .unwrap();
         drop(store);
         let db = Connection::open(&path).unwrap();
         // Recreate schema 226 on this isolated copy, undoing the additive migrations.
-        db.execute_batch("BEGIN;
+        db.execute_batch(
+            "BEGIN;
             DROP TABLE project_owner_policy;
             DROP INDEX task_instance_drained;
             ALTER TABLE task_runtime_intents DROP COLUMN instance_drained;
@@ -1039,22 +1245,39 @@ mod store_regression_tests {
             DROP INDEX artifacts_git_publication_registration;
             ALTER TABLE task_detector_steers DROP COLUMN applied_turn_id;
             DROP INDEX task_runtime_intents_first_start;
-            DELETE FROM schema_migrations WHERE version > 226; COMMIT;").unwrap();
-        let before: i64 = db.query_row("SELECT max(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+            DELETE FROM schema_migrations WHERE version > 226; COMMIT;",
+        )
+        .unwrap();
+        let before: i64 = db
+            .query_row("SELECT max(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(before, 226);
         let task = ulid::Ulid::generate().to_string();
         let attempt = ulid::Ulid::generate().to_string();
-        db.execute("INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
+        db.execute(
+            "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,
             project_id,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
             counters,created_at,updated_at,current_attempt_id)
             VALUES (?1,2,1,'done','fixture','[]','change','direct',0,'[]',
-                'fixture-project',?1,1,0,0,'{}',10,10,?2)", params![task, attempt]).unwrap();
-        db.execute("INSERT INTO export_pending(task_id,rev,parent_rev,definition)
-            VALUES (?1,1,NULL,'{}'),(?1,2,1,'{}')", [&task]).unwrap();
-        db.execute("INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
+                'fixture-project',?1,1,0,0,'{}',10,10,?2)",
+            params![task, attempt],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO export_pending(task_id,rev,parent_rev,definition)
+            VALUES (?1,1,NULL,'{}'),(?1,2,1,'{}')",
+            [&task],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,
             budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
             VALUES (?1,1,?2,2,'executor',1,'stopped','spent','observed',10,'{}',10,10)",
-            params![task, attempt]).unwrap();
+            params![task, attempt],
+        )
+        .unwrap();
         for (op, rev, at, kind) in [
             ("a-later-rev", 2, 10, "start"),
             ("z-later-id", 1, 10, "start"),
@@ -1062,15 +1285,21 @@ mod store_regression_tests {
             ("a-later-time", 1, 11, "start"),
             ("a-earlier-stop", 1, 9, "stop"),
         ] {
-            db.execute("INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,
+            db.execute(
+                "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,
                 state,scope_json,created_at,updated_at)
                 VALUES (?1,?2,?3,1,?4,?5,'applied','{}',?6,?6)",
-                params![op, task, rev, attempt, kind, at]).unwrap();
+                params![op, task, rev, attempt, kind, at],
+            )
+            .unwrap();
         }
         let lookup = "SELECT op_id FROM task_runtime_intents WHERE task_id=?1 AND gen=1
             AND attempt_id=?2 AND kind='start' ORDER BY created_at,rev,op_id LIMIT 1";
         let first = |db: &Connection| {
-            db.query_row(lookup, params![task, attempt], |row| row.get::<_, String>(0)).unwrap()
+            db.query_row(lookup, params![task, attempt], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
         };
         assert_eq!(first(&db), "b-first");
         drop(db);
@@ -1078,25 +1307,39 @@ mod store_regression_tests {
 
         let db = Connection::open(&path).unwrap();
         assert_eq!(first(&db), "b-first");
-        let version: i64 = db.query_row("SELECT max(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+        let version: i64 = db
+            .query_row("SELECT max(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(version, Store::SCHEMA_VERSION);
         {
             let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {lookup}")).unwrap();
-            let plan = stmt.query_map(params![task, attempt], |r| r.get::<_, String>(3)).unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>().unwrap();
-            assert!(plan.iter().any(|line| line.contains("task_runtime_intents_first_start")), "{plan:?}");
-            assert!(!plan.iter().any(|line| line.contains("USE TEMP B-TREE")), "{plan:?}");
+            let plan = stmt
+                .query_map(params![task, attempt], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("task_runtime_intents_first_start")),
+                "{plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|line| line.contains("USE TEMP B-TREE")),
+                "{plan:?}"
+            );
         }
         drop(db);
         temp.close().unwrap();
     }
 
-
     #[cfg(test)]
     #[test]
     fn unchanged_process_health_does_not_begin_a_write_transaction() {
         register_test_harness_metadata();
-        let path = std::env::temp_dir().join(format!("swarm-os-health-{}.db", ulid::Ulid::generate()));
+        let path =
+            std::env::temp_dir().join(format!("swarm-os-health-{}.db", ulid::Ulid::generate()));
         let mut store = crate::Store::open(&path).unwrap();
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute(
@@ -1180,7 +1423,9 @@ mod store_regression_tests {
                     args,state,created_at,updated_at,config_revision)
                  VALUES (?1,'owner','context.inject','fixture',1,1,?2,'inject',?3,?4,10,10,0)",
                 rusqlite::params![
-                    id, turn, serde_json::json!({"point": point, "expires_at_ms": deadline}).to_string(),
+                    id,
+                    turn,
+                    serde_json::json!({"point": point, "expires_at_ms": deadline}).to_string(),
                     state
                 ],
             )
@@ -1202,7 +1447,6 @@ mod store_regression_tests {
         drop(writer);
         std::fs::remove_file(path).unwrap();
     }
-
 
     #[cfg(test)]
     #[test]
@@ -1240,7 +1484,12 @@ mod store_regression_tests {
             .unwrap();
         assert_eq!(holds, (future.to_owned(), 101));
         assert!(!reader.has_expired_provider_holds(100).unwrap());
-        assert!(writer.release_expired_provider_holds(100, 64).unwrap().is_empty());
+        assert!(
+            writer
+                .release_expired_provider_holds(100, 64)
+                .unwrap()
+                .is_empty()
+        );
         assert!(reader.has_expired_provider_holds(101).unwrap());
         // A permanent Hold is not eligible for retirement or a standalone
         // trial. Its first missing notice still needs the ordinary writer.

@@ -476,7 +476,14 @@ pub(super) fn record_analyst_exit_tx(
     {
         return Ok(None);
     }
-    if let Some(stop) = detector::repeated_analyst_omission_on(tx, &state.task_id, state.rev, state.r#gen, &analyst.id, &packet)? {
+    if let Some(stop) = detector::repeated_analyst_omission_on(
+        tx,
+        &state.task_id,
+        state.rev,
+        state.r#gen,
+        &analyst.id,
+        &packet,
+    )? {
         let mut reason = intents::task_intent_reason_on(tx, &stop)?;
         reason.analysis_packet_digest = Some(packet.clone());
         reason.analysis_repair_pending = Some(true);
@@ -484,7 +491,10 @@ pub(super) fn record_analyst_exit_tx(
         super::super::tasks::write_task_infra_retry_tx(tx, &state.task_id, None)?;
         super::super::tasks::sync_task_wait_tx(tx, &state.task_id, Some("analysis"), now)?;
         return Ok(Some(insert_task_event(
-            tx, now, "task.analyst_repair_required", &state.task_id,
+            tx,
+            now,
+            "task.analyst_repair_required",
+            &state.task_id,
             json!({"task_id":state.task_id,"attempt_id":analyst.id,"packet_digest":packet,"stop_id":stop}),
         )?));
     }
@@ -1471,7 +1481,9 @@ fn enter_task_analysis_packet_tx(
             state.held_reason.clone()
         } else {
             let event = if previous_manager_stop.is_some() {
-                TaskExecutionEvent::ManagerOmissionRepeated { scope: scope.clone() }
+                TaskExecutionEvent::ManagerOmissionRepeated {
+                    scope: scope.clone(),
+                }
             } else {
                 TaskExecutionEvent::EnterAnalysis {
                     scope: scope.clone(),

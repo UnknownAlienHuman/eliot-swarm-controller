@@ -1323,7 +1323,14 @@ pub(super) fn settle_observed_report_tx(
                  WHERE o.attempt_id=?1 AND o.rev=?2
                    AND (s.op_id=(?3 || o.source_seq) OR o.source_seq=?4)
                  ORDER BY o.source_seq DESC LIMIT 1",
-                params![scope.attempt_id, scope.rev, prefix, source_seq, turn_id, observed_runtime],
+                params![
+                    scope.attempt_id,
+                    scope.rev,
+                    prefix,
+                    source_seq,
+                    turn_id,
+                    observed_runtime
+                ],
                 |row| row.get(0),
             )
             .optional());
@@ -1703,9 +1710,17 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     ).unwrap(), 0);
     std::mem::swap(&mut steer.scope, &mut wrong);
     // The native completion (102) may be committed before the receipt.
-    assert_eq!(settle_detector_steer_receipt_tx(
-        &tx, &steer, TaskDispatchState::Applied, Some("follow-up"), 3,
-    ).unwrap(), 1);
+    assert_eq!(
+        settle_detector_steer_receipt_tx(
+            &tx,
+            &steer,
+            TaskDispatchState::Applied,
+            Some("follow-up"),
+            3,
+        )
+        .unwrap(),
+        1
+    );
     assert_eq!(settle_detector_steer_receipt_tx(
         &tx, &steer, TaskDispatchState::Applied, Some("wrong"), 4,
     ).unwrap(), 0);
@@ -1733,19 +1748,29 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
                 ('missing-report-stop-102','01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,'manager','stop','missing_report',
                  'confirmed_absent','closed','{}',1,1);"
     ).unwrap();
-    let stop = CommandScope { op_id: "missing-report-stop-102".into(), ..steer.scope.clone() };
+    let stop = CommandScope {
+        op_id: "missing-report-stop-102".into(),
+        ..steer.scope.clone()
+    };
     assert_eq!(previous_manager_omission_on(&tx, &stop).unwrap(), None);
     tx.execute(
         "UPDATE task_detector_steers SET applied_turn_id='expected' WHERE op_id='manager-report-99'",
         [],
     ).unwrap();
-    assert_eq!(previous_manager_omission_on(&tx, &stop).unwrap(), Some("missing-report-stop-100".into()));
-    let stale = CommandScope { rev: 2, ..stop.clone() };
+    assert_eq!(
+        previous_manager_omission_on(&tx, &stop).unwrap(),
+        Some("missing-report-stop-100".into())
+    );
+    let stale = CommandScope {
+        rev: 2,
+        ..stop.clone()
+    };
     assert_eq!(previous_manager_omission_on(&tx, &stale).unwrap(), None);
     tx.execute(
         "UPDATE tasks SET counters=?1 WHERE id='01ARZ3NDEKTSV4RRFFQ69G5FAV'",
         [crate::tasks::initial_task_counters().unwrap()],
-    ).unwrap();
+    )
+    .unwrap();
     let binding = serde_json::json!({
         "route_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","routes_rev":1,"harness":core::api::SUPPORTED_HARNESSES[0],"verified_version":"1",
         "model":"01ARZ3NDEKTSV4RRFFQ69G5FAV","account_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","process_profile_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -1754,19 +1779,38 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     tx.execute(
         "UPDATE task_attempts SET route_binding_json=?1 WHERE task_id='01ARZ3NDEKTSV4RRFFQ69G5FAV'",
         [binding.to_string()],
-    ).unwrap();
+    )
+    .unwrap();
     let proof = insert_task_event(
-        &tx, 6, "task.stop_confirmed", &stop.task,
-        serde_json::to_value(TaskExecutionFact::StopConfirmed { scope: stop.clone() }).unwrap(),
-    ).unwrap();
+        &tx,
+        6,
+        "task.stop_confirmed",
+        &stop.task,
+        serde_json::to_value(TaskExecutionFact::StopConfirmed {
+            scope: stop.clone(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
     let previous = previous_manager_omission_on(&tx, &stop).unwrap().unwrap();
-    let events = super::analysis::enter_manager_omission_analysis_tx(
-        &tx, &stop, &proof, &previous, 6,
-    ).unwrap();
-    assert_eq!(events.iter().filter(|event| event.kind == "task.analysis_requested").count(), 1);
+    let events =
+        super::analysis::enter_manager_omission_analysis_tx(&tx, &stop, &proof, &previous, 6)
+            .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == "task.analysis_requested")
+            .count(),
+        1
+    );
     assert_eq!(previous_manager_omission_on(&tx, &stop).unwrap(), None);
     tx.commit().unwrap();
-    assert!(store.ready_task_manager(&stop.task, None).unwrap().is_none());
+    assert!(
+        store
+            .ready_task_manager(&stop.task, None)
+            .unwrap()
+            .is_none()
+    );
     let subject = store.task_analysis_subject(&stop.task).unwrap().unwrap();
     assert!(store.task_analysis_admission(&subject).unwrap().is_none());
     let wait = crate::tasks::task_owner_wait_on(&store.connection, &stop.task, "analysis").unwrap();
@@ -1774,29 +1818,41 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     assert_eq!(wait.next_at_ms, None);
 
     let root_path = root.to_string_lossy();
-    store.connection.execute(
-        "INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
+    store
+        .connection
+        .execute(
+            "INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
           requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
          VALUES ('task:manager',1,'01ARZ3NDEKTSV4RRFFQ69G5FAV',?1,?1,'01ARZ3NDEKTSV4RRFFQ69G5FAV',
             '0123456789012345678901234567890123456789',?1,'[]','ready',7)",
-        [root_path.as_ref()],
-    ).unwrap();
+            [root_path.as_ref()],
+        )
+        .unwrap();
     store.connection.execute(
         "UPDATE task_attempt_custody SET workspace_id='task:manager' WHERE attempt_id='manager'", [],
     ).unwrap();
     let admission = store.task_analysis_admission(&subject).unwrap().unwrap();
     assert_eq!(admission.source_role, AttemptRole::Manager);
     assert_eq!(admission.source_scope.attempt_id, stop.attempt_id);
-    assert!(store.ready_task_manager(&stop.task, None).unwrap().is_none());
+    assert!(
+        store
+            .ready_task_manager(&stop.task, None)
+            .unwrap()
+            .is_none()
+    );
     drop(store);
 
     let mut store = Store::open(&path).unwrap();
-    let bindings: (Option<String>, Option<String>) = store.connection.query_row(
-        "SELECT
+    let bindings: (Option<String>, Option<String>) = store
+        .connection
+        .query_row(
+            "SELECT
            (SELECT applied_turn_id FROM task_detector_steers WHERE op_id='manager-report-101'),
            (SELECT applied_turn_id FROM task_detector_steers WHERE op_id='legacy')",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).unwrap();
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
     assert_eq!(bindings, (Some("follow-up".into()), None));
     // The original analysis packet stays immutable across two failed Analysts
     // and the Owner's acknowledgement of the exact closed Stop.
@@ -1845,21 +1901,45 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
          UPDATE task_analysis_subjects SET analyst_attempt_id='analyst-b' WHERE task_id='01ARZ3NDEKTSV4RRFFQ69G5FAV';
          UPDATE task_runtime_intents SET reason='{}' WHERE op_id='analyst-a';"
     ).unwrap();
-    assert_eq!(repeated_analyst_omission_on(
-        &store.connection, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 1, 1, "analyst-b", &subject.packet_digest,
-    ).unwrap(), None);
-    store.connection.execute(
-        "UPDATE task_runtime_intents SET reason=?1 WHERE op_id='analyst-a'",
-        [serde_json::json!({"analysis_packet_digest":subject.packet_digest}).to_string()],
-    ).unwrap();
+    assert_eq!(
+        repeated_analyst_omission_on(
+            &store.connection,
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            1,
+            1,
+            "analyst-b",
+            &subject.packet_digest,
+        )
+        .unwrap(),
+        None
+    );
+    store
+        .connection
+        .execute(
+            "UPDATE task_runtime_intents SET reason=?1 WHERE op_id='analyst-a'",
+            [serde_json::json!({"analysis_packet_digest":subject.packet_digest}).to_string()],
+        )
+        .unwrap();
     let tx = store.connection.transaction().unwrap();
     let state = load_task_execution_state_on(&tx, "01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap();
-    let event = super::analysis::record_analyst_exit_tx(&tx, &state, 11).unwrap().unwrap();
+    let event = super::analysis::record_analyst_exit_tx(&tx, &state, 11)
+        .unwrap()
+        .unwrap();
     assert_eq!(event.kind, "task.analyst_repair_required");
     tx.commit().unwrap();
-    assert!(store.task_analysis_subject("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap().is_none());
+    assert!(
+        store
+            .task_analysis_subject("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+            .unwrap()
+            .is_none()
+    );
     assert!(store.task_analysis_admission(&subject).unwrap().is_none());
-    let wait = crate::tasks::task_owner_wait_on(&store.connection, "01ARZ3NDEKTSV4RRFFQ69G5FAV", "analysis").unwrap();
+    let wait = crate::tasks::task_owner_wait_on(
+        &store.connection,
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "analysis",
+    )
+    .unwrap();
     assert_eq!(wait.next_at_ms, None);
     assert!(wait.owner_action.is_some());
     for (current, analyst, http) in [
@@ -1891,24 +1971,37 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
         }
     }
     let repair = core::api::TaskInfraFixedRequest {
-        id: ulid::Ulid::from_parts(12, 1).to_string(), task_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(), expected_rev: 1,
+        id: ulid::Ulid::from_parts(12, 1).to_string(),
+        task_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+        expected_rev: 1,
     };
     let secrets = core::SecretPolicy::default();
     let stale_repair = core::api::TaskInfraFixedRequest {
-        id: ulid::Ulid::from_parts(12, 2).to_string(), expected_rev: 2, ..repair.clone()
+        id: ulid::Ulid::from_parts(12, 2).to_string(),
+        expected_rev: 2,
+        ..repair.clone()
     };
     assert_eq!(
-        store.mark_task_infra_fixed("owner", &stale_repair, &secrets, 12).unwrap_err().code,
+        store
+            .mark_task_infra_fixed("owner", &stale_repair, &secrets, 12)
+            .unwrap_err()
+            .code,
         ErrorCode::StaleRevision,
     );
     assert_eq!(
-        store.mark_task_infra_fixed("analyst", &repair, &secrets, 12).unwrap_err().code,
+        store
+            .mark_task_infra_fixed("analyst", &repair, &secrets, 12)
+            .unwrap_err()
+            .code,
         ErrorCode::NotAllowed,
     );
     assert!(store.task_analysis_admission(&subject).unwrap().is_none());
-    let (busy, _, _): (i64, i64, i64) = store.connection.query_row(
-        "PRAGMA wal_checkpoint(TRUNCATE)", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    ).unwrap();
+    let (busy, _, _): (i64, i64, i64) = store
+        .connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap();
     assert_eq!(busy, 0);
     drop(store);
     let copy = |name: &str| {
@@ -1923,11 +2016,26 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
     let legacy_path = copy("legacy-source");
     let legacy_replay_path = copy("legacy-replay");
     let mut store = Store::open(&path).unwrap();
-    let applied = store.mark_task_infra_fixed("owner", &repair, &secrets, 13).unwrap();
-    assert!(applied.events.iter().any(|event| event.kind == "task.infra_fixed"));
-    assert!(applied.events.iter().any(|event| event.kind == "task.analyst_repair_acknowledged"
-        && event.data["stop_id"] == "missing-report-stop-204"));
-    let seq = store.pending_task_control(Some(&repair.id)).unwrap().unwrap();
+    let applied = store
+        .mark_task_infra_fixed("owner", &repair, &secrets, 13)
+        .unwrap();
+    assert!(
+        applied
+            .events
+            .iter()
+            .any(|event| event.kind == "task.infra_fixed")
+    );
+    assert!(
+        applied
+            .events
+            .iter()
+            .any(|event| event.kind == "task.analyst_repair_acknowledged"
+                && event.data["stop_id"] == "missing-report-stop-204")
+    );
+    let seq = store
+        .pending_task_control(Some(&repair.id))
+        .unwrap()
+        .unwrap();
     let (_, _, raw) = store.next_task_control(seq - 1).unwrap().unwrap();
     let mut exact = Store::open(&exact_path).unwrap();
     exact.replay_task_control(&raw, &secrets).unwrap();
@@ -1943,7 +2051,12 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
            WHERE op_id='missing-report-stop-202';"
     ).unwrap();
     assert!(mismatch.replay_task_control(&raw, &secrets).is_err());
-    assert!(mismatch.task_analysis_admission(&subject).unwrap().is_none());
+    assert!(
+        mismatch
+            .task_analysis_admission(&subject)
+            .unwrap()
+            .is_none()
+    );
     drop(mismatch);
 
     let legacy_store = |path: &std::path::Path| {
@@ -1956,24 +2069,58 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
         store
     };
     let mut legacy = legacy_store(&legacy_path);
-    let accepted = legacy.mark_task_infra_fixed("owner", &repair, &secrets, 13).unwrap();
-    assert!(!accepted.events.iter().any(|event| event.kind == "task.analyst_repair_acknowledged"));
-    let seq = legacy.pending_task_control(Some(&repair.id)).unwrap().unwrap();
+    let accepted = legacy
+        .mark_task_infra_fixed("owner", &repair, &secrets, 13)
+        .unwrap();
+    assert!(
+        !accepted
+            .events
+            .iter()
+            .any(|event| event.kind == "task.analyst_repair_acknowledged")
+    );
+    let seq = legacy
+        .pending_task_control(Some(&repair.id))
+        .unwrap()
+        .unwrap();
     let (_, _, old_raw) = legacy.next_task_control(seq - 1).unwrap().unwrap();
     drop(legacy);
     let mut restored_legacy = legacy_store(&legacy_replay_path);
-    restored_legacy.replay_task_control(&old_raw, &secrets).unwrap();
-    assert!(restored_legacy.task_analysis_admission(&subject).unwrap().is_some());
+    restored_legacy
+        .replay_task_control(&old_raw, &secrets)
+        .unwrap();
+    assert!(
+        restored_legacy
+            .task_analysis_admission(&subject)
+            .unwrap()
+            .is_some()
+    );
     drop(restored_legacy);
 
-    let replay = store.mark_task_infra_fixed("owner", &repair, &secrets, 14).unwrap();
+    let replay = store
+        .mark_task_infra_fixed("owner", &repair, &secrets, 14)
+        .unwrap();
     assert_eq!(replay.value, applied.value);
     assert!(replay.events.is_empty());
-    assert_eq!(store.task_analysis_subject("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap().unwrap(), subject);
+    assert_eq!(
+        store
+            .task_analysis_subject("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+            .unwrap()
+            .unwrap(),
+        subject
+    );
     assert!(store.task_analysis_admission(&subject).unwrap().is_some());
-    assert_eq!(repeated_analyst_omission_on(
-        &store.connection, "01ARZ3NDEKTSV4RRFFQ69G5FAV", 1, 1, "analyst-b", &subject.packet_digest,
-    ).unwrap(), None);
+    assert_eq!(
+        repeated_analyst_omission_on(
+            &store.connection,
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            1,
+            1,
+            "analyst-b",
+            &subject.packet_digest,
+        )
+        .unwrap(),
+        None
+    );
     drop(store);
     temp.close().unwrap();
 }

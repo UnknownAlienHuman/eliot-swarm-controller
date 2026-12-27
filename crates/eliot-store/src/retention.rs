@@ -254,15 +254,20 @@ impl Store {
                 acknowledged,
                 orphan_wakes,
             }),
-            Some(cutoffs
-                .processes
-                .map_or(ProcessesDisabled, |cutoff| Processes { cutoff })),
+            Some(
+                cutoffs
+                    .processes
+                    .map_or(ProcessesDisabled, |cutoff| Processes { cutoff }),
+            ),
         ];
-        Ok((floor, batches
-            .into_iter()
-            .flatten()
-            .map(|op| RetentionBatch(op, limit))
-            .collect()))
+        Ok((
+            floor,
+            batches
+                .into_iter()
+                .flatten()
+                .map(|op| RetentionBatch(op, limit))
+                .collect(),
+        ))
     }
 
     /// Read only the active family's candidates. No writer is needed when its
@@ -1611,7 +1616,6 @@ pub(super) fn write_candidates(plans: &str, recheck: bool) -> String {
     )
 }
 
-
 #[cfg(test)]
 #[test]
 fn released_event_below_snapshot_floor_still_prepares_writer_work() {
@@ -1620,19 +1624,31 @@ fn released_event_below_snapshot_floor_still_prepares_writer_work() {
     let root = temp.path();
     let path = root.join("eliot.db");
     let mut writer = Store::open(&path).unwrap();
-    let event = writer.commit_observe_event(
-        None, None, "agent.restart_resume_blocked", serde_json::json!({}), 10,
-    ).unwrap();
+    let event = writer
+        .commit_observe_event(
+            None,
+            None,
+            "agent.restart_resume_blocked",
+            serde_json::json!({}),
+            10,
+        )
+        .unwrap();
     // Seed a released control event below the existing floor, as can happen
     // after a prior command pin is dropped.
-    writer.connection.execute(
-        "UPDATE events SET kind='command.interrupt_acknowledged',source='daemon' WHERE seq=?1",
-        [event.seq],
-    ).unwrap();
-    writer.connection.execute(
-        "UPDATE rule_history_coverage SET pruned_through=?1 WHERE singleton=1",
-        [event.seq],
-    ).unwrap();
+    writer
+        .connection
+        .execute(
+            "UPDATE events SET kind='command.interrupt_acknowledged',source='daemon' WHERE seq=?1",
+            [event.seq],
+        )
+        .unwrap();
+    writer
+        .connection
+        .execute(
+            "UPDATE rule_history_coverage SET pruned_through=?1 WHERE singleton=1",
+            [event.seq],
+        )
+        .unwrap();
     // At cutoff 4_000 the first fresh row blocks even the older one behind it.
     for ts in [4_001, 4_000] {
         writer
@@ -1646,16 +1662,29 @@ fn released_event_below_snapshot_floor_still_prepares_writer_work() {
             .unwrap();
     }
     let readers = ProjectionReaders::new(path);
-    let (floor, batches) = readers.read(|reader| reader.retention_batches(1, None, None, 5_000, 16)).unwrap();
+    let (floor, batches) = readers
+        .read(|reader| reader.retention_batches(1, None, None, 5_000, 16))
+        .unwrap();
     assert_eq!(floor, event.seq);
-    let event_batch = batches.into_iter().find(|batch| matches!(&batch.0,
-        RetentionOperation::Events { end: None, released, .. } if released != "[]"
-    )).expect("released-only event must reach the writer");
+    let event_batch = batches
+        .into_iter()
+        .find(|batch| {
+            matches!(&batch.0,
+                RetentionOperation::Events { end: None, released, .. } if released != "[]"
+            )
+        })
+        .expect("released-only event must reach the writer");
     let applied = event_batch.apply(&mut writer).unwrap();
     assert_eq!(applied.events_deleted, 1);
     assert_eq!(applied.pruned_through, floor);
-    let (_, batches) = readers.read(|reader| reader.retention_batches(1, None, None, 5_000, 16)).unwrap();
-    assert!(batches.into_iter().all(|batch| !matches!(batch.0, RetentionOperation::Events { .. })));
+    let (_, batches) = readers
+        .read(|reader| reader.retention_batches(1, None, None, 5_000, 16))
+        .unwrap();
+    assert!(
+        batches
+            .into_iter()
+            .all(|batch| !matches!(batch.0, RetentionOperation::Events { .. }))
+    );
     let (_, batches) = readers
         .read(|reader| reader.retention_batches(1, None, None, 5_001, 16))
         .unwrap();

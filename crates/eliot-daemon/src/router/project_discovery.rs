@@ -44,9 +44,13 @@ pub(super) async fn discover_project(
     }
     let (project, rearmed_cleanup) = match matching {
         Some((definition, registered_checkout, registered_common)) => {
-            let (project, rearmed) =
-                upsert_discovered_project(store, definition, &registered_checkout, &registered_common)
-                    .await?;
+            let (project, rearmed) = upsert_discovered_project(
+                store,
+                definition,
+                &registered_checkout,
+                &registered_common,
+            )
+            .await?;
             (Some(project), rearmed)
         }
         None => {

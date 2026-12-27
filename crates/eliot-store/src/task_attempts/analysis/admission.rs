@@ -115,7 +115,9 @@ pub(super) fn analysis_admission_on(
     let executor_family = analysis_author_family_on(conn, &executor)?;
     let workspace = match check_runs::task_scope_workspace_on(conn, &author) {
         Ok(workspace) => workspace,
-        Err(error) if source_role == AttemptRole::Manager && error.code == ErrorCode::Unavailable => {
+        Err(error)
+            if source_role == AttemptRole::Manager && error.code == ErrorCode::Unavailable =>
+        {
             // This is a parked diagnosis, not authorization for another Manager.
             return Ok(None);
         }

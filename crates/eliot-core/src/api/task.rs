@@ -108,7 +108,9 @@ pub struct TaskDefinition {
 fn valid_criterion_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 impl TaskDefinition {
@@ -147,9 +149,7 @@ impl TaskDefinition {
         if self.criteria.is_empty()
             || !self.criteria.iter().all(|criterion| {
                 criterion.split_once(':').is_some_and(|(id, text)| {
-                    valid_criterion_id(id)
-                        && !text.trim().is_empty()
-                        && criteria.insert(id)
+                    valid_criterion_id(id) && !text.trim().is_empty() && criteria.insert(id)
                 })
             })
         {
@@ -1204,10 +1204,16 @@ impl TaskVerdictRequest {
             if self.verdict != TaskVerdictDecision::Reject
                 || !matches!(self.subject, TaskVerdictSubject::CodeCandidate { .. })
             {
-                return Err(Error::invalid_field("finding", "only for a rejected CodeCandidate"));
+                return Err(Error::invalid_field(
+                    "finding",
+                    "only for a rejected CodeCandidate",
+                ));
             }
             if !valid_criterion_id(&finding.criterion_id) {
-                return Err(Error::invalid_field("finding.criterion_id", "valid Task criterion ID"));
+                return Err(Error::invalid_field(
+                    "finding.criterion_id",
+                    "valid Task criterion ID",
+                ));
             }
             for (field, text) in [
                 ("finding.file", &finding.file),

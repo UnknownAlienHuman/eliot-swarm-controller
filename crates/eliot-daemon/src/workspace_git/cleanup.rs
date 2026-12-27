@@ -174,9 +174,7 @@ impl WorkspaceGit {
                 "Task WIP Workspace changed",
             ));
         }
-        state
-            .changed
-            .retain(|path| !is_task_card(path.as_bytes()));
+        state.changed.retain(|path| !is_task_card(path.as_bytes()));
         #[cfg(windows)]
         if !state.changed.is_empty()
             && let Some(caches) = self.verified_tagged_caches(&subject, deadline).await?

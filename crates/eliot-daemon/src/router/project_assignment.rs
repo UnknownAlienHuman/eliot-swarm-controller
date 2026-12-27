@@ -41,9 +41,20 @@ impl Router {
         require_owner(principal)?;
         let request = params.decode()?;
         request.validate()?;
-        let decision = self.inner.store.read(|store| {
-            store.project_owner_decision_at("owner", &request.project, &request.decision_id, request.rev)
-        })?.ok_or_else(|| Error::new(ErrorCode::NotFound, "Owner decision revision was not found"))?;
+        let decision = self
+            .inner
+            .store
+            .read(|store| {
+                store.project_owner_decision_at(
+                    "owner",
+                    &request.project,
+                    &request.decision_id,
+                    request.rev,
+                )
+            })?
+            .ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "Owner decision revision was not found")
+            })?;
         encode_assignment(decision)
     }
 

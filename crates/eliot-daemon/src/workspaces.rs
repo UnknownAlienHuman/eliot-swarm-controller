@@ -3230,8 +3230,11 @@ async fn wait_for_git_write_progress(progress: &mut watch::Receiver<u64>, observ
 }
 
 pub(crate) fn task_cleanup_root_key(root: &Path) -> String {
-    root.join("worktrees").to_str().map(eliot_core::workspace_path_key)
-        .map(std::borrow::Cow::into_owned).unwrap_or_default()
+    root.join("worktrees")
+        .to_str()
+        .map(eliot_core::workspace_path_key)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_default()
 }
 
 fn workspace_git_effect_quiescent(slot: &Slot) -> bool {
