@@ -121,11 +121,23 @@ impl CodexPlugin {
         } else {
             None
         };
-        let empty_environment = json!({});
+        // Stand catalogues must use the same pinned native store as launch.
+        // Ordinary reads need its selectors, not the full route environment.
+        let mut store_environment = json!({});
+        if program.is_none()
+            && snapshot["stand_native_store"] == true
+            && let Some(target) = raw["target_environment"].as_object()
+        {
+            for (name, value) in target {
+                if crate::capabilities::is_route_selector_env_name(name) {
+                    store_environment[name] = value.clone();
+                }
+            }
+        }
         let environment = raw
             .get("target_environment")
             .filter(|_| program.is_some())
-            .unwrap_or(&empty_environment);
+            .unwrap_or(&store_environment);
         let (launch, secrets, metadata_secrets) = self.reader_launch(snapshot, environment)?;
         let entries = crate::discovery::list_models(
             launch,
