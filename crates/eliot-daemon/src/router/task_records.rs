@@ -657,6 +657,11 @@ impl Router {
             let git = crate::workspace_git::WorkspaceGit::new()?;
             let (checkout, repo_common_dir) =
                 git.repository_identity(&registration.checkout).await?;
+            // Pin the base only for an actual --base. A bare --worktree keeps
+            // just the requested branch, so the start fetches the publication
+            // base instead of silently inheriting the checkout HEAD. The freeze
+            // still runs for a bare --worktree to refuse an invalid or used
+            // branch at launch.
             let base_oid = if selection.base.is_some() || has_worktree {
                 let frozen = git
                     .freeze(
@@ -668,7 +673,7 @@ impl Router {
                         false,
                     )
                     .await?;
-                Some(frozen.base_oid)
+                selection.base.is_some().then_some(frozen.base_oid)
             } else {
                 None
             };

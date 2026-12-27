@@ -151,11 +151,12 @@ macro_rules! task_workspace_cleanups {
           AND t.status IN ('claimed','running')
           AND c.gen<successor.gen AND c.workspace_ready=1 AND c.workspace_state='ready'
           AND json_extract(launch.receipt,'$.binding.branch') IS NOT NULL
-          AND json_extract(launch.receipt,'$.binding.base_oid') IS NOT NULL
           AND json_extract(c.workspace_json,'$.requested_branch')=
               json_extract(launch.receipt,'$.binding.branch')
-          AND json_extract(c.workspace_json,'$.base_oid')=
+          AND (json_extract(c.workspace_json,'$.base_oid')=
               json_extract(launch.receipt,'$.binding.base_oid')
+              OR (json_extract(launch.receipt,'$.binding.base_oid') IS NULL
+              AND json_extract(c.workspace_json,'$.base_oid') IS NOT NULL))
           AND (a.status IN ('stopped','parked') OR
                (a.status='lost' AND a.native_work='confirmed_absent'
                 AND json_extract(c.stop_proof_json,'$.kind')='confirmed_absent'))
@@ -244,18 +245,8 @@ pub(crate) fn task_restart_clean_release_eligible_on(
     let Some(binding) = binding else {
         return Ok(false);
     };
-    let (Some(branch), Some(base_oid)) = (binding.branch.as_deref(), binding.base_oid.as_deref())
-    else {
-        // Old bound launches did not always retain their resolved base. They
-        // cannot safely recreate a clean successor from the pinned base.
-        return Ok(false);
-    };
-    if !core::api::is_git_oid(base_oid) {
-        return Ok(false);
-    }
-    if input.requested_branch != branch
-        || input.base_oid != base_oid
-        || !binding.matches_workspace(input, base_oid)
+    if binding.branch.is_none()
+        || !binding.matches_workspace(input, &input.base_oid)
         || prior.project_id != workspace.project_id
     {
         return Ok(false);
@@ -456,14 +447,8 @@ pub(crate) fn task_restart_clean_release_authorization_valid_on(
     let Some(binding) = super::tasks::task_launch_binding_on(conn, &prior_scope.task)? else {
         return Ok(false);
     };
-    let (Some(branch), Some(base_oid)) = (binding.branch.as_deref(), binding.base_oid.as_deref())
-    else {
-        return Ok(false);
-    };
-    if !core::api::is_git_oid(base_oid)
-        || input.requested_branch != branch
-        || input.base_oid != base_oid
-        || !binding.matches_workspace(input, base_oid)
+    if binding.branch.is_none()
+        || !binding.matches_workspace(input, &input.base_oid)
         || prior.project_id != workspace.project_id
     {
         return Ok(false);

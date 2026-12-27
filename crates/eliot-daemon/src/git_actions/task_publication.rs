@@ -403,7 +403,7 @@ pub(crate) async fn fetch_cloud_result_branch(
             return Err(error);
         }
     };
-    let (tip, quiescent) = git.fetch_ref_tip_with_quiescence(&full_ref).await;
+    let (tip, quiescent) = git.fetch_ref_tip_with_quiescence(&full_ref, None).await;
     if quiescent {
         cleanup(root, &id);
     }
@@ -480,6 +480,19 @@ pub(crate) async fn qualify_cloud_policy(
         .map(|_| ())
 }
 
+/// The configured publication base: the Owner-selected GitHub CLI `base_ref`
+/// when the Project configures one, otherwise `main`.
+pub(crate) fn publication_base_ref(registration: &ProjectRegistrationView) -> String {
+    registration
+        .git
+        .as_ref()
+        .and_then(|git| git.publication.as_ref())
+        .and_then(|publication| publication.github_cli.as_ref())
+        .map(|cli| cli.base_ref.clone())
+        .filter(|base| !base.is_empty())
+        .unwrap_or_else(|| "main".to_owned())
+}
+
 /// Fetch the approved publication base into the registered repository's object
 /// database. The private ref belongs only to this observation.
 pub(crate) async fn fetch_workspace_base(
@@ -489,8 +502,12 @@ pub(crate) async fn fetch_workspace_base(
     shutdown: watch::Receiver<bool>,
 ) -> Result<String> {
     // The repository's existing OID selects the object format for the transport.
-    // The Workspace base comes from the private transport's FETCH_HEAD.
+    // The Workspace base comes from the private transport's FETCH_HEAD, read
+    // from the configured publication base, whatever branch the registered
+    // checkout has open.
     let transport = freeze_origin(registration, local_oid).await?;
+    let base_name = publication_base_ref(registration);
+    let source_ref = format!("refs/heads/{base_name}");
     let id = Ulid::generate().to_string();
     let git = match PublicationGit::open_transport(root, &id, &transport, shutdown, false).await {
         Ok(git) => git,
@@ -501,12 +518,16 @@ pub(crate) async fn fetch_workspace_base(
             return Err(error);
         }
     };
-    let (tip, quiescent) = git.fetch_ref_tip_with_quiescence(MAIN).await;
+    let (tip, quiescent) = git
+        .fetch_ref_tip_with_quiescence(&source_ref, Some(local_oid))
+        .await;
     if quiescent {
         cleanup(root, &id);
     }
     tip.map_err(|error| {
-        error.with_message("Swarm could not fetch the Project's approved origin/main")
+        error.with_message(format!(
+            "Swarm could not fetch the Project's approved origin/{base_name}"
+        ))
     })
 }
 
@@ -1227,7 +1248,7 @@ impl PublicationGit {
     }
 
     pub(crate) async fn fetch_tip(&self) -> Result<String> {
-        self.fetch_ref_tip_with_quiescence(MAIN)
+        self.fetch_ref_tip_with_quiescence(MAIN, None)
             .await
             .0
             .map_err(origin_read_error)
@@ -1235,23 +1256,27 @@ impl PublicationGit {
 
     async fn fetch_ref_tip(&self, full_ref: &str) -> Result<String> {
         validate_publication_branch_ref(full_ref)?;
-        self.fetch_ref_tip_with_quiescence(full_ref).await.0
+        self.fetch_ref_tip_with_quiescence(full_ref, None).await.0
     }
 
-    async fn fetch_ref_tip_with_quiescence(&self, full_ref: &str) -> (Result<String>, bool) {
+    async fn fetch_ref_tip_with_quiescence(
+        &self,
+        full_ref: &str,
+        negotiation_tip: Option<&str>,
+    ) -> (Result<String>, bool) {
         // `GIT_DIR` and `GIT_COMMON_DIR` bind both fetch and readback to this
         // transport's private view, never to the registered checkout's Git dir.
         // A successful fetch replaces this view's FETCH_HEAD before it is read.
-        let fetched = self
-            .run(&[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-recurse-submodules",
-                PRIVATE_REMOTE,
-                full_ref,
-            ])
-            .await;
+        let tip_arg = negotiation_tip
+            .filter(|tip| is_git_oid(tip))
+            .map(|tip| format!("--negotiation-tip={tip}"));
+        let mut args = vec!["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"];
+        if let Some(arg) = tip_arg.as_deref() {
+            args.push(arg);
+        }
+        args.push(PRIVATE_REMOTE);
+        args.push(full_ref);
+        let fetched = self.run(&args).await;
         let quiescent = fetched.as_ref().is_ok_and(|result| result.quiescent);
         let tip = fetched.and_then(successful).and_then(|_| {
             let path = self.view.join("FETCH_HEAD");

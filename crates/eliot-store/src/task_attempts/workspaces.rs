@@ -566,16 +566,11 @@ fn workspace_predecessor(
         .ok_or_else(unproven)?;
     if super::analysis::restart_clean_applied_on(conn, scope, generation)? {
         if bound_branch {
-            let base_is_pinned = super::tasks::task_launch_binding_on(conn, &scope.task)?
-                .and_then(|binding| binding.base_oid)
-                .is_some();
+            // The bound clean restart recreates from the released Workspace
+            // preparation's fetched base; the launch pin is optional.
             return Err(Error::new(
                 ErrorCode::ProcessCustodyUnproven,
-                if base_is_pinned {
-                    "Restart-clean Workspace release awaits journaled Workspace release"
-                } else {
-                    "Restart-clean Workspace release requires a pinned Task base"
-                },
+                "Restart-clean Workspace release awaits journaled Workspace release",
             ));
         }
         return Ok(None);
