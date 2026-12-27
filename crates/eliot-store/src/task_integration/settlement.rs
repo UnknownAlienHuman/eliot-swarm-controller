@@ -26,21 +26,22 @@ pub(super) fn reject_for_rework_tx(
     tx: &Transaction<'_>,
     state: &core::TaskExecutionState,
     id: &str,
-    main: Option<&str>,
+    source: &CommandScope,
     detail: &str,
     now: i64,
 ) -> Result<Vec<Event>> {
     let task = &state.task_id;
     let (_, definition) = crate::tasks::task_definition_on(tx, task)?;
-    let instruction = match main {
-        Some(oid) => format!(
-            "Merge exactly main {oid} into this Task branch or rebase onto it. Resolve the conflicts, \
-             preserve main's changes, commit and submit again. {detail}"
-        ),
-        None => format!(
-            "Integration checks failed. Correct the result on this Task branch and submit again. {detail}"
-        ),
-    };
+    set_integration_task_result_tx(tx, task, None)?;
+    let event = insert_task_event(
+        tx,
+        now,
+        "task.step_rejected",
+        task,
+        json!({"task_id":task,"step_id":id,"detail":detail}),
+    )?;
+    let instruction = crate::task_attempts::rework_instructions_on(tx, source)?
+        .ok_or_else(|| stale("Rejected integration lost its executor handover"))?;
     let resume = crate::task_attempts::task_held_resume_on(
         tx,
         state,
@@ -52,22 +53,8 @@ pub(super) fn reject_for_rework_tx(
         state,
         &TaskExecutionEvent::IntegrationChecksRejected { resume },
     )?;
-    // Keep the journal's stable conflict classification independent of filenames.
-    let detail = if main.is_some() {
-        "merge_test conflict"
-    } else {
-        detail
-    };
-    let event = insert_task_event(
-        tx,
-        now,
-        "task.step_rejected",
-        task,
-        json!({"task_id":task,"step_id":id,"detail":detail}),
-    )?;
     let mut events = crate::task_attempts::persist_task_result_transition_tx(tx, &transition, now)?;
     set_publication_result_tx(tx, task, 0, None, now)?;
-    set_integration_task_result_tx(tx, task, None)?;
     events.push(event);
     Ok(events)
 }
@@ -273,16 +260,11 @@ pub(super) fn settle_integration_tx(
         return Ok(gate_events);
     }
     if matches!(outcome, Conflict | Red) {
-        let main = if outcome == Conflict {
-            observed_oid
-        } else {
-            None
-        };
         gate_events.extend(reject_for_rework_tx(
             tx,
             &state,
             id,
-            main,
+            &step.candidate.author,
             detail.unwrap_or_default(),
             now,
         )?);

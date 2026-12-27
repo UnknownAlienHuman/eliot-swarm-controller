@@ -92,7 +92,7 @@ pub(crate) use restart_cleanup::{
     task_restart_clean_release_authorization_on, task_restart_clean_release_authorization_valid_on,
 };
 pub use rework::TaskIntegrationRework;
-pub(super) use rework::task_integration_rework_on;
+pub(super) use rework::{rework_instructions_on, task_integration_rework_on};
 use runtime::{
     TASK_RUNTIME_DISPATCH, begin_task_start_tx, decode_runtime_json, encode_runtime_json,
     load_task_runtime_intent_on, read_intent_scopes, read_runtime_enum, read_runtime_enum_from_row,

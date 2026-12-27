@@ -851,7 +851,7 @@ mod writer {
             begin_automatic_cleanup_apply(request: &CleanupApplyRequest, now: i64) -> Result<ReservedCleanup>;
             begin_cleanup_apply(principal: &str, request: &CleanupApplyRequest, now: i64, job: bool) -> Result<ReservedCleanup>;
             reconcile_cleanup_receipt(principal: &str, request: &CleanupApplyRequest) -> Result<Option<(CleanupPlan, CleanupApplyResponse)>>;
-            begin_integration_check(id: &str, run: &TaskCheckRun, environment_digest: &str, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<String>>;
+            begin_integration_check(id: &str, run: &TaskCheckRun, environment_digest: &str, diagnostic_digest: &str, receipt: &mut TaskCheckReceipt, now: i64) -> Result<Option<String>>;
             begin_integration_push(id: &str, qualified: TaskPushTarget<'_>, scan: &SecretScanKey, sender_boot: &str, ci_observed_at: Option<i64>, now: i64) -> Result<TaskPushAdmission>;
             begin_remote_task_start(scope: &CommandScope, vendor: &str, repository_owner: &str, repository_name: &str, repository_id: u64, forge_binding: &str, launch_marker: &str, now: i64) -> Result<bool>;
             #[cfg(not(windows))]

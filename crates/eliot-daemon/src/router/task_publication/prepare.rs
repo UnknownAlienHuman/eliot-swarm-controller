@@ -525,6 +525,13 @@ impl Router {
                             )
                             .await?
                         else {
+                            // Admission may have found an already rejected
+                            // input. Settle it without waiting for a process wake.
+                            let next = self.inner.store.read(|s| s.integration_check_work(step))?;
+                            if matches!(next, TaskCheckStep::Rejected(_)) {
+                                work = next;
+                                continue;
+                            }
                             return Ok(PublicationProgress::Idle);
                         };
                         (&*run, outcome)

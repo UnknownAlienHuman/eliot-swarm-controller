@@ -151,11 +151,13 @@ pub struct TaskCheckReceipt {
     pub completed: Option<TaskCheckOutcome>,
 }
 
-/// Candidate-independent diagnostic comparison, never a reusable check result.
+/// Compare failure inputs separately from the Candidate. Neither grants a pass.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct TaskCheckFailureSeries {
     key: String,
     submission_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate: Option<String>,
 }
 
 pub enum TaskCheckStep {
@@ -1091,16 +1093,23 @@ impl Store {
         let binding = self.task_write(|tx| {
             let Some(TaskCheckWork {
                 step: TaskCheckStep::Run(current),
-                ..
+                result,
             }) = read_check_work(tx, task)?
             else {
                 return Ok(None);
             };
-            if !same_check(&current, run) {
+            if current.running || !same_check(&current, run) {
                 return Ok(None);
             }
-            receipt.failure_series = check_failure_series_on(tx, run, diagnostic_digest)?;
-            begin_frozen_check_tx(tx, run, environment_digest, &receipt, now)
+            let (scope, ids) = match &result {
+                TaskResult::Change { scope, check_run_ids: Some(ids), .. }
+                | TaskResult::NoChange { scope, check_run_ids: Some(ids), .. } => (scope, ids),
+                _ => return Ok(None),
+            };
+            receipt.failure_series = check_failure_series_on(
+                tx, run, scope, &check_result_subject(&result), diagnostic_digest,
+            )?;
+            begin_frozen_check_tx(tx, run, ids, environment_digest, &receipt, now)
         })?;
         if let Some(key) = binding {
             run.subject_key = key;
@@ -1441,10 +1450,8 @@ impl Store {
                 tx,
                 task,
                 format!("result-resume-{}",scope.op_id),
-                match (run.as_ref(), exit_code) {
-                    (Some(run), Some(code)) => format!("Swarm's required check {} failed with exit code {code}. Address the findings in this workspace, then submit done again.\n\n{findings}", run.check_id),
-                    _ => format!("Swarm could not accept the Task result. Address the findings in this workspace, then submit done again.\n\n{findings}"),
-                },
+                super::task_attempts::rework_instructions_on(tx, scope)?.unwrap_or_else(||
+                    format!("Swarm could not accept the Task result. Address the findings in this workspace, then submit done again.\n\n{findings}")),
             )).transpose()?;
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::ChecksSettled {
                 scope: scope.clone(), outcome: disposition, continuation,
@@ -2520,41 +2527,43 @@ pub(super) fn integration_check_work_on(
     Ok(work)
 }
 
-fn check_failure_series_on(
+pub(super) fn check_failure_series_on(
     conn: &Connection,
     run: &TaskCheckRun,
+    scope: &CommandScope,
+    subject: &Value,
     diagnostic_digest: &str,
 ) -> Result<Option<TaskCheckFailureSeries>> {
     if !valid_output_digest(diagnostic_digest) {
         return Ok(None);
     }
-    let raw: Option<String> = db!(conn.query_row(
-        "SELECT t.result FROM check_runs c JOIN tasks t
-           ON t.id=c.task_id AND t.rev=c.rev AND t.gen=c.gen AND t.current_attempt_id=c.attempt_id
-         WHERE c.id=?1 AND c.subject_key=?2 AND t.status='checking'",
-        params![run.id, run.subject_key], |row| row.get(0),
-    ).optional()).flatten();
-    let Some(result) = raw.as_deref().map(decode).transpose()? else {
-        return Ok(None);
-    };
-    let (scope, base, workflow_rev, ids) = match &result {
-        TaskResult::Change { scope, base, workflow_rev, check_run_ids, .. } =>
-            (scope, base, *workflow_rev, check_run_ids),
-        TaskResult::NoChange { scope, base_oid, workflow_rev, check_run_ids, .. } =>
-            (scope, base_oid, *workflow_rev, check_run_ids),
-        TaskResult::Report { .. } => return Ok(None),
-    };
-    if !ids.as_ref().is_some_and(|ids| ids.contains(&run.id)) {
-        return Ok(None);
-    }
-    let inputs = super::tasks::task_launch_check_binding_on(conn, &scope.task)?
+    let binding = super::tasks::task_launch_check_binding_on(conn, &scope.task)?;
+    let inputs = binding.as_ref()
         .filter(|binding| binding.check_id == run.check_id)
-        .map(|binding| binding.check_inputs);
+        .map(|binding| &binding.check_inputs);
     let key = core::task_revision_digest(encode_json(&json!({
-        "base":base,"workflow_rev":workflow_rev,"check_id":run.check_id,
+        "base":subject["base"],"workflow_rev":subject["workflow_rev"],"check_id":run.check_id,
         "command":run.command,"inputs":inputs,"environment":diagnostic_digest,
     }))?.as_bytes());
-    Ok(Some(TaskCheckFailureSeries { key, submission_id: scope.op_id.clone() }))
+    // The integrator can mint a new commit for the same tree and parent.
+    // Compare the check range, not the job, Attempt or commit timestamp.
+    let candidate = core::task_revision_digest(
+        encode_json(&json!([
+            subject["kind"],
+            subject["base"],
+            subject["tree"],
+            subject["payload_digest"],
+            subject["workflow_rev"],
+            binding,
+            diagnostic_digest
+        ]))?
+        .as_bytes(),
+    );
+    Ok(Some(TaskCheckFailureSeries {
+        key,
+        submission_id: scope.op_id.clone(),
+        candidate: Some(candidate),
+    }))
 }
 
 fn prior_matching_check_failure_on(
@@ -2592,10 +2601,33 @@ fn prior_matching_check_failure_on(
 pub(super) fn begin_frozen_check_tx(
     tx: &Transaction<'_>,
     run: &TaskCheckRun,
+    ids: &[String],
     environment_digest: &str,
     receipt: &TaskCheckReceipt,
     now: i64,
 ) -> Result<Option<String>> {
+    // Refuse the set before repeating its green prefix. Only a failed
+    // check still required with the same command and inputs can reject it.
+    if let Some(series) = &receipt.failure_series
+        && let Some((unused, prior)) = db!(tx
+            .query_row(
+                "SELECT c.id,p.id FROM json_each(?1) ids JOIN check_runs c ON c.id=ids.value
+             JOIN check_runs p ON p.task_id=c.task_id AND p.rev=c.rev
+               AND p.check_id=c.check_id AND p.command=c.command
+             WHERE c.status='queued' AND p.status='failed'
+               AND json_extract(p.local_receipt,'$.failure_series.candidate')=?2
+             ORDER BY p.finished_at DESC,p.id DESC LIMIT 1",
+                params![encode_json(&ids)?, series.candidate],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional())
+    {
+        db!(tx.execute(
+            "UPDATE check_runs SET status='superseded',reason='duplicate:'||?2,finished_at=?3 WHERE id=?1",
+            params![unused, prior, now],
+        ));
+        return Ok(None);
+    }
     let key =
         core::task_revision_digest(format!("{}:{environment_digest}", run.subject_key).as_bytes());
     let changed = db!(tx.execute(
@@ -2838,6 +2870,11 @@ fn read_required_run(
                         last: false,
                     });
                 }
+            }
+            "superseded" if let Some(prior) = reason.as_deref().and_then(|r| r.strip_prefix("duplicate:")) => {
+                return Ok(TaskCheckStep::Rejected(format!(
+                    "Unchanged candidate and inputs for failed CheckRun {prior}."
+                )));
             }
             "failed" if integration => {
                 return Ok(TaskCheckStep::Rejected(format!(

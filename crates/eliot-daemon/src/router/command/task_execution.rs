@@ -2038,25 +2038,10 @@ impl Router {
             && let Some(work) = self
                 .inner
                 .store
-                .read(|store| store.task_integration_rework(&intent.scope))?
+                .read(|store| store.executor_rework(&intent.scope))?
         {
             initial_input.push_str("\n\n");
-            initial_input.push_str(&work.instructions());
-        }
-        if fresh_start
-            && intent.attempt.role == AttemptRole::Executor
-            && let Some(evidence) = self
-                .inner
-                .store
-                .read(|snapshot| snapshot.previous_executor_failure(&intent.scope))?
-        {
-            let safe = self
-                .secret_policy_snapshot()
-                .redact_bounded(&evidence, 4096);
-            initial_input.push_str(&format!(
-                "\n\nPrevious executor evidence follows. Review it before continuing.\n\n{}",
-                eliot_core::fence_untrusted_text(&safe)
-            ));
+            initial_input.push_str(&self.secret_policy_snapshot().redact_text(&work));
         }
         if let Some(handoff) = handoff {
             initial_input.push_str(&format!(
