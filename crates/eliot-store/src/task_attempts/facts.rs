@@ -72,6 +72,35 @@ impl Store {
             .optional()
             .map_err(sql_error!())?;
         let Some((op_id, task, rev, r#gen, attempt_id)) = row else {
+            // A live edit bumps the Task revision while the same Attempt stays
+            // current; the old turn must end before the new input arrives. A
+            // replaced or stopped Attempt keeps the opaque denial below so a
+            // foreign credential learns nothing.
+            let edited: Option<i64> = connection
+                .query_row(
+                    "SELECT t.rev FROM task_runtime_intents credential
+                     JOIN tasks t ON t.id=credential.task_id AND t.gen=credential.gen
+                        AND t.current_attempt_id=credential.attempt_id
+                     JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
+                        AND a.attempt_id=t.current_attempt_id
+                     WHERE credential.credential_digest=?1 AND credential.kind='start'
+                       AND t.rev>credential.rev AND a.authorized_rev=t.rev
+                       AND t.status IN ('claimed','running')
+                       AND a.status IN ('starting','running')
+                     LIMIT 1",
+                    [digest],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error!())?;
+            if let Some(rev) = edited {
+                return Err(Error::new(
+                    ErrorCode::StaleRevision,
+                    format!(
+                        "Task was edited to revision {rev}; nothing was accepted. End this turn now so the new definition can be delivered.",
+                    ),
+                ));
+            }
             return Err(Error::new(
                 ErrorCode::AuthenticationFailed,
                 "Task Attempt credential is not authorized",
