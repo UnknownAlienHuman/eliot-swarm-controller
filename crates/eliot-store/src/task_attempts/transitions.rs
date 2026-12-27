@@ -4,10 +4,10 @@ pub(crate) fn load_task_execution_state_on(
     conn: &Connection,
     task_id: &str,
 ) -> Result<TaskExecutionState> {
-    type StoredTaskState = (String, i64, i64, String, Option<String>, Option<String>);
+    type StoredTaskState = (String, i64, i64, Option<String>, Option<String>);
     let row: Option<StoredTaskState> = conn
         .query_row(
-            "SELECT status,rev,gen,counters,held_reason,current_attempt_id
+            "SELECT status,rev,gen,held_reason,current_attempt_id
              FROM tasks WHERE id=?1",
             [task_id],
             |row| {
@@ -17,31 +17,14 @@ pub(crate) fn load_task_execution_state_on(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
-                    row.get(5)?,
                 ))
             },
         )
         .optional()
         .map_err(sql_error!())?;
-    let Some((status, rev, generation, counters, held_reason, attempt_id)) = row else {
+    let Some((status, rev, generation, held_reason, attempt_id)) = row else {
         return Err(Error::new(ErrorCode::NotFound, "Task not found"));
     };
-    let counters: Value = serde_json::from_str(&counters).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "stored Task counters are invalid",
-        )
-    })?;
-    let launch_failures = counters
-        .get("launch_failures")
-        .and_then(Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "stored Task launch failure counter is invalid",
-            )
-        })?;
     let current_attempt = attempt_id
         .map(|id| load_task_attempt_on(conn, task_id, id))
         .transpose()?
@@ -51,18 +34,6 @@ pub(crate) fn load_task_execution_state_on(
         status: read_task_enum_value(&status).map_err(sql_error!())?,
         rev,
         r#gen: generation,
-        launch_failures,
-        launch_infra_trial: infra::launch_trial(&counters, rev)?,
-        false_done: counters
-            .get("false_done")
-            .and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "stored Task false_done counter is invalid",
-                )
-            })?,
         held_reason,
         current_attempt,
         pending_cancel: false,
@@ -120,7 +91,15 @@ pub(crate) fn persist_task_execution_transition_tx(
     transition: &eliot_core::TaskExecutionTransition,
     now: i64,
 ) -> Result<Vec<Event>> {
-    infra::observe_local_transition_tx(tx, transition, now)?;
+    if transition
+        .facts
+        .iter()
+        .any(|fact| matches!(fact, TaskExecutionFact::LaunchApplied { .. }))
+        && super::tasks::task_infra_retry_on(tx, &transition.state.task_id)?
+            .is_some_and(|retry| retry.kind == tasks::InfraRetryKind::Launch)
+    {
+        super::tasks::write_task_infra_retry_tx(tx, &transition.state.task_id, None)?;
+    }
     let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
     if transition.state.status == TaskStatus::Cancelled {
@@ -252,27 +231,25 @@ fn record_manager_exit_tx(
     if provider_holds::task_route_hold_on(tx, &attempt.route_binding, None)?.is_some() {
         return Ok(None);
     }
-    let restarts = super::tasks::record_task_manager_failure_tx(tx, &state.task_id, &attempt.id)?;
-    if restarts == Some(3) {
-        infra::schedule_local_retry_tx(
-            tx,
-            &state.task_id,
-            state.rev,
-            super::tasks::InfraRetryKind::Children,
-            now,
-        )?;
+    let failed: bool = db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+           WHERE t.id=?1 AND t.rev=?2 AND a.attempt_id=?3 AND t.plan_pending_id IS NULL
+             AND t.plan_ready=0 AND a.status<>'stopped'
+             AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))",
+        params![state.task_id, attempt.authorized_rev, attempt.id],
+        |row| row.get(0),
+    ));
+    if !failed {
+        return Ok(None);
     }
-    restarts
-        .map(|restarts| {
-            insert_task_event(
-                tx,
-                now,
-                "task.manager_failed",
-                &state.task_id,
-                json!({"task_id":state.task_id,"attempt_id":attempt.id,"aux_restarts":restarts}),
-            )
-        })
-        .transpose()
+    infra::retain_aux_failure_tx(tx, attempt, super::tasks::InfraRetryKind::Children, now)?;
+    Ok(Some(insert_task_event(
+        tx,
+        now,
+        "task.manager_failed",
+        &state.task_id,
+        json!({"task_id":state.task_id,"attempt_id":attempt.id}),
+    )?))
 }
 
 pub(crate) fn task_check_continuation_on(

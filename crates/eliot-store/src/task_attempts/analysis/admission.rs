@@ -10,13 +10,12 @@ impl Store {
             .query_row(
                 "SELECT s.subject FROM task_analysis_subjects s JOIN tasks t ON t.id=s.task_id
              WHERE t.id=?1 AND t.rev=s.rev AND t.gen=s.gen AND t.held_reason='analysis'
-               AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL
-               AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3",
+               AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL",
                 [task],
                 |row| row.get(0),
             )
             .optional());
-        if raw.is_some() && tasks::analyst_report_repair_on(&self.connection, task)?.is_some() {
+        if raw.is_some() && analyst_waiting_on(&self.connection, task)? {
             return Ok(None);
         }
         raw.as_deref().map(decode_analysis_subject).transpose()
@@ -52,6 +51,12 @@ impl Store {
     }
 }
 
+fn analyst_waiting_on(conn: &Connection, task: &str) -> Result<bool> {
+    Ok(tasks::analyst_report_repair_on(conn, task)?.is_some()
+        || tasks::task_infra_retry_on(conn, task)?
+            .is_some_and(|retry| retry.kind == tasks::InfraRetryKind::Analysis && retry.pending()))
+}
+
 pub(super) fn analysis_admission_on(
     conn: &Connection,
     state: &core::TaskExecutionState,
@@ -61,8 +66,7 @@ pub(super) fn analysis_admission_on(
         || state.held_reason.as_deref() != Some("analysis")
         || state.rev != subject.rev
         || state.r#gen != subject.r#gen
-        || tasks::analyst_report_repair_on(conn, &state.task_id)?.is_some()
-        || tasks::task_aux_restarts_on(conn, &state.task_id)? >= 3
+        || analyst_waiting_on(conn, &state.task_id)?
     {
         return Ok(None);
     }

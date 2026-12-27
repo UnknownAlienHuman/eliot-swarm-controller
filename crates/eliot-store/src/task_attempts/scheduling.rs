@@ -55,7 +55,10 @@ pub(super) const TASK_MANAGER_CONTROLLER: &str = "task-controller";
 
 pub(super) const TASK_MANAGER_ELIGIBLE: &str = "
     t.status='held' AND t.held_reason='children' AND t.mode='aggregate'
-    AND t.plan_pending_id IS NULL AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3
+    AND t.plan_pending_id IS NULL AND NOT (json_extract(t.counters,'$.infra_retry.rev') IS t.rev
+        AND json_extract(t.counters,'$.infra_retry.kind') IS 'children'
+        AND (json_extract(t.counters,'$.infra_retry.next_at') IS NOT NULL
+          OR json_extract(t.counters,'$.infra_retry.failed_profile') IS NOT NULL))
     AND NOT EXISTS(SELECT 1 FROM task_attempts a WHERE a.attempt_id=t.current_attempt_id
         AND a.status<>'stopped' AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))
     AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=t.id

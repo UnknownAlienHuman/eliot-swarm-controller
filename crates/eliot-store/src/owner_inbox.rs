@@ -3420,9 +3420,11 @@ fn project_task_owner_wait(
             }
             saved => {
                 let mut live = super::tasks::task_owner_wait_on(db, &row.task_id, &current.reason)?;
-                live.next_at_ms = live
-                    .next_at_ms
-                    .or_else(|| saved.and_then(|wait| wait.next_at_ms));
+                if live.owner_action.is_none()
+                    || !matches!(current.reason.as_str(), "infra" | "children" | "analysis")
+                {
+                    live.next_at_ms = live.next_at_ms.or_else(|| saved.and_then(|wait| wait.next_at_ms));
+                }
                 live
             }
         };

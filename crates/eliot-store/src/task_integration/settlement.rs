@@ -1,6 +1,6 @@
 use super::*;
 
-// Arm the retry before projecting the wait, including for each train member.
+// Retain the failed publication before projecting each member’s repair wait.
 pub(super) fn apply_publication_outcome_tx(
     tx: &Transaction<'_>,
     state: &core::TaskExecutionState,
@@ -9,8 +9,8 @@ pub(super) fn apply_publication_outcome_tx(
 ) -> Result<TaskStatus> {
     let transition =
         reduce_task_execution(state, &TaskExecutionEvent::IntegrationSettled { outcome })?;
-    if outcome == IntegrationTaskOutcome::RetryExhausted {
-        crate::task_attempts::schedule_local_retry_tx(
+    if outcome == IntegrationTaskOutcome::Blocked {
+        crate::task_attempts::retain_infra_failure_tx(
             tx,
             &state.task_id,
             state.rev,
@@ -219,7 +219,7 @@ pub(super) fn settle_integration_tx(
             "failed",
             "unexpected",
             "task.step_unexpected",
-            IntegrationTaskOutcome::RetryExhausted,
+            IntegrationTaskOutcome::Blocked,
         ),
         Conflict | Red | Rejected => {
             let reason = match outcome {
@@ -234,24 +234,12 @@ pub(super) fn settle_integration_tx(
                 IntegrationTaskOutcome::Rejected,
             )
         }
-        NotSent => {
-            let prior: bool = db!(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM integration_steps
-                         WHERE task_id=?1 AND rev=?2 AND gen=?3 AND state='failed'
-                           AND kind='push_main' AND outcome='not_sent' AND input=?4)",
-                params![task, state.rev, state.r#gen, encode_json(&step.candidate)?],
-                |row| row.get(0),
-            ));
-            let (event, result) = if prior {
-                (
-                    "task.step_not_sent_exhausted",
-                    IntegrationTaskOutcome::RetryExhausted,
-                )
-            } else {
-                ("task.integration_not_sent", IntegrationTaskOutcome::NotSent)
-            };
-            ("failed", "not_sent", event, result)
-        }
+        NotSent => (
+            "failed",
+            "not_sent",
+            "task.integration_not_sent",
+            IntegrationTaskOutcome::Blocked,
+        ),
     };
     let from = if step.phase.effect_pending() {
         StepFrom::MainPending
@@ -311,29 +299,15 @@ pub(super) fn settle_integration_tx(
         sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
     }
     supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
-    if result == IntegrationTaskOutcome::NotSent && status == TaskStatus::Integrating {
-        insert_step(
-            tx,
-            &ulid::Ulid::generate().to_string(),
-            "push_main",
-            &step.candidate,
-            &step.transport,
-            step.new_oid.as_deref(),
-            now,
-        )?;
+    let ticket = if status == TaskStatus::Queued {
+        event.seq
     } else {
-        let ticket = if status == TaskStatus::Queued {
-            event.seq
-        } else {
-            0
-        };
-        let merged = if outcome == Published {
-            step.new_oid.as_deref()
-        } else {
-            None
-        };
-        set_publication_result_tx(tx, task, ticket, merged, now)?;
-    }
+        0
+    };
+    let merged = (outcome == Published)
+        .then_some(step.new_oid.as_deref())
+        .flatten();
+    set_publication_result_tx(tx, task, ticket, merged, now)?;
     if result == IntegrationTaskOutcome::Rejected {
         set_integration_task_result_tx(tx, task, None)?;
     }

@@ -370,7 +370,7 @@ pub(super) fn hold_publication_tx(
         settlement::apply_publication_outcome_tx(
             tx,
             &load_task_execution_state_on(tx, task)?,
-            IntegrationTaskOutcome::RetryExhausted,
+            IntegrationTaskOutcome::Blocked,
             now,
         )?;
         events.push(insert_task_event(

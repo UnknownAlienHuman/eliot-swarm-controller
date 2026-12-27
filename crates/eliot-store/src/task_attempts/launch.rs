@@ -278,7 +278,6 @@ impl Store {
                 } else {
                     TaskExecutionEvent::LaunchRefused {
                         scope: scope.clone(),
-                        permanent,
                         route_failure: provider_failure.is_some(),
                         auth_required,
                         native_work,
@@ -309,6 +308,29 @@ impl Store {
                     }
                     events.extend(hold.events);
                 }
+                let failure = match refusal {
+                    TaskLaunchRefusal::Permanent(reason)
+                        if current_start_absent && native_work == NativeWorkEvidence::ConfirmedAbsent => Some(reason),
+                    _ => None,
+                };
+                let kind = match transition.state.held_reason.as_deref() {
+                    Some("infra") => Some(tasks::InfraRetryKind::Launch),
+                    Some("analysis") if intent.attempt.role == AttemptRole::Analyst => Some(tasks::InfraRetryKind::Analysis),
+                    Some("children") if intent.attempt.role == AttemptRole::Manager => Some(tasks::InfraRetryKind::Children),
+                    _ => None,
+                };
+                if let (Some(kind), Some(reason)) = (kind, failure) {
+                    tasks::write_task_infra_retry_tx(tx, &scope.task, Some(&tasks::InfraRetry {
+                        rev: scope.rev, kind, failures: 0, next_at: None,
+                        failed_profile: Some((intent.attempt.route_binding.route_id.clone(), reason.to_owned())),
+                    }))?;
+                } else if kind == Some(tasks::InfraRetryKind::Launch) {
+                    if permanent {
+                        tasks::write_task_infra_retry_tx(tx, &scope.task, None)?;
+                    } else {
+                        super::infra::retain_infra_failure_tx(tx, &scope.task, scope.rev, tasks::InfraRetryKind::Launch, now)?;
+                    }
+                }
                 events.extend(persist_task_execution_transition_tx(tx, &transition, now)?);
                 events.extend(gate_events);
                 if let TaskLaunchRefusal::Harness(reason) = refusal && gate_superseded.is_none() {
@@ -317,44 +339,18 @@ impl Store {
                         "task_id": scope.task, "attempt_id": scope.attempt_id, "operation_id": scope.op_id,
                     }))?);
                 }
-                if initial_route_wait || intent.attempt.role == AttemptRole::Reviewer
-                    || (provider_failure.is_some() && gate_superseded.is_none()) {
-                    events
-                } else {
-                let detail;
-                let message = if restored {
-                    "The restored adoption had no dispatched Runtime. Review the original adoption receipt and its native session."
-                } else if refusal == TaskLaunchRefusal::AdoptionProject {
-                    "The Project registration changed after Task adoption. Review the accepted Project before restarting this Task."
-                } else if gate_superseded.is_some() {
-                    "The approved executor basis changed before launch. Swarm will recheck admission before trying another start."
-                } else {
-                    let recovery = if transition.state.status == TaskStatus::Held {
-                        "Repeated launch failures held the Task. Review its Workspace and launch configuration."
-                    } else {
-                        "The scheduler will retry when prior custody is closed and admission permits."
-                    };
-                    if let TaskLaunchRefusal::Profile(reason) = refusal {
-                        if current_start_absent && native_work == NativeWorkEvidence::ConfirmedAbsent
-                            && intent.attempt.role == AttemptRole::Executor
-                            && transition.state.held_reason.as_deref() == Some("infra")
-                        {
-                            super::infra::retain_profile_failure_tx(
-                                tx, &scope.task, &intent.attempt.route_binding.route_id, reason,
-                            )?;
-                        }
-                        detail = format!("{reason} — {recovery}");
-                        &detail
-                    } else {
-                        recovery
-                    }
+                let message = match refusal {
+                    TaskLaunchRefusal::RestoredAdoption => Some("The restored adoption had no dispatched Runtime. Review the original adoption receipt and its native session."),
+                    TaskLaunchRefusal::AdoptionProject => Some("The Project registration changed after Task adoption. Review the accepted Project before restarting this Task."),
+                    _ => None,
                 };
-                events.push(insert_task_event(tx, now, "x.user.notify", &scope.task, json!({
-                    "title": "Task launch failed", "message": message, "task_id": scope.task,
-                    "attempt_id": scope.attempt_id, "operation_id": scope.op_id,
-                }))?);
-                events
+                if let Some(message) = message {
+                    events.push(insert_task_event(tx, now, "x.user.notify", &scope.task, json!({
+                        "title": "Task launch failed", "message": message, "task_id": scope.task,
+                        "attempt_id": scope.attempt_id, "operation_id": scope.op_id,
+                    }))?);
                 }
+                events
             };
             // A first-input refusal cannot undo a confirmed native start.
             if NativeOperation::task(tx, scope, TaskIntentKind::Start)?

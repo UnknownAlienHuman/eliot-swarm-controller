@@ -998,7 +998,7 @@ impl Store {
             db!(rows.collect::<rusqlite::Result<Vec<_>>>())
         };
         for (task, rev, reason) in retries {
-            task_attempts::schedule_local_retry_tx(
+            task_attempts::retain_infra_failure_tx(
                 tx,
                 &task,
                 rev,

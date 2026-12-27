@@ -1,10 +1,9 @@
 //! Durable Task Attempt execution, runtime outbox and recovery custody.
 
 use super::tasks::{
-    CYBER_POLICY_ROUTE_WAIT, CYBER_POLICY_WAIT, INFRA_TASK_CUSTODY_OPEN, LEGACY_LOCAL_INFRA_KIND,
-    TASK_CYBER_POLICY_REFUSED, TASK_INFRA_PROBES, TASK_INTEGRATION_RETRY_READY,
-    TASK_LOCAL_INFRA_RETRIES, TaskAdmission, TaskAdmissionOutcome, enum_text,
-    insert_task_admission_tx, latest_task_cyber_policy_refusal_on, replay, task_summary,
+    CYBER_POLICY_ROUTE_WAIT, CYBER_POLICY_WAIT, TASK_CYBER_POLICY_REFUSED, TASK_INFRA_PROBES,
+    TaskAdmission, TaskAdmissionOutcome, enum_text, insert_task_admission_tx,
+    latest_task_cyber_policy_refusal_on, replay, task_summary,
 };
 use super::*;
 use eliot_core::hex_digest;
@@ -70,10 +69,11 @@ use eliot_core::{
 };
 use facts::validate_task_credential_digest;
 pub use infra::TaskInfraProbe;
-pub(crate) use infra::schedule_local_retry_tx;
+pub(crate) use infra::retain_infra_failure_tx;
 pub use intents::{
-    TASK_ADOPTION_PROJECT_DRIFT, TaskClaimBlockerTransition, TaskDispatchState, TaskIntentKind,
-    TaskInstanceBinding, TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent, TaskStopProof, TaskWip,
+    TASK_ADOPTION_PROJECT_DRIFT, TaskClaimBlockerTransition, TaskDispatchState,
+    TaskInstanceBinding, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent,
+    TaskStopProof, TaskWip,
 };
 use intents::{
     TaskIntentReason, insert_task_intent_tx, retain_remote_control_intents_tx,

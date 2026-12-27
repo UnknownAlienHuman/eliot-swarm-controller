@@ -756,7 +756,13 @@ fn branch_readback_outcome(
 ) -> TaskForgeOutcome {
     match observation {
         Ok(Some((observed, true))) => TaskForgeOutcome::BranchPublished(observed),
-        Ok(_) if lease_rejected => TaskForgeOutcome::LeaseLost,
+        Ok(ref tip) if lease_rejected => {
+            if tip.as_ref().map(|(oid, _)| oid.as_str()) == expected_old {
+                TaskForgeOutcome::NotSent
+            } else {
+                TaskForgeOutcome::LeaseLost
+            }
+        }
         Ok(Some((observed, false)))
             if can_prove_not_sent && Some(observed.as_str()) == expected_old =>
         {

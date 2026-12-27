@@ -555,8 +555,6 @@ fn numeric_required(
     const TWO: &[(&str, i128)] = &[("<", 2), (">=", 2)];
     const THREE: &[(&str, i128)] = &[("<", 3), (">=", 3)];
     match pair {
-        ("running", "result_report") | ("checking", "checks_red") => &[("false_done", TWO)],
-        ("checking", "check_infra") => &[("CheckRun.error_retries", TWO)],
         ("review", "review_reject") => &[("review_rejects", THREE)],
         ("running", "no_progress") => &[
             ("no_progress_turns", &[(">=", 15), ("<=", 15), (">=", 16)]),
@@ -564,9 +562,6 @@ fn numeric_required(
         ],
         ("running", "blocked") => &[("cant", TWO)],
         ("running", "runtime_died") => &[("restarts_10min", THREE)],
-        ("claimed", "launch_failed" | "claim_ttl" | "runtime_died")
-        | ("running", "resume_failed") => &[("launch_failures", THREE)],
-        ("held", "aux_died") => &[("aux_restarts", THREE)],
         _ => &[],
     }
 }

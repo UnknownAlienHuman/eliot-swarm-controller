@@ -433,7 +433,7 @@ fn requalify_tx(tx: &Transaction<'_>, id: &str, reason: &str, now: i64) -> Resul
         return Err(stale("Task changed while requalifying its publish target"));
     }
     let outcome = if step.origin_wait_expired {
-        IntegrationTaskOutcome::NotSent
+        IntegrationTaskOutcome::OriginRestored
     } else {
         IntegrationTaskOutcome::Rebased { review: false }
     };
@@ -522,7 +522,7 @@ impl Store {
             let transition = reduce_task_execution(
                 &state,
                 &TaskExecutionEvent::IntegrationSettled {
-                    outcome: IntegrationTaskOutcome::NotSent,
+                    outcome: IntegrationTaskOutcome::OriginRestored,
                 },
             )?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
@@ -1419,7 +1419,6 @@ fn retry_rebuild_check(
         &subject,
         &step.rebuild_checks,
         step.candidate.workflow_rev,
-        true,
     )?
     else {
         return Ok(None);

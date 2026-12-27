@@ -406,12 +406,9 @@ fn contracts(md: &str, transitions: &[Option<&Table>], problems: &mut Vec<String
         (
             "Счётчики Task",
             &[
-                "false_done",
                 "review_rejects",
                 "stop_blocks",
                 "replacements",
-                "launch_failures",
-                "aux_restarts",
                 "no_progress_turns",
                 "no_progress",
                 "restarts_10min",
@@ -458,10 +455,7 @@ fn contracts(md: &str, transitions: &[Option<&Table>], problems: &mut Vec<String
             problems.push("analyst Verdict не привязан к текущему author_attempt_id".into());
         }
         if source.contains("review") && matches!(event, "review_ttl" | "aux_died") {
-            if guard.contains("aux_restarts")
-                || writes.contains("aux_restarts")
-                || cell(&row, "В") != "="
-            {
+            if cell(&row, "В") != "=" {
                 problems.push(format!(
                     "{event} должен оставить Task в review без счётчика"
                 ));
@@ -576,10 +570,11 @@ fn counters(
             }
         }
         let evidence: &[&str] = match name.to_lowercase().as_str() {
-            "false_done" => &["checks_green", "gen+1"],
+            "false_done" | "launch_failures" | "aux_restarts" => {
+                problems.push(format!("выведенный из употребления счётчик Task: {name}"));
+                &[]
+            }
             "review_rejects" => &["review_accept", "gen+1"],
-            "launch_failures" => &["успешный launch_ok", "infra_fixed"],
-            "aux_restarts" => &["вход в новый analysis subject", "новый plan subject"],
             "stop_blocks" => &["f", "k", "оба известны и изменились"],
             "replacements" => &["не сбрасывается"],
             "no_progress_turns" | "no_progress" => &["доказанном прогрессе", "gen+1"],
@@ -593,13 +588,6 @@ fn counters(
             |term| format!("неполное правило сброса counter {name}: нет {term}"),
             problems,
         );
-        if name.eq_ignore_ascii_case("aux_restarts")
-            && !cell(&row, "Область")
-                .to_lowercase()
-                .contains("предел 3 после increment")
-        {
-            problems.push("не указан предел aux_restarts в таблице счётчиков".into());
-        }
     }
     if duplicate {
         problems.push("повтор счётчика в таблице сбросов".into());
@@ -615,7 +603,7 @@ fn counters(
         for row in rows(*table) {
             for found in guards::numeric_explicit(cell(&row, "Условие")) {
                 let field = found.0;
-                if field != "CheckRun.error_retries" && !names.contains(field) {
+                if !names.contains(field) {
                     problems.push(format!(
                         "числовой guard ссылается на неописанный счётчик: {field}"
                     ));

@@ -334,9 +334,8 @@ impl Store {
                     params![start.task, start.r#gen, start.attempt_id], |row| Ok((row.get(0)?, row.get(1)?)),
                 ).map_err(sql_error!())?;
                 let scope = decode_runtime_json(&raw)?;
-                // The committed false-done Stop owns the continuation even
-                // when start recovery is what proved the process exited.
-                if TaskIntentReason::read(reason)?.reason.as_deref() == Some("false_done") {
+                // Apply the committed report decision even when recovery proved exit.
+                if matches!(TaskIntentReason::read(reason)?.reason.as_deref(), Some("false_done" | "missing_report")) {
                     if begin_task_stop_on(tx, &scope, now)?.is_none() {
                         return Err(Error::new(ErrorCode::Conflict, "Task recovery lost its Stop receipt"));
                     }
@@ -356,10 +355,9 @@ impl Store {
                     && intent.continuation.is_some() && intent.initial_turn_op_id.is_none()
                 {
                     // The resumed process exited before dispatching the continuation turn.
-                    // Keep the previous Attempt charge and use the bounded resume failure path.
+                    // Keep the previous Attempt charge and retain the resume failure.
                     TaskExecutionEvent::LaunchRefused {
                         scope: start.clone(), route_failure: false,
-                         permanent: false,
                         auth_required: false,
                         native_work: intent.attempt.native_work, stop_op_id: stop_op_id.to_owned(),
                         gate_superseded:None,

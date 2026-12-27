@@ -18,15 +18,20 @@ pub(crate) enum InfraRetryKind {
 pub(crate) struct InfraRetry {
     pub rev: i64,
     pub kind: InfraRetryKind,
+    // Backoff exponent only. No failure count authorizes or ends recovery.
     pub failures: u32,
     pub next_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_profile: Option<(String, String)>,
 }
 
-// A queued retry may race with later custody evidence. The transaction that
-// consumes the retry repeats this predicate immediately before admission.
-pub(crate) const INFRA_TASK_CUSTODY_OPEN: &str = "EXISTS (
+impl InfraRetry {
+    pub(crate) fn pending(&self) -> bool {
+        self.next_at.is_some() || self.failed_profile.is_some()
+    }
+}
+
+const INFRA_TASK_CUSTODY_OPEN: &str = "EXISTS (
     SELECT 1 FROM task_attempts a LEFT JOIN task_custody_with_workspace c ON c.attempt_id=a.attempt_id
     WHERE a.attempt_id=t.current_attempt_id AND a.task_id=t.id AND (
         a.status IN ('starting','running','stopping')
@@ -36,38 +41,35 @@ pub(crate) const INFRA_TASK_CUSTODY_OPEN: &str = "EXISTS (
         OR EXISTS (SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id
             AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned')))))";
 
-pub(crate) const TASK_LOCAL_INFRA_RETRIES: &str = "SELECT t.id AS task_id,
-       json_extract(t.counters,'$.infra_retry.next_at') AS deadline
-    FROM tasks t WHERE t.status='held' AND json_extract(t.counters,'$.infra_retry.rev')=t.rev
-      AND json_extract(t.counters,'$.infra_retry.next_at') IS NOT NULL
-      AND CASE json_extract(t.counters,'$.infra_retry.kind')
-        WHEN 'launch' THEN t.held_reason='infra'
-        WHEN 'checking' THEN t.held_reason='infra'
-        WHEN 'analysis' THEN t.held_reason='analysis'
-        WHEN 'children' THEN t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
-        WHEN 'integration' THEN t.held_reason='infra' OR t.held_reason GLOB 'integration_*'
-        ELSE 0 END";
+// Both timer discovery and consumption use the same revision and custody fence.
+// Only a *closed*, proven-unsent publication may leave infra on this path.
+pub(crate) fn task_infra_retries() -> String {
+    format!("SELECT t.id AS task_id, json_extract(t.counters,'$.infra_retry.next_at') AS deadline
+        FROM tasks t WHERE t.status='held' AND json_extract(t.counters,'$.infra_retry.rev')=t.rev
+          AND json_extract(t.counters,'$.infra_retry.next_at') IS NOT NULL
+          AND CASE json_extract(t.counters,'$.infra_retry.kind')
+            WHEN 'launch' THEN t.held_reason='infra'
+            WHEN 'checking' THEN t.held_reason='infra' AND t.result IS NOT NULL
+            WHEN 'analysis' THEN t.held_reason='analysis' AND EXISTS(
+              SELECT 1 FROM task_analysis_subjects s WHERE s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
+                AND s.executor_attempt_id=t.current_attempt_id AND s.analyst_attempt_id IS NULL
+                AND s.verdict IS NULL AND s.closed_at IS NULL)
+            WHEN 'children' THEN t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
+            WHEN 'integration' THEN t.held_reason='infra' AND NOT EXISTS(
+              SELECT 1 FROM integration_steps s WHERE s.task_id=t.id AND s.kind NOT IN ('cleanup','checkpoint_branch')
+                AND s.state IN ('sending','unknown','planned'))
+            ELSE 0 END AND NOT {INFRA_TASK_CUSTODY_OPEN}")
+}
 
-// An unsent publication has closed its step. Auxiliary restart recovery
-// instead needs the original step to remain open for reconciliation.
-pub(crate) const TASK_INTEGRATION_RETRY_READY: &str = "CASE WHEN t.held_reason='infra' THEN
-    NOT EXISTS(SELECT 1 FROM integration_steps s
-      WHERE s.task_id=t.id AND s.kind NOT IN ('cleanup','checkpoint_branch') AND s.state IN ('sending','unknown','planned'))
-    ELSE EXISTS(
-    SELECT 1 FROM integration_steps s WHERE s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
-     AND s.kind<>'checkpoint_branch' AND s.state IN ('sending','unknown','planned')
-    ) AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.task_id=t.id
-      AND s.kind<>'checkpoint_branch' AND s.sender_armed=1 AND s.state IN ('sending','unknown','planned')) END";
-
-pub(crate) const LEGACY_LOCAL_INFRA_KIND: &str = "CASE
-    WHEN t.held_reason='infra' AND t.prev_status='checking' AND t.result IS NOT NULL THEN 'checking'
-    WHEN t.held_reason='infra' AND json_extract(t.counters,'$.launch_failures')>=3
-      AND COALESCE(t.prev_status,'ready') IN ('claimed','ready','running') THEN 'launch'
-    WHEN t.held_reason='analysis' AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'analysis'
-    WHEN t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
-      AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'children'
-    WHEN t.held_reason GLOB 'integration_*' AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'integration'
-    ELSE NULL END";
+pub(crate) fn task_infra_due_on(conn: &Connection, task: &str, now: i64) -> Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM ({}) WHERE task_id=?1 AND deadline<=?2)",
+        task_infra_retries()
+    );
+    Ok(db!(conn.prepare_cached(&sql).and_then(
+        |mut stmt| stmt.query_row(params![task, now], |r| r.get(0))
+    )))
+}
 
 pub(crate) fn task_infra_retry_on(conn: &Connection, task: &str) -> Result<Option<InfraRetry>> {
     let raw: Option<String> = db!(conn
@@ -85,14 +87,6 @@ pub(crate) fn task_infra_retry_on(conn: &Connection, task: &str) -> Result<Optio
 pub(crate) fn task_infra_custody_open_on(conn: &Connection, task: &str) -> Result<bool> {
     Ok(db!(conn.query_row(
         &format!("SELECT {INFRA_TASK_CUSTODY_OPEN} FROM tasks t WHERE id=?1"),
-        [task],
-        |row| row.get(0)
-    )))
-}
-
-pub(crate) fn task_aux_restarts_on(conn: &Connection, task: &str) -> Result<u32> {
-    Ok(db!(conn.query_row(
-        "SELECT COALESCE(json_extract(counters,'$.aux_restarts'),0) FROM tasks WHERE id=?1",
         [task],
         |row| row.get(0)
     )))

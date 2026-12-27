@@ -721,10 +721,13 @@ impl Store {
                 remote_scope_matches_attempt(scope,attempt) && attempt.status == AttemptStatus::Starting
             }) {
                 let transition = reduce_task_execution(&state,&TaskExecutionEvent::LaunchRefused {
-                    scope:scope.clone(),route_failure:false,auth_required:false,permanent:false,
+                    scope:scope.clone(),route_failure:false,auth_required:false,
                     native_work:NativeWorkEvidence::ConfirmedAbsent,stop_op_id:format!("remote-refuse-{}",scope.op_id),
                     gate_superseded:None,
                 })?;
+                if transition.state.held_reason.as_deref() == Some("infra") {
+                    super::infra::retain_infra_failure_tx(tx, &scope.task, scope.rev, tasks::InfraRetryKind::Launch, now)?;
+                }
                 events.extend(persist_task_execution_transition_tx(tx,&transition, now)?);
             }
             events.push(insert_task_event(tx,now,"task.remote_start_refused",&scope.task,json!({"scope":scope,"reason":reason}))?);

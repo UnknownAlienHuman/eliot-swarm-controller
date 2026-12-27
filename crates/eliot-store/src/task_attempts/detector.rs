@@ -11,8 +11,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub(super) const MISSING_SUBMISSION_STOP: &str = "missing-submission-stop-";
 const REVIEW_REQUEST: &str = "review-report-";
 const EXECUTOR_REQUEST: &str = "executor-report-";
-const ANALYST_REQUEST: &str = "analyst-report-";
-const MANAGER_REQUEST: &str = "manager-report-";
+pub(super) const ANALYST_REQUEST: &str = "analyst-report-";
+pub(super) const MANAGER_REQUEST: &str = "manager-report-";
 const OWNER_STEER: &str = "owner-steer-";
 const STEER_RECHECK_MS: i64 = 30_000;
 
@@ -1308,18 +1308,22 @@ pub(super) fn settle_observed_report_tx(
     } else {
         // An explicit idle steer can occupy this terminal's unique outbox
         // slot. A proven refusal must settle it, not insert a second row.
-        let prior: Option<TaskDispatchState> = db!(tx
+        let prior: Option<bool> = db!(tx
             .query_row(
-                "SELECT s.state FROM task_counter_observations o
+                "SELECT s.state='applied' AND s.op_id=?3 || o.source_seq
+                    AND s.applied_turn_id IS ?5 AND o.runtime_id=?6
+                    AND o.native_turn_id<>?5 AND o.source_seq<?4
+                 FROM task_counter_observations o
                  JOIN task_detector_steers s ON s.source_seq=o.source_seq
                  WHERE o.attempt_id=?1 AND o.rev=?2
-                   AND (s.op_id=(?3 || o.source_seq) OR o.source_seq=?4)",
-                params![scope.attempt_id, scope.rev, prefix, source_seq],
-                |row| read_task_enum(row, 0),
+                   AND (s.op_id=(?3 || o.source_seq) OR o.source_seq=?4)
+                 ORDER BY o.source_seq DESC LIMIT 1",
+                params![scope.attempt_id, scope.rev, prefix, source_seq, turn_id, observed_runtime],
+                |row| row.get(0),
             )
             .optional());
         stop_data["reason"] = json!("missing_report");
-        let Some(prior) = prior else {
+        let Some(repeated) = prior else {
             let op_id = format!("{prefix}{source_seq}");
             plan_steer_tx(tx, scope, &op_id, source_seq, now)?;
             stop_data["action"] = json!("steer");
@@ -1334,12 +1338,13 @@ pub(super) fn settle_observed_report_tx(
             )?]);
         };
         stop_data["action"] = json!("reassign");
-        stop_data["detail"] = json!(if prior == TaskDispatchState::Applied {
+        stop_data["detail"] = json!(if repeated {
             "The follow-up turn also ended without a report. Stopping the Attempt."
         } else {
             "The report request could not be dispatched. Stopping the Attempt."
         });
         TaskExecutionEvent::ReportMissing {
+            repeated,
             scope: scope.clone(),
             stop_op_id: format!("{MISSING_REPORT_STOP}{source_seq}"),
         }

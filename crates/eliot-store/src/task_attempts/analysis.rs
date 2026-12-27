@@ -461,9 +461,9 @@ pub(super) fn record_analyst_exit_tx(
     let Some((author, packet)) = assigned else {
         return Ok(None);
     };
+    tasks::restore_analysis_author_tx(tx, &state.task_id, &analyst.id, &author)?;
     if super::super::provider_holds::task_route_hold_on(tx, &analyst.route_binding, None)?.is_some()
     {
-        super::super::tasks::restore_analysis_author_tx(tx, &state.task_id, &analyst.id, &author)?;
         return Ok(None);
     }
     if let Some(stop) = detector::repeated_analyst_omission_on(tx, &state.task_id, state.rev, state.r#gen, &analyst.id, &packet)? {
@@ -471,7 +471,6 @@ pub(super) fn record_analyst_exit_tx(
         reason.analysis_packet_digest = Some(packet.clone());
         reason.analysis_repair_pending = Some(true);
         intents::write_task_intent_reason_tx(tx, &stop, &reason)?;
-        super::super::tasks::restore_analysis_author_tx(tx, &state.task_id, &analyst.id, &author)?;
         super::super::tasks::write_task_infra_retry_tx(tx, &state.task_id, None)?;
         super::super::tasks::sync_task_wait_tx(tx, &state.task_id, Some("analysis"), now)?;
         return Ok(Some(insert_task_event(
@@ -479,28 +478,14 @@ pub(super) fn record_analyst_exit_tx(
             json!({"task_id":state.task_id,"attempt_id":analyst.id,"packet_digest":packet,"stop_id":stop}),
         )?));
     }
-    let restarts = super::super::tasks::record_task_analyst_failure_tx(
-        tx,
-        &state.task_id,
-        &analyst.id,
-        &author,
-    )?;
-    if restarts == 3 {
-        super::infra::schedule_local_retry_tx(
-            tx,
-            &state.task_id,
-            state.rev,
-            super::super::tasks::InfraRetryKind::Analysis,
-            now,
-        )?;
-        super::super::tasks::sync_task_wait_tx(tx, &state.task_id, Some("analysis"), now)?;
-    }
+    super::infra::retain_aux_failure_tx(tx, analyst, tasks::InfraRetryKind::Analysis, now)?;
+    tasks::sync_task_wait_tx(tx, &state.task_id, Some("analysis"), now)?;
     Ok(Some(insert_task_event(
         tx,
         now,
         "task.analyst_failed",
         &state.task_id,
-        json!({"task_id":state.task_id,"attempt_id":analyst.id,"aux_restarts":restarts}),
+        json!({"task_id":state.task_id,"attempt_id":analyst.id}),
     )?))
 }
 
@@ -1373,7 +1358,6 @@ fn enter_task_analysis_packet_tx(
     if active {
         return Ok(Vec::new());
     }
-    super::super::tasks::reset_task_aux_restarts_tx(tx, &scope.task)?;
     super::super::tasks::write_task_infra_retry_tx(tx, &scope.task, None)?;
     let mut evidence = json!({"stop":stop.data, "stop_seq":stop.seq});
     if let Some(previous) = previous_manager_stop {

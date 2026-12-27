@@ -392,8 +392,7 @@ pub(super) fn settle_train_tx(
 ) -> Result<Vec<Event>> {
     use IntegrationTaskOutcome::*;
     let mut events = Vec::new();
-    let mut retry = false;
-    for (i, member) in train.members.iter().enumerate() {
+    for member in &train.members {
         let scope = &member.candidate.author;
         let task = &scope.task;
         let state = load_task_execution_state_on(tx, task)?;
@@ -420,20 +419,11 @@ pub(super) fn settle_train_tx(
             step.id.clone()
         };
         let event = integration_event(tx, task, &receipt, event_kind, now)?;
-        // A proven unsent retry re-admits the original exact stack. Return
-        // followers to their tickets until that new sender is committed.
-        let result = if outcome == NotSent && i > 0 && state.status == TaskStatus::Integrating {
-            Rebased { review: false }
+        let status = settlement::apply_publication_outcome_tx(tx, &state, outcome, now)?;
+        let ticket = if status == TaskStatus::Queued {
+            event.seq
         } else {
-            outcome
-        };
-        let status = settlement::apply_publication_outcome_tx(tx, &state, result, now)?;
-        retry |= status == TaskStatus::Integrating && result == NotSent;
-        let ticket = match status {
-            TaskStatus::Queued if matches!(result, Rebased { .. }) => member.ticket,
-            TaskStatus::Queued => event.seq,
-            TaskStatus::Integrating => member.ticket,
-            _ => 0,
+            0
         };
         set_publication_result_tx(
             tx,
@@ -448,17 +438,6 @@ pub(super) fn settle_train_tx(
                 tx, task, true, now,
             )?);
         }
-    }
-    if retry {
-        insert_step(
-            tx,
-            &ulid::Ulid::generate().to_string(),
-            "push_main",
-            &step.candidate,
-            &step.transport,
-            step.new_oid.as_deref(),
-            now,
-        )?;
     }
     Ok(events)
 }

@@ -819,26 +819,6 @@ fn settle_forge(
             ));
         }
     };
-    let first_rejection = if matches!(name, "not_sent" | "lease_lost") {
-        !db!(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM integration_steps WHERE id<>?1 AND task_id=?2 AND kind=?3
-             AND input=?4 AND new_oid=?5 AND state='failed' AND outcome=?6
-             AND (?6<>'lease_lost' OR (transport=?7 AND json_extract(admissions,'$.forge.old_oid')
-                 IS (SELECT json_extract(admissions,'$.forge.old_oid') FROM integration_steps WHERE id=?1))))",
-            params![
-                step.id,
-                task,
-                kind,
-                encode_json(&step.candidate)?,
-                outgoing_on(step)?,
-                name,
-                encode_json(&step.transport)?
-            ],
-            |r| r.get::<_, bool>(0),
-        ))
-    } else {
-        false
-    };
     let from = if step.phase.effect_pending() {
         StepFrom::ForgePending
     } else {
@@ -885,8 +865,8 @@ fn settle_forge(
     let mut successor = None;
     if integration_control_pending(tx, task)? {
         events.extend(finish_cancelled_preparation(tx, step, now)?);
-    } else if name == "published" || first_rejection || name == "lease_lost" {
-        let next = if name != "published" {
+    } else if name == "published" || name == "lease_lost" {
+        let next = if name == "lease_lost" {
             kind
         } else {
             match publication_policy(tx, step) {
@@ -945,26 +925,18 @@ fn settle_forge(
             step.new_oid.as_deref(),
             now,
         )?;
-        // Re-read a moved lease immediately once. The same rejection leaves
-        // a fresh planned Step for the controller, with no infrastructure hold.
-        if (name == "published" || (name == "lease_lost" && first_rejection))
-            && !step.sender_armed
+        if !step.sender_armed
             && step.sender_process.is_none()
             && (kind != "pr" || step.pr_sender_leased || adopting)
         {
-            successor = Some(next_id.clone());
-        }
-        if name == "lease_lost" && !first_rejection {
-            // A new operation id bypasses the dispatcher's completed-id cache.
-            // Persist the delay so a wake or restart cannot race the retry.
-            refresh_forge_tx(tx, params![next_id, name, now])?;
+            successor = Some(next_id);
         }
         sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
     } else {
         settlement::apply_publication_outcome_tx(
             tx,
             &state,
-            IntegrationTaskOutcome::RetryExhausted,
+            IntegrationTaskOutcome::Blocked,
             now,
         )?;
     }

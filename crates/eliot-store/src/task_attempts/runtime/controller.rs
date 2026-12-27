@@ -118,19 +118,13 @@ impl Store {
             if state.plan_ready && self.cancelled_plan_child(task)?.is_some() {
                 return Ok(Some(Action::Replan));
             }
-            let retry = format!(
-                "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.id=?1 AND (
-                   (({LEGACY_LOCAL_INFRA_KIND}) IS NOT NULL AND json_extract(t.counters,'$.infra_retry.rev') IS NOT t.rev)
-                   OR (t.held_reason='analysis' AND EXISTS(SELECT 1 FROM task_attempts a
-                       WHERE a.attempt_id=t.current_attempt_id AND a.role='analyst' AND a.status IN ('stopped','lost'))))
-                 UNION ALL SELECT 1 FROM ({TASK_LOCAL_INFRA_RETRIES} AND t.id=?1
-                   AND NOT {INFRA_TASK_CUSTODY_OPEN}
-                   AND (json_extract(t.counters,'$.infra_retry.kind')<>'integration' OR ({TASK_INTEGRATION_RETRY_READY}))) WHERE deadline<=?2)"
-            );
-            if db!(conn.prepare_cached(&retry))
-                .query_row(params![task, now], |row| row.get::<_, bool>(0))
-                .map_err(sql_error!())?
-            {
+            let analyst_exit = state.held_reason.as_deref() == Some("analysis")
+                && db!(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+                       WHERE t.id=?1 AND a.role='analyst' AND a.status IN ('stopped','lost'))",
+                    [task], |row| row.get::<_, bool>(0),
+                ));
+            if analyst_exit || crate::tasks::task_infra_due_on(conn, task, now)? {
                 return Ok(Some(Action::Infra));
             }
             if matches!(state.held_reason.as_deref(), Some("analysis" | "children"))
@@ -186,18 +180,15 @@ impl Store {
              UNION SELECT t.id FROM tasks t WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0
                AND {TASK_MANAGER_AUTO_DUE}
              UNION SELECT t.id FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id
-               WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL
-                 AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3"
+               WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL"
         );
         let sql = format!(
                 "{TASK_RUNTIME_DISPATCH}
                  {ready}
+                 UNION SELECT task_id FROM ({}) WHERE deadline<=?1
                  UNION SELECT task_id FROM dispatch
                  UNION SELECT task_id FROM task_detector_steers WHERE state IN ('planned','sending','unknown')
                  UNION SELECT task_id FROM ({TASK_WORKSPACE_CLEANUPS})
-                 UNION SELECT t.id FROM tasks t WHERE t.status='held'
-                   AND ({LEGACY_LOCAL_INFRA_KIND}) IS NOT NULL
-                   AND json_extract(t.counters,'$.infra_retry.rev') IS NOT t.rev
                  UNION SELECT t.id FROM tasks t
                       WHERE t.status='held' AND t.held_reason='children' AND t.plan_pending_id IS NOT NULL
                  UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
@@ -205,7 +196,8 @@ impl Store {
                  UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                       WHERE t.held_reason='analysis' AND a.role='analyst'
                         AND a.status IN ('stopped','lost')
-                 ORDER BY task_id"
+                 ORDER BY task_id",
+                crate::tasks::task_infra_retries()
             );
         let mut statement = self.connection
             .prepare_cached(&sql.replace(":cleanup_root", "?4")).map_err(sql_error!())?;
@@ -399,7 +391,6 @@ impl Store {
                UNION ALL SELECT t.id,s.executor_attempt_id,0
                FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
                WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL
-                 AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3
                UNION ALL SELECT t.id,t.split_by_attempt_id,1 FROM tasks t
                WHERE t.mode='aggregate' AND t.kind='report' AND t.plan_ready AND t.plan_pending_id IS NULL
                  AND t.current_attempt_id IS NULL AND (t.status='review' OR t.held_reason='children')
@@ -448,8 +439,6 @@ impl Store {
         let mut statement = self.connection.prepare_cached(
             &format!("{TASK_RUNTIME_DISPATCH},
                 infra_probes AS ({TASK_INFRA_PROBES}),
-                local_infra_retries AS ({TASK_LOCAL_INFRA_RETRIES} AND NOT {INFRA_TASK_CUSTODY_OPEN}
-                  AND (json_extract(t.counters,'$.infra_retry.kind')<>'integration' OR ({TASK_INTEGRATION_RETRY_READY}))),
                 claim_waits AS (
                     SELECT t.id AS task_id,r.created_at,b.value AS blocker FROM tasks t
                     JOIN task_admissions r ON r.id=(SELECT id FROM task_admissions
@@ -492,7 +481,7 @@ impl Store {
                     UNION ALL SELECT task_id,deadline FROM infra_probes WHERE closed AND deadline IS NOT NULL
                        AND task_id NOT IN (SELECT key FROM json_each(?2))
                        AND (task_id,json_extract(scope_json,'$.op_id')) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='infra_probe')
-                    UNION ALL SELECT task_id,deadline FROM local_infra_retries
+                    UNION ALL SELECT task_id,deadline FROM ({})
                        WHERE task_id NOT IN (SELECT key FROM json_each(?2))
                     UNION ALL SELECT t.id,rr.next_poll_at_ms {REMOTE_IMPORT_WORK}
                        AND t.id NOT IN (SELECT key FROM json_each(?2))
@@ -508,7 +497,7 @@ impl Store {
                 {key_filter}
                 GROUP BY task_id
                 UNION ALL SELECT NULL,MIN(deadline) FROM ({}) {key_filter} HAVING COUNT(*)>0",
-                detector::task_detector_steer_dispatch_sql(), Self::publication_deadlines())
+                crate::tasks::task_infra_retries(), detector::task_detector_steer_dispatch_sql(), Self::publication_deadlines())
             .replace(":cleanup_root", "?5")
         ).map_err(sql_error!())?;
         let mut rows = statement

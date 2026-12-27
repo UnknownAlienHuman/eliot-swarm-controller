@@ -7,9 +7,9 @@ use super::task_attempts::{
     persist_task_result_transition_tx, task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
-    InfraRetryKind, PENDING_TASK_DONE, SUPERSEDED_CHECK_WRITER, TASK_DONE_DISPATCHABLE,
-    TASK_DONE_DUE, bind_task_secret_scan_tx, record_report_gate_tx, record_task_queue_ticket_tx,
-    replace_task_check_result_tx, settle_task_submission_tx, task_infra_retry_on, task_summary,
+    PENDING_TASK_DONE, SUPERSEDED_CHECK_WRITER, TASK_DONE_DISPATCHABLE, TASK_DONE_DUE,
+    bind_task_secret_scan_tx, record_report_gate_tx, record_task_queue_ticket_tx,
+    replace_task_check_result_tx, settle_task_submission_tx, task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -393,16 +393,22 @@ impl Store {
                 Ok(checks) => checks,
                 Err(error) if matches!(error.code, ErrorCode::Unsupported | ErrorCode::SourceIntegrity) => {
                     let result_transition = reduce_task_execution(&state, &TaskExecutionEvent::RemoteResultSubmitted { scope: scope.clone() })?;
+                    let repeated = repeated_result_issue(tx, scope, "task.remote_result_rejected", &error.message)?;
+                    let outcome = if repeated { TaskCheckTransition::RepeatedRed } else { TaskCheckTransition::Red };
                     let check_transition = reduce_task_execution(&result_transition.state, &TaskExecutionEvent::ChecksSettled {
-                        scope: scope.clone(), outcome: eliot_core::TaskCheckTransition::Red, continuation: None,
+                        scope: scope.clone(), outcome, continuation: None,
                     })?;
                     let mut events = persist_task_result_transition_tx(tx, &result_transition, now)?;
-                    events.push(insert_task_event(tx, now, "task.remote_result_rejected", &scope.task, json!({
+                    let event = insert_task_event(tx, now, "task.remote_result_rejected", &scope.task, json!({
                         "scope":scope,"provider":vendor,"repository_id":repository_id,"task_id":task_id,
                         "session_id":session_id,"terminal_id":terminal_id,"branch":branch,"oid":oid,
                         "base":base,"tree":tree,"detail":error.message,
-                    }))?);
+                    }))?;
                     events.extend(persist_task_result_transition_tx(tx, &check_transition, now)?);
+                    if repeated {
+                        events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
+                    }
+                    events.push(event);
                     events.sort_unstable_by_key(|event| event.seq);
                     return Ok(Change { value: false, events });
                 }
@@ -1011,7 +1017,8 @@ impl Store {
                     return Ok(events);
                 }
                 TaskDoneObservation::MissingReport if task.kind == TaskKind::Report => {
-                    (TaskResultTransition::MissingReport, "task.false_done", Some(MISSING_REPORT_DETAIL.to_owned()))
+                    let repeated = repeated_result_issue(tx, scope, "task.false_done", MISSING_REPORT_DETAIL)?;
+                    (TaskResultTransition::MissingReport { repeated }, "task.false_done", Some(MISSING_REPORT_DETAIL.to_owned()))
                 }
                 TaskDoneObservation::Report if task.kind == TaskKind::Report => {
                     let artifact = submission.request.text.as_ref().filter(|text| !text.trim().is_empty())
@@ -1039,14 +1046,14 @@ impl Store {
             })?;
             settle_task_submission_tx(tx, scope, submission.seq, result.as_ref())?;
             let mut data = json!({
-                "scope":scope,"submission_seq":submission.seq,"detail":detail,"verification_rejected":rejected,"false_done":transition.state.false_done,
+                "scope":scope,"submission_seq":submission.seq,"detail":detail,"verification_rejected":rejected,
             });
             if let Some(code) = failure_code {
                 data["code"] = json!(code.as_str());
             }
             let event = insert_task_event(tx, now, event_kind, &scope.task, data)?;
             let mut events = persist_task_execution_transition_tx(tx, &transition, now)?;
-            if event_kind == "task.false_done" && transition.state.false_done >= 2 {
+            if transition.state.held_reason.as_deref() == Some("analysis") {
                 events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }
             events.push(event);
@@ -1355,13 +1362,13 @@ impl Store {
                 ),
                 TaskCheckOutcome::Failed { exit_code, findings, output_digest } => (
                     "failed", Some(exit_code), Some(findings), None, output_digest,
-                    TaskCheckTransition::VerifiedRed, "task.checks_red",
+                    TaskCheckTransition::Red, "task.checks_red",
                 ),
                 // A missing build product can be temporary. Only a repeated
                 // pre-spawn refusal on the same frozen check warrants rework.
                 TaskCheckOutcome::Rejected(detail) => match &run {
-                    Some(run) if repeated_spawn_refusal(tx, task, run)? => (
-                        "failed", None, Some(detail), None, None, TaskCheckTransition::InfraRework, "task.checks_red",
+                    Some(run) if repeated_spawn_refusal(tx, run)? => (
+                        "failed", None, Some(detail), None, None, TaskCheckTransition::Red, "task.checks_red",
                     ),
                     Some(_) => (
                         "error", None, None, Some(detail), None, TaskCheckTransition::Error, "task.check_infra",
@@ -1391,15 +1398,10 @@ impl Store {
                 if changed != 1 {
                     return Ok(Vec::new());
                 }
-                if status == "error"
-                    && reason.as_deref() == Some(CHECK_INTERRUPTED)
-                    && state.status == TaskStatus::Checking
-                    && let Some(retry_id) = rearm_interrupted_initial_check_tx(tx, task, &work.result)?
-                {
-                    let event = insert_task_event(tx, now, "task.check_rearmed", &scope.task, json!({
-                        "scope":scope, "interrupted_check_run_id":run.id, "check_run_id":retry_id,
-                    }))?;
-                    return Ok(vec![event]);
+                if disposition == TaskCheckTransition::Error {
+                    super::task_attempts::retain_infra_failure_tx(
+                        tx, task, scope.rev, super::tasks::InfraRetryKind::Checking, now,
+                    )?;
                 }
                 if status == "passed" && !run.last {
                     return Ok(Vec::new());
@@ -1419,17 +1421,21 @@ impl Store {
                     params![task, now, encode_json(ids)?],
                 ));
             }
-            let prior_check = if disposition == TaskCheckTransition::VerifiedRed
+            let prior_check = if disposition == TaskCheckTransition::Red
                 && let (Some(run), Some(exit)) = (run.as_ref(), exit_code)
             {
                 prior_matching_check_failure_on(tx, run, exit, output_digest.as_deref())?
             } else {
                 None
             };
-            if prior_check.is_some() {
-                disposition = TaskCheckTransition::RepeatedVerifiedRed;
+            let repeated = match (run.as_ref(), findings.as_deref()) {
+                (None, Some(detail)) => repeated_result_issue(tx, scope, event_kind, detail)?,
+                _ => prior_check.is_some(),
+            };
+            if repeated {
+                disposition = TaskCheckTransition::RepeatedRed;
             }
-            let continuation = findings.as_ref().filter(|_| state.current_attempt.as_ref().is_some_and(
+            let continuation = findings.as_ref().filter(|_| !repeated && state.current_attempt.as_ref().is_some_and(
                 |attempt| attempt.status == AttemptStatus::Parked
             )).map(|findings| task_check_continuation_on(
                 tx,
@@ -1445,19 +1451,22 @@ impl Store {
             })?;
             let mut data = json!({
                 "scope":scope,"check_run_id":run.as_ref().map(|run| &run.id),"check_run_ids":check_run_ids,
-                "exit_code":exit_code,"reason":reason,"detail":findings,"false_done":transition.state.false_done,
+                "exit_code":exit_code,"reason":reason,"detail":findings,
             });
             if let Some(prior) = prior_check {
                 data["prior_check_run_id"] = json!(prior);
+            }
+            if disposition != TaskCheckTransition::Error
+                && super::tasks::task_infra_retry_on(tx, task)?.is_some_and(|r| r.kind == super::tasks::InfraRetryKind::Checking)
+            {
+                super::tasks::write_task_infra_retry_tx(tx, task, None)?;
             }
             let event = insert_task_event(tx, now, event_kind, &scope.task, data)?;
             let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
             if transition.state.status == TaskStatus::Queued {
                 record_task_queue_ticket_tx(tx, task, event.seq)?;
             }
-            if disposition == TaskCheckTransition::RepeatedVerifiedRed
-                || disposition == TaskCheckTransition::Red && transition.state.false_done >= 2
-            {
+            if transition.state.held_reason.as_deref() == Some("analysis") {
                 events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }
             events.push(event);
@@ -2148,12 +2157,27 @@ fn passed_result_check_on(
         .then(|| (id.clone(), key)))
 }
 
-fn repeated_spawn_refusal(tx: &Transaction<'_>, task: &str, run: &TaskCheckRun) -> Result<bool> {
-    if !task_infra_retry_on(tx, task)?
-        .is_some_and(|retry| retry.kind == InfraRetryKind::Checking && retry.next_at.is_none())
-    {
-        return Ok(false);
-    }
+// No CheckRun exists for a rejected result. Compare the last settled
+// submission, not the number of callbacks or attempts at observing it.
+fn repeated_result_issue(
+    conn: &Connection,
+    scope: &CommandScope,
+    kind: &str,
+    detail: &str,
+) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT COALESCE((SELECT kind=?3 AND json_extract(data,'$.detail')=?4
+              AND json_extract(data,'$.scope.op_id')<>?5 AND json_extract(data,'$.check_run_id') IS NULL
+           FROM events WHERE source='daemon' AND kind IN ('task.false_done','task.result_report',
+              'task.checks_red','task.checks_green','task.remote_result_rejected','task.analysis_requested')
+             AND json_extract(data,'$.scope.task')=?1 AND json_extract(data,'$.scope.rev')=?2
+           ORDER BY seq DESC LIMIT 1),0)",
+        params![scope.task, scope.rev, kind, detail, scope.op_id],
+        |row| row.get(0),
+    )))
+}
+
+fn repeated_spawn_refusal(tx: &Transaction<'_>, run: &TaskCheckRun) -> Result<bool> {
     // A retry of a different check, or a prior timeout/permission error,
     // supplies no evidence about this executable. Compare typed receipts.
     Ok(db!(tx.query_row(
@@ -2162,8 +2186,8 @@ fn repeated_spawn_refusal(tx: &Transaction<'_>, task: &str, run: &TaskCheckRun) 
           AND prior.attempt_id=cur.attempt_id AND prior.subject_key=cur.subject_key
           AND prior.check_id=cur.check_id AND prior.attempt_n=cur.attempt_n-1
          WHERE cur.id=?1 AND cur.status='running' AND prior.status='error'
-           AND json_extract(prior.local_receipt,'$.completed.Rejected') IS NOT NULL
-           AND json_extract(cur.local_receipt,'$.completed.Rejected') IS NOT NULL
+           AND json_extract(prior.local_receipt,'$.completed.Rejected')=
+                json_extract(cur.local_receipt,'$.completed.Rejected')
            AND json_extract(prior.local_receipt,'$.process') IS NULL
            AND json_extract(cur.local_receipt,'$.process') IS NULL)",
         [&run.id],
@@ -2369,43 +2393,6 @@ pub(super) fn enqueue_integration_checks(
         .collect()
 }
 
-fn rearm_interrupted_initial_check_tx(
-    tx: &Transaction<'_>,
-    task: &str,
-    result: &TaskResult,
-) -> Result<Option<String>> {
-    let mut replacement = result.clone();
-    let (scope, ids, revision) = match &mut replacement {
-        TaskResult::Change {
-            scope,
-            check_run_ids: Some(ids),
-            workflow_rev,
-            ..
-        }
-        | TaskResult::NoChange {
-            scope,
-            check_run_ids: Some(ids),
-            workflow_rev,
-            ..
-        } => (scope, ids, *workflow_rev),
-        _ => return Ok(None),
-    };
-    let Some((index, retry_id)) = retry_frozen_check_tx(
-        tx,
-        scope,
-        &check_result_subject(result),
-        ids,
-        revision,
-        false,
-    )?
-    else {
-        return Ok(None);
-    };
-    ids[index] = retry_id.clone();
-    replace_task_check_result_tx(tx, task, &replacement)?;
-    Ok(Some(retry_id))
-}
-
 fn change_check_subject(
     scope: &CommandScope,
     base: &str,
@@ -2451,7 +2438,6 @@ pub(super) fn retry_frozen_check_tx(
     subject: &Value,
     ids: &[String],
     revision: i64,
-    integration: bool,
 ) -> Result<Option<(usize, String)>> {
     // A replacement has a restart ID even if its environment changed and
     // attempt_n started over. Never re-arm that replacement.
@@ -2460,7 +2446,7 @@ pub(super) fn retry_frozen_check_tx(
             "SELECT frozen.key,check_id,local_receipt,COALESCE(detector_fingerprint,'')
          FROM json_each(?1) frozen JOIN check_runs c ON c.id=frozen.value
          WHERE task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5
-           AND status='error' AND CASE WHEN ?7 THEN detector_fingerprint='integration' ELSE reason=?8 END
+           AND status='error' AND detector_fingerprint='integration'
            AND c.id=?6 || '-' || check_id AND reason=json_extract(local_receipt,'$.completed.Error')",
             params![
                 encode_json(&ids)?,
@@ -2468,9 +2454,7 @@ pub(super) fn retry_frozen_check_tx(
                 scope.rev,
                 scope.r#gen,
                 scope.attempt_id,
-                scope.op_id,
-                integration,
-                CHECK_INTERRUPTED
+                scope.op_id
             ],
             |row| Ok((
                 row.get::<_, u32>(0)? as usize,
@@ -2483,8 +2467,7 @@ pub(super) fn retry_frozen_check_tx(
     let Some((index, check, raw, detector)) = original else {
         // A pre-upgrade pass may refer to a retired command. Rebuild the
         // same tree with the required command, preserving the other receipts.
-        if integration
-            && let Some((check, command)) = stale_frozen_check_on(tx, scope, revision, ids)?
+        if let Some((check, command)) = stale_frozen_check_on(tx, scope, revision, ids)?
             && let Some(index) = ids
                 .iter()
                 .position(|id| result_check_id_matches(id, scope, &check))
@@ -2588,8 +2571,7 @@ fn prior_matching_check_failure_on(
     };
     Ok(db!(conn.query_row(
         "SELECT p.id,p.status,p.exit_code,p.output_digest,p.local_receipt FROM check_runs p
-          JOIN check_runs c ON p.task_id=c.task_id AND p.rev=c.rev AND p.gen=c.gen
-             AND p.attempt_id=c.attempt_id AND p.check_id=c.check_id
+          JOIN check_runs c ON p.task_id=c.task_id AND p.rev=c.rev AND p.check_id=c.check_id
           WHERE c.id=?1 AND p.id<>c.id AND p.finished_at<=c.started_at
             AND p.status IN ('passed','failed','error')
           ORDER BY p.finished_at DESC,p.started_at DESC,p.id DESC LIMIT 1",
@@ -3655,7 +3637,6 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
         let state = load_task_execution_state_on(&store.connection, "fixture").unwrap();
         assert_eq!(state.status, if n == 3 { TaskStatus::Held } else { TaskStatus::Running });
         assert_eq!(state.current_attempt.unwrap().id, "executor");
-        assert_eq!(state.false_done, 0);
         if n == 3 {
             assert_eq!(red.data["prior_check_run_id"], "done-b-verify");
             assert_eq!(events.iter().filter(|event| event.kind == "task.analysis_requested").count(), 1);

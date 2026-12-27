@@ -200,30 +200,6 @@ pub(crate) fn migrate_task_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()
     Ok(())
 }
 
-pub(crate) fn reset_task_aux_restarts_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE tasks SET counters=json_set(counters,'$.aux_restarts',0) WHERE id=?1",
-        [task]
-    ));
-    Ok(())
-}
-
-pub(crate) fn record_task_analyst_failure_tx(
-    tx: &Transaction<'_>,
-    task: &str,
-    analyst: &str,
-    author: &str,
-) -> Result<u32> {
-    Ok(db!(tx.query_row(
-        "UPDATE tasks SET current_attempt_id=?3,counters=json_set(counters,'$.aux_restarts',
-            COALESCE(json_extract(counters,'$.aux_restarts'),0)+1)
-         WHERE id=?1 AND status='held' AND held_reason='analysis' AND current_attempt_id=?2
-         RETURNING json_extract(counters,'$.aux_restarts')",
-        params![task, analyst, author],
-        |row| row.get(0),
-    )))
-}
-
 pub(crate) fn restore_analysis_author_tx(
     tx: &Transaction<'_>,
     task: &str,
@@ -494,7 +470,6 @@ pub(crate) fn commit_task_plan_tx(
     }
     let rows = db!(tx.execute(
         "UPDATE tasks SET rev=?2,children=?3,plan_ready=1,split_by_attempt_id=?4,
-           counters=json_set(counters,'$.aux_restarts',0),
            current_attempt_id=NULL,result=NULL,gate_wait=NULL,updated_at=?5,mode=?8,kind=?9
          WHERE id=?1 AND rev=?6 AND plan_pending_id=?7",
         params![
@@ -526,8 +501,9 @@ pub(crate) fn commit_task_plan_tx(
 }
 
 pub(crate) fn initial_task_counters() -> Result<String> {
+    // Rollback: the previous reader requires both numeric keys on new rows.
     encode_json(&json!({
-        "false_done":0, "review_rejects":0, "launch_failures":0, "aux_restarts":0,
+        "false_done":0, "launch_failures":0, "review_rejects":0,
         "stop_blocks":0, "replacements":0, "no_progress_turns":0, "no_progress":0,
         "restarts_10min":0, "cant":0,
     }))
@@ -772,7 +748,6 @@ pub(crate) fn apply_task_execution_state_tx(
     state: &eliot_core::TaskExecutionState,
     now: i64,
 ) -> Result<()> {
-    let launch_failures = i64::from(state.launch_failures);
     // A reviewer stopping without approval relinquishes the rebase reservation.
     let review_stopping = state.status == TaskStatus::Review
         && state.current_attempt.as_ref().is_some_and(|a| {
@@ -790,10 +765,10 @@ pub(crate) fn apply_task_execution_state_tx(
         .map(|attempt| attempt.id.as_str());
     let changed = db!(tx.execute(
         "UPDATE tasks SET status=?2,gen=?3,
-             queue_ticket=CASE WHEN ?10 OR ?2 IN ('held','done','cancelled','running','ready') THEN 0 ELSE queue_ticket END,
-             counters=json_set(CASE WHEN gen<>?3 THEN json_set(counters,
+             queue_ticket=CASE WHEN ?4 OR ?2 IN ('held','done','cancelled','running','ready') THEN 0 ELSE queue_ticket END,
+             counters=CASE WHEN gen<>?3 THEN json_set(counters,
                  '$.no_progress_turns',0,'$.no_progress',0,'$.review_rejects',0)
-                 ELSE counters END,'$.launch_failures',?4,'$.false_done',?9),held_reason=?5,
+                 ELSE counters END,held_reason=?5,
              prev_status=CASE WHEN ?5='infra' AND status<>'held'
                         THEN CASE status WHEN 'claimed' THEN 'ready' ELSE status END ELSE prev_status END,
              current_attempt_id=?6,updated_at=?7 WHERE id=?1 AND rev=?8",
@@ -801,13 +776,11 @@ pub(crate) fn apply_task_execution_state_tx(
             state.task_id,
             enum_text(state.status)?,
             state.r#gen,
-            launch_failures,
+            review_stopping,
             state.held_reason,
             current_attempt,
             now,
             state.rev,
-            i64::from(state.false_done),
-            review_stopping,
         ],
     ));
     if changed != 1 {
@@ -962,8 +935,7 @@ pub(crate) fn store_recheck_tx(
 
 pub(crate) fn reset_task_infra_recovery_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
     db!(tx.execute(
-        "UPDATE tasks SET prev_status=NULL,held_reason_before=NULL,
-                   counters=json_set(counters,'$.aux_restarts',0) WHERE id=?1",
+        "UPDATE tasks SET prev_status=NULL,held_reason_before=NULL WHERE id=?1",
         [task]
     ));
     Ok(())
@@ -1106,7 +1078,7 @@ pub(crate) fn settle_task_submission_tx(
 ) -> Result<()> {
     let changed = db!(tx.execute(
         "UPDATE tasks SET done_seq=?4,result=?5,counters=json_remove(CASE WHEN ?5 IS NOT NULL THEN
-             json_set(counters,'$.no_progress_turns',0,'$.no_progress',0,'$.aux_restarts',0,'$.cant',0) ELSE counters END,'$.done_wait')
+             json_set(counters,'$.no_progress_turns',0,'$.no_progress',0,'$.cant',0) ELSE counters END,'$.done_wait')
          WHERE id=?1 AND rev=?2 AND gen=?3 AND done_seq<?4",
         params![
             scope.task,
@@ -1713,21 +1685,6 @@ pub(crate) fn clear_review_task_gate_tx(
 pub(crate) fn clear_task_plan_readiness_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
     db!(tx.execute("UPDATE tasks SET plan_ready=0 WHERE id=?1", [task]));
     Ok(())
-}
-
-pub(crate) fn record_task_manager_failure_tx(
-    tx: &Transaction<'_>,
-    task: &str,
-    attempt: &str,
-) -> Result<Option<i64>> {
-    tx.query_row(
-        "UPDATE tasks SET counters=json_set(counters,'$.aux_restarts',COALESCE(json_extract(counters,'$.aux_restarts'),0)+1)
-         WHERE id=?1 AND current_attempt_id=?2 AND plan_pending_id IS NULL
-           AND EXISTS(SELECT 1 FROM task_attempts a WHERE a.attempt_id=?2
-                      AND a.status<>'stopped' AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))
-         RETURNING json_extract(counters,'$.aux_restarts')",
-        params![task, attempt], |row| row.get(0),
-    ).optional().map_err(sql_error!())
 }
 
 pub(crate) fn pin_task_workflow_tx(

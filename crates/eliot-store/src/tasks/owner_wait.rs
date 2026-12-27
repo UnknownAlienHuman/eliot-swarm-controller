@@ -312,43 +312,39 @@ pub(crate) fn task_owner_wait_on(
                 |row| row.get(0),
             )
             .optional());
-    } else if reason == "infra" {
-        let rev = db!(
-            conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row
-                .get::<_, i64>(0))
-        );
-        wait.owner_action = Some(infra_fixed_owner_action(task, rev));
-        if let Some(deadline) = task_infra_probe_deadline_on(conn, task)? {
-            wait.next_at_ms = Some(deadline);
-            wait.owner_action = None;
-            wait.next_step =
-                "Swarm will recheck the approved origin/main base before another claim.".to_owned();
-        } else if let Some(retry) = task_infra_retry_on(conn, task)?
-            && retry.next_at.is_some()
+    } else if matches!(reason, "infra" | "children" | "analysis") {
+        if reason == "infra" {
+            let rev = db!(conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row.get(0)));
+            wait.owner_action = Some(infra_fixed_owner_action(task, rev));
+            if let Some(deadline) = task_infra_probe_deadline_on(conn, task)? {
+                wait.next_at_ms = Some(deadline);
+                wait.owner_action = None;
+                wait.next_step = "Swarm will recheck the approved origin/main base before another claim.".into();
+            }
+        }
+        if wait.next_at_ms.is_none() && let Some(retry) = task_infra_retry_on(conn, task)?
+            && retry.pending()
         {
+            let step = match (reason, retry.kind) {
+                ("infra", InfraRetryKind::Checking) => "Swarm will retry outstanding checks on the frozen result after custody closes.",
+                ("infra", InfraRetryKind::Integration) => "Publication was not sent. Swarm will recheck custody and the Candidate before fresh admission.",
+                ("infra", InfraRetryKind::Launch) => "Swarm will recheck launch admission after prior custody closes.",
+                ("analysis", InfraRetryKind::Analysis) | ("children", InfraRetryKind::Children) =>
+                    "Swarm will recheck assignment on the same subject after custody closes.",
+                _ => return Ok(wait),
+            };
+            if let Some((route, detail)) = retry.failed_profile && retry.next_at.is_none() {
+                wait.next_step = format!("Launch failed on {route}: {detail}");
+                wait.owner_action = Some(infra_fixed_owner_action(task, retry.rev));
+                return Ok(wait);
+            }
             wait.next_at_ms = retry.next_at;
             wait.owner_action = None;
-            wait.next_step = match retry.kind {
-                InfraRetryKind::Checking => "Swarm will retry the outstanding checks on the same frozen result after prior custody closes.",
-                InfraRetryKind::Integration => {
-                    wait.next_step = "Publication was not sent. Swarm will retry with fresh checks after custody closes, or request a new result if evidence is missing.".into();
-                    return Ok(wait);
-                }
-                _ => "Swarm will recheck admission for one bounded launch after prior custody closes.",
-            }.to_owned();
+            wait.next_step = step.into();
+            if retry.kind == InfraRetryKind::Integration {
+                return Ok(wait);
+            }
         }
-    } else if (matches!(reason, "analysis" | "children") || reason.starts_with("integration_"))
-        && let Some(retry) = task_infra_retry_on(conn, task)?
-        && retry.next_at.is_some()
-    {
-        wait.next_at_ms = retry.next_at;
-        wait.next_step = match retry.kind {
-            InfraRetryKind::Analysis => "Swarm will recheck analyst admission on the same subject after prior custody closes.",
-            InfraRetryKind::Children => "Swarm will recheck manager admission after prior custody closes.",
-            InfraRetryKind::Integration => "Swarm will reset the exhausted auxiliary series after sender custody closes. Origin reconciliation continues on the recorded step.",
-            InfraRetryKind::Launch | InfraRetryKind::Checking => return Ok(wait),
-        }.to_owned();
-        wait.owner_action = None;
     }
     let result_evidence = match reason {
         "infra" => task_result_wait_on(
@@ -380,9 +376,7 @@ pub(crate) fn task_owner_wait_on(
     } else if reason != "queued" {
         let mut detail: String = db!(conn.query_row(
             "SELECT CASE ?2
-                WHEN 'infra' THEN CASE WHEN json_extract(t.counters,'$.launch_failures')>0
-                    THEN printf('Recorded launch failures: %d.',json_extract(t.counters,'$.launch_failures'))
-                    ELSE 'An infrastructure receipt requires attention.' END
+                WHEN 'infra' THEN 'An infrastructure receipt requires attention.'
                 WHEN 'provider' THEN COALESCE('Provider hold ' || t.provider_wait_scope || '.',
                     'The selected route could not start or continue.')
                 WHEN 'dependency' THEN COALESCE('Waiting for ' || (

@@ -221,8 +221,8 @@ impl TaskRuntimeIntent {
 pub enum TaskLaunchRefusal<'a> {
     Provider(core::ProviderRestrictionKind),
     LocalRoute(core::TaskRouteWait),
-    /// Bounded, redacted detail for the existing launch notification.
-    Profile(&'a str),
+    /// Bounded, redacted detail for a refusal that requires repair.
+    Permanent(&'a str),
     /// The configured command could not be launched; no input was sent.
     Harness(&'a str),
     AdoptionProject,

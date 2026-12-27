@@ -507,11 +507,6 @@ pub struct TaskExecutionState {
     pub status: TaskStatus,
     pub rev: i64,
     pub r#gen: i64,
-    pub launch_failures: u32,
-    #[serde(default)]
-    pub launch_infra_trial: bool,
-    #[serde(default)]
-    pub false_done: u32,
     pub held_reason: Option<String>,
     pub current_attempt: Option<TaskAttempt>,
     pub pending_cancel: bool,
@@ -610,9 +605,7 @@ pub enum TaskExecutionEvent {
         previous: TaskStatus,
         resume: Option<(CommandScope, TaskCheckContinuation)>,
     },
-    InfraAuxFixed {
-        aux_restarts: u32,
-    },
+    InfraAuxFixed,
     IntegrationStarted,
     PublicationRecheck {
         author: TaskAttempt,
@@ -687,6 +680,7 @@ pub enum TaskExecutionEvent {
     /// The one report request ended unanswered or was proven undeliverable.
     ReportMissing {
         scope: CommandScope,
+        repeated: bool,
         stop_op_id: String,
     },
     Edit {
@@ -793,18 +787,12 @@ pub enum TaskExecutionEvent {
         scope: CommandScope,
         route_failure: bool,
         #[serde(default)]
-        permanent: bool,
-        #[serde(default)]
         auth_required: bool,
         native_work: NativeWorkEvidence,
         stop_op_id: String,
         /// An unsent executor start lost its approved admission basis.
         #[serde(default)]
         gate_superseded: Option<ExecutorGateRevocation>,
-    },
-    ClaimTtl {
-        scope: CommandScope,
-        stop_op_id: String,
     },
     ManagerPlan {
         scope: CommandScope,
@@ -850,8 +838,8 @@ pub enum IntegrationTaskOutcome {
     Published,
     LeaseLost,
     Unknown,
-    NotSent,
-    RetryExhausted,
+    OriginRestored,
+    Blocked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -860,9 +848,7 @@ pub enum TaskCheckTransition {
     GreenQueue,
     GreenReview,
     Red,
-    VerifiedRed,
-    RepeatedVerifiedRed,
-    InfraRework,
+    RepeatedRed,
     Error,
     SecretFound,
     SecretScannerUnavailable,
@@ -1062,11 +1048,9 @@ lifecycle_rules! {
         LAUNCH_LOCAL_ROUTE: [Claimed] "launch_failed" ["initial_route_refused_before_dispatch"] => Some(TaskStatus::Ready);
         LAUNCH_CLAIM_GATE_STALE: [Claimed] "launch_failed" ["claim_gate_superseded"] => Some(TaskStatus::Ready);
         LAUNCH_REPLACEMENT_GATE_STALE: [Claimed] "launch_failed" ["replacement_gate_superseded"] => Some(TaskStatus::Held), "gate:replace_executor";
-        LAUNCH_RETRY: [Claimed] "launch_failed" ["other_below_limit"] => Some(TaskStatus::Ready);
-        LAUNCH_LIMIT: [Claimed] "launch_failed" ["other_at_limit"] => Some(TaskStatus::Held), "infra";
+        LAUNCH_INFRA: [Claimed] "launch_failed" ["infrastructure"] => Some(TaskStatus::Held), "infra";
         RESUME_ROUTE: [Running] "resume_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
-        RESUME_RETRY: [Running] "resume_failed" ["other_below_limit"] => Some(TaskStatus::Ready);
-        RESUME_LIMIT: [Running] "resume_failed" ["other_at_limit"] => Some(TaskStatus::Held), "infra";
+        RESUME_FRESH: [Running] "resume_failed" ["fresh_session"] => Some(TaskStatus::Ready);
         ROUTE_WAIT: [Running] "route_wait" ["retained_start_refused_before_dispatch"] => Some(TaskStatus::Held);
         ADOPTED_ROUTE_WAIT: [Claimed] "route_wait" ["adopted_start_refused_before_dispatch"] => Some(TaskStatus::Held);
         ADOPTED_ROUTE_CONTINUE: [Held] "route_restored" ["adopted_route_current"] => Some(TaskStatus::Claimed);
@@ -1075,8 +1059,6 @@ lifecycle_rules! {
         PROVIDER_HOLD: [Running] "provider_hold" ["active_route_hold"] => Some(TaskStatus::Held), "provider";
         PROVIDER_CONTINUE: [Held] "hold_lifted" ["provider_parked_attempt"] => Some(TaskStatus::Running);
         PROVIDER_RECLAIM: [Held] "hold_lifted" ["provider_absent_start"] => Some(TaskStatus::Ready);
-        CLAIM_TTL_RETRY: [Claimed] "claim_ttl" ["below_limit"] => Some(TaskStatus::Ready);
-        CLAIM_TTL_LIMIT: [Claimed] "claim_ttl" ["at_limit"] => Some(TaskStatus::Held), "infra";
         RESULT_BLOCKED: [Running] "blocked" ["executor_blocked"] => Some(TaskStatus::Held);
         RESULT_CANT_ANALYSIS: [Running] "blocked" ["repeated_cant"] => Some(TaskStatus::Held), "analysis";
         RESULT_CHANGE: [Running] "result_change" ["committed_diff"] => Some(TaskStatus::Checking);
@@ -1086,8 +1068,8 @@ lifecycle_rules! {
         REMOTE_IMPORT_UNAVAILABLE: [Running, Held] "cloud_import" ["import_unavailable"] => Some(TaskStatus::Held), "infra:cloud_import";
         REMOTE_IMPORT_SECRET_FOUND: [Running, Held] "cloud_import" ["import_secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
         REMOTE_TERMINAL_FAILURE_ANALYSIS: [Running] "cloud_terminal_failed" ["terminal_fail_or_cancel_analysis"] => Some(TaskStatus::Held), "analysis";
-        RESULT_MISSING: [Running] "result_report" ["false_done_below_limit"] => None;
-        RESULT_MISSING_ANALYSIS: [Running] "result_report" ["false_done_analysis"] => Some(TaskStatus::Held), "analysis";
+        RESULT_MISSING: [Running] "result_report" ["missing_report"] => None;
+        RESULT_MISSING_ANALYSIS: [Running] "result_report" ["repeated_missing_report"] => Some(TaskStatus::Held), "analysis";
         RESULT_REPORT_REVIEW: [Running] "result_report" ["review_required"] => Some(TaskStatus::Review);
         RESULT_REPORT_GATE: [Running] "result_report" ["review_disabled"] => Some(TaskStatus::Held), "gate:accept_review";
         RESULT_REJECTED: [Running] "result_rejected" ["permanent_observation_error"] => Some(TaskStatus::Held), "infra";
@@ -1104,7 +1086,6 @@ lifecycle_rules! {
         INFRA_RUNNING: [Held] "infra_fixed" ["infra_running"] => Some(TaskStatus::Running);
         INFRA_ANALYSIS: [Held] "infra_fixed" ["infra_analysis"] => None;
         INFRA_CHILDREN: [Held] "infra_fixed" ["infra_children"] => None;
-        INFRA_INTEGRATION: [Held] "infra_fixed" ["infra_integration"] => None;
         CHECK_SECRET_FOUND: [Checking, Held] "secret_scan_finding" ["secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
         CHECK_SECRET_UNAVAILABLE: [Checking, Held] "secret_scan_unavailable" ["scanner_unavailable"] => Some(TaskStatus::Held), "infra:secret_scan";
         CHECK_SECRET_RECOVERED: [Held] "secret_scan_recovered" ["qualified_scan_receipt"] => Some(TaskStatus::Checking);
@@ -1112,9 +1093,10 @@ lifecycle_rules! {
         INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
         INTEGRATION_STEP_RECONCILED: [Held] "reconcile_step" ["forge_receipt"] => Some(TaskStatus::Integrating);
-        INTEGRATION_RETRY_EXHAUSTED: [Integrating,Held] "step_not_sent_exhausted" ["unconditional"] => Some(TaskStatus::Held), "infra";
+        INTEGRATION_BLOCKED: [Integrating,Held] "step_blocked" ["unconditional"] => Some(TaskStatus::Held), "infra";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
+        REPORT_ANALYSIS: [Running] "report_missing" ["repeated_omission"] => Some(TaskStatus::Held), "analysis";
         REPORT_RETRY: [Running] "report_missing" ["executor_reassignment"] => Some(TaskStatus::Ready);
         REVIEW_RETRY: [Review] "report_missing" ["reviewer_reassignment"] => None;
         CANCEL: [Ready,Claimed,Running,Checking,Review,Queued] "cancel" ["unconditional"] => Some(TaskStatus::Cancelled);
@@ -1339,18 +1321,20 @@ pub fn reduce_task_execution(
                     state.held_reason = None;
                 }
                 (IntegrationTaskOutcome::LeaseLost, _)
-                | (IntegrationTaskOutcome::NotSent, true) => {
+                | (IntegrationTaskOutcome::OriginRestored, true) => {
                     state.status = TaskStatus::Queued;
                     state.held_reason = None;
                 }
                 (IntegrationTaskOutcome::Unknown, false) => {
                     INTEGRATION_UNKNOWN.apply_task(&mut state)?
                 }
-                (IntegrationTaskOutcome::RetryExhausted, _) => {
-                    INTEGRATION_RETRY_EXHAUSTED.apply_task(&mut state)?
+                (IntegrationTaskOutcome::Blocked, _) => {
+                    INTEGRATION_BLOCKED.apply_task(&mut state)?
                 }
-                (IntegrationTaskOutcome::Unknown, true)
-                | (IntegrationTaskOutcome::NotSent, false) => {}
+                (IntegrationTaskOutcome::Unknown, true) => {}
+                (IntegrationTaskOutcome::OriginRestored, false) => {
+                    return Err(invalid_transition("No origin wait to release"));
+                }
             }
         }
         TaskExecutionEvent::InfraFixed { previous, resume } => {
@@ -1381,14 +1365,8 @@ pub fn reduce_task_execution(
                 ATTEMPT_INFRA_RELEASE_PARK.apply(&mut attempt.status)?;
             }
             state.held_reason = None;
-            state.launch_failures = 0;
         }
-        TaskExecutionEvent::InfraAuxFixed { aux_restarts } => {
-            if *aux_restarts < 3 || state.status != TaskStatus::Held {
-                return Err(invalid_transition(
-                    "Auxiliary infrastructure recovery requires an exhausted series",
-                ));
-            }
+        TaskExecutionEvent::InfraAuxFixed => {
             let rule = match state.held_reason.as_deref() {
                 Some("analysis") => INFRA_ANALYSIS,
                 Some("children")
@@ -1401,7 +1379,6 @@ pub fn reduce_task_execution(
                 {
                     INFRA_CHILDREN
                 }
-                Some(reason) if reason.starts_with("integration_") => INFRA_INTEGRATION,
                 _ => {
                     return Err(invalid_transition(
                         "Task has no recoverable auxiliary infrastructure hold",
@@ -1547,34 +1524,14 @@ pub fn reduce_task_execution(
         } => {
             validate_current_attempt(&state, scope)?;
             let rule = match outcome {
-                TaskCheckTransition::GreenQueue => {
-                    state.false_done = 0;
-                    CHECK_GREEN_QUEUE
-                }
-                TaskCheckTransition::GreenReview => {
-                    state.false_done = 0;
-                    CHECK_GREEN_REVIEW
-                }
+                TaskCheckTransition::GreenQueue => CHECK_GREEN_QUEUE,
+                TaskCheckTransition::GreenReview => CHECK_GREEN_REVIEW,
                 TaskCheckTransition::Error => CHECK_ERROR,
                 TaskCheckTransition::SecretFound => CHECK_SECRET_FOUND,
                 TaskCheckTransition::SecretScannerUnavailable => CHECK_SECRET_UNAVAILABLE,
-                // A deterministic runner defect needs executor rework without
-                // charging a false completion to the submitted result.
-                TaskCheckTransition::InfraRework if continuation.is_some() => CHECK_RED_RESUME,
-                TaskCheckTransition::InfraRework => CHECK_RED_READY,
-                TaskCheckTransition::VerifiedRed if continuation.is_some() => CHECK_RED_RESUME,
-                TaskCheckTransition::VerifiedRed => CHECK_RED_READY,
-                TaskCheckTransition::RepeatedVerifiedRed => CHECK_RED_ANALYSIS,
-                TaskCheckTransition::Red => {
-                    state.false_done = state.false_done.saturating_add(1);
-                    if state.false_done >= 2 {
-                        CHECK_RED_ANALYSIS
-                    } else if continuation.is_some() {
-                        CHECK_RED_RESUME
-                    } else {
-                        CHECK_RED_READY
-                    }
-                }
+                TaskCheckTransition::Red if continuation.is_some() => CHECK_RED_RESUME,
+                TaskCheckTransition::Red => CHECK_RED_READY,
+                TaskCheckTransition::RepeatedRed => CHECK_RED_ANALYSIS,
             };
             rule.apply_task(&mut state)?;
             if state.status == TaskStatus::Running
@@ -1676,7 +1633,6 @@ pub fn reduce_task_execution(
                 };
                 CLAIM.apply_task(&mut state)?;
                 state.r#gen = claim.next_gen;
-                state.false_done = 0;
                 state.current_attempt = Some(attempt);
                 facts.push(TaskExecutionFact::Claimed {
                     scope: scope.clone(),
@@ -1966,7 +1922,6 @@ pub fn reduce_task_execution(
             } else {
                 if executor {
                     LAUNCH_OK.apply_task(&mut state)?;
-                    state.launch_failures = 0;
                 }
                 facts.push(TaskExecutionFact::LaunchApplied {
                     scope: scope.clone(),
@@ -2261,7 +2216,7 @@ pub fn reduce_task_execution(
                 state.status = TaskStatus::Ready;
             }
         }
-        TaskExecutionEvent::ReportMissing { scope, stop_op_id } => {
+        TaskExecutionEvent::ReportMissing { scope, repeated, stop_op_id } => {
             let current = validate_current_attempt(&state, scope)?;
             if current.status != AttemptStatus::Running {
                 return Err(invalid_transition(
@@ -2269,6 +2224,7 @@ pub fn reduce_task_execution(
                 ));
             }
             match current.role {
+                AttemptRole::Executor if *repeated => REPORT_ANALYSIS.apply_task(&mut state)?,
                 AttemptRole::Executor => REPORT_RETRY.apply_task(&mut state)?,
                 AttemptRole::Reviewer => REVIEW_RETRY.apply_task(&mut state)?,
                 AttemptRole::Analyst | AttemptRole::Manager
@@ -2403,7 +2359,6 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::LaunchRefused {
             scope,
             route_failure,
-            permanent,
             auth_required,
             native_work,
             stop_op_id,
@@ -2459,17 +2414,11 @@ pub fn reduce_task_execution(
                 }
                 .apply_task(&mut state)?;
             } else if role == AttemptRole::Executor {
-                if !route_failure {
-                    state.launch_failures = state.launch_failures.saturating_add(1);
-                }
-                let at_limit = *permanent || state.launch_infra_trial || state.launch_failures >= 3;
-                match (resuming, route_failure, at_limit) {
-                    (false, true, _) => LAUNCH_ROUTE,
-                    (false, false, false) => LAUNCH_RETRY,
-                    (false, false, true) => LAUNCH_LIMIT,
-                    (true, true, _) => RESUME_ROUTE,
-                    (true, false, false) => RESUME_RETRY,
-                    (true, false, true) => RESUME_LIMIT,
+                match (resuming, route_failure) {
+                    (false, true) => LAUNCH_ROUTE,
+                    (false, false) => LAUNCH_INFRA,
+                    (true, true) => RESUME_ROUTE,
+                    (true, false) => RESUME_FRESH,
                 }
                 .apply_task(&mut state)?;
             }
@@ -2499,9 +2448,6 @@ pub fn reduce_task_execution(
                     TaskLaunchFailureClass::Other
                 },
             });
-        }
-        TaskExecutionEvent::ClaimTtl { .. } => {
-            return Err(invalid_transition("Claims no longer expire by time"));
         }
         TaskExecutionEvent::ManagerPlan { scope, stop_op_id } => {
             if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("children")

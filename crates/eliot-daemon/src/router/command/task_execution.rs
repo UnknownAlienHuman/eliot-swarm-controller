@@ -2127,15 +2127,13 @@ impl Router {
                 .redact_bounded(&error.message, 512);
             TaskLaunchRefusal::Harness(&detail)
         } else if refusal == TaskLaunchRefusal::Other
-            && matches!(
-                error.code,
-                ErrorCode::UnsupportedEffort | ErrorCode::UnknownModel | ErrorCode::ProfileError
-            )
+            && (!error.code.is_transient()
+                || matches!(error.code, ErrorCode::UnsupportedEffort | ErrorCode::UnknownModel))
         {
             detail = self
                 .secret_policy_snapshot()
                 .redact_bounded(&error.message, 512);
-            TaskLaunchRefusal::Profile(&detail)
+            TaskLaunchRefusal::Permanent(&detail)
         } else {
             refusal
         };
