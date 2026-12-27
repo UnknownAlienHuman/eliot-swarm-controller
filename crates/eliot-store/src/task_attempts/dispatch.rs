@@ -110,38 +110,20 @@ impl Store {
             )
     }
 
-    /// Atomically validate the frozen qualification and make the one initial
-    /// harness start dispatchable. A false result never authorizes a retry.
-    pub fn begin_task_start(
-        &mut self,
-        scope: &CommandScope,
-        qualification: &RouteQualificationBinding,
-        executable: &RouteExecutableIdentity,
-        profile: &Value,
-        now: i64,
-    ) -> Result<bool> {
+    /// Atomically recheck start authority before dispatch.
+    pub fn begin_task_start(&mut self, scope: &CommandScope, now: i64) -> Result<bool> {
         scope.validate()?;
         self.task_write(|tx| {
             let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
                 return Ok(false);
             };
-            if !begin_task_start_tx(tx, &intent, qualification, executable, now)? {
-                return Ok(false);
-            }
-            definitions::retain_task_profile(tx, &intent.attempt.route_binding, profile)?;
-            Ok(true)
+            begin_task_start_tx(tx, &intent, now)
         })
     }
 
     /// Last read-only fence immediately before the host invokes the native
     /// spawn API. This does not transition Planned or resend any operation.
-    pub fn authorize_task_runtime_dispatch(
-        &self,
-        scope: &CommandScope,
-        qualification: &RouteQualificationBinding,
-        executable: &RouteExecutableIdentity,
-        _now: i64,
-    ) -> Result<bool> {
+    pub fn authorize_task_runtime_dispatch(&self, scope: &CommandScope, _now: i64) -> Result<bool> {
         self.ensure_committed_reads()?;
         let intent = load_task_runtime_intent_on(&self.connection, scope)?;
         let Some(intent) = intent else {
@@ -149,8 +131,6 @@ impl Store {
         };
         if intent.intent_kind != TaskIntentKind::Start
             || intent.dispatch_state != TaskDispatchState::Sending
-            || intent.qualification_binding.as_ref() != Some(qualification)
-            || intent.qualified_executable.as_ref() != Some(executable)
             || !matches!(intent.attempt.status, AttemptStatus::Starting)
         {
             return Ok(false);
@@ -180,7 +160,7 @@ impl Store {
             Self::require_task_adoption_project_on(&self.connection, scope)?;
         }
         require_bound_executor_start_on(&self.connection, &intent)?;
-        route_qualification_is_exact(&self.connection, &intent, qualification, executable)
+        task_start_route_current(&self.connection, &intent)
     }
 
     pub fn record_task_native_session(

@@ -135,7 +135,7 @@ pub(super) fn load_task_runtime_intent_on(
                     t.project_id,a.role,a.n,a.authorized_rev,a.status,
                     a.native_work,a.deadline_ms,a.route_binding_json,
                     c.custody_namespace,c.workspace_json,c.workspace_ready,c.workspace_state,
-                    c.workspace_process_json,c.qualification_binding_json,c.qualified_executable_json,
+                    c.workspace_process_json,
                     c.process_identity_json,c.native_scope,c.native_ref,c.turn_id,c.stop_proof_json,
                     w.definition,c.turn_start_op_id,c.turn_start_state,
                     (SELECT scope_json FROM task_runtime_intents si
@@ -216,12 +216,10 @@ pub(super) fn load_task_runtime_intent_on(
                     row.get::<_, Option<String>>(26)?,
                     row.get::<_, Option<String>>(27)?,
                     row.get::<_, Option<String>>(28)?,
-                    row.get::<_, Option<String>>(29)?,
+                    row.get::<_, bool>(29)?,
                     row.get::<_, Option<String>>(30)?,
-                    row.get::<_, bool>(31)?,
-                    row.get::<_, Option<String>>(32)?,
-                    row.get::<_, Option<String>>(33)?,
-                    row.get::<_, bool>(34)?,
+                    row.get::<_, Option<String>>(31)?,
+                    row.get::<_, bool>(32)?,
                 ))
             },
         )
@@ -246,8 +244,6 @@ pub(super) fn load_task_runtime_intent_on(
         workspace_ready,
         workspace_state,
         workspace_process_json,
-        qualification_binding_json,
-        qualified_executable_json,
         process_identity_json,
         native_scope,
         native_ref,
@@ -358,18 +354,10 @@ pub(super) fn load_task_runtime_intent_on(
         scope: scope.clone(),
         project_id,
         attempt,
-        qualification_binding: qualification_binding_json
-            .as_deref()
-            .map(decode_runtime_json)
-            .transpose()?,
         intent_kind,
         dispatch_state: read_runtime_enum(&dispatch)?,
         workspace,
         custody_namespace,
-        qualified_executable: qualified_executable_json
-            .as_deref()
-            .map(decode_runtime_json)
-            .transpose()?,
         process_identity: process_identity_json
             .as_deref()
             .map(decode_runtime_json)
@@ -511,24 +499,12 @@ pub(super) fn reconcile_edited_start_on(
     Ok(())
 }
 
-pub(super) fn route_qualification_is_exact(
+pub(super) fn task_start_route_current(
     conn: &Connection,
     intent: &TaskRuntimeIntent,
-    qualification: &RouteQualificationBinding,
-    executable: &RouteExecutableIdentity,
 ) -> Result<bool> {
     let accepted = &intent.attempt.route_binding;
-    let target = &qualification.target;
-    if !(target.route_id == accepted.route_id
-        && target.harness == accepted.harness
-        && target.model == accepted.model
-        && target.account_id == accepted.account_id
-        && target.process_profile_id == accepted.process_profile_id
-        && target.process_profile_rev.as_deref() == Some(accepted.process_profile_rev.as_str())
-        && target.executable.as_ref() == Some(executable)
-        && intent.check_start_qualification(conn, qualification)?
-            == RouteQualificationStatus::Qualified)
-    {
+    if !definitions::route_current(conn, accepted)? {
         return Ok(false);
     }
     Ok(super::task_account_blocker_on(conn, accepted, Some(&intent.scope))?.is_none())

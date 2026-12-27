@@ -423,7 +423,7 @@ mod writer {
             attention_owner_input_after(agent: &str, generation: i64, turn: &str, after: i64) -> Result<bool>;
             attention_owner_notice_exists(incident_id: &str) -> Result<bool>;
             attention_turn_step(agent: &str, generation: i64, turn: &str, step: &str, reason: Option<&str>) -> Result<Option<(i64, i64)>>;
-            authorize_task_runtime_dispatch(scope: &CommandScope, qualification: &RouteQualificationBinding, executable: &RouteExecutableIdentity, now: i64) -> Result<bool>;
+            authorize_task_runtime_dispatch(scope: &CommandScope, now: i64) -> Result<bool>;
             cargo_check_target_has_writer(cache_key: &str) -> Result<bool>;
             catalogue_auth_fingerprint() -> Result<String>;
             check_owner_decision(item: &OwnerInboxItemRef, action_id: &str, now: i64) -> Result<()>;
@@ -482,7 +482,6 @@ mod writer {
             owned_exit_proof(agent: &str, generation: i64) -> Result<OwnedExitProof>;
             owner_task_action_receipt(id: &str, action: &OwnerAction) -> Result<Option<Value>>;
             owns_native_session(artifact: &ArtifactView) -> Result<bool>;
-            pending_harness_upgrade_resume(agent: &Agent) -> Result<Option<String>>;
             pending_remote_task_import(task: &str, now: i64) -> Result<Option<TaskRemoteImportBinding>>;
             pending_task_control(id: Option<&str>) -> Result<Option<i64>>;
             pending_var_write_tail(through: Option<i64>) -> Result<Option<i64>>;
@@ -671,11 +670,10 @@ mod writer {
                 &mut self,
                 id: &str,
                 now: i64,
-                executable: Option<(&Agent, &RouteQualificationBinding)>,
                 prepared: Result<(String, Option<OwnerRulesSnapshot>)>,
             ) -> Result<Change<Command>> {
                 self.change(|store| {
-                    store.dispatch_resume(id, now, executable, |harness| {
+                    store.dispatch_resume(id, now, |harness| {
                         let (expected, rules) = prepared.as_ref().map_err(Clone::clone)?;
                         if harness != expected {
                             return Err(Error::new(
@@ -779,27 +777,20 @@ mod writer {
             pub(crate) fn claim_task(
                 &mut self,
                 mut input: TaskClaimInput,
-                blocked: Vec<(AcceptedRouteBinding, RouteQualificationBinding)>,
+                blocked: Vec<AcceptedRouteBinding>,
                 now: i64,
             ) -> Result<Change<TaskClaimOutcome>> {
                 self.change(|store| {
                     store.ensure_task_control_durable()?;
-                    for (binding, qualification) in blocked {
-                        if !store.task_route_is_qualified(&binding, &qualification)? {
-                            input.external_blockers.push(ClaimBlocker {
-                                reason: ClaimBlockerReason::RouteQualification,
-                                blocking_ids: vec![binding.route_id],
-                                retry_at_ms: Some(now.saturating_add(5_000)),
-                                detail: Some("Task route is stale or unqualified".into()),
-                            });
-                        } else if let Some(blocker) = store.task_route_blocker(&binding)? {
+                    for binding in blocked {
+                        if let Some(blocker) = store.task_route_blocker(&binding)? {
+                            input.prior_routes.push(binding);
                             input.external_blockers.push(blocker);
                         } else {
-                            input.external_blockers.retain(|blocker| {
-                                blocker.reason == ClaimBlockerReason::RouteQualification
-                            });
+                            input
+                                .external_blockers
+                                .retain(|blocker| blocker.reason == ClaimBlockerReason::Definition);
                             input.route_binding = Some(binding);
-                            input.qualification_binding = Some(qualification);
                             break;
                         }
                     }
@@ -862,7 +853,7 @@ mod writer {
             reconcile_cleanup_receipt(principal: &str, request: &CleanupApplyRequest) -> Result<Option<(CleanupPlan, CleanupApplyResponse)>>;
             begin_integration_check(id: &str, run: &TaskCheckRun, environment_digest: &str, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<String>>;
             begin_integration_push(id: &str, qualified: TaskPushTarget<'_>, scan: &SecretScanKey, sender_boot: &str, ci_observed_at: Option<i64>, now: i64) -> Result<TaskPushAdmission>;
-            begin_remote_task_start(scope: &CommandScope, qualification: &RouteQualificationBinding, vendor: &str, repository_owner: &str, repository_name: &str, repository_id: u64, forge_binding: &str, launch_marker: &str, now: i64) -> Result<bool>;
+            begin_remote_task_start(scope: &CommandScope, vendor: &str, repository_owner: &str, repository_name: &str, repository_id: u64, forge_binding: &str, launch_marker: &str, now: i64) -> Result<bool>;
             #[cfg(not(windows))]
             arm_task_check(run: &TaskCheckRun) -> Result<()>;
             #[cfg(windows)]
@@ -872,7 +863,7 @@ mod writer {
             begin_task_check(task: &str, run: &mut TaskCheckRun, environment_digest: &str, diagnostic_digest: &str, receipt: TaskCheckReceipt, now: i64) -> Result<bool>;
             begin_task_detector_steer(steer: &TaskDetectorSteer, text: Result<String>, disk_blocker: Option<String>, now: i64) -> Result<Change<Option<eliot_core::TaskAttemptInitialSendParams>>>;
             begin_task_initial_turn(scope: &CommandScope, turn_op_id: &str, text: Result<String>, now: i64) -> Result<Option<(String, eliot_core::TaskAttemptInitialSendParams)>>;
-            begin_task_start(scope: &CommandScope, qualification: &RouteQualificationBinding, executable: &RouteExecutableIdentity, profile: &Value, now: i64) -> Result<bool>;
+            begin_task_start(scope: &CommandScope, now: i64) -> Result<bool>;
             begin_task_stop(scope: &CommandScope, now: i64) -> Result<Option<CommandState>>;
             begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>, now: i64) -> Result<WorkspaceGitReservation>;
             bind_harness_auth_hold(harness: &str, scope: &str, updated_at: i64) -> Result<()>;
@@ -996,7 +987,6 @@ mod writer {
             release_unsent_task_mail(admission: &TaskTurnAdmission) -> Result<()>;
             replan_after_child_cancellation(task_id: &str, now: i64) -> Result<Vec<Event>>;
             request_harness_login(harness: &str, revision: Option<&str>, manual: bool, supported: bool, now: i64) -> Result<AuthLoginStatus>;
-            request_route_qualification(request: &RouteQualifyRequest, task_id: Option<&str>, target: &RouteQualificationTarget, now: i64) -> Result<Option<RouteQualification>>;
             request_workspace_cancel(stop_command: &str, start_command: &str, target_generation: i64, now: i64) -> Result<Change<WorkspacePreparation>>;
             reserve_automatic_handoff(candidate: &AutomaticHandoff, withheld_fresh_session: bool, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<Option<SwitchResponse>>>;
             reserve_native_recovery(principal: &str, request: &CleanupApplyRequest, plan: &CleanupPlan, response: &CleanupApplyResponse) -> Result<Option<Arc<Vec<String>>>>;
@@ -1029,7 +1019,7 @@ mod writer {
             settle_secret_scan(scope: &CommandScope, key: &SecretScanKey, id: &str, outcome: SecretScanOutcome, now: i64) -> Result<(bool, Vec<Event>)>;
             settle_stop_after_proven_exit(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
             settle_stopped(request: &SettleStoppedRequest, now: i64) -> Result<Change<SettleStoppedResponse>>;
-            settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, auth_process_exit: Option<(&ProcessIdentity, i64, bool)>, native_work: NativeWorkEvidence, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
+            settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, pre_native_exit: Option<(&ProcessIdentity, i64, bool)>, native_work: NativeWorkEvidence, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
             settle_task_start_recovery(start: &CommandScope, prepared: Option<PreparedTaskStop>, resume_op_id: &str, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
             settle_unspawned_start(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
             settle_workspace_cancel(stop_command: &str, start_command: &str, target_generation: i64, outcome: WorkspaceCancelOutcome, now: i64) -> Result<Change<WorkspacePreparation>>;
@@ -1039,7 +1029,6 @@ mod writer {
             submit(principal: &str, request: SubmitCommand, now: i64) -> Result<Admission>;
             submit_claimed_attention_command(principal: &str, request: SubmitCommand, preparation: Option<WorkspacePreparationInput>, restart_send: Option<&str>, agent: &str, generation: i64, reaction: &AttentionStep, now: i64) -> Result<Option<(Admission, Event)>>;
             submit_command_group(items: Vec<CommandSubmitGroupItem>, now: i64) -> Vec<Result<Admission>>;
-            submit_harness_upgrade_stop(agent: &Agent, qualification: &eliot_core::api::RouteQualificationBinding, now: i64) -> Result<Option<Admission>>;
             submit_manager_worktree_cleanup(principal: &str, apply_id: &str, artifact_id: &str, request: &SubmitCommand, now: i64) -> Result<Admission>;
             submit_restart_resume(request: SubmitCommand, continuation_brief: bool, now: i64) -> Result<Admission>;
             submit_task_fact(scope: &CommandScope, credential_digest: &str, kind: TaskFactKind, request: &TaskFactRequest, committed_diff: Result<()>, now: i64) -> Result<Change<TaskFactReceipt>>;
@@ -1178,7 +1167,7 @@ mod writer {
             confirm_task_workspace(scope: &CommandScope, worktree_identity: Option<&str>;) -> ();
             confirm_branch_retirement(row: &GitResource, artifact: &ArtifactView) -> ();
             confirm_cloud_pin(scope: &CommandScope, oid: &str) -> ();
-            continue_task_retained_route(refused: &CommandScope, qualification: &RouteQualificationBinding;) -> Vec<Event>;
+            continue_task_retained_route(refused: &CommandScope;) -> Vec<Event>;
             decide_task_stop_callback(callback: &TaskStopCallback, live_until: Instant, capture: Option<&TaskTurnCapture>) -> Change<TaskStopDecision>;
             decide_task_stop_without_capture(callback: &TaskStopCallback, live_until: Instant) -> Option<Change<TaskStopDecision>>;
             defer_git_resource(id: &str, wait: &OwnerWait;) -> ();
@@ -1199,7 +1188,6 @@ mod writer {
             fail_switch_preparation(id: &str, error: &Error, policy: &eliot_core::SecretPolicy;) -> Change<Command>;
             finish_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>;) -> Change<AgentTreeResponse>;
             finish_child_cleanup(child: &str, generation: i64, outcome: ChildCleanupOutcome, reason: &str, detail: Option<&str>) -> ();
-            finish_route_qualification(request: &RouteQualifyRequest, task_id: Option<&str>, record: RouteQualification) -> (RouteQualification, Option<Event>);
             finish_unsent_origin_wait(id: &str, observed: &str;) -> Vec<Event>;
             hold_task_secret_scan(scope: &CommandScope, outcome: SecretScanOutcome, preparation_error: Option<&str>;) -> Vec<Event>;
             hold_trigger_event_gap(checkpoint: &TriggerCheckpointView;) -> ();
@@ -1302,7 +1290,7 @@ mod writer {
             settle_task_detector_steer(steer: &TaskDetectorSteer, outcome: TaskDispatchState, turn_id: Option<&str>;) -> Vec<Event>;
             settle_task_infra_probe(probe: &TaskInfraProbe, failure: Option<&str>;) -> Vec<Event>;
             settle_task_integration(id: &str, outcome: IntegrationOutcome, observed_oid: Option<&str>, detail: Option<&str>;) -> Vec<Event>;
-            settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, auth_process_exit: Option<(&ProcessIdentity, i64, bool)>, native_work: NativeWorkEvidence, stop_op_id: &str;) -> Change<bool>;
+            settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, pre_native_exit: Option<(&ProcessIdentity, i64, bool)>, native_work: NativeWorkEvidence, stop_op_id: &str;) -> Change<bool>;
             settle_task_revision(request: &eliot_core::TaskRevisionChangedParams;) -> ();
             settle_task_start_adoption(start: &CommandScope, readback: &CommandScope, identity: &ProcessIdentity, session: &eliot_core::TaskNativeSession;) -> Change<bool>;
             settle_trigger(trigger_id: &str, firing: &TriggerFiringView, settlement: TriggerSettlement;) -> ();

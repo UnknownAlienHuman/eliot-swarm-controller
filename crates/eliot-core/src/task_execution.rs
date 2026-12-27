@@ -461,8 +461,8 @@ pub struct TaskAttempt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimBlockerReason {
+    #[serde(alias = "route_qualification")]
     Definition,
-    RouteQualification,
     PriorCustody,
     Dependencies,
     /// Retained for readback of earlier claim receipts.
@@ -582,22 +582,23 @@ impl TaskExecutionState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskRouteWait {
+    #[serde(alias = "qualification")]
     Missing,
-    Qualification,
 }
 
 impl TaskRouteWait {
     pub const fn reason(self) -> &'static str {
         match self {
             Self::Missing => "blocked:route_missing",
-            Self::Qualification => "blocked:route_qualification",
         }
     }
 
     pub fn from_reason(reason: &str) -> Option<Self> {
-        [Self::Missing, Self::Qualification]
-            .into_iter()
-            .find(|wait| wait.reason() == reason)
+        matches!(
+            reason,
+            "blocked:route_missing" | "blocked:route_qualification"
+        )
+        .then_some(Self::Missing)
     }
 }
 
@@ -1068,8 +1069,8 @@ lifecycle_rules! {
         RESUME_LIMIT: [Running] "resume_failed" ["other_at_limit"] => Some(TaskStatus::Held), "infra";
         ROUTE_WAIT: [Running] "route_wait" ["retained_start_refused_before_dispatch"] => Some(TaskStatus::Held);
         ADOPTED_ROUTE_WAIT: [Claimed] "route_wait" ["adopted_start_refused_before_dispatch"] => Some(TaskStatus::Held);
-        ADOPTED_ROUTE_CONTINUE: [Held] "route_qualified" ["adopted_route_current"] => Some(TaskStatus::Claimed);
-        ROUTE_WAIT_CONTINUE: [Held] "route_qualified" ["retained_route_current"] => Some(TaskStatus::Running);
+        ADOPTED_ROUTE_CONTINUE: [Held] "route_restored" ["adopted_route_current"] => Some(TaskStatus::Claimed);
+        ROUTE_WAIT_CONTINUE: [Held] "route_restored" ["retained_route_current"] => Some(TaskStatus::Running);
         ROUTE_WAIT_PROVIDER: [Held] "route_provider_wait" ["retained_route_current_and_provider_held"] => Some(TaskStatus::Held), "provider";
         PROVIDER_HOLD: [Running] "provider_hold" ["active_route_hold"] => Some(TaskStatus::Held), "provider";
         PROVIDER_CONTINUE: [Held] "hold_lifted" ["provider_parked_attempt"] => Some(TaskStatus::Running);
@@ -1147,7 +1148,7 @@ lifecycle_rules! {
         ATTEMPT_OWNER_PARK: [Stopping,Lost] "park_confirmed" ["owner_pause_and_spent"] => Some(AttemptStatus::Parked);
         ATTEMPT_PROVIDER_RESUME: [Parked] "provider_continue" ["same_spent_attempt"] => Some(AttemptStatus::Starting);
         ATTEMPT_ROUTE_WAIT: [Starting] "route_wait" ["retained_start_refused_before_dispatch"] => Some(AttemptStatus::Parked);
-        ATTEMPT_ROUTE_RESUME: [Parked] "route_qualified" ["retained_route_current"] => Some(AttemptStatus::Starting);
+        ATTEMPT_ROUTE_RESUME: [Parked] "route_restored" ["retained_route_current"] => Some(AttemptStatus::Starting);
         ATTEMPT_PROVIDER_PROBE_ABSENT: [Starting] "provider_probe_refused" ["probe_effect_absent"] => Some(AttemptStatus::Parked);
         ATTEMPT_CANCEL_PARKED: [Parked] "cancel" ["parked_custody_is_closed"] => Some(AttemptStatus::Stopped);
         ATTEMPT_INFRA_RELEASE_PARK: [Parked] "infra_fixed" ["parked_fresh_claim"] => Some(AttemptStatus::Stopped);
@@ -1647,7 +1648,7 @@ pub fn reduce_task_execution(
                     ));
                 }
                 let route_binding = claim.route_binding.as_ref().ok_or_else(|| {
-                    invalid_transition("claim without a qualified route must have a blocker")
+                    invalid_transition("claim without a route must have a blocker")
                 })?;
                 let scope = CommandScope {
                     op_id: claim.op_id.clone(),

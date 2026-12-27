@@ -116,12 +116,11 @@ impl Router {
             {
                 return Err(Error::new(
                     ErrorCode::Unsupported,
-                    "Copilot qualification supports change Tasks only",
+                    "Copilot supports change Tasks only",
                 )
                 .into());
             }
             let super::TaskStartInputs {
-                qualification,
                 project,
                 task_md: prompt,
                 ..
@@ -144,10 +143,10 @@ impl Router {
                 )
                 .into());
             }
-            Ok::<_, super::TaskStartInputError>((qualification, project, prompt, cloud))
+            Ok::<_, super::TaskStartInputError>((project, prompt, cloud))
         }
         .await;
-        let (qualification, project, mut prompt, cloud) = match ready {
+        let (project, mut prompt, cloud) = match ready {
             Ok(input) => input,
             Err(failure) => return self.refuse_task_start_input(scope, failure).await,
         };
@@ -207,7 +206,6 @@ impl Router {
             }
             store.begin_remote_task_start(
                 scope,
-                &qualification,
                 VENDOR,
                 &cloud.owner,
                 &cloud.repository,

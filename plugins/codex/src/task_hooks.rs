@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use eliot_core::{api::TaskHookSurface, canonical_json_sha256};
+use eliot_core::canonical_json_sha256;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
@@ -133,28 +133,6 @@ impl HookConfig {
         Self::new(stop_command())
     }
 
-    pub(crate) fn for_route(
-        surface: Option<TaskHookSurface>,
-        expected: Option<[u8; 32]>,
-    ) -> Option<Self> {
-        let continue_only = || Self::new(CONTINUE_COMMAND.to_owned());
-        match surface? {
-            TaskHookSurface::CodexAppServer0172 | TaskHookSurface::CodexAppServer0173 => {
-                Some(continue_only())
-            }
-            TaskHookSurface::CodexAppServer0174 => {
-                let expected = Some(expected?);
-                let candidate = Self::candidate();
-                if candidate.digest == expected {
-                    Some(candidate)
-                } else {
-                    let legacy = continue_only();
-                    (legacy.digest == expected).then_some(legacy)
-                }
-            }
-        }
-    }
-
     pub(crate) fn can_block(&self) -> bool {
         self.declarations[0].command != CONTINUE_COMMAND
     }
@@ -178,7 +156,6 @@ pub(crate) struct TaskHooks {
     handlers: [Option<HandlerBinding>; HOOKS.len()],
     config_digest: Option<[u8; 32]>,
     blocking: bool,
-    observation_enabled: bool,
     observations: Vec<Observation>,
     compacted: bool,
     incomplete: bool,
@@ -202,7 +179,6 @@ impl TaskHooks {
             handlers: [const { None }; HOOKS.len()],
             config_digest: None,
             blocking: config.can_block(),
-            observation_enabled: true,
             observations: Vec::new(),
             compacted: false,
             incomplete: false,
@@ -255,23 +231,7 @@ impl TaskHooks {
         result
     }
 
-    /// Returns a stable proof of the managed declarations that hooks/list
-    /// verified as effective for this thread. Native display order is omitted
-    /// because it can change independently of the configured declaration.
-    pub(crate) fn configuration_digest(&self) -> Option<[u8; 32]> {
-        self.config_digest
-    }
-
-    /// Keep observations enabled only when this session's verified hooks match
-    /// the configuration qualified by the Runtime.
-    pub(crate) fn restrict_to_config(&mut self, expected: [u8; 32]) {
-        self.observation_enabled &= self.config_digest == Some(expected);
-    }
-
     pub(crate) fn observe(&mut self, params: &Value, thread_id: &str, bound_turn: Option<&str>) {
-        if !self.observation_enabled {
-            return;
-        }
         if params["threadId"] != thread_id {
             return;
         }
@@ -354,7 +314,7 @@ impl TaskHooks {
                 } else {
                     self.compacted
                 };
-                let status = if !self.observation_enabled || self.handlers[index].is_none() {
+                let status = if self.handlers[index].is_none() {
                     "unqualified"
                 } else if !callbacks.is_empty() {
                     "observed"
@@ -375,7 +335,7 @@ impl TaskHooks {
         // asks Store for its decision under an invocation ID it mints itself.
         json!({
             "events": results,
-            "configuration_digest": self.config_digest.filter(|_| self.observation_enabled),
+            "configuration_digest": self.config_digest,
             "stop_decision": if self.blocking { "swarm_hook_command" } else { "unqualified_invocation_identity" },
             "incomplete": std::mem::take(&mut self.incomplete)
         })

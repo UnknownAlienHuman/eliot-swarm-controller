@@ -237,13 +237,8 @@ pub(super) fn admit_independent_attempt_tx(
             continue;
         }
         candidate_count = candidate_count.saturating_add(1);
-        let blocker = role_route_admission_blocker_on(
-            tx,
-            &project_id,
-            &choice.binding,
-            &choice.qualification,
-            Some(scope),
-        )?;
+        let blocker =
+            role_route_admission_blocker_on(tx, &project_id, &choice.binding, Some(scope))?;
         if let Some(blocker) = blocker {
             if blocker.reason == eliot_core::ClaimBlockerReason::Hold {
                 held_count = held_count.saturating_add(1);
@@ -253,12 +248,16 @@ pub(super) fn admit_independent_attempt_tx(
             }
             continue;
         }
-        // Qualification includes the effective profile, executable and hook
-        // configuration. An unrelated routes revision changes none of them.
-        let mut history = failures
-            .iter()
-            .enumerate()
-            .filter(|(_, failure)| failure.qualification == choice.qualification);
+        // An unrelated routes edit does not change the failed assignment.
+        let mut history = failures.iter().enumerate().filter(|(_, failure)| {
+            let prior = &failure.binding;
+            let current = &choice.binding;
+            prior.route_id == current.route_id
+                && prior.same_session_owner(current)
+                && prior.model == current.model
+                && prior.process_profile_id == current.process_profile_id
+                && prior.process_profile_rev == current.process_profile_rev
+        });
         let Some((position, latest)) = history.next() else {
             selected = Some(choice);
             break;
@@ -329,8 +328,7 @@ pub(super) fn admit_independent_attempt_tx(
         native_work: NativeWorkEvidence::NotObserved,
         independence: Some(choice.independence),
     };
-    let events =
-        admit_auxiliary_attempt_tx(tx, state, attempt, &scope.op_id, &choice.qualification, now)?;
+    let events = admit_auxiliary_attempt_tx(tx, state, attempt, &scope.op_id, now)?;
     Ok(Change {
         value: Some(choice.independence),
         events,

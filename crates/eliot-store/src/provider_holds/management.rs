@@ -34,32 +34,30 @@ pub(crate) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
             {
                 Some(match harness {
                     Some(harness) => format!(
-                        "Sign in through {harness}, then verify and clear the Hold or select another qualified route."
+                        "Sign in through {harness}, then verify and clear the Hold or select another route."
                     ),
-                    None => "Sign in to the harness for this Hold, or add another qualified route.".to_owned(),
+                    None => {
+                        "Sign in to the harness for this Hold, or add another route.".to_owned()
+                    }
                 })
             }
-            ProviderRestrictionKind::Quota | ProviderRestrictionKind::RateLimit => Some(
-                harness.map_or_else(
-                    || "Add provider quota or configure another qualified route.".to_owned(),
-                    |harness| format!(
-                        "Add quota to the {harness} account or configure another qualified route."
-                    ),
-                ),
-            ),
-            ProviderRestrictionKind::ModelRemoved | ProviderRestrictionKind::ModelMismatch => Some(
-                harness.map_or_else(
-                    || "Correct the model or configure another qualified route.".to_owned(),
-                    |harness| format!(
-                        "Correct the model on {harness} or configure another qualified route."
-                    ),
-                ),
-            ),
+            ProviderRestrictionKind::Quota | ProviderRestrictionKind::RateLimit => {
+                Some(harness.map_or_else(
+                    || "Add provider quota or configure another route.".to_owned(),
+                    |harness| {
+                        format!("Add quota to the {harness} account or configure another route.")
+                    },
+                ))
+            }
+            ProviderRestrictionKind::ModelRemoved | ProviderRestrictionKind::ModelMismatch => {
+                Some(harness.map_or_else(
+                    || "Correct the model or configure another route.".to_owned(),
+                    |harness| format!("Correct the model on {harness} or configure another route."),
+                ))
+            }
             _ => Some(harness.map_or_else(
-                || "Configure another qualified route for this provider failure.".to_owned(),
-                |harness| format!(
-                    "Check {harness} availability or configure another qualified route."
-                ),
+                || "Configure another route for this provider failure.".to_owned(),
+                |harness| format!("Check {harness} availability or configure another route."),
             )),
         },
     }
@@ -83,7 +81,7 @@ pub(super) fn sync_hold_wait_tx(
             route.route_id, route.model,
         );
         wait.owner_action = Some(format!(
-            "Correct the model in routes.toml and requalify route `{}`, or remove the route. Then run `swarm provider clear-hold {} --corrective-evidence configuration_updated`.",
+            "Correct the model for route `{}` in routes.toml, or remove the route. Then run `swarm provider clear-hold {} --corrective-evidence configuration_updated`.",
             route.route_id, hold.scope,
         ));
     } else if let Some(route) = route {

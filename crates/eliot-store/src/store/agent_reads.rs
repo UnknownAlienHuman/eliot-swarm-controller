@@ -73,28 +73,6 @@ impl Store {
         )
     }
 
-    /// Only retained generations with an applied upgrade Stop can yield a
-    /// Resume. This index lookup is discovery, not authority: the latest
-    /// Stop may belong to the Owner and the bound Resume may already exist.
-    pub fn list_harness_upgrade_resume_agents(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<(Vec<Agent>, bool)> {
-        self.ensure_committed_reads()?;
-        validate_limit(limit)?;
-        let after_num = after.map(parse_agent_id).transpose()?.unwrap_or(0);
-        self.agent_page(
-            "SELECT a.* FROM agents AS a
-              WHERE a.state='stopped' AND a.id>?1 AND EXISTS (
-                SELECT 1 FROM commands c INDEXED BY commands_target
-                 WHERE c.target=a.id AND c.generation=a.generation
-                   AND c.verb='stop' AND c.state='applied' AND c.principal=?3
-              ) ORDER BY a.id LIMIT ?2",
-            params![after_num, limit as i64, HARNESS_UPGRADE_PRINCIPAL],
-        )
-    }
-
     fn agent_page(&self, sql: &str, params: impl rusqlite::Params) -> Result<(Vec<Agent>, bool)> {
         let mut statement = self.connection.prepare(sql).map_err(sql_error!())?;
         let rows = statement

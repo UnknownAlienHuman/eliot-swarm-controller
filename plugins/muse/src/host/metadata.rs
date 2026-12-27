@@ -106,16 +106,12 @@ impl MusePlugin {
                         "Muse initialize response was invalid",
                     )
                 })?;
-            let release_qualified = identity_value
-                .pointer("/serverInfo/version")
-                .and_then(Value::as_str)
-                == Some("1.4.25");
             let durable_protocol = identity_value
                 .get("sessionDurability")
                 .and_then(Value::as_str)
                 == Some("durable");
             let native_scope_matches = muse_scope(&identity.muse_home) == request.native_scope;
-            if !release_qualified || !durable_protocol || !native_scope_matches {
+            if !durable_protocol || !native_scope_matches {
                 return Err(Error::new(
                     ErrorCode::NativeScopeUnverified,
                     "Muse history reader did not prove the retained native scope and durable protocol",
@@ -303,10 +299,6 @@ impl MusePlugin {
                             "Muse initialize response was invalid",
                         )
                     })?;
-                let release_qualified = identity_value
-                    .pointer("/serverInfo/version")
-                    .and_then(Value::as_str)
-                    == Some("1.4.25");
                 let experimental_api_enabled = identity_value
                     .get("experimentalApi")
                     .and_then(Value::as_bool)
@@ -319,18 +311,17 @@ impl MusePlugin {
                     .granted_capabilities
                     .iter()
                     .any(|capability| capability == "userShell");
-                if !release_qualified
-                    || !experimental_api_enabled
-                    || !durable_protocol
-                    || !user_shell_granted
-                {
+                if !experimental_api_enabled || !durable_protocol || !user_shell_granted {
                     return Err(Error::new(
                         ErrorCode::Unsupported,
-                        "Muse did not negotiate the qualified external adoption protocol and capabilities",
+                        "Muse did not negotiate the external adoption protocol and capabilities",
                     ));
                 }
                 if probe.native.native_scope != muse_scope(&identity.muse_home) {
-                    return Err(Error::new(ErrorCode::NativeScopeUnverified, "Muse external session scope differs from the qualified route's native store"));
+                    return Err(Error::new(
+                        ErrorCode::NativeScopeUnverified,
+                        "Muse external session scope differs from the route's native store",
+                    ));
                 }
                 client.notify("initialized", None, deadline).await?;
                 let read_value =

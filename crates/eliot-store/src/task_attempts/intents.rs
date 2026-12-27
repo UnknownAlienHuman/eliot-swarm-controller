@@ -141,12 +141,10 @@ pub struct TaskRuntimeIntent {
     pub scope: CommandScope,
     pub project_id: String,
     pub attempt: TaskAttempt,
-    pub qualification_binding: Option<RouteQualificationBinding>,
     pub intent_kind: TaskIntentKind,
     pub dispatch_state: TaskDispatchState,
     pub workspace: Option<TaskWorkspaceCustody>,
     pub custody_namespace: String,
-    pub qualified_executable: Option<RouteExecutableIdentity>,
     pub process_identity: Option<ProcessIdentity>,
     pub native_scope: Option<String>,
     pub native_ref: Option<String>,
@@ -217,41 +215,6 @@ impl TaskRuntimeIntent {
             && self.initial_turn_op_id.is_none()
             && self.attempt.native_work == NativeWorkEvidence::NotObserved
     }
-
-    pub(super) fn check_start_qualification(
-        &self,
-        conn: &Connection,
-        qualification: &RouteQualificationBinding,
-    ) -> Result<RouteQualificationStatus> {
-        definitions::check_task_start_qualification(
-            conn,
-            qualification,
-            self.retained_resume
-                .then_some(self.attempt.route_binding.process_profile_rev.as_str()),
-        )
-    }
-
-    pub fn accepts_start_qualification(&self, qualification: &RouteQualificationBinding) -> bool {
-        let Some(previous) = &self.qualification_binding else {
-            return false;
-        };
-        if !self.retained_resume {
-            return previous == qualification
-                && self.qualified_executable.as_ref().is_none_or(|executable| {
-                    qualification.target.executable.as_ref() == Some(executable)
-                });
-        }
-        retained_route_matches(previous, qualification)
-    }
-}
-
-pub(super) fn retained_route_matches(
-    previous: &RouteQualificationBinding,
-    current: &RouteQualificationBinding,
-) -> bool {
-    let mut target = current.target.clone();
-    target.executable.clone_from(&previous.target.executable);
-    target == previous.target
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -260,6 +223,8 @@ pub enum TaskLaunchRefusal<'a> {
     LocalRoute(core::TaskRouteWait),
     /// Bounded, redacted detail for the existing launch notification.
     Profile(&'a str),
+    /// The configured command could not be launched; no input was sent.
+    Harness(&'a str),
     AdoptionProject,
     RestoredAdoption,
     /// A start without a recorded process whose sender has ended, and for

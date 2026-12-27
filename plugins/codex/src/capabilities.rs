@@ -5,9 +5,7 @@ use eliot_core::api::harness::{
     NativeQuotaReadback, NativeRoute, ProfileCapabilities, ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::{COMMON_EFFORTS, NativeSubagentsPolicy};
-use eliot_core::api::{
-    HarnessCapabilities, InputTokenAccounting, TaskHookSurface, TaskRouteCapability,
-};
+use eliot_core::api::{HarnessCapabilities, InputTokenAccounting};
 use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
 use serde_json::Value;
@@ -67,27 +65,6 @@ pub(super) fn is_route_selector_env_name(name: &str) -> bool {
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
         windows_powershell_custody: true,
-        task_route_minimum: Some([0, 172, 0]),
-        task_hook_surfaces: if cfg!(windows) {
-            &[
-                ("0.172.0", TaskHookSurface::CodexAppServer0172),
-                ("0.173.0", TaskHookSurface::CodexAppServer0173),
-                ("0.174.0", TaskHookSurface::CodexAppServer0174),
-            ]
-        } else {
-            &[]
-        },
-        launch_capabilities: Some(eliot_core::api::HarnessLaunchCapabilities {
-            launch: true,
-            resume: true,
-        }),
-        task_route_capabilities: &[
-            TaskRouteCapability::StartWithExplicitEnvironment,
-            TaskRouteCapability::StructuredTurnCompletion,
-            TaskRouteCapability::Stop,
-            TaskRouteCapability::ReadSessionById,
-            TaskRouteCapability::ResumeSessionById,
-        ],
         stream_failure_closes_input: true,
         agent_runtime_deadlines: true,
         legacy_pre_write_refusals: &[LegacyPreWriteRefusal::SendSourceGate {

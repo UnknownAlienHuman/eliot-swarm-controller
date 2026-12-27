@@ -207,7 +207,6 @@ struct StartPlan {
     /// Frozen native-subagent switch: `deny` disables the native subagent
     /// tool for the session via `--disallowedTools Task`.
     native_subagents_deny: bool,
-    require_shell_credential_protection: bool,
     resume_ref: Option<String>,
 }
 
@@ -469,19 +468,6 @@ impl ClaudePlugin {
             params.source_plan.as_ref(),
         )?;
         let profile = frozen_start_profile(params, "Claude", "claude")?;
-        let require_shell_credential_protection = profile
-            .get("process_requirements")
-            .map(|value| {
-                serde_json::from_value::<eliot_core::api::ProcessRestrictions>(value.clone())
-            })
-            .transpose()
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "invalid frozen process requirements",
-                )
-            })?
-            .is_some_and(|requirements| requirements.require_shell_credential_protection);
         // An omitted model omits `--model` so the CLI default applies; the
         // effective model is read back from initialize/stream. Requested
         // stays absent separately from the effective readback. A resume
@@ -613,7 +599,6 @@ impl ClaudePlugin {
             requested_mcp_policy,
             requested_mcp_allow,
             native_subagents_deny,
-            require_shell_credential_protection,
             resume_ref,
         })
     }
@@ -685,20 +670,6 @@ impl ClaudePlugin {
             )
             .await
             .map_err(|error| setter_error(error, "initialize"))?;
-        if plan.require_shell_credential_protection {
-            let settings = session
-                .native
-                .client()
-                .control("get_settings", json!({}), Instant::now() + RPC_TIMEOUT)
-                .await;
-            let settings = settings.map_err(|_| {
-                Error::new(
-                    ErrorCode::Unsupported,
-                    "Claude shell credential protection settings could not be read back. Retry the qualified route.",
-                )
-            })?;
-            crate::native::check_shell_credential_settings(&readback, &settings)?;
-        }
         let readback: InitializeReadback = serde_json::from_value(readback).map_err(|_| {
             Error::new(
                 ErrorCode::ProfileError,
@@ -863,21 +834,6 @@ impl ClaudePlugin {
                 .report(&params);
             }
         };
-        if plan.require_shell_credential_protection
-            && let Err(error) =
-                crate::native::probe_shell_credentials(Instant::now() + RPC_TIMEOUT).await
-        {
-            self.failed_start = Some(FailedStart::AwaitingRetirement);
-            return start_failure(
-                &params,
-                "claude",
-                "shell_credential_protection",
-                StartPoint::BeforeSpawn,
-                error,
-                None,
-                None,
-            );
-        }
         let session = match launch_session(&plan, &params, peer).await {
             Ok(session) => session,
             Err(failure) => {
@@ -1898,10 +1854,6 @@ async fn launch_session(
         // Native policy also covers remote servers fetched after preflight.
         // Per-scope deny entries merge, including with managed settings.
         settings["deniedMcpServers"] = json!([{"serverUrl": format!("*://{hostname}:*/*")}]);
-    }
-    if plan.require_shell_credential_protection {
-        settings["sandbox"] = crate::native::shell_credential_settings();
-        argv.extend([OsString::from("--setting-sources"), OsString::new()]);
     }
     argv.push(OsString::from("--settings"));
     argv.push(OsString::from(settings.to_string()));

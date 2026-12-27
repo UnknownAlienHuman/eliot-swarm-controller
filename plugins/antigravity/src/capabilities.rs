@@ -5,18 +5,13 @@ use eliot_core::api::harness::{
     NativeQuotaReadback, NativeRoute, ProfileCapabilities, ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
-use eliot_core::api::{
-    ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod, TaskRouteCapability,
-};
+use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod};
 use eliot_core::{CommandVerb, InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback};
 use serde_json::Value;
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
-        task_route_minimum: Some([1, 5, 23]),
-        task_route_capabilities: &TaskRouteCapability::REQUIRED,
-        task_route_capability_probe: Some(crate::install::task_route_capability_probe),
         detached_runtime: true,
         agent_runtime_deadlines: true,
         // Antigravity compacts through native `/compact` prompt text, flagged

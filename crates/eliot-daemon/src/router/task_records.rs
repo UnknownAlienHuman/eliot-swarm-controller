@@ -604,18 +604,16 @@ impl Router {
         }
         let route = if route_is_explicit {
             let store = self.inner.store.readers().snapshot()?;
-            let Some(route) = store.select_bound_task_executor_route(
+            let Some((revision, route)) = store.select_bound_task_executor_route(
                 &project,
                 selection.harness.as_deref(),
                 requested_model,
                 requested_profile,
             )?
             else {
-                return unmapped_goal(
-                    "the explicit route does not map to one qualified Task executor route",
-                );
+                return unmapped_goal("the explicit route does not map to one Task executor route");
             };
-            Some(route)
+            Some(self.task_route_binding(&route, revision)?)
         } else {
             None
         };

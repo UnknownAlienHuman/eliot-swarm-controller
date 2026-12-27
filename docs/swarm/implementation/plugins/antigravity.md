@@ -22,10 +22,9 @@
 
 Стандартный `session/fork` требует объявленной `sessionCapabilities.fork`; расширение 1.5.28 выбирает конкретный turn через `messageId` и `_meta.jetbrains.air.fork`. Эти пути пока не выставлены и не квалифицированы Swarm. При появлении реального caller используются native IDs и существующая session binding; отдельное состояние ветвления не добавляется.
 
-- Linux x64: Owner запускает `swarm routes qualify <route>`. Doctor следует по `agy` до канонического файла и сверяет SHA-256 с содержимым актуального официального CLI-архива Google после проверки SHA-512 архива. Store сохраняет digest, inode и время изменения метаданных в квалификации маршрута. Запуск сверяет этот файл с сохранённой квалификацией. После замены бинарника Owner повторяет квалификацию.
-- describe включает ACP operations, resume, hooks и interrupt только после проверки их наличия в закреплённой версии.
-- The Swarm adapter exposes no login/logout/auth-status action. Native CLI 1.5.28 supplies those commands; `agy login --status` is native status UX, not an ACP capability or a start/resume gate. Route qualification sends a bounded ACP `initialize` only. Launch and resume use the native `agy` identity and surface its typed result.
-- `swarm doctor` shows the Task route qualification and any admission refusal. Antigravity Task steering and native readback of a lost ACP prompt reply are unavailable. A missing native reply leaves native completion unproven.
+- Для запуска используется `agy` из профиля или установленная CLI из PATH. Версия, размер, подпись и контрольная сумма файла не участвуют в допуске.
+- The Swarm adapter exposes no login/logout/auth-status action. Native CLI 1.5.28 supplies those commands; `agy login --status` is native status UX, not an ACP capability or a start/resume gate. Launch and resume use the native `agy` identity and surface its typed result.
+- Antigravity Task steering and native readback of a lost ACP prompt reply are unavailable. A missing native reply leaves native completion unproven.
 - Before an update is accepted, Antigravity validates the frozen launch or resume plan, the selected executable, and the scoped MCP entry. The check leaves native sessions and hook configuration untouched.
 - start создаёт локальную ACP session; send передаёт Envelope; cancel прерывает prompt через ACP cancel. Итог cancelled подтверждает прерывание хода; mode=stop дополнительно завершает принадлежащие runtime процессы и дочитывает stream по общему контракту. ACP transport находится в eliot-plugin, зависимости на соседний vendor plugin нет.
 - Antigravity has no explicit `compact` verb: compaction goes through native `/compact` prompt text, flagged per turn. An explicit compact command fails with "Agent plugin does not advertise compact". Console hiding needs no capability: all spawns hide the console unconditionally.
@@ -61,7 +60,7 @@
 
 ## Приёмка
 
-- Doctor сверяет закреплённую версию и успешный запуск agy acp до первого claim.
+- Проверить запуск Task с установленным `agy` без предварительной проверки версии. При отсутствующей команде проверить причину отказа и переход к следующему профилю класса.
 - На настоящем CLI проверены create/prompt/cancel/resume, hook response, таймаут и общий результат error mapping.
 - Verify quota Hold creation on a real native terminal and the reset against its matching structured window. The existing Agent handoff and Task continuation policies retain responsibility for subsequent work and its exact custody.
 - При ошибке hook mandatory stop всё равно обеспечен revoke/interrupt/Store, а не hook-ответом.

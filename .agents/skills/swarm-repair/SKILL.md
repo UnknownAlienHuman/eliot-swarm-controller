@@ -19,7 +19,6 @@ swarm result <agent> --turn-id <t>  # exact turn; plain `result` may return an o
 swarm why <cmd|agent|agent:turn>    # where a command, Agent or turn failed (owner)
 swarm events --after <seq> --limit 100
 swarm provider holds --json
-swarm routes qualification
 ```
 
 The daemon log is `<data-dir>/logs/daemon.log`. The update decision records are `<data-dir>/update-health-<id>.json`.
@@ -36,7 +35,7 @@ The daemon log is `<data-dir>/logs/daemon.log`. The update decision records are 
 | An Agent is `lost` and `resume` is refused | Read `swarm why <agent>` and the retained native/custody state. `lost` can include `orphan_possible`, so it does not prove the old writer exited. Reuse the worktree only after writer release is established. If another worker is needed sooner, request a separate managed worktree and hand off the known commits and unresolved work. Start its prompt with `Handoff brief:`. |
 | A Task is held for infrastructure | Repair the cause; the Owner then calls `swarm task infra-fixed --task-id <id> --expected-rev <rev>`. Read the revision from `swarm task get`. |
 | A provider quota or hold | Eligible holds keep probing; successful evidence clears them and accepted routes govern failover. An unresolved probe outcome still needs readback. After an actual Owner-verified fix, use `swarm provider clear-hold <scope> --corrective-evidence owner_verified`; the other evidence values are `credentials_updated` and `configuration_updated`. |
-| A route is refused after a harness update | As Owner, run `swarm routes qualify <route>`. Each Codex release installs into its own directory, so running Agents keep their version. |
+| A Task harness fails to start | Check the launch reason and the profile command. Inspect the next route in the Task class or the provider wait. |
 | A Codex update fails in Git Bash ("Cannot connect to C:") | GNU `tar` misreads the drive letter. For an authorized update, use PowerShell and Windows `tar.exe`. |
 | Disk full | As Owner, read `swarm cleanup plan --scope all`, then `swarm cleanup apply <plan-id>` with selected `--artifact <id>` values if needed, or use the explicit `swarm cleanup apply-all --scope all`. Eligible ended-Agent cleanup includes native session deletion on supporting harnesses. Find heavy processes with `swarm heavy`. Offline Store compaction (`swarm store compact`) needs the daemon stopped. Keep Cargo builds in the inherited `CARGO_TARGET_DIR`, normally `<workspace>/target`. |
 | Agent MCP startup reports an ACL error for `agent-mcp-port` | On Windows, restore the protected ACL from the same data directory: `Set-Acl -Path '<data-dir>\agent-mcp-port' -AclObject (Get-Acl -LiteralPath '<data-dir>\daemon.json')`. Preserve the recorded port; an unrelated connection error does not establish an ACL defect. |

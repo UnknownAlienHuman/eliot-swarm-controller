@@ -20,7 +20,7 @@ use super::instructions::{InstructionInventoryPath, normalize_instruction_invent
 use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{future::Future, pin::Pin, sync::OnceLock, time::Instant};
+use std::sync::OnceLock;
 
 pub mod profile_blocks;
 
@@ -445,45 +445,14 @@ pub enum LegacyPreWriteRefusal {
     SteerContextRendering,
 }
 
-/// Bounded check of host prerequisites for the adapter's shell protection.
-pub type ShellCredentialProbe =
-    fn(
-        std::time::Instant,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
-
-/// Negotiates the version-specific capabilities of the pinned executable.
-/// The returned set is intersected with the adapter's static declarations.
-pub type TaskRouteCapabilityProbe =
-    fn(
-        super::RouteExecutableIdentity,
-        Instant,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<super::TaskRouteCapability>>> + Send>>;
-
 /// Prelaunch capability declaration supplied by each built-in adapter.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HarnessCapabilities {
     /// Native profile vocabulary supplied by this adapter.
     pub profile: ProfileCapabilities,
     pub native_route: NativeRoute,
-    pub task_route_minimum: Option<[u64; 3]>,
-    pub task_route_capabilities: &'static [super::TaskRouteCapability],
     /// Native Task session readiness can be read before reserving a correction input.
     pub task_input_readiness_probe: bool,
-    /// Runs a bounded, read-only native negotiation for Task route support.
-    pub task_route_capability_probe: Option<TaskRouteCapabilityProbe>,
-    /// Task routes require Attempt-scoped shell identity: a profile with
-    /// `pass_agent_identity_to_shell = false` cannot serve Tasks.
-    pub task_route_requires_shell_identity: bool,
-    /// Task-qualified profile `permissions` values. `None` leaves any
-    /// declared value Task-eligible; otherwise only listed values qualify.
-    pub task_route_qualified_permissions: Option<&'static [&'static str]>,
-    /// Recognize a stable vendor build suffix after the dash in a normalized version.
-    pub release_build_suffix: Option<fn(&str) -> bool>,
-    pub launch_capabilities: Option<super::HarnessLaunchCapabilities>,
-    /// Exact version and bounded OS prerequisite probe for shell credential denial.
-    pub shell_credential_protection: Option<(&'static str, ShellCredentialProbe)>,
-    /// Exact executable versions eligible for effective Task hook readback.
-    pub task_hook_surfaces: &'static [(&'static str, super::TaskHookSurface)],
     pub native_auth: Option<NativeAuthCapability>,
     /// How to freeze a launch without a saved profile and seed its installed preset.
     pub adhoc_launch: Option<AdhocLaunchDefaults>,

@@ -85,7 +85,7 @@ fn persist_task_edit_tx(
         authorize_edited_attempt_tx(tx, attempt, now)?;
     }
     analysis::supersede_task_analysis_tx(tx, task_id, previous_rev, now)?;
-    let mut events = persist_task_execution_transition_tx(tx, edited, None, now)?;
+    let mut events = persist_task_execution_transition_tx(tx, edited, now)?;
     if edited.state.status == TaskStatus::Claimed
         && let Some(scope) = edited.intents.iter().find_map(|intent| match intent {
             TaskExecutionIntent::Start { scope } => Some(scope.clone()),
@@ -96,30 +96,11 @@ fn persist_task_edit_tx(
         if workflow.gate.claim != "owner" {
             return Ok(events);
         }
-        let raw: Option<String> = db!(tx
-            .query_row(
-                "SELECT qualification_binding_json FROM task_attempt_custody
-             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                params![scope.task, scope.r#gen, scope.attempt_id],
-                |row| row.get(0),
-            )
-            .optional());
-        let qualification: RouteQualificationBinding = raw
-            .as_deref()
-            .map(runtime::decode_runtime_json)
-            .transpose()?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Retained Attempt qualification is missing",
-                )
-            })?;
         let summary = super::tasks::task_summary(tx, task_id)?;
         events.extend(admission_gate::open_retained_claim_gate_tx(
             tx,
             &summary,
             scope,
-            qualification,
             superseded_gate,
             workflow_rev,
             now,
@@ -435,7 +416,7 @@ impl Store {
                     scope: scope.clone(),
                 },
             )?;
-            let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+            let mut events = persist_task_execution_transition_tx(tx, &transition, now)?;
             // No new input receipt or native terminal will arrive for this retained turn.
             events.extend(detector::recover_report_tx(
                 tx,

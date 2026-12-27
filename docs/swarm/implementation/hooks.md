@@ -46,7 +46,7 @@ Codex 0.174.0 provides no invocation ID: its Stop input has no such field, and t
 ## Deadlines and recovery
 
 - The Stage 8 Runtime reply budget is two seconds, including its call to the daemon. Qualify the outer timeout with startup allowance. Use the existing frame bounds, elapsed-time deadlines and journal. A missing socket, invalid reply, timeout or unavailable Store takes the bounded native continue fallback and reports the cause. A retained offline observation may replay through its original source binding. It never authorizes a block, advances a local counter or proves delivery.
-- Extend the existing route doctor with the effective hook configuration and qualified event behavior for the selected executable, adapter surface and OS. Detect a missing callback only on a boundary that expects one. Requalify changed inputs or a missing required event and preserve the exact resumable session. A missing optional callback uses the ordinary controller and next-input path. A failed required route capability uses the existing reasoned wait and growing probe interval. Process deadlines, source drain and custody remain with Stage 6.
+- Read back hook configuration on the actual thread. Detect a missing callback only on a boundary that expects one. Missing observations do not block launch or resume. Process deadlines, source drain and custody remain with Stage 6.
 - Provider restrictions use qualified native evidence and the existing Hold writer. Text or callback failure supplies a diagnostic. Usage snapshots and functional rate-limit rejection serve separate decisions. Preserve scoped probes and their original operations.
 
 ## Vendor qualification
@@ -61,7 +61,7 @@ The initial Task route uses callbacks for bounded continuation and context recov
 
 ## Acceptance
 
-Walk [scenarios 4, 12, 24 and 26](scenarios.md). On the selected Task Runtime qualify duplicate callbacks, stale revision, real timeout, malformed reply, daemon loss on either side of COMMIT, and requalification with the original native session. Capture Stop and Delivery receipts and native acceptance. Check stale or missing compaction callbacks against the next eligible input and the existing elapsed deadlines. Measure p95 and Task throughput on the same ten-Agent workload and base before changing transport.
+Walk [scenarios 4, 12, 24 and 26](scenarios.md). On the selected Task Runtime qualify duplicate callbacks, stale revision, real timeout, malformed reply, daemon loss on either side of COMMIT, and resume with the original native session. Capture Stop and Delivery receipts and native acceptance. Check stale or missing compaction callbacks against the next eligible input and the existing elapsed deadlines. Measure p95 and Task throughput on the same ten-Agent workload and base before changing transport.
 
 **Зависит от.** [runtime.md](runtime.md), [task-controller.md](task-controller.md), [automata.md](automata.md), [core.md](core.md), [plugins/README.md](plugins/README.md), [security.md](security.md).
 

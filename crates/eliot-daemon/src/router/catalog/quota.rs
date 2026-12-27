@@ -191,7 +191,7 @@ impl Router {
             let executable = if let Some(program) = program {
                 crate::adhoc::blocking_discovery(deadline, move || {
                     if discovered {
-                        crate::adhoc::VersionKey::read(&program, None)
+                        crate::adhoc::VersionKey::read(&program)
                     } else {
                         fingerprint_quota_profile_command(&program)
                     }
@@ -452,7 +452,7 @@ fn quota_profile_command_candidate(program: &str) -> bool {
 }
 
 fn fingerprint_quota_profile_command(program: &str) -> Option<crate::adhoc::VersionKey> {
-    let key = crate::adhoc::VersionKey::read(program, None)?;
+    let key = crate::adhoc::VersionKey::read(program)?;
     (eliot_plugin::install::is_native_executable(std::path::Path::new(program)) && key.is_current())
         .then_some(key)
 }
@@ -968,7 +968,7 @@ mod quota_auth_revision_tests {
         );
         std::fs::write(&file.0, b"first").unwrap();
         let path = file.0.to_str().unwrap();
-        let before = crate::adhoc::VersionKey::read(path, None).unwrap();
+        let before = crate::adhoc::VersionKey::read(path).unwrap();
 
         let mut cache = CatalogCache::default();
         let revision = cache.auth_revision;
@@ -987,7 +987,7 @@ mod quota_auth_revision_tests {
         assert!(before.is_current());
 
         std::fs::write(&file.0, b"changed reader contents").unwrap();
-        let after = crate::adhoc::VersionKey::read(path, None).unwrap();
+        let after = crate::adhoc::VersionKey::read(path).unwrap();
         let fresh = QuotaCacheKey {
             scope,
             executable: Some(after.clone()),

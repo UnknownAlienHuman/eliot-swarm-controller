@@ -86,7 +86,7 @@ impl Store {
             )?;
             require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
             let receipt = admit_task_plan_tx(tx, request, &principal, None, now)?;
-            let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+            let mut events = persist_task_execution_transition_tx(tx, &transition, now)?;
             events.push(insert_task_event(
                 tx, now, "task.plan_pending", &scope.task, json!({"task_id":scope.task,"scope":scope,"plan_pending_id":receipt.plan_pending_id}),
             )?);
@@ -347,17 +347,16 @@ impl Store {
             let mut blocker = input.external_blockers.first().cloned();
             let mut events = Vec::new();
             let mut attempt = None;
-            let route = input.route_binding.as_ref().zip(input.qualification_binding.as_ref());
             let needs_owner = manager_claim_needs_owner(&workflow, &authority);
             if needs_owner {
                 blocker = Some(manager_blocker(ClaimBlockerReason::Definition, &candidate.task_id,
                     "The claim Gate requires an explicit Owner manager assignment"));
-            } else if let Some((route, qualification)) = route {
-                blocker = role_route_admission_blocker_on(tx, &candidate.project_id, route, qualification, None)?;
+            } else if let Some(route) = input.route_binding.as_ref() {
+                blocker = role_route_admission_blocker_on(tx, &candidate.project_id, route, None)?;
                 if blocker.is_none() && !Store::manager_routes_on(tx, &candidate.task_id, &candidate.project_id)?
                     .iter().any(|(_, allowed)| allowed.id == route.route_id)
                 {
-                    blocker = Some(manager_blocker(ClaimBlockerReason::RouteQualification,
+                    blocker = Some(manager_blocker(ClaimBlockerReason::Definition,
                         &route.route_id, "The selected manager route is no longer permitted"));
                 }
                 if blocker.is_none() {
@@ -373,14 +372,14 @@ impl Store {
                         deadline_ms: i64::MAX,
                         independence: None,
                     };
-                    events.extend(admit_auxiliary_attempt_tx(tx, &state, admitted.clone(), &input.op_id, qualification, now)?);
+                    events.extend(admit_auxiliary_attempt_tx(tx, &state, admitted.clone(), &input.op_id, now)?);
                     super::tasks::clear_task_plan_readiness_tx(tx, &candidate.task_id)?;
                     events.push(insert_task_event(tx, now, "task.manager_admitted", &candidate.task_id, json!({"task_id":candidate.task_id,"rev":state.rev,"gen":state.r#gen,"attempt_id":admitted.id}))?);
                     attempt = Some(admitted);
                 }
             } else if blocker.is_none() {
                 blocker = Some(manager_blocker(ClaimBlockerReason::Definition, &candidate.project_id,
-                    "The Task Project needs a qualified manager route"));
+                    "The Task Project needs a manager route"));
             }
             sync_manager_admission_wait(tx, &candidate.task_id, needs_owner, blocker.as_ref(), now)?;
             let response = TaskManagerStartResponse {

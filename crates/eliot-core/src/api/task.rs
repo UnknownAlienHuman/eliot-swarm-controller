@@ -890,7 +890,6 @@ fn valid_gate_route(route: &crate::AcceptedRouteBinding) -> bool {
         && [
             &route.route_id,
             &route.harness,
-            &route.verified_version,
             &route.model,
             &route.account_id,
             &route.process_profile_id,

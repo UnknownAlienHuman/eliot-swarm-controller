@@ -205,20 +205,20 @@ path = "crates/eliot-daemon/src/router/command/task_execution.rs"
 fate = "keep"
 stage = 2
 target = "daemon.md"
-take = "Schedule direct Task claims and dispatch committed Attempt commands after qualification and custody readback."
+take = "Schedule direct Task claims and dispatch committed Attempt commands after custody readback."
 why = "The daemon owns scheduling and recovers prior start effects before it opens dispatch."
 src = "checked"
 edits = [
   { stage = 11, what = "Route one qualified provider through the existing start, readback and result controller. Keep the original Attempt scope, stop outcome and deferred recovery on the same Task path.", refs = ["crates/eliot-daemon/src/router/command/task_execution.rs:608-631", "crates/eliot-daemon/src/router/command/task_execution.rs:943-1075"], symbols = ["recover_task_start", "dispatch_task_start"] },
-  { stage = 4, what = "Admit a reviewer on a qualified independent route after result verification and start a fresh scoped session with the bound review input.", symbols = ["claim_task_reviewer", "task_independent_route_choices", "task_attempt_runtime"] },
+  { stage = 4, what = "Admit a reviewer on an independent route after result verification and start a fresh scoped session with the bound review input.", symbols = ["claim_task_reviewer", "task_independent_route_choices", "task_attempt_runtime"] },
   { stage = 4, what = "Use the bounded Task dispatch lane to scan the parked executor's committed range before admitting an analyst.", symbols = ["claim_task_analyst"] },
-  { stage = 9, what = "Submit Task claims, scoped intents and recovery mutations through the writer. Read committed intents and preserve the owner journal barrier before effects.", refs = ["crates/eliot-daemon/src/router/command/task_execution/controller.rs:109-257", "crates/eliot-daemon/src/router/command/task_execution/controller.rs:316-395", "crates/eliot-daemon/src/router/command/task_execution.rs:77-149", "crates/eliot-daemon/src/router/command/task_execution.rs:1885-1901"], symbols = ["run_task_controller", "read_task_wakes", "reconcile_task", "defer_task_reconcile", "recover_task_starts", "recover_task_start", "reconcile_task_start", "expire_task_claim", "dispatch_task_intent", "archive_stopped_task_workspaces", "archive_task_workspace", "dispatch_task_start", "task_start_inputs", "edited_start_is_superseded", "task_card_for_intent", "reconcile_edited_task_start", "dispatch_task_revision", "settle_task_revision", "send_task_revision_initial_turn", "defer_task_intent", "refuse_task_start", "claim_ready_task", "select_task_route", "task_route_qualification"] },
+  { stage = 9, what = "Submit Task claims, scoped intents and recovery mutations through the writer. Read committed intents and preserve the owner journal barrier before effects.", refs = ["crates/eliot-daemon/src/router/command/task_execution/controller.rs:109-257", "crates/eliot-daemon/src/router/command/task_execution/controller.rs:316-395", "crates/eliot-daemon/src/router/command/task_execution.rs:77-149", "crates/eliot-daemon/src/router/command/task_execution.rs:1885-1901"], symbols = ["run_task_controller", "read_task_wakes", "reconcile_task", "defer_task_reconcile", "recover_task_starts", "recover_task_start", "reconcile_task_start", "expire_task_claim", "dispatch_task_intent", "archive_stopped_task_workspaces", "archive_task_workspace", "dispatch_task_start", "task_start_inputs", "edited_start_is_superseded", "task_card_for_intent", "reconcile_edited_task_start", "dispatch_task_revision", "settle_task_revision", "send_task_revision_initial_turn", "defer_task_intent", "refuse_task_start", "claim_ready_task", "select_task_route", "task_route_binding"] },
   { stage = 3, what = "Run the supervised Task controller on keyed Event wakes and Store deadlines. Terminal child outcomes wake aggregate parents by committed membership. Rebuild pending work on boot or a missed wake using the same scoped dispatch and exact readback paths.", refs = ["crates/eliot-daemon/src/router/command/task_execution/controller.rs:36-91", "crates/eliot-daemon/src/router/command/task_execution/controller.rs:109-395", "crates/eliot-daemon/src/router/command/task_execution.rs:77-149"], symbols = ["run_task_controller", "read_task_wakes", "reconcile_task", "recover_task_starts", "next_task_wake"] },
   { stage = 3, what = "Admit the aggregate reviewer from committed child evidence and supply the exact report subject and original request to its first turn.", symbols = ["claim_task_aggregate_reviewer", "task_start_inputs"] },
   { stage = 3, what = "Gate Task dispatch on the Store journal watermark and use the controller rebuild to retry pending owner records.", refs = ["crates/eliot-daemon/src/router/command/task_execution/controller.rs:329-338", "crates/eliot-daemon/src/router/command/task_execution.rs:84-110"], symbols = ["read_task_wakes", "reconcile_task"] },
   { stage = 3, what = "Drive fenced continuation and retirement from completed Task evidence, leaving unresolved effects on the old scope and preserving revision delivery and custody.", refs = ["crates/eliot-daemon/src/router/command/task_execution.rs:241-353", "crates/eliot-daemon/src/router/command/task_execution.rs:563-756"], symbols = ["dispatch_task_intent", "archive_stopped_task_workspaces", "dispatch_task_revision"] },
   { stage = 3, what = "Resume manager admission from the committed aggregate state and send manager turns through the ordinary scoped runtime dispatcher.", symbols = ["reconcile_task_manager", "admit_task_manager", "task_attempt_runtime"] },
-  { stage = 4, what = "Feed verified Task results into review and wake on committed queue and IntegrationStep outcomes. Reuse keyed boot rebuild, deadlines and scheduler-owned route qualification for cutover folder Tasks. Keep the integrator and controller coupled through Store facts. Preserve the Stage 3 control-log gate before dependent effects.", refs = ["crates/eliot-daemon/src/router/command/task_execution/controller.rs:432-456", "crates/eliot-daemon/src/router/command/task_execution.rs:2366-2434"], symbols = ["run_task_controller", "read_task_wakes", "task_route_qualification", "next_task_wake"] },
+  { stage = 4, what = "Feed verified Task results into review and wake on committed queue and IntegrationStep outcomes. Reuse keyed boot rebuild, deadlines and scheduler-owned route selection for cutover folder Tasks. Keep the integrator and controller coupled through Store facts. Preserve the Stage 3 control-log gate before dependent effects.", refs = ["crates/eliot-daemon/src/router/command/task_execution/controller.rs:432-456", "crates/eliot-daemon/src/router/command/task_execution.rs:2366-2434"], symbols = ["run_task_controller", "read_task_wakes", "task_route_binding", "next_task_wake"] },
   { stage = 6, what = "Read back exact retained starts before boot dispatch. Keep the Stage 2 deadline and stop intents and reconcile the original Workspace before resume.", refs = ["crates/eliot-daemon/src/router/command/task_execution.rs:73", "crates/eliot-daemon/src/router/command/task_execution.rs:514", "crates/eliot-daemon/src/router/command/task_execution.rs:551", "crates/eliot-daemon/src/router/command/task_execution.rs:760", "crates/eliot-daemon/src/router/command/task_execution.rs:773", "crates/eliot-daemon/src/router/command/task_execution.rs:1457"] },
   { stage = 7, what = "Use committed scoped delivery and original operation readback when adding live steer and interrupt.", refs = ["crates/eliot-daemon/src/router/command/task_execution.rs:497"] },
   { stage = 9, what = "After the owner journal barrier, read high-water, recovery keys and deadlines from one ProjectionReaders snapshot. Subscribe before rebuilding and recheck each wake against Store before admission.", refs = ["crates/eliot-daemon/src/router/command/task_execution/controller.rs:316-395"], symbols = ["read_task_wakes"] },
@@ -1070,7 +1070,6 @@ edits = [
   { stage = 1, what = "Derive is_read_only and is_mutation_id_method from METHODS and the request schema. Expand the same declarations into typed daemon dispatch bindings.", symbols = ["is_read_only", "is_mutation_id_method"] },
   { stage = 1, what = "Own the shared Checked trait and request and response validators used by desktop RPC." },
   { stage = 2, what = "Keep binding.list and binding.get for retained Agent work. Register durable Task methods separately. The daemon macro dispatcher, CLI, desktop and MCP discovery share the registry and its Checked contracts and principal visibility.", refs = ["crates/eliot-core/src/api/discovery.rs:386", "crates/eliot-core/src/api/discovery.rs:828", "crates/eliot-core/src/api/discovery.rs:883", "crates/eliot-core/src/api/discovery.rs:412", "crates/eliot-core/src/api/discovery.rs:415", "crates/eliot-core/src/api/discovery.rs:620", "crates/eliot-core/src/api/discovery.rs:998", "crates/eliot-core/src/api/discovery.rs:761"], symbols = ["swarm_methods", "define_methods", "checked_requests", "is_mutation_id_method"] },
-  { stage = 2, what = "Register the Owner qualification read and mutation next to routes.get and routes.edit.", symbols = ["RoutesQualification", "RouteQualify"] },
   { stage = 4, what = "Update the registered timer.run request/response and Checked binding together for folder Task receipts. Preserve Owner-only admission and stable IDs. The daemon router, generic MCP dispatch and typed CLI and desktop clients consume this registry.", refs = ["crates/eliot-core/src/api/discovery.rs:794", "crates/eliot-core/src/api/discovery.rs:795", "crates/eliot-core/src/api/discovery.rs:970"] },
   { stage = 3, what = "Register Task business, scoped manager and Owner controls alongside Task reads. Keep Owner-inbox compatibility and establish effect fences in admission.", refs = ["crates/eliot-core/src/api/discovery.rs:403", "crates/eliot-core/src/api/discovery.rs:433", "crates/eliot-core/src/api/discovery.rs:701", "crates/eliot-core/src/api/discovery.rs:794"] },
   { stage = 7, what = "Wire the Fluent 24h/7d autonomy read to committed outcomes, holds and coverage through the existing bounded report.", refs = ["crates/eliot-core/src/api/discovery.rs:590"], symbols = ["crate::api::AutonomyRequest", "crate::api::AutonomyResponse"] },
@@ -1209,13 +1208,12 @@ path = "crates/eliot-core/src/api/observe.rs"
 fate = "rewrite"
 stage = 2
 target = "routing.md"
-take = "Add bounded qualification for one selected local route before first claim. Keep the fleet diagnostic and other observation DTOs for their existing callers."
-why = "Router harness_doctor produces HarnessDoctorResponse for CLI run_doctor. Task qualification uses selected-route adapter evidence and accepted configuration."
+take = "Keep fleet diagnostics and observation DTOs for existing callers."
+why = "Router harness_doctor produces HarnessDoctorResponse for CLI run_doctor."
 src = "checked"
 edits = [
   { stage = 1, what = "Classify read-only or audit profiles using the adapter markers passed explicitly by the daemon.", symbols = ["is_read_only_or_audit_profile"] },
   { stage = 7, what = "Retire the growth-only DTO and its validation. Keep heavy-work and version projections.", refs = ["crates/eliot-core/src/api/observe.rs:84-104"], symbols = ["SessionGrowthView"] },
-  { stage = 2, what = "Reuse bounded diagnostic outcome vocabulary for selected-route qualification. Record reason and checked identity for Codex minimum 0.172.0 without requiring a fleet doctor pass.", refs = ["crates/eliot-core/src/api/observe.rs:591", "crates/eliot-core/src/api/observe.rs:694", "crates/eliot-core/src/api/observe.rs:384", "crates/eliot-core/src/api/observe.rs:430"], symbols = ["HarnessDoctorRequest", "HarnessDoctorResponse", "DoctorHarnessEntry", "HarnessCheckStatus"] },
 ]
 
 [[entry]]
@@ -1776,14 +1774,14 @@ target = "runtime.md"
 take = "использовать adapter-owned discovery и frozen profile/process selection, но убрать ad-hoc Agent authority: строгие harness/model/effort/auth правила, отсутствие model substitution, absolute native executable identity, bounded background --version probe/cache/backoff, OpenCode auth list ids-only и timeout остаются. Credential values не читать и не передавать в каталог"
 why = "adhoc_snapshot строит ограниченный снимок из HarnessCapabilities; discovery_for задаёт plugin-owned install policy, profile command pin и version дают только факт исполняемого файла, а native_auth_ids возвращает bounded nonsecret integration ids"
 src = "checked"
-edits = [{ stage = 2, what = "Share selected profile executable resolution and bounded version observation between launch preparation and qualification.", symbols = ["resolved_profile_reader", "profile_executable_version"] }, { stage = 6, what = "Preserve pinned executable identity, bounded discovery/version probes and nonsecret integration identifiers when profile selection moves to the Runtime launch path.", refs = ["crates/eliot-daemon/src/adhoc.rs:180", "crates/eliot-daemon/src/adhoc.rs:609", "crates/eliot-daemon/src/adhoc.rs:890", "crates/eliot-daemon/src/adhoc.rs:899", "crates/eliot-daemon/src/adhoc.rs:1374"] }]
+edits = [{ stage = 2, what = "Resolve the configured executable without executing it. Version metadata belongs to diagnostic inventory.", symbols = ["resolve_profile_command_until", "harness_installation"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/adhoc/check_inventory.rs"
 fate = "keep"
 stage = 12
 target = "operations.md"
-take = "сохранить полный doctor inventory отдельным поздним diagnostic: per-harness bounded discovery, cache между supervisor restart, installation fingerprint recheck перед выдачей candidate. Stage2 first-claim qualification должна быть отдельной selected-route операцией, не CheckInventory::refresh"
+take = "сохранить полный doctor inventory отдельным поздним diagnostic: per-harness bounded discovery, cache между supervisor restart, installation fingerprint recheck перед выдачей candidate."
 why = "refresh перебирает SUPPORTED_HARNESSES и может запускать --version для non-metadata adapters; observation переиспользуется только пока fingerprint/selected VersionKey свежи. Глобальный all-harness result не может быть prereq единственного выбранного route"
 src = "checked"
 
@@ -1826,7 +1824,7 @@ why = "Scheduled and Owner-invoked folder intake share the same stable brief sel
 src = "checked"
 edits = [
   { stage = 12, what = "Use accepted trigger definitions and ordinary folder Task admission. Keep the stable brief identity and current folder eligibility checks.", refs = ["crates/eliot-daemon/src/router/folder_intake/assignment.rs:5", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:66", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:79", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:113", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:120", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:149"] },
-  { stage = 4, what = "Admit the same source identity and immutable brief snapshot from scheduled and Owner-invoked folder timer runs. Replace the folder-specific Agent launch mutation and use the existing Task scheduler to qualify the selected route before claim and launch. The scheduled worker and Router::timer_run call assignment::prepare. Router::task_route_qualification belongs to the Task scheduler.", refs = ["crates/eliot-daemon/src/router/folder_intake/assignment.rs:53", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:83", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:187", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:271", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:285", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:320", "crates/eliot-daemon/src/automation.rs:2555", "crates/eliot-daemon/src/router/rules.rs:441", "crates/eliot-daemon/src/router/command/task_execution.rs:1195"], symbols = ["Observations::stable_names", "assignment::prepare", "marker_is_ready", "read_unchanged_brief", "open_brief", "task_route_qualification"] },
+  { stage = 4, what = "Admit the same source identity and immutable brief snapshot from scheduled and Owner-invoked folder timer runs. Replace the folder-specific Agent launch mutation and use the existing Task scheduler to select the configured route before claim and launch. The scheduled worker and Router::timer_run call assignment::prepare. Router::task_route_binding belongs to the Task scheduler.", refs = ["crates/eliot-daemon/src/router/folder_intake/assignment.rs:53", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:83", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:187", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:271", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:285", "crates/eliot-daemon/src/router/folder_intake/assignment.rs:320", "crates/eliot-daemon/src/automation.rs:2555", "crates/eliot-daemon/src/router/rules.rs:441", "crates/eliot-daemon/src/router/command/task_execution.rs:1195"], symbols = ["Observations::stable_names", "assignment::prepare", "marker_is_ready", "read_unchanged_brief", "open_brief", "task_route_binding"] },
   { stage = 7, what = "Reuse committed folder source admission for scheduled and manual ingestion.", refs = ["crates/eliot-daemon/src/router/folder_intake/assignment.rs:109"] },
 ]
 
@@ -2199,10 +2197,9 @@ path = "crates/eliot-daemon/src/harness_capabilities.rs"
 fate = "keep"
 stage = 2
 target = "plugins/README.md"
-take = "Use adapter-owned harness/profile declarations for selected-route preflight and the Task start."
+take = "Use adapter-owned harness/profile declarations for the Task start."
 why = "The daemon re-exports the Core declarations used by routing and the catalog. Native subagent policy is a declared capability."
 src = "checked"
-edits = [{ stage = 2, what = "Read only the selected adapter's declared mandatory capabilities. Bind qualification to the selected route and executable without reading native login credentials.", refs = ["crates/eliot-daemon/src/harness_capabilities.rs:3", "crates/eliot-daemon/src/harness_capabilities.rs:4", "crates/eliot-daemon/src/harness_capabilities.rs:7"], symbols = ["HarnessCapabilities", "native_subagents_policy"] }, { stage = 2, what = "Normalize and compare the selected adapter's executable version for qualification.", symbols = ["qualification_version"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/lib.rs"
@@ -2626,7 +2623,7 @@ take = "Reuse route readiness checks on the current start/resume boundary."
 why = "Both legacy command dispatch and Task runtime resolution call the same readiness helper. Keep it in the selected route path during probe and role assignment work."
 src = "checked"
 edits = [
-  { stage = 2, what = "Reuse applicable selected-route readiness inputs. The command dispatcher uses this helper on legacy starts; Task doctor must additionally persist the selected route qualification before claim.", refs = ["crates/eliot-daemon/src/proxy.rs:14"], symbols = ["check_profile_ready"] },
+  { stage = 2, what = "Reuse applicable selected-route readiness inputs. The command dispatcher uses this helper on legacy starts.", refs = ["crates/eliot-daemon/src/proxy.rs:14"], symbols = ["check_profile_ready"] },
   { stage = 3, what = "Preserve the readiness port used by Agent dispatch and Task start/resume while adding durable Hold probe handling.", refs = ["crates/eliot-daemon/src/proxy.rs:14", "crates/eliot-daemon/src/proxy.rs:27"], symbols = ["check_profile_ready"] },
 ]
 
@@ -2963,14 +2960,11 @@ src = "checked"
 edits = [
   { stage = 12, what = "P8a1: join ordinary quota cache misses by verified ModelSourceIdentity with bounded quota in-flight state inside the existing CatalogCache. Reuse the model-read ownership mechanism, not its response type/stale policy; preserve caller deadlines, native cleanup, auth/executable publication fences and uncached Busy. Retained Muse allowance stays with its existing account owner.", refs = ["crates/eliot-daemon/src/router/catalog/models.rs:440", "crates/eliot-daemon/src/router/catalog/quota.rs:103", "crates/eliot-daemon/src/router/catalog/quota.rs:359", "crates/eliot-daemon/src/router/catalog/cache.rs:34", "crates/eliot-daemon/src/router/catalog/discovery.rs:320", "crates/eliot-daemon/src/router/catalog/quota.rs:527", "crates/eliot-daemon/src/plugin_host/host/native_queries.rs:888-912", "crates/eliot-daemon/src/router/quota.rs:110-147"], symbols = ["quota_for_snapshot", "CatalogCache", "ModelSourceIdentity"] },
   { stage = 1, what = "Project adapter declarations into the read-only harness inventory while retaining installation and source diagnostics. Enforce adapter workspace and configure policy server-side.", symbols = ["harness_inventory", "harness_models_until"] },
-  { stage = 2, what = "Reuse bounded executable/version inspection and nonsecret route description for the selected Task route. Keep the existing fleet and model catalog consumers independent of Task qualification.", refs = ["crates/eliot-daemon/src/router/catalog/discovery.rs:33", "crates/eliot-daemon/src/router/catalog/discovery.rs:344", "crates/eliot-daemon/src/router/catalog/qualification.rs:569"], symbols = ["harness_inventory", "describe_snapshot"] },
-  { stage = 2, what = "Inspect one selected route, settle its Store request and show Owner qualification status without running fleet discovery.", symbols = ["requalify_route", "routes_qualification"] },
+  { stage = 2, what = "Resolve profile commands for launch independently of diagnostic inventory.", symbols = ["freeze_launch_executable", "route_profile_snapshot"] },
   { stage = 8, what = "Keep quota readback diagnostic. Functional Task restrictions use the scoped Hold writer.", refs = ["crates/eliot-daemon/src/router/catalog/quota.rs:103", "crates/eliot-daemon/src/router/catalog/quota.rs:294"], symbols = ["quota_for_snapshot", "project_quota_result"] },
-  { stage = 6, what = "Pin validated ProcessProfile revision and executable identity with each route. Surface capability refusal through doctor and revalidate the binding before spawn or resume.", refs = ["crates/eliot-daemon/src/router/catalog/qualification.rs:180", "crates/eliot-daemon/src/router/catalog/qualification.rs:193", "crates/eliot-daemon/src/router/catalog/qualification.rs:362", "crates/eliot-daemon/src/router/catalog/qualification.rs:385"] },
-  { stage = 10, what = "Reuse the selected route qualification for opt-in Claude shell protection. Keep the receipt limited to nonsecret profile and capability evidence, with an explicit refusal for an unavailable required restriction.", refs = ["crates/eliot-daemon/src/router/catalog/qualification.rs:114", "crates/eliot-daemon/src/router/catalog/qualification.rs:721", "crates/eliot-daemon/src/config.rs:1795", "crates/eliot-daemon/src/config.rs:1818", "crates/eliot-daemon/src/plugin_host/host.rs:5109"], symbols = ["requalify_route", "check_selected_route"] },
   { stage = 12, what = "Preserve the bounded models readback through the qualified harness catalogue when native-session discovery moves to read-only inventory.", refs = ["crates/eliot-daemon/src/router/catalog/models.rs:409"], symbols = ["models"] },
   { stage = 12, what = "Preserve catalogue map traversal during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", symbols = ["serde_json::Map::entry"] },
-  { stage = 9, what = "Read committed catalog and quota inputs and submit qualification changes through the writer.", refs = ["crates/eliot-daemon/src/router/catalog/qualification.rs:23", "crates/eliot-daemon/src/router/catalog/qualification.rs:62", "crates/eliot-daemon/src/router/catalog/qualification.rs:121", "crates/eliot-daemon/src/router/catalog/qualification.rs:161", "crates/eliot-daemon/src/router/catalog/qualification.rs:253", "crates/eliot-daemon/src/router/catalog/models.rs:73", "crates/eliot-daemon/src/router/catalog/models.rs:181", "crates/eliot-daemon/src/router/catalog/quota.rs:60", "crates/eliot-daemon/src/router/catalog/aggregate.rs:273", "crates/eliot-daemon/src/router/catalog/aggregate.rs:685"], symbols = ["routes_qualification", "requalify_route", "agent_catalog_snapshot", "harness_models_until", "harness_quota", "project_quota_result", "catalog_key", "catalog_page"] },
+  { stage = 9, what = "Read committed catalog and quota inputs.", refs = ["crates/eliot-daemon/src/router/catalog/models.rs:73", "crates/eliot-daemon/src/router/catalog/models.rs:181", "crates/eliot-daemon/src/router/catalog/quota.rs:60", "crates/eliot-daemon/src/router/catalog/aggregate.rs:273", "crates/eliot-daemon/src/router/catalog/aggregate.rs:685"], symbols = ["agent_catalog_snapshot", "harness_models_until", "harness_quota", "project_quota_result", "catalog_key", "catalog_page"] },
 ]
 
 [[entry]]
@@ -3626,7 +3620,7 @@ src = "checked"
 edits = [
   { stage = 9, what = "Read committed route, Hold and capacity inputs, with final launch authority rechecked by the writer.", refs = ["crates/eliot-daemon/src/router/routing.rs:182-183", "crates/eliot-daemon/src/router/routing.rs:261", "crates/eliot-daemon/src/router/routing.rs:334-335", "crates/eliot-daemon/src/router/routing.rs:396-397", "crates/eliot-daemon/src/router/routing.rs:536-537", "crates/eliot-daemon/src/router/routing.rs:547-548", "crates/eliot-daemon/src/router/routing.rs:723-724", "crates/eliot-daemon/src/router/routing.rs:752", "crates/eliot-daemon/src/router/routing.rs:850"], symbols = ["check_growth_switch_route", "route_launch_profile", "check_automatic_harness_admission", "route_provider_switch", "route_handoff", "routing_candidate"] },
   { stage = 0, what = "no-readback harness не применяет quota policy из fresh/inherited snapshot и не читает unsupported квоту; новый явный config по-прежнему отклоняется", refs = ["crates/eliot-daemon/src/router/routing.rs:39-66", "crates/eliot-daemon/src/router/routing.rs:362-384", "crates/eliot-daemon/src/router/routing.rs:987-1005"], symbols = ["QuotaPolicy::from_snapshot", "launch_quota_policy"] },
-  { stage = 3, what = "Use accepted Task routes, proven account Hold scope, exact route qualification and independence ranking for analyst and other roles. Keep the legacy preview, launch and handoff callers in router.rs, router/switch.rs and router/work_truth.rs.", refs = ["crates/eliot-daemon/src/router/routing.rs:204", "crates/eliot-daemon/src/router/routing.rs:241", "crates/eliot-daemon/src/router/routing.rs:347", "crates/eliot-daemon/src/router/routing.rs:474", "crates/eliot-daemon/src/router/routing.rs:574-661", "crates/eliot-daemon/src/router/routing.rs:714", "crates/eliot-daemon/src/router/routing.rs:941"], symbols = ["routing_preview", "route_launch_profile", "route_provider_switch", "route_handoff", "choose_route", "route_quota"] },
+  { stage = 3, what = "Use accepted Task routes, proven account Hold scope, profile binding and independence ranking for analyst and other roles. Keep the legacy preview, launch and handoff callers in router.rs, router/switch.rs and router/work_truth.rs.", refs = ["crates/eliot-daemon/src/router/routing.rs:204", "crates/eliot-daemon/src/router/routing.rs:241", "crates/eliot-daemon/src/router/routing.rs:347", "crates/eliot-daemon/src/router/routing.rs:474", "crates/eliot-daemon/src/router/routing.rs:574-661", "crates/eliot-daemon/src/router/routing.rs:714", "crates/eliot-daemon/src/router/routing.rs:941"], symbols = ["routing_preview", "route_launch_profile", "route_provider_switch", "route_handoff", "choose_route", "route_quota"] },
 ]
 
 [[entry]]
@@ -5418,7 +5412,6 @@ src = "checked"
 edits = [
   { stage = 3, what = "Retire legacy Task budget waits and extension Gates. Preserve Attempt usage and admitted receipts.", symbols = ["TASK_COUNTER_BUDGET_REMOVAL_VERSION"] },
   { stage = 1, what = "снять только имена live tables из final schema в store-owners.toml; historical migration DDL/data movement и tests не становятся production writers, и на этапе 1 нет schema rewrite", refs = ["crates/eliot-store/src/schema.rs:445-557", "crates/eliot-store/src/schema.rs:1923-1932"] },
-  { stage = 2, what = "Append the route qualification migration after accepted definitions, independently of Task admission.", symbols = ["ROUTE_QUALIFICATION_VERSION"] },
   { stage = 2, what = "Stage 2 migrations add committed Task definitions, admissions, export intents, Attempt execution and runtime intents alongside accepted Account/Hold identities.", refs = ["crates/eliot-store/src/schema.rs:4", "crates/eliot-store/src/schema.rs:2949-3013", "crates/eliot-store/src/schema.rs:3030-3129"] },
   { stage = 3, what = "Append journal sequence, digest and pending-frame fields to Task admissions.", refs = ["crates/eliot-store/src/schema.rs:3133"], symbols = ["TASK_CONTROL_LOG_VERSION"] },
   { stage = 3, what = "Append a foreign-key-checked migration for generation-zero auxiliary Attempts and their existing custody and runtime intents.", symbols = ["migrate_task_auxiliary_generation"] },
@@ -5532,7 +5525,7 @@ fate = "keep"
 stage = 3
 target = "routing.md"
 take = "Reuse bounded fallback and settlement patterns with exact Hold and prior execution identity."
-why = "Keep existing Agent switch accounting on its current path. Task replacement uses qualified route admission."
+why = "Keep existing Agent switch accounting on its current path. Task replacement uses route policy and capacity checks."
 src = "checked"
 edits = [
   { stage = 3, what = "Keep Agent generation switch lineage and reservation settlement; use Task Attempt charging and explicit replace_executor admission for Task fallback.", refs = ["crates/eliot-store/src/switch/automatic.rs:280", "crates/eliot-store/src/switch/automatic.rs:455", "crates/eliot-store/src/switch/automatic.rs:486", "crates/eliot-store/src/switch/automatic.rs:829", "crates/eliot-store/src/switch/automatic.rs:1119"], symbols = ["switch_budget_available", "charge_switch_reservation_tx", "settle_automatic_handoff_attempt_tx"] },
@@ -5699,7 +5692,7 @@ take = "ручные Request-литералы заменяются вызово�
 why = "операция описана 4-5 раз вручную (reuse-map)"
 src = "checked"
 edits = [
-  { stage = 1, what = "Add the hidden native-auth-helper subcommand with required --stdio.", symbols = ["CliCommand::NativeAuthHelper"] }, { stage = 2, what = "Keep Agent-generation selectors under swarm binding. Add a separate grammar for durable Task reads and route Task mutations through their authorized registry entries.", refs = ["crates/eliot/src/cli/args.rs:891", "crates/eliot/src/cli/args.rs:182"], symbols = ["BindingCommand"] }, { stage = 2, what = "Add the Owner qualification read and mutation to the routes command.", symbols = ["RoutesCommand"] },
+  { stage = 1, what = "Add the hidden native-auth-helper subcommand with required --stdio.", symbols = ["CliCommand::NativeAuthHelper"] }, { stage = 2, what = "Keep Agent-generation selectors under swarm binding. Add a separate grammar for durable Task reads and route Task mutations through their authorized registry entries.", refs = ["crates/eliot/src/cli/args.rs:891", "crates/eliot/src/cli/args.rs:182"], symbols = ["BindingCommand"] },
   { stage = 11, what = "Add the private Copilot qualification plugin process entry.", symbols = ["PluginCommand::Copilot"] },
   { stage = 12, what = "Retire the checkpoint command grammar after Task detail supplies retained history." },
 ]
@@ -5889,7 +5882,7 @@ edits = [
   { stage = 1, what = "Dispatch native-auth-helper --stdio in the local CLI path before daemon configuration or startup. Preserve its separate stdio protocol.", symbols = ["CliCommand::NativeAuthHelper", "native_auth_helper_stdio"] },
   { stage = 6, what = "Add a private Runtime entry point alongside daemon and other internal process dispatch. Authenticate the frozen launch identity before starting native execution.", refs = ["crates/eliot/src/main.rs:19"] },
   { stage = 11, what = "Dispatch the Copilot qualification protocol through the existing plugin process entry.", symbols = ["run_plugin_command", "eliot_plugin_copilot::run"] },
-  { stage = 12, what = "Expose Antigravity executable discovery through the ACP-backed harness declaration as a qualified local installation.", refs = ["crates/eliot/src/main.rs:131"], symbols = ["eliot_plugin_antigravity::install::discovery"] },
+  { stage = 12, what = "Expose Antigravity executable discovery through the ACP-backed harness declaration as a local installation.", refs = ["crates/eliot/src/main.rs:131"], symbols = ["eliot_plugin_antigravity::install::discovery"] },
   { stage = 12, what = "Dispatch the Antigravity profile through shared ACP runtime startup and the common qualified hook path, then remove the legacy vendor entry points.", refs = ["crates/eliot/src/main.rs:398", "crates/eliot/src/main.rs:404"], symbols = ["eliot_plugin_antigravity::run", "eliot_plugin_antigravity::run_hook_helper"] },
 ]
 
@@ -5987,11 +5980,11 @@ src = "checked"
 
 [[entry]]
 path = "plugins/antigravity/src/install/provenance.rs"
-fate = "keep"
+fate = "delete"
 stage = 12
 target = "plugins/antigravity.md"
-take = "Keep current-release verification at the Owner qualification boundary."
-why = "Compare the executable selected by an Owner qualification with Google's verified Linux release archive."
+take = "Remove archive download and vendor file matching."
+why = "The configured command is launched directly."
 src = "checked"
 
 [[entry]]
@@ -6208,7 +6201,6 @@ src = "checked"
 edits = [
   { stage = 12, what = "P8d4: ordinary Claude acknowledges the exact command and turn; only matching terminal evidence settles the existing Store command. Retain duplicate control suppression and bounded queue readback. Owner and idle handling stay unchanged.", refs = ["plugins/claude/src/host.rs:1616-1660", "plugins/claude/src/events/actor.rs:743-760", "plugins/claude/src/events/actor/terminal.rs:276-302", "crates/eliot-daemon/src/router/command.rs:1537-1543", "crates/eliot-daemon/src/router/command.rs:1607", "crates/eliot-daemon/src/router/command_verbs.rs:520-547", "crates/eliot-store/src/native_events.rs:345-507", "plugins/codex/src/host/agent_commands.rs:1018-1027"], symbols = ["interrupt_command", "turn_interrupt_status", "mark_interrupted", "acknowledge_interrupt", "execute_control_command", "execute_owner_interrupt"] },
   { stage = 0, what = "quota.read returns unsupported at host.rs:562 after removal of the standalone quota reader.", refs = ["plugins/claude/src/host.rs:562"] },
-  { stage = 10, what = "Qualify the effective, explicitly selected native sandbox settings through the existing launch and readback. Check the shell protection separately from file tools, hooks and MCP.", refs = ["plugins/claude/src/host.rs:2105", "plugins/claude/src/host.rs:2197-2217"], symbols = ["launch_session"] },
 ]
 
 [[entry]]
@@ -6273,8 +6265,6 @@ src = "checked"
 edits = [
   { stage = 0, what = "перенести route_refusal closure из NativeQuotaReadback в HarnessCapabilities.external_route", refs = ["plugins/codex/src/capabilities.rs:145-156"], symbols = ["NativeQuotaReadback::route_refusal"] },
   { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] },
-  { stage = 2, what = "Use the registered Codex declaration and nonsecret route identity for selected-route preflight at minimum 0.172.0. Qualify the resolved executable and required capabilities without invoking credential extraction.", refs = ["plugins/codex/src/capabilities.rs:89", "plugins/codex/src/capabilities.rs:50", "plugins/codex/src/capabilities.rs:232"], symbols = ["declaration", "response_route_identity", "auth_command"] },
-  { stage = 2, what = "Declare Codex 0.172.0 and the four capabilities required by the stage 2 Task launch path.", symbols = ["declaration"] },
   { stage = 12, what = "P8g: default_allowed becomes true while can_deny remains true; remove manager_preference with the bootstrap policy, retain explicit deny support.", refs = ["plugins/codex/src/capabilities.rs:145"], symbols = ["NativeSubagentsPolicy"] },
 ]
 
@@ -7539,7 +7529,7 @@ take = "Validate the complete workflow and routes policy for Owner admission."
 why = "Shared bounded definitions and revision contracts for CLI, MCP, daemon and Store."
 src = "checked"
 edits = [
-  { stage = 2, what = "Define the Task route qualification binding, refusal vocabulary and typed Owner requests.", symbols = ["RouteQualificationBinding", "RouteQualifyRequest"] }, { stage = 6, what = "Extend the saved route definition and typed refusal boundary with the accepted ProcessProfile revision and explicit unavailable capability evidence.", refs = ["crates/eliot-core/src/api/definitions.rs:104-105", "crates/eliot-core/src/api/definitions.rs:139", "crates/eliot-core/src/api/definitions.rs:168", "crates/eliot-core/src/api/definitions.rs:180"] },
+  { stage = 2, what = "Bind Tasks to the configured process profile revision.", symbols = ["process_profile_revision", "RouteDefinition"] },
   { stage = 7, what = "Use the accepted per-kind Gate modes in the workflow definition.", refs = ["crates/eliot-core/src/api/definitions.rs:978", "crates/eliot-core/src/api/definitions.rs:1004"] },
 ]
 
@@ -7552,8 +7542,7 @@ take = "Commit accepted definitions and revision receipts in the Store."
 why = "The Store owns revision checks, immutable definitions and the migration transaction."
 src = "checked"
 edits = [
-  { stage = 2, what = "Own route qualification intents, results and binding checks. Commit Task refusal notifications with their result.", symbols = ["request_route_qualification", "finish_route_qualification", "check_route_qualification"] },
-  { stage = 6, what = "Preserve the accepted route revision and qualification transaction while pinning the selected ProcessProfile revision and SecretRef locator. Keep secret values outside the accepted definition.", refs = ["crates/eliot-store/src/definitions.rs:131", "crates/eliot-store/src/definitions.rs:554", "crates/eliot-store/src/definitions.rs:731-751"] },
+  { stage = 2, what = "Check the selected route against accepted definitions.", symbols = ["route_current"] },
   { stage = 7, what = "Reuse the validated revision and its export intent.", refs = ["crates/eliot-store/src/definitions.rs:251"] },
 ]
 
@@ -7566,7 +7555,6 @@ take = "Read and replace accepted workflow and routes definitions through eliot-
 why = "The Owner CLI uses the same revision and mutation id contracts as the API."
 src = "checked"
 edits = [
-  { stage = 2, what = "Call the typed Owner qualification methods through eliot-client.", symbols = ["run_routes"] },
   { stage = 7, what = "Reuse the existing owner CLI workflow edit and expected revision.", refs = ["crates/eliot/src/cli/definitions.rs:116", "crates/eliot/src/cli/definitions.rs:124"] },
 ]
 [[entry]]
@@ -7680,7 +7668,7 @@ take = "Bind executor claim and replacement Gates to the selected route, proposa
 why = "The Task controller uses the existing claim transaction and original Start intent for effects and recovery."
 src = "checked"
 edits = [
-  { stage = 12, what = "Select only allowed fallbacks on qualification failure. Check pins, custody and profile failure evidence at the next claim.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:611", "crates/eliot-store/src/task_attempts/admission_gate.rs:833", "crates/eliot-store/src/task_attempts/infra.rs:110", "crates/eliot-daemon/src/router/command/task_execution.rs:2280", "crates/eliot-store/src/task_attempts/claim.rs:251", "crates/eliot-store/src/task_attempts/claim_admission.rs:241"] },
+  { stage = 12, what = "Select only allowed fallbacks on launch failure. Check pins, custody and profile failure evidence at the next claim.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:611", "crates/eliot-store/src/task_attempts/admission_gate.rs:833", "crates/eliot-store/src/task_attempts/infra.rs:110", "crates/eliot-daemon/src/router/command/task_execution.rs:2280", "crates/eliot-store/src/task_attempts/claim.rs:251", "crates/eliot-store/src/task_attempts/claim_admission.rs:241"] },
   { stage = 7, what = "Open typed claim and replacement Gates, and revalidate their original Start authority at dispatch.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:294", "crates/eliot-store/src/task_attempts/admission_gate/replacement.rs:616", "crates/eliot-store/src/task_attempts/admission_gate.rs:1084"], symbols = ["claim_sender_admitted_on", "reconcile_task_replacement", "open_claim_gate_tx"] }
 ]
 
@@ -7955,8 +7943,8 @@ path = "crates/eliot-plugin/src/acp/probe.rs"
 fate = "keep"
 stage = 12
 target = "plugins/acp.md"
-take = "Negotiate a pinned ACP executable's Task route capabilities and run bounded read-only ACP exchanges without a session."
-why = "Negotiate a pinned ACP executable's Task route capabilities and run bounded read-only ACP exchanges without a session."
+take = "Run bounded read-only ACP exchanges without a session."
+why = "Read-only metadata requests share the ACP transport."
 src = "checked"
 
 [[entry]]

@@ -298,11 +298,10 @@ pub(super) fn task_custody_wait_thread(scope: &CommandScope) -> String {
 #[derive(Debug, PartialEq, Eq)]
 pub struct TaskTerminalReadback {
     pub runtime: CommandScope,
-    pub harness: String,
+    pub route: AcceptedRouteBinding,
     pub native_scope: String,
     pub native_ref: String,
     pub turn_id: String,
-    pub executable: Option<RouteExecutableIdentity>,
 }
 
 fn task_terminal_readback_on(
@@ -352,7 +351,6 @@ pub(crate) fn task_terminal_readback_for_turn_on(
     {
         return Err(unproven_task_terminal_turn());
     }
-    let harness = start.attempt.route_binding.harness;
     if start.process_identity.as_ref() != Some(process) {
         return Ok(None);
     }
@@ -361,11 +359,10 @@ pub(crate) fn task_terminal_readback_for_turn_on(
         .zip(start.native_ref)
         .map(|(native_scope, native_ref)| TaskTerminalReadback {
             runtime,
-            harness,
+            route: start.attempt.route_binding,
             native_scope,
             native_ref,
             turn_id: turn_id.to_owned(),
-            executable: start.qualified_executable,
         }))
 }
 

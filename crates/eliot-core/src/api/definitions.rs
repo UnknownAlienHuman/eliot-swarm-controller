@@ -69,65 +69,7 @@ pub struct RoutesEditRequest {
 
 pub type RoutesEditResponse = RoutesGetResponse;
 
-#[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RoutesQualificationRequest {}
-
-#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RoutesQualificationResponse {
-    pub routes_rev: i64,
-    pub routes: BTreeMap<String, RouteQualificationView>,
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouteQualifyRequest {
-    pub id: String,
-    pub route_id: String,
-}
-
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RouteQualificationStatus {
-    Qualified,
-    Stale,
-    Refused,
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouteQualificationView {
-    pub status: RouteQualificationStatus,
-    pub record: Option<RouteQualification>,
-}
-
-/// Qualification inputs that can be inspected without starting the harness.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouteQualificationTarget {
-    pub route_id: String,
-    pub harness: String,
-    pub model: String,
-    pub account_id: String,
-    pub process_profile_id: String,
-    pub process_profile_rev: Option<String>,
-    pub credential_selector: Option<CredentialRouteSelector>,
-    pub executable: Option<RouteExecutableIdentity>,
-    #[serde(default, skip_serializing_if = "ProcessRestrictions::is_empty")]
-    pub restrictions: ProcessRestrictions,
-}
-
-/// The single process-profile revision for Task qualification and Agent route
-/// binding. It covers exactly the process inputs: the executable, the
-/// environment allowlist and literals, the native route identity and binding,
-/// the setup steps, and the verified Codex cyber access program when the
-/// profile sets one. Identity already pinned beside the revision (harness,
-/// model, account, executable, restrictions, credential selector) and
-/// freeze-evolved metadata (observed versions, resolved defaults, bindings,
-/// launch selections) stay out, so the revision is stable from the raw
-/// profile through the frozen launch snapshot to an executable refresh.
-/// Qualification binds launch policy, while capacity is checked separately at admission.
+/// Profile revision covers configured process inputs, never installed file metadata.
 pub fn process_profile_revision(
     snapshot: &serde_json::Value,
     previous: Option<&str>,
@@ -151,9 +93,7 @@ pub fn process_profile_revision(
         .collect(),
     );
     let narrow = process_inputs_digest(&narrow_inputs)?;
-    // Profiles without a cyber program keep their previous revision bytes:
-    // the program binds only when set, so `Qualified` still means the
-    // current program was verified.
+    // Profiles without a cyber program keep their previous revision bytes.
     let revision = match snapshot
         .get("cyber_access_program")
         .filter(|program| !program.is_null())
@@ -179,10 +119,10 @@ pub fn process_profile_revision(
     if let Some(fields) = identity.as_object_mut() {
         fields.remove("capacity_scopes");
     }
-    if previous == qualification_metadata_digest(&identity)? {
+    if previous == profile_metadata_digest(&identity)? {
         return Ok(previous.to_owned());
     }
-    if previous == qualification_metadata_digest(snapshot)? {
+    if previous == profile_metadata_digest(snapshot)? {
         return Ok(previous.to_owned());
     }
     Ok(revision)
@@ -191,61 +131,20 @@ pub fn process_profile_revision(
 /// Digest over the process inputs. The double SHA-256 preserves previously
 /// issued Agent revisions byte for byte.
 fn process_inputs_digest(value: &serde_json::Value) -> Result<String> {
-    let digest = crate::canonical_json_sha256(value).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "qualification metadata could not be encoded",
-        )
-    })?;
+    let digest = crate::canonical_json_sha256(value)
+        .map_err(|_| Error::new(ErrorCode::Internal, "profile metadata could not be encoded"))?;
     Ok(super::inference::sha256_hex(&digest))
 }
 
-pub fn qualification_metadata_digest(value: &serde_json::Value) -> Result<String> {
+pub fn profile_metadata_digest(value: &serde_json::Value) -> Result<String> {
     use std::fmt::Write as _;
-    let digest = crate::canonical_json_sha256(value).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "qualification metadata could not be encoded",
-        )
-    })?;
+    let digest = crate::canonical_json_sha256(value)
+        .map_err(|_| Error::new(ErrorCode::Internal, "profile metadata could not be encoded"))?;
     let mut hex = String::with_capacity(64);
     for byte in digest {
         let _ = write!(hex, "{byte:02x}");
     }
     Ok(hex)
-}
-
-impl RouteQualificationTarget {
-    pub fn matches_route(&self, route: &RouteDefinition) -> bool {
-        self.route_id == route.id
-            && self.harness == route.harness
-            && self.model == route.model
-            && self.account_id == route.account
-            && self.process_profile_id == route.qualification_profile()
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouteExecutableIdentity {
-    pub path: String,
-    pub size: u64,
-    pub modified: (u64, u32),
-    /// Linux device, inode and status-change time (seconds, nanoseconds).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub linux_file_revision: Option<(u64, u64, i64, i64)>,
-    /// SHA-256 of the executable accepted by an Owner qualification.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
-}
-
-impl RouteExecutableIdentity {
-    pub fn file_revision_matches(&self, current: &Self) -> bool {
-        self.path == current.path
-            && self.size == current.size
-            && self.modified == current.modified
-            && self.linux_file_revision == current.linux_file_revision
-    }
 }
 
 /// Platform capabilities explicitly required by the Owner's launch profile.
@@ -260,208 +159,11 @@ pub struct ProcessRestrictions {
     pub require_network_isolation: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub require_detached_custody: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub require_shell_credential_protection: bool,
 }
 
 impl ProcessRestrictions {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
-    }
-}
-
-/// Nonsecret inputs to the existing qualified harness process profile.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessProcessProfile {
-    /// Owner-approved environment additions to the platform's base allowlist.
-    pub pass_env: Vec<String>,
-    /// Selected environment lookups, never their resolved values.
-    pub secret_refs: Vec<String>,
-}
-
-/// Operations declared by the adapter. A version probe does not exercise them.
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessLaunchCapabilities {
-    pub launch: bool,
-    pub resume: bool,
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CredentialRouteSelector {
-    /// Digest of route metadata, such as the native home or external provider
-    /// and admitted environment-variable name. It contains no credential value.
-    pub identity: String,
-    pub applicable: bool,
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouteQualificationBinding {
-    pub target: RouteQualificationTarget,
-    pub version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_hook_config: Option<[u8; 32]>,
-}
-
-impl RouteQualificationBinding {
-    pub fn accepted_route(&self, routes_rev: i64) -> Option<crate::AcceptedRouteBinding> {
-        Some(crate::AcceptedRouteBinding {
-            route_id: self.target.route_id.clone(),
-            routes_rev,
-            harness: self.target.harness.clone(),
-            verified_version: self.version.clone()?,
-            model: self.target.model.clone(),
-            account_id: self.target.account_id.clone(),
-            process_profile_id: self.target.process_profile_id.clone(),
-            process_profile_rev: self.target.process_profile_rev.clone()?,
-        })
-    }
-
-    pub fn task_hook_surface(&self) -> Option<TaskHookSurface> {
-        let version = self.version.as_deref()?;
-        super::HarnessCapabilities::of(&self.target.harness)
-            .task_hook_surfaces
-            .iter()
-            .find_map(|(candidate, surface)| (*candidate == version).then_some(*surface))
-    }
-}
-
-/// A tagged adapter surface eligible for a live configuration readback.
-/// The version probe alone does not qualify any callback.
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskHookSurface {
-    CodexAppServer0172,
-    CodexAppServer0173,
-    CodexAppServer0174,
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RouteQualification {
-    pub binding: RouteQualificationBinding,
-    pub checked_at_ms: i64,
-    pub refusal: Option<RouteQualificationRefusal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub process_profile: Option<HarnessProcessProfile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch_capabilities: Option<HarnessLaunchCapabilities>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_hook_surface: Option<TaskHookSurface>,
-}
-
-impl RouteQualification {
-    pub fn status_for(&self, binding: &RouteQualificationBinding) -> RouteQualificationStatus {
-        if &self.binding != binding {
-            RouteQualificationStatus::Stale
-        } else if self.refusal.is_some() {
-            RouteQualificationStatus::Refused
-        } else {
-            RouteQualificationStatus::Qualified
-        }
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
-pub enum RouteQualificationRefusal {
-    NoStageTwoMinimum,
-    ProcessProfileUnavailable,
-    ExecutableMissing,
-    VersionUnavailable,
-    ExecutableIdentityUnverified,
-    VersionBelowMinimum { minimum: String },
-    CapabilityMissing { capability: TaskRouteCapability },
-    TaskRouteProbeUnverified,
-    CyberAccessProgramUnverified { program: crate::CyberAccessProgram },
-    OsIsolationUnverified,
-    NetworkIsolationUnverified,
-    DetachedCustodyUnverified,
-    ClaudeShellProtectionNativeWindows,
-    ShellCredentialProtectionUnsupported,
-    ShellCredentialProtectionUnverified,
-    ShellCredentialProtectionVersionUnverified,
-    CredentialRouteNotApplicable,
-}
-
-impl RouteQualificationRefusal {
-    pub fn description(&self) -> String {
-        match self {
-            Self::NoStageTwoMinimum => "the harness has no stage 2 minimum version".into(),
-            Self::ProcessProfileUnavailable => "the selected process profile is unavailable".into(),
-            Self::ExecutableMissing => "the selected executable is missing or unusable".into(),
-            Self::VersionUnavailable => "the executable version could not be verified".into(),
-            Self::ExecutableIdentityUnverified => {
-                "the executable could not be verified against the current vendor release".into()
-            }
-            Self::VersionBelowMinimum { minimum } => {
-                format!("the executable requires version {minimum} or later")
-            }
-            Self::CapabilityMissing { capability } => {
-                format!("the adapter lacks {}", capability.description())
-            }
-            Self::TaskRouteProbeUnverified => {
-                "the selected harness task capabilities could not be verified".into()
-            }
-            Self::CyberAccessProgramUnverified { program } => {
-                format!("Codex model/list did not verify cyber access program {program} for the selected model")
-            }
-            Self::OsIsolationUnverified => "the requested OS isolation is unverified".into(),
-            Self::NetworkIsolationUnverified => {
-                "the requested network isolation is unverified".into()
-            }
-            Self::DetachedCustodyUnverified => {
-                "the requested detached process custody is unverified".into()
-            }
-            Self::ClaudeShellProtectionNativeWindows => {
-                "Claude Code has no native Windows shell sandbox. Select a qualified Claude Code Linux route".into()
-            }
-            Self::ShellCredentialProtectionUnsupported => {
-                "the requested shell credential protection is unsupported on this harness and OS. Select a qualified Claude Code Linux route".into()
-            }
-            Self::ShellCredentialProtectionUnverified => {
-                "Claude shell credential protection could not be verified. Check bubblewrap, socat and Linux namespace permissions, then retry".into()
-            }
-            Self::ShellCredentialProtectionVersionUnverified => {
-                "the selected Claude Code version has no shell credential protection qualification. Select the qualified 2.1.335 executable".into()
-            }
-            Self::CredentialRouteNotApplicable => {
-                "the selected credential route is not applicable".into()
-            }
-        }
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskRouteCapability {
-    StartWithExplicitEnvironment,
-    StructuredTurnCompletion,
-    Stop,
-    ReadSessionById,
-    ResumeSessionById,
-}
-
-impl TaskRouteCapability {
-    pub const REQUIRED: [Self; 5] = [
-        Self::StartWithExplicitEnvironment,
-        Self::StructuredTurnCompletion,
-        Self::Stop,
-        Self::ReadSessionById,
-        Self::ResumeSessionById,
-    ];
-
-    fn description(self) -> &'static str {
-        match self {
-            Self::StartWithExplicitEnvironment => "start with an explicit environment",
-            Self::StructuredTurnCompletion => "structured turn completion",
-            Self::Stop => "stop",
-            Self::ReadSessionById => "session readback by id",
-            Self::ResumeSessionById => "same-session resume by id",
-        }
     }
 }
 
@@ -812,8 +514,8 @@ pub struct RouteDefinition {
     #[serde(default)]
     pub fallback: Vec<String>,
     pub price: serde_json::Value,
-    /// Retained Agent route metadata. Task qualification reads the measured
-    /// version from the Store qualification binding.
+    /// Wire metadata retained for older Stores. Not a launch constraint.
+    #[serde(default = "unverified_version")]
     pub verified_version: String,
     /// A migrated profile retains its native model selection until the Owner
     /// replaces this route with a concrete definition.
@@ -822,11 +524,36 @@ pub struct RouteDefinition {
 }
 
 impl RouteDefinition {
-    pub fn qualification_profile(&self) -> &str {
+    pub fn process_profile_id(&self) -> &str {
         self.legacy_profile.as_deref().unwrap_or(&self.id)
     }
 
-    /// A Task needs a concrete model and a named qualifying ProcessProfile.
+    pub fn matches_binding(&self, binding: &crate::AcceptedRouteBinding) -> bool {
+        self.id == binding.route_id
+            && self.harness == binding.harness
+            && self.model == binding.model
+            && self.account == binding.account_id
+            && self.process_profile_id() == binding.process_profile_id
+    }
+
+    pub fn binding(
+        &self,
+        routes_rev: i64,
+        process_profile_rev: String,
+    ) -> crate::AcceptedRouteBinding {
+        crate::AcceptedRouteBinding {
+            route_id: self.id.clone(),
+            routes_rev,
+            harness: self.harness.clone(),
+            verified_version: self.verified_version.clone(),
+            model: self.model.clone(),
+            account_id: self.account.clone(),
+            process_profile_id: self.process_profile_id().to_owned(),
+            process_profile_rev,
+        }
+    }
+
+    /// A Task needs a concrete model and a named process profile.
     pub fn has_task_model(&self) -> bool {
         self.legacy_profile.is_none()
             && self.model != NATIVE_DEFAULT_ROUTE_MODEL
@@ -873,21 +600,17 @@ impl RouteDefinition {
                 ));
             }
         }
-        require_text(&self.verified_version, "verified_version")?;
         if let Some(profile) = &self.legacy_profile {
             require_id(profile, "legacy profile")?;
-            if self.verified_version != UNVERIFIED_ROUTE_VERSION {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "a legacy profile route cannot declare a verified version",
-                ));
-            }
         }
         validate_price(&self.price)
     }
 }
 
 pub const UNVERIFIED_ROUTE_VERSION: &str = "unverified";
+fn unverified_version() -> String {
+    UNVERIFIED_ROUTE_VERSION.to_owned()
+}
 pub const NATIVE_DEFAULT_ROUTE_MODEL: &str = "native-default";
 
 pub fn default_legacy_account_id(harness: &str, account: &str) -> String {
@@ -1848,48 +1571,6 @@ impl TriggersEditRequest {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "trigger edit receipt differs from the submitted revision",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl super::discovery::Checked for RoutesQualificationRequest {
-    type Reply = RoutesQualificationResponse;
-    const METHOD: &'static str = super::discovery::MethodHandler::RoutesQualification.name();
-    fn check(&self) -> Result<()> {
-        Ok(())
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        for (id, view) in &reply.routes {
-            require_id(id, "route id")?;
-            if view
-                .record
-                .as_ref()
-                .is_some_and(|record| record.binding.target.route_id != *id)
-            {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "qualification refers to another route",
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl super::discovery::Checked for RouteQualifyRequest {
-    type Reply = RouteQualification;
-    const METHOD: &'static str = super::discovery::MethodHandler::RouteQualify.name();
-    fn check(&self) -> Result<()> {
-        crate::ids::validate_ulid(&self.id)?;
-        require_id(&self.route_id, "route id")
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        if reply.binding.target.route_id != self.route_id {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "qualification refers to another route",
             ));
         }
         Ok(())
