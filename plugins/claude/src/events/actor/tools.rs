@@ -467,6 +467,9 @@ fn claude_provider_restriction(kind: &str) -> Option<eliot_core::ProviderRestric
     let restriction_kind = match kind {
         "billing_error" => eliot_core::ProviderRestrictionKind::Quota,
         "rate_limit" => eliot_core::ProviderRestrictionKind::RateLimit,
+        "authentication_failed" | "oauth_org_not_allowed" | "account_on_hold" => {
+            eliot_core::ProviderRestrictionKind::Auth
+        }
         _ => return None,
     };
     Some(eliot_core::ProviderRestriction {

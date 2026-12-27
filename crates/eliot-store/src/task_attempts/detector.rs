@@ -1164,6 +1164,11 @@ fn observed_report_terminal_on(
            AND (o.runtime_id=?2 OR (?5 AND c.native_ref IS NOT NULL AND c.native_scope IS NOT NULL))
            AND o.rev=?4 AND e.kind='turn.completed' AND e.source='runtime' AND e.family='turn'
            AND e.current=1 AND json_extract(e.data,'$.outcome') IN ('success','failure')
+           AND COALESCE(json_type(e.data,'$.provider_restriction'),'null') != 'object'
+           AND (json_extract(e.data,'$.outcome') != 'failure'
+             OR COALESCE(json_extract(e.data,'$.origin'),'null') != 'provider'
+             OR COALESCE(json_extract(e.data,'$.native_error.code'),'null')
+               = 'codex_ambiguous_response_429')
            AND c.turn_id=?3 AND c.turn_start_state='applied' AND c.stop_proof_json IS NULL
            AND NOT EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.attempt_id=?1
              AND s.state IN ('planned','sending','unknown'))
