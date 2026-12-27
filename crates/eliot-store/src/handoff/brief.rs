@@ -26,6 +26,7 @@ pub(crate) struct BriefInput<'a> {
     pub(crate) transferred: &'a [Command],
     pub(crate) facts: Option<&'a super::BriefFacts>,
     pub(crate) directive: Option<&'a str>,
+    pub(crate) read_decisions: bool,
     pub(crate) input_principal: Option<&'a str>,
     pub(crate) restart: bool,
     pub(crate) now: i64,
@@ -71,6 +72,7 @@ pub(crate) fn build(
         transferred,
         facts,
         directive,
+        read_decisions,
         input_principal,
         restart,
         now,
@@ -212,6 +214,9 @@ pub(crate) fn build(
         12 * 1024,
     );
     let header = directive.unwrap_or("Handoff brief: context only. Await the separate successor SENDs before executing queued work.");
+    let policy_header =
+        read_decisions.then(|| format!("{}\n{header}", crate::project_assignment::READ_DECISIONS));
+    let header = policy_header.as_deref().unwrap_or(header);
     let source = &request.from;
     let generation = request.from_generation;
     let command_ref = exact_id.map_or_else(

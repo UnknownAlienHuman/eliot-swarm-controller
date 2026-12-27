@@ -1706,6 +1706,7 @@ impl Store {
                     transferred: &originals,
                     facts: Some(facts),
                     directive: directive.as_deref(),
+                    read_decisions: false,
                     input_principal: None,
                     restart: false,
                     now,

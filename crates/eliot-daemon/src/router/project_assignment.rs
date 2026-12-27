@@ -9,6 +9,30 @@ use eliot_core::api::{
 };
 
 impl Router {
+    pub(super) async fn project_owner_policy_current(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ProjectOwnerDecisionsCurrent>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ProjectOwnerDecisionPage>> {
+        if !matches!(principal, Principal::Agent { .. }) {
+            require_owner(principal)?;
+        }
+        let request = params.decode()?;
+        let name = principal_name(principal);
+        let page = self
+            .inner
+            .store
+            .read(|store| store.current_project_decisions(&name, &request))?;
+        if matches!(principal, Principal::Agent { .. }) {
+            let policy = self.secret_policy_snapshot();
+            for decision in &page.decisions {
+                crate::config::settings::validate_owner_rules_text(&decision.document, &policy)?;
+                crate::config::settings::validate_owner_rules_text(&decision.words, &policy)?;
+            }
+        }
+        encode_assignment(page)
+    }
+
     pub(super) async fn project_owner_policy_get(
         &self,
         params: RpcParams<'_, eliot_core::api::ProjectOwnerDecisionGet>,
@@ -371,11 +395,12 @@ impl Router {
             }
             Ok((launch, preparation))
         });
-        let change = store.launch_project_manager(&request, prepared, owner_process, now_ms())?;
+        let (change, linked_id) =
+            store.launch_project_manager(&request, prepared, owner_process, now_ms())?;
         if !change.events.is_empty() {
             self.publish_locked(&change.events);
             if let Some(id) = &change.value.command_id {
-                self.schedule_command(id.clone(), None);
+                self.schedule_command(id.clone(), linked_id);
             }
         }
         self.signal_progress();

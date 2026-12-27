@@ -2,7 +2,8 @@
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    HandoffRequest, HierarchyLimits, PROJECT_MANAGER_TASK_AUTHORITY_ARG, PROJECT_TRANSFER_METHOD, ProjectAssignment,
+    HandoffRequest, HierarchyLimits, PROJECT_MANAGER_DECISIONS_ARG,
+    PROJECT_MANAGER_TASK_AUTHORITY_ARG, PROJECT_TRANSFER_METHOD, ProjectAssignment,
     ProjectManagerIdentity, ProjectTransferAction, ProjectTransferBlocker, ProjectTransferOutcome,
     ProjectTransferRequest, ProjectTransferResult, ReparentRequest,
 };
@@ -230,6 +231,7 @@ impl Store {
                         "INSERT INTO project_transfers(project,intent,saved_context) VALUES (?1,?2,?3)",
                         params![request.project, request.id, saved_context],
                     ));
+                    value.assignment = read_assignment(tx, &request.project)?;
                     value.saved_context = saved_context.clone();
                     value.outcome = ProjectTransferOutcome::Draining;
                     if let Some(from) = from {
@@ -245,17 +247,18 @@ impl Store {
                         value.blockers.push(blocker("replacement_custody_open", Some(launch.id)));
                     } else {
                         delete_intent(tx, &request.project)?;
+                        value.assignment = read_assignment(tx, &request.project)?;
                         value.outcome = ProjectTransferOutcome::Cancelled;
                     }
                 }
-                ProjectTransferAction::Launch { intent, profile, task_authority } => {
+                ProjectTransferAction::Launch { intent, profile, task_authority, read_decisions } => {
                     if *task_authority && !matches!(&value.source, ProjectManagerIdentity::Local { .. }) {
                         return Err(Error::new(ErrorCode::NotAllowed, "Task delegation requires a local manager transfer"));
                     }
                     let from = source(tx, &value.assignment)?;
                     let transfer = required_intent(tx, &request.project, intent)?;
                     value.intent = transfer.id.clone();
-                    stage_launch(tx, limits, &from, &transfer, (profile, *task_authority), launch, now, &mut value, &mut events)?;
+                    stage_launch(tx, limits, &from, &transfer, (profile, *task_authority, *read_decisions), launch, now, &mut value, &mut events)?;
                 }
                 ProjectTransferAction::Commit { intent, destination, task_command, commands } => {
                     let from = transfer_source(tx, &value.assignment)?;
@@ -317,6 +320,7 @@ impl Store {
                                     limits,
                                     handoff::HandoffInput::ProjectTransfer {
                                         saved_context: committed.saved_context.as_deref(),
+                                        read_decisions: committed.assignment.decision_registration_revision.is_some(),
                                     },
                                 )?;
                                 events.extend(handoff.events);
@@ -724,7 +728,7 @@ fn stage_launch(
     limits: HierarchyLimits,
     from: &Agent,
     transfer: &Intent,
-    (profile, task_authority): (&str, bool),
+    (profile, task_authority, read_decisions): (&str, bool, bool),
     launch: Option<Result<CommandSubmission>>,
     now: i64,
     value: &mut ProjectTransferResult,
@@ -745,25 +749,29 @@ fn stage_launch(
     value.launch_command = transfer.launch.clone();
     // A grant is never attached to an idle manager that happens to match the
     // profile. Only this transfer's actual Owner-provisioned successor qualifies.
-    if task_authority {
-        if let Some(launch_id) = transfer.launch.as_deref()
-            && let Some(command) = load_command(tx, launch_id)?
-            && let Some(target) = command.target.as_deref()
-            && let Some(candidate) = load_agent_by_num(tx, parse_agent_id(target)?)?
-            && transfer_task_launch_matches(&command, &transfer.id, &candidate)
-            && candidate.profile == profile
+    if task_authority
+        && let Some(launch_id) = transfer.launch.as_deref()
+        && let Some(command) = load_command(tx, launch_id)?
+        && let Some(target) = command.target.as_deref()
+        && let Some(candidate) = load_agent_by_num(tx, parse_agent_id(target)?)?
+        && transfer_task_launch_matches(&command, &transfer.id, &candidate)
+        && command
+            .args
+            .get(PROJECT_MANAGER_DECISIONS_ARG)
+            .and_then(Value::as_i64)
+            == read_decisions.then_some(registration.revision)
+        && candidate.profile == profile
+    {
+        match require_destination(tx, from, &candidate)
+            .and_then(|()| handoff::quiescent(tx, &candidate, true))
         {
-            match require_destination(tx, from, &candidate)
-                .and_then(|()| handoff::quiescent(tx, &candidate, true))
-            {
-                Ok(()) => {
-                    value.destination = Some(identity(&candidate));
-                    value.outcome = ProjectTransferOutcome::DestinationReady;
-                    return Ok(());
-                }
-                Err(error) if matches!(error.code.as_str(), "busy" | "not_allowed") => {}
-                Err(error) => return Err(error),
+            Ok(()) => {
+                value.destination = Some(identity(&candidate));
+                value.outcome = ProjectTransferOutcome::DestinationReady;
+                return Ok(());
             }
+            Err(error) if matches!(error.code.as_str(), "busy" | "not_allowed") => {}
+            Err(error) => return Err(error),
         }
     }
     let mut candidates = tx
@@ -871,6 +879,11 @@ fn stage_launch(
     } else if let Some(args) = launch.args.as_object_mut() {
         args.remove(PROJECT_MANAGER_TASK_AUTHORITY_ARG);
     }
+    // A staged successor cannot read or send yet. Commit delivers the
+    // instruction in the existing handoff to this exact manager.
+    if read_decisions {
+        launch.args[PROJECT_MANAGER_DECISIONS_ARG] = json!(registration.revision);
+    }
     // The source custody check above proves this generation can release its
     // reservation. Keep that release even if another holder blocks the launch.
     events.extend(capacity::release_owned_exit_event_tx(
@@ -937,6 +950,15 @@ fn commit_transfer(
                 return Err(Error::new(
                     ErrorCode::StaleAssignment,
                     "Task delegation requires the exact applied Owner transfer launch",
+                ));
+            }
+            if let Some(revision) = launch.args.get(PROJECT_MANAGER_DECISIONS_ARG)
+                && projects::project_registration_tx(tx, &to.project)?
+                    .is_none_or(|project| revision.as_i64() != Some(project.revision))
+            {
+                return Err(Error::new(
+                    ErrorCode::StaleAssignment,
+                    "The decision registration changed after staging the manager",
                 ));
             }
             Some(launch.id)
@@ -1094,22 +1116,59 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
     let now = i64::try_from(utc.as_millis()).unwrap();
     let id = || ulid::Ulid::generate().to_string();
     // `allowed` is the new Task delegation; `moves` is assignment transfer.
-    for (flag, principal, state, target, generation, allowed, moves) in [
-        (true, "owner", "applied", 2, 1, true, true),
-        (false, "owner", "applied", 2, 1, false, true),
-        (true, "owner", "unknown", 2, 1, false, false),
-        (true, "owner", "applied", 3, 1, false, false),
-        (true, "owner", "applied", 2, 2, false, false),
-        (true, "agent:a1:1", "applied", 2, 1, false, false),
+    for (flag, share, reregister, principal, state, target, generation, allowed, moves) in [
+        (true, false, false, "owner", "applied", 2, 1, true, true),
+        (true, true, false, "owner", "applied", 2, 1, true, true),
+        (true, true, true, "owner", "applied", 2, 1, false, false),
+        (false, false, false, "owner", "applied", 2, 1, false, true),
+        (true, false, false, "owner", "unknown", 2, 1, false, false),
+        (true, false, false, "owner", "applied", 3, 1, false, false),
+        (true, false, false, "owner", "applied", 2, 2, false, false),
+        (
+            true,
+            false,
+            false,
+            "agent:a1:1",
+            "applied",
+            2,
+            1,
+            false,
+            false,
+        ),
     ] {
         let root = std::env::temp_dir().join(format!("swarm-transfer-grant-{}", id()));
         std::fs::create_dir(&root).unwrap();
         let mut store = Store::open(&root.join("eliot.db")).unwrap();
         let checkout = root.to_string_lossy().into_owned();
-        store.upsert_project_registration("owner", &ProjectRegistrationInput {
-            id: "fixture".into(), checkout: checkout.clone(), repo_common_dir: checkout, git: None,
-            profiles: vec!["fixture".into()], actions: vec!["launch".into()],
-        }, now).unwrap();
+        let mut project = ProjectRegistrationInput {
+            id: "fixture".into(),
+            checkout: checkout.clone(),
+            repo_common_dir: checkout,
+            git: None,
+            profiles: vec!["fixture".into()],
+            actions: vec!["launch".into()],
+        };
+        let registration = store
+            .upsert_project_registration("owner", &project, now)
+            .unwrap()
+            .value
+            .0;
+        let current = core::api::ProjectOwnerDecisionsCurrent {
+            project: None,
+            after: None,
+        };
+        let decision = core::api::ProjectOwnerDecisionEdit {
+            id: id(),
+            project: registration.id.clone(),
+            registration_revision: registration.revision,
+            decision_id: id(),
+            expected_rev: 0,
+            document: "policy.md".into(),
+            words: "Owner fixture".into(),
+        };
+        store
+            .edit_project_owner_decision("owner", &decision, &core::SecretPolicy::default(), now)
+            .unwrap();
         let tx = store.connection.transaction().unwrap();
         for agent in 1..=3 {
             tx.execute("INSERT INTO agents(id,generation,project,harness,profile,profile_snapshot,
@@ -1124,8 +1183,15 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
         let new_launch = id();
         let args = |transfer: Option<&str>, marker: bool| {
             let mut value = json!({"registered_project":"fixture"});
-            if let Some(transfer) = transfer { value[LAUNCH_ARG] = json!(transfer); }
-            if marker { value[PROJECT_MANAGER_TASK_AUTHORITY_ARG] = json!(true); }
+            if let Some(transfer) = transfer {
+                value[LAUNCH_ARG] = json!(transfer);
+            }
+            if marker {
+                value[PROJECT_MANAGER_TASK_AUTHORITY_ARG] = json!(true);
+            }
+            if share {
+                value[PROJECT_MANAGER_DECISIONS_ARG] = json!(registration.revision);
+            }
             value.to_string()
         };
         for (cmd, who, target, command_generation, status, args) in [
@@ -1143,14 +1209,26 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
         tx.commit().unwrap();
         assert_eq!(store.project_manager_task_project("agent:a1:1").unwrap().as_deref(), Some("fixture"));
         assert_eq!(store.project_manager_task_project("agent:a2:1").unwrap(), None);
+        for who in ["agent:a1:1", "agent:a2:1"] {
+            assert!(
+                store
+                    .current_project_decisions(who, &current)
+                    .is_err_and(|e| e.code == ErrorCode::NotAllowed)
+            );
+        }
         let count_commands = |store: &Store| -> i64 {
             store.connection.query_row("SELECT COUNT(*) FROM commands", [], |row| row.get(0)).unwrap()
         };
         let before = count_commands(&store);
         let stage = ProjectTransferRequest {
-            id: id(), project: "fixture".into(), expected_revision: 1,
+            id: id(),
+            project: "fixture".into(),
+            expected_revision: 1,
             action: ProjectTransferAction::Launch {
-                intent: intent.clone(), profile: "fixture".into(), task_authority: true,
+                intent: intent.clone(),
+                profile: "fixture".into(),
+                task_authority: true,
+                read_decisions: share,
             },
         };
         // Opt-in can rediscover only the exact staged command's Agent. An
@@ -1170,6 +1248,12 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
         }
         assert_eq!(count_commands(&store), before);
         assert_eq!(store.project_manager_task_project("agent:a2:1").unwrap(), None);
+        if reregister {
+            project.actions.push("send".into());
+            store
+                .upsert_project_registration("owner", &project, now)
+                .unwrap();
+        }
         let request = ProjectTransferRequest {
             id: id(), project: "fixture".into(), expected_revision: 1,
             action: ProjectTransferAction::Commit {
@@ -1178,6 +1262,13 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
             },
         };
         let outcome = store.project_transfer(&request, None, &core::SecretPolicy::default(), MailLimits::default(), None, now);
+        if reregister {
+            assert!(
+                outcome
+                    .as_ref()
+                    .is_err_and(|e| e.code == ErrorCode::StaleAssignment)
+            );
+        }
         assert_eq!(outcome.as_ref().is_ok_and(|c| c.value.outcome == ProjectTransferOutcome::Transferred),
             moves, "{flag} {principal} {state} {target} {generation}: {outcome:?}");
         let assignment = store.project_assignment("owner", "fixture").unwrap();
@@ -1186,6 +1277,96 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
             if allowed { Some(new_launch.as_str()) } else if moves { None } else { Some(old_launch.as_str()) });
         assert_eq!(store.project_manager_task_project("agent:a2:1").unwrap().as_deref(), allowed.then_some("fixture"));
         assert_eq!(store.project_manager_task_project("agent:a1:1").unwrap().as_deref(), (!moves).then_some("fixture"));
+        let decisions = store.current_project_decisions("agent:a2:1", &current);
+        if share && moves {
+            let page = decisions.unwrap();
+            assert_eq!(page.decisions[0].words, decision.words);
+            assert!(
+                store
+                    .project_owner_decision_at("agent:a2:1", "fixture", &decision.decision_id, 1)
+                    .is_err()
+            );
+            let other = core::api::ProjectOwnerDecisionsCurrent {
+                project: Some("other".into()),
+                after: None,
+            };
+            assert!(
+                store
+                    .current_project_decisions("agent:a2:1", &other)
+                    .is_err()
+            );
+            assert!(
+                store
+                    .current_project_decisions("agent:a1:1", &current)
+                    .is_err()
+            );
+            assert!(
+                store
+                    .current_project_decisions("agent:a2:2", &current)
+                    .is_err()
+            );
+            // Receipts describe the committed fence, including on exact replay.
+            let intent = id();
+            let begin = ProjectTransferRequest {
+                id: intent.clone(),
+                project: registration.id.clone(),
+                expected_revision: assignment.revision,
+                action: ProjectTransferAction::Begin {
+                    saved_context: None,
+                },
+            };
+            let cancel = ProjectTransferRequest {
+                id: id(),
+                action: ProjectTransferAction::Cancel { intent },
+                ..begin.clone()
+            };
+            let transfer = |store: &mut Store, request: &ProjectTransferRequest| {
+                store
+                    .project_transfer(
+                        request,
+                        None,
+                        &core::SecretPolicy::default(),
+                        MailLimits::default(),
+                        None,
+                        now,
+                    )
+                    .unwrap()
+                    .value
+            };
+            let draining = transfer(&mut store, &begin);
+            assert_eq!(draining.outcome, ProjectTransferOutcome::Draining);
+            assert!(draining.assignment.decision_registration_revision.is_none());
+            assert_eq!(
+                draining.assignment,
+                store.project_assignment("owner", "fixture").unwrap()
+            );
+            let cancelled = transfer(&mut store, &cancel);
+            assert_eq!(cancelled.outcome, ProjectTransferOutcome::Cancelled);
+            assert_eq!(cancelled.assignment, assignment);
+            assert_eq!(transfer(&mut store, &begin), draining);
+            assert_eq!(
+                store.project_assignment("owner", "fixture").unwrap(),
+                assignment
+            );
+            store
+                .release_project_manager(
+                    "owner",
+                    &core::api::ProjectAssignmentReleaseRequest {
+                        id: id(),
+                        project: registration.id,
+                        expected_epoch: assignment.epoch,
+                    },
+                    now + 1,
+                )
+                .unwrap();
+            assert!(
+                store
+                    .current_project_decisions("agent:a2:1", &current)
+                    .is_err()
+            );
+        } else {
+            assert!(decisions.is_err_and(|e| e.code == ErrorCode::NotAllowed));
+        }
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

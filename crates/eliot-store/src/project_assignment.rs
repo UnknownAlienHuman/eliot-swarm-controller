@@ -1,10 +1,11 @@
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    PROJECT_ASSIGNMENT_CLAIM_ACTION, PROJECT_MANAGER_TASK_AUTHORITY_ARG,
-    PROJECT_MANAGER_TASK_METHODS, ProjectAssignment, ProjectAssignmentClaimRequest,
-    ProjectAssignmentLaunchRequest, ProjectAssignmentOutcome, ProjectAssignmentReleaseRequest,
-    ProjectAssignmentResult, ProjectAssignmentState, ProjectManagerIdentity,
+    PROJECT_ASSIGNMENT_CLAIM_ACTION, PROJECT_MANAGER_DECISIONS_ARG,
+    PROJECT_MANAGER_TASK_AUTHORITY_ARG, PROJECT_MANAGER_TASK_METHODS, ProjectAssignment,
+    ProjectAssignmentClaimRequest, ProjectAssignmentLaunchRequest, ProjectAssignmentOutcome,
+    ProjectAssignmentReleaseRequest, ProjectAssignmentResult, ProjectAssignmentState,
+    ProjectManagerIdentity,
 };
 use eliot_core::is_start_verb;
 
@@ -12,6 +13,7 @@ const CLAIM: &str = PROJECT_ASSIGNMENT_CLAIM_ACTION;
 const LAUNCH: &str = "project.assignment.launch";
 const RELEASE: &str = "project.assignment.release";
 pub(super) const MANAGER_LAUNCH_ARG: &str = "project_assignment_launch";
+pub(super) const READ_DECISIONS: &str = "Before managing this Project, read its current Owner decisions via swarm_read (command project.owner_policy.current, args {}). Without MCP, use the executable in ELIOT_SWARM_CLI with arguments project decision current --json. Follow next_after with after (CLI: --after). Report only decision IDs and revisions or a read error, not the words.";
 
 pub(super) struct RemoteProjectAssignment<'a> {
     pub(super) project: &'a str,
@@ -101,6 +103,11 @@ impl<'a> AssignmentWrite<'a> {
 }
 
 impl Store {
+    pub fn local_project_manager(&self, principal: &str) -> Result<Option<ProjectAssignment>> {
+        self.ensure_committed_reads()?;
+        local_project_manager_on(&self.connection, principal)
+    }
+
     pub fn project_manager_task_project(&self, principal: &str) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
         Ok(local_task_assignment_on(&self.connection, principal)?.map(|lease| lease.project))
@@ -253,11 +260,13 @@ impl Store {
         prepared: Result<(CommandSubmission, Option<WorkspacePreparationInput>)>,
         owner_process: Option<&OwnerProcess>,
         now: i64,
-    ) -> Result<Change<ProjectAssignmentResult>> {
+    ) -> Result<(Change<ProjectAssignmentResult>, Option<String>)> {
         request.validate()?;
         let write = AssignmentWrite::new(&request.id, LAUNCH, "owner", request, now)?;
         let limits = self.hierarchy_limits;
-        self.change_project_assignment(write, |tx| {
+        // Scheduling is for fresh admission only, never a receipt replay.
+        let mut linked_id = None;
+        let change = self.change_project_assignment(write, |tx| {
             let (registration, _) = authorize_project(tx, "owner", &request.project)?;
             let current = read_assignment(tx, &request.project)?;
             if current.manager.is_some() {
@@ -316,6 +325,11 @@ impl Store {
             if request.task_authority {
                 launch.args[PROJECT_MANAGER_TASK_AUTHORITY_ARG] = json!(true);
             }
+            if request.read_decisions {
+                launch.args[PROJECT_MANAGER_DECISIONS_ARG] = json!(registration.revision);
+                // No policy text in the launch or its linked SEND.
+                launch.args["text"] = json!(READ_DECISIONS);
+            }
             let mut admission =
                 admission::submit_tx(tx, "owner", submission, preparation, now, limits)?;
             annotate_owner_events(tx, &mut admission.events, owner_process)?;
@@ -336,13 +350,15 @@ impl Store {
                 }
             };
             bind_manager_workspace(tx, &request.project, &bound_path, adopted.is_some())?;
+            linked_id = admission.linked_command.map(|send| send.id);
             let result = ProjectAssignmentResult {
                 assignment: read_assignment(tx, &request.project)?,
                 outcome: ProjectAssignmentOutcome::LaunchAdmitted,
                 command_id: Some(admission.command.id),
             };
             Ok((result, admission.events))
-        })
+        })?;
+        Ok((change, linked_id))
     }
 
     pub fn release_project_manager(
@@ -487,6 +503,19 @@ pub(super) fn local_task_assignment_on(
     conn: &Connection,
     principal: &str,
 ) -> Result<Option<LocalTaskAssignment>> {
+    Ok(
+        local_project_manager_on(conn, principal)?.map(|assignment| LocalTaskAssignment {
+            project: assignment.project,
+            epoch: assignment.epoch,
+            revision: assignment.revision,
+        }),
+    )
+}
+
+pub(super) fn local_project_manager_on(
+    conn: &Connection,
+    principal: &str,
+) -> Result<Option<ProjectAssignment>> {
     let (num, id) = match hierarchy::parse_caller(conn, principal) {
         Ok(hierarchy::Caller::Agent { num, id, .. }) => (num, id),
         Ok(hierarchy::Caller::Owner) => return Ok(None),
@@ -505,17 +534,13 @@ pub(super) fn local_task_assignment_on(
     };
     let project = agent.project;
     let assignment = read_assignment(conn, &project)?;
-    if !matches!(assignment.manager, Some(ProjectManagerIdentity::Local { agent, .. }) if agent == id)
+    if !matches!(&assignment.manager, Some(ProjectManagerIdentity::Local { agent, .. }) if agent == &id)
         || assignment.task_methods.is_empty()
         || projects::project_registration_tx(conn, &project)?.is_none()
     {
         return Ok(None);
     }
-    Ok(Some(LocalTaskAssignment {
-        project,
-        epoch: assignment.epoch,
-        revision: assignment.revision,
-    }))
+    Ok(Some(assignment))
 }
 
 pub(super) fn require_local_task_project_on(
@@ -567,22 +592,27 @@ fn startup_blocks_release(conn: &Connection, assignment: &ProjectAssignment) -> 
 
 pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<ProjectAssignment> {
     let (num, generation, epoch, revision) = load_row(conn, project)?.unwrap_or((None, None, 0, 0));
-    let (workspace, start_command_id, state, remote, task_authority): (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        bool,
-    ) = conn
+    let (workspace, start_command_id, state, remote, task_authority, decision_registration) = conn
         .query_row(
             "SELECT a.workspace_path, a.start_command, c.state, a.remote_manager,
                     COALESCE(c.state='applied' AND c.principal='owner' AND c.verb='launch'
                         AND c.target=a.manager AND json_extract(c.args,'$.registered_project')=a.project
-                        AND json_type(c.args, ?2)='true', 0)
+                        AND json_type(c.args, ?2)='true', 0),
+                    CASE WHEN c.generation=a.manager_generation AND json_type(c.args, ?3)='integer'
+                         AND NOT EXISTS (SELECT 1 FROM project_transfers WHERE project=a.project)
+                    THEN (SELECT revision FROM project_registrations r
+                          WHERE r.id=a.project AND r.revision=json_extract(c.args, ?3)) END
              FROM project_assignments a LEFT JOIN commands c ON c.id=a.start_command
              WHERE a.project=?1",
-            params![project, format!("$.{PROJECT_MANAGER_TASK_AUTHORITY_ARG}")],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            params![project, format!("$.{PROJECT_MANAGER_TASK_AUTHORITY_ARG}"), format!("$.{PROJECT_MANAGER_DECISIONS_ARG}")],
+            |row| Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            )),
         )
         .optional()
         .map_err(sql_error!())?
@@ -640,6 +670,7 @@ pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<Projec
         state,
         workspace,
         start_command_id,
+        decision_registration_revision: decision_registration.filter(|_| !task_methods.is_empty()),
         task_methods,
     })
 }

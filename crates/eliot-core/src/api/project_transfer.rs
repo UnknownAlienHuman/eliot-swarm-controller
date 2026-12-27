@@ -32,6 +32,8 @@ pub enum ProjectTransferAction {
         /// Opt in for the exact Owner-provisioned local successor only.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         task_authority: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        read_decisions: bool,
     },
     Commit {
         intent: String,
@@ -67,6 +69,14 @@ impl ProjectTransferRequest {
                     "nonempty context of at most 8192 bytes",
                 ))
             }
+            ProjectTransferAction::Launch {
+                read_decisions: true,
+                task_authority: false,
+                ..
+            } => Err(Error::invalid_field(
+                "read_decisions",
+                "requires task_authority",
+            )),
             ProjectTransferAction::Launch { profile, .. } => {
                 super::project_assignment::validate_name(profile, "params.action.profile")
             }

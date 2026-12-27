@@ -18,6 +18,8 @@ pub const PROJECT_MANAGER_TASK_METHODS: &[&str] = &[
     "task.turn_control.get",
 ];
 pub const PROJECT_MANAGER_TASK_AUTHORITY_ARG: &str = "project_manager_task_authority";
+pub const PROJECT_MANAGER_DECISIONS_ARG: &str = "project_manager_decision_registration";
+pub const CURRENT_PROJECT_DECISIONS: &str = "project.owner_policy.current";
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -55,6 +57,9 @@ pub struct ProjectAssignment {
     /// Task methods currently delegated to the exact local manager.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_methods: Vec<String>,
+    /// Present only while the local manager can read this registration's decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_registration_revision: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -103,6 +108,9 @@ pub struct ProjectAssignmentLaunchRequest {
     /// Delegate Task management within this Project to this launch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub task_authority: bool,
+    /// Read the current registration's Owner decisions as this manager.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_decisions: bool,
     /// Explicitly adopt an existing checkout of the project repository as the
     /// manager workspace instead of preparing a fresh managed worktree.
     /// Absent means a new opaque worktree; the daemon never adopts automatically.
@@ -166,6 +174,12 @@ impl ProjectAssignmentLaunchRequest {
     pub fn validate(&self) -> Result<()> {
         validate_name(&self.project, "params.project")?;
         validate_name(&self.profile, "params.profile")?;
+        if self.read_decisions && !self.task_authority {
+            return Err(Error::invalid_field(
+                "read_decisions",
+                "requires task_authority",
+            ));
+        }
         if let Some(adopt) = &self.adopt_worktree
             && (adopt.is_empty() || adopt.contains('\0'))
         {
@@ -224,6 +238,78 @@ pub struct ProjectOwnerDecision {
     pub revision: ProjectOwnerDecisionRevision,
     pub document: String,
     pub words: String,
+}
+
+/// Eight 16 KiB decisions fit even with worst-case JSON escaping. More
+/// decisions continue from the last ID; no history is returned.
+pub const PROJECT_DECISIONS_PAGE: usize = 8;
+
+#[derive(Clone, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectOwnerDecisionsCurrent {
+    /// An assigned manager may omit the Project. The Owner must name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+#[derive(Clone, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectOwnerDecisionPage {
+    pub project: String,
+    pub registration_revision: i64,
+    pub decisions: Vec<ProjectOwnerDecision>,
+    pub next_after: Option<String>,
+}
+
+impl ProjectOwnerDecisionsCurrent {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(project) = &self.project {
+            validate_name(project, "project")?;
+        }
+        if let Some(after) = &self.after {
+            validate_project_decision_id(after)?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, page: &ProjectOwnerDecisionPage) -> Result<()> {
+        let invalid = || {
+            Error::new(
+                crate::ErrorCode::SourceIntegrity,
+                "Invalid current Owner decision page",
+            )
+        };
+        if validate_name(&page.project, "project").is_err()
+            || self.project.as_ref().is_some_and(|p| p != &page.project)
+            || page.registration_revision <= 0
+            || page.decisions.len() > PROJECT_DECISIONS_PAGE
+        {
+            return Err(invalid());
+        }
+        let mut previous = self.after.as_deref();
+        for decision in &page.decisions {
+            let receipt = &decision.revision;
+            if receipt.project != page.project
+                || receipt.registration_revision != page.registration_revision
+                || receipt.rev <= 0
+                || receipt.recorded_at_ms <= 0
+                || validate_project_decision_id(&receipt.decision_id).is_err()
+                || previous.is_some_and(|id| id >= receipt.decision_id.as_str())
+            {
+                return Err(invalid());
+            }
+            previous = Some(&receipt.decision_id);
+        }
+        if page.next_after.is_some()
+            && (page.decisions.len() != PROJECT_DECISIONS_PAGE
+                || page.next_after.as_deref() != previous)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, JsonSchema, Serialize, Deserialize)]
@@ -327,4 +413,10 @@ fn project_decision_methods_are_owner_only_and_not_exposed_to_remote_grants() {
         assert_eq!(entry.principals, &[MethodPrincipal::Owner]);
         assert!(!entry.remote);
     }
+    let current = method(CURRENT_PROJECT_DECISIONS).unwrap();
+    assert_eq!(
+        current.principals,
+        &[MethodPrincipal::Owner, MethodPrincipal::Agent]
+    );
+    assert!(!current.remote && !current.mutates);
 }

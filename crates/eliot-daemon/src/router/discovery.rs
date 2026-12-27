@@ -4,7 +4,9 @@ use super::{RpcParams, RpcReply};
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
-    api::{PROJECT_MANAGER_TASK_METHODS, ProfileCommandIssue, discovery::*},
+    api::{
+        CURRENT_PROJECT_DECISIONS, PROJECT_MANAGER_TASK_METHODS, ProfileCommandIssue, discovery::*,
+    },
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -121,17 +123,18 @@ fn grant_help_values(value: &mut Value, principal: &Principal) {
 }
 
 impl Router {
-    async fn can_discover_project_manager_tasks(&self, principal: &Principal) -> Result<bool> {
+    fn local_manager_methods(&self, principal: &Principal) -> Result<(bool, bool)> {
         if !matches!(principal, Principal::Agent { .. }) {
-            return Ok(true);
+            return Ok((true, true));
         }
-        Ok(self
+        let manager = self
             .inner
             .store
-            .read(|snapshot| {
-                snapshot.project_manager_task_project(&super::principal_name(principal))
-            })?
-            .is_some())
+            .read(|snapshot| snapshot.local_project_manager(&super::principal_name(principal)))?;
+        Ok((
+            manager.is_some(),
+            manager.is_some_and(|a| a.decision_registration_revision.is_some()),
+        ))
     }
 
     fn discovery_principal<'a>(
@@ -197,11 +200,12 @@ impl Router {
             super::auth::authorize_rpc_method(principal, "api.help", method("api.help"))?;
         }
         let query = request.query.as_deref().unwrap_or("");
-        let manager_tasks = self.can_discover_project_manager_tasks(principal).await?;
+        let (manager_tasks, decisions) = self.local_manager_methods(principal)?;
         let mut selected: Vec<_> = METHODS
             .iter()
             .filter(|m| visible(m, principal))
             .filter(|m| manager_tasks || !PROJECT_MANAGER_TASK_METHODS.contains(&m.name))
+            .filter(|m| decisions || m.name != CURRENT_PROJECT_DECISIONS)
             .filter(|m| request.after.as_deref().is_none_or(|after| m.name > after))
             .map(|m| (m, grant_documentation(m.summary, principal)))
             .filter(|(m, summary)| m.name.contains(query) || summary.contains(query))
@@ -301,11 +305,15 @@ impl Router {
         request.validate()?;
         let current = self.discovery_principal(principal, "api.help")?;
         let principal = current.as_ref();
-        let manager_tasks = !PROJECT_MANAGER_TASK_METHODS.contains(&request.method.as_str())
-            || self.can_discover_project_manager_tasks(principal).await?;
+        let allowed = if request.method == CURRENT_PROJECT_DECISIONS {
+            self.local_manager_methods(principal)?.1
+        } else {
+            !PROJECT_MANAGER_TASK_METHODS.contains(&request.method.as_str())
+                || self.local_manager_methods(principal)?.0
+        };
         let Some(method) = METHODS
             .iter()
-            .find(|m| m.name == request.method && manager_tasks && visible(m, principal))
+            .find(|m| m.name == request.method && allowed && visible(m, principal))
         else {
             return Err(unavailable_method(&request.method, principal));
         };
@@ -319,6 +327,7 @@ impl Router {
         let aliases: &[&str] = match method.name {
             "api.identity" => &["swarm identity"],
             "project.transfer" => &["swarm project transfer"],
+            CURRENT_PROJECT_DECISIONS => &["swarm project decision current"],
             "project.assignment.get" => &["swarm project assignment get"],
             "project.assignment.usage" => &["swarm project assignment usage"],
             "project.assignment.claim" => &["swarm project assignment claim"],

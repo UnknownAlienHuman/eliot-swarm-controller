@@ -8,8 +8,9 @@ use super::support::{
 };
 use eliot_core::api::{
     MAX_PROJECT_OWNER_WORDS_BYTES, ProjectOverviewRequest, ProjectOverviewResponse,
-    ProjectOwnerDecisionEdit, ProjectOwnerDecisionGet, ProjectRegistrationView,
-    ProviderClearHoldRequest, ProviderCorrectiveEvidence, ProviderHoldsRequest,
+    ProjectOwnerDecisionEdit, ProjectOwnerDecisionGet, ProjectOwnerDecisionsCurrent,
+    ProjectRegistrationView, ProviderClearHoldRequest, ProviderCorrectiveEvidence,
+    ProviderHoldsRequest,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -64,6 +65,10 @@ pub(crate) async fn run_project(
                     decision_id,
                     rev,
                 };
+                read_and_print!(&data_dir, json_output, request)
+            }
+            ProjectDecisionCommand::Current { project, after } => {
+                let request = ProjectOwnerDecisionsCurrent { project, after };
                 read_and_print!(&data_dir, json_output, request)
             }
             ProjectDecisionCommand::Edit {

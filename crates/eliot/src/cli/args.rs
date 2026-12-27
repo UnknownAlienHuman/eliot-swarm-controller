@@ -2278,6 +2278,13 @@ pub(crate) enum ProjectDecisionCommand {
         #[arg(long)]
         words_file: PathBuf,
     },
+    /// Read current Owner decisions; omit the project only as the manager.
+    Current {
+        project: Option<String>,
+        /// Continue after the ULID cursor returned by a prior page.
+        #[arg(long)]
+        after: Option<String>,
+    },
 }
 
 #[derive(Args)]
@@ -2305,6 +2312,9 @@ pub(crate) enum ProjectTransferCommand {
         /// Delegate Task methods after this exact local replacement is assigned.
         #[arg(long)]
         task_authority: bool,
+        /// Allow reading current Owner decisions at startup.
+        #[arg(long, requires = "task_authority")]
+        read_decisions: bool,
     },
     /// Atomically move the assignment to the exact destination generation.
     Commit {
@@ -2373,6 +2383,9 @@ pub(crate) enum ProjectAssignmentCommand {
         /// Allow this manager to manage Tasks in the assigned Project.
         #[arg(long)]
         task_authority: bool,
+        /// Allow this manager to read current Owner decisions at startup.
+        #[arg(long, requires = "task_authority")]
+        read_decisions: bool,
         /// Adopt an existing checkout of the project repository as the manager
         /// workspace instead of preparing a fresh managed worktree.
         #[arg(long)]
