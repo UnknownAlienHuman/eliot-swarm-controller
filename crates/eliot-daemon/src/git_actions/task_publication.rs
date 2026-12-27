@@ -38,6 +38,7 @@ const MAIN: &str = "refs/heads/main";
 #[cfg(any(windows, target_os = "linux"))]
 const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
 const PUBLIC_GOAL_MAX_BYTES: usize = 280;
+const PUBLIC_TITLE_MAX_CHARS: usize = 72;
 
 fn local_identity() -> Vec<String> {
     [
@@ -71,44 +72,15 @@ fn goal_sentence(goal: &str) -> &str {
         .trim_end_matches('.')
 }
 
-fn fits_title(text: &str) -> bool {
-    text.chars().nth(72).is_none()
-}
-
-fn changed_paths_title(paths: &[String]) -> String {
-    let Some((first, rest)) = paths.split_first() else {
-        return "Update repository files".to_owned();
-    };
-    if rest.is_empty() {
-        return format!("Update {first}");
+fn cut_title(text: &str) -> Option<String> {
+    if text.chars().count() <= PUBLIC_TITLE_MAX_CHARS {
+        return Some(text.to_owned());
     }
-    let parent = first.rsplit_once('/').map(|(dir, _)| dir);
-    let common = std::iter::successors(parent, |dir| dir.rsplit_once('/').map(|(dir, _)| dir))
-        .find(|dir| {
-            rest.iter().all(|path| {
-                path.strip_prefix(*dir)
-                    .is_some_and(|tail| tail.starts_with('/'))
-            })
-        });
-    let count = paths.len();
-    common.map_or_else(
-        || format!("Update {count} files"),
-        |dir| format!("Update {count} files in {dir}"),
-    )
-}
-
-fn automatic_title(paths: &[String], local_identity: &[String], policy: &SecretPolicy) -> String {
-    let title = changed_paths_title(paths);
-    if fits_title(&title)
-        && !CLOSING_REFERENCE.is_match(&title)
-        && public_prose(&title, local_identity, policy).is_some()
-    {
-        title
-    } else if paths.len() == 1 {
-        "Update 1 file".to_owned()
-    } else {
-        format!("Update {} files", paths.len())
-    }
+    let truncated: String = text.chars().take(PUBLIC_TITLE_MAX_CHARS).collect();
+    let cut = truncated
+        .rfind(' ')
+        .map(|index| truncated[..index].trim_end());
+    cut.filter(|cut| !cut.is_empty()).map(str::to_owned)
 }
 
 fn publication_text(
@@ -117,6 +89,7 @@ fn publication_text(
     checks: &[String],
     paths: &[String],
     policy: &SecretPolicy,
+    task: &str,
 ) -> TaskPublicationText {
     let local_identity = local_identity();
     let files = paths.len();
@@ -132,9 +105,8 @@ fn publication_text(
     let title = goal
         .as_deref()
         .map(|goal| CLOSING_REFERENCE.replace_all(goal, "Refs $1"))
-        .filter(|goal| fits_title(goal))
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|| automatic_title(paths, &local_identity, policy));
+        .and_then(|goal| cut_title(&goal))
+        .unwrap_or_else(|| format!("Swarm Task {task}"));
     let mut description = match goal {
         Some(goal) => format!("{goal}. {file_summary}"),
         None => file_summary,
@@ -716,7 +688,14 @@ impl PublicationGit {
         let paths = self
             .changed_paths(&candidate.base, &candidate.commit)
             .await?;
-        let text = publication_text(definition, done, checks, &paths, policy);
+        let text = publication_text(
+            definition,
+            done,
+            checks,
+            &paths,
+            policy,
+            &candidate.author.task,
+        );
         let message = format!(
             "{}\n\n{}\n\n{}\n",
             text.title,

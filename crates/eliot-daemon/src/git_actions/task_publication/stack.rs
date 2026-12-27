@@ -106,7 +106,14 @@ impl PublicationGit {
         }
         let paths = self.changed_paths(&rebuilt.base, &rebuilt.commit).await?;
         let (definition, done, checks) = prose;
-        let text = publication_text(&definition, done.as_deref(), &checks, &paths, policy);
+        let text = publication_text(
+            &definition,
+            done.as_deref(),
+            &checks,
+            &paths,
+            policy,
+            &candidate.author.task,
+        );
         let trailers = format!(
             "Swarm-Task: {}\nSwarm-Gen: {}",
             candidate.author.task, candidate.author.r#gen
