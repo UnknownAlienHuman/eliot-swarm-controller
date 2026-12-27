@@ -437,6 +437,47 @@ pub(crate) fn task_cleanup_workspace_on(
     Ok((custody, archive, quiescent))
 }
 
+/// Only a retained cancellation before this boot excludes an in-flight
+/// preparation. Check *all* original and replacement senders, not just the last.
+pub(crate) fn cancelled_move_starts_on(
+    db: &Connection,
+    scope: &CommandScope,
+    project: &str,
+    through: i64,
+) -> Result<Vec<CommandScope>> {
+    let mut query = db!(db.prepare_cached(
+        "SELECT i.op_id,i.scope_json FROM tasks t JOIN task_runtime_intents i
+           ON i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=t.current_attempt_id
+         WHERE t.id=?1 AND t.gen=?2 AND t.current_attempt_id=?3 AND t.status='cancelled'
+           AND t.project_id=?4 AND i.kind='start'
+           AND EXISTS(SELECT 1 FROM events e WHERE e.kind='task.cancelled'
+             AND e.family='task' AND e.source='daemon' AND e.agent IS NULL AND e.generation IS NULL
+             AND e.seq<=?5 AND json_extract(e.data,'$.kind')='cancelled'
+             AND json_extract(e.data,'$.task_id')=t.id)
+           AND NOT EXISTS(SELECT 1 FROM task_remote_runtimes r WHERE r.swarm_task_id=t.id
+             AND r.gen=i.gen AND r.attempt_id=i.attempt_id)
+           AND NOT EXISTS(SELECT 1 FROM check_runs r WHERE r.task_id=t.id
+             AND r.gen=i.gen AND r.attempt_id=i.attempt_id AND r.status='running')
+         ORDER BY i.created_at,i.rev,i.op_id"
+    ));
+    let mut rows = db!(query.query(params![
+        scope.task,
+        scope.r#gen,
+        scope.attempt_id,
+        project,
+        through
+    ]));
+    let mut starts = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        let start: CommandScope = decode_runtime_json(&db!(row.get::<_, String>(1)))?;
+        if db!(row.get::<_, String>(0)) != start.op_id || starts.len() >= MAX_PAGE_ENTRIES {
+            return Err(stale_workspace());
+        }
+        starts.push(start);
+    }
+    Ok(starts)
+}
+
 pub(crate) fn task_workspace_custody_page_on(
     conn: &Connection,
     after: Option<(&str, i64, &str)>,

@@ -1158,6 +1158,8 @@ mod writer {
             begin_workspace_setup(command: &str, target_generation: i64, index: usize;) -> Change<WorkspacePreparation>;
             bind_owner_decision_batch(id: &str, payload: &Value, decisions: &[OwnerDecideRequest];) -> Vec<OwnerDecideRequest>;
             bind_startup_recovery(resume: bool) -> ();
+            #[cfg(windows)]
+            startup_recovery_through() -> Option<i64>;
             bind_task_credential(scope: &CommandScope, digest: &str, instance: Option<&eliot_store::TaskInstanceBinding>) -> ();
             #[cfg(windows)]
             settle_task_instance_removal(scope: &CommandScope, binding: &eliot_store::TaskInstanceBinding) -> ();
@@ -1662,6 +1664,20 @@ mod writer {
             Some(GrantSnapshot {
                 _publication: publication,
                 grant,
+            })
+        }
+
+        /// A project move also excludes admissions that do not consult the
+        /// settings file (notably direct Task creation). Never queue for
+        /// this fence while holding settings publication or the SQL writer.
+        pub(crate) fn fence_project_move(
+            &self,
+        ) -> eliot_core::Result<tokio::sync::RwLockWriteGuard<'_, ()>> {
+            self.mode_fence.try_write().map_err(|_| {
+                eliot_core::Error::new(
+                    eliot_core::ErrorCode::Busy,
+                    "admission in progress; retry the project move",
+                )
             })
         }
 

@@ -24,6 +24,39 @@ pub(crate) struct NewerMainCommits {
 }
 
 impl WorkspaceManager {
+    /// Observe the original reservation only. No Git, cleanup, or termination.
+    #[cfg(windows)]
+    pub(crate) fn cancelled_workspace_absent(
+        &self,
+        workspace: &TaskWorkspaceCustody,
+    ) -> Result<bool> {
+        let preparation = workspace.git_preparation()?;
+        let scope = &workspace.scope;
+        let role = workspace.attempt.role;
+        let job = crate::platform::custody::agent_custody_name("integration", &scope.op_id, 1);
+        if preparation.requested_branch != scope.workspace_branch(role)
+            || !task_workspace_path_matches(
+                &self.inner.data_root,
+                scope,
+                role,
+                &preparation.worktree_path,
+                false,
+            )
+            || crate::platform::windows::named_job_exists(&job)?
+        {
+            return Ok(false);
+        }
+        let path = Path::new(&preparation.worktree_path);
+        let Some(parent) = observe_worktree_absence(path)? else {
+            return Ok(false);
+        };
+        if !frozen_worktree_repository_absent(&preparation)? {
+            return Ok(false);
+        }
+        confirm_worktree_absence(path, &parent)?;
+        Ok(true)
+    }
+
     /// Verify the exact managed checkout before attaching a ref observer.
     /// These directory handles must not outlive the probe: on Windows, doing
     /// so would prevent the existing Workspace owner from removing it.

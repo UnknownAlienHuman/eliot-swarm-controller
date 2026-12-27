@@ -1527,13 +1527,27 @@ Unselected sections keep their bytes and semantic values. A stale revision is
 `conflict`; invalid or secret-bearing drafts never replace the file. Unsupported
 later-layer fields fail validation.
 Every proxy is validated independently, including unused routes. Candidate projects
-resolve to canonical Git identities before both dry-run success and publication; a
-candidate that cannot be resolved, such as a missing folder, is refused as `invalid`,
-never as `unavailable`, because nothing was written.
-Resolved registrations carry their source revision, rechecked under the settings
-writer lock; publication and Store reconciliation hold that lock and the Store writer
-without asynchronous Git work between them. A delayed save cannot restore older
-project authority after a newer settings save.
+must resolve to canonical Git identities before preview or publication, with one
+exception: a **projects-only** save may retain a confirmed missing checkout.
+The complete validated project entry must match the previous revision, including
+policy, format, command guards and workspace mode. The path must return `NotFound`
+without a symlink or reparse point. The Store must still approve the same ID,
+checkout, profiles, actions and Git policy. Reuse that row's exact checkout, Git
+common directory and revision; never infer a grant from a missing path. A new,
+changed or unmatched missing project still fails as `invalid`. Dispatch still
+requires live verification.
+
+Online saves and offline repairs, including dry runs, recheck the source revision
+and retained approvals under the settings publication gate or offline daemon lock.
+Git resolution precedes publication; the gate covers reconciliation of the complete
+candidate set. A delayed save cannot restore older project authority.
+See [save preparation](../../crates/eliot-daemon/src/router/settings_repair.rs#L168)
+and [registration checks](../../crates/eliot-daemon/src/project_registration.rs#L83).
+With an unchanged missing project, preview adding a healthy project, then repeat
+with a changed command guard: only the first preview may succeed.
+Ordinary online and offline saves cannot replace the Git common directory
+under an existing ID or redirect a missing checkout. Use `project.move`.
+
 Before publishing an Owner save that removes project registrations, the daemon
 checks each removed registration under the same Store lock used by Agent admission.
 The check covers the registration's own unsettled commands and every Agent that
@@ -1586,6 +1600,31 @@ Daemon worker limits, mail and cloud MCP listener/auth settings require restart 
 channels and listener ownership are constructed at startup. Save replies identify
 sections requiring restart. Admitted profile/route snapshots remain frozen; live
 authority checks continue to apply at their owning effect boundaries.
+
+### Moving a registered project
+
+Use `swarm project list` for the registration revision, not the file digest.
+After moving the repository, run `swarm project move ID ABSOLUTE_CHECKOUT
+--revision REV --dry-run`, then repeat without `--dry-run`. The Owner RPC
+takes `project`, `checkout`, `expected_revision` and optional `dry_run`.
+It returns a projects-only settings receipt. After a lost reply, reread the
+registration before retrying. Older daemons do not implement this method.
+
+Both old paths must be missing and writers quiescent. The [Store](../../crates/eliot-store/src/projects.rs#L217)
+selects evidence for the registered project and repository. At least one
+retained Task archive ref must still point directly to its recorded commit;
+a contradictory ref fails the move. The [local Git check](../../crates/eliot-daemon/src/git_actions.rs#L988)
+also requires the last published commit when recorded and exact approved
+publication endpoints. Neither a matching URL nor a clone of published history
+alone suffices. No fetch runs. Local main can lag a successful push.
+
+The [settings writer](../../crates/eliot-daemon/src/router/settings_repair.rs#L86)
+changes only the path, under the original ID with a fresh revision and
+publication boundary. It does not rewrite old Workspace or effect bindings.
+Each subsequent move needs evidence for the then-current registration.
+To verify, compare a moved checkout with a clone of its origin lacking the
+private archive refs. Only the former should pass. Reusing the old revision
+must not apply a second edit.
 
 ### Routing policy (S3)
 

@@ -238,6 +238,8 @@ impl Router {
                 let (store, admission) = self.lock_after_task_controls(false).await?;
                 (store, Some(admission))
             };
+            let scope_admission =
+                Self::bind_task_scope(&store, &request.definition, scope_admission);
             // The Store reads the workflow head inside the Task commit, so an
             // unrelated write between admission and commit cannot invalidate it.
             let change = crate::rpc_latency::measure_admission(|| {
@@ -305,6 +307,8 @@ impl Router {
                     "Daemon is shutting down",
                 ));
             }
+            let scope_admission =
+                Self::bind_task_scope(&store, &request.definition, scope_admission);
             let change = store.adopt_external_task(
                 &principal,
                 &request,
@@ -349,6 +353,8 @@ impl Router {
         let (change, boundary) = {
             let (mut store, admission) = self.lock_after_task_controls(false).await?;
             super::check_binding(&store)?;
+            let scope_admission =
+                Self::bind_task_scope(&store, &request.definition, scope_admission);
             let change = crate::rpc_latency::measure_admission(|| {
                 store.edit_task(&caller, &request, scope_admission, &policy, now_ms())
             })?;
@@ -755,16 +761,39 @@ impl Router {
         Ok(Some(change.value))
     }
 
+    /// The path inspection precedes admission. Carry its registration fence
+    /// into the fresh-write check, never ahead of an existing receipt.
+    pub(super) fn bind_task_scope(
+        store: &impl crate::rpc_latency::StoreChecks,
+        definition: &eliot_core::api::TaskDefinition,
+        checked: Result<i64>,
+    ) -> Result<()> {
+        let revision = checked?;
+        if store
+            .get_project_registration("owner", &definition.project_id)?
+            .is_none_or(|current| current.revision != revision)
+        {
+            return Err(Error::new(
+                ErrorCode::StaleSubject,
+                "project changed during Task scope inspection",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn task_scope_admission(
         &self,
         definition: &eliot_core::api::TaskDefinition,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let registration = self
             .inner
             .store
             .read(|snapshot| snapshot.get_project_registration("owner", &definition.project_id))?;
         let Some(registration) = registration else {
-            return Ok(());
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "Task Project ID is not registered",
+            ));
         };
         let entries = definition.scope.clone();
         tokio::task::spawn_blocking(move || {
@@ -795,7 +824,7 @@ impl Router {
                     }
                 }
             }
-            Ok(())
+            Ok(registration.revision)
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "Task scope inspection did not complete"))?

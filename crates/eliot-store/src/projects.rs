@@ -46,6 +46,16 @@ impl ProjectRegistrationInput {
     }
 }
 
+/// Committed Git evidence for one registration. Nothing here rebinds old work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectMoveEvidence {
+    pub registration: core::api::ProjectRegistrationView,
+    pub archives: Vec<(String, String)>,
+    pub published_main: Option<String>,
+    /// Pending physical observations; not Stop proofs or permission to retry.
+    pub cancelled_starts: Vec<core::CommandScope>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectCommandBinding {
@@ -203,6 +213,99 @@ impl Store {
         let registrations = list_project_registrations_tx(&self.connection, after_id, limit)?;
         ensure_project_registration_bytes(&registrations)?;
         Ok(registrations)
+    }
+
+    /// Read again under the settings publication fence after the Git checks.
+    pub fn project_move_evidence(
+        &self,
+        target: &ProjectRegistrationInput,
+        expected_revision: i64,
+        startup_through: Option<i64>,
+    ) -> Result<ProjectMoveEvidence> {
+        let _snapshot = self.begin_projection()?;
+        let id = &target.id;
+        let registration = self
+            .get_project_registration("owner", id)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "project registration is absent"))?;
+        registration.validate()?;
+        if registration.revision != expected_revision {
+            return Err(publication_stale("project registration revision changed"));
+        }
+        let cancelled_starts =
+            require_move_quiescent(&self.connection, &registration, target, startup_through)?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT DISTINCT json_extract(a.body,'$.reference'), json_extract(a.body,'$.oid')
+             FROM artifacts a JOIN tasks t ON t.id=json_extract(a.body,'$.task')
+             WHERE a.agent IS NULL AND json_extract(a.body,'$.kind')='archive_ref'
+               AND json_extract(a.body,'$.state')='retained'
+               AND json_extract(a.body,'$.reference') GLOB 'refs/swarm/archive/?*'
+               AND t.project_id=?1 AND json_extract(a.body,'$.common')=?2
+               AND json_extract(a.body,'$.repo')=?3
+             ORDER BY 1,2 LIMIT ?4",
+            )
+            .map_err(sql_error!())?;
+        let archives = statement
+            .query_map(
+                params![
+                    id,
+                    registration.repo_common_dir,
+                    registration.checkout,
+                    MAX_PAGE_ENTRIES as i64 + 1
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(sql_error!())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error!())?;
+        if archives.is_empty() {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "project has no retained Task archive proof",
+            ));
+        }
+        if archives.len() > MAX_PAGE_ENTRIES {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "project archive proof exceeds its bound",
+            ));
+        }
+        if archives.iter().any(|(_, oid)| !core::api::is_git_oid(oid))
+            || archives.windows(2).any(|w| w[0].0 == w[1].0)
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "invalid or contradictory project archive proof",
+            ));
+        }
+        let published_main: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT s.new_oid FROM integration_steps s JOIN tasks t ON t.id=s.task_id
+             WHERE s.kind='push_main' AND s.state='done' AND s.outcome='published'
+               AND s.common_dir=?1 AND t.project_id=?2
+             ORDER BY s.updated_at DESC,s.id DESC LIMIT 1",
+                params![registration.repo_common_dir, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        if published_main
+            .as_deref()
+            .is_some_and(|oid| !core::api::is_git_oid(oid))
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "invalid recorded publication OID",
+            ));
+        }
+        Ok(ProjectMoveEvidence {
+            registration,
+            archives,
+            published_main,
+            cancelled_starts,
+        })
     }
 
     /// Read launch adoption over the trailing day independently of journal retention.
@@ -1410,6 +1513,144 @@ pub(crate) fn load_project_registration(
         )
         .optional()
         .map_err(sql_error!())
+}
+
+/// Relocation does not delete history. A closed old generation can retain
+/// unknown receipts, but no writer may acquire the replacement checkout.
+fn require_move_quiescent(
+    db: &Connection,
+    project: &core::api::ProjectRegistrationView,
+    target: &ProjectRegistrationInput,
+    startup_through: Option<i64>,
+) -> Result<Vec<core::CommandScope>> {
+    let destination = &target.repo_common_dir;
+    let busy = || {
+        Error::new(
+            ErrorCode::Busy,
+            "project move requires quiescent work and Git writers",
+        )
+    };
+    let active: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_assignments WHERE project=?1
+                            AND (manager IS NOT NULL OR remote_manager IS NOT NULL OR start_command IS NOT NULL))
+         OR EXISTS(SELECT 1 FROM project_transfers WHERE project=?1)
+         OR EXISTS(SELECT 1 FROM tasks WHERE project_id=?1 AND status NOT IN ('done','cancelled'))
+         OR EXISTS(SELECT 1 FROM commands WHERE principal='project:'||?1
+                   AND state IN ('accepted','queued','dispatched','unknown'))
+         OR EXISTS(SELECT 1 FROM commands c CROSS JOIN agents a ON c.target=a.id
+                   WHERE a.project=?1 AND c.state IN ('accepted','queued','dispatched','unknown')
+                     AND (c.state!='unknown' OR c.project_binding IS NOT NULL
+                          OR (c.generation IS a.generation AND c.verb!='worktree.remove')))
+         OR EXISTS(SELECT 1 FROM agents a JOIN workspaces w ON w.agent=a.id
+                   WHERE w.repo_common_dir IN (?2,?3) AND w.phase!='removed'
+                     AND (a.state NOT IN ('stopped','failed','lost') OR a.capacity_generation IS NOT NULL))
+         OR EXISTS(SELECT 1 FROM source_state s JOIN agents a ON a.id=s.agent
+                   WHERE a.project=?1 AND s.state='open'
+                     AND s.source NOT IN ('daemon','os','git','workspace_process'))
+         OR EXISTS(SELECT 1 FROM processes p CROSS JOIN agents a
+                   ON p.owner GLOB 'agent:a'||a.id||'#*' OR p.owner GLOB 'workspace:a'||a.id||'#*'
+                   WHERE a.project=?1 AND p.state != 'exited')
+         OR EXISTS(SELECT 1 FROM project_registrations WHERE id!=?1 AND repo_common_dir=?3)
+         OR EXISTS(SELECT 1 FROM integration_steps WHERE common_dir IN (?2,?3)
+                   AND (state='sending' OR sender_armed OR sender_process IS NOT NULL
+                        OR ((kind!='cleanup' OR common_dir=?3) AND state IN ('planned','unknown'))))",
+            params![project.id, project.repo_common_dir, destination],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?;
+    if active
+        || !organization::retained_root_writers(db, &project.id, None, 1)?.is_empty()
+        || repo_git_write_conflicts_tx(db, "", &project.repo_common_dir)?
+        || repo_git_write_conflicts_tx(db, "", destination)?
+    {
+        return Err(busy());
+    }
+    for path in [&project.checkout, &target.checkout] {
+        if workspace::workspace_has_writers(db, None, path, workspace::workspace_paths_overlap)?
+            || workspace::assignment_overlaps_workspace(db, path)?
+            || workspace::overlaps_task_workspace(db, path, None)?
+        {
+            return Err(busy());
+        }
+    }
+    // Cancellation is not exit proof. Keep the normal cleanup rule unless
+    // the daemon can independently exclude a current writer at publication.
+    let mut work = db
+        .prepare(
+            "SELECT (SELECT i.scope_json FROM task_runtime_intents i
+                     WHERE i.task_id=c.task_id AND i.gen=c.gen
+                       AND i.attempt_id=c.attempt_id AND i.kind='start'
+                     ORDER BY i.created_at,i.rev,i.op_id LIMIT 1)
+         FROM workspaces w
+         LEFT JOIN task_attempt_custody c ON c.workspace_id=w.id
+         WHERE w.agent IS NULL AND w.phase!='removed' AND w.repo_common_dir IN (?1,?2)
+         ORDER BY w.id",
+        )
+        .map_err(sql_error!())?;
+    let scopes = work
+        .query_map(params![project.repo_common_dir, destination], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .map_err(sql_error!())?;
+    let mut cancelled_starts = Vec::new();
+    for row in scopes {
+        let scope: core::CommandScope =
+            decode_typed_json(&row.map_err(sql_error!())?.ok_or_else(busy)?)?;
+        let (workspace, _, quiet) = task_attempts::task_cleanup_workspace_on(db, &scope)?;
+        if quiet {
+            continue;
+        }
+        if let Some(through) = startup_through
+            && workspace.project_id == project.id
+            && workspace.ready
+            && workspace.state == "ready"
+            && workspace.stop_proof.is_none()
+            && matches!(
+                workspace.attempt.status,
+                core::AttemptStatus::Stopping | core::AttemptStatus::Lost
+            )
+            && workspace.preparation.as_ref().is_some_and(|p| {
+                p.repo_path == project.checkout
+                    && p.repo_common_dir == project.repo_common_dir
+                    && p.project == project.id
+            })
+            && !check_runs::local_scan_custody_open_on(db, &scope)?
+        {
+            let starts = task_attempts::cancelled_move_starts_on(db, &scope, &project.id, through)?;
+            if starts.first() == Some(&scope)
+                && cancelled_starts.len() + starts.len() <= MAX_PAGE_ENTRIES
+            {
+                for start in &starts {
+                    start.validate_owner(&workspace.attempt)?;
+                }
+                cancelled_starts.extend(starts);
+                continue;
+            }
+        }
+        return Err(Error::new(
+            ErrorCode::AgentNotQuiescent,
+            format!(
+                "Task {} still needs writer exit proof before moving the project",
+                scope.task
+            ),
+        ));
+    }
+    let mut lost = db
+        .prepare(
+            "SELECT id,generation FROM agents WHERE project=?1 AND state='lost' AND observe_only=0",
+        )
+        .map_err(sql_error!())?;
+    let rows = lost
+        .query_map([&project.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(sql_error!())?;
+    for row in rows {
+        let (agent, generation) = row.map_err(sql_error!())?;
+        if !capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)? {
+            return Err(busy());
+        }
+    }
+    Ok(cancelled_starts)
 }
 
 fn ensure_project_registration_bytes(

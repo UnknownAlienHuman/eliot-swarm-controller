@@ -77,7 +77,7 @@ pub(crate) fn stop_fences_resume_tx(tx: &Connection, agent: i64, generation: i64
 }
 
 pub(crate) fn repo_git_write_conflicts_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     command_id: &str,
     common_dir: &str,
 ) -> Result<bool> {

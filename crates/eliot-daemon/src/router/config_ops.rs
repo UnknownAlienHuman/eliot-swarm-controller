@@ -314,13 +314,43 @@ impl Router {
             &policy,
         )
         .await?;
+        let reply = self.publish_settings(&request, &policy, projects).await?;
+        encode(reply, "settings save")
+    }
+
+    pub(super) async fn project_move(
+        &self,
+        params: RpcParams<'_, eliot_core::api::discovery::ProjectMoveRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::SettingsSaveResponse>> {
+        require_owner(principal)?;
+        let request: eliot_core::api::discovery::ProjectMoveRequest = params.decode()?;
+        request.validate()?;
+        let policy = self.secret_policy_snapshot();
+        let (save, projects) =
+            super::settings_repair::prepare_move(self, &request, &policy).await?;
+        let reply = self
+            .publish_settings(&save, &policy, Some(projects))
+            .await?;
+        request
+            .validate_response(&reply)
+            .map_err(|error| post_write_validation("project move", error))?;
+        encode(reply, "project move")
+    }
+
+    async fn publish_settings(
+        &self,
+        request: &SettingsSaveRequest,
+        policy: &eliot_core::SecretPolicy,
+        projects: Option<super::settings_repair::PreparedProjects>,
+    ) -> Result<eliot_core::api::SettingsSaveResponse> {
         let publication = self.inner.store.settings.write().await;
-        let (reply, events, rearmed_cleanup) = crate::config::settings::save(
+        let (reply, events, rearmed_cleanup) = super::settings_repair::save(
             &self.inner.data_root,
             &self.inner.store,
-            &request,
-            &policy,
-            projects.as_ref(),
+            request,
+            policy,
+            projects,
         )
         .await?;
         self.publish_locked(&events);
@@ -431,6 +461,6 @@ impl Router {
         request
             .validate_response(&reply)
             .map_err(|error| post_write_validation("settings save", error))?;
-        encode(reply, "settings save")
+        Ok(reply)
     }
 }
