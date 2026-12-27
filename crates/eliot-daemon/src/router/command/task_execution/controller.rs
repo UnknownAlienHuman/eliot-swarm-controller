@@ -221,6 +221,15 @@ impl TaskQueue {
                     let task = task_event_key(&event);
                     if let Some(key) = task {
                         self.task_event(key, event.seq);
+                        if matches!(
+                            event.kind.as_str(),
+                            "task.edited"
+                                | "task.plan_settled"
+                                | "task.gate_approved"
+                                | "task.integration_edit_applied"
+                        ) {
+                            wakes.children.insert(key.to_owned());
+                        }
                         if terminal_task_event(&event) || event.kind == "task.stop_confirmed" {
                             wakes.children.insert(key.to_owned());
                             #[cfg(windows)]

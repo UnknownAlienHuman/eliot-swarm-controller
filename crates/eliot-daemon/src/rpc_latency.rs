@@ -987,7 +987,7 @@ mod writer {
             release_expired_provider_holds(now: i64, limit: usize) -> Result<Vec<eliot_core::Event>>;
             release_restart_closed_generation(agent: &str, generation: i64, evidence: &str, orphan_possible: bool, now: i64) -> Result<Vec<Event>>;
             release_unsent_task_mail(admission: &TaskTurnAdmission) -> Result<()>;
-            replan_after_child_cancellation(task_id: &str, now: i64) -> Result<Vec<Event>>;
+            replan_after_child_change(task_id: &str, now: i64) -> Result<Vec<Event>>;
             request_harness_login(harness: &str, revision: Option<&str>, manual: bool, supported: bool, now: i64) -> Result<AuthLoginStatus>;
             request_workspace_cancel(stop_command: &str, start_command: &str, target_generation: i64, now: i64) -> Result<Change<WorkspacePreparation>>;
             reserve_automatic_handoff(candidate: &AutomaticHandoff, withheld_fresh_session: bool, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<Option<SwitchResponse>>>;

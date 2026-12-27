@@ -2,7 +2,7 @@ use super::*;
 
 /// Immutable parent provenance used while admitting an aggregate reviewer.
 /// The plan author is retained separately from the parent report scope so a
-/// reviewer can be checked against the exact manager Attempt and route that
+/// reviewer can be checked against the exact manager or analyst and route that
 /// produced the accepted split.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct TaskAggregateReview {
@@ -25,11 +25,8 @@ pub(super) struct TaskPlanMember {
     pub(super) criteria: Vec<String>,
 }
 
-pub(super) const CANCELLED_PLAN_CHILD: &str = "
-    SELECT child.id FROM json_each(parent.children) member
-    JOIN tasks child ON child.id=json_extract(member.value,'$.task_id')
-      AND child.parent=parent.id
-    WHERE child.status='cancelled'";
+pub(super) const STALE_PLAN_CHILD: &str = "
+    (child.status='cancelled' OR child.rev<>json_extract(member.value,'$.rev'))";
 
 pub(super) const WAITING_CHILDREN: &str = "
     parent.mode='aggregate' AND parent.status='held' AND parent.plan_ready
@@ -44,10 +41,10 @@ impl Store {
         self.ensure_committed_reads()?;
         let sql = format!(
             "SELECT parent.id FROM tasks child JOIN tasks parent ON parent.id=child.parent
-             WHERE child.id=?1 AND child.status IN ('done','cancelled') AND {WAITING_CHILDREN}
+             WHERE child.id=?1 AND {WAITING_CHILDREN}
              AND EXISTS (SELECT 1 FROM json_each(parent.children) member
                  WHERE json_extract(member.value,'$.task_id')=child.id
-                 AND (child.status='cancelled' OR json_extract(member.value,'$.rev')=child.rev))"
+                 AND (child.status='done' OR {STALE_PLAN_CHILD}))"
         );
         self.connection
             .prepare_cached(&sql)
@@ -61,7 +58,10 @@ impl Store {
         self.ensure_committed_reads()?;
         let sql = format!(
             "SELECT parent.id FROM tasks parent WHERE parent.plan_pending_id IS NOT NULL
-             OR ({WAITING_CHILDREN} AND EXISTS ({CANCELLED_PLAN_CHILD}))
+             OR ({WAITING_CHILDREN} AND EXISTS (
+                 SELECT 1 FROM json_each(parent.children) member
+                 JOIN tasks child ON child.id=json_extract(member.value,'$.task_id')
+                 WHERE child.parent=parent.id AND {STALE_PLAN_CHILD}))
              OR (parent.mode='aggregate' AND parent.status='review'
                  AND parent.plan_ready AND parent.result IS NOT NULL
                  AND parent.current_attempt_id IS NULL)
@@ -169,7 +169,6 @@ struct AggregatePlanSnapshot {
     children: String,
     depends: String,
     project_id: String,
-    author_attempt_id: String,
     definition: String,
     result: Option<String>,
 }
@@ -181,7 +180,7 @@ pub(crate) fn task_aggregate_review_on(
 ) -> Result<Option<(TaskAggregateReview, TaskResult)>> {
     let parent = db!(conn
         .query_row(
-            "SELECT t.rev,t.gen,t.children,t.depends,t.project_id,t.split_by_attempt_id,e.definition,t.result
+            "SELECT t.rev,t.gen,t.children,t.depends,t.project_id,e.definition,t.result
              FROM tasks t JOIN export_pending e ON e.task_id=t.id AND e.rev=t.rev
              WHERE t.id=?1 AND t.kind='report' AND t.mode='aggregate' AND t.plan_ready
                AND t.plan_pending_id IS NULL AND t.split_by_attempt_id IS NOT NULL
@@ -192,9 +191,13 @@ pub(crate) fn task_aggregate_review_on(
             [task_id],
             |row| {
                 Ok(AggregatePlanSnapshot {
-                    rev: row.get(0)?, r#gen: row.get(1)?, children: row.get(2)?,
-                    depends: row.get(3)?, project_id: row.get(4)?, author_attempt_id: row.get(5)?,
-                    definition: row.get(6)?, result: row.get(7)?,
+                    rev: row.get(0)?,
+                    r#gen: row.get(1)?,
+                    children: row.get(2)?,
+                    depends: row.get(3)?,
+                    project_id: row.get(4)?,
+                    definition: row.get(5)?,
+                    result: row.get(6)?,
                 })
             },
         )
@@ -205,30 +208,15 @@ pub(crate) fn task_aggregate_review_on(
         children: children_raw,
         depends: parent_depends_raw,
         project_id,
-        author_attempt_id: split_by_attempt_id,
         definition: definition_raw,
         result: frozen_result,
     }) = parent
     else {
         return Ok(None);
     };
-    let author: Option<(String, String, String, String)> = db!(conn
-        .query_row(
-            "SELECT a.role,a.status,a.native_work,a.route_binding_json FROM task_attempts a
-             WHERE a.task_id=?1 AND a.attempt_id=?2",
-            params![task_id, split_by_attempt_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional());
-    let Some((author_role, author_status, author_work, author_route_raw)) = author else {
+    let Some((author, author_route_raw)) = review_plan_author_on(conn, task_id)? else {
         return Ok(None);
     };
-    if author_role != "manager"
-        || (author_status != "stopped"
-            && !(author_status == "lost" && author_work == "confirmed_absent"))
-    {
-        return Ok(None);
-    }
     let author_route: AcceptedRouteBinding =
         serde_json::from_str(&author_route_raw).map_err(|_| {
             Error::new(
@@ -243,7 +231,7 @@ pub(crate) fn task_aggregate_review_on(
         rev,
         r#gen,
         project_id: project_id.clone(),
-        author_attempt_id: split_by_attempt_id.clone(),
+        author_attempt_id: author.attempt_id,
         author_route,
         author_family,
     };
@@ -340,7 +328,7 @@ pub(crate) fn task_aggregate_review_on(
         "request": definition,
         "parent_dependencies": parent_dependencies,
         "children": child_payloads,
-        "split_by_attempt_id": split_by_attempt_id,
+        "split_by_attempt_id": candidate.author_attempt_id,
     });
     let artifact = bound_aggregate_artifact(&mut artifact_value)?;
     let payload_digest = core::task_revision_digest(artifact.as_bytes());
@@ -354,6 +342,36 @@ pub(crate) fn task_aggregate_review_on(
         payload_digest,
     };
     Ok(Some((candidate, result)))
+}
+
+// Committing either kind of plan advances the Task, not its author's fence.
+pub(crate) fn review_plan_author_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<(core::CommandScope, String)>> {
+    conn.query_row(
+        "SELECT a.attempt_id,a.authorized_rev,a.gen,a.route_binding_json FROM tasks t
+         JOIN task_attempts a ON a.attempt_id=t.split_by_attempt_id AND a.task_id=t.id
+         WHERE t.id=?1 AND t.mode='aggregate' AND a.role IN ('manager','analyst')
+           AND a.gen=t.gen AND a.authorized_rev=t.rev-1
+           AND (a.status='stopped' OR (a.status='lost' AND a.native_work='confirmed_absent'))",
+        [task],
+        |row| {
+            let id: String = row.get(0)?;
+            Ok((
+                core::CommandScope {
+                    op_id: id.clone(),
+                    task: task.to_owned(),
+                    rev: row.get(1)?,
+                    r#gen: row.get(2)?,
+                    attempt_id: id,
+                },
+                row.get(3)?,
+            ))
+        },
+    )
+    .optional()
+    .map_err(sql_error!())
 }
 
 fn task_result_scope(result: &TaskResult) -> (&str, i64, i64) {

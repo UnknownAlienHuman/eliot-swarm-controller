@@ -293,25 +293,20 @@ impl Store {
         Ok(None)
     }
 
-    pub(crate) fn cancelled_plan_child(&self, task_id: &str) -> Result<Option<(String, String)>> {
-        cancelled_plan_child_on(&self.connection, task_id)
+    pub(crate) fn needs_replan(&self, task_id: &str) -> Result<bool> {
+        Ok(stale_plan_child_on(&self.connection, task_id)?.is_some())
     }
 
     /// Recheck membership and the committed child outcome before changing the parent.
-    pub fn replan_after_child_cancellation(
-        &mut self,
-        task_id: &str,
-        now: i64,
-    ) -> Result<Vec<Event>> {
+    pub fn replan_after_child_change(&mut self, task_id: &str, now: i64) -> Result<Vec<Event>> {
         self.ensure_task_control_durable()?;
-        if self.cancelled_plan_child(task_id)?.is_none() {
-            return Ok(Vec::new());
-        }
         self.task_write(|tx| {
-            let Some((reason, child)) = cancelled_plan_child_on(tx, task_id)? else {
+            let Some((reason, child, cancelled)) = stale_plan_child_on(tx, task_id)? else {
                 return Ok(Vec::new());
             };
-            if settled_plan_child_subtree_on(tx, task_id, &child)?.is_none() {
+            // A revised child can keep running. Only a new plan can bind its
+            // current revision to the parent's criteria.
+            if cancelled && settled_plan_child_subtree_on(tx, task_id, &child)?.is_none() {
                 return Ok(Vec::new());
             }
             db!(tx.execute(
@@ -319,7 +314,12 @@ impl Store {
                 params![task_id, now],
             ));
             let mut wait = task_owner_wait(&reason);
-            wait.reason = format!("Child Task {child} was cancelled.");
+            let (event, message) = if cancelled {
+                ("task.child_cancelled", "was cancelled.")
+            } else {
+                ("task.child_revised", "changed revision.")
+            };
+            wait.reason = format!("Child Task {child} {message}");
             if reason == "blocked:owner_stop" {
                 wait.next_step = "Recheck the plan after the owner resumes the Task.".into();
                 wait.owner_action = Some("Resume the Task when replanning may continue.".into());
@@ -328,7 +328,7 @@ impl Store {
             Ok(vec![insert_task_event(
                 tx,
                 now,
-                "task.child_cancelled",
+                event,
                 task_id,
                 json!({"task_id":task_id,"child_task_id":child}),
             )?])
@@ -336,15 +336,19 @@ impl Store {
     }
 }
 
-fn cancelled_plan_child_on(conn: &Connection, task: &str) -> Result<Option<(String, String)>> {
+fn stale_plan_child_on(conn: &Connection, task: &str) -> Result<Option<(String, String, bool)>> {
     let sql = format!(
-        "SELECT parent.held_reason,({CANCELLED_PLAN_CHILD} ORDER BY child.id LIMIT 1)
-         FROM tasks parent WHERE parent.id=?1 AND {WAITING_CHILDREN}
-         AND EXISTS ({CANCELLED_PLAN_CHILD})"
+        "SELECT parent.held_reason,child.id,child.status='cancelled'
+         FROM tasks parent JOIN json_each(parent.children) member
+         JOIN tasks child ON child.id=json_extract(member.value,'$.task_id') AND child.parent=parent.id
+         WHERE parent.id=?1 AND {WAITING_CHILDREN} AND {STALE_PLAN_CHILD}
+         ORDER BY child.id LIMIT 1"
     );
-    conn.query_row(&sql, [task], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()
-        .map_err(sql_error!())
+    conn.query_row(&sql, [task], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .optional()
+    .map_err(sql_error!())
 }
 
 pub(crate) fn settle_task_plan_admission_tx(

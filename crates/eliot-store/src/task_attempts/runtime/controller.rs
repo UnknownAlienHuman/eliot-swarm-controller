@@ -115,7 +115,7 @@ impl Store {
             return Ok(Some(Action::Plan));
         }
         if state.status == TaskStatus::Held {
-            if state.plan_ready && self.cancelled_plan_child(task)?.is_some() {
+            if state.plan_ready && self.needs_replan(task)? {
                 return Ok(Some(Action::Replan));
             }
             let analyst_exit = state.held_reason.as_deref() == Some("analysis")

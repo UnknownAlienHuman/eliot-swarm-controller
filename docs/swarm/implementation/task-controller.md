@@ -203,7 +203,9 @@ Manager получает определение текущей ревизии Ta
 
 Принятый plan сохраняет автора для исключения из reviewer assignment. После принятого плана родитель ждёт в held(children); all-done для непустого актуального набора создаёт aggregate report и независимое review. Отказ Reviewer или отказ владельца на Gate приёмки передаёт причину следующему bounded manager Attempt; analyst split остаётся способом восстановления, а не обязательным входом обычного планирования. Канонические поля, приём плана, fencing и отказы manager — [automata.md](automata.md#план-менеджера).
 
-The Store freezes the aggregate report with reviewer admission. The admission event carries the Task revision, generation, report digest and the ID of the retained report snapshot. The snapshot remains available after a later plan changes the current Task result. The reviewer reads the matching current report from the Store and verifies its digest.
+The Store freezes the aggregate report with reviewer admission. The admission event carries the Task revision, generation, report digest and the ID of the retained report snapshot. The snapshot remains available after a later plan changes the current Task result. Only the assigned reviewer can follow an omitted child report reference through [the paged report read](cli-mcp.md). Each page is bound to the frozen child revision and payload digest.
+
+A child revision change, including a nested plan or analyst split, invalidates the waiting parent's plan. On a child event or recovery the controller compares current and planned revisions in the Store. The manager must bind the new revision to the parent's criteria before acceptance; the previous binding remains visible for replanning. Cycle checks follow both explicit dependencies and plan membership, including proposed children.
 
 ## Ход работы
 

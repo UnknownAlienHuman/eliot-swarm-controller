@@ -1257,6 +1257,12 @@ impl Router {
         let request = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
+        if matches!(principal, Principal::Attempt(..)) != (request.section == "report") {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Only assigned reviewers can read child reports; Attempts cannot read other sections",
+            ));
+        }
         if task_plan_section(&request.section).is_some()
             && matches!(
                 principal,
@@ -1272,6 +1278,24 @@ impl Router {
         let (router, principal, params) =
             (self.clone(), principal.clone(), params.as_value().clone());
         let project = move |store: &Store| {
+            if let Principal::Attempt(scope, digest) = &principal {
+                if store.task_credential_scope(digest)? != *scope {
+                    return Err(Error::new(
+                        ErrorCode::StaleSubject,
+                        "Reviewer assignment changed",
+                    ));
+                }
+                let (task, artifact) = store.task_review_child_report(scope, &request)?;
+                if policy.contains_native_secret(&artifact) {
+                    return Err(Error::new(
+                        ErrorCode::SecretInPayload,
+                        "The frozen review payload contains a credential",
+                    ));
+                }
+                return crate::work_truth::task_record_reads::task_section_page(
+                    task, None, None, &artifact, &request,
+                );
+            }
             router.reauthorize_task_read_on(
                 store,
                 &principal,

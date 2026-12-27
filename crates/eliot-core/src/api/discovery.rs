@@ -759,8 +759,8 @@ macro_rules! swarm_methods {
                 false, [Owner, RemoteManager, Agent], true, 30, direct task_list(request, principal),
                 checked, "Page current durable Tasks and their Git export progress.", {"limit":10};
             TaskGet: "task.get", $crate::api::TaskGetRequest => $crate::api::TaskGetResponse,
-                false, [Owner, RemoteManager, Agent], true, 30, direct task_get(request, principal),
-                checked, "Read a current Store Task section with revision and digest-bound paging. The Owner can read plan or plan:<proposal_id> for retained proposal and replay receipts.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"section":"task.md"};
+                false, [Owner, RemoteManager, Agent, Attempt], true, 30, direct task_get(request, principal),
+                checked, "Read a current Store Task section with revision and digest-bound paging. An assigned aggregate reviewer can only read section=report for a referenced child with its rev and payload_digest as content_digest. The Owner can read plan or plan:<proposal_id> for retained proposal and replay receipts.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"section":"task.md"};
             TaskManagerStart: "task.manager.start", $crate::api::TaskManagerStartRequest => $crate::api::TaskManagerStartResponse,
                 true, [Owner, Agent, RemoteManager], true, 30, direct task_manager_start(request, principal),
                 checked, "Admit the bounded manager Attempt for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};

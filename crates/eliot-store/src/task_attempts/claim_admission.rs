@@ -424,25 +424,28 @@ pub(super) fn validate_task_plan_children(
                 criteria,
                 ..
             } => {
-                let retained: Option<String> = conn
+                let retained: Option<(i64, String)> = db!(conn
                     .query_row(
-                        "SELECT p.definition FROM tasks t JOIN export_pending p
-                       ON p.task_id=t.id AND p.rev=t.rev
-                     WHERE t.id=?1 AND t.parent=?2 AND t.rev=?3 AND t.status<>'cancelled'",
-                        params![task_id, request.task_id, expected_rev],
-                        |row| row.get(0),
+                        "SELECT t.rev,p.definition FROM tasks t JOIN export_pending p
+                         ON p.task_id=t.id AND p.rev=t.rev
+                         WHERE t.id=?1 AND t.parent=?2 AND t.status<>'cancelled'",
+                        params![task_id, request.task_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
-                    .optional()
-                    .map_err(sql_error!())?;
-                let raw = retained.ok_or_else(|| Error::new(ErrorCode::StaleRevision,
-                    "Retained child must belong to this goal at the stated revision and remain uncancelled"))?;
-                let definition: TaskDefinition = serde_json::from_str(&raw).map_err(|_| {
+                    .optional());
+                let (rev, raw) = retained.ok_or_else(|| {
                     Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Stored child definition is invalid",
+                        ErrorCode::StaleRevision,
+                        "Retained child must belong to this goal and remain uncancelled",
                     )
                 })?;
-                (definition, criteria)
+                if rev != *expected_rev {
+                    return Err(Error::new(
+                        ErrorCode::StaleRevision,
+                        format!("Retained child {task_id} is now at revision {rev}"),
+                    ));
+                }
+                (tasks::decode(&raw)?, criteria)
             }
             TaskPlanChild::New {
                 definition,
@@ -496,13 +499,20 @@ pub(super) fn validate_task_plan_children(
                 "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND project_id=?2 AND status<>'cancelled')",
                 params![dep,parent.project_id], |row| row.get(0),
             ));
-            if dep == &request.task_id || !available {
+            if !available {
                 return Err(Error::invalid_field(
                     "definition.depends",
                     "existing uncancelled dependencies in the parent Project",
                 ));
             }
         }
+        // The proposed parent → child edge is not in tasks.children yet.
+        // New IDs cannot be referenced; retained children may have their own subtree.
+        let waits = match child {
+            TaskPlanChild::Retained { task_id, .. } => std::slice::from_ref(task_id),
+            TaskPlanChild::New { .. } => definition.depends.as_slice(),
+        };
+        tasks::check_dependencies(conn, &request.task_id, waits)?;
     }
     Ok(())
 }
@@ -686,6 +696,8 @@ impl Store {
             "SELECT d.definition, (SELECT json_group_array(json_object(
                      'task_id', c.id, 'rev', c.rev, 'status', c.status,
                      'planned_rev', json_extract(member.value,'$.rev'),
+                     'definition', json(CASE WHEN c.rev<>json_extract(member.value,'$.rev')
+                         THEN (SELECT definition FROM export_pending WHERE task_id=c.id AND rev=c.rev) END),
                      'criteria', json_extract(member.value,'$.criteria'),
                      'terminal_event', json(CASE
                          WHEN c.status='cancelled'

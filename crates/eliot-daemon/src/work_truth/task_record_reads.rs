@@ -62,9 +62,19 @@ pub(crate) fn read_task_definition_section(
             value.to_string()
         }
     };
+    task_section_page(task, attempt, claim_blocker, &text, request)
+}
+
+pub(crate) fn task_section_page(
+    task: TaskSummary,
+    attempt: Option<TaskAttempt>,
+    claim_blocker: Option<ClaimBlocker>,
+    text: &str,
+    request: &TaskGetRequest,
+) -> Result<TaskGetResponse> {
     let offset = request.offset.unwrap_or(0);
     let (text, next_offset, content_digest) =
-        text_page(&text, offset, request.content_digest.as_deref())?;
+        text_page(text, offset, request.content_digest.as_deref())?;
     Ok(TaskGetResponse {
         task,
         attempt,

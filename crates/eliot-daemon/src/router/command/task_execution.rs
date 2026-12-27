@@ -227,9 +227,7 @@ impl Router {
                     store.ensure_task_control_durable()?;
                     let events = match action {
                         Action::Plan => store.apply_drained_task_plan(task_id, now_ms())?,
-                        Action::Replan => {
-                            store.replan_after_child_cancellation(task_id, now_ms())?
-                        }
+                        Action::Replan => store.replan_after_child_change(task_id, now_ms())?,
                         Action::Infra => store.advance_task_infra_retry(task_id, now_ms())?,
                         Action::AuxReport => store.settle_pending_aux_report(task_id, now_ms())?,
                         _ => unreachable!(),
@@ -2004,6 +2002,7 @@ impl Router {
                  Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
                  Use task_id {}, rev {}, gen {}, and attempt_id {}. \
                  Include the original criterion IDs each child covers. \
+                 If rev differs from planned_rev, reassess coverage and retain the child only at its current rev. \
                  After an accepted_pending receipt, your plan is queued for application after this Attempt stops. \
                  Use the committed child outcomes and rejection findings below when updating a plan.\n\n{context}",
                 scope.task,

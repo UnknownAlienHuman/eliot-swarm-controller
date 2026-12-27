@@ -81,11 +81,16 @@ impl Store {
         &self,
         scope: &CommandScope,
     ) -> Result<(TaskVerdictSubject, Option<String>)> {
+        let review = self.assigned_review(scope, AttemptStatus::Starting)?;
+        Ok((review.subject, review.artifact))
+    }
+
+    fn assigned_review(&self, scope: &CommandScope, status: AttemptStatus) -> Result<ReviewInput> {
         self.ensure_committed_reads()?;
         let state = load_task_execution_state_on(&self.connection, &scope.task)?;
         if state.current_attempt.as_ref().is_none_or(|attempt| {
             attempt.role != AttemptRole::Reviewer
-                || attempt.status != AttemptStatus::Starting
+                || attempt.status != status
                 || scope.validate_for(attempt).is_err()
         }) {
             return Err(Error::new(
@@ -93,8 +98,62 @@ impl Store {
                 "Reviewer assignment is no longer current",
             ));
         }
-        let review = require_assigned_review_input(&self.connection, &state, scope)?;
-        Ok((review.subject, review.artifact))
+        require_assigned_review_input(&self.connection, &state, scope)
+    }
+
+    /// Resolve only references in this reviewer's frozen aggregate, never
+    /// instructions or JSON supplied by a direct report author.
+    pub fn task_review_child_report(
+        &self,
+        scope: &CommandScope,
+        request: &core::api::TaskGetRequest,
+    ) -> Result<(core::api::TaskSummary, String)> {
+        let denied = || {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "Not a report reference in the assigned review",
+            )
+        };
+        let review = self.assigned_review(scope, AttemptStatus::Running)?;
+        let parent = task_summary(&self.connection, &scope.task)?;
+        if parent.mode != TaskMode::Aggregate || request.section != "report" {
+            return Err(denied());
+        }
+        let rev = request.rev.ok_or_else(denied)?;
+        let digest = request.content_digest.as_deref().ok_or_else(denied)?;
+        let report: Value = tasks::decode(review.artifact.as_deref().ok_or_else(denied)?)?;
+        let member = report["children"]
+            .as_array()
+            .and_then(|children| {
+                children.iter().find(|child| {
+                    child["task_id"] == request.task_id
+                        && child["rev"] == rev
+                        && child["result"]["artifact_ref"]["payload_digest"] == digest
+                })
+            })
+            .ok_or_else(denied)?;
+        let mut child = task_summary(&self.connection, &request.task_id)?;
+        let Some(TaskResult::Report {
+            scope,
+            artifact,
+            payload_digest,
+        }) = tasks::task_result_on(&self.connection, &request.task_id)?
+        else {
+            return Err(denied());
+        };
+        if child.status != TaskStatus::Done
+            || child.project_id != parent.project_id
+            || child.rev != rev
+            || scope.task() != child.task_id
+            || payload_digest != digest
+            || member["result"]["scope"] != json!(scope)
+            || member["result"]["artifact_ref"]["bytes"] != artifact.len()
+        {
+            return Err(denied());
+        }
+        verify_review_artifact(&artifact, digest)?;
+        child.export_blocked_reason = None;
+        Ok((child, artifact))
     }
 
     pub fn previous_review_findings(&self, scope: &CommandScope) -> Result<Option<String>> {
@@ -257,7 +316,11 @@ fn review_result_on(conn: &Connection, state: &core::TaskExecutionState) -> Resu
             verify_review_artifact(&artifact, &payload_digest)?;
             let author = match scope {
                 TaskReportScope::Attempt(scope) => scope,
-                TaskReportScope::Aggregate { .. } => review_plan_author_on(conn, &task_id)?,
+                TaskReportScope::Aggregate { .. } => {
+                    tasks::review_plan_author_on(conn, &task_id)?
+                        .ok_or_else(stale)?
+                        .0
+                }
             };
             Ok(ReviewInput {
                 subject: TaskVerdictSubject::Report {
@@ -466,26 +529,6 @@ pub(crate) fn record_review_assignment_tx(
         subject,
         now,
     )
-}
-
-fn review_plan_author_on(conn: &Connection, task: &str) -> Result<CommandScope> {
-    conn.query_row(
-        "SELECT a.attempt_id,a.authorized_rev,a.gen FROM tasks t
-         JOIN task_attempts a ON a.attempt_id=t.split_by_attempt_id AND a.task_id=t.id
-         WHERE t.id=?1 AND t.mode='aggregate' AND a.role='manager'",
-        [task],
-        |row| {
-            let id: String = row.get(0)?;
-            Ok(CommandScope {
-                op_id: id.clone(),
-                task: task.to_owned(),
-                rev: row.get(1)?,
-                r#gen: row.get(2)?,
-                attempt_id: id,
-            })
-        },
-    )
-    .map_err(sql_error!())
 }
 
 pub(super) fn require_assigned_review_input(

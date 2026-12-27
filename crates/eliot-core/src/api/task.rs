@@ -2235,7 +2235,8 @@ impl TaskGetRequest {
                 | "checks"
                 | "result"
                 | "sources"
-        ) || task_plan_section(&self.section).is_some()
+        ) || self.section == "report" && self.rev.is_some() && self.content_digest.is_some()
+            || task_plan_section(&self.section).is_some()
             || task_definition_source_index(&self.section).is_some() && self.rev.is_some())
             || self.rev.is_some_and(|rev| rev < 1)
             || self

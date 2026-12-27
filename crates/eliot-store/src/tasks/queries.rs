@@ -273,7 +273,7 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
         .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Stored Task data is invalid"))
 }
 
-pub(crate) fn check_dependencies(tx: &Transaction<'_>, id: &str, depends: &[String]) -> Result<()> {
+pub(crate) fn check_dependencies(tx: &Connection, id: &str, depends: &[String]) -> Result<()> {
     if depends.is_empty() {
         return Ok(());
     }
@@ -282,6 +282,8 @@ pub(crate) fn check_dependencies(tx: &Transaction<'_>, id: &str, depends: &[Stri
         "WITH RECURSIVE reachable(id) AS (
              SELECT value FROM json_each(?1)
              UNION SELECT dep.value FROM reachable r JOIN tasks t ON t.id=r.id JOIN json_each(t.depends) dep
+             UNION SELECT json_extract(member.value,'$.task_id')
+                   FROM reachable r JOIN tasks t ON t.id=r.id JOIN json_each(t.children) member
          ) SELECT EXISTS(SELECT 1 FROM reachable WHERE id=?2)",
         params![depends,id], |row| row.get(0),
     ));

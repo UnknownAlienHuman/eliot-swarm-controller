@@ -373,7 +373,8 @@ pub(super) fn review_author_route(
 ) -> Result<AcceptedRouteBinding> {
     let binding: String = conn.query_row(
         "SELECT route_binding_json FROM task_attempts WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-           AND role IN ('executor','manager')",
+           AND (role IN ('executor','manager') OR (role='analyst' AND EXISTS (
+               SELECT 1 FROM tasks WHERE id=?1 AND mode='aggregate' AND split_by_attempt_id=?3)))",
         params![author.task, author.r#gen, author.attempt_id],
         |row| row.get(0),
     ).map_err(sql_error!())?;
