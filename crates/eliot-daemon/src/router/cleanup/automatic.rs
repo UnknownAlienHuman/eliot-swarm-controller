@@ -8,6 +8,7 @@ const DIRECTORY_MEASUREMENT_REFRESH: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 pub(in crate::router) struct AutomaticCleanupState {
+    inventory_changed: Arc<tokio::sync::Notify>,
     directory_measurements: HashSet<String>,
     directory_sizes: HashMap<String, (ArtifactView, Option<u64>, Instant)>,
     owner_decision_worktrees: usize,
@@ -23,7 +24,7 @@ pub(in crate::router) struct AutomaticCleanupState {
     pub(super) cache_pressure: Option<tokio::sync::watch::Receiver<()>>,
     runtime_retention: crate::update_backup::RuntimeRetention,
     terminal_scratch_done: HashSet<(String, i64)>,
-    terminal_scratch_refusals: HashMap<(String, i64), TerminalScratchRefusal>,
+    terminal_scratch_refusals: HashMap<(String, i64), Arc<TerminalScratchRefusal>>,
 }
 
 fn same_measured_directory(left: &ArtifactView, right: &ArtifactView) -> bool {
@@ -257,14 +258,11 @@ impl Router {
     fn start_directory_measurement(&self, artifact: ArtifactView) {
         let id = artifact.id.clone();
         let router = self.clone();
-        let runtime = tokio::runtime::Handle::current();
         if std::thread::Builder::new()
             .name("cleanup-measurement".to_owned())
             .spawn(move || {
                 let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let path = runtime
-                        .block_on(router.cleanup_measurement_path(&artifact))
-                        .ok()??;
+                    let path = router.cleanup_ownership(&artifact, true, None).ok()??;
                     advisory_directory_bytes(path.path(), &artifact.identity).ok()
                 }))
                 .ok()
@@ -476,41 +474,51 @@ impl Router {
         })?
     }
 
-    pub(crate) async fn auto_cleanup_worktrees(&self, after: &mut Option<String>) {
-        let (children, automatic, runtime) = tokio::join!(
-            self.sweep_child_worktree_cleanup(),
-            self.drain_automatic_cleanup(after),
-            self.sweep_runtime_retention(),
-        );
-        for (result, event) in [
-            (children, "daemon.child_worktree_cleanup_failed"),
-            (runtime, "daemon.runtime_retention_failed"),
-        ] {
-            if let Err(error) = result {
-                crate::logging::record(&self.secret_policy_snapshot(), event, &[], Some(&error));
-            }
-        }
-        if let Err(error) = automatic {
-            if error.code == ErrorCode::Invalid {
-                *after = None;
-                self.inner.automatic_cleanup.lock_recover().active_sweep = None;
-            }
-            self.automatic_cleanup_failed(&error);
-        }
+    // Ledger-only settlements do not all publish a Bus event. The permit
+    // coalesces changes, including those committed while a page is in flight.
+    pub(crate) fn cleanup_wake(&self) -> Arc<tokio::sync::Notify> {
+        self.inner
+            .automatic_cleanup
+            .lock_recover()
+            .inventory_changed
+            .clone()
     }
 
-    async fn drain_automatic_cleanup(&self, after: &mut Option<String>) -> Result<()> {
+    pub(crate) async fn auto_cleanup_worktrees(&self) -> Result<Option<i64>> {
+        let (children, automatic) = tokio::join!(
+            self.sweep_child_worktree_cleanup(),
+            self.drain_automatic_cleanup(),
+        );
+        if let Err(error) = &automatic {
+            self.inner.automatic_cleanup.lock_recover().active_sweep = None;
+            self.automatic_cleanup_failed(error);
+        }
+        Ok(automatic?.into_iter().chain(children?).min())
+    }
+
+    async fn drain_automatic_cleanup(&self) -> Result<Option<i64>> {
+        let mut after = None;
+        let mut next_at = None;
         loop {
             self.check_cleanup_worker_shutdown()?;
-            if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-                return Ok(());
+            if !self.background_admission_open() {
+                return Err(Error::new(
+                    ErrorCode::Interrupted,
+                    "cleanup admission closed",
+                ));
             }
             let previous = after.clone();
-            let repeat = self.sweep_automatic_cleanup(after).await?;
-            if after.is_none() && !repeat {
-                return Ok(());
-            }
-            if after.is_some() && *after == previous {
+            let repeat = self
+                .sweep_automatic_cleanup(&mut after, &mut next_at)
+                .await?;
+            if after.is_none() {
+                if !repeat {
+                    return Ok(next_at);
+                }
+                // A new complete sweep supersedes all deadlines of the dry
+                // run or the page set that removed descendants.
+                next_at = None;
+            } else if after == previous {
                 return Err(Error::new(
                     ErrorCode::InventoryTimeout,
                     "cleanup cursor did not advance",
@@ -520,73 +528,119 @@ impl Router {
         }
     }
 
-    async fn sweep_terminal_workspace_scratch(&self) -> Result<()> {
+    /// Windows change handles and path stamps are independent of SQLite.
+    /// Inspect them outside the cleanup lock; only changed keys get a retry.
+    pub(crate) fn terminal_scratch_changes(&self) -> Vec<(String, i64)> {
+        let refusals = self
+            .inner
+            .automatic_cleanup
+            .lock_recover()
+            .terminal_scratch_refusals
+            .clone();
+        refusals
+            .into_iter()
+            .filter_map(|(key, refusal)| refusal.observation.changed().then_some(key))
+            .collect()
+    }
+
+    pub(crate) async fn retry_terminal_scratch(&self, changed: &[(String, i64)]) -> Result<()> {
+        for keys in changed.chunks(MAX_CLEANUP_ITEMS) {
+            self.check_cleanup_worker_shutdown()?;
+            let ready = self
+                .inner
+                .store
+                .read(|store| self.scratch_workspaces(store, keys))?;
+            self.reclaim_scratch_page(ready).await;
+        }
+        Ok(())
+    }
+
+    /// Discover on startup, a custody change or a lost wake, never on the
+    /// presence of a cached refusal. Only discovery can retire unseen keys.
+    pub(crate) async fn auto_reclaim_terminal_scratch(&self) -> Result<()> {
         let mut after = None;
         let mut seen = HashSet::new();
-        let mut pending = futures_util::stream::FuturesUnordered::new();
-        let mut more = true;
-        while more || !pending.is_empty() {
-            tokio::select! {
-                result = pending.next(), if !pending.is_empty() => {
-                    if let Some(result) = result {
-                        result?;
-                    }
-                }
-                () = tokio::task::yield_now(), if more => {
-                    self.check_cleanup_worker_shutdown()?;
-                    let keys = self.inner.store.read(|store| store.terminal_scratch_page(after.as_deref(), MAX_CLEANUP_ITEMS))?;
-                    more = keys.len() == MAX_CLEANUP_ITEMS;
-                    after = keys.last().map(|(agent, _)| agent.clone());
+        loop {
+            self.check_cleanup_worker_shutdown()?;
+            let (ready, more) = self.inner.store.read(|store| {
+                let mut keys = store.terminal_scratch_page(after.as_deref(), MAX_CLEANUP_ITEMS)?;
+                let more = keys.len() == MAX_CLEANUP_ITEMS;
+                after = keys.last().map(|(agent, _)| agent.clone());
+                seen.extend(keys.iter().cloned());
+                {
                     let state = self.inner.automatic_cleanup.lock_recover();
-                    for key in keys {
-                        if !state.terminal_scratch_done.contains(&key) {
-                            pending.push(self.reclaim_workspace_scratch(key.clone()));
-                        }
-                        seen.insert(key);
-                    }
+                    keys.retain(|key| !state.terminal_scratch_done.contains(key));
                 }
+                Ok((self.scratch_workspaces(store, &keys)?, more))
+            })?;
+            self.reclaim_scratch_page(ready).await;
+            if !more {
+                break;
             }
+            tokio::task::yield_now().await;
         }
         let mut state = self.inner.automatic_cleanup.lock_recover();
         state.terminal_scratch_done.retain(|key| seen.contains(key));
         state
             .terminal_scratch_refusals
-            .retain(|key, refusal| seen.contains(key) && std::mem::take(&mut refusal.seen));
+            .retain(|key, _| seen.contains(key));
         Ok(())
     }
 
-    async fn reclaim_workspace_scratch(&self, key: (String, i64)) -> Result<()> {
-        let agent = key.0.clone();
-        let Some(workspace) = self
-            .read_snapshot(move |store| store.get_workspace(&agent))
-            .await?
-            .filter(|workspace| {
-                workspace.target_generation == key.1 && workspace.phase == WorkspacePhase::Ready
-            })
-        else {
-            return Ok(());
-        };
+    fn scratch_workspaces(
+        &self,
+        store: &eliot_store::Store,
+        keys: &[(String, i64)],
+    ) -> Result<Vec<eliot_core::WorkspacePreparation>> {
+        let mut ready = Vec::new();
+        for key in keys {
+            if let Some(workspace) = store.get_workspace(&key.0)?
+                && workspace.target_generation == key.1
+                && workspace.phase == WorkspacePhase::Ready
+                && !store.has_open_git_sources_within(&workspace.worktree_path)?
+                && store.worktree_scratch_binding(&workspace)?.is_some()
+            {
+                ready.push(workspace);
+            } else {
+                self.inner
+                    .automatic_cleanup
+                    .lock_recover()
+                    .terminal_scratch_refusals
+                    .remove(key);
+            }
+        }
+        Ok(ready)
+    }
+
+    // No SQLite reader survives the Git or deletion work. Custody is
+    // rechecked by the workspace manager when it reserves the effect.
+    async fn reclaim_scratch_page(&self, ready: Vec<eliot_core::WorkspacePreparation>) {
+        futures_util::future::join_all(
+            ready
+                .into_iter()
+                .map(|workspace| self.reclaim_workspace_scratch(workspace)),
+        )
+        .await;
+    }
+
+    async fn reclaim_workspace_scratch(&self, workspace: eliot_core::WorkspacePreparation) {
+        let key = (workspace.agent.clone(), workspace.target_generation);
         let previous = self
             .inner
             .automatic_cleanup
             .lock_recover()
             .terminal_scratch_refusals
-            .remove(&key);
-        if previous
-            .as_ref()
-            .and_then(|refusal| refusal.observation.as_ref())
-            .is_some_and(|observation| !observation.changed(&workspace))
-            && let Some(mut refusal) = previous
-        {
-            refusal.seen = true;
-            self.inner
-                .automatic_cleanup
-                .lock_recover()
-                .terminal_scratch_refusals
-                .insert(key, refusal);
-            return Ok(());
+            .get(&key)
+            .cloned();
+        if previous.as_ref().is_some_and(|r| {
+            r.diagnostic
+                .as_ref()
+                .is_some_and(|(code, _)| *code != ErrorCode::Unavailable)
+                && r.observation.workspace_update == workspace.updated_at
+                && !r.observation.changed()
+        }) {
+            return;
         }
-        let previous_diagnostic = previous.map(|refusal| refusal.diagnostic);
         let observation = TerminalScratchObservation::observe(&self.inner.data_root, &workspace);
         match self
             .inner
@@ -596,33 +650,44 @@ impl Router {
         {
             Ok(Some(_)) => {
                 let mut state = self.inner.automatic_cleanup.lock_recover();
+                state.terminal_scratch_refusals.remove(&key);
                 state.terminal_scratch_done.insert(key);
             }
-            Ok(None) => {}
-            Err(error) => {
-                // The frozen source can recover without a checkout change.
-                // Retry on the next sweep unless the checkout itself is missing.
-                let transient = error.code == ErrorCode::Unavailable
-                    && observation.root_stamp != Err(std::io::ErrorKind::NotFound);
-                let diagnostic = (
-                    error.code.clone(),
-                    Sha256::digest(error.message.as_bytes()).into(),
-                );
-                let repeated = previous_diagnostic.as_ref() == Some(&diagnostic);
+            Ok(None) => {
+                // A competing reservation is not a permanent refusal. Recheck
+                // on a custody wake or checkout change, not every idle tick.
                 self.inner
                     .automatic_cleanup
                     .lock_recover()
                     .terminal_scratch_refusals
                     .insert(
                         key,
-                        TerminalScratchRefusal {
-                            seen: true,
-                            observation: (!transient).then_some(observation),
-                            diagnostic,
-                        },
+                        Arc::new(TerminalScratchRefusal {
+                            observation,
+                            diagnostic: None,
+                        }),
+                    );
+            }
+            Err(error) => {
+                let diagnostic = (
+                    error.code.clone(),
+                    Sha256::digest(error.message.as_bytes()).into(),
+                );
+                let repeated =
+                    previous.as_ref().and_then(|r| r.diagnostic.as_ref()) == Some(&diagnostic);
+                self.inner
+                    .automatic_cleanup
+                    .lock_recover()
+                    .terminal_scratch_refusals
+                    .insert(
+                        key,
+                        Arc::new(TerminalScratchRefusal {
+                            observation,
+                            diagnostic: Some(diagnostic),
+                        }),
                     );
                 if repeated {
-                    return Ok(());
+                    return;
                 }
                 crate::logging::record(
                     &self.secret_policy_snapshot(),
@@ -632,21 +697,9 @@ impl Router {
                 );
             }
         }
-        Ok(())
     }
 
-    pub(crate) async fn auto_reclaim_terminal_scratch(&self) {
-        if let Err(error) = self.sweep_terminal_workspace_scratch().await {
-            crate::logging::record(
-                &self.secret_policy_snapshot(),
-                "daemon.terminal_workspace_scratch_cleanup_failed",
-                &[],
-                Some(&error),
-            );
-        }
-    }
-
-    async fn sweep_runtime_retention(&self) -> Result<()> {
+    pub(crate) async fn sweep_runtime_retention(&self) -> Result<()> {
         let config = crate::config::load_automation_config(&self.inner.data_root)?;
         if config.auto_cleanup_policy() != AutomaticCleanupPolicy::Enabled {
             return Ok(());
@@ -681,7 +734,11 @@ impl Router {
         result
     }
 
-    async fn sweep_automatic_cleanup(&self, after: &mut Option<String>) -> Result<bool> {
+    async fn sweep_automatic_cleanup(
+        &self,
+        after: &mut Option<String>,
+        next_at: &mut Option<i64>,
+    ) -> Result<bool> {
         let config = crate::config::load_automation_config(&self.inner.data_root)?;
         let policy = config.auto_cleanup_policy();
         if policy == AutomaticCleanupPolicy::Disabled {
@@ -699,31 +756,21 @@ impl Router {
                 .first_sweep_complete;
         let retention_ms = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
         let params = json!({"scope": "all", "continuation": after.clone()});
+        let mut automatic = paths::AutomaticPlan {
+            retention_ms,
+            next_at: *next_at,
+        };
         let mut plan = self
-            .auto_cleanup_plan(&params, retention_ms, !plan_only)
+            .auto_cleanup_plan(&params, &mut automatic, !plan_only)
             .await?;
+        *next_at = automatic.next_at;
         let applied = if plan_only {
             None
         } else {
             let applied = self.apply_automatic_cleanup_plan(&plan).await?;
             // Only after the page's live reservations have drained. A previous
             // interrupted apply may have removed a directory before settlement.
-            futures_util::future::join_all(
-                plan.items
-                    .iter_mut()
-                    .filter(|item| {
-                        item.artifact.state == "unknown"
-                            && eliot_store::Store::generation_directory(&item.artifact)
-                    })
-                    .map(|item| async move {
-                        match self.reconcile_missing_directory(&item.artifact).await {
-                            Ok(Some(removed)) => item.artifact = removed,
-                            Ok(None) => {}
-                            Err(error) => item.reason = error.code.as_str().to_owned(),
-                        }
-                    }),
-            )
-            .await;
+            self.reconcile_missing_directories(&mut plan.items).await?;
             applied
         };
         let (page, removed_now) = self
@@ -818,10 +865,7 @@ impl Router {
         Ok(Some(response))
     }
 
-    pub(super) async fn automatic_cleanup_effect_gate(
-        &self,
-        item: &CleanupCandidate,
-    ) -> Result<()> {
+    pub(super) fn automatic_cleanup_effect_gate(&self, item: &CleanupCandidate) -> Result<()> {
         let artifact = &item.artifact;
         let early_reclaim = artifact.kind == ArtifactKind::Worktree && item.reason == EARLY_RECLAIM;
         let config = crate::config::load_automation_config(&self.inner.data_root)?;
@@ -843,9 +887,14 @@ impl Router {
             ));
         }
         let age = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
+        let mut check = paths::AutomaticPlan {
+            retention_ms: age,
+            next_at: None,
+        };
         if let Some(reason) = self
-            .automatic_cleanup_keep_reason(artifact, age, now_ms(), true)
-            .await?
+            .inner
+            .store
+            .read(|store| self.automatic_cleanup_keep_reason(store, artifact, &mut check, true))?
             && !(early_reclaim && reason == ErrorCode::RetentionAge)
         {
             return Err(Error::new(reason, "automatic cleanup eligibility changed"));
@@ -855,10 +904,8 @@ impl Router {
 }
 
 struct TerminalScratchRefusal {
-    seen: bool,
-    // Retryable failures retain only their diagnostic for log deduplication.
-    observation: Option<TerminalScratchObservation>,
-    diagnostic: (ErrorCode, [u8; 32]),
+    observation: TerminalScratchObservation,
+    diagnostic: Option<(ErrorCode, [u8; 32])>,
 }
 
 #[cfg(windows)]
@@ -868,6 +915,8 @@ type ScratchStamp = std::result::Result<(std::time::SystemTime, u64), std::io::E
 
 struct TerminalScratchObservation {
     workspace_update: i64,
+    root: PathBuf,
+    missing_source: Option<PathBuf>,
     root_stamp: ScratchStamp,
     dot_git_stamp: ScratchStamp,
     #[cfg(windows)]
@@ -876,45 +925,61 @@ struct TerminalScratchObservation {
     git_admin: Option<crate::platform::windows::DirectoryChange>,
 }
 
-#[cfg(windows)]
 impl TerminalScratchObservation {
-    fn observe(data_root: &Path, workspace: &eliot_core::WorkspacePreparation) -> Self {
+    fn observe(_data_root: &Path, workspace: &eliot_core::WorkspacePreparation) -> Self {
+        #[cfg(windows)]
         use crate::platform::windows::DirectoryChange;
 
         let root = Path::new(&workspace.worktree_path);
-        let worktree = crate::workspaces::require_managed_cleanup_path(data_root, root)
+        #[cfg(windows)]
+        let worktree = crate::workspaces::require_managed_cleanup_path(_data_root, root)
             .ok()
             .and_then(|()| DirectoryChange::watch(root));
+        #[cfg(windows)]
         let git_admin = worktree.as_ref().and_then(|_| {
             let common = Path::new(&workspace.repo_common_dir);
             let admin = crate::workspace_git::linked_watch_admin(root, common)?;
             DirectoryChange::watch(&admin)
         });
+        let missing_source = [&workspace.repo_path, &workspace.repo_common_dir]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| Self::stamp(path) == Err(std::io::ErrorKind::NotFound))
+            .map(Path::to_owned);
         Self {
             workspace_update: workspace.updated_at,
+            root: root.to_owned(),
+            missing_source,
             root_stamp: Self::stamp(root),
             dot_git_stamp: Self::stamp(&root.join(".git")),
+            #[cfg(windows)]
             worktree,
+            #[cfg(windows)]
             git_admin,
         }
     }
 
-    fn changed(&self, workspace: &eliot_core::WorkspacePreparation) -> bool {
-        use crate::platform::windows::DirectoryChange;
-
-        let root = Path::new(&workspace.worktree_path);
-        self.workspace_update != workspace.updated_at
-            || self.worktree.as_ref().is_some_and(DirectoryChange::changed)
+    fn changed(&self) -> bool {
+        #[cfg(windows)]
+        if self
+            .worktree
+            .iter()
+            .chain(&self.git_admin)
+            .any(crate::platform::windows::DirectoryChange::changed)
+        {
+            return true;
+        }
+        self.root_stamp != Self::stamp(&self.root)
+            || self.dot_git_stamp != Self::stamp(&self.root.join(".git"))
             || self
-                .git_admin
+                .missing_source
                 .as_ref()
-                .is_some_and(DirectoryChange::changed)
-            || self.root_stamp != Self::stamp(root)
-            || self.dot_git_stamp != Self::stamp(&root.join(".git"))
+                .is_some_and(|path| Self::stamp(path) != Err(std::io::ErrorKind::NotFound))
     }
 
     // Windows subtree notifications omit the watched directory's own metadata.
     // The stamps also detect an absent or unavailable root being restored.
+    #[cfg(windows)]
     fn stamp(path: &Path) -> ScratchStamp {
         use std::os::windows::fs::MetadataExt;
 
@@ -925,26 +990,8 @@ impl TerminalScratchObservation {
             metadata.file_attributes(),
         ))
     }
-}
 
-#[cfg(not(windows))]
-impl TerminalScratchObservation {
-    fn observe(_data_root: &Path, workspace: &eliot_core::WorkspacePreparation) -> Self {
-        let root = Path::new(&workspace.worktree_path);
-        Self {
-            workspace_update: workspace.updated_at,
-            root_stamp: Self::stamp(root),
-            dot_git_stamp: Self::stamp(&root.join(".git")),
-        }
-    }
-
-    fn changed(&self, workspace: &eliot_core::WorkspacePreparation) -> bool {
-        let root = Path::new(&workspace.worktree_path);
-        self.workspace_update != workspace.updated_at
-            || self.root_stamp != Self::stamp(root)
-            || self.dot_git_stamp != Self::stamp(&root.join(".git"))
-    }
-
+    #[cfg(not(windows))]
     fn stamp(path: &Path) -> ScratchStamp {
         let metadata = std::fs::symlink_metadata(path).map_err(|error| error.kind())?;
         Ok((

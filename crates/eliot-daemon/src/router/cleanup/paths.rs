@@ -80,8 +80,23 @@ pub(super) fn require_cleanup_outside_native_home(canonical: &Path) -> Result<()
     Ok(())
 }
 
+pub(super) struct DirectoryProbe {
+    path: CleanupPath,
+    workspace: Option<(String, bool)>,
+}
+
+pub(super) struct AutomaticPlan {
+    pub(super) retention_ms: i64,
+    pub(super) next_at: Option<i64>,
+}
+
 impl Router {
-    pub(super) async fn checked_artifact_path(&self, agent: &Agent, path: &str) -> Result<PathBuf> {
+    pub(super) fn artifact_path(
+        &self,
+        store: &eliot_store::Store,
+        agent: &Agent,
+        path: &str,
+    ) -> Result<PathBuf> {
         let path = Path::new(path);
         validate_cleanup_path(path)?;
         directory_identity(path)?;
@@ -89,10 +104,8 @@ impl Router {
             .map_err(|_| Error::new(ErrorCode::NotAllowed, "artifact directory unavailable"))?;
         let daemon_root = std::fs::canonicalize(&self.inner.data_root)
             .map_err(|_| Error::new(ErrorCode::Unavailable, "daemon root unavailable"))?;
-        let owned = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.agent_artifact_root(&agent.id, agent.generation))?
+        let owned = store
+            .agent_artifact_root(&agent.id, agent.generation)?
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::NotAllowed,
@@ -120,9 +133,8 @@ impl Router {
             let identity = directory_identity(&canonical)?;
             if let Some(workspace) = agent.workspace.as_deref() {
                 if directory_identity(Path::new(workspace)).ok().as_ref() == Some(&identity) {
-                    self.inner
-                        .store
-                        .read(|snapshot| snapshot.known_artifact_path(workspace))?
+                    store
+                        .known_artifact_path(workspace)?
                         .is_some_and(|artifact| {
                             artifact.agent == agent.id
                                 && artifact.generation == agent.generation
@@ -166,8 +178,9 @@ impl Router {
             .map_err(|_| Error::new(ErrorCode::NotAllowed, "managed worktree unavailable"))
     }
 
-    pub(super) async fn checked_cleanup_artifact_path(
+    pub(super) fn checked_cleanup_artifact_path(
         &self,
+        store: &eliot_store::Store,
         agent: &Agent,
         artifact: &ArtifactView,
         allow_fenced_root: bool,
@@ -177,15 +190,13 @@ impl Router {
                 && (is_stand_artifact(artifact)
                     || matches!(artifact.kind, ArtifactKind::Build | ArtifactKind::Temp)))
         {
-            return self.checked_owned_cleanup_child(artifact).await;
+            return self.checked_owned_cleanup_child(store, artifact);
         }
         if artifact.kind == ArtifactKind::Other
             && artifact.state == "ownership_root"
             && artifact.purpose == SWARM_ARTIFACT_ROOT_PURPOSE
         {
-            return self
-                .checked_owned_artifact_root(agent, artifact, allow_fenced_root)
-                .await;
+            return self.checked_owned_artifact_root(store, agent, artifact, allow_fenced_root);
         }
         if artifact.kind == ArtifactKind::Other && artifact.purpose == SWARM_PLUGIN_INSTANCE_PURPOSE
         {
@@ -195,11 +206,12 @@ impl Router {
             // require_cleanup_ownership pins and checks this exact path.
             return Ok(PathBuf::from(&artifact.path));
         }
-        self.checked_artifact_path(agent, &artifact.path).await
+        self.artifact_path(store, agent, &artifact.path)
     }
 
-    async fn checked_owned_artifact_root(
+    fn checked_owned_artifact_root(
         &self,
+        store: &eliot_store::Store,
         agent: &Agent,
         artifact: &ArtifactView,
         allow_fenced_unknown: bool,
@@ -215,7 +227,6 @@ impl Router {
                 "owned artifact root binding changed",
             ));
         }
-        let store = self.inner.store.readers().snapshot()?;
         let current = store.known_artifact_path(&artifact.path)?.ok_or_else(|| {
             Error::new(ErrorCode::NotAllowed, "Agent artifact root is not retained")
         })?;
@@ -255,7 +266,6 @@ impl Router {
                 "unknown artifact root is not eligible for cleanup",
             ));
         }
-        drop(store);
         let source = Path::new(&artifact.path);
         validate_cleanup_path(source)?;
         directory_identity(source)?;
@@ -333,8 +343,9 @@ impl Router {
         Ok(path)
     }
 
-    async fn automatic_cleanup_path_is_managed(
+    fn automatic_cleanup_path_is_managed(
         &self,
+        store: &eliot_store::Store,
         agent: &Agent,
         artifact: &ArtifactView,
         allow_fenced_root: bool,
@@ -344,8 +355,7 @@ impl Router {
                 && matches!(artifact.kind, ArtifactKind::Build | ArtifactKind::Temp))
         {
             return self
-                .checked_owned_cleanup_child(artifact)
-                .await
+                .checked_owned_cleanup_child(store, artifact)
                 .map(|_| true);
         }
         match artifact.kind {
@@ -364,8 +374,7 @@ impl Router {
                     && artifact.purpose == SWARM_ARTIFACT_ROOT_PURPOSE
                 {
                     return self
-                        .checked_owned_artifact_root(agent, artifact, allow_fenced_root)
-                        .await
+                        .checked_owned_artifact_root(store, agent, artifact, allow_fenced_root)
                         .map(|_| true);
                 }
                 if artifact.purpose == SWARM_PLUGIN_INSTANCE_PURPOSE {
@@ -377,10 +386,7 @@ impl Router {
                     return Ok(false);
                 }
                 let selected_root = self.selected_agent_artifact_root(artifact)?;
-                let owned = self
-                    .inner
-                    .store
-                    .read(|snapshot| snapshot.agent_artifact_root(&agent.id, agent.generation))?;
+                let owned = store.agent_artifact_root(&agent.id, agent.generation)?;
                 let Some(owned) = owned else {
                     return Ok(false);
                 };
@@ -393,7 +399,7 @@ impl Router {
                 {
                     return Ok(false);
                 }
-                let path = self.checked_artifact_path(agent, &artifact.path).await?;
+                let path = self.artifact_path(store, agent, &artifact.path)?;
                 Ok(path != selected_root && path.starts_with(&selected_root))
             }
             ArtifactKind::Branch
@@ -405,11 +411,11 @@ impl Router {
         }
     }
 
-    pub(super) async fn automatic_cleanup_keep_reason(
+    pub(super) fn automatic_cleanup_keep_reason(
         &self,
+        store: &eliot_store::Store,
         artifact: &ArtifactView,
-        retention_ms: i64,
-        now: i64,
+        plan: &mut AutomaticPlan,
         allow_fenced_root: bool,
     ) -> Result<Option<ErrorCode>> {
         if matches!(
@@ -423,52 +429,54 @@ impl Router {
             return Ok(Some(ErrorCode::OwnerReviewRequired));
         }
         let cargo_cache = is_cargo_target_artifact(artifact);
-        let candidate = artifact.clone();
-        let eligibility = self
-            .read_snapshot(move |store| {
-                let artifact = &candidate;
-                let Some(agent) = store.get_agent(&artifact.agent)? else {
-                    return Ok(Err(ErrorCode::AgentMissing));
-                };
-                if let Some(ended_at) = store.cleanup_retired_generation_at(&agent, artifact)? {
-                    return Ok(Ok((agent, (!cargo_cache).then_some(ended_at))));
-                }
+        let Some(agent) = store.get_agent(&artifact.agent)? else {
+            return Ok(Some(ErrorCode::AgentMissing));
+        };
+        let ended_at =
+            if let Some(ended_at) = store.cleanup_retired_generation_at(&agent, artifact)? {
+                (!cargo_cache).then_some(ended_at)
+            } else {
                 if agent.generation != artifact.generation && !artifact.is_owned_cleanup_child() {
-                    return Ok(Err(ErrorCode::StaleGeneration));
+                    return Ok(Some(ErrorCode::StaleGeneration));
                 }
                 if !(agent.state.is_terminal()
                     || (cargo_cache && agent.archived && agent.state == AgentState::Idle))
                 {
-                    return Ok(Err(ErrorCode::AgentNotTerminal));
+                    return Ok(Some(ErrorCode::AgentNotTerminal));
                 }
                 if artifact.kind == ArtifactKind::Worktree && agent.parent.is_some() {
-                    return Ok(Err(ErrorCode::ChildCompletionOnly));
+                    return Ok(Some(ErrorCode::ChildCompletionOnly));
                 }
-                let ended_at = if cargo_cache {
+                if cargo_cache {
                     None
                 } else {
                     Some(store.terminal_agent_end_time(&agent)?)
-                };
-                Ok(Ok((agent, ended_at)))
-            })
-            .await?;
-        let (agent, ended_at) = match eligibility {
-            Ok(facts) => facts,
-            Err(reason) => return Ok(Some(reason)),
+                }
+            };
+        // Age is strict; explicit expiry is inclusive. A worktree can still
+        // prove an early merge at expiry, before its ordinary age deadline.
+        let now = now_ms();
+        let age = ended_at.map(|end| {
+            end.max(artifact.created_at)
+                .saturating_add(plan.retention_ms)
+        });
+        let too_young = age.is_some_and(|at| now <= at);
+        let expiry = artifact.expires_at.filter(|&at| now < at);
+        let due = match (expiry, age) {
+            (Some(at), _) if artifact.kind == ArtifactKind::Worktree => Some(at),
+            (expiry, Some(at)) if too_young => at.checked_add(1).max(expiry),
+            _ => expiry,
         };
-        // An explicit expiry only extends retention; it never shortens it.
-        if let Some(expires_at) = artifact.expires_at
-            && now < expires_at
-        {
+        if let Some(at) = due {
+            plan.next_at = Some(plan.next_at.map_or(at, |next| next.min(at)));
+        }
+        if expiry.is_some() {
             return Ok(Some(if is_stand_artifact(artifact) {
                 ErrorCode::StandNotExpired
             } else {
                 ErrorCode::NotExpired
             }));
         }
-        let cutoff = now.saturating_sub(retention_ms);
-        let too_young =
-            ended_at.is_some_and(|ended_at| artifact.created_at >= cutoff || ended_at >= cutoff);
         if too_young && artifact.kind != ArtifactKind::Worktree {
             return Ok(Some(ErrorCode::RetentionAge));
         }
@@ -478,11 +486,7 @@ impl Router {
             {
                 return Ok(Some(ErrorCode::OwnershipRootUnverified));
             }
-            let root = artifact.clone();
-            if self
-                .read_snapshot(move |store| store.cleanup_root_has_descendants(&root))
-                .await?
-            {
+            if allow_fenced_root && store.cleanup_root_has_descendants(artifact)? {
                 return Ok(Some(ErrorCode::ArtifactRootHasDescendants));
             }
         }
@@ -499,10 +503,7 @@ impl Router {
         {
             return Ok(None);
         }
-        match self
-            .automatic_cleanup_path_is_managed(&agent, artifact, allow_fenced_root)
-            .await
-        {
+        match self.automatic_cleanup_path_is_managed(store, &agent, artifact, allow_fenced_root) {
             Ok(true) => Ok(too_young.then_some(ErrorCode::RetentionAge)),
             Ok(false) => Ok(Some(ErrorCode::OutsideManagedRoot)),
             Err(error) => Ok(Some(error.code)),
@@ -568,7 +569,7 @@ impl Router {
         artifact: &ArtifactView,
         scan_budget: Option<Duration>,
     ) -> Result<(u64, bool)> {
-        let owned_path = self.require_cleanup_ownership(artifact).await?;
+        let owned_path = self.require_cleanup_ownership(artifact)?;
         if artifact.kind == ArtifactKind::NativeSession {
             // The archive itself runs at apply through the harness native
             // API; the plan verdict already gated harness and quiescence.
@@ -582,8 +583,22 @@ impl Router {
             let tip = self.cleanup_branch_tip(artifact, git).await?;
             return Ok((0, tip.is_none()));
         }
+        let probe = self
+            .inner
+            .store
+            .read(|store| self.directory_probe(store, artifact, owned_path))?;
+        self.finish_directory_probe(artifact, probe, scan_budget, false)
+            .await
+    }
+
+    pub(super) fn directory_probe(
+        &self,
+        store: &eliot_store::Store,
+        artifact: &ArtifactView,
+        owned_path: Option<CleanupPath>,
+    ) -> Result<Option<DirectoryProbe>> {
         if self.cleanup_directory_absent(artifact)? {
-            return Ok((0, true));
+            return Ok(None);
         }
         if let Some(expires_at) = artifact.expires_at
             && now_ms() < expires_at
@@ -600,21 +615,34 @@ impl Router {
         if artifact.kind == ArtifactKind::DataDir {
             Self::cleanup_check_daemon_lock(Path::new(&artifact.path))?;
         }
-        let agent = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.get_agent(&artifact.agent))?
+        let agent = store
+            .get_agent(&artifact.agent)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
-        let path = self
-            .checked_cleanup_artifact_path(&agent, artifact, false)
-            .await?;
-        let owned_path = require_same_cleanup_path(owned_path, &path)?;
-        self.cleanup_check_git(
+        let path = self.checked_cleanup_artifact_path(store, &agent, artifact, false)?;
+        let path = require_same_cleanup_path(owned_path, &path)?;
+        let workspace = Self::cleanup_git_workspace(
+            store,
             &agent,
-            &path,
             ownership::is_retired_opencode_store(artifact) || artifact.is_owned_cleanup_child(),
-        )
-        .await?;
+        )?;
+        Ok(Some(DirectoryProbe { path, workspace }))
+    }
+
+    pub(super) async fn finish_directory_probe(
+        &self,
+        artifact: &ArtifactView,
+        probe: Option<DirectoryProbe>,
+        scan_budget: Option<Duration>,
+        automatic: bool,
+    ) -> Result<(u64, bool)> {
+        let Some(DirectoryProbe {
+            path: owned_path,
+            workspace,
+        }) = probe
+        else {
+            return Ok((0, true));
+        };
+        Self::check_cleanup_git_paths(owned_path.path(), workspace).await?;
         if is_stand_artifact(artifact) {
             if !cfg!(windows) {
                 return Err(Error::new(
@@ -674,10 +702,11 @@ impl Router {
                     "owned artifact contains a private daemon.lock marker",
                 ));
             }
-            if self
-                .inner
-                .store
-                .read(|snapshot| snapshot.cleanup_root_has_descendants(artifact))?
+            if !automatic
+                && self
+                    .inner
+                    .store
+                    .read(|snapshot| snapshot.cleanup_root_has_descendants(artifact))?
             {
                 return Err(Error::new(
                     ErrorCode::ArtifactRootHasDescendants,
@@ -688,7 +717,7 @@ impl Router {
         }
         #[cfg(not(windows))]
         {
-            let _ = (owned_path, scan_budget);
+            let _ = (owned_path, scan_budget, automatic);
             Err(Error::new(
                 ErrorCode::Unsupported,
                 "handle deletion is unavailable on this platform",

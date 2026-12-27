@@ -304,40 +304,46 @@ impl Router {
         issues: &mut Vec<CleanupInventoryIssue>,
     ) -> Result<bool> {
         let after = page.owned_backfill_after.unwrap_or(0);
-        let roots = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.cleanup_owned_roots_page(after))?;
+        let (last, roots) = self.inner.store.read(|store| {
+            let rows = store.cleanup_owned_roots_page(after)?;
+            let last = rows.last().map(|(seq, _)| *seq);
+            let mut roots = Vec::new();
+            for (_, root) in rows {
+                if project.is_none_or(|project| root.project == project)
+                    && (principal == "owner" || store.cleanup_authorized(principal, &root)?)
+                {
+                    let path = self.verify_discovery_root(store, &root);
+                    roots.push((root, path));
+                }
+            }
+            Ok((last, roots))
+        })?;
         // The old in-memory walk token may be stale after restart. Start at
         // the same durable root key and revalidate each directory identity.
         page.owned_root_scan = None;
-        let Some((last, _)) = roots.last() else {
-            page.owned_backfill_after = Some(0);
-            return Ok(false);
-        };
-        let scans = roots.iter().map(|(_, root)| async move {
-            if project.is_some_and(|project| root.project != project)
-                || (principal != "owner"
-                    && !self
-                        .inner
-                        .store
-                        .read(|snapshot| snapshot.cleanup_authorized(principal, root))?)
-            {
-                return Ok::<_, Error>(None);
-            }
+        for (root, mut path) in roots {
             let mut walk = None;
             let mut restarted = false;
             loop {
                 self.check_cleanup_worker_shutdown()?;
-                match self.discover_owned_cleanup_children(root, walk).await {
+                let result = match path {
+                    Ok(path) => {
+                        self.discover_owned_cleanup_children(&root, path, walk)
+                            .await
+                    }
+                    Err(_) if walk.is_some() => Err(stale_scan()),
+                    Err(error) => Err(error),
+                };
+                match result {
                     Ok(None) => {
-                        return Ok(restarted.then(|| {
-                            self.owned_scan_issue(
-                                root,
+                        if restarted {
+                            issues.push(self.owned_scan_issue(
+                                &root,
                                 "owned_root_scan_restarted",
                                 "The root changed during discovery and was rescanned",
-                            )
-                        }));
+                            ));
+                        }
+                        break;
                     }
                     Ok(Some(next)) => walk = Some(next),
                     Err(error) if !restarted && error.code == ErrorCode::OwnedRootScanStale => {
@@ -345,24 +351,23 @@ impl Router {
                         walk = None;
                     }
                     Err(error) => {
-                        return Ok(Some(self.owned_scan_issue(
-                            root,
+                        issues.push(self.owned_scan_issue(
+                            &root,
                             "owned_root_scan_failed",
                             &error.message,
-                        )));
+                        ));
+                        break;
                     }
                 }
                 tokio::task::yield_now().await;
+                path = self
+                    .inner
+                    .store
+                    .read(|store| self.verify_discovery_root(store, &root));
             }
-        });
-        issues.extend(
-            futures_util::future::try_join_all(scans)
-                .await?
-                .into_iter()
-                .flatten(),
-        );
-        page.owned_backfill_after = Some(*last);
-        Ok(true)
+        }
+        page.owned_backfill_after = Some(last.unwrap_or(0));
+        Ok(last.is_some())
     }
 
     fn owned_scan_issue(
@@ -384,12 +389,9 @@ impl Router {
     async fn discover_owned_cleanup_children(
         &self,
         root: &ArtifactView,
+        path: PathBuf,
         walk: Option<OwnedRootWalk>,
     ) -> Result<Option<OwnedRootWalk>> {
-        let path = self
-            .verify_discovery_root(root)
-            .await
-            .map_err(|error| if walk.is_some() { stale_scan() } else { error })?;
         let daemon_root = self.inner.data_root.clone();
         let root = root.clone();
         let (candidates, remaining) = tokio::task::spawn_blocking(move || {
@@ -423,9 +425,21 @@ impl Router {
                 continue;
             }
             match store.known_artifact_path(&artifact.path)? {
-                None => store.record_known_artifact(artifact)?,
-                Some(existing) if artifact.kind == ArtifactKind::Build => {
+                None => {
+                    store.record_known_artifact(artifact)?;
+                    self.cleanup_wake().notify_one();
+                }
+                Some(existing)
+                    if artifact.kind == ArtifactKind::Build
+                        && existing.purpose != artifact.purpose =>
+                {
                     store.recognize_registered_cargo_target(&existing, &artifact)?;
+                    if store
+                        .known_artifact_path(&artifact.path)?
+                        .is_some_and(|row| row.purpose == artifact.purpose)
+                    {
+                        self.cleanup_wake().notify_one();
+                    }
                 }
                 Some(_) => {}
             }
@@ -433,8 +447,12 @@ impl Router {
         remaining
     }
 
-    async fn verify_discovery_root(&self, root: &ArtifactView) -> Result<PathBuf> {
-        self.require_cleanup_ownership(root).await?;
+    fn verify_discovery_root(
+        &self,
+        store: &eliot_store::Store,
+        root: &ArtifactView,
+    ) -> Result<PathBuf> {
+        self.cleanup_ownership(root, false, Some(store))?;
         let path = Path::new(&root.path);
         validate_cleanup_path(path)?;
         let directory = Directory::open(path)?;
@@ -461,21 +479,20 @@ impl Router {
         Ok(canonical)
     }
 
-    pub(super) async fn checked_owned_cleanup_child(
+    pub(super) fn checked_owned_cleanup_child(
         &self,
+        store: &eliot_store::Store,
         artifact: &ArtifactView,
     ) -> Result<PathBuf> {
-        let root = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.agent_artifact_root(&artifact.agent, artifact.generation))?
+        let root = store
+            .agent_artifact_root(&artifact.agent, artifact.generation)?
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::NotAllowed,
                     "cleanup child has no exact owned root",
                 )
             })?;
-        let root = self.verify_discovery_root(&root).await?;
+        let root = self.verify_discovery_root(store, &root)?;
         let source = Path::new(&artifact.path);
         validate_cleanup_path(source)?;
         // Hold the original path against renames while normalizing it.

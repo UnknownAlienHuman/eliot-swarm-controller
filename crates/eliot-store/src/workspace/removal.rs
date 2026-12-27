@@ -349,6 +349,17 @@ pub(crate) fn require_workspace_removable(
     now: i64,
     fresh_refusal: bool,
 ) -> Result<()> {
+    check_workspace_removal(connection, agent, workspace, now, fresh_refusal, &mut None)
+}
+
+fn check_workspace_removal(
+    connection: &Connection,
+    agent: &Agent,
+    workspace: &WorkspacePreparation,
+    now: i64,
+    fresh_refusal: bool,
+    next_check: &mut Option<i64>,
+) -> Result<()> {
     cleanup::require_workspace_unreserved(
         connection,
         &workspace.worktree_path,
@@ -392,11 +403,15 @@ pub(crate) fn require_workspace_removable(
         &workspace.worktree_path,
         Some(parse_agent_id(&agent.id)?),
     )?;
-    if !fresh_refusal && workspace_quiet_until(connection, agent, workspace)? > now {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            "worktree has not been quiet for the required removal period",
-        ));
+    if !fresh_refusal {
+        let until = workspace_quiet_until(connection, agent, workspace)?;
+        if until > now {
+            *next_check = Some(next_check.map_or(until, |at| at.min(until)));
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "worktree has not been quiet for the required removal period",
+            ));
+        }
     }
     // Exclude only the owner. Task workspaces have a NULL agent.
     let mut sources = connection
@@ -578,6 +593,16 @@ impl Store {
         agent: &str,
         now: i64,
     ) -> Result<WorkspacePreparation> {
+        self.workspace_removal_check(agent, now, &mut None)
+    }
+
+    /// Automatic planning also needs the exact quiet deadline, including borrowers.
+    pub fn workspace_removal_check(
+        &self,
+        agent: &str,
+        now: i64,
+        next_check: &mut Option<i64>,
+    ) -> Result<WorkspacePreparation> {
         self.ensure_committed_reads()?;
         let id = parse_agent_id(agent)?;
         let preparation = load_workspace(&self.connection, id)?
@@ -590,7 +615,14 @@ impl Store {
                 format!("worktree removal {command_id} already owns this workspace scope"),
             ));
         }
-        require_workspace_removable(&self.connection, &owner, &preparation, now, false)?;
+        check_workspace_removal(
+            &self.connection,
+            &owner,
+            &preparation,
+            now,
+            false,
+            next_check,
+        )?;
         Ok(preparation)
     }
 }
