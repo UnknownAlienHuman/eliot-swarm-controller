@@ -79,16 +79,20 @@ pub(super) struct PreparedProjects {
 struct VerifiedMove {
     evidence: ProjectMoveEvidence,
     stamp: crate::workspace_git::ProjectMoveStamp,
+    startup_through: Option<i64>,
+    #[cfg(windows)]
+    router: super::Router,
 }
 
 /// Build the edit from the Owner's current file. Clients supply no grants,
 /// policy, expected Git identities or replacement Project definition.
 pub(super) async fn prepare_move(
-    data_root: &Path,
-    store: &StoreLock,
+    router: &super::Router,
     request: &ProjectMoveRequest,
     policy: &SecretPolicy,
 ) -> Result<(SettingsSaveRequest, PreparedProjects)> {
+    let data_root = &router.inner.data_root;
+    let store = &router.inner.store;
     let snapshot = settings::read_snapshot(data_root, Some(&[SettingsSection::Projects]), policy)?;
     let mut file = store.read(|reader| snapshot.into_response(reader))?;
     let path = file
@@ -114,10 +118,15 @@ pub(super) async fn prepare_move(
         .iter()
         .find(|row| row.id == request.project)
         .ok_or_else(|| Error::new(ErrorCode::Invalid, "new project checkout must resolve"))?;
-    let evidence = store
-        .readers()
-        .snapshot()?
-        .project_move_evidence(input, request.expected_revision)?;
+    #[cfg(windows)]
+    let startup_through = store.startup_recovery_through().await?;
+    #[cfg(not(windows))]
+    let startup_through = None;
+    let evidence = store.readers().snapshot()?.project_move_evidence(
+        input,
+        request.expected_revision,
+        startup_through,
+    )?;
     let old = &evidence.registration;
     if previous
         .as_str()
@@ -139,7 +148,13 @@ pub(super) async fn prepare_move(
         evidence.published_main.as_deref(),
     )
     .await?;
-    projects.relocation = Some(VerifiedMove { evidence, stamp });
+    projects.relocation = Some(VerifiedMove {
+        evidence,
+        stamp,
+        startup_through,
+        #[cfg(windows)]
+        router: router.clone(),
+    });
     Ok((save, projects))
 }
 
@@ -153,12 +168,17 @@ impl VerifiedMove {
                 &input.repo_common_dir,
                 &self.evidence.archives,
             )? != self.stamp
-            || store.project_move_evidence(input, old.revision)? != self.evidence
+            || store.project_move_evidence(input, old.revision, self.startup_through)?
+                != self.evidence
         {
             return Err(Error::new(
                 ErrorCode::Conflict,
                 "project move evidence changed; retry verification",
             ));
+        }
+        #[cfg(windows)]
+        for scope in &self.evidence.cancelled_starts {
+            self.router.require_cancelled_writer_absent(store, scope)?;
         }
         Ok(())
     }
@@ -215,12 +235,11 @@ pub(super) async fn save(
     policy: &SecretPolicy,
     mut projects: Option<PreparedProjects>,
 ) -> Result<(SettingsSaveResponse, Vec<eliot_core::Event>, bool)> {
-    let _admissions =
-        if !request.dry_run && projects.as_ref().is_some_and(|p| p.relocation.is_some()) {
-            Some(store.fence_project_move()?)
-        } else {
-            None
-        };
+    let _admissions = if projects.as_ref().is_some_and(|p| p.relocation.is_some()) {
+        Some(store.fence_project_move()?)
+    } else {
+        None
+    };
     if let Some(PreparedProjects {
         resolved,
         missing,

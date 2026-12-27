@@ -52,6 +52,8 @@ pub struct ProjectMoveEvidence {
     pub registration: core::api::ProjectRegistrationView,
     pub archives: Vec<(String, String)>,
     pub published_main: Option<String>,
+    /// Pending physical observations; not Stop proofs or permission to retry.
+    pub cancelled_starts: Vec<core::CommandScope>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +220,7 @@ impl Store {
         &self,
         target: &ProjectRegistrationInput,
         expected_revision: i64,
+        startup_through: Option<i64>,
     ) -> Result<ProjectMoveEvidence> {
         let _snapshot = self.begin_projection()?;
         let id = &target.id;
@@ -228,7 +231,8 @@ impl Store {
         if registration.revision != expected_revision {
             return Err(publication_stale("project registration revision changed"));
         }
-        require_move_quiescent(&self.connection, &registration, target)?;
+        let cancelled_starts =
+            require_move_quiescent(&self.connection, &registration, target, startup_through)?;
         let mut statement = self
             .connection
             .prepare(
@@ -300,6 +304,7 @@ impl Store {
             registration,
             archives,
             published_main,
+            cancelled_starts,
         })
     }
 
@@ -1516,7 +1521,8 @@ fn require_move_quiescent(
     db: &Connection,
     project: &core::api::ProjectRegistrationView,
     target: &ProjectRegistrationInput,
-) -> Result<()> {
+    startup_through: Option<i64>,
+) -> Result<Vec<core::CommandScope>> {
     let destination = &target.repo_common_dir;
     let busy = || {
         Error::new(
@@ -1568,8 +1574,8 @@ fn require_move_quiescent(
             return Err(busy());
         }
     }
-    // Cancellation is not exit proof. Consult the same frozen attempt as
-    // cleanup, without settling an outstanding removal or launching a probe.
+    // Cancellation is not exit proof. Keep the normal cleanup rule unless
+    // the daemon can independently exclude a current writer at publication.
     let mut work = db
         .prepare(
             "SELECT (SELECT i.scope_json FROM task_runtime_intents i
@@ -1578,7 +1584,8 @@ fn require_move_quiescent(
                      ORDER BY i.created_at,i.rev,i.op_id LIMIT 1)
          FROM workspaces w
          LEFT JOIN task_attempt_custody c ON c.workspace_id=w.id
-         WHERE w.agent IS NULL AND w.phase!='removed' AND w.repo_common_dir IN (?1,?2)",
+         WHERE w.agent IS NULL AND w.phase!='removed' AND w.repo_common_dir IN (?1,?2)
+         ORDER BY w.id",
         )
         .map_err(sql_error!())?;
     let scopes = work
@@ -1586,18 +1593,48 @@ fn require_move_quiescent(
             r.get::<_, Option<String>>(0)
         })
         .map_err(sql_error!())?;
+    let mut cancelled_starts = Vec::new();
     for row in scopes {
         let scope: core::CommandScope =
             decode_typed_json(&row.map_err(sql_error!())?.ok_or_else(busy)?)?;
-        if !task_attempts::task_cleanup_workspace_on(db, &scope)?.2 {
-            return Err(Error::new(
-                ErrorCode::AgentNotQuiescent,
-                format!(
-                    "Task {} still needs writer exit proof before moving the project",
-                    scope.task
-                ),
-            ));
+        let (workspace, _, quiet) = task_attempts::task_cleanup_workspace_on(db, &scope)?;
+        if quiet {
+            continue;
         }
+        if let Some(through) = startup_through
+            && workspace.project_id == project.id
+            && workspace.ready
+            && workspace.state == "ready"
+            && workspace.stop_proof.is_none()
+            && matches!(
+                workspace.attempt.status,
+                core::AttemptStatus::Stopping | core::AttemptStatus::Lost
+            )
+            && workspace.preparation.as_ref().is_some_and(|p| {
+                p.repo_path == project.checkout
+                    && p.repo_common_dir == project.repo_common_dir
+                    && p.project == project.id
+            })
+            && !check_runs::local_scan_custody_open_on(db, &scope)?
+        {
+            let starts = task_attempts::cancelled_move_starts_on(db, &scope, &project.id, through)?;
+            if starts.first() == Some(&scope)
+                && cancelled_starts.len() + starts.len() <= MAX_PAGE_ENTRIES
+            {
+                for start in &starts {
+                    start.validate_owner(&workspace.attempt)?;
+                }
+                cancelled_starts.extend(starts);
+                continue;
+            }
+        }
+        return Err(Error::new(
+            ErrorCode::AgentNotQuiescent,
+            format!(
+                "Task {} still needs writer exit proof before moving the project",
+                scope.task
+            ),
+        ));
     }
     let mut lost = db
         .prepare(
@@ -1613,7 +1650,7 @@ fn require_move_quiescent(
             return Err(busy());
         }
     }
-    Ok(())
+    Ok(cancelled_starts)
 }
 
 fn ensure_project_registration_bytes(

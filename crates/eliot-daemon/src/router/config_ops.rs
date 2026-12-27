@@ -327,13 +327,8 @@ impl Router {
         let request: eliot_core::api::discovery::ProjectMoveRequest = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
-        let (save, projects) = super::settings_repair::prepare_move(
-            &self.inner.data_root,
-            &self.inner.store,
-            &request,
-            &policy,
-        )
-        .await?;
+        let (save, projects) =
+            super::settings_repair::prepare_move(self, &request, &policy).await?;
         let reply = self
             .publish_settings(&save, &policy, Some(projects))
             .await?;

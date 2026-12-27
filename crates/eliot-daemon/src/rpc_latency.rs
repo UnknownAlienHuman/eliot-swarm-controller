@@ -1158,6 +1158,8 @@ mod writer {
             begin_workspace_setup(command: &str, target_generation: i64, index: usize;) -> Change<WorkspacePreparation>;
             bind_owner_decision_batch(id: &str, payload: &Value, decisions: &[OwnerDecideRequest];) -> Vec<OwnerDecideRequest>;
             bind_startup_recovery(resume: bool) -> ();
+            #[cfg(windows)]
+            startup_recovery_through() -> Option<i64>;
             bind_task_credential(scope: &CommandScope, digest: &str, instance: Option<&eliot_store::TaskInstanceBinding>) -> ();
             #[cfg(windows)]
             settle_task_instance_removal(scope: &CommandScope, binding: &eliot_store::TaskInstanceBinding) -> ();
