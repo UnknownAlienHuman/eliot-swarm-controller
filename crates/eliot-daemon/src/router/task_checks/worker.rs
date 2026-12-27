@@ -414,8 +414,8 @@ async fn run_prepared_check(
 #[cfg(test)]
 #[test]
 fn detached_check_rejects_cross_job_and_partial_receipts() {
-    let root = std::env::temp_dir().join(format!("swarm-check-{}", ulid::Ulid::generate()));
-    let root = crate::platform::data_dir::ensure_private_data_dir(root).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::platform::data_dir::ensure_private_data_dir(dir.path().join("data")).unwrap();
     let exact_key = scoped_mac("fixture-owner", b"eliot.check-worker.v1\n", b"run\0subject\0job");
     let other_key = scoped_mac("fixture-owner", b"eliot.check-worker.v1\n", b"run\0subject\0other");
     assert!(read_evidence::<u32>(&root, RESULT, RESULT_DOMAIN, &exact_key)
@@ -439,5 +439,5 @@ fn detached_check_rejects_cross_job_and_partial_receipts() {
             .code,
         ErrorCode::SourceIntegrity
     );
-    std::fs::remove_dir_all(root).unwrap();
+    dir.close().unwrap();
 }

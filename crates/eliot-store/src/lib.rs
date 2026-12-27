@@ -278,8 +278,8 @@ mod store_regression_tests {
 
         register_test_harness_metadata();
         let id = || ulid::Ulid::generate().to_string();
-        let root = std::env::temp_dir().join(format!("swarm-routing-read-{}", id()));
-        std::fs::create_dir(&root).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let path = root.join("eliot.db");
         let at = ulid::Ulid::generate().timestamp_ms() as i64;
         let mut store = Store::open(&path).unwrap();
@@ -393,13 +393,12 @@ mod store_regression_tests {
             expected_rev: 1,
             gate_id,
             reject: None,
-        }, &Default::default(), at).err().expect("writer must reject while routing is pending");
+        }, &Default::default(), at).expect_err("writer must reject while routing is pending");
         assert_eq!(error.code, eliot_core::ErrorCode::Conflict, "{error:?}");
         assert_eq!(error.failure_where.as_deref(), Some("settings.task_routing.input"));
         assert!(revision > 0);
         drop(readers);
         drop(store);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(test)]
@@ -411,8 +410,8 @@ mod store_regression_tests {
 
         register_test_harness_metadata();
         let id = || ulid::Ulid::generate().to_string();
-        let root = std::env::temp_dir().join(format!("swarm-parked-start-{}", id()));
-        std::fs::create_dir(&root).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let path = root.join("eliot.db");
         let at = ulid::Ulid::generate().timestamp_ms() as i64;
         let due = at + 2_000;
@@ -519,7 +518,7 @@ mod store_regression_tests {
             }
         }
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        temp.close().unwrap();
     }
 
     #[cfg(test)]
@@ -532,8 +531,8 @@ mod store_regression_tests {
 
         register_test_harness_metadata();
         let id = || ulid::Ulid::generate().to_string();
-        let root = std::env::temp_dir().join(format!("swarm-task-stalls-{}", id()));
-        std::fs::create_dir(&root).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let path = root.join("eliot.db");
         let at = ulid::Ulid::generate().timestamp_ms() as i64;
         let mut store = Store::open(&path).unwrap();
@@ -627,7 +626,7 @@ mod store_regression_tests {
         assert!(!projection.items.iter().any(|item| item.reason == NATIVE_PROGRESS_STALLED_REASON));
         drop(db);
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        temp.close().unwrap();
     }
 
     #[cfg(test)]
@@ -637,8 +636,8 @@ mod store_regression_tests {
         use rusqlite::{Connection, params};
 
         register_test_harness_metadata();
-        let root = std::env::temp_dir().join(format!("swarm-start-index-{}", ulid::Ulid::generate()));
-        std::fs::create_dir_all(&root).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let path = root.join("eliot.db");
         let mut store = Store::open(&path).unwrap();
         let checkout = root.to_string_lossy().into_owned();
@@ -712,7 +711,7 @@ mod store_regression_tests {
             assert!(!plan.iter().any(|line| line.contains("USE TEMP B-TREE")), "{plan:?}");
         }
         drop(db);
-        std::fs::remove_dir_all(root).unwrap();
+        temp.close().unwrap();
     }
 
 
@@ -871,5 +870,4 @@ mod store_regression_tests {
         drop(writer);
         std::fs::remove_file(path).unwrap();
     }
-
 }

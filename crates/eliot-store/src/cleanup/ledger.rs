@@ -1111,10 +1111,8 @@ fn git_resource_wakes_on(
 #[test]
 fn git_cleanup_registration_rearms_exact_project_without_timer() {
     crate::store_regression_tests::register_test_harness_metadata();
-    let root = std::env::temp_dir().join(format!(
-        "swarm-git-registration-wake-{}", ulid::Ulid::generate()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
     let path = root.join("eliot.db");
     let mut writer = Store::open(&path).unwrap();
     let project = |id: &str| crate::ProjectRegistrationInput {
@@ -1164,7 +1162,7 @@ fn git_cleanup_registration_rearms_exact_project_without_timer() {
     assert_eq!(wakes(100_000).1, Some(11));
     drop(reader);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
+    temp.close().unwrap();
 }
 
 #[cfg(test)]
@@ -1172,8 +1170,8 @@ fn git_cleanup_registration_rearms_exact_project_without_timer() {
 fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
     crate::store_regression_tests::register_test_harness_metadata();
     let id = || ulid::Ulid::generate().to_string();
-    let root = std::env::temp_dir().join(format!("swarm-reg-race-{}", id()));
-    std::fs::create_dir(&root).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
     let mut store = Store::open(&root.join("eliot.db")).unwrap();
     let mut workflow = core::api::WorkflowDefinition::default();
     workflow.gate.claim = "owner".into();
@@ -1268,15 +1266,15 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
     assert_eq!(due(&store, "park-first"), Some(7));
     assert_eq!(due(&store, "commit-first"), Some(5));
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    temp.close().unwrap();
 }
 
 #[cfg(test)]
 #[test]
 fn git_resource_wakes_preserves_deadline_and_page_order() {
     crate::store_regression_tests::register_test_harness_metadata();
-    let root = std::env::temp_dir().join(format!("swarm-git-deadline-{}", ulid::Ulid::generate()));
-    std::fs::create_dir_all(&root).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
     let path = root.join("eliot.db");
     let writer = Store::open(&path).unwrap();
     for (id, common, due, parked) in [
@@ -1335,7 +1333,7 @@ fn git_resource_wakes_preserves_deadline_and_page_order() {
     drop(standalone);
     drop(readers);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
+    temp.close().unwrap();
 }
 
 

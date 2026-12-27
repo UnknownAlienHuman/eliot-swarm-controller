@@ -3277,8 +3277,8 @@ mod backup_config_tests {
     #[test]
     fn archive_update_evidence_replays_partial_and_rejects_conflicting_manifests() {
         let id = ulid::Ulid::generate().to_string();
-        let root = std::env::temp_dir().join(format!("swarm-evidence-{id}"));
-        let data = DataDir::open(&root).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let data = DataDir::open(dir.path().join("data")).unwrap();
         let root = data.path();
         let sealed = b"exact sealed test bytes";
         let source = update_backup_path(root, &id).unwrap();
@@ -3323,7 +3323,7 @@ mod backup_config_tests {
         assert_eq!(fs::read(directory.join(&manifest_name)).unwrap(), raw);
         assert_eq!(fs::read(&source).unwrap(), sealed);
         assert!(!root.join(STORE_REPLACEMENT).exists());
-        fs::remove_dir_all(root).unwrap();
+        dir.close().unwrap();
     }
 
     #[test]

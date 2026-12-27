@@ -937,17 +937,8 @@ async fn provider_maintenance_ignores_pending_clocks_until_exact_reset() {
     use std::sync::Arc;
 
     crate::register_test_harness_metadata();
-    struct Scratch(std::path::PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let root = Scratch(std::env::temp_dir().join(format!(
-        "swarm-provider-clocks-{}", ulid::Ulid::generate()
-    )));
-    std::fs::create_dir_all(&root.0).unwrap();
-    let path = root.0.join("eliot.db");
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("eliot.db");
     let mut store = Store::open(&path).unwrap();
     let (before, reset, future) = (10_000, 20_000, 30_000);
     let scopes: Vec<String> = ["account:codex.clock-future", "account:retained", "account:codex.clock-reset"]
@@ -959,7 +950,7 @@ async fn provider_maintenance_ignores_pending_clocks_until_exact_reset() {
     let bus = Bus::new(64);
     let mut events = bus.subscribe();
     let (router, _workspaces) = Router::new(
-        root.0.clone(),
+        root.path().to_path_buf(),
         ulid::Ulid::generate().to_string(),
         Arc::clone(&store),
         bus,

@@ -872,8 +872,8 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
     use eliot_core::api::{TaskReviewFinding, TaskMutationResponse};
 
     crate::store_regression_tests::register_test_harness_metadata();
-    let dir = std::env::temp_dir().join(format!("swarm-review-repeat-{}", ulid::Ulid::generate()));
-    std::fs::create_dir(&dir).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
     let mut store = Store::open(&dir.join("eliot.db")).unwrap();
     let mut workflow = core::api::WorkflowDefinition::default();
     workflow.gate.claim = "owner".into();
@@ -976,5 +976,5 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
         }
     }
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    temp.close().unwrap();
 }

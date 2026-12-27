@@ -396,7 +396,7 @@ impl Router {
                     .read(|snapshot| snapshot.publication_removal_read(row))?
                 {
                     eliot_store::PublicationRemovalRead::Ready(scope, frozen, github) => {
-                        (Some(scope), frozen, github)
+                        (Some(scope), *frozen, github)
                     }
                     eliot_store::PublicationRemovalRead::RegistrationMissing { project } => {
                         return Err(GitRemovalFailure::PublicationRegistrationMissing(project));

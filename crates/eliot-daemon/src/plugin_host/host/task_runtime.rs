@@ -88,7 +88,7 @@ struct TaskPluginAttachment {
     identity: eliot_core::ProcessIdentity,
     instance_dir: std::path::PathBuf,
     #[cfg(windows)]
-    instance_binding: Option<(String, String)>,
+    instance_bound: bool,
     retired_file: Option<(eliot_core::api::RetiredInstanceFile, String)>,
     journal: eliot_plugin::peer::journal::Journal,
     source_credentials: Arc<[String]>,
@@ -945,7 +945,7 @@ impl PluginHost {
             generation,
         };
         #[cfg(windows)]
-        let (instance_dir, credential, instance_binding) = self.create_task_instance_dir(&key)?;
+        let (instance_dir, credential, retained_instance) = self.create_task_instance_dir(&key)?;
         #[cfg(not(windows))]
         let (instance_dir, credential) = self.create_instance_dir(&key)?;
         let journal = open_runtime_journal(&self.state.data_root, (&request.scope).into(), true)
@@ -989,14 +989,6 @@ impl PluginHost {
         } else {
             None
         };
-        #[cfg(windows)]
-        let retained_instance = instance_binding.as_ref().and_then(|(parent, directory)| {
-            Some(eliot_store::TaskInstanceBinding {
-                leaf: instance_dir.file_name()?.to_str()?.to_owned(),
-                parent_identity: parent.clone(),
-                directory_identity: directory.clone(),
-            })
-        });
         #[cfg(not(windows))]
         let retained_instance = None;
         let attempt_credential = self
@@ -1098,7 +1090,7 @@ impl PluginHost {
                 identity,
                 instance_dir: instance_dir.clone(),
                 #[cfg(windows)]
-                instance_binding,
+                instance_bound: retained_instance.is_some(),
                 retired_file: None,
                 journal,
                 source_credentials,
@@ -1491,9 +1483,7 @@ impl PluginHost {
                 identity: attachment.identity.clone(),
                 instance_dir: attachment.instance_dir,
                 #[cfg(windows)]
-                instance_binding: attachment.instance_binding,
-                #[cfg(windows)]
-                start_scope: scope.clone(),
+                bound_start: attachment.instance_bound.then(|| scope.clone()),
                 retired_file: attachment.retired_file,
             }));
         }
@@ -1659,16 +1649,15 @@ impl PluginHost {
         })?;
         let instance_dir = self.canonical_plugin_instance_dir(std::path::Path::new(instance))?;
         #[cfg(windows)]
-        let instance_binding = {
+        let instance_bound = {
             let start = scope.clone();
             crate::common::read_snapshot(&self.state.projection_readers, move |store| {
                 store.task_instance_binding(&start)
             })
             .await?
-            .filter(|binding| {
+            .is_some_and(|binding| {
                 instance_dir.file_name().and_then(|leaf| leaf.to_str()) == Some(binding.leaf.as_str())
             })
-            .map(|binding| (binding.parent_identity, binding.directory_identity))
         };
         let credential = bootstrap.source_credential();
         #[cfg(windows)]
@@ -1707,7 +1696,7 @@ impl PluginHost {
                 capture,
                 identity,
                 #[cfg(windows)]
-                instance_binding,
+                instance_bound,
                 retired_file: super::HarnessCapabilities::of(harness)
                     .retired_instance_file
                     .and_then(|file| {
@@ -2079,11 +2068,11 @@ impl PluginHost {
         let (start, process) = {
             let running = self.state.running.lock_recover();
             let entry = running.task(&scope.execution_scope())?;
-            entry.instance_binding.as_ref()?;
+            let start = entry.bound_start.as_ref()?;
             if &entry.identity != identity {
                 return None;
             }
-            (entry.start_scope.clone(), Arc::clone(&entry.process))
+            (start.clone(), Arc::clone(&entry.process))
         };
         let process = process.lock().await;
         (process.family_closed
@@ -2109,7 +2098,7 @@ impl PluginHost {
             // A bound Windows instance belongs to the committed terminal
             // cleanup path, even when it happens to be empty at Stop.
             #[cfg(windows)]
-            if entry.instance_binding.is_some() {
+            if entry.bound_start.is_some() {
                 return;
             }
             #[cfg(any(windows, target_os = "linux"))]

@@ -722,17 +722,8 @@ mod tests {
     fn unchanged_cleanup_sweep_preserves_owner_revision_and_snooze() {
         crate::store_regression_tests::register_test_harness_metadata();
 
-        struct TempStore(std::path::PathBuf);
-        impl Drop for TempStore {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let path = std::env::temp_dir().join(format!("eliot-cleanup-sweep-{}", Ulid::generate()));
-        std::fs::create_dir(&path).unwrap();
-        let temp = TempStore(path);
-        let path = temp.0.join("eliot.db");
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("eliot.db");
         let mut store = Store::open(&path).unwrap();
         let confirmed = Default::default();
         let dirty = [("a1".to_owned(), 2, "dirty".to_owned())];

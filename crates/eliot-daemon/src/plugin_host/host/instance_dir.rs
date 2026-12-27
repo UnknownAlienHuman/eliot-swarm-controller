@@ -63,18 +63,26 @@ impl PluginHost {
     pub(super) fn create_task_instance_dir(
         &self,
         key: &AgentKey,
-    ) -> Result<(PathBuf, String, Option<(String, String)>)> {
+    ) -> Result<(PathBuf, String, Option<eliot_store::TaskInstanceBinding>)> {
         let instance = self.instance_path(key, Ulid::generate());
         crate::platform::windows::create_private_directory(&self.state.data_root.join("plugins"))?;
         let parent = Directory::open(&self.plugin_instance_root()?)?;
-        let leaf = instance.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
-            Error::new(ErrorCode::Invalid, "invalid Task plugin instance name")
-        })?;
+        let leaf = instance
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "invalid Task plugin instance name"))?;
         let child = parent.create_private_child(leaf)?;
         let binding = parent
             .creation_identity()
             .ok()
-            .zip(child.creation_identity().ok());
+            .zip(child.creation_identity().ok())
+            .map(
+                |(parent_identity, directory_identity)| eliot_store::TaskInstanceBinding {
+                    leaf: leaf.to_owned(),
+                    parent_identity,
+                    directory_identity,
+                },
+            );
         Ok((
             instance,
             format!("{}{}", Ulid::generate(), Ulid::generate()),

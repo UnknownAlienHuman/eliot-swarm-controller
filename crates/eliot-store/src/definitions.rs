@@ -1516,8 +1516,8 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
     let id = || ulid::Ulid::generate().to_string();
     let now = i64::try_from(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap();
-    let dir = std::env::temp_dir().join(format!("swarm-owner-policy-{}", id()));
-    std::fs::create_dir(&dir).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
     let checkout = dir.to_string_lossy().into_owned();
     let path = dir.join("store.db");
     let mut store = Store::open(&path).unwrap();
@@ -1649,5 +1649,5 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
     assert_eq!(last.decisions.len(), 1);
     assert!(last.next_after.is_none());
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    temp.close().unwrap();
 }

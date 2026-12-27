@@ -66,9 +66,7 @@ pub(super) struct TaskPluginEntry {
     pub(super) identity: ProcessIdentity,
     pub(super) instance_dir: PathBuf,
     #[cfg(windows)]
-    pub(super) instance_binding: Option<(String, String)>,
-    #[cfg(windows)]
-    pub(super) start_scope: eliot_core::CommandScope,
+    pub(super) bound_start: Option<eliot_core::CommandScope>,
     pub(super) retired_file: Option<(eliot_core::api::RetiredInstanceFile, String)>,
 }
 

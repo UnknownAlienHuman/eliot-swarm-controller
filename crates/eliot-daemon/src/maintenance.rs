@@ -471,8 +471,8 @@ fn accumulate_retention_pass(total: &mut RetentionReport, batch: RetentionReport
 #[tokio::test]
 async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     crate::register_test_harness_metadata();
-    let root = std::env::temp_dir().join(format!("swarm-retention-bound-{}", ulid::Ulid::generate()));
-    std::fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
     let path = root.join("eliot.db");
     let mut writer = Store::open(&path).unwrap();
     writer.compact_to_incremental().unwrap();
@@ -574,5 +574,5 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     assert_eq!(manual.cleanup_plans_deleted, 13);
     assert_eq!(manual.writes_deleted, 1);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    dir.close().unwrap();
 }

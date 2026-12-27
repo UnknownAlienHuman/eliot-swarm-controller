@@ -160,8 +160,8 @@ pub(super) fn insert_revision(
 #[test]
 fn task_export_idle_probe_observes_commit_and_ack() {
     crate::store_regression_tests::register_test_harness_metadata();
-    let root = std::env::temp_dir().join(format!("swarm-export-probe-{}", ulid::Ulid::generate()));
-    std::fs::create_dir(&root).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
     let path = root.join("eliot.db");
     let mut writer = Store::open(&path).unwrap();
     let checkout = root.to_string_lossy().into_owned();
@@ -216,5 +216,5 @@ fn task_export_idle_probe_observes_commit_and_ack() {
     assert!(matches!(writer.next_task_export("", false).unwrap(), TaskExportReadiness::AwaitingAck));
     drop(readers);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
+    temp.close().unwrap();
 }
