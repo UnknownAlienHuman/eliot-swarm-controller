@@ -3,7 +3,7 @@ use super::super::check_runs::{
 };
 use super::super::tasks::{
     TaskAdmission, TaskAdmissionOutcome, admission_response, append_task_pending_tx, decode,
-    is_owner_stop, supersede_owner_pauses_tx, task_has_open_integration_tx,
+    enum_text, is_owner_stop, supersede_owner_pauses_tx, task_has_open_integration_tx,
     task_infra_custody_open_on, task_result_on, update_task_pending_tx, write_previous_hold_tx,
 };
 use super::*;
@@ -246,10 +246,33 @@ fn move_tx(
     } else {
         state.held_reason.clone()
     };
+    // Checks, review, queue and integration own their statuses, so a stored
+    // result can only still be pending there if the owner paused the Task out
+    // of one of those stages. A rejected result resumes the same executor to
+    // running, which keeps its stored evidence but is movable.
+    if state.held_reason.as_deref() == Some(OWNER_PAUSE) {
+        let prev = previous_hold(tx, task)?.0;
+        if matches!(
+            prev,
+            Some(
+                TaskStatus::Checking
+                    | TaskStatus::Review
+                    | TaskStatus::Queued
+                    | TaskStatus::Integrating
+            )
+        ) {
+            let stage = enum_text(prev.expect("checked above"))?;
+            return Err(Error::new(
+                ErrorCode::TransitionNotAllowed,
+                format!(
+                    "Move requires a running or held executor without a pending publication or policy decision; waiting for {stage}"
+                ),
+            ));
+        }
+    }
     if !matches!(state.status, TaskStatus::Running | TaskStatus::Held)
         || state.pending_cancel
         || task_has_open_integration_tx(tx, task)?
-        || task_result_on(tx, task)?.is_some()
         || hold.as_deref().is_some_and(|reason| {
             !core::TaskBlocker::is_hold(reason)
                 && !matches!(
