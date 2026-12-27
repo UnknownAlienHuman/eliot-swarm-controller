@@ -128,6 +128,18 @@ pub struct OwnerInboxGroup {
     pub affected: usize,
 }
 
+/// One Task whose Owner wait needs status attention: the wait could not be
+/// projected (broken route, corrupt saved counters, or a failed Gate read),
+/// or the executor route is still unverified. The inbox keeps the entry with
+/// its known failure facts; status repeats its identity so a broken route
+/// stays visible without breaking the read.
+#[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct UnreadableTaskWait {
+    pub task_id: String,
+    pub reason: String,
+    pub next_step: String,
+}
+
 impl OwnerInboxItem {
     pub fn owner_wait(&self) -> Option<&super::OwnerWait> {
         self.wait

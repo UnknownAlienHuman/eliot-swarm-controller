@@ -138,11 +138,14 @@ impl Router {
         let write_faulted = self.inner.store.last_write_faulted();
         let blockers = self.status_blockers_from(&facts, write_faulted);
         let drain = Self::drain_report_from(&facts, retained);
+        // Broken Task routes are collected into the projection itself, so
+        // naming them here needs no second read and no page of items.
         let eliot_store::OwnerProjection {
             owner_inbox,
             liveness,
             command_without_dispatcher,
             tasks_without_progress,
+            unreadable_task_waits,
             ..
         } = projection;
         let DaemonSidebarResponse {
@@ -227,6 +230,7 @@ impl Router {
                 tasks_without_progress,
                 active_repeat_windows: 0,
             }),
+            unreadable_task_waits,
             command_without_dispatcher: Some(command_without_dispatcher),
             build_identity: Some(crate::build_identity::current().clone()),
             provider_probe_attention,

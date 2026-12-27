@@ -3373,7 +3373,14 @@ fn project_task_owner_waits(
         let full = rows.len() == limit;
         after = rows.last().map(|row| row.task_id.clone());
         for row in rows {
-            items.push(project_task_owner_wait(db, now, row)?);
+            match project_task_owner_wait(db, now, &row) {
+                Ok(item) => items.push(item),
+                // A Task whose wait cannot be read (broken route, corrupt
+                // counters) degrades to its own entry: the rest of the
+                // inbox and `swarm status` stay readable, and the Gate
+                // decision still runs the full check when the owner acts.
+                Err(error) => items.push(unreadable_task_owner_wait(&row, now, error)),
+            }
         }
         if exact.is_some() || !full {
             return Ok(());
@@ -3384,7 +3391,7 @@ fn project_task_owner_waits(
 fn project_task_owner_wait(
     db: &Connection,
     now: i64,
-    row: super::task_attempts::TaskOwnerWaitRow,
+    row: &super::task_attempts::TaskOwnerWaitRow,
 ) -> eliot_core::Result<OwnerInboxItem> {
     use super::coordination::owner_wait_delivery_on;
     use eliot_core::api::TaskStatus;
@@ -3394,7 +3401,7 @@ fn project_task_owner_wait(
     let outcome_unknown = state.as_deref() == Some("unknown") || row.cloud_orphan.is_some();
     // A parked Start can suspend the whole Attempt. A stopped family missing
     // evidence can also park the exact Stop. Both own the same custody item.
-    let mut detail = row.detail;
+    let mut detail = row.detail.clone();
     let parked: Option<(OwnerWait, i64)> = if kind.as_deref() == Some("stop")
         && state.as_deref() == Some("unknown")
         && row.status == TaskStatus::Cancelled
@@ -3528,7 +3535,10 @@ fn project_task_owner_wait(
                 row.next_step.clone()
             },
             next_at_ms: row.retry_at_ms,
-            owner_action: row.owner_action.filter(|_| row.retry_at_ms.is_none()),
+            owner_action: row
+                .owner_action
+                .clone()
+                .filter(|_| row.retry_at_ms.is_none()),
         };
         (wait, delivery, row.changed_at_ms)
     };
@@ -3618,7 +3628,7 @@ fn project_task_owner_wait(
                     "Check routing settings, then inspect this Task's gate again."
                 }
                 .to_owned();
-                detail = Some("Executor route could not be verified.".to_owned());
+                detail = Some(EXECUTOR_ROUTE_UNVERIFIED_DETAIL.to_owned());
                 None
             }
             Err(error) => return Err(error),
@@ -3706,6 +3716,92 @@ fn project_task_owner_wait(
     projected.outcome_unknown = outcome_unknown;
     apply_owner_wait(db, &mut projected, delivery, wait)?;
     Ok(projected)
+}
+
+/// Degraded wait reason for a Task whose wait cannot be projected: a broken
+/// route, corrupt saved counters, or a failed Gate read. `swarm status`
+/// names these entries so the broken Task stays visible there too.
+pub const UNREADABLE_TASK_WAIT_REASON: &str = "task_wait_unreadable";
+
+/// Saved detail when the executor route cannot be verified because routing
+/// settings are still being published. The wait keeps its reason with reduced
+/// actions; `swarm status` names the Task so the held route stays visible.
+pub const EXECUTOR_ROUTE_UNVERIFIED_DETAIL: &str = "Executor route could not be verified.";
+
+/// Degraded entry for a Task whose wait cannot be projected. Only this Task
+/// loses its actions (inspect stays); known intent facts stay in the entry,
+/// the unknown-outcome fence is preserved, and the Gate decision itself still
+/// runs the full check when the owner acts on it.
+fn unreadable_task_owner_wait(
+    row: &super::task_attempts::TaskOwnerWaitRow,
+    now: i64,
+    error: eliot_core::Error,
+) -> OwnerInboxItem {
+    let cause = error.to_string();
+    let kind = row.intent_kind.as_ref().and_then(task_wait_label);
+    let state = row.dispatch_state.as_ref().and_then(task_wait_label);
+    // Keep the unknown-outcome fence the normal projection sets: an
+    // unresolved Stop or dispatch stays visible and cannot be snoozed.
+    let outcome_unknown = state.as_deref() == Some("unknown") || row.cloud_orphan.is_some();
+    let operation = match (kind.as_deref(), state.as_deref()) {
+        (Some(kind), Some(state)) => format!("{kind} operation with {state} outcome"),
+        (Some(kind), None) => format!("{kind} operation"),
+        (None, _) => "wait".to_owned(),
+    };
+    let attempt = match (row.attempt_id.as_deref(), row.r#gen) {
+        (Some(attempt), Some(generation)) => {
+            format!(" (attempt {attempt}, generation {generation})")
+        }
+        _ => String::new(),
+    };
+    let wait = OwnerWait {
+        reason: UNREADABLE_TASK_WAIT_REASON.to_owned(),
+        next_step: format!(
+            "Task {} has an unresolved {operation}{attempt}; its wait could not be projected ({cause}). Inspect the Task, fix the cause, and its wait returns on the next read.",
+            row.task_id,
+        ),
+        next_at_ms: None,
+        owner_action: None,
+    };
+    let choices = vec![action(
+        "inspect",
+        "task.get",
+        json!({"task_id": row.task_id}),
+    )];
+    let binding = json!([
+        row.project_id,
+        row.rev,
+        row.status,
+        row.transition_key,
+        row.attempt_id,
+        row.r#gen,
+        row.intent_id,
+        row.intent_kind,
+        row.dispatch_state,
+        Option::<String>::None,
+        wait,
+        Some(cause.clone()),
+    ]);
+    let mut projected = item(
+        OwnerInboxKind::TaskWait,
+        format!("task:{}", row.task_id),
+        binding.to_string(),
+        now,
+        row.changed_at_ms,
+        &wait.reason,
+        None,
+        choices,
+    );
+    // Preserve the saved wait detail alongside the projection error so the
+    // known failure facts stay visible even when the wait cannot be decoded.
+    projected.detail = Some(match &row.detail {
+        Some(saved) => format!("{saved}\nWait projection failed: {cause}"),
+        None => format!("Wait projection failed: {cause}"),
+    });
+    projected.wait = Some(wait);
+    projected.blocks_work = true;
+    projected.outcome_unknown = outcome_unknown;
+    projected
 }
 
 pub(super) fn append_task_gate_choices(

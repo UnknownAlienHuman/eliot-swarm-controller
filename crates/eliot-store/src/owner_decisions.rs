@@ -8,7 +8,7 @@ use eliot_core::ErrorCode;
 use eliot_core::GitPathStatus;
 use eliot_core::api::{
     CommandWithoutDispatcherStatus, OwnerAction, OwnerDecideRequest, OwnerInboxItem,
-    OwnerInboxItemRef, OwnerInboxKind, SwarmLiveness,
+    OwnerInboxItemRef, OwnerInboxKind, SwarmLiveness, UnreadableTaskWait,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -102,6 +102,7 @@ pub struct OwnerProjection {
     pub liveness: SwarmLiveness,
     pub command_without_dispatcher: CommandWithoutDispatcherStatus,
     pub tasks_without_progress: usize,
+    pub unreadable_task_waits: Vec<UnreadableTaskWait>,
 }
 
 pub struct OwnerInboxPage {
@@ -125,6 +126,7 @@ struct OwnerProjectionSink<'s, 'c> {
     command_without_dispatcher_count: usize,
     oldest_command_without_dispatcher: Option<(i64, String)>,
     stalled_tasks: HashSet<String>,
+    unreadable_task_waits: Vec<UnreadableTaskWait>,
 }
 
 impl OwnerProjectionSink<'_, '_> {
@@ -238,7 +240,53 @@ impl OwnerProjectionSink<'_, '_> {
         if let Some(task_id) = stalled_task {
             self.stalled_tasks.insert(task_id);
         }
+        self.collect_unreadable_task_wait(&item);
         self.collect_page_item(item);
+    }
+
+    /// Name a broken Task route in `swarm status` without another read: a
+    /// wait that could not be projected, a wait whose executor route is
+    /// still unverified, or a readable typed route failure
+    /// (`blocked:route_missing`, `blocked:route_qualification`) for a
+    /// retained executor whose route is gone. Keyed on the explicit route
+    /// failure, not just a gate reason. Independent of page selection, so
+    /// page=None status reads see the same entries as the paged inbox.
+    fn collect_unreadable_task_wait(&mut self, item: &OwnerInboxItem) {
+        if item.kind != OwnerInboxKind::TaskWait {
+            return;
+        }
+        let Some(wait) = item.owner_wait() else {
+            return;
+        };
+        let route_unverified = wait.owner_action.is_none()
+            && item.detail.as_deref().is_some_and(|detail| {
+                detail
+                    .strip_prefix(super::owner_inbox::EXECUTOR_ROUTE_UNVERIFIED_DETAIL)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('\n'))
+            });
+        let route_blocked = eliot_core::TaskRouteWait::from_reason(&wait.reason).is_some();
+        if wait.reason != super::owner_inbox::UNREADABLE_TASK_WAIT_REASON
+            && !route_unverified
+            && !route_blocked
+        {
+            return;
+        }
+        let Some(task_id) = item.subject.strip_prefix("task:") else {
+            return;
+        };
+        // The unverified-route wait keeps the ordinary gate reason
+        // (`gate:claim`/`gate:replace_executor`); status must name the route
+        // failure instead, which lives in the inbox detail.
+        let reason = if route_unverified {
+            super::owner_inbox::EXECUTOR_ROUTE_UNVERIFIED_DETAIL.to_owned()
+        } else {
+            wait.reason.clone()
+        };
+        self.unreadable_task_waits.push(UnreadableTaskWait {
+            task_id: task_id.to_owned(),
+            reason,
+            next_step: wait.next_step.clone(),
+        });
     }
 }
 
@@ -403,6 +451,7 @@ impl Store {
             command_without_dispatcher_count: 0,
             oldest_command_without_dispatcher: None,
             stalled_tasks: HashSet::new(),
+            unreadable_task_waits: Vec::new(),
         };
         let mut liveness = super::owner_inbox::project_into(connection, now, &mut sink)?;
         for item in std::mem::take(&mut sink.page_groups).into_values() {
@@ -438,6 +487,7 @@ impl Store {
             liveness,
             command_without_dispatcher,
             tasks_without_progress: sink.stalled_tasks.len(),
+            unreadable_task_waits: sink.unreadable_task_waits,
         })
     }
 

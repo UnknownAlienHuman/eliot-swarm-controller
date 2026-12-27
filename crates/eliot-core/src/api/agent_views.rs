@@ -2660,6 +2660,12 @@ pub struct DaemonStatusResponse {
     pub liveness: super::SwarmLiveness,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<DaemonHealthSummary>,
+    /// Tasks whose Owner wait needs status attention: the wait could not be
+    /// projected, or the executor route is still unverified. Empty (and
+    /// omitted on the wire) when every wait reads. Each entry names the
+    /// Task, the reason, and the next step with the failure cause.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_task_waits: Vec<super::UnreadableTaskWait>,
     /// `None` means the daemon predates this status projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_without_dispatcher: Option<CommandWithoutDispatcherStatus>,

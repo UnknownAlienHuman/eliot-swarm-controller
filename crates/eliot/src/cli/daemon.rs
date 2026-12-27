@@ -717,6 +717,22 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
             health.tasks_without_progress
         );
     }
+    if response.unreadable_task_waits.is_empty() {
+        outln!("Unreadable Task waits: none");
+    } else {
+        outln!(
+            "Unreadable Task waits: {}",
+            response.unreadable_task_waits.len()
+        );
+        for wait in &response.unreadable_task_waits {
+            outln!(
+                "  Task {}: {} | {}",
+                wait.task_id,
+                wait.reason,
+                wait.next_step
+            );
+        }
+    }
     match response.command_without_dispatcher.as_ref() {
         Some(status) => {
             let oldest = status
