@@ -260,7 +260,7 @@ impl Store {
             attempt.authorized_rev = state.rev;
             authorize_edited_attempt_tx(tx, attempt, now)?;
         }
-        let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+        let mut events = persist_task_execution_transition_tx(tx, &transition, now)?;
         settle_task_stop_on(tx, scope, stop.wip.take(), now)?;
         if let Some(start) = &stop.drained_instance {
             intents::record_drained_task_instance_tx(tx, scope, start)?;

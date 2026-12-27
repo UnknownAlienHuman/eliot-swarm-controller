@@ -487,9 +487,8 @@ CLI `--effort` flag in the closed vocabulary `low|medium|high|xhigh|max`
 (validated at the same boundary profiles use); an omitted effort keeps the
 CLI default.
 
-Discovery probes native Claude executables from versioned vendor roots before
-PATH, then orders candidates by the numeric `major.minor.patch` reported by
-`--version`, newest first.
+Launch checks the versioned Claude installation roots before PATH. Only the
+diagnostic inventory runs `--version` and sorts its results by reported version.
 
 On Windows, discovery includes the current installation tree reported in #825:
 `%APPDATA%/Claude/claude-code/<version>/<hash>/claude.exe`. It also checks the
@@ -498,20 +497,11 @@ On macOS and Linux, it checks `~/.local/share/claude/versions/<version>/claude`
 and the native launcher `~/.local/bin/claude`, plus absolute PATH entries and
 `/usr/local/bin/claude`.
 
-Candidates must be absolute native executables; `.cmd`, `.bat` and `.ps1`
-wrappers are refused, and Unix binaries must have an ELF or Mach-O header.
-Versioned roots are probed before PATH so a stale PATH copy cannot hide a
-newer installation. An omitted profile `cmd`, an omitted ad-hoc `--cmd` or the
-selector `latest` chooses the newest candidate whose bounded `--version` probe
-exits successfully and reports a parseable numeric version.
-A timeout on a newer versioned installation refuses automatic selection. Unverified
-executables remain in the installation inventory, with the raw `--version`
-first line when available, but do not qualify for automatic selection. The
-launch generation freezes the selected absolute `cmd` and verified `cmd_version`;
-the saved profile stays unset and a later launch discovers again.
-An explicit path remains pinned even when its optional version probe fails or
-is not parseable. A missing pin names the installed replacement when available
-and asks the Owner to omit `cmd`. First-use profiles leave `cmd` unset so later
+Candidates must be absolute executable paths, not `.cmd`, `.bat` or `.ps1`
+wrappers. An omitted command or `latest` selects the first installed candidate.
+The launch generation freezes the resolved command. An explicit path remains
+pinned; remove the pin to follow installed updates. First-use profiles leave
+`cmd` unset so later
 launches follow installed updates. The setup documentation was checked on
 2026-11-21 (last modified
 2026-11-20).

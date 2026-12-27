@@ -64,7 +64,6 @@ struct Wakes {
 #[derive(Default)]
 struct DependencyWakes {
     accounts: HashSet<String>,
-    routes: HashSet<String>,
     holds: HashSet<String>,
     completed: HashSet<String>,
     disk_reclaimed: bool,
@@ -238,11 +237,6 @@ impl TaskQueue {
                             "capacity.released" => {
                                 if let Some(id) = event.data["account_id"].as_str() {
                                     wakes.dependencies.accounts.insert(id.to_owned());
-                                }
-                            }
-                            "task.route_qualified" => {
-                                if let Some(id) = event.data["route_id"].as_str() {
-                                    wakes.dependencies.routes.insert(id.to_owned());
                                 }
                             }
                             kind if kind.starts_with("provider.hold_") => {
@@ -545,15 +539,16 @@ impl Router {
                 let router = self.clone();
                 let deps = std::mem::take(&mut dependencies);
                 dependency_read.spawn(async move {
-                    router.read_snapshot(move |store| {
-                        store.task_dependency_keys(
-                            &deps.accounts,
-                            &deps.routes,
-                            &deps.holds,
-                            &deps.completed,
-                            deps.disk_reclaimed,
-                        )
-                    }).await
+                    router
+                        .read_snapshot(move |store| {
+                            store.task_dependency_keys(
+                                &deps.accounts,
+                                &deps.holds,
+                                &deps.completed,
+                                deps.disk_reclaimed,
+                            )
+                        })
+                        .await
                 });
             }
             tokio::select! {
@@ -1247,7 +1242,6 @@ impl Router {
 impl DependencyWakes {
     fn extend(&mut self, next: Self, disk_reclaimed: bool) {
         self.accounts.extend(next.accounts);
-        self.routes.extend(next.routes);
         self.holds.extend(next.holds);
         self.completed.extend(next.completed);
         self.disk_reclaimed |= disk_reclaimed;
@@ -1255,10 +1249,7 @@ impl DependencyWakes {
 
     fn pending(&self) -> bool {
         self.disk_reclaimed
-            || !(self.accounts.is_empty()
-                && self.routes.is_empty()
-                && self.holds.is_empty()
-                && self.completed.is_empty())
+            || !(self.accounts.is_empty() && self.holds.is_empty() && self.completed.is_empty())
     }
 }
 

@@ -3,15 +3,14 @@ use super::*;
 use eliot_core::CyberAccessProgram;
 use eliot_core::ErrorCode;
 use eliot_core::api::HandoffReason;
-use eliot_core::api::{RouteDefinition, RouteQualificationBinding, RouteQualificationStatus};
+use eliot_core::api::RouteDefinition;
 use eliot_core::{RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision};
 
-/// A qualified route candidate for an auxiliary Task role.  Capacity, Holds,
-/// and the final admission transaction deliberately remain Store concerns.
+/// An independent Task route candidate. Capacity, Holds, and final admission
+/// remain Store concerns.
 pub(crate) struct IndependentTaskRouteCandidate {
     pub(crate) definition: RouteDefinition,
     pub(crate) binding: eliot_core::AcceptedRouteBinding,
-    pub(crate) qualification: RouteQualificationBinding,
     pub(crate) independence: eliot_core::RouteIndependence,
 }
 
@@ -163,10 +162,9 @@ impl RoutePreflight {
 }
 
 impl Router {
-    /// Enumerate qualified reviewer and analyst routes in deterministic
-    /// independence order.  This is discovery only: the Store must recheck
-    /// the frozen binding, Holds, and capacity when admitting the Attempt.
-    pub(crate) async fn qualified_independent_task_routes(
+    /// Enumerate independent reviewer and analyst routes in deterministic
+    /// independence order. Store rechecks the binding, Holds, and capacity.
+    pub(crate) fn independent_task_routes(
         &self,
         project_id: &str,
         executor: &eliot_core::AcceptedRouteBinding,
@@ -191,13 +189,10 @@ impl Router {
         for route in routes.route.into_iter().filter(|route| {
             route.has_task_model()
                 && route.harness != "copilot"
-                && eliot_core::api::HarnessCapabilities::of(&route.harness)
-                    .task_route_minimum
-                    .is_some()
                 && (project_profiles.is_empty()
                     || project_profiles
                         .iter()
-                        .any(|profile| profile == route.qualification_profile()))
+                        .any(|profile| profile == route.process_profile_id()))
         }) {
             let independence = eliot_core::RouteIndependence::compare(
                 &executor.model,
@@ -205,27 +200,13 @@ impl Router {
                 &route.model,
                 &route.family,
             );
-            let Ok(qualification) = self.task_route_qualification(&route, false).await else {
-                continue;
+            let binding = match self.task_route_binding(&route, routes_rev) {
+                Ok(binding) => binding,
+                Err(_) => continue,
             };
-            if qualification.version.is_none() || qualification.target.process_profile_rev.is_none()
-            {
-                continue;
-            }
-            let target = &qualification.target;
             candidates.push(IndependentTaskRouteCandidate {
                 definition: route,
-                binding: eliot_core::AcceptedRouteBinding {
-                    route_id: target.route_id.clone(),
-                    routes_rev,
-                    harness: target.harness.clone(),
-                    verified_version: qualification.version.clone().expect("checked above"),
-                    model: target.model.clone(),
-                    account_id: target.account_id.clone(),
-                    process_profile_id: target.process_profile_id.clone(),
-                    process_profile_rev: target.process_profile_rev.clone().expect("checked above"),
-                },
-                qualification,
+                binding,
                 independence,
             });
         }
@@ -550,12 +531,8 @@ impl Router {
         serde_json::from_value(snapshot.get("cyber_access_program")?.clone()).ok()
     }
 
-    /// The refused route's owner-allowed fallbacks, in order, whose current
-    /// qualification is `Qualified` for a profile with a non-standard cyber
-    /// access program other than the refused route's. Route qualification
-    /// runs Codex `model/list` for any profile with that field and binds the
-    /// profile digest, so `Qualified` means the program was verified.
-    pub(super) async fn cyber_policy_fallbacks(
+    /// Owner-allowed fallbacks with a different, non-standard cyber access program.
+    pub(super) fn cyber_policy_fallbacks(
         &self,
         refused_route: &str,
     ) -> Result<Vec<(RouteDefinition, CyberAccessProgram)>> {
@@ -569,31 +546,21 @@ impl Router {
         let Some(source) = routes.route.iter().find(|route| route.id == refused_route) else {
             return Ok(Vec::new());
         };
-        let refused_program = self.profile_cyber_access_program(source.qualification_profile());
+        let refused_program = self.profile_cyber_access_program(source.process_profile_id());
         let mut eligible = Vec::new();
         for id in &source.fallback {
             let Some(route) = routes.route.iter().find(|route| &route.id == id) else {
                 continue;
             };
             let Some(program) = self
-                .profile_cyber_access_program(route.qualification_profile())
+                .profile_cyber_access_program(route.process_profile_id())
                 .filter(|program| {
                     *program != CyberAccessProgram::Standard && Some(*program) != refused_program
                 })
             else {
                 continue;
             };
-            let Ok(binding) = self.task_route_qualification(route, false).await else {
-                continue;
-            };
-            if self
-                .inner
-                .store
-                .read(|snapshot| snapshot.check_route_qualification(&binding))?
-                == RouteQualificationStatus::Qualified
-            {
-                eligible.push((route.clone(), program));
-            }
+            eligible.push((route.clone(), program));
         }
         Ok(eligible)
     }
@@ -648,7 +615,7 @@ impl Router {
 
     /// One automatic hop for an ordinary Agent: the refused route's eligible
     /// fallbacks, unless this Agent already is that hop.
-    async fn cyber_policy_handoff_candidates(&self, source: &Agent) -> Result<Vec<String>> {
+    fn cyber_policy_handoff_candidates(&self, source: &Agent) -> Result<Vec<String>> {
         let unavailable = |message: String| Error::new(ErrorCode::HandoffUnavailable, message);
         if !self.inner.attention.provider_refusal.enabled {
             return Err(unavailable(
@@ -671,15 +638,14 @@ impl Router {
         }
         let refused_route = Self::agent_route_id(source);
         let candidates: Vec<String> = self
-            .cyber_policy_fallbacks(refused_route)
-            .await?
+            .cyber_policy_fallbacks(refused_route)?
             .into_iter()
-            .map(|(route, _)| route.qualification_profile().to_owned())
+            .map(|(route, _)| route.process_profile_id().to_owned())
             .filter(|profile| profile != &source.profile)
             .collect();
         if candidates.is_empty() {
             return Err(unavailable(format!(
-                "Route {refused_route} has no fallback route whose qualified profile has a model/list-verified cyber access program."
+                "Route {refused_route} has no fallback route with a distinct, non-standard cyber access program."
             )));
         }
         Ok(candidates)
@@ -693,7 +659,7 @@ impl Router {
     ) -> Result<(String, Value)> {
         let cyber_policy = route.reason == HandoffReason::CyberPolicy;
         let candidates = if cyber_policy {
-            self.cyber_policy_handoff_candidates(source).await?
+            self.cyber_policy_handoff_candidates(source)?
         } else {
             self.handoff_candidates(source, route)?
         };
@@ -991,7 +957,7 @@ impl Router {
             && !crate::adhoc::profile_command_exists(cmd)
         {
             preflight.profile_command_refusal.get_or_insert_with(|| {
-                crate::adhoc::missing_profile_command_refusal(name, &harness, cmd, None)
+                crate::adhoc::missing_profile_command_refusal(name, &harness, cmd)
             });
             return Ok(Err(RouteSkipReason::MissingProfileCommand));
         }

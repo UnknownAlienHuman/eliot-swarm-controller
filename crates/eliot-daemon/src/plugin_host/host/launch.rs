@@ -427,23 +427,6 @@ impl PluginHost {
                     "Agent generation has no recorded custody namespace",
                 ))
             })?;
-        if crate::adhoc::uses_qualified_executable(&agent.harness) {
-            let cmd = agent.profile_snapshot["cmd"].as_str().ok_or_else(|| {
-                AgentSpawnError::NotSpawned(Error::new(
-                    ErrorCode::ProfileError,
-                    "qualified Antigravity executable is missing",
-                ))
-            })?;
-            crate::adhoc::resolve_qualified_executable(
-                &self.state.store,
-                Some(&agent.profile),
-                &agent.harness,
-                Some(cmd),
-                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
-            )
-            .await
-            .map_err(AgentSpawnError::NotSpawned)?;
-        }
         let command = self
             .plugin_command(&agent.harness, Path::new(workspace), true, runtime_temp)
             .map_err(AgentSpawnError::NotSpawned)?;

@@ -1045,7 +1045,7 @@ impl Store {
                 data["code"] = json!(code.as_str());
             }
             let event = insert_task_event(tx, now, event_kind, &scope.task, data)?;
-            let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+            let mut events = persist_task_execution_transition_tx(tx, &transition, now)?;
             if event_kind == "task.false_done" && transition.state.false_done >= 2 {
                 events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }

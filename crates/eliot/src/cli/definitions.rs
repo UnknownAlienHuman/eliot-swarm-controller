@@ -3,19 +3,15 @@ use std::{fs::File, io::Read, path::Path};
 
 use eliot_core::api::{ConfigEditRequest, ConfigGetRequest, ConfigGetResponse, ExtensionConfig};
 use eliot_core::api::{
-    RouteQualification, RouteQualifyRequest, RoutesDefinition, RoutesEditRequest, RoutesGetRequest,
-    RoutesGetResponse, RoutesQualificationRequest, RoutesQualificationResponse,
-    TaskMutationResponse, TriggerFolderIntakeRequest, TriggersDefinition, TriggersEditRequest,
-    TriggersEditResponse, TriggersGetRequest, TriggersGetResponse, WorkflowDefinition,
-    WorkflowEditRequest, WorkflowGetRequest, WorkflowGetResponse,
+    RoutesDefinition, RoutesEditRequest, RoutesGetRequest, RoutesGetResponse, TaskMutationResponse,
+    TriggerFolderIntakeRequest, TriggersDefinition, TriggersEditRequest, TriggersEditResponse,
+    TriggersGetRequest, TriggersGetResponse, WorkflowDefinition, WorkflowEditRequest,
+    WorkflowGetRequest, WorkflowGetResponse,
 };
 use eliot_core::{Error, ErrorCode};
 
 use super::{
-    args::{
-        DefinitionsArgs, DefinitionsCommand, RoutesArgs, RoutesCommand, TriggersArgs,
-        TriggersCommand,
-    },
+    args::{DefinitionsArgs, DefinitionsCommand, TriggersArgs, TriggersCommand},
     render,
     support::{Failure, load_text, mutation_id},
 };
@@ -72,13 +68,13 @@ pub(crate) async fn run_config(
 }
 
 pub(crate) async fn run_routes(
-    args: RoutesArgs,
+    args: DefinitionsArgs,
     data_dir: impl AsRef<Path>,
     json_output: bool,
     id: Option<String>,
 ) -> Result<u8, Failure> {
     match args.command {
-        RoutesCommand::Definition(DefinitionsCommand::Get) => {
+        DefinitionsCommand::Get => {
             let request = RoutesGetRequest::default();
             let response: RoutesGetResponse =
                 crate::cli::support::call_typed(data_dir.as_ref(), "routes.get", &request)
@@ -90,7 +86,7 @@ pub(crate) async fn run_routes(
                 super::render::multiline(&routes_toml_text(&response)?, false);
             }
         }
-        RoutesCommand::Definition(DefinitionsCommand::Edit { file, expected_rev }) => {
+        DefinitionsCommand::Edit { file, expected_rev } => {
             let definition = RoutesDefinition::from_toml(&read_toml(&file)?)
                 .map_err(|error| Failure::new(2, error.to_string()))?;
             let request = RoutesEditRequest {
@@ -103,28 +99,6 @@ pub(crate) async fn run_routes(
                     .await
                     .map_err(Failure::for_mutation)?;
             render::reply(response, json_output, "invalid routes response")?;
-        }
-        RoutesCommand::Qualification => {
-            let request = RoutesQualificationRequest::default();
-            let response: RoutesQualificationResponse = crate::cli::support::call_typed(
-                data_dir.as_ref(),
-                "routes.qualification",
-                &request,
-            )
-            .await
-            .map_err(Failure::for_read)?;
-            render::reply(response, json_output, "invalid qualification response")?;
-        }
-        RoutesCommand::Qualify { route_id } => {
-            let request = RouteQualifyRequest {
-                id: mutation_id(id)?,
-                route_id,
-            };
-            let response: RouteQualification =
-                crate::cli::support::call_typed(data_dir.as_ref(), "routes.qualify", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            render::reply(response, json_output, "invalid qualification response")?;
         }
     }
     Ok(0)

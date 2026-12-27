@@ -517,7 +517,6 @@ impl CodexPlugin {
             "native.delete" => self.native_delete(&request.params).await,
             "native.turn_evidence" => crate::history::read(&request.params).await,
             "task.turn_evidence" => self.task_turn_evidence(&request.params).await,
-            "task.hooks.qualify" => self.task_hooks_qualify(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
             "agent.start" => Box::pin(self.start(&request.params, client)).await,
             "task.start" => Box::pin(self.task_start(&request.params, client)).await,

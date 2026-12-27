@@ -32,10 +32,6 @@ pub struct TaskAttemptStartParams {
     /// A continuation still needs native proof of the adopted Workspace.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retained_adopted_workspace: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_hook_surface: Option<crate::api::definitions::TaskHookSurface>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_hook_config: Option<[u8; 32]>,
 }
 
 impl TaskAttemptStartParams {

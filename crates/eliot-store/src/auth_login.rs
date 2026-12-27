@@ -512,6 +512,7 @@ impl Store {
 /// Reuse a live restriction without replacing its evidence or probe reservation.
 pub(super) fn recover_task_auth_scope_tx(
     tx: &Transaction<'_>,
+    task: &str,
     route: &core::AcceptedRouteBinding,
     refused_at: i64,
     now: i64,
@@ -530,8 +531,10 @@ pub(super) fn recover_task_auth_scope_tx(
     }
     let hold = provider_holds::record_task_launch_hold_tx(
         tx,
+        task,
         route,
         core::ProviderRestrictionKind::Auth,
+        false,
         now,
     )?;
     bind_task_auth_holds_tx(tx, &route.harness, Some(&hold.value))?;

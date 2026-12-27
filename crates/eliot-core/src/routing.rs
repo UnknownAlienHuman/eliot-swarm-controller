@@ -190,6 +190,12 @@ pub struct AcceptedRouteBinding {
 impl AcceptedRouteBinding {
     pub const SNAPSHOT_FIELD: &str = "accepted_route_binding";
 
+    pub fn matches_profile(&self, profile: &Value) -> Result<bool> {
+        Ok(profile["harness"].as_str() == Some(self.harness.as_str())
+            && crate::api::process_profile_revision(profile, Some(&self.process_profile_rev))?
+                == self.process_profile_rev)
+    }
+
     pub fn scope(&self) -> Result<String> {
         let identity = (
             &self.route_id,
@@ -214,7 +220,7 @@ impl AcceptedRouteBinding {
 
     /// True when both bindings name sessions owned by the same harness and
     /// account. Model, verified version, profile revision and route identity
-    /// drift under routine requalification; none of it changes which
+    /// drift under profile edits; none of it changes which
     /// harness and account own an adopted native session.
     pub fn same_session_owner(&self, other: &Self) -> bool {
         self.harness == other.harness && self.account_id == other.account_id

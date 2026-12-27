@@ -434,9 +434,9 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             Some("Edit or cancel the Task."),
         ),
         "cyber_policy_route" => (
-            "Swarm will continue on the first route in the refused route's fallback list whose qualified profile has a model/list-verified cyber access program.",
+            "Swarm will continue on the first route in the refused route's fallback list whose profile selects a different cyber access program.",
             Some(
-                "Add a qualified route with an approved cyber access program to the refused route's fallback list, or edit or cancel the Task.",
+                "Add a route with an approved cyber access program to the refused route's fallback list, or edit or cancel the Task.",
             ),
         ),
         "review_custody" => (
@@ -444,7 +444,7 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             None,
         ),
         "review_admission" => (
-            "Swarm will assign a reviewer when custody, a qualified route and capacity permit.",
+            "Swarm will assign a reviewer when custody, a route and capacity permit.",
             None,
         ),
         "review_verdict" => (
@@ -452,11 +452,11 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             None,
         ),
         "review_route" => (
-            "Swarm will retry reviewer admission when a qualified route has capacity.",
+            "Swarm will retry reviewer admission when a route has capacity.",
             None,
         ),
         "review_independent_route" => (
-            "Swarm will retry reviewer admission when a different qualified model has capacity.",
+            "Swarm will retry reviewer admission when a different model has capacity.",
             None,
         ),
         "review_scan_pending" => (

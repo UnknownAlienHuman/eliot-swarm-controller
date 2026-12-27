@@ -5,7 +5,7 @@ use eliot_core::api::harness::{
     ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
-use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, TaskRouteCapability};
+use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities};
 use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::adhoc_launch;
 use serde_json::Value;
@@ -14,9 +14,6 @@ use crate::profile::{QWEN_EFFORTS, QWEN_MODES};
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
-        task_route_minimum: Some([0, 30, 0]),
-        task_route_capabilities: &TaskRouteCapability::REQUIRED,
-        task_route_capability_probe: Some(crate::install::task_route_capability_probe),
         detached_runtime: true,
         agent_runtime_deadlines: true,
         // Qwen Code compacts through native `/compress` prompt text; ACP has

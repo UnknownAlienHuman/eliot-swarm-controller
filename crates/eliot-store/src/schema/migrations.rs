@@ -950,8 +950,9 @@ impl Store {
                 .and_then(|s| serde_json::from_str::<core::AcceptedRouteBinding>(s).ok())
                 .zip(refused_at)
             {
-                let scope =
-                    auth_login::recover_task_auth_scope_tx(tx, &route, refused_at, now, events)?;
+                let scope = auth_login::recover_task_auth_scope_tx(
+                    tx, &task, &route, refused_at, now, events,
+                )?;
                 ("provider", scope)
             } else {
                 (core::TaskBlocker::Access.reason(), None)

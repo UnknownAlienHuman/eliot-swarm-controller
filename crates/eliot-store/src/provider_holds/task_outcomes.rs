@@ -223,8 +223,10 @@ pub(crate) fn task_turn_start_receipt_pending(
 
 pub(crate) fn record_task_launch_hold_tx(
     tx: &Transaction<'_>,
+    task: &str,
     route: &core::AcceptedRouteBinding,
     kind: ProviderRestrictionKind,
+    spawn_refused: bool,
     now: i64,
 ) -> Result<Change<String>> {
     let mut scope = route.scope()?;
@@ -250,9 +252,21 @@ pub(crate) fn record_task_launch_hold_tx(
         }
         scope = blocking;
     }
+    let refused_starts: i64 = if spawn_refused {
+        tx.query_row(
+            "SELECT COUNT(*) FROM task_runtime_intents
+             WHERE task_id=?1 AND kind='start' AND state='refused'",
+            [task],
+            |row| row.get(0),
+        )
+        .map_err(sql_error!())?
+    } else {
+        0
+    };
     let restriction = ProviderRestriction {
         kind,
-        retry_after: None,
+        // A local spawn failure has no provider endpoint to probe.
+        retry_after: spawn_refused.then(|| next_automatic_probe_at(now, refused_starts)),
         code: Some(kind.as_str().to_owned()),
         http_status: None,
     };

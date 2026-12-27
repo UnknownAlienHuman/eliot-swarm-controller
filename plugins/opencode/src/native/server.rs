@@ -664,7 +664,7 @@ impl OwnedServer {
         } else {
             command.spawn().map_err(|error| {
                 Error::new(
-                    ErrorCode::NativeSpawn,
+                    ErrorCode::NativeSpawnRefused,
                     capture.redact_text(&format!(
                         "could not start the configured OpenCode serve: {error}"
                     )),

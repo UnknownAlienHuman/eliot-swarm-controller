@@ -9,7 +9,7 @@ use eliot_core::api::{
 use eliot_core::{
     AnalysisSubject, AttemptRole, AttemptStatus, CommandScope, NativeWorkEvidence,
     RouteIndependence, TaskAttempt, TaskExecutionEvent,
-    api::{RouteQualificationBinding, TaskStatus, WorkflowDefinition},
+    api::{TaskStatus, WorkflowDefinition},
 };
 
 mod admission;
@@ -86,7 +86,6 @@ pub(super) const REVIEW_ASSIGNMENT: &str = "task.review.assign";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskAnalysisRoute {
     pub binding: AcceptedRouteBinding,
-    pub qualification: RouteQualificationBinding,
     pub independence: RouteIndependence,
 }
 
@@ -295,7 +294,7 @@ impl Store {
                     return Err(Error::new(ErrorCode::StaleSubject,"Analysis subject already settled"));
                 }
             }
-            let mut events = persist_task_execution_transition_tx(tx,&transition,None,now)?;
+            let mut events = persist_task_execution_transition_tx(tx,&transition,now)?;
             let recorded = insert_task_event(tx,now,"task.verdict_recorded",&scope.task,json!({"scope":scope,"verdict":verdict}))?;
             events.push(recorded.clone());
             if aggregate && request.kind == TaskVerdictKind::Review
@@ -1417,12 +1416,7 @@ fn enter_task_analysis_packet_tx(
                 }
             };
             let transition = reduce_task_execution(&state, &event)?;
-            events.extend(persist_task_execution_transition_tx(
-                tx,
-                &transition,
-                None,
-                now,
-            )?);
+            events.extend(persist_task_execution_transition_tx(tx, &transition, now)?);
             transition.state.held_reason
         };
     events.push(insert_task_event(

@@ -1417,7 +1417,7 @@ pub(super) fn previous_manager_omission_on(
              AND i.kind='stop' AND i.state='confirmed_absent' AND i.source_state='closed'
              AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason') ELSE i.reason END
                ='missing_report'
-             AND c.stop_proof_json IS NOT NULL AND c.qualification_binding_json IS NOT NULL
+             AND c.stop_proof_json IS NOT NULL
              AND NOT EXISTS (
                SELECT 1 FROM task_analysis_subjects seen
                WHERE seen.task_id=?1 AND seen.rev=?2 AND seen.gen=?3
@@ -1476,7 +1476,7 @@ pub(super) fn repeated_analyst_omission_on(
              AND i.kind='stop' AND i.state='confirmed_absent' AND i.source_state='closed'
              AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason') ELSE i.reason END='missing_report'
              AND CASE WHEN json_valid(i.reason) THEN json_type(i.reason,'$.analysis_repair_pending') IS NULL ELSE 1 END
-             AND c.stop_proof_json IS NOT NULL AND c.qualification_binding_json IS NOT NULL
+             AND c.stop_proof_json IS NOT NULL
          )
          SELECT latest.op_id FROM proved latest WHERE latest.attempt_id=?4
          AND EXISTS (SELECT 1 FROM proved prior WHERE prior.attempt_id<>?4)",
@@ -1486,7 +1486,7 @@ pub(super) fn repeated_analyst_omission_on(
 }
 
 pub(super) struct ReviewFailure {
-    pub qualification: RouteQualificationBinding,
+    pub binding: AcceptedRouteBinding,
     pub outcome: String,
     pub stop: CommandScope,
 }
@@ -1500,7 +1500,7 @@ pub(super) fn review_failures_on(
 ) -> Result<Vec<ReviewFailure>> {
     let (task, rev, generation) = subject.coordinates();
     let mut statement = db!(conn.prepare_cached(
-        "SELECT c.qualification_binding_json,i.reason,i.scope_json,
+        "SELECT a.route_binding_json,i.reason,i.scope_json,
            (SELECT s.state FROM task_counter_observations o
             JOIN task_detector_steers s ON s.source_seq=o.source_seq AND s.attempt_id=o.attempt_id
               AND s.op_id=?5 || o.source_seq
@@ -1518,7 +1518,7 @@ pub(super) fn review_failures_on(
          WHERE a.task_id=?1 AND a.authorized_rev=?2 AND i.rev=?2 AND a.gen=?3
            AND i.kind='stop' AND i.state='confirmed_absent'
            AND a.role='reviewer' AND a.status='stopped' AND r.digest=?4 AND r.method=?7
-           AND c.stop_proof_json IS NOT NULL AND c.qualification_binding_json IS NOT NULL
+           AND c.stop_proof_json IS NOT NULL
            AND a.attempt_id NOT IN (
              SELECT attempt.value FROM task_analysis_subjects d,
                json_each(d.evidence,'$.stop.failures') failure,
@@ -1547,7 +1547,7 @@ pub(super) fn review_failures_on(
         };
         let Some(outcome) = outcome else { continue };
         failures.push(ReviewFailure {
-            qualification: decode_runtime_json(&db!(row.get::<_, String>(0)))?,
+            binding: decode_runtime_json(&db!(row.get::<_, String>(0)))?,
             outcome,
             stop: decode_runtime_json(&db!(row.get::<_, String>(2)))?,
         });
@@ -1706,9 +1706,9 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
             budget_charge,native_work,deadline_ms,route_binding_json,created_at,updated_at)
          VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'prior',1,'manager',1,'stopped','spent','observed',0,'{}',1,1);
          INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
-            stop_proof_json,qualification_binding_json,updated_at)
-         VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'manager','task','{}','{}',1),
-                ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'prior','task','{}','{}',1);
+            stop_proof_json,updated_at)
+         VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'manager','task','{}',1),
+                ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,'prior','task','{}',1);
          INSERT INTO task_counter_observations (attempt_id,runtime_id,native_turn_id,
             task_id,rev,gen,source_seq,digest,applied,outcome)
          VALUES ('prior','prior-runtime','first','01ARZ3NDEKTSV4RRFFQ69G5FAV',1,1,99,x'00',0,'null'),
@@ -1800,11 +1800,15 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
              VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,?1,1,'analyst',?2,'stopped','spent','observed',0,?3,10,10)",
             params![id,n,binding.to_string()],
         ).unwrap();
-        store.connection.execute(
-            "INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
-               stop_proof_json,qualification_binding_json,updated_at)
-             VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,?1,'task','{}','{}',10)", [id],
-        ).unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
+               stop_proof_json,updated_at)
+             VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FAV',1,?1,'task','{}',10)",
+                [id],
+            )
+            .unwrap();
         store.connection.execute(
             "INSERT INTO task_counter_observations(attempt_id,runtime_id,native_turn_id,task_id,
                rev,gen,source_seq,digest,applied,outcome)

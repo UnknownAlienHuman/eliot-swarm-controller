@@ -155,14 +155,13 @@ impl Store {
                 let (routes_rev, route) = if replay_adopt_outcome.is_some() {
                     candidates.into_iter().find(|(_, route)| route.id == request.route_id)
                 } else {
-                    admission_gate::first_available_executor_on(tx, candidates, &[])?
+                    admission_gate::first_available_executor_on(tx, candidates, None)?
                 }.ok_or_else(|| Error::new(ErrorCode::ProfileError, "No Task executor route is selected"))?;
                 let binding = claim.route_binding.as_ref().ok_or_else(|| {
                     Error::new(ErrorCode::ScopeMismatch, "Task adoption requires a bound route")
                 })?;
                 if routes_rev != binding.routes_rev
-                    || route.id != binding.route_id
-                    || route.qualification_profile() != binding.process_profile_id
+                    || !route.matches_binding(binding)
                     || !route.has_task_model()
                 {
                     return Err(Error::new(

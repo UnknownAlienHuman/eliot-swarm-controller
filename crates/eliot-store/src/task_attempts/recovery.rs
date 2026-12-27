@@ -375,7 +375,7 @@ impl Store {
                     }
                 };
                 let recovery = reduce_task_execution(&state, &event)?;
-                let events = persist_task_execution_transition_tx(tx, &recovery, None, now)?;
+                let events = persist_task_execution_transition_tx(tx, &recovery, now)?;
                 let stop_scope = recovery.intents.iter().find_map(|intent| match intent {
                     TaskExecutionIntent::Stop { scope, .. } => Some(scope.clone()), _ => None,
                 }).ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task recovery did not create a stop fence"))?;
@@ -393,7 +393,7 @@ impl Store {
                     stop_op_id: stop_scope.op_id.clone(),
                 })?;
                 super::super::tasks::set_provider_wait_tx(tx, &start.task, Some(hold))?;
-                events.extend(persist_task_execution_transition_tx(tx, &held, None, now)?);
+                events.extend(persist_task_execution_transition_tx(tx, &held, now)?);
                 stopping = held.state;
             }
             let retry_manager = intent.attempt.role == AttemptRole::Manager && stop_scope.op_id == stop_op_id
@@ -447,7 +447,7 @@ impl Store {
             if let Some(drained) = &prepared.drained_instance {
                 intents::record_drained_task_instance_tx(tx, start, drained)?;
             }
-            events.extend(persist_task_execution_transition_tx(tx, &settled, None, now)?);
+            events.extend(persist_task_execution_transition_tx(tx, &settled, now)?);
             if retry {
                 transitions::clear_recovered_process_tx(tx, start, now)?;
             }

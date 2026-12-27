@@ -125,7 +125,7 @@ mod coordination;
 pub use coordination::MAX_VAR_WRITE_GROUP;
 
 mod dispatch;
-pub use dispatch::{GroupedUserEventOutcome, HARNESS_UPGRADE_PRINCIPAL, MAX_DISPATCH_GROUP};
+pub use dispatch::{GroupedUserEventOutcome, MAX_DISPATCH_GROUP};
 mod event_coverage;
 mod fleet;
 mod git;
@@ -333,11 +333,6 @@ mod store_regression_tests {
                 "process_profile_rev":"fixture"
             }},
             "basis":"fixture",
-            "qualification":{"version":"1","target":{
-                "route_id":"fixture","harness":harness,"model":"fixture","account_id":"fixture",
-                "process_profile_id":"fixture","process_profile_rev":"fixture",
-                "credential_selector":null,"executable":null
-            }},
             "decision_id":null
         });
         {

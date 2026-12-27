@@ -14,8 +14,7 @@ use eliot_core::{
     Agent, AgentState, Command, CommandState, CompactionFailure, Error, Event, FailureOrigin,
     InjectPoint, Result, SecretPolicy, SubmitCommand, WorkspacePhase,
     api::{
-        FrozenGitFetch, HarnessCapabilities, ProjectRegistrationView, RouteQualificationBinding,
-        configure_uses_native_session,
+        FrozenGitFetch, HarnessCapabilities, ProjectRegistrationView, configure_uses_native_session,
     },
     classify_dispatched_error,
 };
@@ -91,10 +90,7 @@ struct StartInputs {
     resume_source_state: Option<Value>,
 }
 
-enum StartBinding {
-    Launch(Agent, eliot_plugin::protocol::ProfileStoreResult),
-    Resume(Agent, Box<RouteQualificationBinding>),
-}
+type StartBinding = (Agent, eliot_plugin::protocol::ProfileStoreResult);
 
 impl Router {
     pub(super) fn process_command(
@@ -1033,19 +1029,9 @@ impl Router {
                         return None;
                     }
                 };
-                Some(StartBinding::Launch(agent, binding))
+                Some((agent, binding))
             } else {
                 None // Fake retains its ordinary dispatch; no metadata filesystem I/O.
-            }
-        } else if let Some(agent) = resume_agent {
-            match self.qualified_resume_executable(&agent, true).await {
-                Ok(binding) => {
-                    binding.map(|binding| StartBinding::Resume(agent, Box::new(binding)))
-                }
-                Err(error) => {
-                    self.reject_undispatched_error(id, &error).await;
-                    return None;
-                }
             }
         } else {
             None
@@ -1247,22 +1233,8 @@ impl Router {
                     }
                 }
                 let dispatched = match start_binding {
-                    Some(StartBinding::Launch(expected_agent, binding)) => store
+                    Some((expected_agent, binding)) => store
                         .dispatch_with_native_store_binding(id, now_ms(), expected_agent, binding)
-                        .map(|change| {
-                            (
-                                change.value,
-                                eliot_store::SendInput::default(),
-                                change.events,
-                            )
-                        }),
-                    Some(StartBinding::Resume(expected_agent, binding)) => store
-                        .dispatch_resume(
-                            id,
-                            now_ms(),
-                            Some((expected_agent, binding)),
-                            resume.expect("resume inputs"),
-                        )
                         .map(|change| {
                             (
                                 change.value,
@@ -1313,7 +1285,7 @@ impl Router {
                         ))
                     }
                     None if command.verb == "resume" => store
-                        .dispatch_resume(id, now_ms(), None, resume.expect("resume inputs"))
+                        .dispatch_resume(id, now_ms(), resume.expect("resume inputs"))
                         .map(|change| {
                             (
                                 change.value,

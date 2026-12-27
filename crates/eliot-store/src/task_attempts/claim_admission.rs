@@ -202,7 +202,6 @@ pub(super) fn role_route_admission_blocker_on(
     conn: &Connection,
     project_id: &str,
     binding: &AcceptedRouteBinding,
-    qualification: &RouteQualificationBinding,
     scope: Option<&CommandScope>,
 ) -> Result<Option<ClaimBlocker>> {
     let routes = definitions::routes(conn)?;
@@ -215,36 +214,20 @@ pub(super) fn role_route_admission_blocker_on(
     let project = crate::projects::project_registration_tx(conn, project_id)?;
     let eligible = route.filter(|route| {
         binding.routes_rev == routes.routes_rev
-            && route.harness == binding.harness
-            && route.model == binding.model
-            && route.account == binding.account_id
-            && qualification.target.matches_route(route)
-            && qualification.target.process_profile_id == binding.process_profile_id
-            && qualification.target.process_profile_rev.as_deref()
-                == Some(binding.process_profile_rev.as_str())
-            && qualification.version.as_deref() == Some(binding.verified_version.as_str())
+            && route.matches_binding(binding)
             && project.as_ref().is_some_and(|project| {
                 project.profiles.is_empty()
                     || project
                         .profiles
                         .iter()
-                        .any(|profile| profile == route.qualification_profile())
+                        .any(|profile| profile == route.process_profile_id())
             })
     });
     if eligible.is_none() {
         return Ok(Some(manager_blocker(
-            ClaimBlockerReason::RouteQualification,
+            ClaimBlockerReason::Definition,
             &binding.route_id,
             "The selected role route changed before admission",
-        )));
-    }
-    if definitions::check_task_route_qualification(conn, qualification)?
-        != RouteQualificationStatus::Qualified
-    {
-        return Ok(Some(manager_blocker(
-            ClaimBlockerReason::RouteQualification,
-            &binding.route_id,
-            "The selected role route is not qualified",
         )));
     }
     task_account_blocker_on(conn, binding, scope)
@@ -255,7 +238,6 @@ pub(super) fn admit_auxiliary_attempt_tx(
     state: &TaskExecutionState,
     attempt: TaskAttempt,
     start_op_id: &str,
-    qualification: &RouteQualificationBinding,
     now: i64,
 ) -> Result<Vec<Event>> {
     let transition = reduce_task_execution(
@@ -265,7 +247,7 @@ pub(super) fn admit_auxiliary_attempt_tx(
             start_op_id: start_op_id.to_owned(),
         },
     )?;
-    persist_task_execution_transition_tx(tx, &transition, Some(qualification), now)
+    persist_task_execution_transition_tx(tx, &transition, now)
 }
 
 pub(super) fn sync_manager_admission_wait(
@@ -662,8 +644,7 @@ pub(super) fn same_blocker(
     previous.is_some_and(|previous| {
         previous.reason == next.reason
             && previous.blocking_ids == next.blocking_ids
-            && (next.reason != ClaimBlockerReason::RouteQualification
-                || previous.detail == next.detail)
+            && (next.reason != ClaimBlockerReason::Definition || previous.detail == next.detail)
     })
 }
 
@@ -671,7 +652,6 @@ pub(super) fn blocker_next_step(blocker: &ClaimBlocker) -> String {
     match blocker.retry_at_ms {
         Some(at) => format!("The scheduler will retry after the recorded wait at {at} ms."),
         None => match blocker.reason {
-            ClaimBlockerReason::RouteQualification => "The scheduler will recheck route qualification on its next pass.".into(),
             ClaimBlockerReason::Dependencies => "The scheduler will retry when the listed dependencies finish.".into(),
             ClaimBlockerReason::PriorCustody => "The scheduler will retry after prior Attempt custody is proven closed.".into(),
             ClaimBlockerReason::Definition => "The scheduler will retry after the Task definition or Project registration is corrected.".into(),
@@ -687,9 +667,6 @@ pub(super) fn blocker_owner_action(reason: ClaimBlockerReason) -> Option<String>
     match reason {
         ClaimBlockerReason::Definition => {
             Some("Review the Task definition and registered Project binding.".into())
-        }
-        ClaimBlockerReason::RouteQualification => {
-            Some("Qualify or repair the selected executor route.".into())
         }
         _ => None,
     }
@@ -783,7 +760,7 @@ impl Store {
                 let review = reduce_task_execution(&state, &TaskExecutionEvent::AggregateChildrenDone)?;
                 crate::tasks::store_task_aggregate_report_tx(tx, &current, &result)?;
                 crate::tasks::pin_task_workflow_tx(tx, &current.task_id, workflow_rev)?;
-                events.extend(persist_task_execution_transition_tx(tx, &review, None, now)?);
+                events.extend(persist_task_execution_transition_tx(tx, &review, now)?);
                 events.push(insert_task_event(
                     tx, now, "task.aggregate_report_ready", &current.task_id, json!({"task_id":current.task_id,"rev":current.rev,"gen":current.r#gen}),
                 )?);
@@ -819,7 +796,7 @@ impl Store {
                 );
                 if choice.independence == independence
                     && role_route_admission_blocker_on(
-                        tx, &current.project_id, &choice.binding, &choice.qualification,
+                        tx, &current.project_id, &choice.binding,
                         Some(&scope),
                     )?.is_none()
                 {
@@ -833,7 +810,7 @@ impl Store {
                     &format!("task:{}", current.task_id),
                     Some(&core::api::OwnerWait {
                         reason: "The aggregate report is waiting for an eligible reviewer.".into(),
-                        next_step: "Retry admission when route qualification or capacity changes.".into(),
+                        next_step: "Retry admission when routing or capacity changes.".into(),
                         next_at_ms: None,
                         owner_action: None,
                     }),
@@ -861,7 +838,7 @@ impl Store {
                 independence: Some(choice.independence),
             };
             events.extend(admit_auxiliary_attempt_tx(
-                tx, &state, attempt, start_op_id, &choice.qualification, now,
+                tx, &state, attempt, start_op_id, now,
             )?);
             let core::api::TaskResult::Report { payload_digest, .. } = &result else {
                 return Err(Error::new(ErrorCode::SourceIntegrity, "Aggregate review requires a frozen report"));

@@ -23,7 +23,6 @@ pub(crate) struct ResumeGenerationArgs<'a> {
     pub(crate) native_scope: &'a str,
     pub(crate) native_ref: &'a str,
     pub(crate) clear_native: bool,
-    pub(crate) profile_snapshot: Option<&'a str>,
 }
 pub(crate) struct CreateAgentArgs<'a> {
     pub(crate) project: &'a str,
@@ -254,7 +253,6 @@ pub(crate) fn resume_generation(
              pending = '[]', token = ?2, updated_at = ?3,
              native_scope = CASE WHEN ?8 THEN NULL ELSE native_scope END,
              native_ref = CASE WHEN ?8 THEN NULL ELSE native_ref END,
-             profile_snapshot = COALESCE(?9, profile_snapshot),
              custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1)
          WHERE id = ?4 AND generation = ?5
            AND state IN ('stopped', 'failed', 'lost')
@@ -268,7 +266,6 @@ pub(crate) fn resume_generation(
             a.native_scope,
             a.native_ref,
             a.clear_native,
-            a.profile_snapshot
         ],
     )
 }

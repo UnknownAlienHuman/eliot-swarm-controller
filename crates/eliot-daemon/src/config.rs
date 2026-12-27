@@ -1628,9 +1628,7 @@ pub(crate) fn harness_secret_refs(profile: &Value) -> impl Iterator<Item = &str>
     .flatten()
 }
 
-pub(crate) fn process_restrictions(
-    profile: &Value,
-) -> core::Result<core::api::ProcessRestrictions> {
+fn process_restrictions(profile: &Value) -> core::Result<core::api::ProcessRestrictions> {
     profile
         .get("process_requirements")
         .map(|requirements| {
@@ -1643,39 +1641,6 @@ pub(crate) fn process_restrictions(
         })
         .transpose()
         .map(Option::unwrap_or_default)
-}
-
-pub(crate) fn unverified_process_restriction(
-    requirements: core::api::ProcessRestrictions,
-) -> Option<core::api::RouteQualificationRefusal> {
-    use core::api::RouteQualificationRefusal;
-
-    if requirements.require_os_isolation {
-        Some(RouteQualificationRefusal::OsIsolationUnverified)
-    } else if requirements.require_network_isolation {
-        Some(RouteQualificationRefusal::NetworkIsolationUnverified)
-    } else if requirements.require_detached_custody {
-        Some(RouteQualificationRefusal::DetachedCustodyUnverified)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn shell_credential_protection_refusal(
-    harness: &str,
-    restrictions: core::api::ProcessRestrictions,
-) -> Option<core::api::RouteQualificationRefusal> {
-    use core::api::RouteQualificationRefusal as Refusal;
-
-    if restrictions.require_shell_credential_protection && harness == "claude" && cfg!(windows) {
-        return Some(Refusal::ClaudeShellProtectionNativeWindows);
-    }
-    (restrictions.require_shell_credential_protection
-        && (!cfg!(target_os = "linux")
-            || core::api::HarnessCapabilities::of(harness)
-                .shell_credential_protection
-                .is_none()))
-    .then_some(Refusal::ShellCredentialProtectionUnsupported)
 }
 
 fn scope_managed_secret_refs(config: &FileConfig, snapshot: &mut Value) {
@@ -1753,14 +1718,10 @@ fn captured_store_inputs_valid(values: &JsonMap<String, Value>) -> bool {
 fn prepare_process_environment(
     profile: &Value,
 ) -> core::Result<(JsonMap<String, Value>, Option<String>)> {
-    let restrictions = process_restrictions(profile)?;
-    let harness = profile["harness"].as_str().unwrap_or_default();
-    if let Some(reason) = unverified_process_restriction(restrictions)
-        .or_else(|| shell_credential_protection_refusal(harness, restrictions))
-    {
+    if !process_restrictions(profile)?.is_empty() {
         return Err(core::Error::new(
             ErrorCode::Unsupported,
-            reason.description(),
+            "The requested process isolation is not supported",
         ));
     }
     let captured = profile
@@ -2994,10 +2955,11 @@ fn snapshot_from_entry(
         );
     }
     if !entry.process_requirements.is_empty() {
-        snapshot.insert(
-            "process_requirements".to_owned(),
-            json!(entry.process_requirements),
-        );
+        return Err(site.error(
+            "process_requirements",
+            "the requested process isolation is not supported",
+            ErrorCode::Unsupported,
+        ));
     }
     let tail = validate_profile_tail(name, entry, table_offset, source)?;
     if let Some(freeze_native_route) = mapping.route {

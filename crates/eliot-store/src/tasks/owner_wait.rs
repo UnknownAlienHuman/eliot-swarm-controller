@@ -272,7 +272,7 @@ pub(crate) fn task_owner_wait_on(
             _ => {}
         }
     }
-    if let Some(route_wait) = core::TaskRouteWait::from_reason(reason) {
+    if core::TaskRouteWait::from_reason(reason).is_some() {
         let (route, profile, rev): (String, String, i64) = db!(conn.query_row(
             "SELECT json_extract(a.route_binding_json,'$.route_id'),
                     json_extract(a.route_binding_json,'$.process_profile_id'),t.rev
@@ -280,16 +280,11 @@ pub(crate) fn task_owner_wait_on(
             [task],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ));
-        wait.next_step = match route_wait {
-            core::TaskRouteWait::Missing => format!(
-                "Retained route {route} is absent from the accepted routes. Swarm will recheck it after restoration."
-            ),
-            core::TaskRouteWait::Qualification => format!(
-                "Route {route} cannot resume with the original profile {profile}. Swarm will recheck that revision automatically. Qualifying a changed profile cannot update this Attempt."
-            ),
-        };
+        wait.next_step = format!(
+            "Swarm will recheck the retained route {route} and profile {profile} after restoration."
+        );
         wait.owner_action = Some(format!(
-            "Restore the original route {route} and profile {profile}. If only the executable changed, requalify that original route. Otherwise cancel with `swarm task cancel --task-id {task} --expected-rev {rev} --reason route-unavailable`."
+            "Restore the original route {route} and profile {profile}, or cancel with `swarm task cancel --task-id {task} --expected-rev {rev} --reason route-unavailable`."
         ));
         return Ok(wait);
     }

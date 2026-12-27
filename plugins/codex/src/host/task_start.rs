@@ -516,8 +516,8 @@ impl CodexPlugin {
                 local_start_plan_profile_error("Codex app-server route is unavailable")
             })?;
         args.splice(app_server..app_server, overrides);
-        let hook_config = HookConfig::for_route(params.task_hook_surface, params.task_hook_config);
-        // An unqualified or observation-only thread must not be able to use
+        let hook_config = cfg!(windows).then(HookConfig::candidate);
+        // An observation-only thread must not be able to use
         // a callback even if a resumed or user-supplied hook invokes it.
         let stop_secret = if hook_config.as_ref().is_some_and(HookConfig::can_block) {
             params.task_stop_secret.as_str()
@@ -776,19 +776,7 @@ impl CodexPlugin {
             return Err(error);
         }
         let hooks = if let Some(config) = &hook_config {
-            let mut hooks = TaskHooks::read(client, native_ref, config).await;
-            if params.task_hook_surface == Some(CodexAppServer0174)
-                && let Some(expected) = params.task_hook_config
-            {
-                if config.can_block() && hooks.configuration_digest() != Some(expected) {
-                    return Err(Error::new(
-                        ErrorCode::ProfileError,
-                        "Codex Task Stop hook did not match its qualified thread configuration",
-                    ));
-                }
-                hooks.restrict_to_config(expected);
-            }
-            Some(hooks)
+            Some(TaskHooks::read(client, native_ref, config).await)
         } else {
             None
         };
@@ -822,7 +810,7 @@ impl CodexPlugin {
         .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex omitted the managed reporting inventory"))?
         .map_err(|error| {
             let message = format!(
-                "Codex Task reporting could not be qualified: {}. Check the managed Swarm MCP configuration for this route",
+                "Codex Task reporting is unavailable: {}. Check the managed Swarm MCP configuration for this route",
                 error.message
             );
             error.with_message(message)

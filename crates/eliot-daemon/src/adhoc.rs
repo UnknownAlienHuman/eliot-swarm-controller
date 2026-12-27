@@ -22,8 +22,8 @@ use eliot_core as core;
 use eliot_core::ErrorCode;
 use eliot_plugin::install::{
     InstallDiscovery, InstallStrategy, discovery_for, find_on_path, is_native_executable,
-    is_script_wrapper, linux_file_revision, local_roots, native_exe_name, parse_cli_version,
-    path_search_dirs, probe_candidate_paths_with,
+    is_script_wrapper, linux_file_revision, local_roots, native_exe_name, path_search_dirs,
+    probe_candidate_paths_with,
 };
 use eliot_plugin::session::split_provider_model;
 use eliot_plugin::sync::LockExt;
@@ -249,7 +249,9 @@ pub(crate) fn adhoc_snapshot(
             snapshot.insert("auth_integration".to_owned(), Value::from(selector));
         }
         snapshot.insert("cmd".to_owned(), Value::from(validated));
-    } else if !matches!(discovery_for(&harness)?.strategy, InstallStrategy::ByName) {
+    } else if !catalogue_only
+        && !matches!(discovery_for(&harness)?.strategy, InstallStrategy::ByName)
+    {
         return Err(core::Error::new(
             ErrorCode::ProfileError,
             format!("ad-hoc {harness} launch requires a discovered native cmd"),
@@ -322,10 +324,8 @@ fn validate_profile_cmd(profile: &str, harness: &str, cmd: &str) -> core::Result
     Ok(cmd)
 }
 
-/// Async `discover_cmd_for_harness` for Tokio handlers: candidate
-/// enumeration plus the bounded `--version` probes runs on the blocking
-/// pool, so slow native CLIs never stall async command/event service while
-/// cached catalogue data already exists.
+/// Resolve an installed command without executing it. Diagnostic version
+/// reads are kept in the inventory path, not on the launch path.
 pub(crate) async fn discover_cmd_until(
     harness: &str,
     deadline: Instant,
@@ -357,24 +357,14 @@ pub(crate) async fn blocking_discovery<T: Send + 'static>(
     }
 }
 
-/// Whether `cmd` satisfies the harness's declared CLI identity gate.
-/// Harnesses without an identity gate accept any resolved executable.
-/// Adapter-owned declarations are registered in `eliot_plugin::install` by
-/// the `eliot` composition root; the daemon holds no per-harness branch.
-/// Resolve the installed executable from the owning plugin's declaration.
-/// Codex's default launch keeps its native PATH resolution; readers pin the
-/// resolved executable before probing.
 fn discover_cmd_for_harness(harness: &str, deadline: Instant) -> core::Result<Option<String>> {
     discovery_remaining(deadline)?;
     let decl = discovery_for(harness)?;
     match decl.strategy {
         InstallStrategy::ByName => Ok(None),
-        InstallStrategy::FirstExisting | InstallStrategy::MetadataVersion(_) => {
-            discover_first_existing(&decl)
-        }
-        InstallStrategy::NewestVerified => {
-            discover_newest_verified(&decl, deadline).map(|candidate| Some(candidate.cmd))
-        }
+        InstallStrategy::FirstExisting
+        | InstallStrategy::MetadataVersion(_)
+        | InstallStrategy::NewestVerified => discover_first_existing(&decl),
     }
 }
 
@@ -401,43 +391,6 @@ fn discover_first_existing(decl: &InstallDiscovery) -> core::Result<Option<Strin
         }
     }
     Err((decl.not_found)(!paths.is_empty(), &searched))
-}
-
-/// Probe the enumerated candidates with `--version` and take the newest
-/// parseable result. Filesystem hits are cheap, process launches are
-/// bounded by the shared candidate cap.
-fn discover_newest_verified(
-    decl: &InstallDiscovery,
-    deadline: Instant,
-) -> core::Result<core::api::HarnessCandidate> {
-    let paths = (decl.candidates)()?;
-    let mut timed_out_version = None;
-    let candidates = probe_candidate_paths_with(paths, |cmd| {
-        match probe_native_version(cmd, None, deadline) {
-            Ok(version) => version,
-            Err(error) => {
-                if error.code == ErrorCode::Timeout
-                    && let Some(label_of) = decl.timeout_label
-                    && let Some(labelled) =
-                        label_of(cmd).and_then(|label| parse_cli_version(&label))
-                {
-                    timed_out_version = timed_out_version.max(Some(labelled));
-                }
-                None
-            }
-        }
-    });
-    discovery_remaining(deadline)?;
-    let searched = (decl.searched)();
-    let best = verified_candidate_from_candidates(&candidates)
-        .ok_or_else(|| (decl.not_found)(!candidates.is_empty(), &searched))?;
-    let version = best.version.as_deref().and_then(parse_cli_version);
-    if let (Some(timeout_newer), Some(version)) = (decl.timeout_newer, version)
-        && timed_out_version.is_some_and(|timed_out| timed_out > version)
-    {
-        return Err(timeout_newer());
-    }
-    Ok(best.clone())
 }
 
 /// Check the presence of an explicit command without probing or executing it.
@@ -476,36 +429,7 @@ pub(crate) fn discover_ranked_candidates(
     }
     let paths = (decl.candidates)().unwrap_or_default();
     probe_candidate_paths_with(paths, |cmd| {
-        probe_native_version(cmd, None, deadline).ok().flatten()
-    })
-}
-
-fn discover_ranked_candidate(
-    harness: &str,
-    deadline: Instant,
-) -> core::Result<core::api::HarnessCandidate> {
-    let decl = discovery_for(harness)?;
-    if !matches!(decl.strategy, InstallStrategy::NewestVerified) {
-        return Err(core::Error::new(
-            ErrorCode::Unsupported,
-            "native install declaration does not rank candidates",
-        ));
-    }
-    discover_newest_verified(&decl, deadline)
-}
-
-fn verified_candidate_from_candidates(
-    candidates: &[core::api::HarnessCandidate],
-) -> Option<&core::api::HarnessCandidate> {
-    // Discovery sorts parseable versions newest-first and leaves failed,
-    // timed-out, or unparseable probes at the end. Skip those entries rather
-    // than letting one obscure the newest version that was verified.
-    candidates.iter().find(|candidate| {
-        candidate
-            .version
-            .as_deref()
-            .and_then(parse_cli_version)
-            .is_some()
+        probe_native_version(cmd, deadline).ok().flatten()
     })
 }
 
@@ -545,14 +469,10 @@ pub(crate) fn write_profile_command_snapshot(
 }
 
 /// Build one shared refusal for an explicit pin that no longer resolves.
-/// `replacement` is one bounded candidate from the same native discovery path
-/// used for launch; the repair always omits `cmd` so future launches follow
-/// the installed executable.
 pub(crate) fn missing_profile_command_refusal(
     profile: &str,
     harness: &str,
     configured_cmd: &str,
-    replacement: Option<&core::api::HarnessCandidate>,
 ) -> core::Error {
     let fallback = if crate::harness_capabilities::ProfileCapabilities::of(harness).latest_cmd {
         format!(
@@ -562,22 +482,8 @@ pub(crate) fn missing_profile_command_refusal(
     } else {
         format!("omit cmd from profiles.{profile} to follow the installed version")
     };
-    let replacement_note = match replacement {
-        Some(candidate) => {
-            let version = candidate
-                .version
-                .as_deref()
-                .map(|version| format!(" version {version}"))
-                .unwrap_or_default();
-            format!(
-                "an installed native {harness}{version} was found at {}",
-                core::display_path(&candidate.cmd)
-            )
-        }
-        None => format!("no installed native {harness} replacement was discovered"),
-    };
     core::AdmissionRefusal::ProfileCommand.error(format!(
-        "{profile}: configured {harness} executable was not found at {}; {replacement_note}; {fallback}",
+        "{profile}: configured {harness} executable was not found at {}; {fallback}",
         core::display_path(configured_cmd)
     ))
 }
@@ -641,83 +547,29 @@ pub(crate) async fn resolve_profile_command_until(
     cmd: Option<&str>,
     deadline: Instant,
 ) -> core::Result<core::api::HarnessCandidate> {
-    if crate::harness_capabilities::ProfileCapabilities::of(harness).latest_cmd {
-        return resolve_ranked_profile_command_until(profile, harness, cmd, deadline).await;
-    }
-    let Some(cmd) = cmd else {
-        return discover_profile_command_candidate(harness, deadline).await;
-    };
-    match reader_executable(cmd, harness, deadline).await {
-        Ok((cmd, version)) => Ok(core::api::HarnessCandidate { cmd, version }),
-        Err(_) if !profile_command_exists(cmd) => {
-            let replacement = discover_profile_command_candidate(harness, deadline)
-                .await
-                .ok();
-            Err(missing_profile_command_refusal(
-                profile,
-                harness,
-                cmd,
-                replacement.as_ref(),
-            ))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-async fn discover_profile_command_candidate(
-    harness: &str,
-    deadline: Instant,
-) -> core::Result<core::api::HarnessCandidate> {
-    let harness = harness.to_owned();
-    blocking_discovery(deadline, move || {
-        let cmd = resolved_profile_reader(&harness, None, deadline)?;
-        let version = resolved_reader_version(&cmd, &harness, deadline)?;
-        Ok(core::api::HarnessCandidate { cmd, version })
-    })
-    .await?
-}
-
-async fn resolve_ranked_profile_command_until(
-    profile: &str,
-    harness: &str,
-    cmd: Option<&str>,
-    deadline: Instant,
-) -> core::Result<core::api::HarnessCandidate> {
     let profile = profile.to_owned();
     let harness = harness.to_owned();
     let cmd = cmd.map(str::to_owned);
     blocking_discovery(deadline, move || {
-        resolve_ranked_profile_command_sync(&profile, &harness, cmd.as_deref(), deadline)
+        let selected = match cmd.as_deref() {
+            Some(cmd)
+                if !(ProfileCapabilities::of(&harness).latest_cmd && is_latest_selector(cmd)) =>
+            {
+                if ProfileCapabilities::of(&harness).script_wrapper_cmd {
+                    validate_executable_name(cmd)
+                        .map_err(|reason| core::Error::new(ErrorCode::ProfileError, reason))?
+                        .to_owned()
+                } else {
+                    validate_profile_cmd(&profile, &harness, cmd)?
+                }
+            }
+            _ => discover_cmd_for_harness(&harness, deadline)?.unwrap_or_else(|| harness.clone()),
+        };
+        let cmd = resolve_native_executable(&selected, &harness)
+            .map_err(|_| missing_profile_command_refusal(&profile, &harness, &selected))?;
+        Ok(core::api::HarnessCandidate { cmd, version: None })
     })
     .await?
-}
-
-fn resolve_ranked_profile_command_sync(
-    profile: &str,
-    harness: &str,
-    cmd: Option<&str>,
-    deadline: Instant,
-) -> core::Result<core::api::HarnessCandidate> {
-    if let Some(cmd) = cmd.filter(|cmd| !is_latest_selector(cmd)) {
-        let cmd = validate_profile_cmd(profile, harness, cmd)?;
-        if is_native_executable(Path::new(&cmd)) {
-            return Ok(core::api::HarnessCandidate {
-                version: probe_native_version(&cmd, None, deadline).ok().flatten(),
-                cmd,
-            });
-        }
-        let candidates = discover_ranked_candidates(harness, deadline);
-        let replacement = verified_candidate_from_candidates(&candidates);
-        return Err(missing_profile_command_refusal(
-            profile,
-            harness,
-            &cmd,
-            replacement,
-        ));
-    }
-
-    discover_ranked_candidate(harness, deadline)
-        .map_err(|error| core::Error::new(error.code, format!("{profile}: {}", error.message)))
 }
 
 pub(crate) fn claude_latest_settings_command(profile: &str) -> String {
@@ -754,7 +606,7 @@ pub(crate) fn ranked_installation(
             ),
         );
     }
-    if let Some(best) = verified_candidate_from_candidates(candidates) {
+    if let Some(best) = candidates.first() {
         let version = best.version.clone().map_or(Value::Null, Value::String);
         json!({
             "harness": harness,
@@ -767,17 +619,9 @@ pub(crate) fn ranked_installation(
         installation_error(harness, error)
     }
 }
-/// Resolve the target once for the adapter's file proof and subsequent probes.
+/// Resolve an explicit command or PATH entry without executing it.
 fn resolve_native_executable(cmd: &str, harness: &str) -> core::Result<String> {
     let decl = discovery_for(harness)?;
-    let identity = decl.cli_identity;
-    if let Some(matches_name) = identity
-        && !matches_name(cmd)
-    {
-        return Err(decl
-            .ide_unsupported
-            .map_or_else(native_cmd_unavailable, |refused| refused(cmd)));
-    }
     let input = Path::new(cmd);
     let path = if input.is_absolute() {
         input.to_path_buf()
@@ -794,13 +638,6 @@ fn resolve_native_executable(cmd: &str, harness: &str) -> core::Result<String> {
         return Err(native_cmd_unavailable());
     };
     let canonical = std::fs::canonicalize(&path).map_err(|_| native_cmd_unavailable())?;
-    if let Some(matches_name) = identity
-        && !matches_name(&canonical.to_string_lossy())
-    {
-        return Err(decl
-            .ide_unsupported
-            .map_or_else(native_cmd_unavailable, |refused| refused(cmd)));
-    }
     if !is_native_executable(&canonical)
         || (!decl.allow_script_wrapper && is_script_wrapper(&canonical.to_string_lossy()))
     {
@@ -830,26 +667,6 @@ fn native_cmd_unavailable() -> core::Error {
     )
 }
 
-pub(crate) async fn reader_executable(
-    cmd: &str,
-    harness: &str,
-    deadline: Instant,
-) -> core::Result<(String, Option<String>)> {
-    let cmd = cmd.to_owned();
-    let harness = harness.to_owned();
-    blocking_discovery(deadline, move || verify_reader(&cmd, &harness, deadline)).await?
-}
-
-fn verify_reader(
-    cmd: &str,
-    harness: &str,
-    deadline: Instant,
-) -> core::Result<(String, Option<String>)> {
-    let cmd = resolved_profile_reader(harness, Some(cmd), deadline)?;
-    let version = resolved_reader_version(&cmd, harness, deadline)?;
-    Ok((cmd, version))
-}
-
 fn resolved_profile_reader(
     harness: &str,
     pin: Option<&str>,
@@ -865,173 +682,6 @@ fn resolved_profile_reader(
     resolve_native_executable(cmd, harness)
 }
 
-pub(crate) fn profile_executable_identity(
-    harness: &str,
-    pin: Option<&str>,
-    deadline: Instant,
-) -> Option<core::api::RouteExecutableIdentity> {
-    let cmd = resolved_profile_reader(harness, pin, deadline).ok()?;
-    VersionKey::read(&cmd, None)?.identity()
-}
-
-pub(crate) fn uses_qualified_executable(harness: &str) -> bool {
-    discovery_for(harness).is_ok_and(|decl| {
-        decl.version_identity
-            .is_some_and(|identity| identity.qualify_file.is_some())
-    })
-}
-
-fn qualification_required() -> core::Error {
-    core::Error::new(
-        ErrorCode::ProfileError,
-        "the installed executable has no matching Owner qualification; run `swarm routes qualify` for its route",
-    )
-}
-
-pub(crate) async fn resolve_qualified_executable(
-    store: &crate::rpc_latency::StoreLock,
-    profile: Option<&str>,
-    harness: &str,
-    cmd: Option<&str>,
-    deadline: Instant,
-) -> core::Result<core::api::HarnessCandidate> {
-    let bindings = store.read(|snapshot| snapshot.qualified_executables(harness, profile))?;
-    let harness = harness.to_owned();
-    let pin = cmd.map(str::to_owned);
-    blocking_discovery(deadline, move || {
-        let mut current = profile_executable_identity(&harness, pin.as_deref(), deadline)
-            .ok_or_else(native_cmd_unavailable)?;
-        let binding = bindings
-            .into_iter()
-            .find(|binding| {
-                binding
-                    .target
-                    .executable
-                    .as_ref()
-                    .is_some_and(|saved| saved.file_revision_matches(&current))
-            })
-            .ok_or_else(qualification_required)?;
-        record_executable_digest(&mut current, deadline)?;
-        if Some(&current) != binding.target.executable.as_ref() {
-            return Err(qualification_required());
-        }
-        Ok(core::api::HarnessCandidate {
-            cmd: current.path,
-            version: binding.version,
-        })
-    })
-    .await?
-}
-
-pub(crate) async fn verify_qualified_executable(
-    executable: &core::api::RouteExecutableIdentity,
-    deadline: Instant,
-) -> core::Result<()> {
-    let mut observed = executable.clone();
-    let expected = executable
-        .sha256
-        .clone()
-        .ok_or_else(qualification_required)?;
-    blocking_discovery(deadline, move || {
-        record_executable_digest(&mut observed, deadline)?;
-        if observed.sha256.as_deref() != Some(expected.as_str()) {
-            return Err(qualification_required());
-        }
-        Ok(())
-    })
-    .await?
-}
-
-pub(crate) fn record_executable_digest(
-    executable: &mut core::api::RouteExecutableIdentity,
-    deadline: Instant,
-) -> core::Result<()> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-
-    const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
-    let path = Path::new(&executable.path);
-    let canonical = path.canonicalize().map_err(|_| native_cmd_unavailable())?;
-    if canonical != path || executable.size > MAX_IMAGE_BYTES {
-        return Err(native_cmd_unavailable());
-    }
-    let read_identity = |metadata: &std::fs::Metadata| {
-        VersionKey::from_metadata(&executable.path, None, metadata).identity()
-    };
-    let matches = |metadata: &std::fs::Metadata| {
-        metadata.is_file()
-            && read_identity(metadata)
-                .is_some_and(|current| executable.file_revision_matches(&current))
-    };
-    let file = std::fs::File::open(path).map_err(|_| native_cmd_unavailable())?;
-    if !file.metadata().is_ok_and(|metadata| matches(&metadata)) {
-        return Err(qualification_required());
-    }
-    let mut reader = file.take(executable.size + 1);
-    let mut buffer = [0; 64 * 1024];
-    let mut hash = Sha256::new();
-    let mut bytes = 0;
-    loop {
-        discovery_remaining(deadline)?;
-        let len = reader
-            .read(&mut buffer)
-            .map_err(|_| native_cmd_unavailable())?;
-        if len == 0 {
-            break;
-        }
-        bytes += len as u64;
-        hash.update(&buffer[..len]);
-    }
-    if bytes != executable.size || !path.metadata().is_ok_and(|metadata| matches(&metadata)) {
-        return Err(qualification_required());
-    }
-    executable.sha256 = Some(
-        hash.finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    );
-    Ok(())
-}
-
-pub(crate) async fn profile_executable_version(
-    executable: &core::api::RouteExecutableIdentity,
-    harness: &str,
-    deadline: Instant,
-) -> core::Result<Option<String>> {
-    let executable = executable.clone();
-    let harness = harness.to_owned();
-    blocking_discovery(deadline, move || {
-        executable_version(&executable, &harness, deadline)
-    })
-    .await?
-}
-
-fn executable_version(
-    executable: &core::api::RouteExecutableIdentity,
-    harness: &str,
-    deadline: Instant,
-) -> core::Result<Option<String>> {
-    let is_current = || {
-        VersionKey::read(&executable.path, None)
-            .and_then(|key| key.identity())
-            .is_some_and(|current| executable.file_revision_matches(&current))
-    };
-    if !is_current() {
-        return Err(native_cmd_unavailable());
-    }
-    let version = if uses_qualified_executable(harness) && executable.sha256.is_some() {
-        // The Owner's route doctor verified the same payload against its publisher.
-        probe_optional_native_version(&executable.path, None, deadline)?
-    } else {
-        resolved_reader_version(&executable.path, harness, deadline)?
-    };
-    if !is_current() {
-        return Err(native_cmd_unavailable());
-    }
-    Ok(version)
-}
-
 fn resolved_reader_version(
     cmd: &str,
     harness: &str,
@@ -1040,31 +690,9 @@ fn resolved_reader_version(
     let decl = discovery_for(harness)?;
     let version = match decl.strategy {
         InstallStrategy::MetadataVersion(read) => read(Path::new(cmd)),
-        _ => probe_optional_native_version(cmd, Some(&decl), deadline)?,
+        _ => probe_native_version(cmd, deadline).ok().flatten(),
     };
-    if let Some(identity) = decl.version_identity
-        && version.is_none()
-    {
-        return Err(core::Error::new(ErrorCode::Unsupported, identity.refusal));
-    }
     Ok(version)
-}
-
-/// Resolve the newest verified reader and reuse its observed version.
-pub(crate) async fn ranked_reader_executable(
-    harness: &str,
-    deadline: Instant,
-) -> core::Result<core::api::HarnessCandidate> {
-    let harness = harness.to_owned();
-    blocking_discovery(deadline, move || {
-        let best = discover_ranked_candidate(&harness, deadline)?;
-        let cmd = resolve_native_executable(&best.cmd, &harness)?;
-        Ok(core::api::HarnessCandidate {
-            cmd,
-            version: best.version.clone(),
-        })
-    })
-    .await?
 }
 
 /// Async `harness_installation` for Tokio handlers: the blocking inventory
@@ -1091,14 +719,8 @@ fn installation_error(harness: &str, error: core::Error) -> Value {
 pub(crate) fn harness_installation(harness: &str, deadline: Instant) -> Value {
     let read = || -> core::Result<Value> {
         let cmd = resolved_profile_reader(harness, None, deadline)?;
-        let executable = VersionKey::read(&cmd, None)
-            .and_then(|key| key.identity())
-            .ok_or_else(native_cmd_unavailable)?;
-        let version = executable_version(&executable, harness, deadline)?;
-        Ok(
-            json!({"harness": harness, "installed": true, "cmd": cmd, "version": version,
-            "executable": executable}),
-        )
+        let version = resolved_reader_version(&cmd, harness, deadline)?;
+        Ok(json!({"harness": harness, "installed": true, "cmd": cmd, "version": version}))
     };
     read().unwrap_or_else(|error| installation_error(harness, error))
 }
@@ -1126,7 +748,7 @@ pub(crate) fn installation_fingerprint(
     let executables = if matches!(decl.strategy, InstallStrategy::NewestVerified) {
         probe_candidate_paths_with((decl.candidates)().ok()?, |_| None)
             .into_iter()
-            .map(|candidate| VersionKey::read(&candidate.cmd, None))
+            .map(|candidate| VersionKey::read(&candidate.cmd))
             .collect::<Option<Vec<_>>>()?
     } else {
         let discovered = discover_cmd_for_harness(harness, deadline).ok()?;
@@ -1135,7 +757,7 @@ pub(crate) fn installation_fingerprint(
         if let InstallStrategy::MetadataVersion(read) = decl.strategy {
             metadata_version = read(Path::new(&cmd));
         }
-        vec![VersionKey::read(&cmd, Some(&decl))?]
+        vec![VersionKey::read(&cmd)?]
     };
     Some(InstallationFingerprint {
         executables,
@@ -1164,23 +786,11 @@ pub(crate) struct VersionKey {
     size: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     linux_file_revision: Option<(u64, u64, i64, i64)>,
-    adapter_verification: Option<&'static str>,
 }
 
 impl VersionKey {
-    fn identity(self) -> Option<core::api::RouteExecutableIdentity> {
-        let modified = self.modified?.duration_since(std::time::UNIX_EPOCH).ok()?;
-        Some(core::api::RouteExecutableIdentity {
-            path: self.program,
-            size: self.size,
-            modified: (modified.as_secs(), modified.subsec_nanos()),
-            linux_file_revision: self.linux_file_revision,
-            sha256: None,
-        })
-    }
-
     pub(crate) fn for_reader(program: &str, harness: &str) -> Option<Self> {
-        Self::read(&resolve_native_executable(program, harness).ok()?, None)
+        Self::read(&resolve_native_executable(program, harness).ok()?)
     }
 
     pub(crate) fn is_current(&self) -> bool {
@@ -1192,25 +802,14 @@ impl VersionKey {
             && self.linux_file_revision == linux_file_revision(&metadata)
     }
 
-    pub(crate) fn read(program: &str, verify: Option<&InstallDiscovery>) -> Option<Self> {
+    pub(crate) fn read(program: &str) -> Option<Self> {
         let metadata = Path::new(program).metadata().ok()?;
-        Some(Self::from_metadata(program, verify, &metadata))
-    }
-
-    fn from_metadata(
-        program: &str,
-        verify: Option<&InstallDiscovery>,
-        metadata: &std::fs::Metadata,
-    ) -> Self {
-        Self {
+        Some(Self {
             program: program.to_owned(),
             modified: metadata.modified().ok(),
             size: metadata.len(),
-            linux_file_revision: linux_file_revision(metadata),
-            adapter_verification: verify
-                .filter(|decl| decl.version_identity.is_some())
-                .map(|decl| decl.name),
-        }
+            linux_file_revision: linux_file_revision(&metadata),
+        })
     }
 }
 
@@ -1239,34 +838,19 @@ enum VersionProbeRole {
     Follower(std::sync::Arc<InflightVersionProbe>),
 }
 
-fn probe_optional_native_version(
-    program: &str,
-    verify: Option<&InstallDiscovery>,
-    deadline: Instant,
-) -> VersionResult {
-    match probe_native_version(program, verify, deadline) {
-        Err(error) if error.code == ErrorCode::Timeout && Instant::now() < deadline => Ok(None),
-        result => result,
-    }
-}
-
-fn probe_native_version(
-    program: &str,
-    verify: Option<&InstallDiscovery>,
-    deadline: Instant,
-) -> VersionResult {
+fn probe_native_version(program: &str, deadline: Instant) -> VersionResult {
     discovery_remaining(deadline)?;
     let path = Path::new(program);
     if !path.is_absolute() || !is_native_executable(path) {
         return Err(native_cmd_unavailable());
     }
-    let key = VersionKey::read(program, verify).ok_or_else(native_cmd_unavailable)?;
+    let key = VersionKey::read(program).ok_or_else(native_cmd_unavailable)?;
     let leader = match version_inflight_join(&key) {
         VersionProbeRole::Cached(result) => return result,
         VersionProbeRole::Leader(probe) => probe,
         VersionProbeRole::Follower(probe) => return version_inflight_wait(&probe, deadline),
     };
-    let result = probe_version_uncached(&key, verify, deadline);
+    let result = probe_version_uncached(&key, deadline);
     // A caller that used up its own budget should not suppress a later probe.
     // The version command's own timeout still backs off.
     let caller_timed_out = result
@@ -1350,25 +934,8 @@ fn version_inflight_finish(
     probe.ready.notify_all();
 }
 
-fn probe_version_uncached(
-    key: &VersionKey,
-    verify: Option<&InstallDiscovery>,
-    deadline: Instant,
-) -> VersionResult {
+fn probe_version_uncached(key: &VersionKey, deadline: Instant) -> VersionResult {
     let program = &key.program;
-    let identity = verify.and_then(|decl| decl.version_identity);
-    if let Some(identity) = identity {
-        let verified = identity
-            .matches_file
-            .is_some_and(|matches| matches(Path::new(program), deadline));
-        discovery_remaining(deadline)?;
-        if !verified {
-            return Ok(None);
-        }
-        if !key.is_current() {
-            return Err(native_cmd_unavailable());
-        }
-    }
     crate::logging::record(
         &core::SecretPolicy::default(),
         "harness.version_probe",
@@ -1387,10 +954,7 @@ fn probe_version_uncached(
     discovery_remaining(deadline)?;
     Ok(bytes.as_deref().and_then(|bytes| {
         let text = std::str::from_utf8(bytes).ok()?.lines().next()?.trim();
-        (!text.is_empty()
-            && text.len() <= 256
-            && (identity.is_none() || parse_cli_version(text).is_some()))
-        .then(|| text.to_owned())
+        (!text.is_empty() && text.len() <= 256).then(|| text.to_owned())
     }))
 }
 

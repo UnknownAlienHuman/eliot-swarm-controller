@@ -330,45 +330,30 @@ impl Router {
             };
             let (workspace_key, workspace) = workspace.unzip();
             let cmd = profile["cmd"].as_str().unwrap_or(harness);
-            let verify = |cmd: String, version: Option<String>| {
-                let unversioned = || {
-                    Error::new(
-                        ErrorCode::Unavailable,
-                        "model catalogue executable version could not be verified",
-                    )
-                };
-                let version = version.ok_or_else(unversioned)?;
-                let executable =
-                    crate::adhoc::VersionKey::read(&cmd, None).ok_or_else(unversioned)?;
-                Ok((cmd, executable, version))
-            };
-            let (cmd, executable, version) = match discovered {
-                Some(candidate) => verify(candidate.cmd, candidate.version)?,
-                None if crate::adhoc::uses_qualified_executable(harness) => {
-                    let candidate = crate::adhoc::resolve_qualified_executable(
-                        &self.inner.store,
-                        Some(label),
-                        harness,
-                        Some(cmd),
-                        deadline,
-                    )
-                    .await?;
-                    verify(candidate.cmd, candidate.version)?
-                }
+            let candidate = match discovered {
+                Some(candidate) => candidate,
                 None => {
                     self.catalog_discovery(
                         harness,
                         CatalogDiscoverySource::Reader(cmd.to_owned()),
                         deadline,
-                        async {
-                            let (cmd, version) =
-                                crate::adhoc::reader_executable(cmd, harness, deadline).await?;
-                            verify(cmd, version)
-                        },
+                        crate::adhoc::resolve_profile_command_until(
+                            label,
+                            harness,
+                            Some(cmd),
+                            deadline,
+                        ),
                     )
                     .await?
                 }
             };
+            let cmd = candidate.cmd;
+            let executable = crate::adhoc::VersionKey::read(&cmd).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "model catalogue executable was not found",
+                )
+            })?;
             profile["cmd"] = Value::String(cmd.clone());
             let cache_key = ModelsCacheKey {
                 scope: model_source_identity(
@@ -379,7 +364,6 @@ impl Router {
                 )
                 .ok_or_else(unverified)?,
                 executable,
-                version,
                 auth_revision: self.inner.catalog_cache.lock_recover().auth_revision,
                 workspace: workspace_key,
             };
@@ -765,7 +749,6 @@ impl ModelRead {
 pub(super) struct ModelsCacheKey {
     scope: ModelSourceIdentity,
     executable: crate::adhoc::VersionKey,
-    version: String,
     auth_revision: u64,
     workspace: Option<std::path::PathBuf>,
 }

@@ -9,8 +9,8 @@ use crate::tasks::{
     task_gate_policy_revision,
 };
 use eliot_core::api::{
-    HarnessCapabilities, RouteDefinition, TaskGateDecisionRequest, TaskGateGetRequest,
-    TaskGateGetResponse, TaskGateState, TaskGateSubject, TaskGateView,
+    RouteDefinition, TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse,
+    TaskGateState, TaskGateSubject, TaskGateView,
 };
 
 mod replacement;
@@ -179,7 +179,6 @@ pub(super) struct ExecutorGate {
     #[serde(flatten)]
     pub(super) view: TaskGateView,
     basis: String,
-    qualification: RouteQualificationBinding,
     decision_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replacement: Option<ReplacementAuthority>,
@@ -385,7 +384,7 @@ pub(super) fn supersede_unsent_start_tx(
 }
 
 impl Store {
-    /// Resolve an explicit launch route to one currently accepted, qualified
+    /// Resolve an explicit launch route to one currently accepted
     /// Task executor route. Callers must preserve the returned accepted
     /// binding; falling back to the default route would widen launch authority.
     pub fn select_bound_task_executor_route(
@@ -394,7 +393,7 @@ impl Store {
         harness: Option<&str>,
         model: Option<&str>,
         profile: Option<&str>,
-    ) -> Result<Option<core::AcceptedRouteBinding>> {
+    ) -> Result<Option<(i64, RouteDefinition)>> {
         self.ensure_committed_reads()?;
         let Some(project) =
             super::super::projects::project_registration_tx(&self.connection, project)?
@@ -410,7 +409,7 @@ impl Store {
                 && harness.is_none_or(|value| route.harness == value)
                 && model.is_none_or(|value| route.model == value)
                 && profile
-                    .is_none_or(|value| route.qualification_profile() == value || route.id == value)
+                    .is_none_or(|value| route.process_profile_id() == value || route.id == value)
         });
         let Some(route) = matching.next() else {
             return Ok(None);
@@ -418,17 +417,7 @@ impl Store {
         if matching.next().is_some() {
             return Ok(None);
         }
-        let Some(qualification) = definitions::latest_qualification(&self.connection, &route.id)?
-        else {
-            return Ok(None);
-        };
-        if definitions::check_task_route_qualification(&self.connection, &qualification.binding)?
-            != RouteQualificationStatus::Qualified
-            || !qualification.binding.target.matches_route(&route)
-        {
-            return Ok(None);
-        }
-        Ok(qualification.binding.accepted_route(accepted.routes_rev))
+        Ok(Some((accepted.routes_rev, route)))
     }
 
     pub fn executor_start_gate_current(&self, intent: &TaskRuntimeIntent) -> Result<bool> {
@@ -453,7 +442,7 @@ impl Store {
                 definition.class.unwrap_or_default(),
                 None,
             )?,
-            &[],
+            None,
         )
     }
 
@@ -548,10 +537,7 @@ impl Store {
         let TaskGateSubject::ReplaceExecutor { route_binding, .. } = &view.subject else {
             return Ok(true);
         };
-        let Some(gate) = read_executor_gate_on(conn, &view.task_id)? else {
-            return Ok(false);
-        };
-        replacement_route_can_approve_on(conn, route_binding, &gate.qualification)
+        replacement_route_can_approve_on(conn, route_binding)
     }
 
     fn decide_claim_task_gate_tx(
@@ -573,12 +559,7 @@ impl Store {
             )?);
             return Ok(true);
         }
-        if workflow.gate.claim != "owner"
-            || !gate_current_on(tx, &summary, rev, &gate)?
-            || (request.reject.is_none()
-                && definitions::check_task_route_qualification(tx, &gate.qualification)?
-                    != RouteQualificationStatus::Qualified)
-        {
+        if workflow.gate.claim != "owner" || !gate_current_on(tx, &summary, rev, &gate)? {
             return Err(Error::new(
                 ErrorCode::StaleSubject,
                 "Claim Gate admission basis changed",
@@ -640,35 +621,12 @@ pub(super) fn selected_routes_for_task_on(
 }
 
 fn task_route_on_hold(conn: &Connection, route: &RouteDefinition) -> Result<bool> {
-    let qualification = definitions::latest_qualification(conn, &route.id)?;
-    let Some(qualification) = qualification.filter(|qualification| {
-        qualification.refusal.is_none()
-            && qualification.binding.version.is_some()
-            && qualification.binding.target.process_profile_rev.is_some()
-            && qualification.binding.target.harness == route.harness
-            && qualification.binding.target.model == route.model
-            && qualification.binding.target.account_id == route.account
-    }) else {
-        return conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE scope=?1 OR mapped_scope=?1)",
-                [core::AcceptedRouteBinding::account_scope(&route.account)],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!());
-    };
-    let target = qualification.binding.target;
-    let binding = core::AcceptedRouteBinding {
-        route_id: target.route_id,
-        routes_rev: 0,
-        harness: target.harness,
-        verified_version: qualification.binding.version.unwrap_or_default(),
-        model: target.model,
-        account_id: target.account_id,
-        process_profile_id: target.process_profile_id,
-        process_profile_rev: target.process_profile_rev.unwrap_or_default(),
-    };
-    Ok(provider_holds::task_route_hold_on(conn, &binding, None)?.is_some())
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE scope=?1 OR mapped_scope=?1)",
+        [core::AcceptedRouteBinding::account_scope(&route.account)],
+        |row| row.get(0),
+    )
+    .map_err(sql_error!())
 }
 
 #[derive(Default)]
@@ -750,32 +708,12 @@ fn provider_fallback_routes_on(
 
 fn eligible_executor_route(route: &RouteDefinition, profiles: &[String]) -> bool {
     route.has_task_model()
-        && HarnessCapabilities::of(&route.harness)
-            .task_route_minimum
-            .is_some()
         && (profiles.is_empty()
             || profiles.iter().any(|profile| {
-                profile == route.qualification_profile()
+                profile == route.process_profile_id()
                     || (route.harness == "copilot"
                         && core::api::cloud_route_selector(profile) == Some(route.id.as_str()))
             }))
-}
-
-pub(super) fn qualified_binding_matches(
-    conn: &Connection,
-    route: &AcceptedRouteBinding,
-    qualification: &RouteQualificationBinding,
-) -> Result<bool> {
-    let target = &qualification.target;
-    Ok(target.route_id == route.route_id
-        && target.harness == route.harness
-        && target.model == route.model
-        && target.account_id == route.account_id
-        && target.process_profile_id == route.process_profile_id
-        && target.process_profile_rev.as_deref() == Some(route.process_profile_rev.as_str())
-        && qualification.version.as_deref() == Some(route.verified_version.as_str())
-        && definitions::check_task_route_qualification(conn, qualification)?
-            == RouteQualificationStatus::Qualified)
 }
 
 /// Resolve the same current role list for scheduling, claim, Gate and Start.
@@ -810,7 +748,7 @@ fn class_routes_on(
                 .route
                 .iter()
                 .find(|route| {
-                    route.qualification_profile() == profile
+                    route.process_profile_id() == profile
                         && eligible_executor_route(route, &project.profiles)
                 })
                 .map(|route| (accepted.routes_rev, route.clone()))
@@ -872,25 +810,37 @@ fn executor_routes_on(
 }
 
 /// Use the same ordered, transaction-local eligibility check for adoption,
-/// replacement and normal claims. Only live qualification failures come
-/// from the caller. Holds and capacity are always read again here.
+/// replacement and normal claims. Holds and capacity are always read again here.
 pub(super) fn first_available_executor_on(
     conn: &Connection,
     candidates: Vec<(i64, RouteDefinition)>,
-    external: &[ClaimBlocker],
+    input: Option<&TaskClaimInput>,
 ) -> Result<Option<(i64, RouteDefinition)>> {
     for (rev, route) in candidates {
-        if external.iter().any(|blocker| {
-            blocker.reason == ClaimBlockerReason::RouteQualification
-                && blocker.blocking_ids.contains(&route.id)
-        }) {
-            continue;
+        if let Some(input) = input {
+            if input.external_blockers.iter().any(|blocker| {
+                blocker.reason == ClaimBlockerReason::Definition
+                    && blocker.blocking_ids.contains(&route.id)
+            }) {
+                continue;
+            }
+            if let Some(binding) = input
+                .prior_routes
+                .iter()
+                .chain(&input.route_binding)
+                .find(|binding| binding.routes_rev == rev && route.matches_binding(binding))
+            {
+                if super::providers::task_account_blocker_on(conn, binding, None)?.is_some() {
+                    continue;
+                }
+                return Ok(Some((rev, route)));
+            }
         }
-        if let Some(qualification) = definitions::latest_qualification(conn, &route.id)?
-            && let Some(binding) = qualification.binding.accepted_route(rev)
-            && qualification.binding.target.matches_route(&route)
-            && qualified_binding_matches(conn, &binding, &qualification.binding)?
-            && super::providers::task_account_blocker_on(conn, &binding, None)?.is_none()
+        // Adoption selects before a profile has been resolved. Its claim
+        // checks the exact route Hold once the session binding is known.
+        if !task_route_on_hold(conn, &route)?
+            && super::providers::task_account_capacity_blocker_on(conn, &route.account, None)?
+                .is_none()
         {
             return Ok(Some((rev, route)));
         }
@@ -907,25 +857,18 @@ pub(super) fn executor_choice_current_on(
 ) -> Result<bool> {
     let candidates = selected_routes_for_task_on(conn, task, project)?;
     let matches = |(revision, route): &(i64, RouteDefinition)| {
-        *revision == binding.routes_rev
-            && route.id == binding.route_id
-            && route.harness == binding.harness
-            && route.model == binding.model
-            && route.account == binding.account_id
-            && route.qualification_profile() == binding.process_profile_id
+        *revision == binding.routes_rev && route.matches_binding(binding)
     };
     // Restore the witnessed choice. A policy refusal has an additional
-    // native qualification filter that only the daemon can evaluate.
+    // native route filter that only the daemon can evaluate.
     if tasks::task_control_replay_active(conn)?
         || tasks::task_cyber_policy_wait_on(conn, task)?.is_some()
     {
         return Ok(candidates.iter().any(matches));
     }
-    Ok(
-        first_available_executor_on(conn, candidates, &input.external_blockers)?
-            .as_ref()
-            .is_some_and(matches),
-    )
+    Ok(first_available_executor_on(conn, candidates, Some(input))?
+        .as_ref()
+        .is_some_and(matches))
 }
 
 pub(super) fn initial_manager_routes_on(
@@ -1003,11 +946,7 @@ fn route_basis_on(
     let Some((_, route)) = selected else {
         return Ok(None);
     };
-    if route.id != binding.route_id
-        || route.harness != binding.harness
-        || route.model != binding.model
-        || route.account != binding.account_id
-    {
+    if !route.matches_binding(binding) {
         return Ok(None);
     }
     let accepted = definitions::routes(conn)?;
@@ -1160,10 +1099,8 @@ pub(super) fn refresh_claim_gate_tx(
     }
     if owner
         && gate_current_on(tx, task, workflow_rev, &gate)?
-        && input
-            .qualification_binding
-            .as_ref()
-            .is_none_or(|binding| binding == &gate.qualification)
+        && input.route_binding.as_ref().is_none_or(|binding|
+            matches!(&gate.view.subject, TaskGateSubject::Claim { route_binding } if binding == route_binding))
     {
         return Ok(Some(gate));
     }
@@ -1186,10 +1123,6 @@ pub(super) fn open_claim_gate_tx(
     now: i64,
 ) -> Result<Event> {
     let route = input.route_binding.as_ref().ok_or_else(missing_route)?;
-    let qualification = input
-        .qualification_binding
-        .clone()
-        .ok_or_else(missing_route)?;
     let replacement = approved_replacement_on(tx, &task.task_id)?;
     let basis = route_basis_on(
         tx,
@@ -1210,7 +1143,6 @@ pub(super) fn open_claim_gate_tx(
             },
         )?,
         basis,
-        qualification,
         decision_id: None,
         replacement: None,
         replacement_gate_id: replacement.map(|replacement| replacement.view.id),
@@ -1235,7 +1167,6 @@ pub(super) fn open_retained_claim_gate_tx(
     tx: &Transaction<'_>,
     task: &core::api::TaskSummary,
     scope: CommandScope,
-    qualification: RouteQualificationBinding,
     superseded_gate: Option<TaskGateView>,
     workflow_rev: i64,
     now: i64,
@@ -1280,7 +1211,6 @@ pub(super) fn open_retained_claim_gate_tx(
             },
         )?,
         basis,
-        qualification,
         decision_id: None,
         replacement_gate_id: replacement
             .as_ref()
@@ -1302,7 +1232,7 @@ pub(super) fn open_retained_claim_gate_tx(
 fn missing_route() -> Error {
     Error::new(
         ErrorCode::StaleSubject,
-        "Claim Gate requires a current qualified executor route",
+        "Claim Gate requires a current executor route",
     )
 }
 
@@ -1312,7 +1242,6 @@ pub(super) fn approved_claim_matches(gate: &ExecutorGate, input: &TaskClaimInput
     };
     Ok(gate.view.state == TaskGateState::Approved
         && gate.decision_id.is_some()
-        && input.qualification_binding.as_ref() == Some(&gate.qualification)
         && input
             .route_binding
             .as_ref()

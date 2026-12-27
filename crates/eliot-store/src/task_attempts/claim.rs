@@ -1,7 +1,7 @@
 use super::*;
 
+// Stored adoption claims can include extra metadata from older releases.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TaskClaimInput {
     pub task_id: String,
     pub expected_rev: i64,
@@ -9,7 +9,9 @@ pub struct TaskClaimInput {
     pub op_id: String,
     pub attempt_id: String,
     pub route_binding: Option<AcceptedRouteBinding>,
-    pub qualification_binding: Option<RouteQualificationBinding>,
+    /// Resolved earlier choices for transaction-local Hold and capacity rechecks.
+    #[serde(skip)]
+    pub prior_routes: Vec<AcceptedRouteBinding>,
     pub external_blockers: Vec<ClaimBlocker>,
 }
 
@@ -140,7 +142,7 @@ impl Store {
         if let Some(route) = mismatched_adoption_route {
             push_blocker(
                 &mut blockers,
-                ClaimBlockerReason::RouteQualification,
+                ClaimBlockerReason::Definition,
                 vec![route.clone()],
                 "The adopted session belongs to a different harness or account than the selected route.",
                 None,
@@ -151,7 +153,7 @@ impl Store {
                 .external_blockers
                 .iter()
                 .filter(|blocker| {
-                    blocker.reason != ClaimBlockerReason::RouteQualification
+                    blocker.reason != ClaimBlockerReason::Definition
                         || input
                             .route_binding
                             .as_ref()
@@ -262,17 +264,16 @@ impl Store {
                 );
             }
         }
-        let route_ok = match (&input.route_binding, &input.qualification_binding) {
-            (Some(route), Some(qualification)) => {
-                launch
-                    .as_ref()
-                    .filter(|_| state.r#gen == 0)
-                    .map_or(Ok(true), |launch| launch.matches_route(route))?
-                    && admission_gate::qualified_binding_matches(tx, route, qualification)?
-            }
-            _ => false,
+        let route_ok = if let Some(route) = input.route_binding.as_ref() {
+            launch
+                .as_ref()
+                .filter(|_| state.r#gen == 0)
+                .map_or(Ok(true), |launch| launch.matches_route(route))?
+                && definitions::route_current(tx, route)?
+        } else {
+            false
         };
-        if !route_ok && input.route_binding.is_none() && input.qualification_binding.is_none() {
+        if !route_ok && input.route_binding.is_none() {
             if input.external_blockers.is_empty() {
                 push_blocker(
                     &mut blockers,
@@ -283,37 +284,19 @@ impl Store {
                 );
             }
         } else if !route_ok {
-            let refusal = if let Some(binding) = input.qualification_binding.as_ref() {
-                definitions::latest_qualification(tx, &binding.target.route_id)?
-                    .filter(|qualification| qualification.binding == *binding)
-                    .and_then(|qualification| qualification.refusal)
-            } else {
-                None
-            };
-            let detail = refusal
-                .and_then(|refusal| serde_json::to_value(refusal).ok())
-                .and_then(|value| {
-                    value
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .map(|reason| format!("Route qualification refused: {reason}"))
-                .unwrap_or_else(|| "Selected executor route is stale or unqualified".into());
             let ids = input
-                .qualification_binding
+                .route_binding
                 .as_ref()
-                .map(|binding| vec![binding.target.route_id.clone()])
+                .map(|binding| vec![binding.route_id.clone()])
                 .unwrap_or_default();
             blockers.retain(|blocker| {
-                blocker.reason != ClaimBlockerReason::RouteQualification
-                    || blocker.blocking_ids != ids
+                blocker.reason != ClaimBlockerReason::Definition || blocker.blocking_ids != ids
             });
             push_blocker(
                 &mut blockers,
-                ClaimBlockerReason::RouteQualification,
+                ClaimBlockerReason::Definition,
                 ids,
-                &detail,
+                "Selected executor route changed before claim",
                 None,
             );
         }
@@ -491,12 +474,7 @@ impl Store {
             if let Some(workflow_rev) = workflow_rev {
                 super::tasks::pin_task_workflow_tx(tx, &input.task_id, workflow_rev)?;
             }
-            persist_task_execution_transition_tx(
-                tx,
-                &transition,
-                input.qualification_binding.as_ref(),
-                now,
-            )?
+            persist_task_execution_transition_tx(tx, &transition, now)?
         } else {
             Vec::new()
         };
@@ -504,6 +482,25 @@ impl Store {
             && let Some(attempt) = transition.state.current_attempt.as_ref()
         {
             Self::admit_pending_task_adoption_tx(tx, input, attempt.r#gen, now)?;
+            // A successful fallback has no claim blocker to carry the skipped route's reason.
+            if let Some(skipped) = input
+                .external_blockers
+                .iter()
+                .find(|blocker| blocker.reason == ClaimBlockerReason::Definition)
+                && let (Some(id), Some(detail)) = (skipped.blocking_ids.first(), &skipped.detail)
+            {
+                events.push(insert_task_event(
+                    tx,
+                    now,
+                    "x.user.notify",
+                    &input.task_id,
+                    json!({
+                        "title": "Task route skipped",
+                        "message": format!("{id}: {detail}. Using {}", attempt.route_binding.route_id),
+                        "task_id": input.task_id, "attempt_id": attempt.id, "operation_id": input.op_id,
+                    }),
+                )?);
+            }
         }
         super::tasks::insert_task_admission_tx(
             tx,

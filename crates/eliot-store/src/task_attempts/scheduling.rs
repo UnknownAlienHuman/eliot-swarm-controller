@@ -40,7 +40,7 @@ impl Store {
                         scope: scope.clone(),
                     },
                 )?;
-                let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+                let events = persist_task_execution_transition_tx(tx, &transition, now)?;
                 return Ok(Change {
                     value: true,
                     events,

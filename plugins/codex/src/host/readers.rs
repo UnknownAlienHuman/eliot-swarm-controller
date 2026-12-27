@@ -1,12 +1,5 @@
 use super::*;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TaskHookQualificationRequest {
-    profile: Value,
-    target_environment: Value,
-}
-
 impl CodexPlugin {
     pub(super) async fn task_turn_evidence(&self, raw: &Value) -> Result<Value> {
         ensure_dedicated_reader(
@@ -19,73 +12,6 @@ impl CodexPlugin {
         let (launch, secrets, metadata_secrets) =
             self.reader_launch(&request.profile, &request.target_environment)?;
         crate::history::task_read(request, launch, metadata_secrets, secrets).await
-    }
-
-    pub(super) async fn task_hooks_qualify(&self, raw: &Value) -> Result<Value> {
-        ensure_dedicated_reader(
-            self.session.is_some() || self.task_session.is_some() || self.failed_start.is_some(),
-            "Codex",
-            "task.hooks.qualify",
-        )?;
-        let request: TaskHookQualificationRequest =
-            decode(raw, "Codex task.hooks.qualify params are invalid")?;
-        let (launch, secrets, metadata_secrets) =
-            self.reader_launch(&request.profile, &request.target_environment)?;
-        let cwd = launch.cwd.to_string_lossy().into_owned();
-        let (mut native, drainer, _) =
-            crate::discovery::start_initialized_reader_with_experimental_api(
-                launch,
-                &metadata_secrets,
-                &secrets,
-                true,
-            )
-            .await?;
-        let client = native.client();
-        let readback = async {
-            let route = CodexRoute::from_profile(&request.profile)?;
-            let fields: ProfileFields =
-                serde_json::from_value(request.profile.clone()).map_err(|error| {
-                    Error::new(
-                        ErrorCode::ProfileError,
-                        format!("Codex hook qualification profile is invalid: {error}"),
-                    )
-                })?;
-            let mut params = json!({
-                "cwd": cwd,
-                "modelProvider": route.provider(),
-                "sandbox": "read-only",
-                "approvalPolicy": "never",
-                "ephemeral": true,
-                "config": {}
-            });
-            if let Some(model) = fields.model.filter(|model| !model.trim().is_empty()) {
-                params["model"] = json!(model);
-            }
-            let config = HookConfig::candidate();
-            config.configure(&mut params);
-            let response = client
-                .call_unbounded("thread/start", params)
-                .await
-                .map_err(|error| client.diagnostic_error(error))?;
-            let thread_id = response
-                .pointer("/thread/id")
-                .and_then(Value::as_str)
-                .filter(|thread_id| !thread_id.trim().is_empty())
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NativeReadback,
-                        "Codex Task hook qualification omitted its native thread identity",
-                    )
-                })?;
-            let hooks = TaskHooks::read(&client, thread_id, &config).await;
-            Ok::<_, Error>(json!({
-                "configuration_digest": hooks.configuration_digest()
-            }))
-        }
-        .await;
-        let cleanup = crate::discovery::finish_reader(&mut native, Some(drainer)).await;
-        cleanup?;
-        readback
     }
 
     pub(super) async fn discover(&self, raw: &Value) -> Result<Value> {

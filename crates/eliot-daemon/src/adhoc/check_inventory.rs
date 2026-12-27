@@ -58,7 +58,7 @@ impl CheckInventory {
 
     pub(crate) fn candidate(&self, harness: &str) -> Option<&HarnessCandidate> {
         let (candidate, fingerprint) = self.observations.get(harness)?.selected.as_ref()?;
-        VersionKey::read(&candidate.cmd, None)
+        VersionKey::read(&candidate.cmd)
             .is_some_and(|current| current == *fingerprint)
             .then_some(candidate)
     }
@@ -92,7 +92,7 @@ fn observe_installation(
         }
         let entry = harness_installation(harness, deadline);
         entry.get("cmd").and_then(Value::as_str).and_then(|cmd| {
-            let key = VersionKey::read(cmd, None)?;
+            let key = VersionKey::read(cmd)?;
             if !fingerprints.contains(&key) {
                 return None;
             }
@@ -127,7 +127,7 @@ fn installation_fingerprints(harness: &str) -> core::Result<Vec<VersionKey>> {
     let mut fingerprints = cmds
         .iter()
         .filter_map(|cmd| resolve_native_executable(cmd, harness).ok())
-        .filter_map(|cmd| VersionKey::read(&cmd, None))
+        .filter_map(|cmd| VersionKey::read(&cmd))
         .collect::<Vec<_>>();
     fingerprints.sort_unstable_by(|left, right| left.program.cmp(&right.program));
     fingerprints.dedup();

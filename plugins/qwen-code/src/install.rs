@@ -7,29 +7,22 @@
 //! Only a runtime inside a Qwen Code install is accepted: the standalone
 //! layout (also bundled by Qwen Code Desktop), `<root>/node/node(.exe)` or
 //! `<root>/bun/bun(.exe)` beside `<root>/lib/cli-entry.js`. The entry is a
-//! fixed function of the pinned runtime path, never of PATH, so the runtime's
-//! qualification also binds its package. A shared runtime, such as the
+//! fixed function of the runtime path, never of PATH. A shared runtime, such as the
 //! `node` that runs an npm install, cannot name one package and is refused.
 
 use std::{
     ffi::OsString,
-    future::Future,
     path::{Path, PathBuf},
-    pin::Pin,
-    time::Instant,
 };
 
 use eliot_core as core;
-use eliot_core::{
-    ErrorCode,
-    api::{RouteExecutableIdentity, TaskRouteCapability},
-};
+use eliot_core::ErrorCode;
 use eliot_plugin::install::{InstallDiscovery, InstallStrategy, local_roots, path_search_dirs};
 
 const PACKAGE_NAME: &str = "@qwen-code/qwen-code";
 const ENTRY: &str = "cli-entry.js";
 
-/// Environment the capability probe keeps; `QWEN_HOME` selects the native home.
+/// Environment for read-only children; QWEN_HOME selects the native home.
 const ACP_PROBE_ENVIRONMENT: &[&str] = &[
     "HOME",
     "LOCALAPPDATA",
@@ -59,17 +52,12 @@ pub fn discovery() -> InstallDiscovery {
         model_hold_revision: None,
         exe_stems: &["qwen"],
         strategy: InstallStrategy::MetadataVersion(package_version),
-        cli_identity: None,
-        version_identity: None,
         allow_script_wrapper: false,
         ide_hint_subpath: None,
-        timeout_label: None,
         candidates: candidate_paths,
         searched: searched_locations,
         not_found: not_found_error,
         ide_missing: None,
-        ide_unsupported: None,
-        timeout_newer: None,
     }
 }
 
@@ -203,28 +191,4 @@ pub(crate) fn package_version(runtime: &Path) -> Option<String> {
         .get("version")?
         .as_str()
         .map(str::to_owned)
-}
-
-/// Negotiate the pinned Qwen Code Task capabilities with a bounded ACP
-/// `initialize`, without creating or loading a session.
-pub fn task_route_capability_probe(
-    executable: RouteExecutableIdentity,
-    deadline: Instant,
-) -> Pin<Box<dyn Future<Output = core::Result<Vec<TaskRouteCapability>>> + Send>> {
-    Box::pin(async move {
-        let entry = entry_for(Path::new(&executable.path)).ok_or_else(|| {
-            core::Error::new(
-                ErrorCode::NativeReadback,
-                "Qwen Code entry script beside the pinned runtime is unavailable",
-            )
-        })?;
-        eliot_plugin::acp::probe::task_route_capabilities(
-            executable,
-            &[entry.into_os_string(), OsString::from("--acp")],
-            ACP_PROBE_ENVIRONMENT,
-            deadline,
-            "Qwen Code",
-        )
-        .await
-    })
 }

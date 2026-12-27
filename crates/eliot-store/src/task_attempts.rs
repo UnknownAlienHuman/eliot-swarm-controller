@@ -59,8 +59,7 @@ use eliot_core::{
     TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState, TaskFactKind,
     TaskFactReceipt, TaskFactRequest, WorkspacePreparationInput,
     api::{
-        ProjectRegistrationView, RouteExecutableIdentity, RouteQualificationBinding,
-        RouteQualificationStatus, TaskAdoptRequest, TaskAdoptResponse, TaskAdoptionState,
+        ProjectRegistrationView, TaskAdoptRequest, TaskAdoptResponse, TaskAdoptionState,
         TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest,
         TaskGateDecisionRequest, TaskGateSubject, TaskGateView, TaskManagerStartRequest,
         TaskManagerStartResponse, TaskMode, TaskMutationResponse, TaskPlanChild, TaskPlanRequest,
@@ -78,8 +77,8 @@ pub use intents::{
 };
 use intents::{
     TaskIntentReason, insert_task_intent_tx, retain_remote_control_intents_tx,
-    retained_route_matches, settle_remote_control_intents_tx, settle_remote_start_intent_tx,
-    settle_task_stop_on, supersede_cancelled_task_dispatches_tx, supersede_paused_task_commands_tx,
+    settle_remote_control_intents_tx, settle_remote_start_intent_tx, settle_task_stop_on,
+    supersede_cancelled_task_dispatches_tx, supersede_paused_task_commands_tx,
     task_intent_reason_on, write_task_intent_reason_tx,
 };
 pub(crate) use intents::{record_task_source_cursor_tx, write_runtime_receipt};
@@ -98,8 +97,7 @@ use runtime::{
     TASK_RUNTIME_DISPATCH, begin_task_start_tx, decode_runtime_json, encode_runtime_json,
     load_task_runtime_intent_on, read_intent_scopes, read_runtime_enum, read_runtime_enum_from_row,
     reconcile_edited_start_on, require_bound_executor_start_on, require_native_key,
-    route_qualification_is_exact, runtime_enum_text, scope_matches_attempt,
-    validate_process_identity,
+    runtime_enum_text, scope_matches_attempt, task_start_route_current, validate_process_identity,
 };
 pub(crate) use scheduling::REMOTE_IMPORT_WORK;
 use scheduling::{

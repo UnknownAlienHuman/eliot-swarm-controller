@@ -18,11 +18,12 @@ owner = "src/trigger_checkpoints.rs"
 legacy_writers = []
 callers = ["src/router/config_ops.rs", "src/router/triggers.rs", "src/router/folder_intake.rs"]
 
+# Historical DDL remains for rollback. No runtime reader or writer.
 [[table]]
 name = "route_qualifications"
-owner = "src/definitions.rs"
+owner = "src/schema.rs"
 legacy_writers = []
-callers = ["src/router/catalog.rs"]
+callers = []
 
 [[table]]
 name = "agent_config"

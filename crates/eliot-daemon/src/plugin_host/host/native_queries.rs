@@ -152,15 +152,41 @@ impl PluginHost {
         &self,
         target: &eliot_store::TaskTerminalReadback,
         detector_op_id: Option<&str>,
+        default_discovery_on_missing_profile: bool,
     ) -> Result<TurnEvidence> {
-        let capabilities = HarnessCapabilities::of(&target.harness);
+        let binding = &target.route;
+        let capabilities = HarnessCapabilities::of(&binding.harness);
         let Some(store) = capabilities.frozen_store_environment else {
             return Ok(TurnEvidence::default());
         };
-        let mut profile = json!({"harness": target.harness, "pass_env": store.selectors});
-        if let Some(executable) = &target.executable {
-            profile["cmd"] = json!(executable.path);
-        }
+        let selector =
+            if binding.process_profile_id == crate::adhoc::adhoc_profile_name(&binding.harness) {
+                None
+            } else {
+                match crate::config::resolve_profile_cached(
+                    &Default::default(),
+                    &self.state.data_root,
+                    &binding.process_profile_id,
+                ) {
+                    Ok(snapshot) => snapshot["cmd"]
+                        .as_str()
+                        .filter(|_| snapshot["harness"] == binding.harness)
+                        .map(str::to_owned),
+                    Err(_) if default_discovery_on_missing_profile => None,
+                    Err(_) => return Ok(TurnEvidence::default()),
+                }
+            };
+        let Ok(command) = crate::adhoc::resolve_profile_command(
+            &binding.process_profile_id,
+            &binding.harness,
+            selector.as_deref(),
+        )
+        .await
+        else {
+            return Ok(TurnEvidence::default());
+        };
+        let mut profile =
+            json!({"harness": binding.harness, "cmd": command.cmd, "pass_env": store.selectors});
         crate::config::capture_native_store_inputs(
             &mut profile,
             self.state.stand_store_root.as_deref(),
@@ -709,65 +735,6 @@ impl PluginHost {
         self.read_models(profile, environment, None, None, deadline, true)
             .await?;
         Ok(())
-    }
-
-    pub(crate) async fn qualify_task_hook_config(
-        &self,
-        profile: Value,
-        environment: Value,
-        deadline: Instant,
-    ) -> Result<Option<[u8; 32]>> {
-        require_read_time(deadline)?;
-        let registration = self.register_metadata_reader()?;
-        self.spawn_metadata_reader(registration, move |host, mut stop| async move {
-            const METHOD: &str = "task.hooks.qualify";
-            let harness = profile["harness"].as_str().unwrap_or_default();
-            let opened = host
-                .open_reader_with_cleanup(
-                    &AgentKey {
-                        id: "task-hook-qualification".into(),
-                        generation: 0,
-                    },
-                    harness,
-                    &profile,
-                    &environment,
-                )
-                .await;
-            match opened.result {
-                Ok(mut reader) => {
-                    let read = async {
-                        let manifest = reader.initialize(harness).await?;
-                        require_proxy_capability(&profile, &manifest)?;
-                        let request =
-                            json!({"profile": profile, "target_environment": environment});
-                        let value = reader.client.call(METHOD, request).await?;
-                        reject_reserved_metadata(&value, &reader.metadata_secrets, METHOD)?;
-                        serde_json::from_value(value["configuration_digest"].clone()).map_err(
-                            |_| {
-                                Error::new(
-                                    ErrorCode::SourceIntegrity,
-                                    "Task hook proof is malformed",
-                                )
-                            },
-                        )
-                    };
-                    let result = tokio::select! {
-                        result = read => result,
-                        _ = stop.changed() =>
-                            Err(Error::new(ErrorCode::Cancelled, "Task hook qualification cancelled")),
-                    };
-                    host.close_metadata_reader(reader, &stop, result, METHOD)
-                        .await
-                }
-                Err(error) => failed_metadata_open(error, opened.cleanup, METHOD),
-            }
-        })
-        .await.map_err(|_| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "Task hook qualification reader stopped",
-            )
-        })?
     }
 
     async fn read_models(

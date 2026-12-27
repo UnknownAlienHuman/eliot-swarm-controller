@@ -8,9 +8,8 @@ use crate::rpc_latency::StoreChecks as _;
 use crate::workspaces::WorkspaceManager;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::api::{
-    ProjectRegistrationView, RouteDefinition, RouteQualificationBinding, RouteQualificationStatus,
-    RouteQualifyRequest, TaskAdoptRequest, TaskManagerStartRequest, TaskManagerStartResponse,
-    TaskStatus,
+    ProjectRegistrationView, RouteDefinition, TaskAdoptRequest, TaskManagerStartRequest,
+    TaskManagerStartResponse, TaskStatus,
 };
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason,
@@ -37,11 +36,9 @@ mod controller;
 const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in this workspace. Keep the task file outside your changes.";
 
 struct TaskStartInputs {
-    qualification: RouteQualificationBinding,
     project: ProjectRegistrationView,
     task_md: String,
     resume_session: Option<TaskNativeSession>,
-    retained_profile: Option<Value>,
 }
 
 struct TaskStartInputError {
@@ -267,19 +264,11 @@ impl Router {
         self.ensure_disk_reserve_for_new_claim(&candidate.project_id)
             .await?;
         let choices = self
-            .qualified_independent_task_routes(
+            .task_independent_route_choices(
                 &candidate.project_id,
                 &candidate.author_route,
                 candidate.author_family.as_deref(),
-            )
-            .await?
-            .into_iter()
-            .map(|route| TaskAnalysisRoute {
-                binding: route.binding,
-                qualification: route.qualification,
-                independence: route.independence,
-            })
-            .collect::<Vec<_>>();
+            )?;
 
         match self
             .inner
@@ -340,8 +329,7 @@ impl Router {
                 &admission.route.project_id,
                 &admission.route.executor,
                 admission.route.executor_family.as_deref(),
-            )
-            .await?;
+            )?;
 
         let result = self
             .inner
@@ -377,8 +365,7 @@ impl Router {
                 &admission.project_id,
                 &admission.executor,
                 admission.executor_family.as_deref(),
-            )
-            .await?;
+            )?;
         let (task, rev, r#gen) = admission.subject.coordinates();
         let scope = CommandScope {
             task: task.to_owned(),
@@ -401,19 +388,17 @@ impl Router {
         Ok(())
     }
 
-    async fn task_independent_route_choices(
+    fn task_independent_route_choices(
         &self,
         project: &str,
         author: &AcceptedRouteBinding,
         family: Option<&str>,
     ) -> Result<Vec<TaskAnalysisRoute>> {
         Ok(self
-            .qualified_independent_task_routes(project, author, family)
-            .await?
+            .independent_task_routes(project, author, family)?
             .into_iter()
             .map(|candidate| TaskAnalysisRoute {
                 binding: candidate.binding,
-                qualification: candidate.qualification,
                 independence: candidate.independence,
             })
             .collect())
@@ -788,7 +773,6 @@ impl Router {
             || intent.attempt.route_binding.harness == cloud::HARNESS
             || intent.adopted_attempt
             || intent.external_adoption.is_some()
-            || intent.qualified_executable.is_none()
             || intent.custody_namespace.trim().is_empty()
             || inner
                 .task_start_senders
@@ -1153,11 +1137,9 @@ impl Router {
             }
         }
         let TaskStartInputs {
-            qualification,
             project,
             mut task_md,
             resume_session,
-            retained_profile,
         } = match self.task_start_inputs(&intent).await {
             Ok(inputs) => inputs,
             Err(failure) => return self.refuse_task_start_input(&scope, failure).await,
@@ -1206,20 +1188,6 @@ impl Router {
                     .await;
             }
         };
-        let Some(executable) = qualification.target.executable.clone() else {
-            let error = Error::new(
-                ErrorCode::ProfileError,
-                "Qualified executable evidence is missing",
-            );
-            return self
-                .refuse_task_start(
-                    &scope,
-                    TaskLaunchRefusal::LocalRoute(TaskRouteWait::Qualification),
-                    None,
-                    &error,
-                )
-                .await;
-        };
         // Subscribe before the read so a committed Stop cannot be missed
         // between checking the Attempt and waiting for its event. Dropping
         // profile.store closes the caller reply and stops its owned reader.
@@ -1227,7 +1195,7 @@ impl Router {
         let mut stops = store.task_control_journal.stop_committed.subscribe();
         let request = tokio::select! {
             request = self.task_attempt_runtime(
-                intent, qualification, executable, workspace, resume_session, retained_profile,
+                intent, workspace, resume_session,
             ) => request,
             cancelled = self.wait_for_task_start_preparation_end(&scope, &mut events, &mut stops) => {
                 cancelled?;
@@ -1237,7 +1205,7 @@ impl Router {
         if !self.task_start_preparation_active(&scope).await? {
             return Ok(());
         }
-        let (request, snapshot) = match request {
+        let request = match request {
             Ok(request) => request,
             Err(error) => {
                 return self
@@ -1258,13 +1226,7 @@ impl Router {
             }
             let mut store = store.admission().await;
             store.ensure_task_control_durable()?;
-            store.begin_task_start(
-                &scope,
-                &request.qualification,
-                &request.executable,
-                &snapshot,
-                now_ms(),
-            )
+            store.begin_task_start(&scope, now_ms())
         };
         match sending {
             Ok(true) => {}
@@ -1291,7 +1253,7 @@ impl Router {
                     receipt: TaskRuntimeReceipt {
                         scope: scope.clone(),
                         process: None,
-                        pre_native_auth_exit: None,
+                        pre_native_exit: None,
                         exit_code: None,
                         native_session: None,
                         first_turn_id: None,
@@ -1312,7 +1274,7 @@ impl Router {
                 self.refuse_task_start(
                     &scope,
                     TaskLaunchRefusal::Other,
-                    failure.receipt.pre_native_auth_exit,
+                    failure.receipt.pre_native_exit,
                     &failure.error,
                 )
                 .await
@@ -1466,37 +1428,19 @@ impl Router {
                 })?;
             (project, route)
         };
-        let (qualification, retained_profile) = self
-            .task_start_qualification(&route, intent)
-            .await
-            .map_err(|error| TaskStartInputError {
-                route_wait: (error.code == ErrorCode::ProfileError)
-                    .then_some(TaskRouteWait::Qualification),
-                error: Box::new(error),
-            })?;
-        let retained_resume =
-            intent.dispatch_state == TaskDispatchState::Planned && intent.retained_resume;
-        if !intent.accepts_start_qualification(&qualification)
-            || (!retained_resume
-                && qualification
-                    .accepted_route(intent.attempt.route_binding.routes_rev)
-                    .as_ref()
-                    != Some(&intent.attempt.route_binding))
-        {
+        if !self.task_route_matches(&route, &intent.attempt.route_binding)? {
             return Err(TaskStartInputError {
                 error: Box::new(Error::new(
                     ErrorCode::ProfileError,
-                    "Task route qualification is no longer current",
+                    "Task route or profile changed after admission",
                 )),
-                route_wait: Some(TaskRouteWait::Qualification),
+                route_wait: Some(TaskRouteWait::Missing),
             });
         }
         Ok(TaskStartInputs {
-            qualification,
             project,
             task_md,
             resume_session,
-            retained_profile,
         })
     }
 
@@ -1880,32 +1824,32 @@ impl Router {
         Ok(())
     }
 
-    pub(in crate::router) fn task_process_profile(
+    pub(in crate::router) async fn task_process_profile(
         &self,
         binding: &AcceptedRouteBinding,
-        executable: &eliot_core::api::RouteExecutableIdentity,
     ) -> Result<Value> {
-        let profile = self.route_profile_snapshot(&binding.harness, &binding.process_profile_id)?;
-        self.prepare_task_profile(binding, executable, profile)
-    }
-
-    fn prepare_task_profile(
-        &self,
-        binding: &AcceptedRouteBinding,
-        executable: &eliot_core::api::RouteExecutableIdentity,
-        mut profile: Value,
-    ) -> Result<Value> {
-        let profile_revision = eliot_core::api::process_profile_revision(
-            &profile,
-            Some(&binding.process_profile_rev),
-        )?;
-        if profile_revision != binding.process_profile_rev {
+        let mut profile =
+            self.route_profile_snapshot(&binding.harness, &binding.process_profile_id)?;
+        if !binding.matches_profile(&profile)? {
             return Err(Error::new(
                 ErrorCode::ProfileError,
-                "Task process profile changed after qualification",
+                "Task process profile changed after admission",
             ));
         }
-        profile["cmd"] = json!(executable.path);
+        if self.secret_policy_snapshot().contains_value(&profile) {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task profile contains a credential",
+            ));
+        }
+        self.freeze_launch_executable(
+            &binding.process_profile_id,
+            &binding.harness,
+            &mut profile,
+            std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+        )
+        .await
+        .map_err(|error| error.with_code(ErrorCode::NativeSpawnRefused))?;
         profile[AcceptedRouteBinding::SNAPSHOT_FIELD] = json!(binding);
         crate::config::capture_native_store_inputs(
             &mut profile,
@@ -1926,7 +1870,7 @@ impl Router {
                 ..Default::default()
             };
             // Ad-hoc and native-only profiles have no named selector surface.
-            // Their adapter verifies the qualified pair against its own session catalogue.
+            // Their adapter verifies the pair against its own session catalogue.
             if binding.process_profile_id == crate::adhoc::adhoc_profile_name(&binding.harness)
                 || matches!(
                     eliot_core::api::harness::ProfileCapabilities::of(&binding.harness)
@@ -1952,15 +1896,12 @@ impl Router {
     async fn task_attempt_runtime(
         &self,
         intent: TaskRuntimeIntent,
-        qualification: RouteQualificationBinding,
-        executable: eliot_core::api::RouteExecutableIdentity,
         (workspace, handoff): (
             std::path::PathBuf,
             Option<eliot_store::TaskWorkspaceHandoff>,
         ),
         resume_session: Option<TaskNativeSession>,
-        retained_profile: Option<Value>,
-    ) -> Result<(TaskAttemptRuntime, Value)> {
+    ) -> Result<TaskAttemptRuntime> {
         let workflow = self
             .inner
             .store
@@ -1974,19 +1915,7 @@ impl Router {
             })?;
         let deadlines = RuntimeDeadlines::from(&workflow.limits);
         let binding = &intent.attempt.route_binding;
-        // Retain only the qualified inputs, before capturing environment
-        // values, native store readback and per-launch metadata.
-        let snapshot = match retained_profile {
-            Some(profile) => profile,
-            None => self.route_profile_snapshot(&binding.harness, &binding.process_profile_id)?,
-        };
-        if self.secret_policy_snapshot().contains_value(&snapshot) {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "Task profile contains a credential",
-            ));
-        }
-        let profile = self.prepare_task_profile(binding, &executable, snapshot.clone())?;
+        let profile = self.task_process_profile(binding).await?;
         let mut profile = self.resolve_task_profile(binding, profile).await?;
         let target_environment = Value::Object(crate::config::build_process_environment(&profile)?);
         crate::proxy::check_profile_ready(&profile)
@@ -2007,7 +1936,13 @@ impl Router {
                         Error::new(ErrorCode::Invalid, "Task Workspace is not UTF-8")
                     })?,
                 )
-                .await?;
+                .await
+                .map_err(|error| match error.code {
+                    ErrorCode::NativeSpawn | ErrorCode::ProcessGone => {
+                        error.with_code(ErrorCode::NativeSpawnRefused)
+                    }
+                    _ => error,
+                })?;
             if resume_session
                 .as_ref()
                 .is_some_and(|session| session.native_scope != native_store.binding.native_scope)
@@ -2139,8 +2074,7 @@ impl Router {
             scope: intent.scope,
             role: intent.attempt.role,
             deadlines,
-            qualification,
-            executable,
+            harness: binding.harness.clone(),
             profile,
             workspace,
             target_environment,
@@ -2152,7 +2086,7 @@ impl Router {
             retained_adopted_workspace: intent.adopted_attempt
                 && intent.external_adoption.is_none(),
         };
-        Ok((request, snapshot))
+        Ok(request)
     }
 
     async fn refuse_task_start_input(
@@ -2174,10 +2108,10 @@ impl Router {
         &self,
         scope: &CommandScope,
         refusal: TaskLaunchRefusal<'_>,
-        auth_exit: Option<(eliot_core::ProcessIdentity, i64, bool)>,
+        plugin_exit: Option<(eliot_core::ProcessIdentity, i64, bool)>,
         error: &Error,
     ) -> Result<()> {
-        let auth_process_exit = auth_exit
+        let pre_native_exit = plugin_exit
             .as_ref()
             .map(|(identity, observed_at_ms, drained)| (identity, *observed_at_ms, *drained));
         let detail;
@@ -2185,10 +2119,13 @@ impl Router {
             == Some(eliot_store::TASK_ADOPTION_PROJECT_DRIFT)
         {
             TaskLaunchRefusal::AdoptionProject
-        } else if auth_process_exit.is_some() {
-            TaskLaunchRefusal::Provider(ProviderRestrictionKind::Auth)
         } else if let Some(kind) = task_provider_launch_failure(error) {
             TaskLaunchRefusal::Provider(kind)
+        } else if error.code == ErrorCode::NativeSpawnRefused || pre_native_exit.is_some() {
+            detail = self
+                .secret_policy_snapshot()
+                .redact_bounded(&error.message, 512);
+            TaskLaunchRefusal::Harness(&detail)
         } else if refusal == TaskLaunchRefusal::Other
             && matches!(
                 error.code,
@@ -2208,7 +2145,7 @@ impl Router {
             match store.settle_task_launch_refused(
                 scope,
                 refusal,
-                auth_process_exit,
+                pre_native_exit,
                 NativeWorkEvidence::ConfirmedAbsent,
                 &operation_id(),
                 now_ms(),
@@ -2221,8 +2158,11 @@ impl Router {
                 Err(error) => return Err(error),
             }
         };
-        if settled && let Some((identity, _, _)) = auth_exit {
-            self.inner.plugin_host.retire_task_plugin(scope, &identity).await;
+        if settled && let Some((identity, _, _)) = plugin_exit {
+            self.inner
+                .plugin_host
+                .retire_task_plugin(scope, &identity)
+                .await;
         }
         crate::logging::record(
             &self.secret_policy_snapshot(),
@@ -2283,33 +2223,14 @@ impl Router {
         {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "External Task adoption requires a qualified local Muse route",
+                "External Task adoption requires a local Muse route",
             ));
         }
         self.ensure_disk_reserve_for_new_claim(project_id).await?;
         crate::project_registration::verify_project_registration(&self.inner.data_root, &project)
             .await?;
-        let qualification = self.task_route_qualification(&route, false).await?;
-        let binding = qualification.accepted_route(routes_rev).ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "Adoption requires a complete Task route qualification",
-            )
-        })?;
-        let executable = qualification.target.executable.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "Qualified Muse executable evidence is missing",
-            )
-        })?;
-        if crate::adhoc::uses_qualified_executable(&binding.harness) {
-            crate::adhoc::verify_qualified_executable(
-                executable,
-                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
-            )
-            .await?;
-        }
-        let profile = self.task_process_profile(&binding, executable)?;
+        let binding = self.task_route_binding(&route, routes_rev)?;
+        let profile = self.task_process_profile(&binding).await?;
         crate::config::build_verified_process_environment(
             self.inner.stand_store_root.as_deref(),
             &binding.harness,
@@ -2334,7 +2255,7 @@ impl Router {
                 op_id: operation_id(),
                 attempt_id: operation_id(),
                 route_binding: Some(binding),
-                qualification_binding: Some(qualification),
+                prior_routes: Vec::new(),
                 external_blockers: Vec::new(),
             },
         ))
@@ -2350,16 +2271,17 @@ impl Router {
             Err(error) if error.code == ErrorCode::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        let qualification = match self.task_start_qualification(&route, intent).await {
-            Ok((qualification, _)) => qualification,
+        match self.task_route_matches(&route, &intent.attempt.route_binding) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
             Err(error) if error.code == ErrorCode::ProfileError => return Ok(()),
             Err(error) => return Err(error),
-        };
+        }
 
         let events = self
             .inner
             .store
-            .continue_task_retained_route(&intent.scope, &qualification)
+            .continue_task_retained_route(&intent.scope)
             .await?;
         self.publish_locked(&events);
         Ok(())
@@ -2421,7 +2343,7 @@ impl Router {
         if refusal.r#final {
             return Ok(Vec::new());
         }
-        let eligible = self.cyber_policy_fallbacks(&refusal.route_id).await?;
+        let eligible = self.cyber_policy_fallbacks(&refusal.route_id)?;
         routes.retain(|(_, route)| eligible.iter().any(|(allowed, _)| allowed.id == route.id));
         Ok(routes)
     }
@@ -2492,15 +2414,12 @@ impl Router {
         Ok(change.value)
     }
 
-    // Qualification reads are advisory snapshots; the synchronous claim
-    // transaction rechecks the exact fence. All external discovery runs
-    // before it, and the commit uses a fresh admission so unrelated
-    // writes cannot invalidate the proposal.
+    // Store rechecks the choice, capacity and Holds at claim.
     async fn task_claim_input(
         &self,
         task: &TaskClaimCandidate,
         role: Option<AttemptRole>,
-        mut claim_waits: Option<&mut Vec<(AcceptedRouteBinding, RouteQualificationBinding)>>,
+        mut claim_waits: Option<&mut Vec<AcceptedRouteBinding>>,
     ) -> Result<TaskClaimInput> {
         let mut input = TaskClaimInput {
             task_id: task.task_id.clone(),
@@ -2508,7 +2427,7 @@ impl Router {
             op_id: operation_id(),
             attempt_id: operation_id(),
             route_binding: None,
-            qualification_binding: None,
+            prior_routes: Vec::new(),
             external_blockers: Vec::new(),
         };
         let Some(role) = role else {
@@ -2555,76 +2474,49 @@ impl Router {
                         blocking_ids: vec![task.project_id.clone()],
                         retry_at_ms: None,
                         detail: Some(if role == AttemptRole::Executor {
-                            "Check the Task class in Settings > Routing. Add a Project-allowed profile with a matching Task route, concrete model and account. Qualify it with `swarm routes qualify <id>`. Provider replacements need a later profile in the same class.".into()
+                            "Check the Task class in Settings > Routing. Add a Project-allowed profile with a matching Task route, concrete model and account. Provider replacements need a later profile in the same class.".into()
                         } else {
-                            "Configure a unique highest-priority Project manager route and its fallbacks, then run `swarm routes qualify <id>`.".into()
+                            "Configure a unique highest-priority Project manager route and its fallbacks.".into()
                         }),
                     });
             }
             Ok(routes) => {
                 let mut route_errors = Vec::new();
                 for (revision, route) in routes {
-                    match self.task_route_qualification(&route, true).await {
-                        Ok(qualification) => {
-                            let Some(binding) = qualification.accepted_route(revision) else {
-                                route_errors.push(ClaimBlocker {
-                                    reason: ClaimBlockerReason::RouteQualification,
-                                    blocking_ids: vec![route.id.clone()],
-                                    retry_at_ms: Some(now_ms().saturating_add(5_000)),
-                                    detail: Some(
-                                        "The qualified Task route has no complete accepted binding."
-                                            .to_owned(),
-                                    ),
-                                });
-                                continue;
-                            };
-                            {
-                                let store = self.inner.store.readers().snapshot()?;
-                                if !store.task_route_is_qualified(&binding, &qualification)? {
-                                    route_errors.push(self.task_claim_route_error(
-                                        route.id,
-                                        &Error::new(
-                                            ErrorCode::ProfileError,
-                                            "Task route is stale or unqualified",
-                                        ),
-                                    ));
-                                    continue;
-                                }
-                                if let Some(blocker) = store.task_route_blocker(&binding)? {
-                                    if let Some(waits) = claim_waits.as_deref_mut() {
-                                        waits.push((binding, qualification));
-                                    } else {
-                                        route_errors.push(blocker);
-                                    }
-                                    continue;
-                                }
-                            }
-                            if role == AttemptRole::Executor {
-                                // A stale executable or failed live probe may still
-                                // have a previously qualified record in Store.
-                                input.external_blockers = route_errors
-                                    .into_iter()
-                                    .filter(|error| {
-                                        error.reason == ClaimBlockerReason::RouteQualification
-                                    })
-                                    .collect();
-                            }
-                            // A higher-priority route may have become available
-                            // during fallback discovery. Commit the first live choice.
-                            if let Some(waits) = claim_waits.as_deref_mut()
-                                && !waits.is_empty()
-                            {
-                                waits.push((binding, qualification));
-                            } else {
-                                input.route_binding = Some(binding);
-                                input.qualification_binding = Some(qualification);
-                            }
-                            return Ok(input);
-                        }
+                    let binding = match self.task_candidate_binding(&route, revision).await {
+                        Ok(binding) => binding,
                         Err(error) => {
                             route_errors.push(self.task_claim_route_error(route.id, &error));
+                            continue;
                         }
+                    };
+                    if let Some(blocker) = self
+                        .inner
+                        .store
+                        .read(|store| store.task_route_blocker(&binding))?
+                    {
+                        if let Some(waits) = claim_waits.as_deref_mut() {
+                            waits.push(binding);
+                        } else {
+                            input.prior_routes.push(binding);
+                            route_errors.push(blocker);
+                        }
+                        continue;
                     }
+                    if role == AttemptRole::Executor {
+                        input.external_blockers = route_errors
+                            .into_iter()
+                            .filter(|error| error.reason == ClaimBlockerReason::Definition)
+                            .collect();
+                    }
+                    if let Some(waits) = claim_waits.as_deref_mut()
+                        && !waits.is_empty()
+                    {
+                        waits.push(binding);
+                    } else {
+                        input.route_binding = Some(binding);
+                    }
+                    return Ok(input);
                 }
                 input.external_blockers = route_errors;
                 if claim_waits.is_none() {
@@ -2662,170 +2554,80 @@ impl Router {
         let error = error.clone().sanitized(&self.secret_policy_snapshot());
         let detail = format!("{}: {}", error.code, error.message);
         ClaimBlocker {
-            reason: ClaimBlockerReason::RouteQualification,
+            reason: ClaimBlockerReason::Definition,
             blocking_ids: vec![id],
             retry_at_ms: Some(now_ms().saturating_add(5_000)),
             detail: Some(eliot_core::api::truncate_bytes(&detail, 512).0.to_owned()),
         }
     }
 
-    /// Enforce the adapter's Task-only shell prerequisites against the resolved
-    /// profile snapshot, mirroring the start-time refusal before a Task is
-    /// admitted: Task operations run through the native shell, so an explicit
-    /// `pass_agent_identity_to_shell = false` cannot serve Tasks on adapters
-    /// that require shell identity, and only declared Task-qualified
-    /// `permissions` values qualify where the adapter scopes them. A profile
-    /// the snapshot cannot resolve is left to the route doctor.
-    fn task_shell_prerequisite(
-        capabilities: &eliot_core::api::HarnessCapabilities,
-        snapshot: &Value,
-    ) -> Result<()> {
-        if capabilities.task_route_requires_shell_identity
-            && snapshot
-                .get("pass_agent_identity_to_shell")
-                .and_then(Value::as_bool)
-                == Some(false)
-        {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Task routes require Attempt-scoped Swarm CLI access in the native shell",
-            ));
-        }
-        if let Some(allowed) = capabilities.task_route_qualified_permissions
-            && snapshot
-                .get("permissions")
-                .and_then(Value::as_str)
-                .is_none_or(|value| !allowed.contains(&value))
-        {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                format!(
-                    "Task routes are qualified only for {} profiles",
-                    allowed.join(", ")
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    async fn task_start_qualification(
+    pub(in crate::router) fn task_route_binding(
         &self,
         route: &RouteDefinition,
-        intent: &TaskRuntimeIntent,
-    ) -> Result<(RouteQualificationBinding, Option<Value>)> {
-        let retained = intent
-            .retained_resume
-            .then_some(&intent.attempt.route_binding);
-        let profile = match retained {
-            Some(binding) => self
-                .inner
-                .store
-                .read(|snapshot| snapshot.task_resume_profile(binding))?,
-            None => None,
-        };
-        let (binding, status) = self
-            .inspect_task_route(route, retained, profile.clone())
+        routes_rev: i64,
+    ) -> Result<AcceptedRouteBinding> {
+        let (revision, _) = self.task_route_profile(route, None)?;
+        Ok(route.binding(routes_rev, revision))
+    }
+
+    pub(in crate::router) async fn task_candidate_binding(
+        &self,
+        route: &RouteDefinition,
+        routes_rev: i64,
+    ) -> Result<AcceptedRouteBinding> {
+        let (revision, profile) = self.task_route_profile(route, None)?;
+        if let Some(profile) = profile {
+            crate::adhoc::resolve_profile_command(
+                route.process_profile_id(),
+                &route.harness,
+                profile["cmd"].as_str(),
+            )
             .await?;
-        if status != RouteQualificationStatus::Qualified {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Task route qualification is no longer current",
-            ));
         }
-        Ok((binding, profile))
+        Ok(route.binding(routes_rev, revision))
     }
 
-    pub(in crate::router) async fn task_route_qualification(
+    fn task_route_matches(
         &self,
         route: &RouteDefinition,
-        requalify_stale: bool,
-    ) -> Result<RouteQualificationBinding> {
-        let (binding, status) = self.inspect_task_route(route, None, None).await?;
-        if status == RouteQualificationStatus::Stale && requalify_stale {
-            let request = RouteQualifyRequest {
-                id: operation_id(),
-                route_id: route.id.clone(),
-            };
-            // The claim transaction owns Task blocker notices, including refusals
-            // that were already recorded by the route doctor.
-            return Ok(self.requalify_route(&request, None, false).await?.binding);
+        binding: &AcceptedRouteBinding,
+    ) -> Result<bool> {
+        if !route.matches_binding(binding) {
+            return Ok(false);
         }
-        Ok(binding)
+        let (revision, _) = self.task_route_profile(route, Some(&binding.process_profile_rev))?;
+        Ok(revision == binding.process_profile_rev)
     }
 
-    /// Reinspect file and profile identity through the selected route doctor.
-    /// Store rechecks the same binding again inside the admission transaction.
-    /// Adapters with Task shell prerequisites enforce them up front; ordinary
-    /// chat never flows through this Task-only path, and no permission
-    /// broadening is suggested here.
-    async fn inspect_task_route(
+    fn task_route_profile(
         &self,
         route: &RouteDefinition,
-        retained: Option<&AcceptedRouteBinding>,
-        profile: Option<Value>,
-    ) -> Result<(RouteQualificationBinding, RouteQualificationStatus)> {
-        let capabilities = eliot_core::api::HarnessCapabilities::of(&route.harness);
-        let mut profile = profile;
-        if capabilities.task_route_requires_shell_identity
-            || capabilities.task_route_qualified_permissions.is_some()
-        {
-            profile = profile.or_else(|| {
-                self.route_profile_snapshot(&route.harness, route.qualification_profile())
-                    .ok()
-            });
-            if let Some(snapshot) = &profile {
-                Self::task_shell_prerequisite(&capabilities, snapshot)?;
+        previous: Option<&str>,
+    ) -> Result<(String, Option<Value>)> {
+        if route.harness == cloud::HARNESS {
+            if route.model != "copilot-default" {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "Copilot Task routes require the copilot-default model selector",
+                ));
             }
+            let revision = eliot_core::api::profile_metadata_digest(&json!([
+                "github-copilot-agent-tasks",
+                "2026-03-10",
+                route.model,
+                route.account,
+            ]))?;
+            return Ok((revision, None));
         }
-        let saved = {
-            let store = self.inner.store.readers().snapshot()?;
-            match retained {
-                Some(binding) => store.task_resume_qualification(binding)?,
-                None => store.route_qualification(&route.id)?,
-            }
-        };
-        let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
-        let router = self.clone();
-        let needs_owner = route.harness == cloud::HARNESS
-            || crate::adhoc::uses_qualified_executable(&route.harness);
-        let qualified = saved.as_ref().map(|record| record.binding.target.clone());
-        let route = route.clone();
-        let target = crate::adhoc::blocking_discovery(deadline, move || {
-            router.route_qualification_target(&route, qualified.as_ref(), profile, deadline)
-        })
-        .await??;
-        let binding = RouteQualificationBinding {
-            target,
-            version: saved
-                .as_ref()
-                .and_then(|record| record.binding.version.clone()),
-            task_hook_config: saved
-                .as_ref()
-                .and_then(|record| record.binding.task_hook_config),
-        };
-        let status = if retained.is_some() {
-            saved.map_or(RouteQualificationStatus::Stale, |record| {
-                record.status_for(&binding)
-            })
-        } else {
-            self.inner
-                .store
-                .read(|snapshot| snapshot.check_route_qualification(&binding))?
-        };
-        if needs_owner
-            && (status != RouteQualificationStatus::Qualified
-                || binding
-                    .target
-                    .executable
-                    .as_ref()
-                    .is_none_or(|executable| executable.sha256.is_none()))
-        {
+        let snapshot = self.route_profile_snapshot(&route.harness, route.process_profile_id())?;
+        if snapshot["harness"].as_str() != Some(route.harness.as_str()) {
             return Err(Error::new(
                 ErrorCode::ProfileError,
-                "the Task route requires an explicit Owner `swarm routes qualify`",
+                "Task profile and route name different harnesses",
             ));
         }
-        Ok((binding, status))
+        let revision = eliot_core::api::process_profile_revision(&snapshot, previous)?;
+        Ok((revision, Some(snapshot)))
     }
 }
 

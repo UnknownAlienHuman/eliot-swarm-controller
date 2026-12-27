@@ -50,10 +50,10 @@ fn unresolved_launch_probes(conn: &Connection) -> Result<Vec<(String, String, i6
         .map_err(sql_error!())
 }
 
-/// A snapshot can nominate retired scopes and compute qualified probe targets.
+/// A snapshot can nominate retired scopes and compute probe targets.
 /// Only the writer can release a Hold or decide that it still needs an Owner.
 pub struct ProviderHoldRecovery {
-    pub(super) routes: Option<(i64, i64)>,
+    pub(super) routes: Option<i64>,
     pub(super) retired: Vec<(String, String)>,
     pub(super) probe_scopes: String,
 }
@@ -66,18 +66,11 @@ pub(super) const RESTORABLE_OUTAGES: &str = "SELECT scope FROM provider_holds
       AND attention_notified=0
     ORDER BY held_since,scope LIMIT 64";
 
-// Qualification results are write-once and retained. Count settled rows, not
-// MAX(rowid), since an older pending request can finish out of order.
-pub(super) fn recovery_route_version(conn: &Connection) -> Result<Option<(i64, i64)>> {
+pub(super) fn recovery_route_version(conn: &Connection) -> Result<Option<i64>> {
     if !has_route_holds(conn)? {
         return Ok(None);
     }
-    let settled = db!(conn.query_row(
-        "SELECT count(*) FROM route_qualifications WHERE result IS NOT NULL",
-        [],
-        |row| row.get(0),
-    ));
-    Ok(Some((crate::definitions::routes_revision(conn)?, settled)))
+    crate::definitions::routes_revision(conn).map(Some)
 }
 
 pub(super) fn orphaned_holds(
@@ -341,7 +334,6 @@ impl Store {
             |row| { row.get::<_, bool>(0) }
         ));
         // Only a route-sensitive Hold can retire or match a probe scope.
-        // Otherwise check orphans once without parsing qualification history.
         // Every actual writer plan still needs the full scopes for its recheck.
         if !needs_routes && !restore && orphaned_holds(conn, now, "[]")?.is_empty() {
             return Ok(None);
@@ -349,13 +341,13 @@ impl Store {
         let routes = recovery_route_version(conn)?;
         let mut retired = Vec::new();
         let mut probe_scopes = String::from("[]");
-        if let Some((revision, _)) = routes
+        if routes.is_some()
             && let Some(definition) = crate::definitions::routes(conn)?.definition
         {
             if needs_routes {
-                retired = removed_route_holds(conn, revision, &definition)?;
+                retired = removed_route_holds(conn, &definition)?;
             }
-            let probes = qualified_probe_routes(conn, revision, &definition)?;
+            let probes = task_probe_routes(conn, &definition)?;
             probe_scopes = encode_json(&probes.keys().collect::<Vec<_>>())?;
         }
         if needs_routes
@@ -544,21 +536,20 @@ pub(crate) fn recover_removed_route_holds_tx(
 ) -> Result<Vec<core::Event>> {
     let accepted = crate::definitions::routes(tx)?;
     match accepted.definition {
-        Some(routes) => release_removed_route_holds_tx(tx, accepted.routes_rev, &routes, now),
+        Some(routes) => release_removed_route_holds_tx(tx, &routes, now),
         None => Ok(Vec::new()),
     }
 }
 
 pub(crate) fn release_removed_route_holds_tx(
     tx: &Transaction<'_>,
-    revision: i64,
     routes: &core::api::RoutesDefinition,
     now: i64,
 ) -> Result<Vec<core::Event>> {
     if !has_route_sensitive_hold(tx)? {
         return Ok(Vec::new());
     }
-    let retired = removed_route_holds(tx, revision, routes)?;
+    let retired = removed_route_holds(tx, routes)?;
     release_retired_holds_tx(tx, &retired, now)
 }
 
@@ -590,7 +581,7 @@ pub(super) const UNUSED_ROUTE_HOLD: &str = "WHERE scope=?1 AND task_only=1 AND m
                                AND NOT (t.status='cancelled' AND i.state='planned'
                                    AND i.kind IN ('start','revision_changed')))))";
 
-// Necessary for either UNUSED_ROUTE_HOLD or a qualification-dependent
+// Necessary for either UNUSED_ROUTE_HOLD or a route-dependent
 // missing_target in orphaned_holds. The latter includes mapped Holds.
 fn has_route_sensitive_hold(conn: &Connection) -> Result<bool> {
     Ok(db!(conn.query_row(
@@ -603,45 +594,40 @@ fn has_route_sensitive_hold(conn: &Connection) -> Result<bool> {
     )))
 }
 
-/// Use retained qualification evidence to recover the exact Hold scopes of
-/// routes absent from the accepted definition.
+/// Task Holds use the exact binding of the Attempt that observed the failure.
+fn task_bindings(conn: &Connection) -> Result<Vec<core::AcceptedRouteBinding>> {
+    let mut statement =
+        db!(conn.prepare_cached("SELECT DISTINCT route_binding_json FROM task_attempts"));
+    let mut rows = db!(statement.query([]));
+    let mut bindings = Vec::new();
+    while let Some(row) = db!(rows.next()) {
+        let raw: String = db!(row.get(0));
+        bindings.push(serde_json::from_str(&raw).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Retained Task route binding is invalid",
+            )
+        })?);
+    }
+    Ok(bindings)
+}
+
 fn removed_route_holds(
     conn: &Connection,
-    revision: i64,
     routes: &core::api::RoutesDefinition,
 ) -> Result<Vec<(String, String)>> {
-    let route_ids: Vec<_> = routes.route.iter().map(|route| &route.id).collect();
-    let mut statement = conn
-        .prepare_cached(
-            "SELECT DISTINCT route_id,result FROM route_qualifications
-             WHERE result IS NOT NULL AND route_id NOT IN (SELECT value FROM json_each(?1))",
-        )
-        .map_err(sql_error!())?;
-    let mut rows = statement
-        .query([encode_json(&route_ids)?])
-        .map_err(sql_error!())?;
     let mut retired = Vec::new();
     let mut eligible = db!(conn.prepare_cached(&format!(
         "SELECT EXISTS(SELECT 1 FROM provider_holds {UNUSED_ROUTE_HOLD})"
     )));
-    while let Some(row) = rows.next().map_err(sql_error!())? {
-        let route_id: String = row.get(0).map_err(sql_error!())?;
-        let raw: String = row.get(1).map_err(sql_error!())?;
-        let qualification: core::api::RouteQualification =
-            serde_json::from_str(&raw).map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Retained route qualification is invalid",
-                )
-            })?;
-        if qualification.refusal.is_none()
-            && qualification.binding.target.route_id == route_id
-            && let Some(route) = qualification.binding.accepted_route(revision)
-        {
-            let scope = route.scope()?;
-            if db!(eligible.query_row(params![scope, route_id], |row| row.get::<_, bool>(0))) {
-                retired.push((scope, route_id));
-            }
+    for binding in task_bindings(conn)? {
+        let route_id = &binding.route_id;
+        if routes.route.iter().any(|route| route.id == *route_id) {
+            continue;
+        }
+        let scope = binding.scope()?;
+        if db!(eligible.query_row(params![scope, route_id], |row| row.get::<_, bool>(0))) {
+            retired.push((scope, binding.route_id));
         }
     }
     Ok(retired)
@@ -654,17 +640,12 @@ fn retired_outage_requires_terminal_custody_again_at_release() {
     let path = std::env::temp_dir().join(format!("swarm-route-{}.db", ulid::Ulid::generate()));
     let mut store = Store::open(&path).unwrap();
     let tx = store.connection.transaction().unwrap();
-    let target = json!({"route_id":"old","harness":"fixture","model":"model",
-        "account_id":"account","process_profile_id":"profile","process_profile_rev":"rev"});
-    let result = json!({"binding":{"target":target,"version":"1"},"checked_at_ms":1});
-    let qualification: core::api::RouteQualification =
-        serde_json::from_value(result.clone()).unwrap();
-    let binding = qualification.binding.accepted_route(1).unwrap();
+    let binding: core::AcceptedRouteBinding = serde_json::from_value(json!({
+        "route_id":"old","routes_rev":1,"harness":"fixture","model":"model","verified_version":"1",
+        "account_id":"account","process_profile_id":"profile","process_profile_rev":"rev"
+    }))
+    .unwrap();
     let scope = binding.scope().unwrap();
-    tx.execute(
-        "INSERT INTO route_qualifications(request_id,route_id,target,result) VALUES ('q','old',?1,?2)",
-        params![target.to_string(), result.to_string()],
-    ).unwrap();
     tx.execute(
         "INSERT INTO provider_holds(scope,kind,state,task_only,updated_at,held_since,next_probe_at)
          VALUES (?1,'outage','held',1,1,1,2)",
@@ -683,7 +664,7 @@ fn retired_outage_requires_terminal_custody_again_at_release() {
         [encode_json(&binding).unwrap()],
     )
     .unwrap();
-    let eligible = || removed_route_holds(&tx, 2, &core::api::RoutesDefinition::default()).unwrap();
+    let eligible = || removed_route_holds(&tx, &core::api::RoutesDefinition::default()).unwrap();
     assert!(eligible().is_empty());
     tx.execute_batch(
         r#"INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,stop_proof_json,updated_at)
@@ -736,27 +717,24 @@ fn standalone_probe_routes(
     if has_route_holds(conn)? {
         let accepted = crate::definitions::routes(conn)?;
         if let Some(routes) = accepted.definition {
-            return qualified_probe_routes(conn, accepted.routes_rev, &routes);
+            return task_probe_routes(conn, &routes);
         }
     }
     Ok(BTreeMap::new())
 }
 
-fn qualified_probe_routes(
+fn task_probe_routes(
     conn: &Connection,
-    revision: i64,
     routes: &core::api::RoutesDefinition,
 ) -> Result<BTreeMap<String, core::AcceptedRouteBinding>> {
     let mut bindings = BTreeMap::new();
     let harnesses = standalone_probe_harnesses();
-    for route in &routes.route {
-        if !harnesses.contains(&route.harness.as_str()) || !route.has_task_model() {
-            continue;
-        }
-        if let Some(qualification) = crate::definitions::latest_qualification(conn, &route.id)?
-            && qualification.refusal.is_none()
-            && qualification.binding.target.matches_route(route)
-            && let Some(binding) = qualification.binding.accepted_route(revision)
+    for binding in task_bindings(conn)? {
+        if harnesses.contains(&binding.harness.as_str())
+            && routes
+                .route
+                .iter()
+                .any(|route| route.has_task_model() && route.matches_binding(&binding))
         {
             bindings.insert(binding.scope()?, binding);
         }

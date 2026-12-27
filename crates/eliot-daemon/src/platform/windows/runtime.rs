@@ -413,8 +413,15 @@ where
     let driver = serve_attachments(server, &endpoint, &bootstrap, &hello, &request, connection);
     let adapter = eliot_plugin::native_transport::with_runtime_spawner(
         Box::new(move |command| {
-            crate::platform::custody::spawn_windows_job_child(command, &job)
-                .map_err(crate::platform::custody::AgentSpawnError::into_error)
+            crate::platform::custody::spawn_windows_job_child(command, &job).map_err(|error| {
+                match error {
+                    crate::platform::custody::AgentSpawnError::NotSpawned(error)
+                    | crate::platform::custody::AgentSpawnError::ProgramUnrunnable(error) => {
+                        error.with_code(ErrorCode::NativeSpawnRefused)
+                    }
+                    crate::platform::custody::AgentSpawnError::Uncertain(error) => error,
+                }
+            })
         }),
         // Keep the adapter's request loop out of the task-local scope and
         // select state. Carrying it inline overflows the debug Codex stack.

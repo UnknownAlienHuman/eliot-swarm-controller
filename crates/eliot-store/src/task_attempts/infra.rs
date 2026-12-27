@@ -487,7 +487,7 @@ fn recover_aux_infra_tx(
     if probe.is_none() || kind == InfraRetryKind::Integration {
         write_task_infra_retry_tx(tx, task, None)?;
     }
-    persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    persist_task_execution_transition_tx(tx, &transition, now)?;
     if kind == InfraRetryKind::Children {
         crate::tasks::sync_task_notice_tx(tx, &format!("task-manager:{task}"), None, now)?;
     }
@@ -613,7 +613,7 @@ fn recover_task_infra_tx(
         write_task_infra_retry_tx(tx, task, None)?;
     }
     reset_task_infra_recovery_tx(tx, task)?;
-    persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    persist_task_execution_transition_tx(tx, &transition, now)?;
     task_infra_response(tx, request)
 }
 

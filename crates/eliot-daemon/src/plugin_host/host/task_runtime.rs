@@ -13,10 +13,7 @@ use eliot_core::{
     AttemptRole, AttemptStatus, CommandScope, Error, ErrorCode, ProcessIdentity, Result,
     RuntimeDeadlines, SecretPolicy, TaskAttemptInitialSendParams, TaskAttemptStartParams,
     TaskNativeSession,
-    api::{
-        RouteExecutableIdentity, RouteQualificationBinding, TaskDefinition, TaskKind,
-        TaskTurnAction, TaskTurnControlReceipt,
-    },
+    api::{TaskDefinition, TaskKind, TaskTurnAction, TaskTurnControlReceipt},
 };
 use eliot_plugin::sync::LockExt;
 use eliot_store::{TaskDetectorSteer, TaskDispatchState, TaskIntentKind, TaskTurnAdmission};
@@ -33,9 +30,7 @@ pub(crate) struct TaskAttemptRuntime {
     pub scope: CommandScope,
     pub role: AttemptRole,
     pub deadlines: RuntimeDeadlines,
-    pub qualification: RouteQualificationBinding,
-    pub executable: RouteExecutableIdentity,
-    /// The process profile accepted by route qualification.
+    pub harness: String,
     pub profile: Value,
     pub workspace: PathBuf,
     /// Caller-prepared explicit process environment from the approved profile.
@@ -68,7 +63,7 @@ pub(crate) struct TaskRuntimeReceipt {
     pub scope: CommandScope,
     pub process: Option<ProcessIdentity>,
     // Process identity, observation time, exact instance drain evidence.
-    pub pre_native_auth_exit: Option<(ProcessIdentity, i64, bool)>,
+    pub pre_native_exit: Option<(ProcessIdentity, i64, bool)>,
     pub exit_code: Option<i32>,
     pub native_session: Option<TaskNativeSession>,
     pub first_turn_id: Option<String>,
@@ -740,19 +735,11 @@ impl PluginHost {
         decode_task_session(&value).map(Some)
     }
 
-    /// Immediately recheck the Store's current Attempt, start intent,
-    /// qualification and executable binding before any process is created.
-    /// The router performs `begin_task_start`; this method never repeats that
-    /// transition.
-    pub(crate) async fn authorize_task_start(
-        &self,
-        scope: &CommandScope,
-        qualification: &RouteQualificationBinding,
-        executable: &RouteExecutableIdentity,
-    ) -> Result<bool> {
+    /// Recheck start authority immediately before spawn without repeating dispatch.
+    pub(crate) async fn authorize_task_start(&self, scope: &CommandScope) -> Result<bool> {
         scope.validate()?;
         let store = self.state.store.admission().await;
-        store.authorize_task_runtime_dispatch(scope, qualification, executable, now_ms())
+        store.authorize_task_runtime_dispatch(scope, now_ms())
     }
 
     /// Start API implemented by the TaskAttempt actor path. The operation
@@ -765,7 +752,7 @@ impl PluginHost {
         let mut receipt = TaskRuntimeReceipt {
             scope: request.scope.clone(),
             process: None,
-            pre_native_auth_exit: None,
+            pre_native_exit: None,
             exit_code: None,
             native_session: if request.external_adoption {
                 None
@@ -777,7 +764,7 @@ impl PluginHost {
         };
         let result = async {
             request.scope.validate()?;
-            let harness = request.qualification.target.harness.as_str();
+            let harness = request.harness.as_str();
             if request.profile.get("harness").and_then(Value::as_str) != Some(harness)
                 || !request.workspace.is_dir()
                 || !request.target_environment.is_object()
@@ -791,21 +778,11 @@ impl PluginHost {
                     "Task runtime start profile, workspace, environment, or first input is invalid",
                 ));
             }
-            if !self
-                .authorize_task_start(&request.scope, &request.qualification, &request.executable)
-                .await?
-            {
+            if !self.authorize_task_start(&request.scope).await? {
                 return Err(Error::new(
                     ErrorCode::NativeNotDispatched,
-                    "Task start was superseded or its route qualification changed before spawn",
+                    "Task start was superseded before spawn",
                 ));
-            }
-            if crate::adhoc::uses_qualified_executable(harness) {
-                crate::adhoc::verify_qualified_executable(
-                    &request.executable,
-                    std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
-                )
-                .await?;
             }
             let mut environment = build_process_environment(&request.profile)?;
             if request.target_environment.as_object() != Some(&environment) {
@@ -858,11 +835,11 @@ impl PluginHost {
                 } else {
                     error
                 };
-                if pre_native_auth_refusal(&error)
-                    .is_some_and(|harness| harness == request.qualification.target.harness)
+                if pre_native_refusal(&error, &request.harness)
+                    && receipt.first_turn_id.is_none()
                     && let Some(identity) = receipt.process.clone()
                 {
-                    let auth_exit = async {
+                    let plugin_exit = async {
                         let intent = {
                             let store = self.state.store.readers().snapshot()?;
                             store.task_runtime_intent(&request.scope)?
@@ -881,7 +858,7 @@ impl PluginHost {
                         Ok::<_, Error>((exit_code, now_ms()))
                     }
                     .await;
-                    match auth_exit {
+                    match plugin_exit {
                         Ok((exit_code, observed_at_ms)) => {
                             #[cfg(windows)]
                             let drained = self.drained_task_instance(&request.scope, &identity).await
@@ -890,14 +867,13 @@ impl PluginHost {
                             let drained = false;
                             // The Router settles this exact exit before removing the host entry.
                             receipt.process = None;
-                            receipt.pre_native_auth_exit =
-                                Some((identity, observed_at_ms, drained));
+                            receipt.pre_native_exit = Some((identity, observed_at_ms, drained));
                             receipt.exit_code = exit_code;
                         }
                         Err(cleanup_error) => {
                             crate::logging::record(
                                 &SecretPolicy::new(std::iter::once(&self.state.owner_token)),
-                                "task.auth_refusal_cleanup",
+                                "task.start_refusal_cleanup",
                                 &[("task_id", &request.scope.task)],
                                 Some(&cleanup_error),
                             );
@@ -958,24 +934,14 @@ impl PluginHost {
         let journal = open_runtime_journal(&self.state.data_root, (&request.scope).into(), true)
             .await?
             .expect("creating a journal returns a writer");
-        let harness = request.qualification.target.harness.as_str();
+        let harness = request.harness.as_str();
         let command = self.plugin_command(harness, &request.workspace, true, runtime_temp)?;
-        if !self
-            .authorize_task_start(&request.scope, &request.qualification, &request.executable)
-            .await?
-        {
+        if !self.authorize_task_start(&request.scope).await? {
             super::remove_empty_instance_dir(&instance_dir);
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
                 "Task start was superseded before plugin spawn",
             ));
-        }
-        if crate::adhoc::uses_qualified_executable(harness) {
-            crate::adhoc::verify_qualified_executable(
-                &request.executable,
-                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
-            )
-            .await?;
         }
         let _prepared_mcp = if let Some(layout) =
             eliot_core::api::HarnessCapabilities::of(harness).prepared_mcp_config
@@ -1025,11 +991,9 @@ impl PluginHost {
             )
             .await
             .map_err(|spawn_error| match spawn_error {
-                crate::platform::custody::AgentSpawnError::ProgramUnrunnable(error) => {
-                    error.with_code(ErrorCode::ProfileError)
-                }
-                crate::platform::custody::AgentSpawnError::NotSpawned(error) => {
-                    error.with_code(ErrorCode::NativeNotDispatched)
+                crate::platform::custody::AgentSpawnError::ProgramUnrunnable(error)
+                | crate::platform::custody::AgentSpawnError::NotSpawned(error) => {
+                    error.with_code(ErrorCode::NativeSpawnRefused)
                 }
                 crate::platform::custody::AgentSpawnError::Uncertain(error) => {
                     error.with_code(ErrorCode::Unknown)
@@ -1139,8 +1103,6 @@ impl PluginHost {
             task_data_root: self.state.data_root.to_string_lossy().into_owned(),
             task_data_scope: eliot_client::identity_data_scope(&self.state.data_root),
             native_session: request.resume_session.clone(),
-            task_hook_surface: request.qualification.task_hook_surface(),
-            task_hook_config: request.qualification.task_hook_config,
             external_adoption: request.external_adoption,
             retained_adopted_workspace: request.retained_adopted_workspace,
         };
@@ -1157,7 +1119,7 @@ impl PluginHost {
             .await;
         let (native_session, start_error) = match native {
             Ok(native) => (decode_task_session(&native)?, None),
-            Err(error) if pre_native_auth_refusal(&error).is_some() => return Err(error),
+            Err(error) if pre_native_refusal(&error, harness) => return Err(error),
             Err(error) => {
                 // Legacy custody readback can return a pinned session even
                 // when startup failed before the event stream was ready.
@@ -1167,10 +1129,39 @@ impl PluginHost {
                         serde_json::to_value(&request.scope)
                             .or_json_error(ErrorCode::Internal, "encode Task start scope")?,
                     )
-                    .await
-                    .and_then(|value| decode_task_session(&value));
+                    .await;
                 match session {
-                    Ok(session) => (session, Some(error)),
+                    // Only a definite adapter refusal with no bound session
+                    // can use the pre-input path. Lost replies stay unknown.
+                    Ok(Value::Null)
+                        if error.received_rpc_code().is_some()
+                            && matches!(
+                                error.code,
+                                ErrorCode::NativeSpawn
+                                    | ErrorCode::NativeNotDispatched
+                                    | ErrorCode::ProfileError
+                                    | ErrorCode::Unsupported
+                            ) =>
+                    {
+                        return Err(error
+                            .with_code(ErrorCode::NativeNotDispatched)
+                            .with_where("task.start.before_session"));
+                    }
+                    Err(readback)
+                        if error.code == ErrorCode::Unsupported
+                            && readback.code == ErrorCode::Unsupported
+                            && error.received_rpc_code().is_some()
+                            && readback.received_rpc_code().is_some() =>
+                    {
+                        return Err(error
+                            .with_code(ErrorCode::NativeNotDispatched)
+                            .with_where("task.start.before_session"));
+                    }
+                    Ok(value) => (
+                        decode_task_session(&value)
+                            .map_err(|_| error.clone().with_code(ErrorCode::Unknown))?,
+                        Some(error),
+                    ),
                     Err(_) => return Err(error.with_code(ErrorCode::Unknown)),
                 }
             }
@@ -1294,7 +1285,7 @@ impl PluginHost {
         let mut receipt = TaskRuntimeReceipt {
             scope: scope.clone(),
             process: None,
-            pre_native_auth_exit: None,
+            pre_native_exit: None,
             exit_code: None,
             native_session: None,
             first_turn_id: None,
@@ -1736,7 +1727,7 @@ impl PluginHost {
         let mut receipt = TaskRuntimeReceipt {
             scope: intent.scope.clone(),
             process: intent.process_identity.clone(),
-            pre_native_auth_exit: None,
+            pre_native_exit: None,
             exit_code: None,
             native_session: None,
             first_turn_id: intent.turn_id.clone(),
@@ -1857,7 +1848,7 @@ impl PluginHost {
         let turn = match committed_turn {
             Some(turn) => Some(turn),
             None => {
-                self.task_turn_evidence(&target, Some(&steer.op_id))
+                self.task_turn_evidence(&target, Some(&steer.op_id), false)
                     .await?
                     .matched_turn_id
             }
@@ -1900,7 +1891,10 @@ impl PluginHost {
             return Ok(());
         };
         let target = target.ok_or_else(|| missing.clone())?;
-        let outcome = match self.task_turn_evidence(&target, None).await {
+        let outcome = match self
+            .task_turn_evidence(&target, None, runtime.is_none())
+            .await
+        {
             Ok(evidence) => evidence.outcome,
             Err(error)
                 if matches!(
@@ -2130,15 +2124,17 @@ impl PluginHost {
     }
 }
 
-fn pre_native_auth_refusal(error: &Error) -> Option<&str> {
-    if error.code != ErrorCode::AuthRequired {
-        return None;
-    }
-    error
-        .failure_where
-        .as_deref()?
-        .strip_prefix("plugin.")?
-        .strip_suffix(".start.auth_list")
+fn pre_native_refusal(error: &Error, harness: &str) -> bool {
+    error.code == ErrorCode::NativeSpawnRefused
+        || (error.code == ErrorCode::NativeNotDispatched
+            && error.failure_where.as_deref() == Some("task.start.before_session"))
+        || (error.code == ErrorCode::AuthRequired
+            && error
+                .failure_where
+                .as_deref()
+                .and_then(|location| location.strip_prefix("plugin."))
+                .and_then(|location| location.strip_suffix(".start.auth_list"))
+                == Some(harness))
 }
 
 #[cfg(any(windows, target_os = "linux"))]

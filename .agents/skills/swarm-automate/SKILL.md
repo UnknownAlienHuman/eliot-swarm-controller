@@ -56,13 +56,11 @@ A minimal `TaskDefinition`. Unknown fields are rejected; the struct is in `crate
 
 ## Routes and failover
 
-Route reads, edits and qualification are Owner operations. The daemon uses the accepted routes automatically; a worker reports a provider failure instead of running its own replacement loop.
+Route reads and edits are Owner operations. The daemon uses the accepted routes automatically; a worker reports a provider failure instead of running its own replacement loop.
 
 ```sh
 swarm routes get > routes.toml       # edit, then:
 swarm routes edit routes.toml --expected-rev <rev>
-swarm routes qualify <route-id>      # after any harness or model change
-swarm routes qualification           # why a route is refused
 ```
 
 ```toml
@@ -77,14 +75,13 @@ model = "<exact model id>"
 family = "openai"
 account = "acct-1"
 priority = 1
-# fallback = ["claude-main"]  # enable only when that route is also defined and qualified
+# fallback = ["claude-main"]  # enable only when that route is also defined
 price = "unknown"
-verified_version = "<harness version that qualified>"
 ```
 
 - **Failover.** A confirmed provider restriction or an Owner move without a route selects the next eligible profile in the Task class. A named move requests one Project-allowed route. The new executor receives the previous branch tip after the writer stops. Check `task get` for the new generation or a wait.
 - **Model ids.** Take them from `swarm models`. Never guess one.
-- **After a harness update,** run `routes qualify` again.
+- **Harness updates.** The daemon resolves the configured command at launch. Inspect Task events for launch failures.
 
 ## Triggers
 
