@@ -29,23 +29,71 @@ pub(crate) const RELEASED_TASK_WORKSPACE: &str = released_task_workspace!();
 
 // A parked row has no deadline; exclude it before MIN(deadline) and keep
 // all recovery and restart-clean ownership in the original projection.
-macro_rules! ordinary_outside_root_park {
-    () => {
-        "(j.state IS 'planned' AND j.outcome IS 'workspace_outside_root'
+macro_rules! ordinary_cleanup_park {
+    ($outcome:literal) => {
+        concat!(
+            "(j.state IS 'planned' AND j.outcome IS '",
+            $outcome,
+            "'
            AND j.sender_armed IS 0 AND j.sender_process IS NULL
            AND json_extract(j.admissions,'$.restart_clean_release') IS NULL
            AND json_extract(j.admissions,'$.gate') IS NULL)"
+        )
     };
 }
 
 macro_rules! cleanup_outside_root_filter {
     () => {
-        concat!(" AND NOT (", ordinary_outside_root_park!(), "
+        concat!(
+            " AND NOT (",
+            ordinary_cleanup_park!("workspace_outside_root"),
+            "
            AND json_extract(j.admissions,'$.outside_root.root') IS :cleanup_root
            AND json_extract(j.admissions,'$.outside_root.path')
-               IS json_extract(c.workspace_json,'$.worktree_path'))")
+               IS json_extract(c.workspace_json,'$.worktree_path'))"
+        )
     };
 }
+
+// An ordinary cleanup cannot settle this Attempt's parked Start or its
+// independently scheduled Stop. Either blocks task_cleanup_workspace_on.
+macro_rules! custody_blocked_cleanup {
+    () => {
+        concat!("(", ordinary_cleanup_park!("agent_not_quiescent"), "
+           AND j.sender_started IS 0 AND c.stop_proof_json IS NULL
+           AND t.status='cancelled' AND t.gen=c.gen AND t.current_attempt_id IS c.attempt_id
+           AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.reason')
+               IS 'task_custody_unproven'
+           AND ((c.process_identity_json IS NULL
+             AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.next_at_ms') IS NULL
+             AND EXISTS (SELECT 1 FROM task_runtime_intents parked
+               WHERE parked.state IN ('planned','sending','unknown') AND parked.state<>'planned'
+                 AND parked.task_id=c.task_id AND parked.gen=c.gen AND parked.attempt_id=c.attempt_id
+                 AND parked.kind='start'
+                 AND (CASE WHEN json_valid(parked.reason)
+                           THEN json_extract(parked.reason,'$.wait.owner_wait') END) IS 1))
+           OR (c.process_identity_json IS NOT NULL
+             AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.owner_action') IS NULL
+             AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes rr
+               WHERE rr.swarm_task_id=c.task_id AND rr.gen=c.gen AND rr.attempt_id=c.attempt_id)
+             AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
+               WHERE pending.task_id=c.task_id AND pending.gen=c.gen AND pending.attempt_id=c.attempt_id
+                 AND pending.kind='start' AND pending.state IN ('planned','sending','unknown'))
+             -- The Stop itself must either own the wait after family exit
+             -- or have a real retry clock, even when overdue.
+             AND EXISTS (SELECT 1 FROM task_runtime_intents stop
+               WHERE stop.state IN ('planned','sending','unknown') AND stop.state='unknown'
+                 AND stop.task_id=c.task_id AND stop.gen=c.gen AND stop.attempt_id=c.attempt_id
+                 AND stop.kind='stop' AND CASE WHEN json_valid(stop.reason) THEN
+                   json_extract(stop.reason,'$.wait.owner_wait') IS 1 OR (
+                     json_type(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.next_at_ms') IS 'integer'
+                     AND json_type(stop.reason,'$.wait.retry_at_ms') IS 'integer'
+                     AND json_extract(stop.reason,'$.wait.retry_at_ms')>stop.updated_at)
+                   END))))")
+    };
+}
+
+pub(crate) const CUSTODY_BLOCKED_CLEANUP: &str = custody_blocked_cleanup!();
 
 // Discovery finds the original Start in Runtime history. Admission binds
 // that exact receipt by key and rechecks the same live cleanup predicates.
@@ -57,7 +105,7 @@ macro_rules! task_workspace_cleanups {
                 THEN json_extract(j.admissions,'$.effect','$.removal_wip.commit')
                 ELSE j.state END AS dispatch_phase,
            CASE WHEN j.id IS NULL THEN c.updated_at
-                WHEN ", ordinary_outside_root_park!(), " THEN j.updated_at
+                WHEN ", ordinary_cleanup_park!("workspace_outside_root"), " THEN j.updated_at
                 WHEN j.state='planned' AND (
                     j.outcome IS NULL
                     OR (j.outcome='gate' AND (c.gen<t.gen OR
@@ -136,7 +184,7 @@ macro_rules! task_workspace_cleanups {
               AND pending.state IN ('planned','sending','unknown'))
       ))
       AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))
-", cleanup_outside_root_filter!())
+", cleanup_outside_root_filter!(), " AND NOT ", custody_blocked_cleanup!())
     };
 }
 
@@ -478,7 +526,9 @@ fn outside_root_filter_does_not_park_recovery_or_restart_clean() {
         "WITH j(state,outcome,admissions,sender_armed,sender_process,updated_at) AS
               (VALUES (?1,'workspace_outside_root',?2,?4,NULL,10)),
               c(workspace_json) AS (VALUES (json_object('worktree_path',?3)))
-         SELECT CASE WHEN ", ordinary_outside_root_park!(), "
+         SELECT CASE WHEN ",
+        ordinary_cleanup_park!("workspace_outside_root"),
+        "
                    THEN j.updated_at ELSE j.updated_at+30000 END FROM j,c WHERE true",
         cleanup_outside_root_filter!()
     );

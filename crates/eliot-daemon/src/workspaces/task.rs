@@ -289,6 +289,8 @@ impl WorkspaceManager {
         })
     }
 
+    pub(crate) const MISSING_WIP_SOURCE: &str = "task.wip.frozen_source_absent";
+
     /// Capture after confirmed writer exit and source drain, while the stop
     /// still fences reuse of this Workspace.
     pub(crate) async fn capture_stopped_task(

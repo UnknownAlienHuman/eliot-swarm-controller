@@ -1162,6 +1162,26 @@ impl Store {
                                  AND c.state = 'unknown' AND c.verb = 'send' AND c.turn_id IS NULL)
                      OR EXISTS(SELECT 1 FROM task_attempts a
                                WHERE a.status IN ('starting', 'running', 'stopping')
+                                 -- Power only; capacity is still reserved.
+                                 -- Each operation independently observed family exit.
+                                 AND NOT (a.status='stopping' AND EXISTS(
+                                   SELECT 1 FROM tasks t JOIN task_attempt_custody c
+                                     ON c.task_id=t.id AND c.gen=t.gen AND c.attempt_id=t.current_attempt_id
+                                   WHERE t.id=a.task_id AND t.gen=a.gen AND t.current_attempt_id=a.attempt_id
+                                     AND t.status='cancelled' AND c.stop_proof_json IS NULL
+                                     AND c.process_identity_json IS NOT NULL
+                                     AND c.custody_namespace=(SELECT namespace FROM custody_binding WHERE singleton=1)
+                                     AND NOT EXISTS(SELECT 1 FROM task_remote_runtimes r
+                                       WHERE r.swarm_task_id=t.id AND r.gen=t.gen AND r.attempt_id=c.attempt_id)
+                                     AND NOT EXISTS(SELECT 1 FROM task_runtime_intents p
+                                       WHERE p.task_id=t.id AND p.gen=t.gen AND p.attempt_id=c.attempt_id
+                                         AND p.kind='start' AND p.state IN ('planned','sending','unknown'))
+                                     AND (SELECT COUNT(DISTINCT p.kind) FROM task_runtime_intents p
+                                       WHERE p.task_id=t.id AND p.gen=t.gen AND p.attempt_id=c.attempt_id
+                                         AND ((p.kind='start' AND p.state='applied' AND p.source_state='open')
+                                           OR (p.kind='stop' AND p.state='unknown'))
+                                         AND CASE WHEN json_valid(p.reason)
+                                           THEN json_extract(p.reason,'$.wait.owner_wait') IS 1 END)=2))
                                  -- An Attempt whose start waits for the Owner runs
                                  -- nothing: parking proved no sender and no Runtime
                                  -- Job, dispatch holds all its intents, and no

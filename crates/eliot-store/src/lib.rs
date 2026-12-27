@@ -474,13 +474,28 @@ mod store_regression_tests {
                 let reason = json!({"reason": null, "wait": {
                     "detail": diagnosis, "failures": 1, "retry_at_ms": due, "owner_wait": parked_wait
                 }});
-                let scope = json!({"task": task, "rev": 1, "gen": 1, "op_id": op, "attempt_id": attempt});
+                let scope = eliot_core::CommandScope {
+                    op_id: op,
+                    task: task.clone(),
+                    rev: 1,
+                    r#gen: 1,
+                    attempt_id: attempt.clone(),
+                };
                 db.execute(
                     "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,reason,
                          state,scope_json,created_at,updated_at)
                      VALUES (?1,?2,1,1,?3,?4,?5,'unknown',?6,?7,?7)",
-                    params![op, task, attempt, kind, reason.to_string(), scope.to_string(), at],
-                ).unwrap();
+                    params![
+                        scope.op_id,
+                        task,
+                        attempt,
+                        kind,
+                        reason.to_string(),
+                        serde_json::to_string(&scope).unwrap(),
+                        at
+                    ],
+                )
+                .unwrap();
             }
         }
         let result = store.owner_projection_from_snapshot(at, &Default::default(), Some(OwnerInboxPage {
@@ -516,6 +531,373 @@ mod store_regression_tests {
                     assert_eq!(query(&one_active, &one_skipped), expected, "keyed: size={size} active={active} kind={kind}");
                 }
             }
+        }
+        // The same parked start now has an unresolved Stop with a stale retry.
+        let cleanup = format!("task-cleanup:{parked_attempt}");
+        let step = id();
+        let later = at + 60_000;
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute("UPDATE tasks SET status='cancelled' WHERE id=?1", [&parked])
+                .unwrap();
+            db.execute(
+                "UPDATE task_attempts SET status='stopping' WHERE attempt_id=?1",
+                [&parked_attempt],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,reason,
+                     state,scope_json,created_at,updated_at)
+                 SELECT ?1,?2,rev,gen,?3,kind,reason,state,
+                     json_set(scope_json,'$.op_id',?1,'$.task',?2,'$.attempt_id',?3),created_at,updated_at
+                 FROM task_runtime_intents WHERE op_id=?4",
+                params![id(), parked, parked_attempt, stop_op],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
+                   requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
+                 VALUES ('task:'||?1,1,'fixture','repo','common','branch',?2,'path','{}','ready',?3)",
+                params![parked_attempt, "a".repeat(40), at],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE task_attempt_custody SET workspace_id='task:'||?1 WHERE attempt_id=?1",
+                [&parked_attempt],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,
+                   transport,admissions,outcome,updated_at)
+                 SELECT ?1,task_id,rev,gen,'common','cleanup','planned',
+                   json_object('scope',json(scope_json)),'{}','{}','agent_not_quiescent',?2
+                 FROM task_runtime_intents WHERE attempt_id=?3 AND kind='start'",
+                params![step, at, parked_attempt],
+            )
+            .unwrap();
+            let retry = json!({"since":at, "value":{"reason":"task_cleanup_agent_not_quiescent",
+                "next_step":"Retry custody", "next_at_ms":at + 30_000, "owner_action":null}});
+            db.execute(
+                "UPDATE tasks SET counters=json_set(counters,?2,json(?3)) WHERE id=?1",
+                params![parked, format!("$.waits.\"{cleanup}\""), retry.to_string()],
+            )
+            .unwrap();
+        }
+        let result = store
+            .owner_projection_from_snapshot(
+                later,
+                &Default::default(),
+                Some(OwnerInboxPage {
+                    after: None,
+                    aged_only: false,
+                    limit: 20,
+                }),
+            )
+            .unwrap();
+        let substituted = result
+            .items
+            .iter()
+            .find(|item| item.subject == format!("task:{parked}"))
+            .unwrap();
+        assert_eq!(substituted.wait.as_ref(), Some(custody_wait));
+        assert_eq!(substituted.detail, None);
+        assert!(
+            !result
+                .items
+                .iter()
+                .any(|item| item.subject == custody.subject)
+        );
+        assert!(!result.items.iter().any(|item| item.subject == cleanup));
+        let wait = store.task_current_wait(&parked, later).unwrap();
+        assert_eq!(wait.as_ref(), Some(custody_wait));
+        let due_cleanup = || {
+            store
+                .due_task_cleanup(&parked, later, "", |_| true)
+                .unwrap()
+        };
+        assert!(due_cleanup().is_none());
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute(
+                "UPDATE integration_steps SET sender_armed=1 WHERE id=?1",
+                [&step],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_some());
+            db.execute(
+                "UPDATE integration_steps SET sender_armed=0 WHERE id=?1",
+                [&step],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE tasks SET current_attempt_id=NULL WHERE id=?1",
+                [&parked],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_some());
+            db.execute(
+                "UPDATE tasks SET current_attempt_id=?2 WHERE id=?1",
+                params![parked, parked_attempt],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_none());
+            db.execute(
+                "UPDATE task_runtime_intents SET state='refused' WHERE attempt_id=?1 AND kind='start'",
+                [&parked_attempt],
+            )
+            .unwrap();
+        }
+        assert!(due_cleanup().is_some());
+        // A different case: the process was recorded and a live Stop retry
+        // owns recovery. Its deadline need not match the shared custody wait.
+        let stop_due = later + 10_000;
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute(
+                "UPDATE task_runtime_intents SET state='applied',reason=NULL
+                 WHERE attempt_id=?1 AND kind='start'",
+                [&parked_attempt],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE task_attempt_custody SET process_identity_json=?2 WHERE attempt_id=?1",
+                params![
+                    parked_attempt,
+                    json!({"pid":1,"start_time":10,"host_boot_id":"fixture"}).to_string()
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE tasks SET counters=json_set(counters,?2,?3) WHERE id=?1",
+                params![
+                    parked,
+                    format!("$.waits.task-custody:{parked_attempt}.value.next_at_ms"),
+                    later + 1
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE task_runtime_intents SET reason=json_set(reason,'$.wait.retry_at_ms',?2)
+                 WHERE attempt_id=?1 AND kind='stop'",
+                params![parked_attempt, stop_due],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_none());
+            assert_eq!(
+                store
+                    .task_controller_deadlines(later, &Default::default(), Some(&parked), &[], "")
+                    .unwrap(),
+                vec![(Some(parked.clone()), stop_due)]
+            );
+            let inbox = store
+                .owner_projection_from_snapshot(
+                    later,
+                    &Default::default(),
+                    Some(OwnerInboxPage {
+                        after: None,
+                        aged_only: false,
+                        limit: 20,
+                    }),
+                )
+                .unwrap();
+            assert!(!inbox.items.iter().any(|item| item.subject == cleanup));
+            let active = inbox
+                .items
+                .iter()
+                .find(|item| item.subject == format!("task:{parked}"))
+                .unwrap();
+            assert_eq!(active.detail.as_deref(), Some("Runtime is still draining"));
+            assert_eq!(active.wait.as_ref().unwrap().next_at_ms, Some(stop_due));
+            let (scope, control, kind, state) = store
+                .task_runtime_dispatch(&parked, stop_due, |_| true)
+                .unwrap()
+                .unwrap();
+            assert!(control);
+            assert_eq!(scope.attempt_id, parked_attempt);
+            assert_eq!(kind, crate::TaskIntentKind::Stop);
+            assert_eq!(state, crate::TaskDispatchState::Unknown);
+            // A sender may have acted, or the retry clock may be missing.
+            // Neither is an inert ordinary cleanup behind a proven retry.
+            db.execute(
+                "UPDATE integration_steps SET sender_started=1 WHERE id=?1",
+                [&step],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_some());
+            db.execute(
+                "UPDATE integration_steps SET sender_started=0 WHERE id=?1",
+                [&step],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_none());
+            db.execute(
+                "UPDATE task_runtime_intents SET reason=NULL WHERE attempt_id=?1 AND kind='stop'",
+                [&parked_attempt],
+            )
+            .unwrap();
+            assert!(due_cleanup().is_some());
+        }
+        // Neither post-exit observation settles the other. Only the original
+        // process and both independently parked keys can silence this Attempt.
+        {
+            use crate::TaskIntentWork;
+            let db = Connection::open(&path).unwrap();
+            let process = eliot_core::ProcessIdentity {
+                host_boot_id: "fixture".into(),
+                pid: 1,
+                start_time: 10,
+            };
+            db.execute(
+                "UPDATE task_attempts SET status='stopped' WHERE attempt_id=?1",
+                [&stopping_attempt],
+            )
+            .unwrap();
+            db.execute("UPDATE task_attempt_custody SET custody_namespace=?2, process_identity_json=?3 WHERE attempt_id=?1",
+                params![parked_attempt,store.custody_namespace().unwrap(),serde_json::to_string(&process).unwrap()]).unwrap();
+            db.execute("UPDATE task_runtime_intents SET source_state='open' WHERE attempt_id=?1 AND kind='start'",
+                [&parked_attempt]).unwrap();
+            let scope = |kind: &str| -> eliot_core::CommandScope {
+                let body: String = db.query_row("SELECT scope_json FROM task_runtime_intents WHERE attempt_id=?1 AND kind=?2",
+                    params![parked_attempt,kind],|row| row.get(0)).unwrap();
+                let scope: eliot_core::CommandScope = serde_json::from_str(&body).unwrap();
+                assert_eq!(serde_json::to_string(&scope).unwrap(), body);
+                scope
+            };
+            let stop = scope("stop");
+            let start = scope("start");
+            let wrong = eliot_core::ProcessIdentity {
+                start_time: 11,
+                ..process.clone()
+            };
+            store
+                .defer_task_runtime_intent(
+                    &stop,
+                    TaskIntentWork::MissingAfterExit(wrong),
+                    "unproven",
+                    later,
+                )
+                .unwrap();
+            assert!(
+                store
+                    .task_current_wait(&parked, later)
+                    .unwrap()
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
+            let missing = "Original Runtime journal is missing";
+            let start_reason = "The original WIP worktree is missing";
+            let work = TaskIntentWork::MissingAfterExit(process);
+            store
+                .defer_task_runtime_intent(&stop, work.clone(), missing, stop_due)
+                .unwrap();
+            assert!(store.has_active_work().unwrap());
+            store
+                .defer_task_runtime_intent(&start, work.clone(), start_reason, stop_due)
+                .unwrap();
+            let wait = store.task_current_wait(&parked, stop_due).unwrap().unwrap();
+            assert_eq!(wait.next_at_ms, None);
+            assert!(wait.next_step.contains(missing) && wait.next_step.contains(start_reason));
+            assert!(!store.has_active_work().unwrap());
+            assert!(
+                store
+                    .due_task_cleanup(&parked, stop_due, "", |_| true)
+                    .unwrap()
+                    .is_none()
+            );
+            let mut keys = Vec::new();
+            let changes = store.connection.total_changes();
+            let through = store.high_water().unwrap();
+            for (operation, cause) in [(&stop, missing), (&start, start_reason)] {
+                let next = store
+                    .task_runtime_dispatch(&parked, stop_due, |id| id == operation.op_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&next.0, operation);
+                keys.push((parked.clone(), "runtime", operation.op_id.clone()));
+                store
+                    .defer_task_runtime_intent(operation, work.clone(), cause, stop_due + 1)
+                    .unwrap();
+                let updated: i64 = db
+                    .query_row(
+                        "SELECT updated_at FROM task_runtime_intents WHERE op_id=?1",
+                        [&operation.op_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(updated, stop_due);
+            }
+            assert_eq!(store.high_water().unwrap(), through);
+            assert_eq!(store.connection.total_changes(), changes);
+            assert_eq!(
+                store.task_current_wait(&parked, stop_due + 1).unwrap(),
+                Some(wait)
+            );
+            assert!(
+                store
+                    .task_controller_deadlines(
+                        stop_due,
+                        &Default::default(),
+                        Some(&parked),
+                        &keys,
+                        ""
+                    )
+                    .unwrap()
+                    .is_empty()
+            );
+            // A transient Start read must keep its independent clock even if
+            // the Stop reports the same missing evidence again afterwards.
+            let at = stop_due + 2;
+            store
+                .defer_task_runtime_intent(&start, TaskIntentWork::RecoverStart, "busy", at)
+                .unwrap();
+            let timer = store
+                .task_current_wait(&parked, at)
+                .unwrap()
+                .unwrap()
+                .next_at_ms
+                .unwrap();
+            assert!(timer > at);
+            store
+                .defer_task_runtime_intent(&stop, work.clone(), missing, at + 1)
+                .unwrap();
+            assert_eq!(
+                store
+                    .task_current_wait(&parked, at + 1)
+                    .unwrap()
+                    .unwrap()
+                    .next_at_ms,
+                Some(timer)
+            );
+            assert_eq!(
+                store
+                    .task_controller_deadlines(
+                        at + 1,
+                        &Default::default(),
+                        Some(&parked),
+                        &keys[..1],
+                        ""
+                    )
+                    .unwrap(),
+                vec![(Some(parked.clone()), timer)]
+            );
+            assert!(store.has_active_work().unwrap());
+            store
+                .defer_task_runtime_intent(&start, work, missing, timer)
+                .unwrap();
+            assert!(!store.has_active_work().unwrap());
+            store
+                .defer_task_runtime_intent(&stop, TaskIntentWork::Readback, "transient", timer + 1)
+                .unwrap();
+            assert!(store.has_active_work().unwrap());
+            assert!(
+                store
+                    .task_current_wait(&parked, timer + 1)
+                    .unwrap()
+                    .unwrap()
+                    .next_at_ms
+                    .is_some()
+            );
         }
         drop(store);
         temp.close().unwrap();
