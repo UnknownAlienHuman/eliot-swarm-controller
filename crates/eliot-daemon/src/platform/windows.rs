@@ -18,8 +18,8 @@ use eliot_client::platform::windows::{
     check_private_file_shape, current_user_sid_string, ensure_current_owner, filetime_ticks,
     interactive_session, observed_process_state, open_observed_process, open_security_handle,
     private_security_descriptor, recorded_process_alive, reject_reparse, try_acquire_global_event,
-    validate_current_user_acl, validate_private_root, validate_store_file_acl, verbatim_file_path,
-    verified_process, wide_path,
+    validate_current_user_acl, validate_private_root, validate_store_file_acl,
+    validate_store_file_acl_before_root_repair, verbatim_file_path, verified_process, wide_path,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -313,6 +313,42 @@ pub(crate) fn ensure_private_file(path: &Path) -> Result<()> {
 pub(crate) fn validate_store_file(path: &Path) -> Result<()> {
     check_private_file_shape(path)?;
     validate_store_file_acl(path)
+}
+
+/// Only the parent repair may proceed with an inherited read-only grant.
+pub(crate) fn validate_store_file_before_root_repair(path: &Path) -> Result<()> {
+    check_private_file_shape(path)?;
+    validate_store_file_acl_before_root_repair(path)
+}
+
+#[cfg(test)]
+#[test]
+fn root_repair_allows_inherited_read_but_refuses_write() {
+    use crate::platform::data_dir::{repair_live_data_root, unrepairable_root_acl};
+
+    let owner = current_user_sid_string().unwrap();
+    for (mask, repairable) in [("0x1200a9", true), ("0x120116", false)] {
+        let root = std::env::temp_dir().join(format!("swarm-acl-{}", ulid::Ulid::generate()));
+        fs::create_dir(&root).unwrap();
+        // The Null SID exercises inheritance without granting another user access.
+        let sddl = format!("D:P(A;OICI;FA;;;{owner})(A;OICI;{mask};;;S-1-0-0)");
+        let handle = open_security_handle(&root, READ_CONTROL | WRITE_DAC, true).unwrap();
+        write_protected_dacl(&root, &handle, &sddl, true).unwrap();
+        drop(handle);
+        let wal = root.join("eliot.db-wal");
+        fs::File::create(&wal).unwrap();
+        assert!(validate_store_file(&wal).is_err());
+        let result = repair_live_data_root(&root);
+        if repairable {
+            result.unwrap();
+            validate_store_file(&wal).unwrap();
+        } else {
+            assert!(result.as_ref().is_err_and(unrepairable_root_acl));
+            assert!(validate_store_file(&wal).is_err());
+        }
+        fs::remove_file(wal).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 }
 
 /// How long `replace_file` waits out readers that hold the target open.

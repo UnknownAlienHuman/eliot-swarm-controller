@@ -89,11 +89,12 @@ may remain in a repaired DACL. The daemon removes other entries after verifying
 ownership. A private file belongs to the current user and has a protected DACL
 containing exactly one non-inheritable basic allow ACE for that user with
 `FILE_ALL_ACCESS`. `owner.token` and `daemon.lock` retain this protected rule.
-SQLite private files also accept an already-existing DACL with a sole inherited
-basic allow ACE for the current user granting `FILE_ALL_ACCESS`. The daemon's
-data-directory manager validates this accepted ACL and never rewrites SQLite file
-ACLs. All other deviations on existing private files fail closed: changing an ACL
-cannot establish that existing bytes retained confidentiality or integrity.
+SQLite files may also inherit a sole full-access allow entry for the current user.
+Before repairing the root, extra inherited basic allow entries limited to read
+and execute do not block repair. This does not authorize opening the Store.
+NTFS propagates the parent change; Swarm never rewrites SQLite file ACLs.
+Startup and live repair both require the strict file ACLs after repair. An
+inherited write grant still blocks repair, and repair cannot undo past reads.
 
 A Windows startup repair of an existing data root first verifies its current owner
 and independently verifies the existing `owner.token` file as a private regular file:

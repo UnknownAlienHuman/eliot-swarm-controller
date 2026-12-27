@@ -21,7 +21,8 @@ use windows_sys::Win32::Security::{
     OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ALL_ACCESS, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
+    FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_TRAVERSE, READ_CONTROL,
+    SYNCHRONIZE, WRITE_DAC,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE,
@@ -51,13 +52,27 @@ pub fn validate_current_user_acl(path: &Path, directory: bool) -> Result<()> {
 }
 
 pub fn validate_store_file_acl(path: &Path) -> Result<()> {
-    let acl = inspected_acl(path, false, true)?;
-    if let Some(error) = acl.problem(path, false)
-        && !acl.is_unprotected_inherited_owner_only()
-    {
-        return Err(error);
+    inspected_acl(path, false, true)?.validate_store(path)
+}
+
+/// NTFS can drop inherited read grants when repairing the parent. Never
+/// accept write access here, or use this check to authorize opening SQLite.
+pub fn validate_store_file_acl_before_root_repair(path: &Path) -> Result<()> {
+    let mut acl = inspected_acl(path, false, true)?;
+    if !acl.protected {
+        acl.entries.retain(|entry| {
+            !(u32::from(entry.ace_type) == ACCESS_ALLOWED_ACE_TYPE
+                && entry.flags == INHERITED_ACE as u8
+                && entry
+                    .sid
+                    .as_deref()
+                    .is_some_and(|sid| sid != acl.current_user_sid)
+                && entry.rights.is_some_and(|rights| {
+                    rights & !(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE) == 0
+                }))
+        });
     }
-    Ok(())
+    acl.validate_store(path)
 }
 
 fn inspected_acl(path: &Path, directory: bool, require_owner: bool) -> Result<PrivateAcl> {
@@ -88,6 +103,15 @@ pub struct PrivateAcl {
 }
 
 impl PrivateAcl {
+    fn validate_store(&self, path: &Path) -> Result<()> {
+        if let Some(error) = self.problem(path, false)
+            && !self.is_unprotected_inherited_owner_only()
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn is_unprotected_inherited_owner_only(&self) -> bool {
         !self.protected
             && !self.null_dacl
