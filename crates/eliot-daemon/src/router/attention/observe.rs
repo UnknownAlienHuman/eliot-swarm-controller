@@ -1,8 +1,8 @@
 //! Bound Store capture, native/process readbacks, and report shaping.
 
 use super::{
-    AttentionReport, CapturedAgent, IncidentKind, NativeStatus, ProcessFact, ProcessObservation,
-    ReportContext, Router, SourceFact,
+    AttentionReport, CapturedAgent, CheckGuard, IncidentKind, NativeStatus, ProcessFact,
+    ProcessObservation, ReportContext, Router, SourceFact,
 };
 use crate::common::now_ms;
 use eliot_core::ErrorCode;
@@ -74,12 +74,14 @@ pub(super) async fn probe_native_status(router: &Router, captured: &CapturedAgen
 
 pub(super) async fn revalidate_probe(
     router: &Router,
+    check: &CheckGuard,
     captured: &CapturedAgent,
     kind: IncidentKind,
     suspicion_window: Duration,
 ) -> Result<Option<CapturedAgent>> {
     let Some(current) = capture_agent(
         router,
+        check,
         &captured.agent.id,
         captured.agent.generation,
         suspicion_window,
@@ -102,10 +104,12 @@ pub(super) async fn revalidate_probe(
 
 pub(super) async fn capture_agent(
     router: &Router,
+    check: &CheckGuard,
     agent_id: &str,
     generation: i64,
     suspicion_window: Duration,
 ) -> Result<Option<CapturedAgent>> {
+    let _slot = check.read_slot().await;
     let id = agent_id.to_owned();
     let Some(binding) = router
         .read_snapshot(move |store| store.get_agent(&id))

@@ -1215,8 +1215,10 @@ At most one incident and one
 recovery notice are ever sent per incident, so an unchanged unread set cannot
 generate further wakes. An advisory attention event does not reoffer mail
 or start work.
-Sweeps include idle/stopped managers with current native registrations;
-the candidate lookup checks registration existence without traversing child turns.
+Sweeps include idle managers with current native registrations. A registration
+alone no longer schedules a stopped or failed producer: [its children end with
+that generation](core.md). The candidate lookup does not traverse child turns.
+Pending incident delivery and recovery remain independent of this selection.
 Child capture visits at most `NATIVE_CHILD_ATTENTION_PAGE_SIZE` registrations
 per Store lock, including finished/no-facts rows; the registration cursor advances
 over every visited row. Store is released between pages and the manager generation
@@ -1285,7 +1287,10 @@ so a post-restart re-report of the same loss reuses the same ids and the
 existing command/delivery idempotency makes it a no-op without a second
 incident ledger. This covers losses published before attention subscribed as
 well as a crash between the recovery commit and consumer startup.
-Attention checks run concurrently across Agent generations. The daemon
+Attention checks run concurrently across Agent generations. Ordinary sweeps
+share four slots for Store capture and threshold history reads, released before
+native probes or delivery. Events bypass the limit and wake a waiting read for
+the same generation. The daemon
 coalesces triggers arriving during a check into one pending check for that
 generation. The latest exact loss sequence takes precedence over a source
 event or sweep. A lagged event bus prompts a full scan and a fresh read of

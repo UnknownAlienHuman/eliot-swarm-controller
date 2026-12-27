@@ -27,10 +27,10 @@ use observe::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
-use sweep::{Checks, Scan, discover};
+use sweep::{CheckGuard, Checks, Scan, discover};
 use tokio::{
     sync::{broadcast, oneshot, watch},
     task::JoinSet,
@@ -86,6 +86,7 @@ struct AttentionState {
     active: HashMap<IncidentKey, ActiveIncident>,
     in_flight: bool,
     pending: Option<Trigger>,
+    sweep_waiter: Option<oneshot::Sender<()>>,
     // A blocked resume needs a new signal or sweep, not a self-triggered retry.
     retry_loss_seq: Option<i64>,
     config: crate::config::AttentionConfig,
@@ -595,12 +596,13 @@ fn attention_transition_event(kind: &str) -> bool {
 
 async fn inspect_agent(
     router: &Router,
-    state: Arc<Mutex<AttentionState>>,
+    check: &CheckGuard,
     agent_id: &str,
     generation: i64,
     suspicion_window: Duration,
     trigger: Trigger,
 ) -> Result<()> {
+    let state = &check.state;
     let config = state
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -611,7 +613,9 @@ async fn inspect_agent(
         Trigger::Sweep | Trigger::AgentLost { .. } => None,
     };
 
-    let Some(captured) = capture_agent(router, agent_id, generation, children_window).await? else {
+    let Some(captured) =
+        capture_agent(router, check, agent_id, generation, children_window).await?
+    else {
         return Ok(());
     };
     if captured.agent.observe_only {
@@ -671,7 +675,7 @@ async fn inspect_agent(
             if process_loss_turn.is_some() || !unattended_children {
                 return inspect_lost_agent(
                     router,
-                    state,
+                    check,
                     agent_id,
                     generation,
                     event_seq,
@@ -687,7 +691,10 @@ async fn inspect_agent(
     // Native recovery and deterministic loss reports do not use learned
     // progress thresholds. Read the historical turns only on the path that
     // evaluates or clears progress incidents.
-    let thresholds = pair_thresholds_for_agent(router, &captured.agent, config).await?;
+    let thresholds = {
+        let _slot = check.read_slot().await;
+        pair_thresholds_for_agent(router, &captured.agent, config).await?
+    };
     let no_progress_window = Duration::from_secs(thresholds.no_progress.threshold_secs as u64);
     let no_code_progress_window =
         Duration::from_secs(thresholds.no_code_progress.threshold_secs as u64);
@@ -697,7 +704,7 @@ async fn inspect_agent(
         no_progress_window,
         no_code_progress_window,
     );
-    report_cleared_incidents(router, &state, &captured, thresholds).await?;
+    report_cleared_incidents(router, state, &captured, thresholds).await?;
 
     let Some((key, _activity)) = desired else {
         return Ok(());
@@ -705,12 +712,12 @@ async fn inspect_agent(
     if key.kind == IncidentKind::SourceUnhealthy && owned_exit_source(&captured) {
         return Ok(());
     }
-    if deliver_active_incident(router, &state, &key).await? {
+    if deliver_active_incident(router, state, &key).await? {
         if matches!(
             key.kind,
             IncidentKind::NoProgress | IncidentKind::CodeProgress
         ) {
-            steps::advance_time_ladder(router, &state, &key, &captured, config, no_progress_window)
+            steps::advance_time_ladder(router, state, &key, &captured, config, no_progress_window)
                 .await?;
         }
         return Ok(());
@@ -721,7 +728,8 @@ async fn inspect_agent(
     } else {
         probe_native_status(router, &captured).await
     };
-    let Some(after_probe) = revalidate_probe(router, &captured, key.kind, children_window).await?
+    let Some(after_probe) =
+        revalidate_probe(router, check, &captured, key.kind, children_window).await?
     else {
         return Ok(());
     };
@@ -798,14 +806,14 @@ async fn inspect_agent(
                 },
             );
     }
-    let _ = deliver_active_incident(router, &state, &key).await?;
+    let _ = deliver_active_incident(router, state, &key).await?;
     if matches!(
         key.kind,
         IncidentKind::NoProgress | IncidentKind::CodeProgress
     ) {
         steps::advance_time_ladder(
             router,
-            &state,
+            state,
             &key,
             &after_probe,
             config,
@@ -827,14 +835,17 @@ fn owned_exit_source(captured: &CapturedAgent) -> bool {
 
 async fn inspect_lost_agent(
     router: &Router,
-    state: Arc<Mutex<AttentionState>>,
+    check: &CheckGuard,
     agent_id: &str,
     generation: i64,
     event_seq: i64,
     children_window: Duration,
     process_loss_turn: Option<String>,
 ) -> Result<()> {
-    let Some(captured) = capture_agent(router, agent_id, generation, children_window).await? else {
+    let state = &check.state;
+    let Some(captured) =
+        capture_agent(router, check, agent_id, generation, children_window).await?
+    else {
         return Ok(());
     };
     if captured.agent.observe_only || captured.agent.state == AgentState::Stopped {
@@ -898,7 +909,7 @@ async fn inspect_lost_agent(
             // delivery through the loss path, then return. A durably
             // complete re-report no-ops above; a restart finds the same
             // deterministic identity instead of a second one.
-            persist_loss_report(router, &state, &key).await?;
+            persist_loss_report(router, state, &key).await?;
             return Ok(());
         }
         // A generic incident occupies the loss key: settle its pending
@@ -907,7 +918,7 @@ async fn inspect_lost_agent(
         // generic source incident for it. Returning here would swallow the
         // loss identity, and a restart would then report it under a second
         // identity.
-        deliver_active_incident(router, &state, &key).await?;
+        deliver_active_incident(router, state, &key).await?;
         {
             let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
             if state
@@ -923,6 +934,7 @@ async fn inspect_lost_agent(
     let native_status = probe_native_status(router, &captured).await;
     let Some(after_probe) = revalidate_probe(
         router,
+        check,
         &captured,
         IncidentKind::SourceUnhealthy,
         children_window,
@@ -973,5 +985,5 @@ async fn inspect_lost_agent(
                 is_loss: true,
             },
         );
-    persist_loss_report(router, &state, &key).await
+    persist_loss_report(router, state, &key).await
 }
