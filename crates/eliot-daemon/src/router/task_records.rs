@@ -34,6 +34,14 @@ enum TaskSecretScan {
     Finding,
 }
 
+// A cancellation receipt can include the preceding hold in its control hash.
+// Project it away only in public replies, never in Store or deferred controls.
+fn clear_cancelled_held_reason(status: TaskStatus, held_reason: &mut Option<String>) {
+    if status == TaskStatus::Cancelled {
+        *held_reason = None;
+    }
+}
+
 impl Router {
     pub(super) async fn task_admission_get(
         &self,
@@ -823,7 +831,9 @@ impl Router {
         // unknown admission outcome.
         self.publish_locked(&change.events);
         durability?;
-        task_reply(change.value)
+        let mut response = change.value;
+        clear_cancelled_held_reason(response.status, &mut response.held_reason);
+        task_reply(response)
     }
 
     pub(super) async fn task_stop(
@@ -1144,7 +1154,7 @@ impl Router {
         let (router, principal, params) =
             (self.clone(), principal.clone(), params.as_value().clone());
         self.read_snapshot(move |store| {
-            let page = if let Some(grant) =
+            let mut page = if let Some(grant) =
                 router.reauthorize_remote_on(store, &principal, "task.list", &params)?
             {
                 store.list_tasks_scoped(&request, &policy, Some(&grant.projects))?
@@ -1157,6 +1167,9 @@ impl Router {
             } else {
                 store.list_tasks(&request, &policy)?
             };
+            for task in &mut page.tasks {
+                clear_cancelled_held_reason(task.status, &mut task.held_reason);
+            }
             task_reply(page)
         })
         .await
@@ -1253,6 +1266,7 @@ impl Router {
                 None
             };
             let mut task = task;
+            clear_cancelled_held_reason(task.status, &mut task.held_reason);
             if is_detail {
                 task.set_title(&definition.goal, &policy);
             }
