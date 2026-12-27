@@ -836,7 +836,13 @@ impl<'a> GitProcess<'a> {
         };
         let mut running = RunningProcess::new(&mut self.child, self.observer.as_ref());
         match running
-            .supervise(pipes, deadline, cancellation, progress, Some(grace))
+            .supervise(
+                pipes,
+                deadline,
+                cancellation,
+                progress,
+                FamilyGrace::AfterDrain(grace),
+            )
             .await
         {
             Ok((status, (out, err))) => GitCapture {
@@ -927,7 +933,7 @@ pub(crate) async fn run_workspace_mutator(
             Some(Instant::now() + timeout),
             None,
             std::future::pending(),
-            Some(CLEANUP_GRACE),
+            FamilyGrace::AfterDrain(CLEANUP_GRACE),
         )
         .await
     {
@@ -1122,6 +1128,12 @@ enum Halt<E> {
     Family(Option<Error>),
 }
 
+enum FamilyGrace {
+    CommandDeadline,
+    AfterDrain(Duration),
+    CheckExit,
+}
+
 impl<'a> RunningProcess<'a> {
     fn new(child: &'a mut OwnedChild, observer: Option<&'a CustodyObserver>) -> Self {
         Self {
@@ -1140,7 +1152,7 @@ impl<'a> RunningProcess<'a> {
         deadline: Option<Instant>,
         cancellation: Option<&mut watch::Receiver<bool>>,
         progress: impl Future<Output = ()>,
-        family_grace: Option<Duration>,
+        family_grace: FamilyGrace,
     ) -> Result<(ExitStatus, T), Halt<E>> {
         #[cfg(windows)]
         let custody_proven = self.custody == CustodyGuarantee::Exact;
@@ -1161,18 +1173,45 @@ impl<'a> RunningProcess<'a> {
                     }
                 }
                 self.root_exit_observed = true;
-                Ok(())
+                Ok(match family_grace {
+                    FamilyGrace::CheckExit => Some(Instant::now() + CLEANUP_GRACE),
+                    _ => None,
+                })
             };
-            let (output, ()) = tokio::try_join!(async { pipes.await.map_err(Halt::Io) }, root)?;
-            let until = family_grace
-                .map(|grace| Instant::now() + grace)
-                .or(deadline);
+            // A descendant can retain either pipe. Drain and family exit share
+            // one grace period, starting only when the root has exited.
+            let (output, cleanup_at) = {
+                tokio::pin!(root, pipes);
+                tokio::select! {
+                    result = &mut pipes => (result.map_err(Halt::Io)?, root.await?),
+                    result = &mut root => {
+                        let cleanup_at = result?;
+                        let output = match cleanup_at {
+                            Some(at) => timeout_at(at, pipes)
+                                .await
+                                .map_err(|_| Halt::Stop(StopReason::FamilyGraceElapsed))?,
+                            None => pipes.await,
+                        };
+                        (output.map_err(Halt::Io)?, cleanup_at)
+                    }
+                }
+            };
+            let until = match family_grace {
+                FamilyGrace::CheckExit => cleanup_at,
+                FamilyGrace::AfterDrain(grace) => Some(Instant::now() + grace),
+                FamilyGrace::CommandDeadline => deadline,
+            };
             match wait_for_quiescence(self.child, self.observer, until).await {
                 Ok(true) => {}
-                Ok(false) if family_grace.is_none() && deadline.is_some() => {
-                    return Err(Halt::Stop(StopReason::Failure(ProcessFailure::Timeout)));
+                Ok(false) => {
+                    return Err(match family_grace {
+                        FamilyGrace::CheckExit => Halt::Stop(StopReason::FamilyGraceElapsed),
+                        FamilyGrace::CommandDeadline if deadline.is_some() => {
+                            Halt::Stop(StopReason::Failure(ProcessFailure::Timeout))
+                        }
+                        _ => Halt::Family(None),
+                    });
                 }
-                Ok(false) => return Err(Halt::Family(None)),
                 Err(error) => return Err(Halt::Family(Some(error))),
             }
             Ok(output)
@@ -1387,13 +1426,18 @@ async fn run_owned_process_inner(
     let mut running = RunningProcess::new(&mut child, observer.as_ref());
     running.check_executable = check_executable.clone();
 
+    let family_grace = match lease {
+        #[cfg(any(windows, target_os = "linux"))]
+        Some(ProcessLease::DetachedCheck { .. }) => FamilyGrace::CheckExit,
+        _ => FamilyGrace::CommandDeadline,
+    };
     let status = match running
         .supervise(
             io.complete(),
             deadline,
             Some(&mut cancellation),
             progress,
-            None,
+            family_grace,
         )
         .await
     {
@@ -1495,6 +1539,7 @@ async fn capture_check_pipe(
 
 #[derive(Clone, Copy)]
 enum StopReason {
+    FamilyGraceElapsed,
     Failure(ProcessFailure),
     Unknown(ProcessUncertainty),
 }
@@ -1676,16 +1721,16 @@ fn classify_settled_process(settled: SettledProcess) -> ProcessOutcome {
             quiescent: false,
         };
     }
+    let capture = stdout.map(|stdout| ProcessCapture {
+        stdout: stdout.stdout.bytes,
+        stdout_complete: !stdout.stdout.exceeded,
+        stderr,
+        status,
+        custody,
+        check_stderr: stdout.check_stderr,
+        check_executable,
+    });
     if exit_was_known_before_cleanup && !status.success() {
-        let capture = stdout.map(|stdout| ProcessCapture {
-            stdout: stdout.stdout.bytes,
-            stdout_complete: !stdout.stdout.exceeded,
-            stderr,
-            status,
-            custody,
-            check_stderr: stdout.check_stderr,
-            check_executable,
-        });
         return ProcessOutcome::Failed {
             reason: ProcessFailure::Exit,
             capture,
@@ -1703,41 +1748,25 @@ fn classify_settled_process(settled: SettledProcess) -> ProcessOutcome {
             quiescent: true,
         };
     }
-
-    let StopReason::Failure(reason) = stop else {
-        unreachable!("unknown stop reasons returned above");
+    let Some(capture) = capture else {
+        return ProcessOutcome::Unknown {
+            reason: ProcessUncertainty::Stdout,
+            quiescent: true,
+        };
+    };
+    let reason = match stop {
+        StopReason::FamilyGraceElapsed if capture.stdout_complete => {
+            return classify_quiescent_capture(capture);
+        }
+        StopReason::FamilyGraceElapsed => ProcessFailure::OutputLimit,
+        StopReason::Failure(reason) => reason,
+        StopReason::Unknown(_) => unreachable!("unknown stop reasons returned above"),
     };
     let output_limit = reason == ProcessFailure::OutputLimit;
-    let Some(stdout) = stdout else {
+    if output_limit == capture.stdout_complete {
         return ProcessOutcome::Unknown {
             reason: ProcessUncertainty::Stdout,
             quiescent: true,
-        };
-    };
-    if output_limit && !stdout.stdout.exceeded {
-        return ProcessOutcome::Unknown {
-            reason: ProcessUncertainty::Stdout,
-            quiescent: true,
-        };
-    }
-    if !output_limit && stdout.stdout.exceeded {
-        return ProcessOutcome::Unknown {
-            reason: ProcessUncertainty::Stdout,
-            quiescent: true,
-        };
-    }
-    if !output_limit && !status.success() {
-        return ProcessOutcome::Failed {
-            reason,
-            capture: Some(ProcessCapture {
-                stdout: stdout.stdout.bytes,
-                stdout_complete: true,
-                stderr,
-                status,
-                custody,
-                check_stderr: stdout.check_stderr,
-                check_executable,
-            }),
         };
     }
     if !output_limit && status.success() {
@@ -1746,18 +1775,9 @@ fn classify_settled_process(settled: SettledProcess) -> ProcessOutcome {
             quiescent: true,
         };
     }
-
     ProcessOutcome::Failed {
         reason,
-        capture: Some(ProcessCapture {
-            stdout: stdout.stdout.bytes,
-            stdout_complete: !stdout.stdout.exceeded,
-            stderr,
-            status,
-            custody,
-            check_stderr: stdout.check_stderr,
-            check_executable,
-        }),
+        capture: Some(capture),
     }
 }
 
@@ -1844,7 +1864,7 @@ impl StopReason {
     fn unknown_reason(self) -> Option<ProcessUncertainty> {
         match self {
             Self::Unknown(reason) => Some(reason),
-            Self::Failure(_) => None,
+            Self::FamilyGraceElapsed | Self::Failure(_) => None,
         }
     }
 }
