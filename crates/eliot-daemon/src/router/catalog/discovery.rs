@@ -35,75 +35,48 @@ impl Router {
         // work: run it on the blocking pool so slow native CLIs never stall
         // async command/event service. Ranked candidates are enumerated once
         // and reused for both the entry and candidate list.
-        let mut harnesses: Vec<HarnessEntry> =
-            crate::adhoc::blocking_discovery(deadline, move || {
-                let mut harnesses = Vec::new();
-                for harness in SUPPORTED_HARNESSES {
-                    let ranked = crate::adhoc::has_ranked_install_candidates(harness);
-                    let ranked_candidates = if ranked {
-                        crate::adhoc::discover_ranked_candidates(harness, deadline)
-                    } else {
-                        Vec::new()
-                    };
-                    let entry = if ranked {
-                        crate::adhoc::ranked_installation(harness, &ranked_candidates)
-                    } else {
-                        crate::adhoc::harness_installation(harness, deadline)
-                    };
-                    let candidates = (!ranked_candidates.is_empty()).then_some(ranked_candidates);
-                    harnesses.push(HarnessEntry {
-                        harness: (*harness).to_owned(),
-                        installed: entry
-                            .get("installed")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        cmd: entry.get("cmd").and_then(Value::as_str).map(str::to_owned),
-                        version: entry
-                            .get("version")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        code: entry.get("code").and_then(Value::as_str).map(str::to_owned),
-                        error: entry
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        candidates,
-                        ui: HarnessCapabilities::for_harness(harness).map(harness_ui),
-                    });
-                }
-                harnesses
-            })
-            .await?;
-        for entry in &mut harnesses {
-            if !crate::adhoc::uses_qualified_executable(&entry.harness) {
-                continue;
+        let harnesses: Vec<HarnessEntry> = crate::adhoc::blocking_discovery(deadline, move || {
+            let mut harnesses = Vec::new();
+            for harness in SUPPORTED_HARNESSES {
+                let ranked = crate::adhoc::has_ranked_install_candidates(harness);
+                let ranked_candidates = if ranked {
+                    crate::adhoc::discover_ranked_candidates(harness, deadline)
+                } else {
+                    Vec::new()
+                };
+                let entry = if ranked {
+                    crate::adhoc::ranked_installation(harness, &ranked_candidates)
+                } else {
+                    crate::adhoc::harness_installation(harness, deadline)
+                };
+                let candidates = (!ranked_candidates.is_empty()).then_some(ranked_candidates);
+                harnesses.push(HarnessEntry {
+                    harness: (*harness).to_owned(),
+                    installed: entry
+                        .get("installed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    cmd: entry.get("cmd").and_then(Value::as_str).map(str::to_owned),
+                    version: entry
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    code: entry.get("code").and_then(Value::as_str).map(str::to_owned),
+                    error: entry
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    candidates,
+                    ui: HarnessCapabilities::for_harness(harness).map(harness_ui),
+                });
             }
-            match crate::adhoc::resolve_qualified_executable(
-                &self.inner.store,
-                None,
-                &entry.harness,
-                None,
-                deadline,
-            )
-            .await
-            {
-                Ok(candidate) => {
-                    entry.installed = true;
-                    entry.cmd = Some(candidate.cmd);
-                    entry.version = candidate.version;
-                    entry.error = None;
-                    entry.code = None;
-                }
-                Err(error) => {
-                    entry.error = Some(*error.message);
-                    entry.code = Some(error.code.as_str().to_owned());
-                }
-            }
-        }
+            harnesses
+        })
+        .await?;
         Ok(HarnessListResponse { harnesses })
     }
 
-    /// Resolve a named profile or an ad-hoc snapshot with its discovered version.
+    /// Resolve a named profile or an ad-hoc snapshot.
     pub(super) async fn resolve_catalog_snapshot(
         &self,
         harness: &str,
@@ -129,18 +102,9 @@ impl Router {
             crate::adhoc::write_profile_command_snapshot(&mut snapshot, candidate)?;
             return Ok((Some(snapshot), name.to_owned(), None));
         }
-        let (cmd, discovered) = if crate::adhoc::uses_qualified_executable(harness) {
-            let candidate = crate::adhoc::resolve_qualified_executable(
-                &self.inner.store,
-                None,
-                harness,
-                None,
-                deadline,
-            )
-            .await?;
-            (Some(candidate.cmd.clone()), Some(candidate))
-        } else if !quota && crate::adhoc::has_ranked_install_candidates(harness) {
-            let resolve = crate::adhoc::ranked_reader_executable(harness, deadline);
+        let (cmd, discovered) = if !quota && crate::adhoc::has_ranked_install_candidates(harness) {
+            let resolve =
+                crate::adhoc::resolve_profile_command_until("adhoc", harness, None, deadline);
             match self
                 .catalog_discovery(harness, CatalogDiscoverySource::Ranked, deadline, resolve)
                 .await
@@ -195,11 +159,6 @@ impl Router {
         cmd: Option<&str>,
         deadline: Instant,
     ) -> Result<HarnessCandidate> {
-        if crate::adhoc::uses_qualified_executable(harness) {
-            return self
-                .resolve_launch_executable(label, harness, cmd, deadline)
-                .await;
-        }
         self.catalog_discovery(
             harness,
             CatalogDiscoverySource::Profile(label.to_owned(), cmd.map(str::to_owned)),

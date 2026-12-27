@@ -37,7 +37,6 @@ use crate::{
 };
 use eliot_core::ErrorCode;
 use eliot_core::TaskSourceBatch;
-use eliot_core::api::TaskHookSurface::CodexAppServer0174;
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
 use eliot_core::api::{
     TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
@@ -72,7 +71,6 @@ use eliot_plugin::{
     },
     skill,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},

@@ -7,9 +7,7 @@ use eliot_core::api::harness::{
     NativeAuthState, NativeQuotaReadback, NativeRoute, ProfileCapabilities,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
-use eliot_core::api::{
-    ConfigureSessionMode, HarnessCapabilities, InputTokenAccounting, TaskRouteCapability,
-};
+use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, InputTokenAccounting};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback};
 
 pub(crate) const AUTH_LIST_ARGS: [&str; 5] = ["auth", "list", "--format", "json", "--standalone"];
@@ -17,18 +15,6 @@ pub(crate) const AUTH_LIST_ARGS: [&str; 5] = ["auth", "list", "--format", "json"
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
         windows_powershell_custody: true,
-        launch_capabilities: Some(eliot_core::api::HarnessLaunchCapabilities {
-            launch: true,
-            resume: true,
-        }),
-        task_route_minimum: Some([2, 4, 3]),
-        task_route_capabilities: &[
-            TaskRouteCapability::StartWithExplicitEnvironment,
-            TaskRouteCapability::StructuredTurnCompletion,
-            TaskRouteCapability::Stop,
-            TaskRouteCapability::ReadSessionById,
-            TaskRouteCapability::ResumeSessionById,
-        ],
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::ModelPrefix,
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
         model_catalogue_presentation: Some(

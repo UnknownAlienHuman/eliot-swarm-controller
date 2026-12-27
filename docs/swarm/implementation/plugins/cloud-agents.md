@@ -99,12 +99,9 @@ swarm --data-dir $data routes edit --expected-rev $routesRev $routesFile --json
 if ($LASTEXITCODE -ne 0) { throw 'Routes edit failed' }
 swarm --data-dir $data settings save $settingsFile --json
 if ($LASTEXITCODE -ne 0) { throw 'Project settings write failed' }
-$qualification = swarm --data-dir $data routes qualify $route --json | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0 -or $qualification.binding.target.route_id -ne $route `
-    -or $qualification.refusal) { throw 'Copilot route qualification failed' }
 ```
 
-**Exercise one Start.** After a `qualified` route receipt, use the Owner's approved maintenance window to replace only the daemon. Verify the prior daemon has exited and the normal supervisor will not start a competing instance. In the separate foreground launcher terminal, set these three values from setup. Keep the override in this terminal. The Windows updater strips inherited `ELIOT_*` variables. Stop the run if the launcher cannot carry the scoped override safely.
+**Exercise one Start.** After the routes and Project settings are saved, use the Owner's approved maintenance window to replace only the daemon. Verify the prior daemon has exited and the normal supervisor will not start a competing instance. In the separate foreground launcher terminal, set these three values from setup. Keep the override in this terminal. The Windows updater strips inherited `ELIOT_*` variables. Stop the run if the launcher cannot carry the scoped override safely.
 
 ```powershell
 $data = '<saved data directory>'

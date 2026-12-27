@@ -87,8 +87,8 @@ pub(crate) enum CliCommand {
     Config(DefinitionsArgs),
     /// Run an explicitly configured owner extension in the foreground.
     Extension(ExtensionArgs),
-    /// Read, edit or qualify an accepted route.
-    Routes(RoutesArgs),
+    /// Read or edit the accepted routes.
+    Routes(DefinitionsArgs),
     /// Read or edit the accepted workflow definition.
     Workflow(DefinitionsArgs),
     /// Read or edit accepted scheduled and event-triggered actions.
@@ -465,22 +465,6 @@ pub(crate) enum TriggersCommand {
         #[arg(long, value_name = "BRIEF")]
         include: Option<String>,
     },
-}
-
-#[derive(Args)]
-pub(crate) struct RoutesArgs {
-    #[command(subcommand)]
-    pub(crate) command: RoutesCommand,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum RoutesCommand {
-    #[command(flatten)]
-    Definition(DefinitionsCommand),
-    /// Read qualification and refusal reasons for accepted routes.
-    Qualification,
-    /// Check an accepted route's launch prerequisites.
-    Qualify { route_id: String },
 }
 
 #[derive(Subcommand)]

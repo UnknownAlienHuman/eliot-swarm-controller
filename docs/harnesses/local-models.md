@@ -20,9 +20,7 @@ ownership, and logs without process-table or GPU scans. Status exits are ready/u
 down=3, other=1. `harness opencode --apply` saves the profile through the Swarm client;
 Claude and Qwen commands emit JSON. The extension uses no shell commands.
 
-The direct endpoint `check` is separate from route qualification: it does not run a harness
-or mark a route qualified. Qualification requires a real tool-call exchange through the
-selected harness and effective model/endpoint readback. OpenCode observations in
+The direct endpoint `check` does not run a harness. OpenCode observations in
 [PR #2124](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2124) are
 author-reported native runs, not results produced by `check`.
 

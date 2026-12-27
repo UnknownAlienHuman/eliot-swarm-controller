@@ -35,7 +35,7 @@ When Linux validation is needed, use a Linux checkout or the `build` stage of `d
 
 **Disposable stand only, with prior explicit authorization:** use `swarm stand up --root <fresh-dir> --binary <candidate> --settings <private.toml> --profile <name> --json` and its returned `data_dir`. Keep the root outside production data and, on Windows, outside AppData; use the hidden out-of-job launcher in `swarm-repair`. In the same turn, even on failure, run `swarm stand down <data_dir>` only for that disposable stand. Report teardown blockers rather than stopping other processes.
 
-**Release smoke ([0.0](../../../docs/swarm/backlog.md#текущий-порядок-работ)).** First run `swarm --data-dir <data_dir> status --json` with the candidate CLI. Stop if the daemon is unavailable or `build_identity.git_sha` and `build_identity.executable_sha256` do not both match the candidate. Then verify Owner identity with `swarm --data-dir <data_dir> identity`. Never run Tasks on the Store copy. Use only stand repositories, credentials and qualified routes (see [swarm-automate](../swarm-automate/SKILL.md)).
+**Release smoke ([0.0](../../../docs/swarm/backlog.md#текущий-порядок-работ)).** First run `swarm --data-dir <data_dir> status --json` with the candidate CLI. Stop if the daemon is unavailable or `build_identity.git_sha` and `build_identity.executable_sha256` do not both match the candidate. Then verify Owner identity with `swarm --data-dir <data_dir> identity`. Never run Tasks on the Store copy. Use only stand repositories, credentials and configured routes (see [swarm-automate](../swarm-automate/SKILL.md)).
 
 Create each direct Task separately. Read back each transition, not just the command receipt:
 

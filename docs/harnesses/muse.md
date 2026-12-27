@@ -896,9 +896,7 @@ same discovery. The selected native executable is
 frozen only in the launch generation. `--cmd` is the Owner's one-launch
 override. On Linux the native payload
 installs directly (`muse`
-on `PATH`, `/usr/local/bin/muse`) with no launcher selection; the
-extensionless binary counts as native only after an ELF or Mach-O header
-check, and a script is never a hot-start candidate.
+on `PATH`, `/usr/local/bin/muse`) with no launcher selection.
 `swarm models --harness muse` returns the live native catalogue; its note
 names the `isDefault`-marked row when the server marks one, and an omitted
 `--model` still launches with the server default. An empty native read

@@ -5,9 +5,7 @@ use eliot_core::api::harness::{
     NativeRoute, ProfileCapabilities, ProfileFieldDeclaration, RetainedQuotaReadback,
 };
 use eliot_core::api::native_profile::{COMMON_EFFORTS, NativeSubagentsPolicy};
-use eliot_core::api::{
-    ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod, TaskRouteCapability,
-};
+use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod};
 use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
 use serde_json::Value;
@@ -42,19 +40,8 @@ pub(crate) fn route_refusal(profile: &Value, environment: &Value) -> Option<&'st
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
-        task_route_minimum: Some([1, 4, 25]),
         task_input_readiness_probe: true,
         task_external_adoption: cfg!(windows),
-        task_route_requires_shell_identity: true,
-        task_route_qualified_permissions: Some(&["danger-full-access"]),
-        task_route_capabilities: &[
-            TaskRouteCapability::StartWithExplicitEnvironment,
-            TaskRouteCapability::StructuredTurnCompletion,
-            TaskRouteCapability::Stop,
-            TaskRouteCapability::ReadSessionById,
-            TaskRouteCapability::ResumeSessionById,
-        ],
-        release_build_suffix: Some(is_release_build_suffix),
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("meta"),
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
         model_catalogue_presentation: Some(
@@ -166,18 +153,6 @@ pub fn declaration() -> HarnessCapabilities {
         agent_runtime_deadlines: true,
         ..HarnessCapabilities::default()
     }
-}
-
-fn is_release_build_suffix(suffix: &str) -> bool {
-    // The native executable reports released builds as, for example, 1.4.25-R9361.1.
-    suffix
-        .strip_prefix('r')
-        .and_then(|suffix| suffix.split_once('.'))
-        .is_some_and(|(build, revision)| {
-            [build, revision]
-                .into_iter()
-                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-        })
 }
 
 fn native_access_bounds(snapshot: &Value) -> Option<NativeAccessBounds> {

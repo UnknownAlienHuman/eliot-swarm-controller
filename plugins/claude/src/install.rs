@@ -17,17 +17,12 @@ pub fn discovery() -> InstallDiscovery {
         model_hold_revision: None,
         exe_stems: &["claude"],
         strategy: InstallStrategy::NewestVerified,
-        cli_identity: None,
-        version_identity: None,
         allow_script_wrapper: false,
         ide_hint_subpath: None,
-        timeout_label: Some(timeout_version_label),
         candidates: candidate_paths,
         searched: searched_locations,
         not_found: not_found_error,
         ide_missing: None,
-        ide_unsupported: None,
-        timeout_newer: Some(timeout_newer_error),
     }
 }
 
@@ -261,44 +256,13 @@ fn searched_locations() -> Vec<String> {
     searched
 }
 
-/// Version label for a timed-out candidate: the directory name under a
-/// versioned root (`claude-code` or `versions`), so a newer install that
-/// timed out during `--version` refuses instead of losing to an older probe.
-fn timeout_version_label(cmd: &str) -> Option<String> {
-    Path::new(cmd)
-        .ancestors()
-        .take(4)
-        .find(|entry| {
-            entry
-                .parent()
-                .and_then(Path::file_name)
-                .is_some_and(|parent| {
-                    parent.eq_ignore_ascii_case("claude-code") || parent == "versions"
-                })
-        })
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .map(str::to_owned)
-}
-
-fn not_found_error(any_candidates: bool, searched: &[String]) -> core::Error {
-    let detail = if !any_candidates {
-        "Standalone Claude CLI was not found"
-    } else {
-        "Claude CLI executables were found, but none had a successful parseable --version result"
-    };
+fn not_found_error(_any_candidates: bool, searched: &[String]) -> core::Error {
+    let detail = "Standalone Claude CLI was not found";
     core::Error::new(
         ErrorCode::ProfileError,
         format!(
             "{detail}; searched {}. Install Claude Code or select a native executable explicitly with --cmd",
             searched.join(", ")
         ),
-    )
-}
-
-fn timeout_newer_error() -> core::Error {
-    core::Error::new(
-        ErrorCode::Timeout,
-        "a newer installed Claude CLI timed out during --version",
     )
 }

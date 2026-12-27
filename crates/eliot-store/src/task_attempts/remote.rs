@@ -104,7 +104,6 @@ impl Store {
     pub fn begin_remote_task_start(
         &mut self,
         scope: &CommandScope,
-        qualification: &RouteQualificationBinding,
         vendor: &str,
         repository_owner: &str,
         repository_name: &str,
@@ -135,12 +134,6 @@ impl Store {
             ));
         }
 
-        let executable = qualification.target.executable.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "Qualified remote adapter executable evidence is missing",
-            )
-        })?;
         self.task_write(|tx| {
             let Some(intent) = super::runtime::load_task_runtime_intent_on(tx, scope)? else {
                 return Ok(false);
@@ -166,7 +159,7 @@ impl Store {
                     "Remote LaunchMarker does not match its Task Attempt scope",
                 ));
             }
-            if !super::runtime::begin_task_start_tx(tx, &intent, qualification, executable, now)? {
+            if !super::runtime::begin_task_start_tx(tx, &intent, now)? {
                 return Ok(false);
             }
             db!(tx.execute(
@@ -426,7 +419,7 @@ impl Store {
                             scope: scope.clone(),native_work: NativeWorkEvidence::Observed,
                             now_ms: now,stop_op_id: remote_stop_op_id(scope),
                         })?;
-                        events.extend(persist_task_execution_transition_tx(tx,&transition,None,now)?);
+                        events.extend(persist_task_execution_transition_tx(tx,&transition, now)?);
                         state = transition.state;
                     }
                     if first_session {
@@ -450,7 +443,7 @@ impl Store {
                         let transition = reduce_task_execution(&state, &TaskExecutionEvent::RemoteInputWait {
                             scope: scope.clone(), waiting,
                         })?;
-                        events.extend(persist_task_execution_transition_tx(tx,&transition,None,now)?);
+                        events.extend(persist_task_execution_transition_tx(tx,&transition, now)?);
                     }
                 }
             }
@@ -502,7 +495,7 @@ impl Store {
                         scope:scope.clone(),
                         native_work:if runtime.task_id.is_some() { NativeWorkEvidence::Observed } else { NativeWorkEvidence::Unknown },
                     })?;
-                    events.extend(persist_task_execution_transition_tx(tx,&transition,None,now)?);
+                    events.extend(persist_task_execution_transition_tx(tx,&transition, now)?);
                 }
                 let wait = eliot_core::api::OwnerWait {
                     reason:"cloud_orphaned".to_owned(),
@@ -732,7 +725,7 @@ impl Store {
                     native_work:NativeWorkEvidence::ConfirmedAbsent,stop_op_id:format!("remote-refuse-{}",scope.op_id),
                     gate_superseded:None,
                 })?;
-                events.extend(persist_task_execution_transition_tx(tx,&transition,None,now)?);
+                events.extend(persist_task_execution_transition_tx(tx,&transition, now)?);
             }
             events.push(insert_task_event(tx,now,"task.remote_start_refused",&scope.task,json!({"scope":scope,"reason":reason}))?);
             Ok(Change {value:(),events})
@@ -754,7 +747,7 @@ fn apply_remote_terminal_task_tx(
             scope: scope.clone(),
         },
     )?;
-    let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    let mut events = persist_task_execution_transition_tx(tx, &transition, now)?;
     if transition.state.status == TaskStatus::Running
         && (runtime.orphan
             || matches!(
@@ -766,9 +759,7 @@ fn apply_remote_terminal_task_tx(
             &transition.state,
             &TaskExecutionEvent::RemoteTerminalFailure { scope },
         )?;
-        events.extend(persist_task_execution_transition_tx(
-            tx, &failed, None, now,
-        )?);
+        events.extend(persist_task_execution_transition_tx(tx, &failed, now)?);
     }
     Ok(events)
 }
@@ -968,7 +959,7 @@ impl Store {
                 },
             )?;
             let mut events =
-                persist_task_execution_transition_tx(tx, &transition, None, now)?;
+                persist_task_execution_transition_tx(tx, &transition, now)?;
             events.push(insert_task_event(
                 tx,
                 now,

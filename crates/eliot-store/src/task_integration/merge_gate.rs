@@ -209,7 +209,7 @@ impl Store {
             )?;
             let transition =
                 reduce_task_execution(&state, &TaskExecutionEvent::MergeGateRejected { resume })?;
-            persist_task_execution_transition_tx(tx, &transition, None, now)?;
+            persist_task_execution_transition_tx(tx, &transition, now)?;
             clear_gate_tx(tx, task)?;
             reject_main_step_tx(tx, &step.id, now)?;
             set_publication_result_tx(tx, task, 0, None, now)?;

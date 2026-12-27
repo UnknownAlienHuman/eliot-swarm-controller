@@ -4,39 +4,18 @@
 
 use eliot_core as core;
 use eliot_core::ErrorCode;
-use eliot_core::api::RouteExecutableIdentity;
-use eliot_core::api::TaskRouteCapability;
 use eliot_core::api::harness::QuotaEvidence;
 use eliot_plugin::install::{
-    InstallDiscovery, InstallIdentity, InstallStrategy, cli_identity_matches, find_on_path,
-    is_script_wrapper, local_roots,
+    InstallDiscovery, InstallStrategy, cli_identity_matches, find_on_path, is_script_wrapper,
+    local_roots,
 };
 use eliot_plugin::{native_transport::NativeLaunch, quota};
 use serde_json::{Value, json};
 use std::{
     ffi::{OsStr, OsString},
-    future::Future,
     path::{Path, PathBuf},
-    pin::Pin,
     process::Stdio,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod provenance;
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const CLI_FILE_IDENTITY: InstallIdentity = InstallIdentity {
-    matches_file: None,
-    qualify_file: Some(provenance::verify_latest_linux_cli),
-    refusal: "Antigravity on Linux x64 requires an Owner route qualification",
-};
-
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-const CLI_FILE_IDENTITY: InstallIdentity = InstallIdentity {
-    matches_file: Some(matches_cli_image),
-    qualify_file: None,
-    refusal: "executable did not establish Antigravity CLI identity and version",
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Public command for the native ACP/model CLI.
@@ -386,24 +365,6 @@ pub fn quota_usage_windows(
     quota::projection::account_usage_windows_with_periods(details, now, &["short-window"])
 }
 
-/// Negotiate the pinned Antigravity CLI's Task capabilities without creating
-/// or loading a session. The probe never reads native credential stores.
-pub fn task_route_capability_probe(
-    executable: RouteExecutableIdentity,
-    deadline: Instant,
-) -> Pin<Box<dyn Future<Output = core::Result<Vec<TaskRouteCapability>>> + Send>> {
-    Box::pin(async move {
-        eliot_plugin::acp::probe::task_route_capabilities(
-            executable,
-            &[OsString::from("acp")],
-            ACP_PROBE_ENVIRONMENT,
-            deadline,
-            "Antigravity",
-        )
-        .await
-    })
-}
-
 /// The Antigravity install declaration read by shared install code.
 pub fn discovery() -> InstallDiscovery {
     InstallDiscovery {
@@ -411,127 +372,13 @@ pub fn discovery() -> InstallDiscovery {
         model_hold_revision: None,
         exe_stems: &["agy"],
         strategy: InstallStrategy::FirstExisting,
-        cli_identity: Some(matches_cli_name),
-        version_identity: Some(CLI_FILE_IDENTITY),
         allow_script_wrapper: false,
         ide_hint_subpath: Some(IDE_HINT_SUBPATH),
-        timeout_label: None,
         candidates: candidate_paths,
         searched: searched_locations,
         not_found: not_found_error,
         ide_missing: Some(ide_missing_error),
-        ide_unsupported: Some(ide_unsupported_error),
-        timeout_newer: None,
     }
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn matches_cli_image(program: &Path, deadline: Instant) -> bool {
-    verify_cli_image(program, deadline).is_some()
-}
-
-/// Verify the installed console image without running it. Some Windows vendor
-/// builds omit the Go module record, so authenticate the publisher there.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn verify_cli_image(program: &Path, deadline: Instant) -> Option<()> {
-    use object::{BinaryFormat, Object, ObjectSection, ReadRef, SectionFlags, read::ReadCache};
-    let file = std::fs::File::open(program).ok()?;
-    if file.metadata().ok()?.len() > 512 * 1024 * 1024 || Instant::now() >= deadline {
-        return None;
-    }
-    let cache = ReadCache::new(&file);
-    let image = object::File::parse(&cache).ok()?;
-    #[cfg(windows)]
-    if !is_windows_console(&image) {
-        return None;
-    }
-    let section = match image.format() {
-        BinaryFormat::Elf => image.section_by_name(".go.buildinfo"),
-        BinaryFormat::MachO => image.section_by_name("__go_buildinfo"),
-        // Go places its PE build info in the first initialized read/write section.
-        BinaryFormat::Pe => image.sections().find(|section| {
-            let expected = object::pe::IMAGE_SCN_CNT_INITIALIZED_DATA
-                | object::pe::IMAGE_SCN_MEM_READ
-                | object::pe::IMAGE_SCN_MEM_WRITE;
-            matches!(section.flags(), SectionFlags::Coff { characteristics }
-                if characteristics.without(object::pe::IMAGE_SCN_ALIGN_32BYTES) == expected)
-                && section.address() != 0
-                && section.size() != 0
-        }),
-        _ => None,
-    }?;
-    let (offset, size) = section.file_range()?;
-    // Bound the record read even when PE places it alongside other data.
-    let bytes = (&cache).read_bytes_at(offset, size.min(1024 * 1024)).ok()?;
-    let header = bytes
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .position(|chunk| chunk.starts_with(b"\xff Go buildinf:"))?
-        * 16;
-    if *bytes.get(header + 15)? & 0x02 == 0 || Instant::now() >= deadline {
-        return None;
-    }
-    let (version, rest) = take_go_build_string(bytes.get(header + 32..)?)?;
-    let (module, _) = take_go_build_string(rest)?;
-    if !version.starts_with(b"go")
-        || !(matches_main_module(module) || cfg!(windows) && module.is_empty())
-        || Instant::now() >= deadline
-    {
-        return None;
-    }
-    #[cfg(windows)]
-    if !eliot_plugin::install::authenticode_signer_matches(
-        &file,
-        program,
-        "Google LLC",
-        "Google LLC",
-    ) {
-        return None;
-    }
-    (Instant::now() < deadline).then_some(())
-}
-
-#[cfg(windows)]
-fn is_windows_console<'data>(image: &object::File<'data, impl object::ReadRef<'data>>) -> bool {
-    use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
-    let subsystem = match image {
-        object::File::Pe32(pe) => pe.nt_headers().optional_header().subsystem(),
-        object::File::Pe64(pe) => pe.nt_headers().optional_header().subsystem(),
-        _ => return false,
-    };
-    subsystem == object::pe::IMAGE_SUBSYSTEM_WINDOWS_CUI
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn matches_main_module(module: &[u8]) -> bool {
-    // Go's cmd/go/internal/modload frames the tab-separated module records.
-    let Some(module) = module
-        .strip_prefix(b"\x30\x77\xaf\x0c\x92\x74\x08\x02\x41\xe1\xc1\x07\xe6\xd6\x18\xe6")
-        .and_then(|record| {
-            record.strip_suffix(b"\xf9\x32\x43\x31\x86\x18\x20\x72\x00\x82\x42\x10\x41\x16\xd8\xf2")
-        })
-    else {
-        return false;
-    };
-    module.split(|byte| *byte == b'\n').any(|line| {
-        line.strip_prefix(b"mod\t")
-            .and_then(|record| record.split(|byte| *byte == b'\t').next())
-            == Some(b"google-antigravity/antigravity-cli")
-    })
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn take_go_build_string(input: &[u8]) -> Option<(&[u8], &[u8])> {
-    let mut len = 0;
-    // The caller caps the whole buffer to 1 MiB, so four base-128 bytes suffice.
-    for (index, &byte) in input.iter().take(4).enumerate() {
-        len |= usize::from(byte & 0x7f) << (index * 7);
-        if byte < 0x80 {
-            return input.get(index + 1..)?.split_at_checked(len);
-        }
-    }
-    None
 }
 
 pub(crate) fn candidate_paths() -> core::Result<Vec<PathBuf>> {
@@ -579,17 +426,6 @@ fn ide_missing_error(ide: &str, searched: &[String]) -> core::Error {
         format!(
             "antigravity native CLI `agy` was not found on PATH; the Antigravity IDE at {ide} does not implement the required native ACP/model CLI and is never launched for discovery. Install the `agy` CLI and put it on PATH; searched {}",
             searched.join(", ")
-        ),
-    )
-}
-
-/// Typed refusal for an IDE-named Antigravity cmd: named for guidance only,
-/// never returned, executed or version-probed.
-fn ide_unsupported_error(cmd: &str) -> core::Error {
-    core::Error::new(
-        ErrorCode::Unsupported,
-        format!(
-            "antigravity cmd points at the Antigravity IDE ({cmd}), which does not implement the required native ACP/model CLI and is never launched for discovery; install the `agy` CLI and put it on PATH"
         ),
     )
 }

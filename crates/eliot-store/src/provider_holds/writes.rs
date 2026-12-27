@@ -930,7 +930,7 @@ impl Store {
     }
 
     /// Recheck Hold, Task and open-wait predicates after route projection.
-    /// A concurrent route edit or qualification is picked up on the next sweep.
+    /// A concurrent route edit is picked up on the next sweep.
     pub fn prepare_provider_hold_recovery(
         &mut self,
         plan: &ProviderHoldRecovery,
@@ -963,7 +963,7 @@ impl Store {
                     if missing_target {
                         let mut wait = hold_owner_wait(&hold);
                         wait.reason = "probe_target_unavailable".to_owned();
-                        wait.next_step = "No qualified standalone probe targets this Hold. An eligible Task can still trial the exact route.".to_owned();
+                        wait.next_step = "No standalone probe targets this Hold. An eligible Task can still trial the exact route.".to_owned();
                         wait.next_at_ms = None;
                         crate::coordination::sync_owner_wait_tx(
                             tx, &format!("hold:{scope}"), Some(&wait), now,

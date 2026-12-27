@@ -35,17 +35,12 @@ pub fn discovery() -> InstallDiscovery {
         model_hold_revision: Some(model_hold_revision),
         exe_stems: &["muse"],
         strategy: InstallStrategy::MetadataVersion(payload_version),
-        cli_identity: None,
-        version_identity: None,
         allow_script_wrapper: false,
         ide_hint_subpath: None,
-        timeout_label: None,
         candidates: candidate_paths,
         searched: searched_locations,
         not_found: not_found_error,
         ide_missing: None,
-        ide_unsupported: None,
-        timeout_newer: None,
     }
 }
 

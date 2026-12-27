@@ -483,37 +483,22 @@ impl Router {
                     "provider probe profile does not match its accepted route",
                 ));
             }
-            let route = self
+            let accepted = self
                 .inner
                 .store
-                .read(|snapshot| snapshot.selected_route(&binding.route_id))?;
-            if route.harness != binding.harness {
+                .read(|snapshot| snapshot.routes_definition())?;
+            if !accepted.definition.is_some_and(|routes| {
+                routes
+                    .route
+                    .iter()
+                    .any(|route| route.matches_binding(binding))
+            }) {
                 return Err(Error::new(
                     ErrorCode::ProfileError,
-                    "provider probe route harness changed after acceptance",
+                    "provider probe route changed after acceptance",
                 ));
             }
-            let qualification = self.task_route_qualification(&route, false).await?;
-            let accepted = qualification.accepted_route(binding.routes_rev);
-            if accepted.as_ref() != Some(binding)
-                || self
-                    .inner
-                    .store
-                    .read(|snapshot| snapshot.check_route_qualification(&qualification))?
-                    != eliot_core::api::RouteQualificationStatus::Qualified
-            {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    "provider probe route qualification no longer matches its accepted binding",
-                ));
-            }
-            let executable = qualification.target.executable.as_ref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Unavailable,
-                    "provider probe route qualification has no executable evidence",
-                )
-            })?;
-            let profile = self.task_process_profile(binding, executable)?;
+            let profile = self.task_process_profile(binding).await?;
             self.resolve_task_profile(binding, profile).await?
         } else if let Some((snapshot, _)) = &retained {
             snapshot.clone()
@@ -599,14 +584,6 @@ impl Router {
                 )
             })?;
         } else if let Some((source, _)) = retained {
-            if source["cmd_version"].as_str().is_some()
-                && snapshot.get("cmd_version") != source.get("cmd_version")
-            {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    "ad hoc probe executable version changed since the refusal",
-                ));
-            }
             // Store admission rechecks the ordinary Agent digest from the
             // fresh isolated launch. Do not substitute the Task profile digest.
             let key = eliot_core::AcceptedRouteBinding::SNAPSHOT_FIELD;

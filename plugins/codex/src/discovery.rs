@@ -1366,33 +1366,8 @@ pub(crate) async fn start_initialized_reader(
     metadata_secrets: &[String],
     diagnostic_secrets: &[String],
 ) -> Result<(NativeProcess, JoinHandle<()>, NativeInitializeResponse)> {
-    start_initialized_reader_with_experimental_api(
-        launch,
-        metadata_secrets,
-        diagnostic_secrets,
-        false,
-    )
-    .await
-}
-
-/// Starts a metadata reader with an explicit experimental API opt-in.
-/// Existing readers keep the default disabled; the Codex Task hook qualifier
-/// opts in because the hook methods are experimental on the supported build.
-pub(crate) async fn start_initialized_reader_with_experimental_api(
-    launch: NativeLaunch,
-    metadata_secrets: &[String],
-    diagnostic_secrets: &[String],
-    experimental_api: bool,
-) -> Result<(NativeProcess, JoinHandle<()>, NativeInitializeResponse)> {
-    let attempt = || {
-        initialize_reader_attempt(
-            &launch,
-            metadata_secrets,
-            diagnostic_secrets,
-            experimental_api,
-            None,
-        )
-    };
+    let attempt =
+        || initialize_reader_attempt(&launch, metadata_secrets, diagnostic_secrets, false, None);
     start_read_only_native(attempt).await
 }
 

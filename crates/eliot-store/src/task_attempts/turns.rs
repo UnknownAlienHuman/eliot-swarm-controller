@@ -141,7 +141,7 @@ impl Store {
                 )?;
                 (
                     true,
-                    persist_task_execution_transition_tx(tx, &transition, None, now)?,
+                    persist_task_execution_transition_tx(tx, &transition, now)?,
                 )
             }
         } else {
@@ -160,7 +160,7 @@ impl Store {
                 .any(|fact| matches!(fact, TaskExecutionFact::LaunchApplied { .. }));
             (
                 accepted,
-                persist_task_execution_transition_tx(tx, &transition, None, now)?,
+                persist_task_execution_transition_tx(tx, &transition, now)?,
             )
         };
         if revision_turn && turn_op_id != logical_id {

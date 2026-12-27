@@ -220,7 +220,7 @@ pub(super) fn cancel_tx(
             stop_op_id: id.to_owned(),
         },
     )?;
-    persist_task_execution_transition_tx(tx, &transition, None, now)
+    persist_task_execution_transition_tx(tx, &transition, now)
 }
 
 fn move_tx(
@@ -314,12 +314,7 @@ fn move_tx(
         &request.id,
         now,
     )?);
-    events.extend(persist_task_execution_transition_tx(
-        tx,
-        &transition,
-        None,
-        now,
-    )?);
+    events.extend(persist_task_execution_transition_tx(tx, &transition, now)?);
     supersede_paused_task_commands_tx(tx, attempt, now)?;
     let mut admitted = outcome(
         transition.state,
@@ -389,7 +384,7 @@ fn stop_tx(
             stop_op_id: format!("owner-stop-{}", request.id),
         },
     )?;
-    let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    let events = persist_task_execution_transition_tx(tx, &transition, now)?;
     if let Some(attempt) = &state.current_attempt {
         supersede_paused_task_commands_tx(tx, attempt, now)?;
     }
@@ -456,7 +451,7 @@ fn resume_tx(
                 resume: None,
             },
         )?;
-        let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+        let events = persist_task_execution_transition_tx(tx, &transition, now)?;
         return outcome(
             transition.state,
             &request.id,
@@ -520,7 +515,7 @@ fn resume_tx(
                 resume,
             },
         )?;
-        let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+        let events = persist_task_execution_transition_tx(tx, &transition, now)?;
         return outcome(
             transition.state,
             &request.id,
@@ -663,12 +658,7 @@ fn resume_tx(
             now,
         )?);
     }
-    events.extend(persist_task_execution_transition_tx(
-        tx,
-        &transition,
-        None,
-        now,
-    )?);
+    events.extend(persist_task_execution_transition_tx(tx, &transition, now)?);
     write_previous_hold_tx(
         tx,
         task,

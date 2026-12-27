@@ -17,11 +17,6 @@ use std::{
     sync::OnceLock,
 };
 
-#[cfg(windows)]
-mod authenticode;
-#[cfg(windows)]
-pub use authenticode::authenticode_signer_matches;
-
 /// Stage and atomically publish one exclusively owned file without replacing
 /// an existing destination. The staged contents are synced before publication.
 pub fn write_new_file(
@@ -172,8 +167,7 @@ pub type ModelHoldRevision = fn(&serde_json::Map<String, serde_json::Value>) -> 
 /// How shared install code turns a plugin's enumerated candidates into one
 /// executable. `ByName` resolves the stem on PATH with no discovery;
 /// `FirstExisting` takes the first enumerated candidate that exists;
-/// `NewestVerified` probes candidates with `--version` and takes the newest
-/// parseable result.
+/// `NewestVerified` ranks versions in diagnostic inventory only.
 #[derive(Clone, Copy, Debug)]
 pub enum InstallStrategy {
     ByName,
@@ -181,21 +175,6 @@ pub enum InstallStrategy {
     /// Resolve the first payload, then read its version from install metadata.
     MetadataVersion(fn(&Path) -> Option<String>),
     NewestVerified,
-}
-
-pub type OwnerExecutableQualification =
-    fn(
-        core::api::RouteExecutableIdentity,
-        std::time::Instant,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = core::Result<()>> + Send>>;
-
-/// Adapter-owned file identity required before reading CLI version metadata.
-#[derive(Clone, Copy)]
-pub struct InstallIdentity {
-    pub matches_file: Option<fn(&Path, std::time::Instant) -> bool>,
-    /// Owner-authorized provenance check for a file without a local publisher proof.
-    pub qualify_file: Option<OwnerExecutableQualification>,
-    pub refusal: &'static str,
 }
 
 /// One adapter-owned install declaration. `candidates` and `searched`
@@ -211,11 +190,6 @@ pub struct InstallDiscovery {
     /// Executable stems to look for (without extension or directory).
     pub exe_stems: &'static [&'static str],
     pub strategy: InstallStrategy,
-    /// Cheap name gate for both the requested command and its canonical target.
-    /// The file proof, when required, belongs to `version_identity`.
-    pub cli_identity: Option<fn(&str) -> bool>,
-    /// When present, require both a file identity and a parseable CLI version.
-    pub version_identity: Option<InstallIdentity>,
     /// Whether an explicit executable pin may name a script wrapper. Only
     /// the PATH-resolved harness keeps this; every discovered native
     /// executable must be a real payload.
@@ -223,18 +197,12 @@ pub struct InstallDiscovery {
     /// Local-roots-relative IDE subpath named only for guidance when no CLI
     /// is found (never launched or probed). `None` disables the hint.
     pub ide_hint_subpath: Option<&'static [&'static str]>,
-    /// Extract a timed-out candidate's version label from its path (used by
-    /// `NewestVerified` to refuse when a newer install timed out). `None`
-    /// disables the rule.
-    pub timeout_label: Option<fn(cmd: &str) -> Option<String>>,
     pub candidates: fn() -> core::Result<Vec<PathBuf>>,
     pub searched: fn() -> Vec<String>,
     /// Exact typed refusal when no candidate resolved. The flag reports
     /// whether any candidate path existed at all.
     pub not_found: fn(any_candidates: bool, searched: &[String]) -> core::Error,
     pub ide_missing: Option<fn(ide: &str, searched: &[String]) -> core::Error>,
-    pub ide_unsupported: Option<fn(cmd: &str) -> core::Error>,
-    pub timeout_newer: Option<fn() -> core::Error>,
 }
 
 /// Register the built-in adapter declarations once, before daemon dispatch.
@@ -281,8 +249,7 @@ pub fn discovery_for(harness: &str) -> core::Result<InstallDiscovery> {
     })
 }
 
-/// Whether `cmd` names the required CLI stem (without extension), before any
-/// probe. An IDE-named path (or any other name) never qualifies.
+/// Compare the configured CLI name, not the contents of its executable.
 pub fn cli_identity_matches(cmd: &str, stem: &str) -> bool {
     let file = cmd
         .rsplit(['/', '\\'])
@@ -442,19 +409,17 @@ pub fn is_script_wrapper(path: &str) -> bool {
         || lower.ends_with(".js")
 }
 
-/// Unix discovery accepts ELF or Mach-O payloads, including resolved
-/// explicit commands. Windows keeps its native executable naming checks.
+/// Resolve file candidates without inspecting vendor bytes. The OS owns spawn errors.
 pub fn is_native_executable(path: &std::path::Path) -> bool {
-    if !path.is_file() {
-        return false;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            && !is_script_wrapper(&path.to_string_lossy())
     }
-    if cfg!(windows) {
-        return true;
-    }
-    if is_script_wrapper(&path.to_string_lossy()) {
-        return false;
-    }
-    has_native_executable_magic(path)
+    #[cfg(not(unix))]
+    path.is_file()
 }
 
 pub fn linux_file_revision(metadata: &std::fs::Metadata) -> Option<(u64, u64, i64, i64)> {
@@ -475,27 +440,6 @@ pub fn linux_file_revision(metadata: &std::fs::Metadata) -> Option<(u64, u64, i6
         let _ = metadata;
         None
     }
-}
-
-fn has_native_executable_magic(path: &std::path::Path) -> bool {
-    use std::io::Read;
-    let mut header = [0u8; 4];
-    if std::fs::File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .is_err()
-    {
-        return false;
-    }
-    matches!(
-        header,
-        [0x7f, b'E', b'L', b'F'] // ELF
-            | [0xfe, 0xed, 0xfa, 0xce] // Mach-O 32-bit
-            | [0xfe, 0xed, 0xfa, 0xcf] // Mach-O 64-bit
-            | [0xce, 0xfa, 0xed, 0xfe] // Mach-O 32-bit, byte-swapped
-            | [0xcf, 0xfa, 0xed, 0xfe] // Mach-O 64-bit, byte-swapped
-            | [0xca, 0xfe, 0xba, 0xbe] // Mach-O universal (fat)
-            | [0xbe, 0xba, 0xfe, 0xca] // Mach-O universal, byte-swapped
-    )
 }
 
 pub fn user_profile() -> Option<PathBuf> {
@@ -590,22 +534,15 @@ pub fn launcher_manifest_version(dir: &Path, names: &[&str]) -> Option<String> {
 /// cheap, process launches are not.
 pub const MAX_DISCOVERY_CANDIDATE_PROBES: usize = 8;
 
-/// Version candidate paths, newest first, probing at most
-/// [`MAX_DISCOVERY_CANDIDATE_PROBES`] native executables: paths past the cap
-/// stay listed without a version so inventory stays complete while launches
-/// stay bounded. Automatic selection accepts only candidates with a
-/// successful, parseable `--version`; inventory retains every path and any
-/// raw first line. The stable sort keeps parsed versions newest-first and
-/// other paths in discovery order at the end.
+/// Diagnostic inventory ranks parseable versions first and still lists
+/// candidates that failed a probe or exceeded the discovery budget.
 pub fn probe_candidate_paths_with(
     paths: Vec<PathBuf>,
     mut probe: impl FnMut(&str) -> Option<String>,
 ) -> Vec<core::api::HarnessCandidate> {
     /// One discovered install plus its parsed `--version` triple, if any.
     type VersionedCandidate = (core::api::HarnessCandidate, Option<(u64, u64, u64)>);
-    // Absolute native payloads only, before any probe: a relative candidate
-    // is never launched for `--version`, and on Unix an extensionless script
-    // never counts as a native executable.
+    // Never execute a relative path for inventory.
     let existing: Vec<PathBuf> = paths
         .into_iter()
         .filter(|path| path.is_absolute() && is_native_executable(path))

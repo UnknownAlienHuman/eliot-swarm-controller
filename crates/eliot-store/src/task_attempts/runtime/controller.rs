@@ -247,7 +247,6 @@ impl Store {
     pub fn task_dependency_keys(
         &self,
         accounts: &HashSet<String>,
-        routes: &HashSet<String>,
         holds: &HashSet<String>,
         completed: &HashSet<String>,
         disk_reclaimed: bool,
@@ -263,20 +262,18 @@ impl Store {
                  -- Disk reserve has a retry time but no blocking IDs.
                  LEFT JOIN json_each(b.value,'$.blocking_ids') id ON true
                  WHERE CASE json_extract(b.value,'$.reason')
-                   WHEN 'disk_reserve' THEN ?5
+                   WHEN 'disk_reserve' THEN ?4
                    WHEN 'capacity' THEN id.value IN (SELECT value FROM json_each(?1))
-                   WHEN 'route_qualification' THEN id.value IN (SELECT value FROM json_each(?2))
-                   WHEN 'hold' THEN id.value IN (SELECT value FROM json_each(?3))
-                   WHEN 'dependencies' THEN id.value IN (SELECT value FROM json_each(?4))
+                   WHEN 'hold' THEN id.value IN (SELECT value FROM json_each(?2))
+                   WHEN 'dependencies' THEN id.value IN (SELECT value FROM json_each(?3))
                  END)
              UNION SELECT t.id FROM tasks t JOIN json_each(t.depends) d
-               WHERE json_array_length(?4)>0 AND t.mode='aggregate' AND t.held_reason='children' AND t.plan_ready
-                 AND d.value IN (SELECT value FROM json_each(?4))"
+               WHERE json_array_length(?3)>0 AND t.mode='aggregate' AND t.held_reason='children' AND t.plan_ready
+                 AND d.value IN (SELECT value FROM json_each(?3))"
         ));
         let rows = db!(query.query_map(
             params![
                 encode_runtime_json(accounts)?,
-                encode_runtime_json(routes)?,
                 encode_runtime_json(holds)?,
                 encode_runtime_json(completed)?,
                 disk_reclaimed,
@@ -284,11 +281,10 @@ impl Store {
             |row| row.get(0)
         ));
         let mut keys = db!(rows.collect::<rusqlite::Result<Vec<String>>>());
-        if !accounts.is_empty() || !routes.is_empty() || !holds.is_empty() || !completed.is_empty()
-        {
-            self.append_retained_waiters(accounts, routes, holds, completed, &mut keys)?;
+        if !accounts.is_empty() || !holds.is_empty() || !completed.is_empty() {
+            self.append_retained_waiters(accounts, holds, completed, &mut keys)?;
         }
-        if accounts.is_empty() && routes.is_empty() && holds.is_empty() {
+        if accounts.is_empty() && holds.is_empty() {
             return Ok(keys);
         }
 
@@ -299,42 +295,13 @@ impl Store {
         let mut changed = HashSet::new();
         let mut independent = HashSet::new();
         for route in accepted.definition.into_iter().flat_map(|d| d.route) {
-            let directly_changed = routes.contains(&route.id)
-                || accounts.contains(&route.account)
-                || holds.contains(&AcceptedRouteBinding::account_scope(&route.account));
-            if !directly_changed && holds.is_empty() {
+            // A route Hold carries an opaque scope. Re-evaluate potential
+            // candidates; admission checks the exact resolved binding.
+            if !accounts.contains(&route.account) && holds.is_empty() {
                 continue;
             }
-            // Independent roles may use a qualified route outside the executor fallback chain.
-            let independent_route = route.has_task_model()
-                && route.harness != "copilot"
-                && core::api::HarnessCapabilities::of(&route.harness)
-                    .task_route_minimum
-                    .is_some();
-            let qualified = if !directly_changed || independent_route {
-                self.route_qualification(&route.id)?.and_then(|record| {
-                    let binding = record.binding.accepted_route(accepted.routes_rev)?;
-                    Some((record, binding))
-                })
-            } else {
-                None
-            };
-            if !directly_changed
-                && !qualified
-                    .as_ref()
-                    .map(|(_, binding)| binding.scope())
-                    .transpose()?
-                    .is_some_and(|scope| holds.contains(&scope))
-            {
-                continue;
-            }
-            if independent_route
-                && let Some((record, binding)) = qualified
-                && record.binding.target.matches_route(&route)
-                && self.task_route_is_qualified(&binding, &record.binding)?
-                && self.task_route_blocker(&binding)?.is_none()
-            {
-                independent.insert((route.qualification_profile().to_owned(), route.model));
+            if route.has_task_model() && route.harness != "copilot" {
+                independent.insert((route.process_profile_id().to_owned(), route.model));
             }
             changed.insert(route.id);
         }
@@ -391,24 +358,21 @@ impl Store {
     fn append_retained_waiters(
         &self,
         accounts: &HashSet<String>,
-        routes: &HashSet<String>,
         holds: &HashSet<String>,
         completed: &HashSet<String>,
         keys: &mut Vec<String>,
     ) -> Result<()> {
         let mut query = db!(self.connection.prepare_cached(
             "SELECT t.id,a.route_binding_json,
-                EXISTS(SELECT 1 FROM json_each(t.depends) d WHERE d.value IN (SELECT value FROM json_each(?4)))
+                EXISTS(SELECT 1 FROM json_each(t.depends) d WHERE d.value IN (SELECT value FROM json_each(?3)))
              FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id AND a.task_id=t.id
              WHERE t.mode='direct' AND t.status='held' AND a.role='executor' AND a.status='parked'
                AND t.held_reason IN ('blocked:route_missing','blocked:route_qualification')
-               AND (?3 OR json_extract(a.route_binding_json,'$.account_id') IN (SELECT value FROM json_each(?1))
-                    OR json_extract(a.route_binding_json,'$.route_id') IN (SELECT value FROM json_each(?2))
-                    OR EXISTS(SELECT 1 FROM json_each(t.depends) d WHERE d.value IN (SELECT value FROM json_each(?4))))"
+               AND (?2 OR json_extract(a.route_binding_json,'$.account_id') IN (SELECT value FROM json_each(?1))
+                    OR EXISTS(SELECT 1 FROM json_each(t.depends) d WHERE d.value IN (SELECT value FROM json_each(?3))))"
         ));
         let mut rows = db!(query.query(params![
             encode_runtime_json(accounts)?,
-            encode_runtime_json(routes)?,
             !holds.is_empty(),
             encode_runtime_json(completed)?
         ]));
@@ -418,14 +382,7 @@ impl Store {
             let changed = db!(row.get::<_, bool>(2))
                 || accounts.contains(&binding.account_id)
                 || holds.contains(&AcceptedRouteBinding::account_scope(&binding.account_id))
-                || (!holds.is_empty() && holds.contains(&binding.scope()?))
-                || (routes.contains(&binding.route_id)
-                    && self
-                        .route_qualification(&binding.route_id)?
-                        .is_some_and(|record| {
-                            record.binding.target.process_profile_rev.as_deref()
-                                == Some(&binding.process_profile_rev)
-                        }));
+                || (!holds.is_empty() && holds.contains(&binding.scope()?));
             if changed && self.retained_route_candidate(&task)?.is_some() {
                 keys.push(task);
             }

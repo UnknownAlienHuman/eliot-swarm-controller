@@ -20,7 +20,6 @@ use eliot_core::api::{
     EventsSubscribeRequest, EventsSubscribeResponse, GoalCheckDeadlineSource, HarnessCheckOutcome,
     HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS, ObserveHeavyRequest,
     ObserveHeavyResponse, ProfileCommandIssue, ProfileListRequest, ProfileListResponse,
-    RouteQualificationStatus, RoutesQualificationRequest, RoutesQualificationResponse,
     SwarmWaitRequest, TaskGetRequest, TurnCounterMissing, UsageCost, UsageSummaryRequest,
     UsageSummaryResponse, UsageTurn, WaitTurnRef,
 };
@@ -675,20 +674,6 @@ pub(crate) async fn run_doctor(
     .await
     .ok()
     .filter(|status| status_request.validate_response(status).is_ok());
-    let route_qualification: Option<RoutesQualificationResponse> =
-        match eliot_client::client_call_typed(
-            &data_dir,
-            "routes.qualification",
-            &RoutesQualificationRequest::default(),
-        )
-        .await
-        {
-            Ok(report) => Some(report),
-            Err(error) => {
-                diag!("Task route qualification unavailable: {}", error.message);
-                None
-            }
-        };
     let antigravity_limits = response
         .harnesses
         .iter()
@@ -719,10 +704,6 @@ pub(crate) async fn run_doctor(
             value["disk_usage"] = serde_json::json!(status.disk_usage);
             value["automatic_cleanup"] = serde_json::json!(status.automatic_cleanup);
         }
-        if let Some(report) = route_qualification {
-            value["task_route_qualification"] = serde_json::to_value(report)
-                .map_err(|_| Failure::new(4, "Task route qualification response is invalid"))?;
-        }
         if antigravity_limits {
             value["antigravity_runtime_limits"] = serde_json::json!(ANTIGRAVITY_RUNTIME_LIMITS);
         }
@@ -743,24 +724,6 @@ pub(crate) async fn run_doctor(
         if antigravity_limits {
             for limit in ANTIGRAVITY_RUNTIME_LIMITS {
                 outln!("  Antigravity {limit}");
-            }
-        }
-        if let Some(report) = route_qualification.filter(|report| !report.routes.is_empty()) {
-            outln!("\nTask route qualification");
-            for (id, route) in report.routes {
-                match route.status {
-                    RouteQualificationStatus::Qualified => outln!("  {id} qualified"),
-                    RouteQualificationStatus::Stale => {
-                        outln!("  {id} requires `swarm routes qualify {id}`");
-                    }
-                    RouteQualificationStatus::Refused => {
-                        let reason = route.record.and_then(|record| record.refusal).map_or_else(
-                            || "qualification refused".to_owned(),
-                            |r| r.description(),
-                        );
-                        outln!("  {id} {reason}");
-                    }
-                }
             }
         }
         if let Some(project_checks) = &response.project_checks {
@@ -931,16 +894,6 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
             check,
             entry.doc_section,
         );
-        if let Some(executable) = &entry.executable {
-            outln!("  executable: {}", executable.path);
-        }
-        if let Some(capabilities) = entry.launch_capabilities {
-            outln!(
-                "  adapter declares launch={}, resume={}",
-                yes_no(capabilities.launch),
-                yes_no(capabilities.resume),
-            );
-        }
         let checked_at = entry
             .checked_at
             .and_then(super::support::utc_datetime)

@@ -138,8 +138,7 @@ out of the native request. [Codex app-server guidance](https://help.openai.com/e
 
 The exact model must advertise the configured value in
 `availableAccessPrograms.cyber`. `swarm doctor` checks the profile model or
-the catalogue's native default. `swarm routes qualify` checks the managed
-route's model. The Runtime checks the selection at startup and checks a
+the catalogue's native default. The Runtime checks the selection at startup and checks a
 different per-turn model before dispatching it. Codex still applies its
 account and sign-in requirements when processing the turn.
 

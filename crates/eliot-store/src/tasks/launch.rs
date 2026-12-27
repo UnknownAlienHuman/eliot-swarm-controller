@@ -339,38 +339,17 @@ impl Store {
                     }
                     if let Some(route) = &binding.route {
                         let accepted = crate::definitions::routes(tx)?;
-                        let current_route = accepted.definition.as_ref().and_then(|routes| {
-                            routes.route.iter().find(|candidate| {
-                                candidate.id == route.route_id
-                                    && candidate.harness == route.harness
-                                    && candidate.model == route.model
-                                    && candidate.account == route.account_id
-                            })
-                        });
-                        let qualification =
-                            crate::definitions::latest_qualification(tx, &route.route_id)?;
-                        let qualified = match &qualification {
-                            Some(qualification)
-                                if qualification
-                                    .binding
-                                    .accepted_route(route.routes_rev)
-                                    .as_ref()
-                                    == Some(route) =>
-                            {
-                                crate::definitions::check_task_route_qualification(
-                                    tx,
-                                    &qualification.binding,
-                                )? == core::api::RouteQualificationStatus::Qualified
-                            }
-                            _ => false,
-                        };
                         if accepted.routes_rev != route.routes_rev
-                            || current_route.is_none()
-                            || !qualified
+                            || !accepted.definition.is_some_and(|routes| {
+                                routes
+                                    .route
+                                    .iter()
+                                    .any(|candidate| candidate.matches_binding(route))
+                            })
                         {
                             return Err(Error::new(
                                 ErrorCode::StaleSubject,
-                                "Task launch route qualification changed before admission",
+                                "Task launch route changed before admission",
                             ));
                         }
                     }

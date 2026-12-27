@@ -4,11 +4,10 @@ use super::*;
 use eliot_core::AcceptedRouteBinding;
 use eliot_core::api::{ConfigEditRequest, ConfigGetResponse, ExtensionConfig};
 use eliot_core::api::{
-    NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition, RouteQualification,
-    RouteQualificationBinding, RouteQualificationStatus, RouteQualificationTarget,
-    RouteQualifyRequest, RoutesDefinition, RoutesEditRequest, RoutesGetResponse, TriggerDefinition,
-    TriggersDefinition, TriggersEditRequest, TriggersEditResponse, TriggersGetResponse,
-    WorkflowDefinition, WorkflowEditRequest, WorkflowGetResponse, default_legacy_account_id,
+    NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition, RoutesDefinition,
+    RoutesEditRequest, RoutesGetResponse, TriggerDefinition, TriggersDefinition,
+    TriggersEditRequest, TriggersEditResponse, TriggersGetResponse, WorkflowDefinition,
+    WorkflowEditRequest, WorkflowGetResponse, default_legacy_account_id,
     default_legacy_profile_account_id, seeded_profile_route_id,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -17,7 +16,6 @@ const ROUTES: &str = "routes";
 const WORKFLOW: &str = "workflow";
 const TRIGGERS: &str = "triggers";
 const CONFIG: &str = "config";
-const QUALIFY_ROUTE: &str = "routes.qualify";
 
 /// The immutable inputs task.create copies under the Store writer guard.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,244 +28,6 @@ impl Store {
     pub fn selected_route(&self, route_id: &str) -> Result<RouteDefinition> {
         self.ensure_committed_reads()?;
         selected_route(&self.connection, route_id)
-    }
-
-    pub fn route_qualification(&self, route_id: &str) -> Result<Option<RouteQualification>> {
-        self.ensure_committed_reads()?;
-        latest_qualification(&self.connection, route_id)
-    }
-
-    pub fn task_resume_qualification(
-        &self,
-        route: &AcceptedRouteBinding,
-    ) -> Result<Option<RouteQualification>> {
-        self.ensure_committed_reads()?;
-        qualification_for_profile(
-            &self.connection,
-            &route.route_id,
-            Some(&route.process_profile_rev),
-        )
-    }
-
-    /// The nonsecret profile is content-addressed by the Attempt's digest.
-    /// A later qualification of the same profile need not have launched yet.
-    pub fn task_resume_profile(&self, route: &AcceptedRouteBinding) -> Result<Option<Value>> {
-        self.ensure_committed_reads()?;
-        self.connection
-            .query_row(
-                "SELECT json_extract(target,'$.launch_profile') FROM route_qualifications
-             WHERE route_id=?1 AND result IS NOT NULL
-               AND json_extract(target,'$.process_profile_rev')=?2
-               AND json_type(target,'$.launch_profile')='object'
-             ORDER BY rowid DESC LIMIT 1",
-                params![route.route_id, route.process_profile_rev],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(sql_error!())?
-            .as_deref()
-            .map(parse_definition)
-            .transpose()
-    }
-
-    /// Successful executable evidence belonging to currently accepted routes.
-    pub fn qualified_executables(
-        &self,
-        harness: &str,
-        profile: Option<&str>,
-    ) -> Result<Vec<RouteQualificationBinding>> {
-        self.ensure_committed_reads()?;
-        let routes = self.routes_definition()?.definition;
-        let mut bindings = Vec::new();
-        for route in routes
-            .into_iter()
-            .flat_map(|routes| routes.route)
-            .filter(|route| {
-                route.harness == harness
-                    && profile.is_none_or(|name| route.qualification_profile() == name)
-            })
-        {
-            if let Some(record) = latest_qualification(&self.connection, &route.id)?
-                && record.refusal.is_none()
-                && record.binding.target.matches_route(&route)
-                && record
-                    .binding
-                    .target
-                    .executable
-                    .as_ref()
-                    .is_some_and(|executable| {
-                        executable
-                            .sha256
-                            .as_deref()
-                            .is_some_and(|digest| eliot_core::is_lowercase_hex(digest, 64))
-                    })
-            {
-                bindings.push(record.binding);
-            }
-        }
-        Ok(bindings)
-    }
-
-    pub fn check_route_qualification(
-        &self,
-        binding: &RouteQualificationBinding,
-    ) -> Result<RouteQualificationStatus> {
-        self.ensure_committed_reads()?;
-        check_route_qualification(&self.connection, binding)
-    }
-
-    pub fn route_qualification_receipt(
-        &self,
-        request: &RouteQualifyRequest,
-        task_id: Option<&str>,
-    ) -> Result<Option<RouteQualification>> {
-        self.ensure_committed_reads()?;
-        Ok(qualification_request(&self.connection, request, task_id)?
-            .and_then(|(_, record)| record))
-    }
-
-    pub fn request_route_qualification(
-        &mut self,
-        request: &RouteQualifyRequest,
-        task_id: Option<&str>,
-        target: &RouteQualificationTarget,
-        now: i64,
-    ) -> Result<Option<RouteQualification>> {
-        self.ensure_writer_healthy()?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        let existing = qualification_request(&tx, request, task_id)?;
-        if let Some((_, Some(record))) = existing {
-            return Ok(Some(record));
-        }
-        if request.route_id != target.route_id
-            || !target.matches_route(&selected_route(&tx, &request.route_id)?)
-        {
-            return Err(qualification_changed());
-        }
-        if let Some((admitted, _)) = existing {
-            if parse_definition::<RouteQualificationTarget>(&admitted)? != *target {
-                return Err(qualification_changed());
-            }
-            return Ok(None);
-        }
-        validate_external_call_id(&tx, &request.id, now)?;
-        let digest = qualification_request_digest(request, task_id)?;
-        insert_write_tx(
-            &tx,
-            &request.id,
-            "owner",
-            QUALIFY_ROUTE,
-            &digest,
-            "null",
-            now,
-        )?;
-        tx.execute(
-            "INSERT INTO route_qualifications(request_id, route_id, task_id, target) VALUES (?1, ?2, ?3, ?4)",
-            params![request.id, request.route_id, task_id, qualification_json(target)?],
-        ).map_err(sql_error!())?;
-        commit_transaction(tx, &self.write_faulted)?;
-        Ok(None)
-    }
-
-    pub fn finish_route_qualification(
-        &mut self,
-        request: &RouteQualifyRequest,
-        task_id: Option<&str>,
-        record: RouteQualification,
-    ) -> Result<(RouteQualification, Option<Event>)> {
-        self.ensure_writer_healthy()?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        let Some((admitted, prior)) = qualification_request(&tx, request, task_id)? else {
-            return Err(qualification_changed());
-        };
-        if let Some(prior) = prior {
-            return Ok((prior, None));
-        }
-        let target = &record.binding.target;
-        if target.route_id != request.route_id
-            || !target.matches_route(&selected_route(&tx, &request.route_id)?)
-        {
-            return Err(qualification_changed());
-        }
-        if admitted != qualification_json(target)? {
-            return Err(qualification_changed());
-        }
-        // A shell-only doctor result proves launch prerequisites for an
-        // ordinary Agent. Task qualification still requires a credential route.
-        let shell_only = task_id.is_none()
-            && target.restrictions.require_shell_credential_protection
-            && eliot_core::api::HarnessCapabilities::of(&target.harness)
-                .task_route_minimum
-                .is_none();
-        if record.refusal.is_none()
-            && (record.binding.version.is_none()
-                || target.executable.is_none()
-                || target.process_profile_rev.is_none()
-                || (!shell_only
-                    && !target
-                        .credential_selector
-                        .as_ref()
-                        .is_some_and(|selector| selector.applicable)))
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "qualified route evidence is incomplete",
-            ));
-        }
-        let prior_refusal = if let (Some(task_id), Some(_)) = (task_id, &record.refusal) {
-            last_task_qualification(&tx, &request.route_id, task_id)?
-        } else {
-            None
-        };
-        let settled = tx.execute(
-            "UPDATE route_qualifications SET result = ?1 WHERE request_id = ?2 AND result IS NULL",
-            params![qualification_json(&record)?, request.id],
-        ).map_err(sql_error!())?;
-        if settled != 1 {
-            return Err(qualification_changed());
-        }
-        let event = if record.refusal.is_none() && !shell_only {
-            Some(insert_daemon_event(
-                &tx,
-                record.checked_at_ms,
-                "task.route_qualified",
-                "daemon",
-                None,
-                None,
-                json!({"route_id": request.route_id}),
-            )?)
-        } else if let (Some(task_id), Some(refusal)) = (task_id, &record.refusal)
-            && !prior_refusal.is_some_and(|prior| {
-                prior.binding == record.binding && prior.refusal == record.refusal
-            })
-        {
-            Some(insert_daemon_event(
-                &tx,
-                record.checked_at_ms,
-                "x.user.notify",
-                "daemon",
-                None,
-                None,
-                json!({
-                    "title": "Task route qualification refused",
-                    "message": format!("Task {task_id} needs route {}, but {}. Correct the selected route and use routes qualify. Claim can retry when qualification succeeds.", request.route_id, refusal.description()),
-                    "task_id": task_id,
-                    "route_id": request.route_id,
-                    "refusal": refusal,
-                    "version": record.binding.version,
-                }),
-            )?)
-        } else {
-            None
-        };
-        commit_transaction(tx, &self.write_faulted)?;
-        Ok((record, event))
     }
 
     pub fn routes_definition(&self) -> Result<RoutesGetResponse> {
@@ -375,8 +135,7 @@ impl Store {
                     capacity::migrate_account_bindings_tx(tx, definition)?;
                     provider_holds::migrate_route_holds_tx(tx, revision, definition)?;
                 }
-                events =
-                    provider_holds::release_removed_route_holds_tx(tx, revision, definition, now)?;
+                events = provider_holds::release_removed_route_holds_tx(tx, definition, now)?;
                 Ok(())
             },
         )?;
@@ -527,6 +286,15 @@ impl Store {
     }
 }
 
+pub(super) fn route_current(conn: &Connection, binding: &AcceptedRouteBinding) -> Result<bool> {
+    Ok(routes(conn)?.definition.is_some_and(|definition| {
+        definition
+            .route
+            .iter()
+            .any(|route| route.matches_binding(binding))
+    }))
+}
+
 fn selected_route(conn: &Connection, route_id: &str) -> Result<RouteDefinition> {
     routes(conn)?
         .definition
@@ -542,274 +310,6 @@ fn selected_route(conn: &Connection, route_id: &str) -> Result<RouteDefinition> 
                 "route is not in the accepted definition",
             )
         })
-}
-
-pub(super) fn check_route_qualification(
-    conn: &Connection,
-    binding: &RouteQualificationBinding,
-) -> Result<RouteQualificationStatus> {
-    qualification_status(conn, binding, None)
-}
-
-fn qualification_status(
-    conn: &Connection,
-    binding: &RouteQualificationBinding,
-    retained_profile_rev: Option<&str>,
-) -> Result<RouteQualificationStatus> {
-    let target = &binding.target;
-    match selected_route(conn, &target.route_id) {
-        Ok(route) if target.matches_route(&route) => {}
-        Ok(_) => return Ok(RouteQualificationStatus::Stale),
-        Err(error) if error.code == ErrorCode::NotFound => {
-            return Ok(RouteQualificationStatus::Stale);
-        }
-        Err(error) => return Err(error),
-    }
-    Ok(
-        qualification_for_profile(conn, &target.route_id, retained_profile_rev)?
-            .map_or(RouteQualificationStatus::Stale, |record| {
-                record.status_for(binding)
-            }),
-    )
-}
-
-/// Build the Agent profile snapshot that will be committed by a qualified
-/// executable-refresh Resume. The route identity remains frozen; only the
-/// executable fields and the derived process-profile revision advance.
-pub(super) fn refreshed_resume_profile_snapshot(
-    conn: &Connection,
-    agent: &Agent,
-    qualification: &RouteQualificationBinding,
-) -> Result<serde_json::Value> {
-    let target = &qualification.target;
-    let route = selected_route(conn, &target.route_id)?;
-    if !target.matches_route(&route)
-        || route.qualification_profile() != agent.profile
-        || target.harness != agent.harness
-        || target.process_profile_id != agent.profile
-        || target
-            .process_profile_rev
-            .as_deref()
-            .is_none_or(str::is_empty)
-    {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "qualified executable does not match the Agent's retained route",
-        ));
-    }
-    if check_route_qualification(conn, qualification)? != RouteQualificationStatus::Qualified {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "the latest route qualification is no longer current and successful",
-        ));
-    }
-    let executable = target.executable.as_ref().ok_or_else(|| {
-        Error::new(
-            ErrorCode::Conflict,
-            "route qualification has no executable identity",
-        )
-    })?;
-    let version = qualification
-        .version
-        .as_deref()
-        .filter(|version| !version.is_empty())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Conflict,
-                "route qualification has no observed version",
-            )
-        })?;
-    let mut snapshot = agent.profile_snapshot.clone();
-    let object = snapshot.as_object_mut().ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Agent profile snapshot is not an object",
-        )
-    })?;
-    let (routes_rev, routes) = require_routing_policy(conn)?;
-    let mut accepted = resolve_route(conn, routes_rev, &routes, agent)?;
-    let effective_model = if route.legacy_profile.is_some() {
-        profile_model(&agent.profile_snapshot).unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL)
-    } else {
-        route.model.as_str()
-    };
-    if frozen_binding(agent)?.is_some_and(|original| original.route_id != accepted.route_id)
-        || accepted.route_id != target.route_id
-        || accepted.harness != target.harness
-        || accepted.model != effective_model
-        || accepted.account_id != target.account_id
-        || accepted.process_profile_id != target.process_profile_id
-    {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "qualified route does not match the Agent's frozen route identity",
-        ));
-    }
-    object.insert(
-        "cmd".to_owned(),
-        serde_json::Value::String(executable.path.clone()),
-    );
-    object.insert(
-        "cmd_version".to_owned(),
-        serde_json::Value::String(version.to_owned()),
-    );
-    let previous = accepted.process_profile_rev.clone();
-    accepted.process_profile_rev = core::api::process_profile_revision(&snapshot, Some(&previous))?;
-    snapshot[AcceptedRouteBinding::SNAPSHOT_FIELD] =
-        serde_json::to_value(accepted).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "accepted route binding could not be encoded",
-            )
-        })?;
-    Ok(snapshot)
-}
-
-pub(super) fn check_task_route_qualification(
-    conn: &Connection,
-    binding: &RouteQualificationBinding,
-) -> Result<RouteQualificationStatus> {
-    check_task_start_qualification(conn, binding, None)
-}
-
-pub(super) fn check_task_start_qualification(
-    conn: &Connection,
-    binding: &RouteQualificationBinding,
-    retained_profile_rev: Option<&str>,
-) -> Result<RouteQualificationStatus> {
-    let status = qualification_status(conn, binding, retained_profile_rev)?;
-    if status == RouteQualificationStatus::Qualified
-        && !binding
-            .target
-            .credential_selector
-            .as_ref()
-            .is_some_and(|selector| selector.applicable)
-    {
-        return Ok(RouteQualificationStatus::Refused);
-    }
-    Ok(status)
-}
-
-fn qualification_changed() -> Error {
-    Error::new(
-        ErrorCode::Conflict,
-        "route qualification inputs changed; qualify the current route with a new id",
-    )
-}
-
-fn qualification_json(value: &impl Serialize) -> Result<String> {
-    serde_json::to_string(value).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "route qualification could not be encoded",
-        )
-    })
-}
-
-fn qualification_request_digest(
-    request: &RouteQualifyRequest,
-    task_id: Option<&str>,
-) -> Result<Vec<u8>> {
-    canonical::digest(&json!([request.route_id, task_id]))
-}
-
-fn qualification_request(
-    conn: &Connection,
-    request: &RouteQualifyRequest,
-    task_id: Option<&str>,
-) -> Result<Option<(String, Option<RouteQualification>)>> {
-    let conflict = || {
-        Error::new(
-            ErrorCode::IdConflict,
-            "qualification id is bound to another mutation",
-        )
-    };
-    let prior = conn.query_row(
-        "SELECT route_id, task_id, target, result FROM route_qualifications WHERE request_id = ?1",
-        [&request.id],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
-    ).optional().map_err(sql_error!())?;
-    if let Some((route_id, task, target, result)) = prior {
-        if route_id != request.route_id || task.as_deref() != task_id {
-            return Err(conflict());
-        }
-        return Ok(Some((
-            target,
-            result.as_deref().map(parse_definition).transpose()?,
-        )));
-    }
-    if command_binding(conn, &request.id)?.is_some() || write_binding(conn, &request.id)?.is_some()
-    {
-        return Err(conflict());
-    }
-    Ok(None)
-}
-
-pub(super) fn latest_qualification(
-    conn: &Connection,
-    route_id: &str,
-) -> Result<Option<RouteQualification>> {
-    qualification_for_profile(conn, route_id, None)
-}
-
-/// Pin the profile once alongside the settled doctor's private inputs. Pending
-/// targets retain their exact replay encoding. The public result never changes.
-pub(super) fn retain_task_profile(
-    tx: &Transaction<'_>,
-    route: &AcceptedRouteBinding,
-    profile: &Value,
-) -> Result<()> {
-    let revision = core::api::process_profile_revision(profile, Some(&route.process_profile_rev))?;
-    if !profile.is_object() || revision != route.process_profile_rev {
-        return Err(qualification_changed());
-    }
-    tx.execute(
-        "UPDATE route_qualifications SET target=json_insert(target,'$.launch_profile',json(?3))
-         WHERE rowid=(SELECT rowid FROM route_qualifications
-             WHERE route_id=?1 AND result IS NOT NULL AND json_extract(target,'$.process_profile_rev')=?2
-             ORDER BY rowid DESC LIMIT 1) AND json_type(target,'$.launch_profile') IS NULL",
-        params![route.route_id, route.process_profile_rev, qualification_json(profile)?],
-    ).map_err(sql_error!())?;
-    Ok(())
-}
-
-// Only settled resumes can use a previous profile revision. Take its newest
-// result, including refusals, so a later failure cannot revive an older success.
-fn qualification_for_profile(
-    conn: &Connection,
-    route_id: &str,
-    retained_profile_rev: Option<&str>,
-) -> Result<Option<RouteQualification>> {
-    conn.query_row(
-        "SELECT result FROM route_qualifications WHERE route_id = ?1 AND result IS NOT NULL
-         AND (?2 IS NULL OR json_extract(target,'$.process_profile_rev') = ?2)
-         ORDER BY rowid DESC LIMIT 1",
-        params![route_id, retained_profile_rev],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
-    .map_err(sql_error!())?
-    .as_deref()
-    .map(parse_definition)
-    .transpose()
-}
-
-fn last_task_qualification(
-    conn: &Connection,
-    route_id: &str,
-    task_id: &str,
-) -> Result<Option<RouteQualification>> {
-    conn.query_row(
-        "SELECT result FROM route_qualifications
-         WHERE route_id = ?1 AND task_id = ?2 AND result IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-        params![route_id, task_id],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
-    .map_err(sql_error!())?
-    .as_deref()
-    .map(parse_definition)
-    .transpose()
 }
 
 fn seed_retained_profiles(tx: &Transaction<'_>, routes: &mut RoutesDefinition) -> Result<()> {
@@ -1203,16 +703,12 @@ pub(super) fn resolve_route(
             .iter()
             .find(|route| route.id == original.route_id)
         {
-            // An isolated provider probe can carry the qualified Task route
-            // identity. Ordinary Agent bindings use their own profile digest.
+            // A restricted provider probe carries the original Task profile revision.
             if agent.is_automatic_provider_probe()
                 && original.harness == agent.harness
                 && original.process_profile_id == agent.profile
                 && model == Some(original.model.as_str())
-                && let Some(record) = latest_qualification(conn, &route.id)?
-                && record.refusal.is_none()
-                && record.binding.target.matches_route(route)
-                && record.binding.accepted_route(original.routes_rev).as_ref() == Some(&original)
+                && route.matches_binding(&original)
             {
                 return Ok(original);
             }
@@ -1234,7 +730,6 @@ pub(super) fn resolve_route(
             .map(bind)
             .filter(|candidate| {
                 candidate.harness == original.harness
-                    && candidate.verified_version == original.verified_version
                     && candidate.model == original.model
                     && candidate.account_id == original.account_id
                     && candidate.process_profile_id == original.process_profile_id

@@ -81,7 +81,7 @@ impl Store {
         &mut self,
         scope: &CommandScope,
         refusal: TaskLaunchRefusal<'_>,
-        auth_process_exit: Option<(&ProcessIdentity, i64, bool)>,
+        pre_native_exit: Option<(&ProcessIdentity, i64, bool)>,
         native_work: NativeWorkEvidence,
         stop_op_id: &str,
         now: i64,
@@ -89,10 +89,10 @@ impl Store {
         scope.validate()?;
         require_nonempty(stop_op_id, "Task stop operation ID")?;
         self.task_write(|tx| {
-            let auth_required = auth_process_exit.is_some();
+            let auth_required = pre_native_exit.is_some() && refusal == TaskLaunchRefusal::Provider(core::ProviderRestrictionKind::Auth);
             let provider_failure = match refusal {
-                _ if auth_required => Some(core::ProviderRestrictionKind::Auth),
                 TaskLaunchRefusal::Provider(kind) => Some(kind),
+                TaskLaunchRefusal::Harness(_) => Some(core::ProviderRestrictionKind::Outage),
                 _ => None,
             };
             let restored = refusal == TaskLaunchRefusal::RestoredAdoption;
@@ -132,13 +132,7 @@ impl Store {
             if intent.dispatch_state == TaskDispatchState::Superseded {
                 return Ok(Change::without_events(false));
             }
-            if auth_required {
-                let (identity, observed_at_ms, drained) = auth_process_exit.ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::ProcessCustodyUnproven,
-                        "Native authentication refusal has no proved Task plugin exit",
-                    )
-                })?;
+            if let Some((identity, observed_at_ms, drained)) = pre_native_exit {
                 validate_process_identity(identity)?;
                 if intent.process_identity.as_ref() != Some(identity)
                     || intent.dispatch_state != TaskDispatchState::Sending
@@ -146,7 +140,7 @@ impl Store {
                 {
                     return Err(Error::new(
                         ErrorCode::ProcessCustodyUnproven,
-                        "Native authentication refusal does not match the active Task start",
+                        "Native start refusal does not match the active Task start",
                     ));
                 }
                 let encoded_identity = encode_runtime_json(
@@ -176,7 +170,7 @@ impl Store {
                         &TaskExecutionEvent::ProviderTrialRefused { scope: scope.clone() },
                     )?;
                     super::super::tasks::set_provider_wait_tx(tx, &scope.task, Some(&hold))?;
-                    let mut events = persist_task_execution_transition_tx(tx, &parked, None, now)?;
+                    let mut events = persist_task_execution_transition_tx(tx, &parked, now)?;
                     transitions::record_stop_proof_tx(tx, scope,
                         &encode_runtime_json(&TaskStopProof::ConfirmedAbsent { observed_at_ms: now })?, now)?;
                     NativeOperation::task(tx, scope, TaskIntentKind::Start)?
@@ -269,7 +263,7 @@ impl Store {
                 super::super::tasks::set_provider_wait_tx(tx, &scope.task, None)?;
                 transitions::record_stop_proof_tx(tx, scope,
                     &encode_runtime_json(&TaskStopProof::ConfirmedAbsent { observed_at_ms: now })?, now)?;
-                persist_task_execution_transition_tx(tx, &transition, None, now)?
+                persist_task_execution_transition_tx(tx, &transition, now)?
             } else {
                 let mut gate_events = Vec::new();
                 let gate_superseded = if !permanent
@@ -313,8 +307,14 @@ impl Store {
                     }
                     events.extend(hold.events);
                 }
-                events.extend(persist_task_execution_transition_tx(tx, &transition, intent.qualification_binding.as_ref(), now)?);
+                events.extend(persist_task_execution_transition_tx(tx, &transition, now)?);
                 events.extend(gate_events);
+                if let TaskLaunchRefusal::Harness(reason) = refusal && gate_superseded.is_none() {
+                    events.push(insert_task_event(tx, now, "x.user.notify", &scope.task, json!({
+                        "title": "Task launch failed", "message": format!("{}: {reason}", intent.attempt.route_binding.route_id),
+                        "task_id": scope.task, "attempt_id": scope.attempt_id, "operation_id": scope.op_id,
+                    }))?);
+                }
                 if initial_route_wait || intent.attempt.role == AttemptRole::Reviewer
                     || (provider_failure.is_some() && gate_superseded.is_none()) {
                     events

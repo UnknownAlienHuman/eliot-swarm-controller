@@ -118,7 +118,6 @@ pub(crate) fn load_task_attempt_on(
 pub(crate) fn persist_task_execution_transition_tx(
     tx: &Transaction<'_>,
     transition: &eliot_core::TaskExecutionTransition,
-    qualification: Option<&RouteQualificationBinding>,
     now: i64,
 ) -> Result<Vec<Event>> {
     infra::observe_local_transition_tx(tx, transition, now)?;
@@ -157,20 +156,6 @@ pub(crate) fn persist_task_execution_transition_tx(
              VALUES (?1,?2,?3,?4,?5)",
             params![attempt.task,attempt.r#gen,attempt.id,custody_namespace,now],
         ));
-        if let Some(binding) = qualification {
-            db!(tx.execute(
-                "UPDATE task_attempt_custody SET qualification_binding_json=?4,updated_at=?5
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                   AND (qualification_binding_json IS NULL OR qualification_binding_json=?4)",
-                params![
-                    attempt.task,
-                    attempt.r#gen,
-                    attempt.id,
-                    encode_json(binding)?,
-                    now
-                ],
-            ));
-        }
     }
     for intent in &transition.intents {
         let (scope, kind, reason) = match intent {
@@ -304,7 +289,7 @@ pub(crate) fn persist_task_result_transition_tx(
     transition: &core::TaskExecutionTransition,
     now: i64,
 ) -> Result<Vec<Event>> {
-    let events = persist_task_execution_transition_tx(tx, transition, None, now)?;
+    let events = persist_task_execution_transition_tx(tx, transition, now)?;
     Ok(events)
 }
 
@@ -446,56 +431,23 @@ pub(super) fn authorize_edited_attempt_tx(
 pub(super) fn begin_task_start_tx(
     tx: &Transaction<'_>,
     intent: &TaskRuntimeIntent,
-    qualification: &RouteQualificationBinding,
-    executable: &RouteExecutableIdentity,
     now: i64,
 ) -> Result<bool> {
-    if !task_start_authority_on(tx, intent, qualification, executable, now)? {
+    if !task_start_authority_on(tx, intent)? {
         return Ok(false);
     }
     let scope = &intent.scope;
-    if !NativeOperation::task(tx, scope, TaskIntentKind::Start)?.transition(
+    NativeOperation::task(tx, scope, TaskIntentKind::Start)?.transition(
         tx,
         CommandState::Dispatched,
         now,
-    )? {
-        return Ok(false);
-    }
-    let changed = tx
-        .execute(
-            "UPDATE task_attempt_custody SET qualified_executable_json=?4,updated_at=?5,
-                qualification_binding_json=?6
-             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-            params![
-                scope.task,
-                scope.r#gen,
-                scope.attempt_id,
-                encode_runtime_json(executable)?,
-                now,
-                encode_runtime_json(qualification)?,
-            ],
-        )
-        .map_err(sql_error!())?;
-    if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "Task qualification custody changed",
-        ));
-    }
-    Ok(true)
+    )
 }
 
-fn task_start_authority_on(
-    tx: &Transaction<'_>,
-    intent: &TaskRuntimeIntent,
-    qualification: &RouteQualificationBinding,
-    executable: &RouteExecutableIdentity,
-    _now: i64,
-) -> Result<bool> {
+fn task_start_authority_on(tx: &Transaction<'_>, intent: &TaskRuntimeIntent) -> Result<bool> {
     let scope = &intent.scope;
     if intent.intent_kind != TaskIntentKind::Start
         || intent.dispatch_state != TaskDispatchState::Planned
-        || qualification.target.executable.as_ref() != Some(executable)
         || !matches!(intent.attempt.status, AttemptStatus::Starting)
         || intent
             .workspace
@@ -503,12 +455,6 @@ fn task_start_authority_on(
             .is_none_or(|workspace| !workspace.ready)
     {
         return Ok(false);
-    }
-    if !intent.accepts_start_qualification(qualification) {
-        return Err(Error::new(
-            ErrorCode::ProfileError,
-            "Task route qualification does not match the retained Attempt",
-        ));
     }
     if let Some(preparation) = intent
         .workspace
@@ -559,11 +505,10 @@ fn task_start_authority_on(
             "Executor Gate basis changed before start",
         ));
     }
-    let exact = route_qualification_is_exact(tx, intent, qualification, executable)?;
-    if !exact {
+    if !task_start_route_current(tx, intent)? {
         return Err(Error::new(
             ErrorCode::ProfileError,
-            "Task route qualification or account admission changed before dispatch",
+            "Task route or account admission changed before dispatch",
         ));
     }
     Ok(true)
@@ -818,7 +763,7 @@ pub(super) fn clear_refused_process_tx(
     if changed != 1 {
         return Err(Error::new(
             ErrorCode::ProcessCustodyUnproven,
-            "Task custody changed before native authentication refusal settled",
+            "Task custody changed before native start refusal settled",
         ));
     }
     Ok(())
@@ -883,11 +828,10 @@ pub(super) fn clear_recovered_turn_tx(
     Ok(())
 }
 
-pub(super) fn rebind_parked_attempt_tx(
+pub(super) fn renew_parked_attempt_tx(
     tx: &Transaction<'_>,
     task: &str,
     attempt: &TaskAttempt,
-    qualification: &RouteQualificationBinding,
     ttl: i64,
     now: i64,
 ) -> Result<()> {
@@ -895,11 +839,6 @@ pub(super) fn rebind_parked_attempt_tx(
         "UPDATE task_attempts SET deadline_ms=?3 WHERE task_id=?1 AND attempt_id=?2",
         params![task, attempt.id, now.saturating_add(ttl)],
     ));
-    db!(tx.execute(
-            "UPDATE task_attempt_custody SET qualification_binding_json=?3,qualified_executable_json=NULL
-             WHERE task_id=?1 AND attempt_id=?2",
-            params![task, attempt.id, encode_json(qualification)?],
-        ));
     Ok(())
 }
 

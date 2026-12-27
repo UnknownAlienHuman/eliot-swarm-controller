@@ -55,7 +55,8 @@ impl Store {
         let routes = selected_routes_for_task_on(conn, task, &summary.project_id)?;
         let Some((_, route)) = routes.first() else {
             wait.next_step = "Swarm is waiting for an eligible replacement route.".to_owned();
-            wait.owner_action = Some("Use swarm routes edit to configure an eligible executor route, then qualify it with swarm routes qualify.".to_owned());
+            wait.owner_action =
+                Some("Use swarm routes edit to configure an eligible executor route.".to_owned());
             return Ok(());
         };
         if task_route_on_hold(conn, route)? {
@@ -63,12 +64,6 @@ impl Store {
                 "Replacement route {} has a provider hold. Swarm will recheck it when the hold clears.",
                 route.id
             );
-        } else if !replacement_route_qualified_on(conn, route)? {
-            wait.next_step = format!(
-                "Replacement route {} needs a current Task qualification.",
-                route.id
-            );
-            wait.owner_action = Some(format!("Run swarm routes qualify {}.", route.id));
         } else {
             wait.next_step = format!(
                 "Swarm will reconcile the replacement on route {}. Read swarm task gate --task-id {task} once the gate opens.",
@@ -77,16 +72,6 @@ impl Store {
         }
         Ok(())
     }
-}
-
-fn replacement_route_qualified_on(conn: &Connection, route: &RouteDefinition) -> Result<bool> {
-    let Some(qualification) = definitions::latest_qualification(conn, &route.id)? else {
-        return Ok(false);
-    };
-    Ok(
-        definitions::check_task_route_qualification(conn, &qualification.binding)?
-            == RouteQualificationStatus::Qualified,
-    )
 }
 
 pub(super) fn replacement_context_on(
@@ -438,8 +423,7 @@ pub(super) fn decide_replacement_gate_tx(
     if !replacement_has_decision_wait(task, replacement)
         || workflow.gate.replace_executor != "owner"
         || !replacement_current_on(tx, task, workflow_rev, replacement)?
-        || (request.reject.is_none()
-            && !replacement_route_can_approve_on(tx, route_binding, &gate.qualification)?)
+        || (request.reject.is_none() && !replacement_route_can_approve_on(tx, route_binding)?)
     {
         return Err(Error::new(
             ErrorCode::StaleSubject,
@@ -492,9 +476,8 @@ pub(super) fn replacement_has_decision_wait(
 pub(super) fn replacement_route_can_approve_on(
     conn: &Connection,
     route: &AcceptedRouteBinding,
-    qualification: &RouteQualificationBinding,
 ) -> Result<bool> {
-    Ok(qualified_binding_matches(conn, route, qualification)?
+    Ok(definitions::route_current(conn, route)?
         && provider_holds::task_route_hold_on(conn, route, None)?.is_none())
 }
 
@@ -692,10 +675,8 @@ impl Store {
                     workflow_rev,
                     gate.replacement.as_ref().ok_or_else(missing_route)?,
                 )?
-                && input
-                    .qualification_binding
-                    .as_ref()
-                    .is_none_or(|qual| qual == &gate.qualification)
+                && input.route_binding.as_ref().is_none_or(|binding|
+                    matches!(&gate.view.subject, TaskGateSubject::ReplaceExecutor { route_binding, .. } if binding == route_binding))
             {
                 if task.held_reason.as_deref() == Some(REPLACE_WAIT) {
                     super::super::tasks::sync_task_wait_tx(
@@ -721,9 +702,7 @@ impl Store {
                     persist_replacement_authority_tx(tx, &task.task_id, Some(&replacement))?;
                 }
             }
-            let (Some(route), Some(qualification)) =
-                (&input.route_binding, &input.qualification_binding)
-            else {
+            let Some(route) = &input.route_binding else {
                 if !proposal.reason.uses_fallback() {
                     super::super::tasks::sync_task_wait_tx(
                         tx,
@@ -746,7 +725,7 @@ impl Store {
                 }
                 return Ok(events);
             };
-            if !replacement_route_can_approve_on(tx, route, qualification)? {
+            if !replacement_route_can_approve_on(tx, route)? {
                 if !proposal.reason.uses_fallback() {
                     super::super::tasks::sync_task_wait_tx(
                         tx,
@@ -798,7 +777,6 @@ impl Store {
                     &ExecutorGate {
                         view: view.clone(),
                         basis,
-                        qualification: qualification.clone(),
                         decision_id: None,
                         replacement: Some(replacement),
                         replacement_gate_id: None,

@@ -783,7 +783,7 @@ fn checked_route(
         }
     }
     let digest_for = |snapshot: &Value| {
-        eliot_core::api::qualification_metadata_digest(&json!({
+        eliot_core::api::profile_metadata_digest(&json!({
             "profile":request.args["profile"],"snapshot":snapshot,"workspace":workspace,
         }))
     };

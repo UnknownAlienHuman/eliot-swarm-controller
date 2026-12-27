@@ -104,14 +104,13 @@ impl Router {
                 "harness does not match the selected profile",
             ));
         }
-        let candidate = self
-            .resolve_launch_executable(
-                &request.profile,
-                harness,
-                profile.get("cmd").and_then(Value::as_str),
-                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
-            )
-            .await?;
+        let candidate = crate::adhoc::resolve_profile_command_until(
+            &request.profile,
+            harness,
+            profile.get("cmd").and_then(Value::as_str),
+            std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+        )
+        .await?;
         crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;
         crate::config::capture_native_store_inputs(
             &mut profile,
@@ -164,7 +163,7 @@ impl Router {
                     "The selected session is absent from the reread page. Refresh the inventory.",
                 )
             })?;
-        let (project, route, qualified) = {
+        let (project, route) = {
             let store = self.inner.store.readers().snapshot()?;
             let project = store
                 .get_project_registration("owner", &selection.project_id)?
@@ -175,32 +174,17 @@ impl Router {
                     )
                 })?;
             let route = store.selected_route(&selection.route_id)?;
-            let qualified = if let Some(qualification) = store.route_qualification(&route.id)? {
-                store.check_route_qualification(&qualification.binding)?
-                    == eliot_core::api::RouteQualificationStatus::Qualified
-            } else {
-                false
-            };
-            (project, route, qualified)
+            (project, route)
         };
         if route.harness != page.harness
             || !route.has_task_model()
-            || route.qualification_profile() != profile
-            || eliot_core::api::HarnessCapabilities::of(&route.harness)
-                .task_route_minimum
-                .is_none()
+            || route.process_profile_id() != profile
             || (!project.profiles.is_empty()
                 && !project.profiles.iter().any(|name| name == profile))
         {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
                 "The selected Task route does not match the discovery profile and Project policy",
-            ));
-        }
-        if !qualified {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "The selected Task route needs a current Owner qualification",
             ));
         }
         let workspace = subject.workspace.as_deref().ok_or_else(|| {

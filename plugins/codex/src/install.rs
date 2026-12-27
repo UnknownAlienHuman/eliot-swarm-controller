@@ -13,17 +13,12 @@ pub fn discovery() -> InstallDiscovery {
         model_hold_revision: None,
         exe_stems: &["codex"],
         strategy: InstallStrategy::ByName,
-        cli_identity: None,
-        version_identity: None,
         allow_script_wrapper: true,
         ide_hint_subpath: None,
-        timeout_label: None,
         candidates: candidate_paths,
         searched: searched_locations,
         not_found: not_found_error,
         ide_missing: None,
-        ide_unsupported: None,
-        timeout_newer: None,
     }
 }
 

@@ -317,8 +317,6 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 **routes**
 - `swarm routes get` — read the accepted definition and revision.
 - `swarm routes edit --expected-rev <REVISION> <FILE>` — replace the definition from a bounded TOML file.
-- `swarm routes qualification` — read qualification and refusal reasons for accepted routes.
-- `swarm routes qualify <ROUTE_ID>` — check an accepted route's launch prerequisites.
 
 **workflow**
 - `swarm workflow get` — read the accepted definition and revision.

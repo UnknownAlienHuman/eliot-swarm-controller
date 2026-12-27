@@ -57,7 +57,7 @@ An explicitly selected hardened route requires evidence for its configured OS, n
 - Windows и Unix проверяют права каталога базы, журналов и временных рабочих каталогов. Родительская DACL/права каталога остаются защитой от других ОС-учёток, но не от процессов того же пользователя.
 - SecretScan uses Betterleaks v2 for local Git detection and disables provider validation and analysis. Detection covers the selected rules and Git range. Remote push protection and GitHub rulesets require separate configuration and verified readback. [Betterleaks v2.0.0-rc.16 scanning guide](https://github.com/betterleaks/betterleaks/blob/v2.0.0-rc.16/docs/scanning.md)
 - Для сети check runner: локальный режим допускает обычный исходящий доступ владельца; hardened режим может включить ОС-сетевое правило и отказывает, если правило недоступно. Не заявлять полную Windows/macOS сетевую изоляцию до теста.
-- Native Windows has no Claude Code shell sandbox. The explicit Claude shell environment denial qualifies on Linux only, with the exact executable, effective settings and namespace prerequisites checked. Credential files, TLS masking and other execution surfaces need their own qualification. [Claude adapter](plugins/claude-code.md), [vendor sandbox scope](https://code.claude.com/docs/en/sandboxing#what-runs-outside-the-sandbox).
+- Swarm does not enforce shell credential isolation. An explicit request is rejected when saving the profile, never downgraded to ordinary local mode. [Profile requirements](config.md).
 
 ## Отказы и диагностика
 
