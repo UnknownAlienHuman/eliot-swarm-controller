@@ -142,10 +142,38 @@ pub(crate) fn task_owner_wait_on(
         return Ok(wait);
     }
     if reason == "analysis"
-        && analyst_report_repair_on(conn, task)?.is_some()
+        && let Some(stop) = analyst_report_repair_on(conn, task)?
     {
-        let rev: i64 = db!(conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row.get(0)));
-        wait.next_step = "Two Analysts stopped without a verdict for this packet. Fix the cause, then confirm the repair before analysis resumes.".into();
+        // A missing-report Stop is keyed by its terminal source sequence.
+        // Never substitute another turn if that evidence has been pruned.
+        let seq = stop
+            .strip_prefix(MISSING_REPORT_STOP)
+            .and_then(|s| s.parse::<i64>().ok());
+        let (rev, raw): (i64, Option<String>) = db!(conn.query_row(
+            "SELECT t.rev,json_extract(e.data,'$.provider_restriction') FROM tasks t
+             LEFT JOIN task_runtime_intents i ON i.op_id=?2 AND i.task_id=t.id AND i.rev=t.rev AND i.gen=t.gen
+             LEFT JOIN events e ON e.seq=?3 AND e.task_id=t.id AND e.task_rev=t.rev AND e.task_gen=t.gen
+               AND e.attempt_id=i.attempt_id AND e.current=1 AND e.source='runtime' AND e.native_id IS NOT NULL
+               AND e.kind='turn.completed' AND json_extract(e.data,'$.outcome')='failure'
+               AND json_extract(e.data,'$.origin')='provider' AND json_type(e.data,'$.provider_restriction')='object'
+             WHERE t.id=?1",
+            params![task, stop, seq],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ));
+        wait.next_step = "Two Analysts stopped without a verdict for this packet.".into();
+        if let Some(raw) = raw
+            && let Ok(cause) = serde_json::from_str::<core::ProviderRestriction>(&raw)
+            && cause.validate().is_ok()
+        {
+            wait.next_step.push_str(" Last Analyst turn: provider ");
+            wait.next_step.push_str(cause.kind.as_str());
+            if let Some(status) = cause.http_status {
+                wait.next_step.push_str(&format!(" (HTTP {status})"));
+            }
+            wait.next_step.push('.');
+        }
+        wait.next_step
+            .push_str(" Fix the cause, then confirm the repair before analysis resumes.");
         wait.owner_action = Some(infra_fixed_owner_action(task, rev));
         wait.next_at_ms = None;
         return Ok(wait);
