@@ -320,7 +320,7 @@ impl Router {
         {
             return Err(Error::new(ErrorCode::InsufficientDiskSpace, detail));
         }
-        self.lock_after_task_controls(false)
+        self.lock_after_task_controls()
             .await?
             .0
             .begin_integration_preparation(&step.id, now_ms())?;
@@ -340,7 +340,7 @@ impl Router {
         if members.is_empty() && step.candidate.base == base {
             let next = Ulid::generate().to_string();
             let (events, successor) = self
-                .lock_after_task_controls(false)
+                .lock_after_task_controls()
                 .await?
                 .0
                 .record_integration_current_base(&step.id, &next, &base, now_ms())?;
@@ -393,7 +393,7 @@ impl Router {
             return Ok(PublicationProgress::Idle);
         };
         {
-            let (mut store, _admission) = self.lock_after_task_controls(false).await?;
+            let (mut store, _admission) = self.lock_after_task_controls().await?;
             if publication_stopping(&shutdown) {
                 return Ok(PublicationProgress::Idle);
             }
@@ -540,7 +540,7 @@ impl Router {
                     }
                     None => {
                         let (events, successor) = self
-                            .lock_after_task_controls(false)
+                            .lock_after_task_controls()
                             .await?
                             .0
                             .finish_integration_rebuild(&step.id, &scan, now_ms())?;

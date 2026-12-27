@@ -396,7 +396,7 @@ impl Router {
                 self.record_ready_owner_submission(method, mutation_id, process)
                     .await
             } else {
-                self.record_owner_submission(operation, mutation_id, process)
+                self.record_owner_submission(operation, &params, mutation_id, process)
                     .await
             };
             if let Err(error) = result {
@@ -473,14 +473,19 @@ impl Router {
     async fn record_owner_submission(
         &self,
         operation: &Method,
+        params: &Value,
         mutation_id: Option<&str>,
         process: &OwnerProcess,
     ) -> Result<()> {
         let mut store = match operation.handler {
-            MethodHandler::TaskStop | MethodHandler::TaskCancel => {
-                self.inner.store.owner_control_admission().await
+            MethodHandler::TaskStop
+            | MethodHandler::TaskCancel
+            | MethodHandler::TaskGateDecide
+            | MethodHandler::OwnerDecide
+            | MethodHandler::OwnerDecideBulk => self.inner.store.control_admission().await,
+            MethodHandler::CommandSubmit if params["verb"] == "stop" => {
+                self.inner.store.control_admission().await
             }
-            MethodHandler::TaskGateDecide => self.inner.store.owner_admission().await?,
             _ => self.inner.store.admission().await,
         };
         self.commit_owner_submission_locked(&mut store, operation.name, mutation_id, process)

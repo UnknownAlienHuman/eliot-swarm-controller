@@ -129,7 +129,7 @@ impl Router {
         };
         let environment_digest = environment.digest();
         {
-            let (mut store, _admission) = self.lock_after_task_controls(false).await?;
+            let (mut store, _admission) = self.lock_after_task_controls().await?;
             match phase {
                 CheckPhase::Initial(task) => {
                     if !store.begin_task_check(

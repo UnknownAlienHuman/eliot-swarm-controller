@@ -425,7 +425,17 @@ impl Router {
         let _settings = self.inner.store.settings.read().await;
         let queue = &self.inner.command_submits;
         let queued_at = std::time::Instant::now();
-        if let Some((mut store, flush)) = queue.try_immediate(&self.inner.store) {
+        // A ready Owner Stop competes for the writer directly, not for
+        // leadership of an ordinary submission batch.
+        if let Some((mut store, flush)) =
+            if matches!(principal, Principal::Owner) && submission.request().verb == "stop" {
+                Some((self.inner.store.control_admission().await, None))
+            } else {
+                queue
+                    .try_immediate(&self.inner.store)
+                    .map(|(store, flush)| (store, Some(flush)))
+            }
+        {
             let principal = principal_name(principal);
             let admission =
                 self.admit_submission(&mut store, &principal, submission, workspace, context)?;

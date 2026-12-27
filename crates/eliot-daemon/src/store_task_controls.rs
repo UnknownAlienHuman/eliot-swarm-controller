@@ -87,7 +87,7 @@ impl StoreLock {
         let id =
             matches!(&context.caller, AdmissionCaller::Local(_)).then_some(request.id.as_str());
         let (change, boundary) = {
-            let (mut store, admission) = self.lock_task_control_admission(&context.caller).await;
+            let (mut store, admission) = self.lock_task_control_admission().await;
             // Admit the pause behind earlier pending records. The dispatcher
             // must see the committed fact even if the journal append fails.
             let change = measure_admission(|| store.stop_task(&context.caller, &request, &policy))?;
@@ -169,13 +169,12 @@ impl StoreLock {
         let admission = self.task_control_journal.admission.lock().await;
         let (change, boundary) = loop {
             let pending = {
-                let mut store = self.admission().await;
+                let mut store = self.control_admission().await;
                 if self.task_control_journal.failed.load(Ordering::Relaxed)
                     && let Some(through) = store.pending_task_control(None)?
                 {
                     through
                 } else {
-                    crate::rpc_latency::command_submissions::check_binding(&store)?;
                     let change = measure_admission(|| operation(&mut store))?;
                     break (change, store.into_task_control_boundary(id));
                 }
@@ -198,23 +197,17 @@ impl StoreLock {
 
     pub(crate) async fn lock_task_control_admission(
         &self,
-        caller: &AdmissionCaller,
     ) -> (StoreAdmission<'_>, MutexGuard<'_, ()>) {
         // A predecessor may still need the writer for its journal ACK.
         // Take our place at the journal before competing for the writer.
         let admission = self.task_control_journal.admission.lock().await;
-        let store = match caller {
-            AdmissionCaller::Local(name) if name == "owner" => self.owner_control_admission().await,
-            _ => self.admission().await,
-        };
-        (store, admission)
+        (self.control_admission().await, admission)
     }
 
     pub(crate) async fn lock_after_task_controls<'a>(
         self: &'a Arc<Self>,
         root: &Path,
         secrets: &Arc<Mutex<HashSet<String>>>,
-        owner_gate: bool,
     ) -> Result<(StoreAdmission<'a>, MutexGuard<'a, ()>)> {
         // Reserve the next control admission while draining its predecessors.
         // Without this fence a stream of Stops can keep a Resume waiting for
@@ -222,11 +215,7 @@ impl StoreLock {
         let admission = self.task_control_journal.admission.lock().await;
         loop {
             let through = {
-                let store = if owner_gate {
-                    self.owner_admission().await?
-                } else {
-                    self.admission().await
-                };
+                let store = self.control_admission().await;
                 let Some(through) = store.pending_task_control(None)? else {
                     return Ok((store, admission));
                 };
@@ -251,7 +240,7 @@ impl StoreLock {
         };
         let append = self.task_control_journal.append.clone().lock_owned().await;
         let (watermark, successor, pending) = {
-            let store = self.control_ack().await;
+            let store = self.control_record().await;
             let pending = store.next_task_control(0).and_then(|pending| {
                 pending
                     .filter(|(seq, _, _)| *seq <= through)
@@ -276,7 +265,7 @@ impl StoreLock {
         let mut witness = start_witness(root, append, watermark, pending, successor);
         loop {
             let witnessed = wait_for_witness(witness).await;
-            let store = self.control_ack().await;
+            let store = self.control_record().await;
             let ControlWitness {
                 append,
                 seq,
@@ -328,7 +317,7 @@ impl StoreLock {
         secrets: &Mutex<HashSet<String>>,
     ) {
         let witnessed = wait_for_witness(job).await;
-        let store = self.control_ack().await;
+        let store = self.control_record().await;
         match witnessed {
             Ok(ControlWitness {
                 append: _append,

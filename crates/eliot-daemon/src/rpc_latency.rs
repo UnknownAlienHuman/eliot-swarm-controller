@@ -17,7 +17,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Notify, Semaphore, TryLockError, watch};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Notify, TryLockError, watch};
 
 const WINDOW: Duration = Duration::from_secs(RPC_LATENCY_WINDOW_SECONDS);
 
@@ -1045,7 +1045,20 @@ mod writer {
         }
 
         macro_rules! writes {
-        ($($(#[$attr:meta])* $name:ident( $($arg:ident: $ty:ty),* $(; $($rest:ident: $other:ty),*)? ) -> $result:ty;)*) => {
+        (@control $s:ident, $name:ident($($arg:expr,)*)) => {{
+            let admission = $s.control_record();
+            async move {
+                admission.await.change(|store| store.$name($($arg,)*))
+            }
+        }};
+        (@ordinary $s:ident, $name:ident($($arg:expr,)*)) => {{
+            let acquire = $s.acquire(stringify!($name));
+            async move {
+                let mut guard = acquire.await;
+                guard.writer().$name($($arg,)*)
+            }
+        }};
+        ($lane:ident; $($(#[$attr:meta])* $name:ident( $($arg:ident: $ty:ty),* $(; $($rest:ident: $other:ty),*)? ) -> $result:ty;)*) => {
             impl StoreLock {
                 $(
                     $(#[$attr])*
@@ -1053,17 +1066,20 @@ mod writer {
                     pub(crate) fn $name(&self, $($arg: $ty,)* $($($rest: $other,)*)?)
                         -> impl Future<Output = eliot_core::Result<$result>>
                     {
-                        let acquire = self.acquire(stringify!($name));
-                        async move {
-                            let mut guard = acquire.await;
-                            guard.writer().$name($($arg,)* $(crate::common::now_ms(), $($rest,)*)?)
-                        }
+                        writes!(@$lane self, $name($($arg,)* $(crate::common::now_ms(), $($rest,)*)?))
                     }
                 )*
             }
         };
     }
-        writes! {
+        writes! { control;
+            // Only Store can resolve an Inbox choice (including a recommendation) to a Stop.
+            admit_owner_decision(request: &OwnerDecideRequest, action_id: String; confirmed: &StuckStates) -> OwnerDecisionAdmission;
+            bind_owner_decision_batch(id: &str, payload: &Value, decisions: &[OwnerDecideRequest];) -> Vec<OwnerDecideRequest>;
+            // The Windows launch callback still holds journal admission.
+            record_local_secret_scan_process(launch: &ScanLaunch, key: &SecretScanKey, process: &ProcessIdentity) -> ();
+        }
+        writes! { ordinary;
             begin_command_retention(days: i64, now: i64) -> eliot_store::CommandRetention;
             settle_integration_check(id: &str, run: &TaskCheckRun, outcome: TaskCheckOutcome;) -> (Vec<Event>, bool);
             hold_unsent_publication(id: &str, reason: &str, error: &Error;) -> Vec<Event>;
@@ -1117,11 +1133,9 @@ mod writer {
             integration_cleanup(id: &str;) -> Option<(IntegrationCustody, ScratchArtifact)>;
             retain_integration_cleanup(id: &str, cause: &Error;) -> ();
             complete_integration_cleanup(row: &ScratchArtifact;) -> ();
-            record_local_secret_scan_process(launch: &ScanLaunch, key: &SecretScanKey, process: &ProcessIdentity) -> ();
             record_task_workspace_process(scope: &CommandScope, process: &ProcessIdentity;) -> ();
             acknowledge_interrupt(id: &str, reported_command: Option<&str>, reported_turn: Option<&str>, still_queued: Option<&Value>;) -> Vec<Event>;
             acknowledge_task_export_notice(notice: &TaskExportNotice) -> ();
-            admit_owner_decision(request: &OwnerDecideRequest, action_id: String; confirmed: &StuckStates) -> OwnerDecisionAdmission;
             admit_task_aggregate_reviewer(candidate: &eliot_store::TaskAggregateReview, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str;) -> Vec<Event>;
             admit_task_analyst(subject: &eliot_core::AnalysisSubject, scan: &SecretScanKey, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str;) -> Change<bool>;
             admit_task_reviewer(scope: &CommandScope, subject: &TaskVerdictSubject, choices: &[TaskAnalysisRoute];) -> Vec<Event>;
@@ -1145,7 +1159,6 @@ mod writer {
             bind_git_sender(op: &str, armed: bool, process: Option<&ProcessIdentity>) -> ();
             begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>;) -> WorkspaceGitReservation;
             begin_workspace_setup(command: &str, target_generation: i64, index: usize;) -> Change<WorkspacePreparation>;
-            bind_owner_decision_batch(id: &str, payload: &Value, decisions: &[OwnerDecideRequest];) -> Vec<OwnerDecideRequest>;
             bind_startup_recovery(resume: bool) -> ();
             #[cfg(windows)]
             startup_recovery_through() -> Option<i64>;
@@ -1321,7 +1334,6 @@ mod writer {
         last_write_faulted: AtomicBool,
         released: Notify,
         active: Mutex<Option<(Instant, WriterSite)>>,
-        owner_gate_waiters: Semaphore,
         holds: Mutex<BTreeMap<WriterSite, WriterHolds>>,
         log_holds: bool,
         pub(super) user_events: user_events::UserEventQueue,
@@ -1372,7 +1384,7 @@ mod writer {
     enum WriterWait {
         Immediate,
         Ordinary,
-        OwnerControl,
+        Control,
     }
 
     impl StoreAdmission<'_> {
@@ -1419,29 +1431,17 @@ mod writer {
                     raw
                 }
                 Err(_) => {
-                    // Only a ready Owner control queues on the FIFO mutex. Its
-                    // handoff excludes every ordinary try_lock, including from
-                    // statements prepared before the control arrived.
                     let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
-                    let immediate = matches!(self.wait, WriterWait::Immediate);
-                    match (immediate, tokio::runtime::Handle::try_current()) {
-                        (false, Ok(handle))
-                            if handle.runtime_flavor()
-                                == tokio::runtime::RuntimeFlavor::MultiThread =>
-                        {
-                            tokio::task::block_in_place(|| match self.wait {
-                                WriterWait::OwnerControl => store.writer.blocking_lock(),
-                                _ => handle.block_on(store.available()),
-                            })
-                        }
-                        (false, Err(_)) => store.writer.blocking_lock(),
-                        _ => {
-                            return Err(eliot_core::Error::new(
-                                eliot_core::ErrorCode::Busy,
-                                "Store writer is busy; retry with the original operation ID",
-                            ));
-                        }
+                    match self.wait {
+                        WriterWait::Immediate => None,
+                        _ => store.queue_writer(),
                     }
+                    .ok_or_else(|| {
+                        eliot_core::Error::new(
+                            eliot_core::ErrorCode::Busy,
+                            "Store writer is busy; retry with the original operation ID",
+                        )
+                    })?
                 }
             };
             Ok(store.guard(raw, self.site, operation))
@@ -1455,7 +1455,7 @@ mod writer {
             self.snapshot.take();
             let mut lease = self.statement_for(std::any::type_name_of_val(&apply))?;
             // An Inbox choice must still be current after the writer wait.
-            if matches!(self.wait, WriterWait::OwnerControl) {
+            if matches!(self.wait, WriterWait::Control) {
                 command_submissions::check_binding(lease.current())?;
             }
             // The policy is fixed before admission and cleared on release.
@@ -1599,7 +1599,6 @@ mod writer {
                 mode_fence: tokio::sync::RwLock::new(()),
                 released: Notify::new(),
                 active: Mutex::default(),
-                owner_gate_waiters: Semaphore::new(8),
                 holds: Mutex::default(),
                 log_holds: std::env::var_os("SWARM_STORE_HOLD_TIMING").is_some_and(|v| v == "1"),
                 user_events: user_events::UserEventQueue::default(),
@@ -1698,7 +1697,7 @@ mod writer {
             let site = Location::caller();
             async move {
                 let remote = self.prepare_remote().await;
-                let mut admission = self.prepare_admission(site, None, true).await;
+                let mut admission = self.prepare_admission(site, true).await;
                 admission.remote = remote;
                 admission.managers = managers.map(Arc::new);
                 admission
@@ -1706,52 +1705,48 @@ mod writer {
         }
 
         #[track_caller]
-        pub(crate) fn owner_admission(
-            &self,
-        ) -> impl Future<Output = eliot_core::Result<StoreAdmission<'_>>> {
-            let site = Location::caller();
+        pub(crate) fn control_admission(&self) -> impl Future<Output = StoreAdmission<'_>> {
+            let record = self.control_record();
             async move {
                 let remote = self.prepare_remote().await;
-                let mut admission = self
-                    .prepare_admission(site, Some(&self.owner_gate_waiters), true)
-                    .await;
+                let mut admission = record.await;
+                admission.wait = WriterWait::Control;
                 admission.remote = remote;
-                Ok(admission)
+                admission
             }
         }
 
+        // Binding an Inbox choice or acknowledging a committed control does
+        // not act on the caller's behalf. Skip the ordinary availability
+        // probe, but don't reauthorize the action for a journal ACK.
         #[track_caller]
-        pub(crate) fn owner_control_admission(&self) -> impl Future<Output = StoreAdmission<'_>> {
+        pub(crate) fn control_record(&self) -> impl Future<Output = StoreAdmission<'_>> {
             let site = Location::caller();
             async move {
                 let mode = self.mode_fence.read().await;
-                self.preparation(site, Some(mode), WriterWait::OwnerControl)
+                self.preparation(site, Some(mode), WriterWait::Ordinary)
             }
-        }
-
-        #[track_caller]
-        pub(crate) fn control_ack(&self) -> impl Future<Output = StoreAdmission<'_>> {
-            self.prepare_admission(Location::caller(), None, true)
         }
 
         #[track_caller]
         pub(crate) fn group_admission(&self) -> impl Future<Output = StoreAdmission<'_>> {
-            self.prepare_admission(Location::caller(), None, false)
+            self.prepare_admission(Location::caller(), false)
         }
 
         async fn prepare_admission(
             &self,
             site: &'static Location<'static>,
-            lane: Option<&Semaphore>,
             timed: bool,
         ) -> StoreAdmission<'_> {
             let mode = self.mode_fence.read().await;
             let _wait = timed.then(|| STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok());
-            let _place = match lane {
-                Some(lane) => Some(lane.acquire().await.expect("Store lane stays open")),
-                None => None,
-            };
-            self.wait_for_release().await;
+            // Ordinary preparation yields to ready controls. One release is
+            // enough: requiring a successful probe here could starve Runtime
+            // receipts indefinitely behind back-to-back FIFO handoffs.
+            let released = self.released.notified();
+            if self.probe().is_err() {
+                released.await;
+            }
             self.preparation(site, Some(mode), WriterWait::Ordinary)
         }
 
@@ -1802,15 +1797,30 @@ mod writer {
             let site = Location::caller();
             async move {
                 let mode = self.mode_fence.write().await;
-                self.wait_for_release().await;
+                drop(self.available().await);
+                self.released.notify_waiters();
                 (self.preparation(site, None, WriterWait::Ordinary), mode)
             }
         }
 
-        // A future inside a stream may not be polled again until its driver
-        // finishes a synchronous statement. Never hand it the mutex (or the
-        // only ordinary queue slot) on wake. Only synchronous callers queue
-        // on the mutex. Register before observing it so release cannot be lost.
+        // Queue only synchronous work. A suspended future in a stream may
+        // need its driver to finish another statement before polling again;
+        // handing it the mutex on wake would deadlock that driver.
+        fn queue_writer(&self) -> Option<MutexGuard<'_, Store>> {
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    Some(tokio::task::block_in_place(|| self.writer.blocking_lock()))
+                }
+                Err(_) => Some(self.writer.blocking_lock()),
+                _ => None,
+            }
+        }
+
+        // Wait asynchronously for the in-flight write, not for a gap in
+        // traffic. If another write won the handoff, join the same FIFO
+        // synchronously when polled, just like a prepared statement.
         async fn available(&self) -> MutexGuard<'_, Store> {
             loop {
                 let released = self.released.notified();
@@ -1818,6 +1828,9 @@ mod writer {
                     return guard;
                 }
                 released.await;
+                if let Some(guard) = self.queue_writer() {
+                    return guard;
+                }
             }
         }
 
@@ -1825,11 +1838,6 @@ mod writer {
             drop(self.writer.try_lock()?);
             self.released.notify_waiters();
             Ok(())
-        }
-
-        async fn wait_for_release(&self) {
-            drop(self.available().await);
-            self.released.notify_waiters();
         }
 
         #[track_caller]

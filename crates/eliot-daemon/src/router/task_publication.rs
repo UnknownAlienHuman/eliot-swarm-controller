@@ -116,7 +116,7 @@ impl PublicationExit {
         // The new worker reads its current phase and custody before acting.
         if !matches!(self, Self::CheckReady(_))
             && let Some(work) = router
-                .lock_after_task_controls(false)
+                .lock_after_task_controls()
                 .await?
                 .0
                 .activate_approved_merge_gate(repository)?
@@ -586,7 +586,7 @@ impl Router {
             .read_snapshot(move |store| store.approved_merge_repositories(Some(&task)))
             .await?
         {
-            self.lock_after_task_controls(false)
+            self.lock_after_task_controls()
                 .await?
                 .0
                 .activate_approved_merge_gate(&repository)?;
@@ -682,7 +682,7 @@ impl Router {
                     break;
                 }
                 // Drain pending journal ACKs before consuming a recovery hint.
-                let (mut store, admission) = match router.lock_after_task_controls(false).await {
+                let (mut store, admission) = match router.lock_after_task_controls().await {
                     Ok(guards) => guards,
                     Err(error) => {
                         router.publication_error(&repository, error);
@@ -1046,7 +1046,7 @@ impl Router {
         let transport = task_publication::freeze(registration, &candidate.base).await?;
         let id = Ulid::generate().to_string();
         let event = {
-            let (mut store, _admission) = self.lock_after_task_controls(false).await?;
+            let (mut store, _admission) = self.lock_after_task_controls().await?;
             if publication_stopping(shutdown) {
                 return Ok(None);
             }
@@ -1163,7 +1163,7 @@ impl Router {
         use IntegrationPhase::*;
         if !step.phase.effect_pending() {
             let events = self
-                .lock_after_task_controls(false)
+                .lock_after_task_controls()
                 .await?
                 .0
                 .cancel_unpublished_integration(&step.id, now_ms())?;
@@ -1220,7 +1220,7 @@ impl Router {
             }
             SquashPlanned | SquashSending => {
                 let started = self
-                    .lock_after_task_controls(false)
+                    .lock_after_task_controls()
                     .await?
                     .0
                     .begin_integration_preparation(&step.id, now_ms());
@@ -1251,7 +1251,7 @@ impl Router {
                     Ok(new_oid) => {
                         let next = Ulid::generate().to_string();
                         let (events, successor) = self
-                            .lock_after_task_controls(false)
+                            .lock_after_task_controls()
                             .await?
                             .0
                             .record_integration_squash(&step.id, &next, &new_oid, now_ms())?;

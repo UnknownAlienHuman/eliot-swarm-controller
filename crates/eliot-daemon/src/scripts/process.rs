@@ -535,7 +535,7 @@ impl ProcessLease {
                 let _admission = {
                     let (mut store, admission) = lease
                         .store
-                        .lock_after_task_controls(&lease.data_root, &lease.secrets, false)
+                        .lock_after_task_controls(&lease.data_root, &lease.secrets)
                         .await
                         .map_err(AgentSpawnError::NotSpawned)?;
                     lease

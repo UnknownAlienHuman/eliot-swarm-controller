@@ -205,7 +205,7 @@ impl Router {
         let caller = principal.task_caller();
         self.prepare_task_routing().await?;
         let (change, boundary) = {
-            let (mut store, admission) = self.lock_after_task_controls(true).await?;
+            let (mut store, admission) = self.lock_after_task_controls().await?;
             super::check_binding(&store)?;
             require_local_manager_task_on(&store, principal, &request.task_id)?;
             let change = crate::rpc_latency::measure_admission(|| {
@@ -277,7 +277,7 @@ impl Router {
             let (mut store, admission) = if local_manager {
                 (self.inner.store.admission().await, None)
             } else {
-                let (store, admission) = self.lock_after_task_controls(false).await?;
+                let (store, admission) = self.lock_after_task_controls().await?;
                 (store, Some(admission))
             };
             let scope_admission =
@@ -333,7 +333,7 @@ impl Router {
         let principal = principal_name(principal);
         let policy = self.secret_policy_snapshot();
         let receipt = {
-            let (store, _admission) = self.lock_after_task_controls(false).await?;
+            let (store, _admission) = self.lock_after_task_controls().await?;
             store.task_adoption_receipt(&principal, &request, &policy, now_ms())?
         };
         if let Some(receipt) = receipt {
@@ -349,7 +349,7 @@ impl Router {
         let (project, input) = match self.prepare_external_task_adoption(&request).await {
             Ok(prepared) => prepared,
             Err(error) => {
-                let (store, _admission) = self.lock_after_task_controls(false).await?;
+                let (store, _admission) = self.lock_after_task_controls().await?;
                 let receipt =
                     store.task_adoption_receipt(&principal, &request, &policy, now_ms())?;
                 return match receipt {
@@ -360,7 +360,7 @@ impl Router {
         };
         self.prepare_task_routing().await?;
         let (change, boundary) = {
-            let (mut store, admission) = self.lock_after_task_controls(false).await?;
+            let (mut store, admission) = self.lock_after_task_controls().await?;
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Err(Error::new(
                     ErrorCode::Unavailable,
@@ -411,7 +411,7 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         self.prepare_task_routing().await?;
         let (change, boundary) = {
-            let (mut store, admission) = self.lock_after_task_controls(false).await?;
+            let (mut store, admission) = self.lock_after_task_controls().await?;
             super::check_binding(&store)?;
             let scope_admission =
                 Self::bind_task_scope(&store, &request.definition, scope_admission);
@@ -448,7 +448,7 @@ impl Router {
             .as_str()
             .ok_or_else(|| Error::invalid_field("goal", "Task goal text"))?;
         let mut definition = {
-            let (store, _admission) = self.lock_after_task_controls(false).await?;
+            let (store, _admission) = self.lock_after_task_controls().await?;
             if let Some(receipt) = store.owner_task_action_receipt(id, action)? {
                 return Ok(receipt);
             }
@@ -866,8 +866,7 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let caller = principal.task_caller();
         let (change, boundary) = {
-            let (mut store, admission) =
-                self.inner.store.lock_task_control_admission(&caller).await;
+            let (mut store, admission) = self.inner.store.lock_task_control_admission().await;
             // Owner cancellation must still reach Store when an earlier journal
             // record is pending. Store sequences the new obligation after it.
             let change = crate::rpc_latency::measure_admission(|| {
@@ -996,7 +995,7 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let change = {
             let (change, boundary) = {
-                let (mut store, _admission) = self.lock_after_task_controls(false).await?;
+                let (mut store, _admission) = self.lock_after_task_controls().await?;
                 let change = match request {
                     TurnControl::Steer(request) => {
                         store.admit_task_steer(&caller, request, &policy, now_ms())
@@ -1129,7 +1128,7 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let (change, boundary) = {
-            let (mut store, admission) = self.lock_after_task_controls(false).await?;
+            let (mut store, admission) = self.lock_after_task_controls().await?;
             let change = store.mark_task_infra_fixed(
                 &principal_name(principal),
                 &request,
@@ -1187,7 +1186,7 @@ impl Router {
             ));
         }
         let (change, boundary) = {
-            let (mut store, admission) = self.lock_after_task_controls(false).await?;
+            let (mut store, admission) = self.lock_after_task_controls().await?;
             let change = crate::rpc_latency::measure_admission(|| {
                 store.submit_task_verdict(scope, credential_digest, &request, now_ms())
             })?;
@@ -1233,14 +1232,13 @@ impl Router {
 
     pub(super) async fn lock_after_task_controls(
         &self,
-        owner_gate: bool,
     ) -> Result<(
         crate::rpc_latency::StoreAdmission<'_>,
         tokio::sync::MutexGuard<'_, ()>,
     )> {
         self.inner
             .store
-            .lock_after_task_controls(&self.inner.data_root, &self.inner.secrets, owner_gate)
+            .lock_after_task_controls(&self.inner.data_root, &self.inner.secrets)
             .await
     }
 
@@ -1612,7 +1610,7 @@ impl Router {
         let events = {
             // A matching Stop can commit before its journal ACK. Drain the
             // existing control fence before recording the observed exit.
-            let (mut store, _admission) = self.lock_after_task_controls(false).await?;
+            let (mut store, _admission) = self.lock_after_task_controls().await?;
             store.settle_local_secret_scan_retry(
                 &retry,
                 Some(&prepared.key),
