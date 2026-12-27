@@ -1755,6 +1755,16 @@ mod writer {
             Ok(self.preparation(Location::caller(), Some(mode), true))
         }
 
+        /// Only the FIFO fast-path selection is nonblocking. The probe drops
+        /// the writer before preflight, so a competing write can still win.
+        /// Acquire for the actual statement as in grouped command admission.
+        #[track_caller]
+        pub(super) fn try_command_admission(&self) -> Result<StoreAdmission<'_>, TryLockError> {
+            let mut admission = self.try_admission()?;
+            admission.immediate = false;
+            Ok(admission)
+        }
+
         #[track_caller]
         pub(crate) fn mode_change(
             &self,

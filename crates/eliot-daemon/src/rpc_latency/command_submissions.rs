@@ -84,7 +84,7 @@ impl CommandSubmissionQueue {
         let flush = self.flush.try_lock().ok()?;
         let ready = self.ready.lock_recover();
         if ready.callers.is_empty() {
-            Some((store.try_admission().ok()?, flush))
+            Some((store.try_command_admission().ok()?, flush))
         } else {
             None
         }
