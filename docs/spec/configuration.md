@@ -1526,13 +1526,24 @@ Unselected sections keep their bytes and semantic values. A stale revision is
 `conflict`; invalid or secret-bearing drafts never replace the file. Unsupported
 later-layer fields fail validation.
 Every proxy is validated independently, including unused routes. Candidate projects
-resolve to canonical Git identities before both dry-run success and publication; a
-candidate that cannot be resolved, such as a missing folder, is refused as `invalid`,
-never as `unavailable`, because nothing was written.
-Resolved registrations carry their source revision, rechecked under the settings
-writer lock; publication and Store reconciliation hold that lock and the Store writer
-without asynchronous Git work between them. A delayed save cannot restore older
-project authority after a newer settings save.
+must resolve to canonical Git identities before preview or publication, with one
+exception: a **projects-only** save may retain a confirmed missing checkout.
+The complete validated project entry must match the previous revision, including
+policy, format, command guards and workspace mode. The path must return `NotFound`
+without a symlink or reparse point. The Store must still approve the same ID,
+checkout, profiles, actions and Git policy. Reuse that row's exact checkout, Git
+common directory and revision; never infer a grant from a missing path. A new,
+changed or unmatched missing project still fails as `invalid`. Dispatch still
+requires live verification.
+
+Online saves and offline repairs, including dry runs, recheck the source revision
+and retained approvals under the settings publication gate or offline daemon lock.
+Git resolution precedes publication; the gate covers reconciliation of the complete
+candidate set. A delayed save cannot restore older project authority.
+See [save preparation](../../crates/eliot-daemon/src/router/settings_repair.rs#L69)
+and [registration checks](../../crates/eliot-daemon/src/project_registration.rs#L83).
+With an unchanged missing project, preview adding a healthy project, then repeat
+with a changed command guard: only the first preview may succeed.
 Before publishing an Owner save that removes project registrations, the daemon
 checks each removed registration under the same Store lock used by Agent admission.
 The check covers the registration's own unsettled commands and every Agent that

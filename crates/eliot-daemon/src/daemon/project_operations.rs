@@ -209,14 +209,14 @@ async fn reconcile_project_configuration(
         return;
     }
     let mut unavailable = Vec::new();
-    let inputs = match resolve_registrations(configured, |id, error| {
+    let inputs = match resolve_registrations(configured, |project, error| {
         logging::record(
             policy,
             "daemon.project_registration_reconciliation_failed",
-            &[("project", &id)],
+            &[("project", &project.id)],
             Some(&error),
         );
-        unavailable.push(id);
+        unavailable.push(project.id);
         Ok(())
     })
     .await

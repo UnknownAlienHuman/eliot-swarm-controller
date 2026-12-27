@@ -315,12 +315,12 @@ impl Router {
         )
         .await?;
         let publication = self.inner.store.settings.write().await;
-        let (reply, events, rearmed_cleanup) = crate::config::settings::save(
+        let (reply, events, rearmed_cleanup) = super::settings_repair::save(
             &self.inner.data_root,
             &self.inner.store,
             &request,
             &policy,
-            projects.as_ref(),
+            projects,
         )
         .await?;
         self.publish_locked(&events);

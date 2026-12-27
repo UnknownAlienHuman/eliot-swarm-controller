@@ -15,11 +15,10 @@ use eliot_core::{
 use eliot_store::ProjectRegistrationInput;
 use std::{fs, io::ErrorKind, path::Path};
 
-/// Settings edits require every checkout to resolve. Background reconciliation
-/// can retain an unavailable registration without granting it new authority.
+/// The caller decides which failures can retain an existing registration.
 pub(crate) async fn resolve_registrations(
     configured: Vec<ProjectRegistrationConfig>,
-    mut unavailable: impl FnMut(String, Error) -> Result<()>,
+    mut unavailable: impl FnMut(ProjectRegistrationConfig, Error) -> Result<()>,
 ) -> Result<Vec<ProjectRegistrationInput>> {
     if configured.is_empty() {
         return Ok(Vec::new());
@@ -29,7 +28,7 @@ pub(crate) async fn resolve_registrations(
     for project in configured {
         match resolve_registration(&git, &project).await {
             Ok(input) => inputs.push(input),
-            Err(error) => unavailable(project.id, error)?,
+            Err(error) => unavailable(project, error)?,
         }
     }
     Ok(inputs)
@@ -83,16 +82,61 @@ fn reject_unsupported_project_overlay(checkout: &Path) -> Result<()> {
 /// as invalid because clients interpret unavailable as an unknown outcome.
 pub(crate) async fn project_registration_inputs(
     configured: Vec<ProjectRegistrationConfig>,
-) -> Result<Vec<ProjectRegistrationInput>> {
-    resolve_registrations(configured, |_, error| Err(error))
-        .await
-        .map_err(|mut error| {
-            if error.code == ErrorCode::Unavailable {
-                error.code = ErrorCode::Invalid;
-                *error.message = format!("project checkout cannot be used: {}", error.message);
-            }
-            error
-        })
+    projects_only: bool,
+) -> Result<(
+    Vec<ProjectRegistrationInput>,
+    Vec<ProjectRegistrationConfig>,
+)> {
+    let mut missing = Vec::new();
+    let inputs = resolve_registrations(configured, |project, error| {
+        if !projects_only
+            || error.code != ErrorCode::Unavailable
+            || !missing_checkout(&project.path)
+        {
+            return Err(error);
+        }
+        validate_project_git_endpoints(project.git.as_ref())?;
+        missing.push(project);
+        Ok(())
+    })
+    .await
+    .map_err(|mut error| {
+        if error.code == ErrorCode::Unavailable {
+            error.code = ErrorCode::Invalid;
+            *error.message = format!("project checkout cannot be used: {}", error.message);
+        }
+        error
+    })?;
+    Ok((inputs, missing))
+}
+
+fn missing_checkout(path: &str) -> bool {
+    reject_links(Path::new(path)).is_ok()
+        && fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+}
+
+/// Under the settings publication gate, reuse only the exact approved row.
+/// A missing checkout cannot supply a new Git common directory.
+pub(crate) fn retained_registration(
+    project: &ProjectRegistrationConfig,
+    store: &eliot_store::Store,
+) -> Result<ProjectRegistrationInput> {
+    if let Some(row) = store.get_project_registration("owner", &project.id)?
+        && eliot_core::workspace_path_key(&row.checkout)
+            == eliot_core::workspace_path_key(&project.path)
+        && row.profiles == project.profiles
+        && row.actions == project.actions
+        && row.git == project.git
+        && missing_checkout(&project.path)
+        && (row.checkout == project.path || missing_checkout(&row.checkout))
+    {
+        row.validate()?;
+        return Ok(project_registration_snapshot(&row));
+    }
+    Err(Error::new(
+        ErrorCode::Invalid,
+        "missing checkout requires an unchanged, approved project registration",
+    ))
 }
 
 pub(crate) fn project_registration_snapshot(
