@@ -2593,6 +2593,25 @@ fn project_holds(
                         crate::Error::new(ErrorCode::Corrupt, "invalid Task provider Hold Envelope")
                     })?;
                 wait.owner_action = retained.owner_action;
+                // A notice survives requalification. Describe its observation,
+                // not the current target set, and keep the Task trial date.
+                if retained.reason == "probe_target_unavailable"
+                    && matches!(
+                        kind,
+                        eliot_core::ProviderRestrictionKind::Outage
+                            | eliot_core::ProviderRestrictionKind::RateLimit
+                            | eliot_core::ProviderRestrictionKind::Quota
+                            | eliot_core::ProviderRestrictionKind::Breaker
+                    )
+                    && state == eliot_core::ProviderHoldState::Held
+                    && next_probe.is_some_and(|due_at| due_at <= now)
+                    && retry.is_none()
+                    && hold.probe_command.is_none()
+                    && !unknown
+                    && !task_probe
+                {
+                    wait.next_step = "An eligible Task can try this route. No standalone probe was qualified when Swarm sent the notice.".to_owned();
+                }
                 if kind == eliot_core::ProviderRestrictionKind::Auth
                     && state == eliot_core::ProviderHoldState::Held
                     && !unknown
