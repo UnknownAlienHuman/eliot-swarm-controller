@@ -372,6 +372,13 @@ fn read_inbox_snapshot<T>(path: &Path, read: impl FnOnce(&Connection) -> Result<
         .busy_timeout(Duration::from_secs(1))
         .map_err(sql_error!())?;
     crate::settings::prepare_routing_reader(&connection, path)?;
+    // Readers share the pooled-reader contract: durable custody only, no
+    // writer-local cache-workspace tokens. Register the same empty busy
+    // function Store::open_read_only installs, or the liveness projection
+    // fails with `no such function` when handoff resume refusal reaches
+    // require_workspace_unreserved (workspace/preparation.rs) through
+    // project_supervisor_waits.
+    let _cache_workspace = super::cleanup::cache_workspace_slot(&connection)?;
     let tx = connection.unchecked_transaction().map_err(sql_error!())?;
     read(&tx)
 }
