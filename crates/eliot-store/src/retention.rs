@@ -210,12 +210,15 @@ impl Store {
             rusqlite::named_params! { ":release_end": released_event_end(conn, floor)?, ":release_cutoff": cutoff },
             |row| row.get(0),
         ));
+        // Even a protected fresh row blocks the contiguous prefix. Later
+        // timestamps can be older; released IDs below the floor are separate.
         let end: Option<i64> = db!(conn.query_row(
             &format!(
-                "SELECT MAX(seq) FROM (SELECT seq FROM events WHERE seq>?1 AND {prunable}
-                ORDER BY seq LIMIT ?2)"
+                "SELECT CASE WHEN (SELECT ts FROM events WHERE seq>?1 ORDER BY seq LIMIT 1)<=?3
+                 THEN (SELECT MAX(seq) FROM (SELECT seq FROM events WHERE seq>?1 AND {prunable}
+                       ORDER BY seq LIMIT ?2)) END"
             ),
-            params![floor, event_limit],
+            params![floor, event_limit, cutoff],
             |row| row.get(0),
         ));
         // The writer rechecks only the frozen prefix bound and release IDs.
@@ -1621,7 +1624,7 @@ fn released_event_below_snapshot_floor_still_prepares_writer_work() {
         None, None, "agent.restart_resume_blocked", serde_json::json!({}), 10,
     ).unwrap();
     // Seed a released control event below the existing floor, as can happen
-    // after a prior command pin is dropped. There is no newer prefix.
+    // after a prior command pin is dropped.
     writer.connection.execute(
         "UPDATE events SET kind='command.interrupt_acknowledged',source='daemon' WHERE seq=?1",
         [event.seq],
@@ -1630,6 +1633,18 @@ fn released_event_below_snapshot_floor_still_prepares_writer_work() {
         "UPDATE rule_history_coverage SET pruned_through=?1 WHERE singleton=1",
         [event.seq],
     ).unwrap();
+    // At cutoff 4_000 the first fresh row blocks even the older one behind it.
+    for ts in [4_001, 4_000] {
+        writer
+            .commit_observe_event(
+                None,
+                None,
+                "agent.restart_resume_blocked",
+                serde_json::json!({}),
+                ts,
+            )
+            .unwrap();
+    }
     let readers = ProjectionReaders::new(path);
     let (floor, batches) = readers.read(|reader| reader.retention_batches(1, None, None, 5_000, 16)).unwrap();
     assert_eq!(floor, event.seq);
@@ -1641,6 +1656,14 @@ fn released_event_below_snapshot_floor_still_prepares_writer_work() {
     assert_eq!(applied.pruned_through, floor);
     let (_, batches) = readers.read(|reader| reader.retention_batches(1, None, None, 5_000, 16)).unwrap();
     assert!(batches.into_iter().all(|batch| !matches!(batch.0, RetentionOperation::Events { .. })));
+    let (_, batches) = readers
+        .read(|reader| reader.retention_batches(1, None, None, 5_001, 16))
+        .unwrap();
+    let prefix = batches
+        .into_iter()
+        .find(|batch| matches!(batch.0, RetentionOperation::Events { .. }))
+        .expect("the first row expires at the exact cutoff");
+    assert_eq!(prefix.apply(&mut writer).unwrap().events_deleted, 2);
     drop(readers);
     drop(writer);
     temp.close().unwrap();
