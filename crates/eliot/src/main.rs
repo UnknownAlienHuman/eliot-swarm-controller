@@ -17,6 +17,33 @@ use cli::args::{
 use cli::render;
 use cli::support::Failure;
 
+fn bind_task_caller(
+    method: &str,
+    params: &mut serde_json::Value,
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) {
+    let Some(field) = eliot_core::rpc::task_caller_field(method) else {
+        return;
+    };
+    // A shared MCP process cannot identify the calling thread by its environment.
+    // Never accept the private field from tool arguments, even without metadata.
+    let Some(params) = params.as_object_mut() else {
+        return;
+    };
+    params.remove(field);
+    for (harness, caps) in eliot_core::api::HarnessCapabilities::declarations() {
+        if let Some((key, variable)) = caps.task_caller_identity {
+            let caller = match meta {
+                Some(meta) => meta.get(key).and_then(|v| v.as_str()).map(str::to_owned),
+                None => env::var(variable).ok(),
+            };
+            if let Some(id) = caller {
+                params.entry(field).or_insert_with(|| serde_json::json!({}))[*harness] = id.into();
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(windows)]
     if env::args_os()

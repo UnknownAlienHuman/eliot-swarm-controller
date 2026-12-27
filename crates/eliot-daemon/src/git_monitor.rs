@@ -218,6 +218,7 @@ pub(crate) struct ScopeState {
     pub root: PathBuf,
     pub head: Option<String>,
     pub changed: BTreeSet<String>,
+    pub tracked_dirty: bool,
 }
 
 struct Status {
@@ -1198,7 +1199,9 @@ impl GitProbe {
             .status_snapshot(&root, SCOPE_STATUS_ARGS, &overrides, None)
             .await?;
         let mut changed = BTreeSet::new();
+        let mut tracked_dirty = false;
         for entry in status.dirty {
+            tracked_dirty |= entry.status != "??";
             changed.extend(entry.original_path);
             changed.insert(entry.path);
         }
@@ -1206,6 +1209,7 @@ impl GitProbe {
             root,
             head: status.head,
             changed,
+            tracked_dirty,
         })
     }
 

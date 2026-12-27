@@ -8,6 +8,8 @@
 
 **Вход/выход.** Общий контракт [README.md](README.md): describe, start, send, cancel, status и events.put. MSP принимает JSON-RPC-команды; event stream сообщает terminal turn outcomes. Runtime kind = local.
 
+**Task caller.** В этом пути Muse вызывает CLI или сам запускает stdio MCP. Не подтверждено, что вызов различает родителя и ребёнка. Имена переменных сессии и потока в бинарнике 1.5.5 не доказывают такую привязку; проверяется только Attempt.
+
 **Статус проверки.** Windows, 03–04.12.2026, Muse Code `1.4.25-R9361.1`, селектор `muse-spark-1.3-contributor`. Проверены обычный чат через native login, принятие исходного Runtime после принудительной остановки демона, interrupt, stop и resume сохранённой сессии. Отдельный прогон на `8ad250b96` подтвердил сверку потерянного ответа `turn/start`. На `1fffc6343` проверены Task Attempt, доставка, interrupt, stop и resume для профиля `danger-full-access` с `allowAll` на приватном Git-проекте.
 
 ## Схема и операции

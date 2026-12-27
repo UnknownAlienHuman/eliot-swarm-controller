@@ -12,6 +12,7 @@
 - Native identity: `(qwen-home:<QWEN_HOME or ~/.qwen>, exact ACP sessionId)`. Resume refuses a session from another native home.
 - Task launch adds `--chat-recording`, so the same native session can be resumed after stop or a daemon restart. An ordinary chat keeps the owner's recording setting.
 - MCP. Session setup offers the scoped `eliot-swarm` stdio entry. `mcp = "minimal"` adds `--allowed-mcp-server-names` for `eliot-swarm` and each allow-list name; `inherit` adds nothing.
+- Task caller. The ACP entry identifies the Attempt, not the native caller of each tool. No per-call subagent identity is verified; the ACP session ID is not evidence of who called.
 - Selectors. `model` values pass verbatim as Qwen Code advertises them (for example `qwen4-local(openai)`): a Qwen model is a provider, protocol and base URL, so no suffix is parsed. Effort is the `reasoning_effort` option; a value the selected model does not advertise is refused before any write. `mode` is one of `plan`, `default`, `auto-edit`, `auto`, `yolo`; `auto` is Qwen Code's own classifier, not `auto-edit`.
 - Model catalogue: `qwen/status/workspace/providers` in a bounded read-only process, without a session.
 - Owner rules are delivered as the first input. Steer, hooks, native delete and quota readback are not declared: the shared driver answers agent-to-client requests other than permission with `-32601`, which Qwen Code treats as unsupported.

@@ -44,6 +44,8 @@ back the report `A981_STAGE10_TASK_OK`. Stand teardown reaped the process family
 
 ### Native delegation и очистка
 
+OpenCode 2.5.1 передаёт ID вызывающей сессии в `tools/call.params._meta["ai.opencode/sessionID"]` и `OPENCODE_SESSION_ID` команды shell. Источник: установленный Windows `@opencode/cli`, 27.12.2026, проверены формирование MCP-запроса и установка окружения в поставляемом коде, не live-вызов. Сравниваем с ID основной сессии Attempt.
+
 P8g сохраняет native delegation для новых unfrozen запусков и исполняет поддержанный explicit deny. Внутренние дети принадлежат parent ExecutionScope; управляемые Swarm slots и Task для них не создаются. Родитель Task собирает результат до task.done, после чего действуют прежние frozen OID, park и checks.
 
 После проверки покоя ordinary Agent план читает полный native subtree через `native.session_presence`. В `native_cascade` видны IDs и существующие привязки artifacts. Зарегистрированного ребёнка нужно выбрать вместе с root. Для остальных новый artifact не создаётся. Store закрепляет набор в исходной квитанции `cleanup.apply` до первого DELETE. Прежняя версия адаптера отвергает неизвестные параметры. Новая версия отказывает в удалении без закреплённого набора.

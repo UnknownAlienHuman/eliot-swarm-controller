@@ -90,7 +90,31 @@ impl Router {
                 let method = method.to_owned();
                 let (scope, digest, payload) = self
                     .read_snapshot(move |store| {
+                        let mut payload = payload;
+                        let caller_field = eliot_core::rpc::task_caller_field(&method);
+                        let caller =
+                            caller_field.and_then(|key| payload.as_object_mut()?.remove(key));
                         let scope = router.attempt_auth_scope(store, &method, &digest, &payload)?;
+                        if caller_field.is_some() {
+                            let intent = store.task_runtime_intent(&scope)?.ok_or_else(|| {
+                                Error::new(ErrorCode::StaleGeneration, "Task Attempt is unavailable")
+                            })?;
+                            let harness = &intent.attempt.route_binding.harness;
+                            let id = caller
+                                .as_ref()
+                                .and_then(|v| v.get(harness))
+                                .and_then(Value::as_str);
+                            if eliot_core::api::HarnessCapabilities::of(harness)
+                                .task_caller_identity
+                                .is_some()
+                                && (id.is_none() || id != intent.native_ref.as_deref())
+                            {
+                                return Err(Error::new(
+                                    ErrorCode::NotAllowed,
+                                    "Only the main session can submit this result. Report to your parent.",
+                                ));
+                            }
+                        }
                         Ok((scope, digest, payload))
                     })
                     .await?;

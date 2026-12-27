@@ -437,9 +437,10 @@ pub(super) async fn call_typed_at<P: Serialize + ?Sized, R: DeserializeOwned>(
 pub(super) async fn call_mutation(
     data_dir: &Path,
     name: &str,
-    params: Value,
+    mut params: Value,
     deadline: Instant,
 ) -> eliot_core::Result<Value> {
+    crate::bind_task_caller(name, &mut params, None);
     let id = params
         .get("id")
         .and_then(Value::as_str)

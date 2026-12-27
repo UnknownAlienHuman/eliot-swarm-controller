@@ -14,6 +14,7 @@ pub(crate) struct TaskWorkspaceResult {
     pub commit: String,
     pub tree: String,
     pub paths: Vec<String>,
+    pub tracked_dirty: bool,
     pub rework_complete: bool,
 }
 
@@ -285,6 +286,7 @@ impl WorkspaceManager {
             commit: oid.to_owned(),
             tree,
             paths,
+            tracked_dirty: false, // A pinned cloud OID has no Attempt worktree.
             rework_complete,
         })
     }
@@ -485,6 +487,7 @@ impl WorkspaceManager {
             commit: commit.to_owned(),
             tree: tree_oid.to_owned(),
             paths,
+            tracked_dirty: state.tracked_dirty,
             rework_complete,
         })
     }

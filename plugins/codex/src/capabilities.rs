@@ -64,6 +64,7 @@ pub(super) fn is_route_selector_env_name(name: &str) -> bool {
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
+        task_caller_identity: Some(("threadId", "CODEX_THREAD_ID")),
         windows_powershell_custody: true,
         stream_failure_closes_input: true,
         agent_runtime_deadlines: true,

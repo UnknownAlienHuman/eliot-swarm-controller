@@ -4,6 +4,8 @@
 
 **Owns.** Stream-JSON translation, native session binding, provider rate-limit evidence and the ordinary Agent callbacks PreToolUse, PostToolUse and PostToolUseFailure. The adapter installs these callbacks through native initialization before readiness.
 
+**Task caller.** The adapter reviewed on 2026-12-27 declared no Task route. Neither an ordinary Agent hook nor an Attempt credential identifies the native caller of an individual tool call.
+
 **Вход/выход.** Общие команды и события — [README.md](README.md), stop/delivery — [hooks.md](../hooks.md), ошибки — [routing.md](../routing.md), секреты — [security.md](../security.md).
 
 **Verification.** The installed Claude Code reports 2.1.335, released 2026-12-03. Context7 served rolling documentation. The prior 2.1.332 run observed Stop response and PostToolUse additionalContext. Stage 8 has no execution evidence for callbacks on 2.1.335. [Release](https://github.com/anthropics/claude-code/releases/tag/v2.1.335)

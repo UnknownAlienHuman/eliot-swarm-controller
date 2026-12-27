@@ -364,7 +364,10 @@ impl ServerHandler for EliotMcpHandler {
             } else {
                 mutation_caller_id(&parsed.command, &mut params_map)
             };
-            let params = Value::Object(params_map);
+            let mut params = Value::Object(params_map);
+            if matches!(caller, ToolCaller::Local) && !read_only {
+                crate::bind_task_caller(&parsed.command, &mut params, Some(&context.meta));
+            }
             if let Ok(encoded) = serde_json::to_string(&params)
                 && encoded.len().saturating_add(1) > eliot_client::MAX_RPC_FRAME_BYTES
             {

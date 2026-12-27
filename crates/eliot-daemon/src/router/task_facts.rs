@@ -42,7 +42,7 @@ impl Router {
         }
         // Inspect Git outside the writer. A receipt committed during IO
         // still takes precedence over this observation.
-        let committed_diff = if kind == TaskFactKind::Done && !request.no_change {
+        let committed_diff = if kind == TaskFactKind::Done {
             self.check_committed_diff(scope, credential_digest, &request)
                 .await
         } else {
@@ -72,17 +72,19 @@ impl Router {
     ) -> Result<()> {
         use eliot_core::{AttemptRole, api::TaskKind};
 
-        let (input, rework) = {
+        let (input, rework, require_diff) = {
             let store = self.inner.store.readers().snapshot()?;
             // A replay can outlive its worktree.
             if store
                 .task_fact_replay_scope(credential_digest, "task.done", request)?
                 .is_some()
-                || store.task_definition(&scope.task)?.0.kind != TaskKind::Change
             {
                 return Ok(());
             }
-            store.task_submission_workspace(scope)?
+            let require_diff = !request.no_change
+                && store.task_definition(&scope.task)?.0.kind == TaskKind::Change;
+            let (input, rework) = store.task_submission_workspace(scope)?;
+            (input, rework, require_diff)
         };
         let workspace = self
             .inner
@@ -95,7 +97,13 @@ impl Router {
                 rework.as_ref(),
             )
             .await?;
-        if !workspace.rework_complete || workspace.paths.is_empty() {
+        if workspace.tracked_dirty {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Commit the changes in this worktree and submit task.done again.",
+            ));
+        }
+        if require_diff && (!workspace.rework_complete || workspace.paths.is_empty()) {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 format!(

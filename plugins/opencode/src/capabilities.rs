@@ -14,6 +14,7 @@ pub(crate) const AUTH_LIST_ARGS: [&str; 5] = ["auth", "list", "--format", "json"
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
+        task_caller_identity: Some(("ai.opencode/sessionID", "OPENCODE_SESSION_ID")),
         windows_powershell_custody: true,
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::ModelPrefix,
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,

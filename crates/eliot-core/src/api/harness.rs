@@ -450,6 +450,8 @@ pub enum LegacyPreWriteRefusal {
 pub struct HarnessCapabilities {
     /// Native profile vocabulary supplied by this adapter.
     pub profile: ProfileCapabilities,
+    /// Per-call native session identity: MCP _meta key and CLI shell variable.
+    pub task_caller_identity: Option<(&'static str, &'static str)>,
     pub native_route: NativeRoute,
     /// Native Task session readiness can be read before reserving a correction input.
     pub task_input_readiness_probe: bool,

@@ -10,6 +10,14 @@ pub const LEGACY_DAEMON_RPC_PROTOCOL: u64 = 1;
 pub const DAEMON_RPC_PROTOCOL_FIELD: &str = "_rpc_protocol";
 pub const DAEMON_RPC_INTENT_FIELD: &str = "_rpc_intent";
 
+/// Private transport metadata, stripped before decoding or hashing the request.
+pub fn task_caller_field(method: &str) -> Option<&'static str> {
+    match method {
+        "task.done" | "task.verdict" | "task.plan" | "task.blocked" => Some("_task_caller"),
+        _ => None,
+    }
+}
+
 /// Per-call intent in the local transport envelope, separate from credentials
 /// and method parameters.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
