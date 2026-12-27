@@ -647,17 +647,20 @@ impl Router {
         let task_branch = format!("swarm/{}-g1", launch.id);
         let binding = if binding_needed {
             let requested_branch = branch.unwrap_or(&task_branch);
-            let worktree_path = self.inner.data_root.join("worktrees").join(&task_branch);
-            let worktree_path = worktree_path.to_str().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Invalid,
-                    "managed Task workspace path is not UTF-8",
-                )
-            })?;
             let git = crate::workspace_git::WorkspaceGit::new()?;
             let (checkout, repo_common_dir) =
                 git.repository_identity(&registration.checkout).await?;
-            let base_oid = if selection.base.is_some() || has_worktree {
+            // Pin the base only for an actual --base. A bare --worktree keeps
+            // just the requested branch, so the start fetches the publication
+            // base instead of silently inheriting the checkout HEAD.
+            let base_oid = if selection.base.is_some() {
+                let worktree_path = self.inner.data_root.join("worktrees").join(&task_branch);
+                let worktree_path = worktree_path.to_str().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "managed Task workspace path is not UTF-8",
+                    )
+                })?;
                 let frozen = git
                     .freeze(
                         &registration.checkout,

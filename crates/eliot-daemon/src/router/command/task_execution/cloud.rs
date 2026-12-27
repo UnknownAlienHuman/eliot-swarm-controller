@@ -10,8 +10,8 @@ use eliot_core::api::{
 };
 use eliot_core::{AttemptRole, CommandScope, Error, ErrorCode, Result};
 use eliot_store::{
-    RemoteProviderStateClass as State, TaskDispatchState, TaskLaunchRefusal, TaskRuntimeIntent,
-    TaskStopProof,
+    RemoteProviderStateClass as State, TaskDispatchState, TaskIntentWork, TaskLaunchRefusal,
+    TaskRuntimeIntent, TaskStopProof,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -160,11 +160,23 @@ impl Router {
         if let Err(error) = self
             .inner
             .workspaces
-            .prepare_task_workspace(&intent, &project, &mut prompt, true, shutdown.clone())
+            .prepare_task_workspace(&intent, &project, &mut prompt, shutdown.clone())
             .await
         {
             if transient_admission_change(&error) {
                 return Ok(());
+            }
+            if error.failure_where.as_deref()
+                == Some(crate::workspaces::WorkspaceManager::WORKSPACE_BASE_FETCH_WAIT)
+            {
+                return self
+                    .defer_task_intent(
+                        scope,
+                        TaskIntentWork::Dispatch,
+                        crate::workspaces::WorkspaceManager::WORKSPACE_BASE_FETCH_WAIT,
+                        &error,
+                    )
+                    .await;
             }
             return self
                 .refuse_task_start(scope, TaskLaunchRefusal::Other, None, &error)

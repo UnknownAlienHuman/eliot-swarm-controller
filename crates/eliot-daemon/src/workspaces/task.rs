@@ -291,6 +291,11 @@ impl WorkspaceManager {
 
     pub(crate) const MISSING_WIP_SOURCE: &str = "task.wip.frozen_source_absent";
 
+    /// Marks a failed publication-base fetch. Both start paths defer the
+    /// intent with the fetch reason instead of refusing or falling back to
+    /// the checkout's HEAD.
+    pub(crate) const WORKSPACE_BASE_FETCH_WAIT: &str = "task.workspace_base_fetch";
+
     /// Capture after confirmed writer exit and source drain, while the stop
     /// still fences reuse of this Workspace.
     pub(crate) async fn capture_stopped_task(
@@ -603,7 +608,6 @@ impl WorkspaceManager {
         intent: &TaskRuntimeIntent,
         registration: &ProjectRegistrationView,
         task_md: &mut String,
-        fetch_cloud_base: bool,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(PathBuf, Option<TaskWorkspaceHandoff>)> {
         let scope = &intent.scope;
@@ -672,14 +676,26 @@ impl WorkspaceManager {
                         bound_branch,
                     )
                     .await?;
-                let base_oid = if fetch_cloud_base && seed.is_none() && explicit_base.is_none() {
+                // A predecessor tip, a rejected candidate or an explicit launch
+                // base keeps its present seed. Any other new Workspace starts
+                // from the freshly fetched publication base, whatever branch
+                // the registered checkout has open; the checkout itself is
+                // never switched. Without an approved publication origin the
+                // local HEAD remains the base. A failed fetch never falls
+                // back to HEAD: the tagged error defers the start with its
+                // reason on both start paths.
+                let base_oid = if seed.is_none()
+                    && explicit_base.is_none()
+                    && registration.approved_publication_origin().is_some()
+                {
                     task_publication::fetch_workspace_base(
                         &self.inner.data_root,
                         registration,
                         &frozen.base_oid,
                         shutdown,
                     )
-                    .await?
+                    .await
+                    .map_err(|error| error.with_where(Self::WORKSPACE_BASE_FETCH_WAIT))?
                 } else {
                     frozen.base_oid
                 };

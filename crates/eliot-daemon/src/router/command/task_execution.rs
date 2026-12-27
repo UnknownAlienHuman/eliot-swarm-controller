@@ -1172,7 +1172,7 @@ impl Router {
         let workspace = match self
             .inner
             .workspaces
-            .prepare_task_workspace(&intent, &project, &mut task_md, false, shutdown)
+            .prepare_task_workspace(&intent, &project, &mut task_md, shutdown)
             .await
         {
             Ok(workspace) => workspace,
@@ -1183,6 +1183,19 @@ impl Router {
                         &scope,
                         TaskIntentWork::Dispatch,
                         "task.workspace_custody_unproven",
+                        &error,
+                    )
+                    .await;
+            }
+            Err(error)
+                if error.failure_where.as_deref()
+                    == Some(crate::workspaces::WorkspaceManager::WORKSPACE_BASE_FETCH_WAIT) =>
+            {
+                return self
+                    .defer_task_intent(
+                        &scope,
+                        TaskIntentWork::Dispatch,
+                        crate::workspaces::WorkspaceManager::WORKSPACE_BASE_FETCH_WAIT,
                         &error,
                     )
                     .await;

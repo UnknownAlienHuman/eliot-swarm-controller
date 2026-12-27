@@ -480,6 +480,19 @@ pub(crate) async fn qualify_cloud_policy(
         .map(|_| ())
 }
 
+/// The configured publication base: the Owner-selected GitHub CLI `base_ref`
+/// when the Project configures one, otherwise `main`.
+pub(crate) fn publication_base_ref(registration: &ProjectRegistrationView) -> String {
+    registration
+        .git
+        .as_ref()
+        .and_then(|git| git.publication.as_ref())
+        .and_then(|publication| publication.github_cli.as_ref())
+        .map(|cli| cli.base_ref.clone())
+        .filter(|base| !base.is_empty())
+        .unwrap_or_else(|| "main".to_owned())
+}
+
 /// Fetch the approved publication base into the registered repository's object
 /// database. The private ref belongs only to this observation.
 pub(crate) async fn fetch_workspace_base(
@@ -489,8 +502,12 @@ pub(crate) async fn fetch_workspace_base(
     shutdown: watch::Receiver<bool>,
 ) -> Result<String> {
     // The repository's existing OID selects the object format for the transport.
-    // The Workspace base comes from the private transport's FETCH_HEAD.
+    // The Workspace base comes from the private transport's FETCH_HEAD, read
+    // from the configured publication base, whatever branch the registered
+    // checkout has open.
     let transport = freeze_origin(registration, local_oid).await?;
+    let base_name = publication_base_ref(registration);
+    let source_ref = format!("refs/heads/{base_name}");
     let id = Ulid::generate().to_string();
     let git = match PublicationGit::open_transport(root, &id, &transport, shutdown, false).await {
         Ok(git) => git,
@@ -501,12 +518,14 @@ pub(crate) async fn fetch_workspace_base(
             return Err(error);
         }
     };
-    let (tip, quiescent) = git.fetch_ref_tip_with_quiescence(MAIN).await;
+    let (tip, quiescent) = git.fetch_ref_tip_with_quiescence(&source_ref).await;
     if quiescent {
         cleanup(root, &id);
     }
     tip.map_err(|error| {
-        error.with_message("Swarm could not fetch the Project's approved origin/main")
+        error.with_message(format!(
+            "Swarm could not fetch the Project's approved origin/{base_name}"
+        ))
     })
 }
 

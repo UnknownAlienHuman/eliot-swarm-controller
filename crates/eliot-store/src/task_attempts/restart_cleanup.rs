@@ -151,11 +151,12 @@ macro_rules! task_workspace_cleanups {
           AND t.status IN ('claimed','running')
           AND c.gen<successor.gen AND c.workspace_ready=1 AND c.workspace_state='ready'
           AND json_extract(launch.receipt,'$.binding.branch') IS NOT NULL
-          AND json_extract(launch.receipt,'$.binding.base_oid') IS NOT NULL
           AND json_extract(c.workspace_json,'$.requested_branch')=
               json_extract(launch.receipt,'$.binding.branch')
-          AND json_extract(c.workspace_json,'$.base_oid')=
+          AND (json_extract(c.workspace_json,'$.base_oid')=
               json_extract(launch.receipt,'$.binding.base_oid')
+              OR (json_extract(launch.receipt,'$.binding.base_oid') IS NULL
+              AND json_extract(c.workspace_json,'$.base_oid') IS NOT NULL))
           AND (a.status IN ('stopped','parked') OR
                (a.status='lost' AND a.native_work='confirmed_absent'
                 AND json_extract(c.stop_proof_json,'$.kind')='confirmed_absent'))
@@ -197,6 +198,28 @@ pub(crate) const TASK_WORKSPACE_CLEANUPS: &str = task_workspace_cleanups!(
 pub(crate) const TASK_WORKSPACE_CLEANUP_FOR_START: &str = task_workspace_cleanups!(
     "i.op_id=?3 AND i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'"
 );
+
+/// One branch-and-base validation shared by eligibility and revalidation: a
+/// bound branch is required, while a launch without a pinned base falls back
+/// to the predecessor preparation's fetched publication OID. The successor
+/// never inherits the checkout HEAD.
+fn restart_clean_bound_base<'a>(
+    binding: &'a super::tasks::TaskLaunchBinding,
+    input: &'a core::WorkspacePreparationInput,
+) -> Option<(&'a str, &'a str)> {
+    let branch = binding.branch.as_deref()?;
+    let base_oid = binding.base_oid.as_deref().unwrap_or(&input.base_oid);
+    if !core::api::is_git_oid(base_oid)
+        || input.requested_branch != branch
+        || input.base_oid != base_oid
+        || !binding.matches_workspace(input, base_oid)
+    {
+        // Old bound launches did not always retain their resolved base. They
+        // cannot safely recreate a clean successor from the pinned base.
+        return None;
+    }
+    Some((branch, base_oid))
+}
 
 /// An active replacement may release its exact stopped predecessor only after
 /// the accepted restart_clean resolution, while the replacement Start remains
@@ -244,18 +267,7 @@ pub(crate) fn task_restart_clean_release_eligible_on(
     let Some(binding) = binding else {
         return Ok(false);
     };
-    let (Some(branch), Some(base_oid)) = (binding.branch.as_deref(), binding.base_oid.as_deref())
-    else {
-        // Old bound launches did not always retain their resolved base. They
-        // cannot safely recreate a clean successor from the pinned base.
-        return Ok(false);
-    };
-    if !core::api::is_git_oid(base_oid) {
-        return Ok(false);
-    }
-    if input.requested_branch != branch
-        || input.base_oid != base_oid
-        || !binding.matches_workspace(input, base_oid)
+    if restart_clean_bound_base(&binding, input).is_none()
         || prior.project_id != workspace.project_id
     {
         return Ok(false);
@@ -456,14 +468,7 @@ pub(crate) fn task_restart_clean_release_authorization_valid_on(
     let Some(binding) = super::tasks::task_launch_binding_on(conn, &prior_scope.task)? else {
         return Ok(false);
     };
-    let (Some(branch), Some(base_oid)) = (binding.branch.as_deref(), binding.base_oid.as_deref())
-    else {
-        return Ok(false);
-    };
-    if !core::api::is_git_oid(base_oid)
-        || input.requested_branch != branch
-        || input.base_oid != base_oid
-        || !binding.matches_workspace(input, base_oid)
+    if restart_clean_bound_base(&binding, input).is_none()
         || prior.project_id != workspace.project_id
     {
         return Ok(false);
