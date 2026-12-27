@@ -45,7 +45,7 @@ fn bind_task_caller(
 }
 
 fn main() -> ExitCode {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == eliot_daemon::CHECK_WORKER_ARG)

@@ -467,9 +467,10 @@ impl IntegrationLease {
 pub(crate) enum ProcessLease {
     Integration(IntegrationLease),
     Check(CheckProcessLease),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     DetachedCheck {
         output_limit: u64,
+        deadline_at: i64,
     },
 }
 
@@ -482,44 +483,20 @@ pub(crate) struct CheckProcessLease {
 }
 
 #[derive(Clone)]
-pub(crate) enum CheckProcessOwner {
-    #[cfg(not(windows))]
-    Policy(Arc<eliot_store::TaskCheckRun>),
-    LocalScan {
-        launch: Arc<eliot_store::ScanLaunch>,
-        key: Arc<eliot_core::api::SecretScanKey>,
-        receipt: Arc<eliot_store::TaskCheckReceipt>,
-        publication: bool,
-    },
+pub(crate) struct CheckProcessOwner {
+    pub(crate) launch: Arc<eliot_store::ScanLaunch>,
+    pub(crate) key: Arc<eliot_core::api::SecretScanKey>,
+    pub(crate) receipt: Arc<eliot_store::TaskCheckReceipt>,
+    pub(crate) publication: bool,
 }
 
 impl CheckProcessOwner {
-    fn policy_output_limit(&self) -> Option<u64> {
-        match self {
-            #[cfg(not(windows))]
-            Self::Policy(run) => Some(run.output_limit),
-            Self::LocalScan { .. } => None,
-        }
-    }
-
-    #[cfg(windows)]
-    fn scan_job_id(&self) -> &str {
-        match self {
-            Self::LocalScan { receipt, .. } => &receipt.job_id,
-        }
-    }
-
     fn arm(&self, store: &mut crate::rpc_latency::StoreAdmission<'_>) -> eliot_core::Result<()> {
-        match self {
-            #[cfg(not(windows))]
-            Self::Policy(run) => store.arm_task_check(run),
-            Self::LocalScan {
-                launch,
-                key,
-                receipt,
-                publication,
-            } => store.arm_local_secret_scan(launch, key, publication.then_some(receipt.as_ref())),
-        }
+        store.arm_local_secret_scan(
+            &self.launch,
+            &self.key,
+            self.publication.then_some(self.receipt.as_ref()),
+        )
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -528,25 +505,18 @@ impl CheckProcessOwner {
         store: &crate::rpc_latency::StoreHandle,
         process: &eliot_core::ProcessIdentity,
     ) -> eliot_core::Result<()> {
-        match self {
-            #[cfg(not(windows))]
-            Self::Policy(run) => store.record_task_check_process(run, process).await,
-            Self::LocalScan { launch, key, .. } => {
-                store
-                    .record_local_secret_scan_process(launch, key, process)
-                    .await
-            }
-        }
+        store
+            .record_local_secret_scan_process(&self.launch, &self.key, process)
+            .await
     }
 }
 
 impl ProcessLease {
     fn policy_output_limit(&self) -> Option<u64> {
         match self {
-            Self::Check(check) => check.owner.policy_output_limit(),
-            #[cfg(windows)]
-            Self::DetachedCheck { output_limit } => Some(*output_limit),
-            Self::Integration(_) => None,
+            #[cfg(any(windows, target_os = "linux"))]
+            Self::DetachedCheck { output_limit, .. } => Some(*output_limit),
+            Self::Integration(_) | Self::Check(_) => None,
         }
     }
 
@@ -557,7 +527,7 @@ impl ProcessLease {
     async fn spawn(&self, command: Command) -> Result<OwnedChild, AgentSpawnError> {
         match self {
             Self::Integration(lease) => lease.spawn(command).await,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Self::DetachedCheck { .. } => spawn_process(command),
             Self::Check(lease) => {
                 // Checkout preparation can outlive the previous control fence.
@@ -578,7 +548,7 @@ impl ProcessLease {
                 #[cfg(windows)]
                 return OwnedChild::spawn_integration(
                     command,
-                    lease.owner.scan_job_id(),
+                    &lease.owner.receipt.job_id,
                     async |identity| lease.owner.record_process(&lease.store, identity).await,
                 )
                 .await;
@@ -596,6 +566,8 @@ impl ProcessLease {
         match self {
             Self::Integration(lease) => lease.record_process(process).await,
             Self::Check(lease) => lease.owner.record_process(&lease.store, process).await,
+            // The worker's process group was committed before bootstrap.
+            Self::DetachedCheck { .. } => Ok(()),
         }
     }
 }
@@ -1043,7 +1015,26 @@ pub(crate) async fn run_check_process(
     lease: Option<ProcessLease>,
     stall_tx: Option<tokio::sync::mpsc::Sender<CheckStallEvidence>>,
 ) -> ProcessOutcome {
-    run_supervised_process(command, stdin, None, policy, cancellation, lease, stall_tx).await
+    // Never invent a TTL or restart a timeout at daemon handoff. Only a
+    // finite deadline already bound to the detached run can expire.
+    let timeout = match &lease {
+        #[cfg(any(windows, target_os = "linux"))]
+        Some(ProcessLease::DetachedCheck { deadline_at, .. }) if *deadline_at != i64::MAX => {
+            let remaining = deadline_at.saturating_sub(crate::common::now_ms());
+            Some(Duration::from_millis(remaining.max(0) as u64))
+        }
+        _ => None,
+    };
+    run_supervised_process(
+        command,
+        stdin,
+        timeout,
+        policy,
+        cancellation,
+        lease,
+        stall_tx,
+    )
+    .await
 }
 
 #[expect(

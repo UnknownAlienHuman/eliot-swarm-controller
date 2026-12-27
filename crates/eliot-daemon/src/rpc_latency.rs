@@ -854,9 +854,7 @@ mod writer {
             begin_integration_check(id: &str, run: &TaskCheckRun, environment_digest: &str, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<String>>;
             begin_integration_push(id: &str, qualified: TaskPushTarget<'_>, scan: &SecretScanKey, sender_boot: &str, ci_observed_at: Option<i64>, now: i64) -> Result<TaskPushAdmission>;
             begin_remote_task_start(scope: &CommandScope, vendor: &str, repository_owner: &str, repository_name: &str, repository_id: u64, forge_binding: &str, launch_marker: &str, now: i64) -> Result<bool>;
-            #[cfg(not(windows))]
-            arm_task_check(run: &TaskCheckRun) -> Result<()>;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             arm_detached_task_check(run: &TaskCheckRun, process: &ProcessIdentity) -> Result<()>;
             arm_local_secret_scan(launch: &ScanLaunch, key: &SecretScanKey, publication: Option<&TaskCheckReceipt>) -> Result<()>;
             begin_secret_scan(scope: &CommandScope, key: &SecretScanKey, receipt: &TaskCheckReceipt, now: i64) -> Result<Option<SecretScanWork>>;
@@ -1115,8 +1113,6 @@ mod writer {
             integration_cleanup(id: &str;) -> Option<(IntegrationCustody, ScratchArtifact)>;
             retain_integration_cleanup(id: &str, cause: &Error;) -> ();
             complete_integration_cleanup(row: &ScratchArtifact;) -> ();
-            #[cfg(target_os = "linux")]
-            record_task_check_process(run: &TaskCheckRun, process: &ProcessIdentity) -> ();
             record_local_secret_scan_process(launch: &ScanLaunch, key: &SecretScanKey, process: &ProcessIdentity) -> ();
             record_task_workspace_process(scope: &CommandScope, process: &ProcessIdentity;) -> ();
             acknowledge_interrupt(id: &str, reported_command: Option<&str>, reported_turn: Option<&str>, still_queued: Option<&Value>;) -> Vec<Event>;

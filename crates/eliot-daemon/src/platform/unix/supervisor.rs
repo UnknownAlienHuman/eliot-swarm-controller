@@ -679,6 +679,25 @@ fn update_unconfirmed() -> Error {
     )
 }
 
+/// A detached child starts its own group and waits for bootstrap. The caller
+/// chooses whether dropping its handle should stop the child.
+#[expect(
+    clippy::disallowed_types,
+    reason = "The Linux Runtime launcher binds a prepared command to its own group."
+)]
+pub(crate) fn spawn_detached(
+    mut command: Command,
+) -> Result<(Child, Option<super::ProcessGroupIdentity>)> {
+    let child = command
+        .process_group(0)
+        .spawn()
+        .map_err(|error| io_error("spawn detached Runtime", error))?;
+    let group = child
+        .id()
+        .and_then(|pid| super::capture_process_group_identity(pid).ok());
+    Ok((child, group))
+}
+
 /// Return a child for the existing reaper when bootstrap succeeds or when
 /// cleanup could not reap a failed launch. This is not a launch receipt.
 async fn launch_runtime(
@@ -728,17 +747,11 @@ async fn launch_runtime(
         "ELIOT_CONTAINER_SUPERVISOR",
         format!("{supervisor_pid}:{supervisor_birth}"),
     );
-    command.process_group(0);
     command.kill_on_drop(true);
     if tokio::time::Instant::now() >= deadline {
         return Ok(None);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|error| io_error("spawn detached Runtime", error))?;
-    let group = child
-        .id()
-        .and_then(|pid| super::capture_process_group_identity(pid).ok());
+    let (mut child, group) = spawn_detached(command)?;
     let Some(pid) = child.id().filter(|_| group.is_some()) else {
         let _ = child.start_kill();
         return Ok(Some(RuntimeChild {

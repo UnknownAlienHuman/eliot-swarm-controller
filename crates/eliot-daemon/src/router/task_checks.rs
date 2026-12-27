@@ -4,7 +4,7 @@ use super::{Router, now_ms};
 use crate::git_actions::task_publication::{self, PublicationGit};
 use crate::git_integration::{boot_id, sender_closed};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod worker;
 use crate::rpc_latency::StoreChecks as _;
 use crate::scripts::process::{
@@ -123,7 +123,7 @@ impl Router {
             failure_series: None,
             cleanup_pending: true,
             armed: false,
-            detached_worker: cfg!(windows),
+            detached_worker: true,
             process: None,
             completed: None,
         };
@@ -160,9 +160,9 @@ impl Router {
             }
         }
         run.running = true;
-        #[cfg(windows)]
-        {
-            self.execute_detached_check(
+        #[cfg(any(windows, target_os = "linux"))]
+        return self
+            .execute_detached_check(
                 phase,
                 run,
                 input,
@@ -170,123 +170,12 @@ impl Router {
                 cargo.as_ref(),
                 environment_digest,
             )
-            .await
-        }
-        #[cfg(not(windows))]
-        {
-            self.execute_inline_check(phase, run, input, shutdown, cargo.as_ref(), environment)
-                .await
-        }
-    }
-
-    #[cfg(not(windows))]
-    async fn execute_inline_check(
-        &self,
-        phase: CheckPhase<'_>,
-        run: &TaskCheckRun,
-        input: FrozenCheckInput<'_>,
-        shutdown: watch::Receiver<bool>,
-        cargo: Option<&CargoCheckTarget>,
-        environment: crate::scripts::process::LocalProcessEnvironment,
-    ) -> Result<Option<TaskCheckOutcome>> {
-        let receipt = run.local_receipt.as_deref().ok_or_else(missing_receipt)?;
-        let policy = self.secret_policy_snapshot();
-        let root = &self.inner.data_root;
-        let outcome: Result<Option<TaskCheckOutcome>> = async {
-            if policy.contains_value(&serde_json::json!(run.command.argv)) {
-                return Ok(Some(TaskCheckOutcome::Error(
-                    "The check command contains a known credential.".to_owned(),
-                )));
-            }
-            if let Some(cargo) = cargo {
-                cargo.prepare().await?;
-            }
-            let checkout = PublicationGit::prepare_check_checkout(
-                root,
-                &receipt.job_id,
-                (input.checkout, input.common_dir),
-                input.base,
-                input.tree,
-                input.commit,
-                shutdown.clone(),
-            )
-            .await?;
-            let (program, args) = run.command.argv.split_first().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "The frozen check command has no executable",
-                )
-            })?;
-            let mut command = environment.command(program);
-            command.args(args).current_dir(checkout.check_worktree()?);
-            let (cancel, cancellation) = watch::channel(*shutdown.borrow());
-            let (stall_tx, mut stall_rx) = tokio::sync::mpsc::channel(1);
-            let execution = run_check_process(
-                command,
-                Vec::new(),
-                policy.clone(),
-                cancellation,
-                Some(self.check_process_lease(CheckProcessOwner::Policy(Arc::new(run.clone())))),
-                Some(stall_tx),
-            );
-            let monitor = self
-                .watch_check_authority(shutdown.clone(), |store| store.task_check_is_current(run));
-            tokio::pin!(execution);
-            tokio::pin!(monitor);
-            let result = loop {
-                tokio::select! {
-                    result = &mut execution => break result,
-                    () = &mut monitor => {
-                        cancel.send_replace(true);
-                        break execution.await;
-                    }
-                    stalled = stall_rx.recv() => {
-                        if let Some(evidence) = stalled {
-                            let id = run.id.clone();
-                            let check_id = run.check_id.clone();
-                            let _ = self
-                                .inner
-                                .store
-                                .record_task_check_stall(
-                                    &id,
-                                    &check_id,
-                                    evidence.quiet_ms,
-                                    evidence.cpu_time_ns,
-                                    evidence.read_bytes,
-                                    evidence.written_bytes,
-                                    evidence.output_bytes,
-                                )
-                                .await;
-                        }
-                    }
-                }
-            };
-            let _ = self.inner.store.clear_task_check_stall(&run.id).await;
-            let stopping = *shutdown.borrow();
-            let capture = match classify_check_run(
-                result,
-                stopping,
-                matches!(phase, CheckPhase::Initial(_)),
-                run,
-                &policy,
-            ) {
-                Ok(capture) => capture,
-                Err(outcome) => return Ok(outcome),
-            };
-            checkout
-                .verify_check_checkout(input.base, input.tree, input.commit)
-                .await?;
-            retain_check_output(root, receipt, run, capture, &policy).map(Some)
-        }
-        .await;
-        match outcome {
-            Ok(Some(outcome)) => self.finish_frozen_check(run, receipt, outcome, cargo).await,
-            Ok(None) => self.recover_check_outcome(run, cargo).await,
-            Err(error) => {
-                let outcome = TaskCheckOutcome::Error(policy.redact_bounded(&error.message, 4096));
-                self.finish_frozen_check(run, receipt, outcome, cargo).await
-            }
-        }
+            .await;
+        #[cfg(not(any(windows, target_os = "linux")))]
+        Err(Error::new(
+            ErrorCode::PlatformUnsupported,
+            "Detached checks require Windows or Linux custody",
+        ))
     }
 
     fn cargo_target_path_and_lock(
@@ -450,22 +339,26 @@ impl Router {
                     .release_check_resources(run, &receipt, outcome, cargo)
                     .await;
             }
-            #[cfg(windows)]
-            if receipt.detached_worker {
-                self.observe_detached_check(run, &receipt).await?;
+            #[cfg(any(windows, target_os = "linux"))]
+            if receipt.detached_worker
+                && receipt.armed
+                && !self.observe_detached_check(run, &receipt).await?
+            {
+                return Ok(None);
             }
             let permit = cargo.map(|target| target.permit.clone());
             if matches!(self.check_writer_stopped(&receipt, permit).await, Ok(true)) {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 let worker_result = if receipt.detached_worker && receipt.armed {
+                    // Missing, partial and foreign files are all missing proof.
                     match self.read_detached_check_result(run, &receipt) {
-                        Ok(result) => result,
-                        Err(error) => Some(TaskCheckOutcome::Error(*error.message)),
+                        Err(error) if error.code == ErrorCode::SourceIntegrity => None,
+                        result => result?,
                     }
                 } else {
                     None
                 };
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux")))]
                 let worker_result: Option<TaskCheckOutcome> = None;
                 let settled = {
                     let mut store = self.inner.store.admission().await;
@@ -566,7 +459,7 @@ impl Router {
         Ok(Some(outcome))
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) async fn force_detached_checks(&self) -> Result<()> {
         let mut after = String::new();
         loop {
@@ -708,7 +601,6 @@ fn missing_receipt() -> Error {
 
 fn classify_check_run(
     result: ProcessOutcome,
-    stopping: bool,
     initial: bool,
     run: &TaskCheckRun,
     policy: &eliot_core::SecretPolicy,
@@ -730,12 +622,6 @@ fn classify_check_run(
         )),
         ProcessOutcome::NotSpawned(error) | ProcessOutcome::ProgramUnrunnable(error) => {
             TaskCheckOutcome::Error(policy.redact_bounded(&error.message, 4096))
-        }
-        ProcessOutcome::Failed {
-            reason: ProcessFailure::Cancelled,
-            ..
-        } if stopping => {
-            return Err(None);
         }
         ProcessOutcome::Unknown { reason, .. } => TaskCheckOutcome::Error(format!(
             "Check outcome unavailable: {}",

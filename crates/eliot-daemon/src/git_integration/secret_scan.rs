@@ -110,7 +110,7 @@ impl PreparedSecretScan {
         launch: eliot_store::ScanLaunch,
         receipt: eliot_store::TaskCheckReceipt,
     ) -> CheckProcessOwner {
-        CheckProcessOwner::LocalScan {
+        CheckProcessOwner {
             launch: Arc::new(launch),
             key: Arc::new(self.key.clone()),
             receipt: Arc::new(receipt),
@@ -175,20 +175,11 @@ impl PreparedSecretScan {
             // The first process has drained. Arm a fresh Job for the text
             // scan on the same CheckRun before handing stdin to the runner.
             if let Some(lease) = &mut lease {
-                let ProcessLease::Check(CheckProcessLease {
-                    owner:
-                        CheckProcessOwner::LocalScan {
-                            receipt,
-                            publication,
-                            ..
-                        },
-                    ..
-                }) = lease
-                else {
+                let ProcessLease::Check(CheckProcessLease { owner, .. }) = lease else {
                     return None;
                 };
-                *receipt = Arc::new(Self::receipt(crate::common::now_ms()).ok()?);
-                *publication = true;
+                owner.receipt = Arc::new(Self::receipt(crate::common::now_ms()).ok()?);
+                owner.publication = true;
             }
             let output = crate::scripts::process::run_check_process(
                 command,

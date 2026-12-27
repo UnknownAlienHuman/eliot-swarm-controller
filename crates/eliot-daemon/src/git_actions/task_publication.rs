@@ -871,7 +871,7 @@ impl PublicationGit {
         Ok(checkout)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) async fn open_prepared_check(
         job: &Path,
         repository: (&str, &str),
@@ -905,7 +905,7 @@ impl PublicationGit {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn check_directory(root: &Path, job_id: &str) -> Result<PathBuf> {
         private_view_path(root, job_id)
     }

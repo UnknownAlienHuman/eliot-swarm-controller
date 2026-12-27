@@ -1,10 +1,13 @@
-//! Windows CheckRun process owner. Store remains the only Task authority.
+//! Detached CheckRun process owner. Store remains the only Task authority.
 
 use super::*;
 use crate::common::{scoped_mac, secure_eq};
 use crate::daemon_process::CheckStallEvidence;
 use crate::platform::data_dir::{read_private_bytes, replace_private_file};
-use crate::platform::windows::{Job, pin_process, runtime::spawn_detached};
+#[cfg(target_os = "linux")]
+use crate::platform::unix::supervisor::spawn_detached;
+#[cfg(windows)]
+use crate::platform::windows::{Job, runtime::spawn_detached};
 use crate::scripts::process::local_process_command;
 use eliot_core::{SecretPolicy, limits::MAX_FRAME_BYTES};
 use std::{path::Path, process::Stdio};
@@ -181,13 +184,21 @@ impl Router {
         }
         let mut command = local_process_command(std::env::current_exe().map_err(worker_io)?)?;
         command
+            .kill_on_drop(false)
             .arg(CHECK_WORKER_ARG)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // The process is inert until it reads the entire input and EOF.
+        #[cfg(windows)]
         let (mut child, identity) = spawn_detached(command, &boot_id()?)
             .map_err(crate::platform::custody::AgentSpawnError::into_error)?;
+        #[cfg(target_os = "linux")]
+        let (mut child, identity) = {
+            let (child, group) = spawn_detached(command)?;
+            let identity = group.ok_or_else(unobserved_worker)?.identity()?;
+            (child, identity)
+        };
         let mut stdin = child.stdin.take().ok_or_else(invalid_evidence)?;
         {
             let (mut store, _admission) = self.lock_after_task_controls(false).await?;
@@ -210,18 +221,17 @@ impl Router {
         Ok(())
     }
 
+    /// False hands observation to the replacement daemon without stopping the worker.
     pub(super) async fn observe_detached_check(
         &self,
         run: &TaskCheckRun,
         receipt: &TaskCheckReceipt,
-    ) -> Result<()> {
-        if !receipt.armed {
-            return Ok(());
-        }
+    ) -> Result<bool> {
+        let process = receipt.process.as_ref().ok_or_else(unobserved_worker)?;
         let job = PublicationGit::check_directory(&self.inner.data_root, &receipt.job_id)?;
         let key = self.check_worker_key(run, receipt);
         let mut shutdown = self.operation_cancellation_receiver();
-        let pinned = receipt.process.as_ref().and_then(pin_process);
+        let pinned = crate::platform::pin_process(process);
         let mut stall_recorded = false;
         let observation_period = Duration::from_secs(1);
         let mut observe = tokio::time::interval_at(
@@ -230,6 +240,9 @@ impl Router {
         );
         observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            if self.is_restart_requested() {
+                return Ok(false);
+            }
             if *shutdown.borrow()
                 || !self
                     .inner
@@ -244,22 +257,8 @@ impl Router {
                     eliot_core::ProcessState::Running => {}
                     _ => return Err(unobserved_worker()),
                 }
-            } else {
-                let receipt = receipt.clone();
-                if tokio::task::spawn_blocking(move || {
-                    sender_closed(
-                        &receipt.job_id,
-                        &receipt.boot_id,
-                        receipt.armed,
-                        receipt.process.as_ref(),
-                    )
-                })
-                .await
-                .map_err(|_| unobserved_worker())??
-                {
-                    break;
-                }
-                return Err(unobserved_worker());
+            } else if !crate::platform::exact_process_alive(process)? {
+                break;
             }
             if !stall_recorded
                 && let Ok(Some(stall)) =
@@ -285,7 +284,7 @@ impl Router {
             }
         }
         self.inner.store.clear_task_check_stall(&run.id).await?;
-        Ok(())
+        Ok(true)
     }
 
     fn check_worker_key(&self, run: &TaskCheckRun, receipt: &TaskCheckReceipt) -> String {
@@ -330,12 +329,16 @@ pub async fn run_check_worker() -> Result<()> {
         .as_deref()
         .ok_or_else(missing_receipt)?;
     let job = PublicationGit::check_directory(&request.root, &receipt.job_id)?;
-    let name = crate::platform::custody::agent_custody_name("integration", &receipt.job_id, 1);
-    let custody = Job::new_named_kill_on_close(&name)?;
-    custody.assign_current_process()?;
-    // The worker belongs to its own Job. Keep the handle until process exit
-    // so the final private file is sealed before kill-on-close can take effect.
-    let _custody = std::mem::ManuallyDrop::new(custody);
+    #[cfg(windows)]
+    {
+        let name = crate::platform::custody::agent_custody_name("integration", &receipt.job_id, 1);
+        let custody = Job::new_named_kill_on_close(&name)?;
+        custody.assign_current_process()?;
+        // Keep the handle until process exit, after the result is sealed.
+        std::mem::forget(custody);
+    }
+    #[cfg(target_os = "linux")]
+    let _custody = crate::platform::unix::retain_worker_group()?;
     let policy = Arc::new(SecretPolicy::new(&request.redactions));
     let outcome = match run_prepared_check(&request, &job, &policy).await {
         Ok(Some(outcome)) => outcome,
@@ -383,6 +386,7 @@ async fn run_prepared_check(
         shutdown,
         Some(ProcessLease::DetachedCheck {
             output_limit: request.run.output_limit,
+            deadline_at: receipt.deadline_at,
         }),
         Some(stall_tx),
     );
@@ -395,7 +399,7 @@ async fn run_prepared_check(
             }
         }
     };
-    let capture = match classify_check_run(result, false, request.initial, &request.run, policy) {
+    let capture = match classify_check_run(result, request.initial, &request.run, policy) {
         Ok(capture) => capture,
         Err(outcome) => return Ok(outcome),
     };

@@ -266,25 +266,29 @@ impl DetachedProcess {
     }
 
     pub(crate) fn terminate(&self) -> Result<()> {
-        // SAFETY: the pidfd is an owned stable reference to the validated
-        // process, so SIGKILL cannot target a recycled numeric PID.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                self.pidfd.as_raw_fd(),
-                libc::SIGKILL,
-                std::ptr::null::<libc::siginfo_t>(),
-                0u32,
-            )
-        };
-        if result != 0 {
-            return Err(io_error(
-                "terminate detached Runtime by pidfd",
-                io::Error::last_os_error(),
-            ));
-        }
-        Ok(())
+        terminate_pinned(&self.pidfd)
     }
+}
+
+pub(super) fn terminate_pinned(pidfd: &OwnedFd) -> Result<()> {
+    // SAFETY: the pidfd is an owned stable reference to the validated
+    // process, so SIGKILL cannot target a recycled numeric PID.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if result != 0 {
+        return Err(io_error(
+            "terminate process by pidfd",
+            io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn is_retained_runtime(identity: &ProcessIdentity) -> bool {

@@ -348,7 +348,8 @@ pub(crate) fn current_process_birth() -> Result<String> {
     ))
 }
 
-/// Exact identity captured for a spawned process-group leader.
+/// Exact birth and group of a retained child. Normally the child leads its
+/// group; inside a detached check the worker leads it through result sealing.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProcessGroupIdentity {
     #[cfg(target_os = "linux")]
@@ -361,6 +362,14 @@ pub(crate) struct ProcessGroupIdentity {
 
 #[cfg(target_os = "linux")]
 impl ProcessGroupIdentity {
+    pub(crate) fn identity(&self) -> Result<ProcessIdentity> {
+        Ok(ProcessIdentity {
+            host_boot_id: host_boot_id()?,
+            pid: self.pid,
+            start_time: self.start_ticks,
+        })
+    }
+
     /// Keep the direct leader unreaped. A pidfd is only a wake source:
     /// after each exit, check the captured group again for surviving forks.
     pub(super) async fn wait_empty(&self, detached: bool) -> Result<()> {
@@ -552,6 +561,10 @@ pub(crate) fn enumerate_process_sweep() -> Result<LinuxProcessSweep> {
         else {
             continue;
         };
+        // The worker's own sampling I/O is not progress of its command.
+        if worker_group() != 0 && pid == std::process::id() {
+            continue;
+        }
         match read_linux_process_stat(pid) {
             Ok(stat) => sweep.entries.push((pid, stat)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -563,18 +576,56 @@ pub(crate) fn enumerate_process_sweep() -> Result<LinuxProcessSweep> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn capture_process_group_identity(pid: u32) -> Result<ProcessGroupIdentity> {
+    capture_child_identity(pid, 0)
+}
+
+// Like the Windows Job, this binding belongs only to the standalone worker.
+// Even its checkout verification commands must stay in the recorded family.
+#[cfg(target_os = "linux")]
+static WORKER_GROUP: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub(crate) fn retain_worker_group() -> Result<impl Drop> {
+    struct WorkerGroup(ProcessGroupIdentity);
+    impl Drop for WorkerGroup {
+        fn drop(&mut self) {
+            // Never abandon a live family on an inconclusive command drain
+            // or unwind. This process still pins the recorded group leader.
+            if !matches!(self.0.live_member(), Ok(None)) {
+                let _ = terminate_process_group(&self.0);
+            }
+        }
+    }
+    let group = capture_process_group_identity(std::process::id())?;
+    WORKER_GROUP.set(group.pgid).map_err(|_| {
+        Error::new(
+            ErrorCode::ProcessCustodyUnknown,
+            "Worker group already bound",
+        )
+    })?;
+    Ok(WorkerGroup(group))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn worker_group() -> i32 {
+    WORKER_GROUP.get().copied().unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn capture_child_identity(pid: u32, group: i32) -> Result<ProcessGroupIdentity> {
     let (pgid, start_ticks) = read_linux_process_identity(pid)
         .map_err(|error| unknown_process_identity("cannot read spawned process identity", error))?;
-    let expected_pgid = i32::try_from(pid).map_err(|_| {
+    let child_pid = i32::try_from(pid).map_err(|_| {
         Error::new(
             ErrorCode::ProcessCustodyUnknown,
             "spawned process ID cannot be represented as a process group",
         )
     })?;
-    if pid == 0 || pgid != expected_pgid {
+    let expected_pgid = if group == 0 { child_pid } else { group };
+    if expected_pgid <= 1 || pgid != expected_pgid {
         return Err(Error::new(
             ErrorCode::ProcessCustodyUnknown,
-            "spawned process is not the leader of its requested process group",
+            "spawned process is outside its requested process group",
         ));
     }
     Ok(ProcessGroupIdentity {
@@ -601,7 +652,7 @@ pub(crate) fn terminate_recorded_task_group(pid: u32, start_ticks: u64) -> Resul
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn capture_process_group_identity(_pid: u32) -> Result<ProcessGroupIdentity> {
+pub(super) fn capture_child_identity(_pid: u32, _group: i32) -> Result<ProcessGroupIdentity> {
     Err(Error::new(
         ErrorCode::ProcessIdentityUnsupported,
         "exact process-group leader identity is currently implemented on Linux",
@@ -612,6 +663,26 @@ pub(crate) fn terminate_process_group(identity: &ProcessGroupIdentity) -> Result
     #[cfg(target_os = "linux")]
     {
         validate_process_group_leader(identity)?;
+
+        if identity.pgid == worker_group() && identity.pid != std::process::id() {
+            // The worker must survive local cleanup to seal the outcome.
+            // Signal only pinned members, never the worker itself. The normal
+            // pre/post-reap scans still decide whether the family drained.
+            for (pid, stat) in enumerate_process_sweep()?.entries {
+                if stat.pgid != identity.pgid
+                    || pid == std::process::id()
+                    || stat.state == ProcessState::Exited
+                {
+                    continue;
+                }
+                if let Ok(fd) = runtime::process_fd(pid)
+                    && read_linux_process_identity(pid).ok() == Some((stat.pgid, stat.start_ticks))
+                {
+                    runtime::terminate_pinned(&fd)?;
+                }
+            }
+            return Ok(());
+        }
 
         // The owner retains the Tokio child until wait succeeds. A reaped leader
         // loses this identity in OwnedChild, so its numeric PGID cannot be reused
@@ -736,6 +807,9 @@ impl ProcessGroupIdentity {
             else {
                 continue;
             };
+            if self.pgid == worker_group() && pid == std::process::id() {
+                continue;
+            }
             // Only live members retain the group: an unreaped zombie (a grandchild
             // adopted by an init that never reaps) is already dead, so it must not
             // pin custody closure after SIGKILL.
@@ -880,6 +954,9 @@ impl ProcessObserver {
                 ErrorCode::ProcessCustodyUnknown,
                 "known process-group emptiness requires recorded root exit",
             ));
+        }
+        if self.group.pgid == worker_group() {
+            return Ok(self.group.live_member()?.is_none());
         }
         // Only observe the captured group after reaping its leader.
         process_group_empty(self.group.pgid)

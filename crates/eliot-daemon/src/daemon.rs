@@ -1815,7 +1815,7 @@ async fn shutdown_supervision(
     }
     if router.is_force_requested() {
         router.force_owned_processes().await;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Err(error) = router.force_detached_checks().await {
             logging::record(
                 &policy,
