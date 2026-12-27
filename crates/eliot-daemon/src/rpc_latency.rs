@@ -517,6 +517,7 @@ mod writer {
             task_check_work(task: &str) -> Result<Option<TaskCheckWork>>;
             task_control_watermark() -> Result<(i64, String)>;
             task_definition(task_id: &str) -> Result<(TaskSummary, TaskDefinition)>;
+            task_request_history(task: &str, rev: i64) -> Result<Option<eliot_store::TaskRequestHistory>>;
             task_execution_projection(task_id: &str) -> Result<(Option<TaskAttempt>, Option<ClaimBlocker>)>;
             task_input_uses_current_source(scope: &CommandScope) -> Result<bool>;
             task_remote_runtime(scope: &CommandScope) -> Result<Option<TaskRemoteRuntime>>;

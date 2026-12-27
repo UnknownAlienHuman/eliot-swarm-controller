@@ -751,6 +751,8 @@ pub enum TaskGateSubject {
         plan_pending_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         split_plan: Option<TaskPlanBody>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edit: Option<TaskAnalysisEdit>,
     },
     Dependency {
         edit_id: String,
@@ -857,6 +859,7 @@ impl TaskGateView {
                 analyst_attempt_id,
                 plan_pending_id,
                 split_plan,
+                edit,
             } => {
                 self.r#gen > 0
                     && subject.coordinates() == coordinates
@@ -865,6 +868,7 @@ impl TaskGateView {
                     && validate_ulid(analyst_attempt_id).is_ok()
                     && plan_pending_id.is_some() == split_plan.is_some()
                     && (split_plan.is_none() || *verdict == TaskVerdictDecision::Split)
+                    && (edit.is_none() || *verdict == TaskVerdictDecision::Edit)
                     && plan_pending_id
                         .as_ref()
                         .is_none_or(|id| validate_ulid(id).is_ok())
@@ -1052,6 +1056,15 @@ pub struct TaskReviewFinding {
     pub substance: String,
 }
 
+/// An analyst can clarify the work, not change permissions or checks.
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAnalysisEdit {
+    pub source_request: String,
+    pub goal: String,
+    pub criteria: Vec<String>,
+}
+
 /// Authenticated reviewer/analyst submission.  `author_attempt_id` is never
 /// accepted from the wire: the daemon obtains it from the Attempt principal.
 #[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
@@ -1076,6 +1089,9 @@ pub struct TaskVerdictRequest {
         deserialize_with = "deserialize_split_plan"
     )]
     pub split_plan: Option<TaskPlanBody>,
+    /// Required for analysis/edit. The subject fixes expected_rev.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<TaskAnalysisEdit>,
 }
 
 fn deserialize_split_plan<'de, D: serde::Deserializer<'de>>(
@@ -1201,6 +1217,12 @@ impl TaskVerdictRequest {
                     return Err(Error::invalid_field(field, "bounded nonblank UTF-8 text"));
                 }
             }
+        }
+        if self.edit.is_some() != (self.verdict == TaskVerdictDecision::Edit) {
+            return Err(Error::invalid_field(
+                "edit",
+                "required only for analysis/edit",
+            ));
         }
         match (&self.split_plan, self.verdict) {
             (Some(plan), TaskVerdictDecision::Split) => plan.validate(task_id)?,

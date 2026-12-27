@@ -156,6 +156,8 @@ impl Router {
                 &pending.task_id,
                 pending.rev,
                 &pending.definition,
+                pending.history.as_ref(),
+                &self.secret_policy_snapshot(),
             )?;
             let result = work_truth::export_task_revision(
                 &self.inner.data_root,

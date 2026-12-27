@@ -1456,9 +1456,11 @@ impl Router {
     /// Initial start and revision.changed use the same card renderer, while
     /// updates additionally refuse a stale/current-definition mismatch.
     async fn task_card_for_intent(&self, intent: &TaskRuntimeIntent) -> Result<String> {
-        let (task, definition) = {
+        let (task, definition, history) = {
             let store = self.inner.store.readers().snapshot()?;
-            store.task_definition(&intent.scope.task)?
+            let (task, definition) = store.task_definition(&intent.scope.task)?;
+            let history = store.task_request_history(&task.task_id, task.rev)?;
+            (task, definition, history)
         };
         if task.rev != intent.scope.rev || task.r#gen != intent.scope.r#gen {
             return Err(Error::new(
@@ -1485,6 +1487,8 @@ impl Router {
             &intent.scope.task,
             intent.scope.rev,
             &definition,
+            history.as_ref(),
+            &policy,
         )?;
         if policy.contains_native_secret(&task_md) {
             return Err(Error::new(
@@ -1699,7 +1703,7 @@ impl Router {
             store.ensure_task_control_durable()?;
             let prompt = if card.is_some() {
                 format!(
-                    "The Owner revised this Task to revision {}. Use the definition below. \
+                    "Use Task revision {} below. \
                          Pass --rev {} to task done, note, or blocked (rev={} over MCP). \
                          If the input receipt is still settling, retry the same result operation ID.",
                     scope.rev, scope.rev, scope.rev,

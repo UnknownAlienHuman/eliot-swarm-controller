@@ -924,7 +924,11 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
             let verdict = RecordedVerdict {
                 request: TaskVerdictRequest { id: verdict_id.clone(), kind: TaskVerdictKind::Review,
                     subject, verdict: TaskVerdictDecision::Reject, note: Some(note.clone()), evidence: Some(evidence.clone()),
-                    finding: None, split_plan: None },
+                    finding: None,
+                    split_plan: None,
+                    edit: None,
+                },
+                edit: None,
                 finding: Some(TaskReviewFinding { criterion_id: "C1".into(), file: "src/lib.rs".into(),
                     substance: if n == 2 && !same_finding { "different" } else { "drops receipt" }.into() }),
                 author_attempt_id: reviewer.clone(), independence: RouteIndependence::OtherFamily,

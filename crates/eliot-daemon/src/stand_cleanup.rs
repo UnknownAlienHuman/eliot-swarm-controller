@@ -2731,12 +2731,12 @@ async fn remove_guarded_stand_worktree(
 ) -> GuardedOutcome {
     #[cfg(not(windows))]
     let _ = guard;
-    let mut task_markdown = match task_workspace_markdown(rec) {
-        Ok(markdown) => markdown,
+    let definition = match task_workspace_definition(rec) {
+        Ok(definition) => definition,
         Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
     };
     let task_scratch = [".swarm".to_owned()];
-    let scratch = if task_markdown.is_some() {
+    let scratch = if definition.is_some() {
         &task_scratch[..]
     } else if require_merged {
         &[][..]
@@ -2762,7 +2762,7 @@ async fn remove_guarded_stand_worktree(
         Ok(Err(error)) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
         Err(_) => return GuardedOutcome::Kept("unavailable".to_owned()),
     };
-    if require_merged && task_markdown.is_some() && tip != rec.preparation.base_oid {
+    if require_merged && definition.is_some() && tip != rec.preparation.base_oid {
         return GuardedOutcome::Kept("task_workspace_branch_changed".to_owned());
     }
     if require_merged
@@ -2776,7 +2776,8 @@ async fn remove_guarded_stand_worktree(
     // A Task's one-way metadata file is the only unmerged leaf admitted by
     // stand cleanup. Check every candidate before deleting any one of them so
     // an unexpected sibling cannot leave a partially cleaned worktree.
-    if let (Some(expected), Some(custody)) = (&mut task_markdown, &rec.task_custody) {
+    let mut task_markdown = None;
+    if let (Some(definition), Some(custody)) = (definition, &rec.task_custody) {
         for candidate in &files {
             if !is_task_metadata_path(&rec.preparation, candidate) {
                 return GuardedOutcome::Kept("task_workspace_scratch_retained".to_owned());
@@ -2794,9 +2795,16 @@ async fn remove_guarded_stand_worktree(
             };
             match read_stand_scratch_file(&verified) {
                 Ok(actual)
-                    if crate::work_truth::matches_workspace_card(custody, expected, &actual) =>
+                    if crate::work_truth::matches_workspace_card(
+                        custody,
+                        custody.attempt.authorized_rev,
+                        definition,
+                        rec.task_history.as_ref(),
+                        &actual,
+                    )
+                    .unwrap_or(false) =>
                 {
-                    *expected = actual;
+                    task_markdown = Some(actual);
                 }
                 Ok(_) => return GuardedOutcome::Kept("task_definition_changed".to_owned()),
                 Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
@@ -2904,7 +2912,9 @@ async fn remove_guarded_stand_worktree(
     }
 }
 
-fn task_workspace_markdown(rec: &StandWorkspaceRecord) -> Result<Option<Vec<u8>>> {
+fn task_workspace_definition(
+    rec: &StandWorkspaceRecord,
+) -> Result<Option<&eliot_core::api::TaskDefinition>> {
     let Some(custody) = rec.task_custody.as_ref() else {
         return Ok(None);
     };
@@ -2923,8 +2933,7 @@ fn task_workspace_markdown(rec: &StandWorkspaceRecord) -> Result<Option<Vec<u8>>
             "Task workspace definition does not match its frozen project",
         ));
     }
-    crate::work_truth::render_task_definition(&custody.scope.task, custody.scope.rev, definition)
-        .map(|text| Some(text.into_bytes()))
+    Ok(Some(definition))
 }
 
 fn is_task_metadata_path(preparation: &WorkspacePreparation, candidate: &Path) -> bool {

@@ -20,7 +20,7 @@ fn edit_task_execution_tx(
                 &state,
                 definition,
                 format!("edit-resume-{}", request.id),
-                "The Owner updated the Task. Read the new Task definition before continuing.",
+                "Read the revised Task definition before continuing.",
             )?
             .map(Box::new)
         } else {
@@ -456,7 +456,6 @@ impl Store {
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
-        use super::tasks::TaskAdmissionOutcome;
         let intent = request.field_intent.as_deref();
         if intent.is_some() {
             if principal != "owner" || self.delegated_task_fence().is_some() {
@@ -524,125 +523,142 @@ impl Store {
                 }
                 return Ok(Change::without_events(value));
             }
-            admission.commit_with(tx, |tx, payload| {
-                scope_admission?;
-                let task = if let Some(intent) = intent {
-                    let (task, mut projected) =
-                        super::tasks::task_definition_on(tx, &request.task_id)?;
-                    if task.rev == request.expected_rev {
-                        if projected.project_id.is_empty() {
-                            projected.project_id.clone_from(&task.project_id);
-                        }
-                        intent.fields.clone().apply(&mut projected);
-                        if projected != request.definition {
-                            return Err(Error::invalid_field(
-                                "definition",
-                                "the original fields applied to the exact Task revision",
-                            ));
-                        }
+            Self::commit_task_edit_tx(
+                tx,
+                admission,
+                principal,
+                request,
+                (scope_admission, replay_gate),
+                receipt_fingerprint,
+                now,
+            )
+        })
+    }
+
+    pub(super) fn commit_task_edit_tx(
+        tx: &Transaction<'_>,
+        admission: TaskAdmission<'_>,
+        principal: &str,
+        request: &TaskEditRequest,
+        (scope_admission, replay_gate): (Result<()>, Option<bool>),
+        receipt_fingerprint: Option<&str>,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        admission.commit_with(tx, |tx, payload| {
+            scope_admission?;
+            let task = if let Some(intent) = request.field_intent.as_deref() {
+                let (task, mut projected) = super::tasks::task_definition_on(tx, &request.task_id)?;
+                if task.rev == request.expected_rev {
+                    if projected.project_id.is_empty() {
+                        projected.project_id.clone_from(&task.project_id);
                     }
-                    task
-                } else {
-                    task_summary(tx, &request.task_id)?
-                };
-                // Editing a running definition reauthorizes the same Attempt.
-                // It cannot move that writer or override an immutable launch pin.
-                if request.definition.class.unwrap_or_default()
-                    != tasks::task_class_on(tx, &task.task_id)?
-                    && (task.r#gen > 0
-                        || tasks::task_launch_binding_on(tx, &task.task_id)?
-                            .is_some_and(|binding| binding.route.is_some()))
-                {
-                    return Err(Error::invalid_field(
-                        "definition.class",
-                        "the existing class after executor claim or a pinned launch",
-                    ));
+                    intent.fields.clone().apply(&mut projected);
+                    if projected != request.definition {
+                        return Err(Error::invalid_field(
+                            "definition",
+                            "the original fields applied to the exact Task revision",
+                        ));
+                    }
                 }
-                let integrating = owner_control::integration_owns_control(
-                    tx,
-                    &task.task_id,
-                    task.status,
-                    task.held_reason.as_deref(),
-                )?;
-                let dependency_policy = if principal == "owner" && replay_gate != Some(false) {
-                    let (revision, workflow) = super::tasks::accepted_task_workflow(tx)?;
-                    (workflow.gate.dependency == "owner"
-                        && changes_task_dependencies_on(tx, request)?)
+                task
+            } else {
+                task_summary(tx, &request.task_id)?
+            };
+            // Editing a running definition reauthorizes the same Attempt.
+            // It cannot move that writer or override an immutable launch pin.
+            if request.definition.class.unwrap_or_default()
+                != tasks::task_class_on(tx, &task.task_id)?
+                && (task.r#gen > 0
+                    || tasks::task_launch_binding_on(tx, &task.task_id)?
+                        .is_some_and(|binding| binding.route.is_some()))
+            {
+                return Err(Error::invalid_field(
+                    "definition.class",
+                    "the existing class after executor claim or a pinned launch",
+                ));
+            }
+            let integrating = owner_control::integration_owns_control(
+                tx,
+                &task.task_id,
+                task.status,
+                task.held_reason.as_deref(),
+            )?;
+            let dependency_policy = if principal == "owner" && replay_gate != Some(false) {
+                let (revision, workflow) = super::tasks::accepted_task_workflow(tx)?;
+                (workflow.gate.dependency == "owner" && changes_task_dependencies_on(tx, request)?)
                     .then_some(revision)
+            } else {
+                None
+            };
+            if (integrating || replay_gate != Some(false))
+                && let Some(existing) = super::tasks::task_pending_edit_id_tx(tx, &task.task_id)?
+            {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    format!("edit_pending: pending_edit_id={existing}, rev={}", task.rev),
+                )
+                .with_where("task.edit.edit_pending"));
+            }
+            let mut events = Vec::new();
+            let (response, mut receipt, event_kind) = if integrating || dependency_policy.is_some()
+            {
+                if integrating {
+                    validate_deferred_task_edit_on(tx, request, &task)?;
                 } else {
-                    None
-                };
-                if (integrating || replay_gate != Some(false))
-                    && let Some(existing) =
-                        super::tasks::task_pending_edit_id_tx(tx, &task.task_id)?
-                {
-                    return Err(Error::new(
-                        ErrorCode::Conflict,
-                        format!("edit_pending: pending_edit_id={existing}, rev={}", task.rev),
-                    )
-                    .with_where("task.edit.edit_pending"));
+                    super::tasks::validate_task_edit_on(tx, request, &task)?;
                 }
-                let mut events = Vec::new();
-                let (response, mut receipt, event_kind) =
-                    if integrating || dependency_policy.is_some() {
-                        if integrating {
-                            validate_deferred_task_edit_on(tx, request, &task)?;
-                        } else {
-                            super::tasks::validate_task_edit_on(tx, request, &task)?;
-                        }
-                        let response = pending_task_edit_response(&task, &request.id);
-                        let mut receipt = json!({"response":response, "request":payload});
-                        if let Some(workflow_rev) = dependency_policy {
-                            let policy_rev = db!(tx.query_row(
-                                "SELECT COALESCE(policy_rev,0) FROM tasks WHERE id=?1",
-                                [&task.task_id],
-                                |row| row.get(0),
-                            ));
-                            let view = core::api::TaskGateView {
-                                id: request.id.clone(),
-                                task_id: task.task_id,
-                                rev: task.rev,
-                                r#gen: task.r#gen,
-                                workflow_rev,
-                                policy_rev,
-                                subject: core::api::TaskGateSubject::Dependency {
-                                    edit_id: request.id.clone(),
-                                    definition_digest: dependency_definition_digest(request)?,
-                                    depends: request.definition.depends.clone(),
-                                },
-                                state: core::api::TaskGateState::Open,
-                            };
-                            events.push(super::tasks::bind_dependency_gate_tx(tx, &view, now)?);
-                            receipt["gate"] = json!(view);
-                        } else {
-                            super::tasks::append_task_pending_tx(
-                                tx,
-                                &task.task_id,
-                                &json!({"kind":"edit","id":request.id}),
-                                now,
-                            )?;
-                        }
-                        (response, receipt, "task.edit_pending")
-                    } else {
-                        let (response, gate_events) = apply_task_edit_tx(tx, request, task, now)?;
-                        events.extend(gate_events);
-                        let receipt = json!(response);
-                        (response, receipt, "task.edited")
+                let response = pending_task_edit_response(&task, &request.id);
+                let mut receipt = json!({"response":response, "request":payload});
+                if let Some(workflow_rev) = dependency_policy {
+                    let policy_rev = db!(tx.query_row(
+                        "SELECT COALESCE(policy_rev,0) FROM tasks WHERE id=?1",
+                        [&task.task_id],
+                        |row| row.get(0),
+                    ));
+                    let view = core::api::TaskGateView {
+                        id: request.id.clone(),
+                        task_id: task.task_id,
+                        rev: task.rev,
+                        r#gen: task.r#gen,
+                        workflow_rev,
+                        policy_rev,
+                        subject: core::api::TaskGateSubject::Dependency {
+                            edit_id: request.id.clone(),
+                            definition_digest: dependency_definition_digest(request)?,
+                            depends: request.definition.depends.clone(),
+                        },
+                        state: core::api::TaskGateState::Open,
                     };
-                if let Some(fingerprint) = receipt_fingerprint {
-                    if receipt.get("response").is_none() {
-                        receipt = json!({"response":receipt});
-                    }
-                    receipt["field_intent_v1"] = json!(fingerprint);
+                    events.push(super::tasks::bind_dependency_gate_tx(tx, &view, now)?);
+                    receipt["gate"] = json!(view);
+                } else {
+                    super::tasks::append_task_pending_tx(
+                        tx,
+                        &task.task_id,
+                        &json!({"kind":"edit","id":request.id}),
+                        now,
+                    )?;
                 }
-                Ok(TaskAdmissionOutcome {
-                    task_id: response.task_id.clone(),
-                    response,
-                    receipt,
-                    event_kind,
-                    events,
-                    requeue: false,
-                })
+                (response, receipt, "task.edit_pending")
+            } else {
+                let (response, gate_events) = apply_task_edit_tx(tx, request, task, now)?;
+                events.extend(gate_events);
+                let receipt = json!(response);
+                (response, receipt, "task.edited")
+            };
+            if let Some(fingerprint) = receipt_fingerprint {
+                if receipt.get("response").is_none() {
+                    receipt = json!({"response":receipt});
+                }
+                receipt["field_intent_v1"] = json!(fingerprint);
+            }
+            Ok(TaskAdmissionOutcome {
+                task_id: response.task_id.clone(),
+                response,
+                receipt,
+                event_kind,
+                events,
+                requeue: false,
             })
         })
     }

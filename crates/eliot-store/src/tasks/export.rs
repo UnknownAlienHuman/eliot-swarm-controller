@@ -1,6 +1,7 @@
 use super::*;
 
 pub struct TaskExport {
+    pub history: Option<TaskRequestHistory>,
     pub task_id: String,
     pub rev: i64,
     pub parent_rev: Option<i64>,
@@ -34,11 +35,18 @@ impl Store {
             return Ok(TaskExportReadiness::AwaitingAck);
         }
         let row = self.task_export_row(after, retry_blocked, |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get::<_, String>(4)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get::<_, String>(4)?,
+            ))
         })?;
         match row {
             Some((task_id, rev, parent_rev, parent_oid, definition)) => {
                 Ok(TaskExportReadiness::Ready(Box::new(TaskExport {
+                    history: self.task_request_history(&task_id, rev)?,
                     task_id,
                     rev,
                     parent_rev,

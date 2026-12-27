@@ -1,5 +1,66 @@
 use super::*;
 
+/// Card projection, not part of a caller-supplied definition or its digest.
+pub struct TaskRequestHistory {
+    pub original: Option<String>,
+    pub editor: String,
+}
+
+impl Store {
+    pub fn task_request_history(&self, task: &str, rev: i64) -> Result<Option<TaskRequestHistory>> {
+        self.ensure_committed_reads()?;
+        task_request_history_on(&self.connection, task, rev)
+    }
+}
+
+pub(crate) fn task_request_history_on(
+    db: &Connection,
+    task: &str,
+    rev: i64,
+) -> Result<Option<TaskRequestHistory>> {
+    if rev == 1 {
+        return Ok(None);
+    }
+    let original = db!(db
+        .query_row(
+            "SELECT json_extract(definition,'$.source_request') FROM export_pending
+             WHERE task_id=?1 AND rev=1",
+            [task],
+            |row| row.get(0),
+        )
+        .optional());
+    // Delegated edits also have an 'owner' receipt for rollback. Only local
+    // Owner controls have a journal position. Match the applied revision, not
+    // a later pending/rejected edit whose response still names the same rev.
+    let editor: Option<String> = db!(db.query_row(
+        "SELECT CASE
+           WHEN a.control_seq IS NOT NULL THEN 'Owner'
+           WHEN a.method='task.plan' AND a.principal GLOB 'attempt:*' THEN 'Manager ' || a.principal
+           WHEN a.principal GLOB 'attempt:*' OR a.principal GLOB 'analysis:*' THEN 'Analyst ' || a.principal
+           ELSE COALESCE('Project manager ' || m.principal,
+             (SELECT 'Remote manager ' || json_extract(e.data,'$.identity_sha256')
+              FROM events e WHERE e.kind='remote.mutation'
+                AND e.ts=a.created_at AND json_extract(e.data,'$.request_id')=a.id
+                AND json_extract(e.data,'$.method')=a.method),
+             'Unknown') END
+         FROM task_admissions a LEFT JOIN task_admissions m
+           ON m.id='task-manager-attribution/' || a.id AND m.method=?3 AND m.task_id=a.task_id
+         WHERE a.task_id=?1 AND (
+           (a.method='task.edit'
+            AND COALESCE(json_extract(a.receipt,'$.response.rev'),json_extract(a.receipt,'$.rev'))=?2
+            AND COALESCE(json_extract(a.receipt,'$.response.edit_disposition'),
+                         json_extract(a.receipt,'$.edit_disposition'),'applied_revision')='applied_revision')
+           OR (a.method='task.plan' AND json_extract(a.receipt,'$.receipt.rev')=?2
+               AND json_extract(a.receipt,'$.receipt.status')='applied_revision'))",
+        params![task, rev, LOCAL_MANAGER_ATTRIBUTION],
+        |row| row.get(0),
+    ).optional());
+    Ok(Some(TaskRequestHistory {
+        original,
+        editor: editor.unwrap_or_else(|| "Unknown".to_owned()),
+    }))
+}
+
 /// A retained Task admission row with its bound method and task. Only
 /// task.edit rows carry a decoded mutation response: deferred receipts wrap
 /// it beside the original request while immediate ones store it bare, and

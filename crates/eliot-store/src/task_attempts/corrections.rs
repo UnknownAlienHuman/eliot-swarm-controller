@@ -189,7 +189,7 @@ pub(super) fn freeze_task_corrections_tx(
         None
     };
     if let Some(binding) = &edit {
-        let text = "The Owner revised this Task. Use the definition in this input.";
+        let text = "Use the revised Task definition in this input.";
         request.correction_texts.push(text.to_owned());
         bindings.push(binding.clone());
         bytes += text.len();

@@ -215,7 +215,8 @@ pub use task_integration::{
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,
     TaskControlReader, TaskCyberPolicyRefusal, TaskEditReceipt, TaskExport, TaskExportNotice,
-    TaskExportReadiness, TaskLaunchBinding, TaskLaunchCheckBinding, read_task_control_store,
+    TaskExportReadiness, TaskLaunchBinding, TaskLaunchCheckBinding, TaskRequestHistory,
+    read_task_control_store,
 };
 mod work_truth;
 pub use work_truth::{HandoffTaskBinding, JournalTurn};

@@ -11,12 +11,35 @@ pub(crate) fn render_task_definition(
     id: &str,
     rev: i64,
     definition: &TaskDefinition,
+    history: Option<&eliot_store::TaskRequestHistory>,
+    policy: &SecretPolicy,
+) -> Result<String> {
+    // A credential removed by an edit must not follow the Task into later cards.
+    let original = history
+        .and_then(|entry| entry.original.as_deref())
+        .filter(|text| !policy.contains_native_secret(text));
+    render_card(
+        id,
+        rev,
+        definition,
+        history.map(|entry| entry.editor.as_str()),
+        original,
+    )
+}
+
+pub(super) fn render_card(
+    id: &str,
+    rev: i64,
+    definition: &TaskDefinition,
+    edited_by: Option<&str>,
+    original: Option<&str>,
 ) -> Result<String> {
     #[derive(Serialize)]
     struct Header<'a> {
         id: &'a str,
         project_id: &'a str,
         rev: i64,
+        edited_by: Option<&'a str>,
         goal: &'a str,
         kind: TaskKind,
         mode: TaskMode,
@@ -32,6 +55,7 @@ pub(crate) fn render_task_definition(
         id,
         project_id: &definition.project_id,
         rev,
+        edited_by,
         goal: &definition.goal,
         kind: definition.kind,
         mode: definition.mode,
@@ -49,13 +73,21 @@ pub(crate) fn render_task_definition(
             "Task Markdown header could not be encoded",
         )
     })?;
+    let changed = edited_by.is_some() && original != Some(definition.source_request.as_str());
+    let heading = if changed { "Current" } else { "Original" };
     let mut text = format!(
-        "+++\n{header}+++\n# Original request\n{}\n\n# Goal\n{}\n\n# Criteria\n",
+        "+++\n{header}+++\n# {heading} request\n{}\n\n# Goal\n{}\n\n# Criteria\n",
         definition.source_request, definition.goal
     );
     for criterion in &definition.criteria {
         text.push_str("- ");
         text.push_str(criterion);
+        text.push('\n');
+    }
+    // Bounded input packets must prefer the current revision over history.
+    if changed && let Some(original) = original {
+        text.push_str("\n# Original request\n");
+        text.push_str(original);
         text.push('\n');
     }
     Ok(text)
@@ -66,6 +98,7 @@ pub(crate) fn render_task_definition(
 pub(crate) fn render_task_input_context(
     scope: &eliot_core::CommandScope,
     definition: &TaskDefinition,
+    history: Option<&eliot_store::TaskRequestHistory>,
     result: Option<&TaskResult>,
     policy: &SecretPolicy,
 ) -> Result<String> {
@@ -98,7 +131,7 @@ pub(crate) fn render_task_input_context(
         })
         .transpose()?
         .unwrap_or_default();
-    let brief = render_task_definition(&scope.task, scope.rev, definition)?;
+    let brief = render_task_definition(&scope.task, scope.rev, definition, history, policy)?;
     let brief = policy.redact_text(&brief);
     let available = TASK_RECORD_TEXT_PAGE_BYTES - HEADING.len() - evidence.len();
     let mut packet = String::from(HEADING);

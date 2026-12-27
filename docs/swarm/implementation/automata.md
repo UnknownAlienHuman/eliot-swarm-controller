@@ -179,7 +179,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `step_unknown` | интегратор: исход неизвестен после сверки | integrating |
 | `step_blocked` | Интегратор установил препятствие до публикации либо сверкой доказал отсутствие отправки. | integrating, held |
 | `integrate_ttl` | таймер integrate\_ttl | integrating |
-| `edit` | task.edit владельца или менеджера | НЕФИНАЛЬНЫЕ |
+| `edit` | task.edit владельца, менеджера или согласованный вердикт edit разборщика | НЕФИНАЛЬНЫЕ |
 | `cancel` | swarm task cancel владельца | НЕФИНАЛЬНЫЕ |
 | `blocked` | агент: swarm task blocked [текст] | running |
 | `dep_cancelled` | task controller: зависимость cancelled | ready, held |

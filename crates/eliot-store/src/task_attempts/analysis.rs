@@ -2,9 +2,9 @@
 
 use super::*;
 use eliot_core::api::{
-    SecretScanKey, TaskGateDecisionRequest, TaskGateState, TaskGateSubject, TaskGateView,
-    TaskReportScope, TaskResult, TaskVerdictDecision, TaskVerdictKind, TaskVerdictRequest,
-    TaskVerdictSubject,
+    SecretScanKey, TaskAnalysisEdit, TaskGateDecisionRequest, TaskGateState, TaskGateSubject,
+    TaskGateView, TaskReportScope, TaskResult, TaskVerdictDecision, TaskVerdictKind,
+    TaskVerdictRequest, TaskVerdictSubject,
 };
 use eliot_core::{
     AnalysisSubject, AttemptRole, AttemptStatus, CommandScope, NativeWorkEvidence,
@@ -30,6 +30,8 @@ struct RecordedVerdict {
     // still binds the complete submitted request, including this finding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     finding: Option<core::api::TaskReviewFinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edit: Option<TaskAnalysisEdit>,
     author_attempt_id: String,
     independence: RouteIndependence,
     gate: Option<String>,
@@ -180,7 +182,6 @@ impl Store {
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
         scope.validate()?;
-        request.validate()?;
         let principal = format!("attempt:{}:{}", scope.attempt_id, scope.rev);
         let digest = canonical::digest(&json!({"scope":scope,"request":request}))?;
         self.task_write(|tx| {
@@ -190,6 +191,7 @@ impl Store {
                 };
                 return Ok(Change::without_events(value));
             }
+            request.validate()?;
             if verdict_scope_on(tx,credential_digest)? != *scope {
                 return Err(verdict_assignment_unavailable());
             }
@@ -213,7 +215,7 @@ impl Store {
                 params![scope.task, scope.rev, scope.r#gen],
                 |row| row.get(0),
             ));
-            let (transition, verdict, subject) = match request.kind {
+            let (transition, mut verdict, subject) = match request.kind {
                 TaskVerdictKind::Analysis => {
                     let subject = active_analyst_subject(tx,scope,&request.subject)?;
                     let workflow = task_verdict_workflow(tx,&scope.task)?;
@@ -227,10 +229,15 @@ impl Store {
                         scope:scope.clone(),stop_op_id:format!("verdict-stop-{}",request.id),gate:gate.clone(),
                     })?;
                     let mut retained = request.clone();
+                    let edit = retained.edit.take();
+                    if let Some(proposed) = &edit {
+                        // Check the combined definition before stopping the analyst.
+                        edited_definition_on(tx, scope, proposed)?.validate()?;
+                    }
                     let plan_pending_id = retained.split_plan.take()
                         .map(|body| admit_analysis_split_tx(tx, scope, &subject, &request.id, body, now))
                         .transpose()?;
-                    (transition,RecordedVerdict {request:retained,finding:None,author_attempt_id:scope.attempt_id.clone(),independence,gate,plan_pending_id,owner_approval:None},Some(subject))
+                    (transition,RecordedVerdict {request:retained,edit,finding:None,author_attempt_id:scope.attempt_id.clone(),independence,gate,plan_pending_id,owner_approval:None},Some(subject))
                 }
                 TaskVerdictKind::Review => {
                     let review = require_assigned_review_input(tx, &state, scope)?;
@@ -282,7 +289,7 @@ impl Store {
                     let transition = reduce_task_execution(&state, &event)?;
                     let mut retained = request.clone();
                     let finding = retained.finding.take();
-                    (transition,RecordedVerdict {request:retained,finding,author_attempt_id:scope.attempt_id.clone(),independence,gate,plan_pending_id:None,owner_approval:None},None)
+                    (transition,RecordedVerdict {request:retained,edit:None,finding,author_attempt_id:scope.attempt_id.clone(),independence,gate,plan_pending_id:None,owner_approval:None},None)
                 }
             };
             if let Some(subject) = subject {
@@ -293,6 +300,9 @@ impl Store {
                 if changed != 1 {
                     return Err(Error::new(ErrorCode::StaleSubject,"Analysis subject already settled"));
                 }
+                // Only the subject needs the full proposal. It can exceed the
+                // Event limit; the receipt digest already binds its bytes.
+                verdict.edit = None;
             }
             let mut events = persist_task_execution_transition_tx(tx,&transition,now)?;
             let recorded = insert_task_event(tx,now,"task.verdict_recorded",&scope.task,json!({"scope":scope,"verdict":verdict}))?;
@@ -790,6 +800,7 @@ pub(crate) fn analysis_task_gate_on(conn: &Connection, task: &str) -> Result<Opt
             analyst_attempt_id: verdict.author_attempt_id,
             plan_pending_id: verdict.plan_pending_id,
             split_plan: plan.map(|(_, admission)| admission.request.full_next_child_set),
+            edit: verdict.edit,
         },
         state: TaskGateState::Open,
     }))
@@ -1122,6 +1133,18 @@ fn is_replacement(decision: TaskVerdictDecision) -> bool {
     )
 }
 
+fn edited_definition_on(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    edit: &TaskAnalysisEdit,
+) -> Result<TaskDefinition> {
+    let (_, mut definition) = tasks::task_definition_on(tx, &scope.task)?;
+    definition.source_request.clone_from(&edit.source_request);
+    definition.goal.clone_from(&edit.goal);
+    definition.criteria.clone_from(&edit.criteria);
+    Ok(definition)
+}
+
 fn apply_analysis_proposal_tx(
     tx: &Transaction<'_>,
     state: &TaskExecutionState,
@@ -1166,11 +1189,49 @@ fn apply_analysis_proposal_tx(
             now,
         );
     }
+    if let (TaskVerdictDecision::Edit, Some(proposed)) =
+        (verdict.request.verdict, verdict.edit.as_ref())
+    {
+        // The authenticated proposal was secret-checked before recording.
+        // Owner gate replay must reproduce the same edit event and control hash.
+        let digest = canonical::digest(&json!(["task.edit", verdict.request.id]))?;
+        let mut entropy = [0; 16];
+        entropy[6..].copy_from_slice(&digest[..10]);
+        let principal = format!("attempt:{}:{}", analyst.id, scope.rev);
+        let edit = TaskEditRequest {
+            id: Ulid::from_parts(now as u64, u128::from_be_bytes(entropy)).to_string(),
+            task_id: scope.task.clone(),
+            expected_rev: scope.rev,
+            definition: edited_definition_on(tx, scope, proposed)?,
+            field_intent: None,
+        };
+        let policy = core::SecretPolicy::default();
+        let admission =
+            TaskAdmission::prepare(&principal, &edit.id, "task.edit", &edit, &policy, now)?;
+        let change = Store::commit_task_edit_tx(
+            tx,
+            admission,
+            &principal,
+            &edit,
+            (Ok(()), None),
+            None,
+            now,
+        )?;
+        return analysis_resolved_tx(
+            tx,
+            scope,
+            &verdict.request.id,
+            change.value.status,
+            change.events,
+            now,
+        );
+    }
     let aggregate: bool = db!(tx.query_row(
         "SELECT mode='aggregate' FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
         params![scope.task, scope.rev, scope.r#gen],
         |row| row.get(0),
     ));
+    // Only legacy Edit receipts without a proposal reach this continuation.
     let resume = if !aggregate
         && matches!(
             verdict.request.verdict,
@@ -1221,13 +1282,31 @@ fn apply_analysis_proposal_tx(
          WHERE packet_digest=?1 AND closed_at IS NULL",
         params![packet, now, restart_clean],
     ));
-    let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
+    let events = persist_task_result_transition_tx(tx, &transition, now)?;
+    analysis_resolved_tx(
+        tx,
+        scope,
+        &verdict.request.id,
+        transition.state.status,
+        events,
+        now,
+    )
+}
+
+fn analysis_resolved_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    verdict_id: &str,
+    status: TaskStatus,
+    mut events: Vec<Event>,
+    now: i64,
+) -> Result<Vec<Event>> {
     events.push(insert_task_event(
         tx,
         now,
         "task.analysis_resolved",
         &scope.task,
-        json!({"scope":scope,"verdict_id":verdict.request.id,"status":transition.state.status}),
+        json!({"scope":scope,"verdict_id":verdict_id,"status":status}),
     )?);
     Ok(events)
 }

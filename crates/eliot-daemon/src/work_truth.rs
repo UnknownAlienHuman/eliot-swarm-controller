@@ -35,15 +35,33 @@ pub(crate) fn workspace_card_guidance(role: eliot_core::AttemptRole, base: &str)
 
 pub(crate) fn matches_workspace_card(
     workspace: &eliot_store::TaskWorkspaceCustody,
-    definition: &[u8],
+    revision: i64,
+    definition: &eliot_core::api::TaskDefinition,
+    history: Option<&eliot_store::TaskRequestHistory>,
     actual: &[u8],
-) -> bool {
-    // Older daemons wrote just the definition. Never trust a base read from the file.
-    actual == definition
-        || workspace.comparison_base().is_some_and(|base| {
-            actual.strip_prefix(definition)
-                == Some(workspace_card_guidance(workspace.attempt.role, base).as_bytes())
-        })
+) -> Result<bool> {
+    // Policy may have changed since dispatch. Reproduce the full, omitted-original
+    // and legacy cards from Store, never from file text.
+    let editor = history.map(|entry| entry.editor.as_str());
+    let original = history.and_then(|entry| entry.original.as_deref());
+    for (editor, original) in [(editor, original), (editor, None), (None, None)] {
+        let card = task_inputs::render_card(
+            &workspace.scope.task,
+            revision,
+            definition,
+            editor,
+            original,
+        )?;
+        if actual == card.as_bytes()
+            || workspace.comparison_base().is_some_and(|base| {
+                actual.strip_prefix(card.as_bytes())
+                    == Some(workspace_card_guidance(workspace.attempt.role, base).as_bytes())
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 const GIT_TIME: Duration = Duration::from_secs(30);

@@ -18,7 +18,7 @@ fn task_reporting_instructions(role: Option<eliot_core::AttemptRole>) -> &'stati
             "Before ending the turn, call swarm_run with command=task.verdict and args containing id, kind=review, the exact assigned subject, verdict=accept or reject, and evidence. Keep the mutation id and receipt. If the outcome is uncertain, check it using the same id; do not automatically retry."
         }
         Some(AttemptRole::Analyst) => {
-            "Before ending the turn, call swarm_run with command=task.verdict and args containing id, kind=analysis, the exact assigned subject, verdict, and evidence. For verdict=split, include split_plan. Keep the mutation id and receipt. If the outcome is uncertain, check it using the same id; do not automatically retry."
+            "Before ending the turn, call swarm_run with command=task.verdict and args containing id, kind=analysis, the exact assigned subject, verdict, and evidence. For verdict=split, include split_plan. For verdict=edit, include an edit object with source_request, goal and criteria. Keep the mutation id and receipt. If the outcome is uncertain, check it using the same id; do not automatically retry."
         }
         Some(AttemptRole::Manager) => {
             "Before ending the turn, call swarm_run with command=task.plan and args containing id, the assigned task_id, rev, gen, attempt_id, and full_next_child_set. Keep the mutation id and receipt. If the outcome is uncertain, check it using the same id; do not automatically retry."

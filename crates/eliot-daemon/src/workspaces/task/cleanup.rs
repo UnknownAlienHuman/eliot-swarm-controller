@@ -35,24 +35,31 @@ impl WorkspaceManager {
             .and_then(|text| text.strip_prefix("+++\n"))
             .and_then(|text| text.split_once("\n+++\n"))
             .and_then(|(header, _)| toml::from_str::<toml::Table>(header).ok())
-            .and_then(|header| header.get("rev").and_then(toml::Value::as_integer));
-        let Some(revision) = revision else {
-            return Ok(false);
-        };
-        let definition = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.task_cleanup_card_definition(scope, revision))?;
-        let Some(definition) = definition else {
-            return Ok(false);
-        };
-        let expected =
-            crate::work_truth::render_task_definition(&scope.task, revision, &definition)?;
-        Ok(crate::work_truth::matches_workspace_card(
-            workspace,
-            expected.as_bytes(),
-            bytes,
-        ))
+            .and_then(|header| header.get("rev").and_then(toml::Value::as_integer))
+            .unwrap_or(workspace.attempt.authorized_rev);
+        self.inner.store.read(|snapshot| {
+            let retained;
+            let definition = if revision == workspace.attempt.authorized_rev
+                && let Some(definition) = &workspace.task_definition
+            {
+                definition
+            } else {
+                retained = snapshot.task_cleanup_card_definition(scope, revision)?;
+                let Some(definition) = &retained else {
+                    return Ok(false);
+                };
+                definition
+            };
+            crate::work_truth::matches_workspace_card(
+                workspace,
+                revision,
+                definition,
+                snapshot
+                    .task_request_history(&scope.task, revision)?
+                    .as_ref(),
+                bytes,
+            )
+        })
     }
 
     pub(crate) async fn cleanup_task_workspace(
@@ -883,24 +890,9 @@ impl TaskCleanupGit {
                 "Task Workspace contains unexpected scratch files",
             ));
         }
-        let scope = &step.workspace.scope;
-        let authorized_card = step
-            .workspace
-            .task_definition
-            .as_ref()
-            .map(|definition| {
-                crate::work_truth::render_task_definition(
-                    &scope.task,
-                    step.workspace.attempt.authorized_rev,
-                    definition,
-                )
-            })
-            .transpose()?;
         let parent = Directory::open(&parent)?;
         let bytes = crate::platform::script_file::read(&mut parent.file("task.md")?)?;
-        if !authorized_card.is_some_and(|card| {
-            crate::work_truth::matches_workspace_card(&step.workspace, card.as_bytes(), &bytes)
-        }) && !manager
+        if !manager
             .matches_retained_task_card(&step.workspace, &bytes)
             .await?
         {

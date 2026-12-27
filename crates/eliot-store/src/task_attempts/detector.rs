@@ -74,7 +74,7 @@ impl TaskDetectorSteer {
         } else if self.op_id.starts_with(EXECUTOR_REQUEST) {
             "Your turn ended without a Task result. Submit task.done with your result, or task.blocked with the specific blocker. In either case, set rev to the Task revision you received and worked on."
         } else if self.op_id.starts_with(ANALYST_REQUEST) {
-            "Your turn ended without an analysis verdict. Submit task.verdict now with kind=analysis, the exact assigned subject, verdict, and evidence. For verdict=split, include split_plan."
+            "Your turn ended without an analysis verdict. Submit task.verdict now with kind=analysis, the exact assigned subject, verdict, and evidence. For split, include split_plan; for edit, include an edit object with source_request, goal and criteria."
         } else if self.op_id.starts_with(MANAGER_REQUEST) {
             "Your turn ended without a plan. Submit task.plan now with the assigned task_id, rev, gen, attempt_id, and full_next_child_set."
         } else if self.op_id.starts_with(OWNER_STEER) {

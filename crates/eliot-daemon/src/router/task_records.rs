@@ -23,6 +23,15 @@ use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 mod secret_scan;
 
+/// The parts of a launch that an ordinary Task definition cannot express.
+struct GoalLaunch<'a> {
+    command: &'a SubmitCommand,
+    project_policy: Option<eliot_core::api::ProjectPolicyConfig>,
+    revisions: (i64, i64),
+    binding: Option<eliot_store::TaskLaunchBinding>,
+    check_binding: Option<eliot_store::TaskLaunchCheckBinding>,
+}
+
 enum TurnControl<'a> {
     Steer(&'a TaskSteerRequest),
     Interrupt(&'a TaskInterruptRequest),
@@ -218,7 +227,18 @@ impl Router {
         params: RpcParams<'_, TaskCreateRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<TaskMutationResponse>> {
-        let request = params.decode()?;
+        task_reply(
+            self.admit_task_create(params.decode()?, principal, None)
+                .await?,
+        )
+    }
+
+    async fn admit_task_create(
+        &self,
+        request: TaskCreateRequest,
+        principal: &Principal,
+        launch: Option<GoalLaunch<'_>>,
+    ) -> Result<TaskMutationResponse> {
         let local_manager = matches!(principal, Principal::Agent { .. });
         let caller = principal.task_caller();
         if local_manager {
@@ -232,6 +252,28 @@ impl Router {
         let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
         let (change, boundary) = {
+            // Keep launch policy stable through commit. A replay still wins
+            // over a failed policy or scope inspection.
+            let _settings = if launch.is_some() {
+                Some(self.inner.store.settings.read().await)
+            } else {
+                None
+            };
+            let verified_policy = (|| {
+                if let Some(goal) = &launch
+                    && goal.command.args.get("no_policy").is_none()
+                    && crate::config::load_project_registration_config(&self.inner.data_root)?
+                        .into_iter()
+                        .find(|project| project.id == request.definition.project_id)
+                        .is_none_or(|project| project.policy != goal.project_policy)
+                {
+                    return Err(Error::new(
+                        ErrorCode::StaleSubject,
+                        "Goal launch policy changed before admission",
+                    ));
+                }
+                Ok(())
+            })();
             let (mut store, admission) = if local_manager {
                 (self.inner.store.admission().await, None)
             } else {
@@ -243,7 +285,25 @@ impl Router {
             // The Store reads the workflow head inside the Task commit, so an
             // unrelated write between admission and commit cannot invalidate it.
             let change = crate::rpc_latency::measure_admission(|| {
-                store.create_task(&caller, &request, scope_admission, &policy, now_ms())
+                if let Some(goal) = launch {
+                    if let Some(receipt) = store.launch_task_receipt(goal.command)? {
+                        return Ok(eliot_store::Change::without_events(receipt));
+                    }
+                    self.check_command_admission_mode("launch")?;
+                    verified_policy?;
+                    scope_admission?;
+                    store.create_task_from_launch(
+                        goal.command,
+                        request.definition,
+                        goal.revisions,
+                        goal.binding,
+                        goal.check_binding,
+                        &policy,
+                        now_ms(),
+                    )
+                } else {
+                    store.create_task(&caller, &request, scope_admission, &policy, now_ms())
+                }
             })?;
 
             (
@@ -259,7 +319,7 @@ impl Router {
             crate::rpc_latency::record_owner_ack();
         }
         self.publish_locked(&change.events);
-        task_reply(change.value)
+        Ok(change.value)
     }
 
     pub(super) async fn task_adopt(
@@ -685,13 +745,19 @@ impl Router {
         } else {
             None
         };
+        // Deliver required sources into the candidate copy. The original
+        // launch stays authoritative for the Task launch binding and replay.
+        if candidate.args["text"]
+            .as_str()
+            .is_none_or(|text| text.trim().is_empty())
+        {
+            candidate.args["text"] = json!(goal.text);
+        }
+        self.deliver_sources(&mut candidate, None).await?;
+        self.reject_secret_command_args(&candidate)?;
         let definition = TaskDefinition {
-            project_id: project.clone(),
-            source_request: launch.args["text"]
-                .as_str()
-                .filter(|text| !text.trim().is_empty())
-                .unwrap_or(&goal.text)
-                .to_owned(),
+            project_id: project,
+            source_request: required_text(&candidate.args, "text")?.to_owned(),
             goal: goal.text,
             criteria: vec![format!("check: {check}")],
             scope: goal.scope,
@@ -705,63 +771,20 @@ impl Router {
             depends: Vec::new(),
         };
         definition.validate()?;
-        self.task_scope_admission(&definition).await?;
-        let secrets = self.secret_policy_snapshot();
-        if let Some(receipt) = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.launch_task_receipt(launch))?
-        {
-            return Ok(Some(receipt));
-        }
-        let (change, boundary) = {
-            let _settings = self.inner.store.settings.read().await;
-            // Keep the verified policy stable through admission. Replay takes
-            // precedence even when the current configuration is unavailable.
-            let verified_policy = (|| {
-                if candidate.args.get("no_policy").is_none() {
-                    let current_policy =
-                        crate::config::load_project_registration_config(&self.inner.data_root)?
-                            .into_iter()
-                            .find(|registered| registered.id == project)
-                            .ok_or_else(|| {
-                                Error::new(
-                                    ErrorCode::StaleSubject,
-                                    "Goal launch policy changed before admission",
-                                )
-                            })?
-                            .policy;
-                    if current_policy != project_policy {
-                        return Err(Error::new(
-                            ErrorCode::StaleSubject,
-                            "Goal launch policy changed before admission",
-                        ));
-                    }
-                }
-                Ok::<_, Error>(())
-            })();
-            let (mut store, admission) = self.lock_after_task_controls(false).await?;
-            if let Some(receipt) = store.launch_task_receipt(launch)? {
-                return Ok(Some(receipt));
-            }
-            self.check_command_admission_mode("launch")?;
-            verified_policy?;
-            let change = store.create_task_from_launch(
-                launch,
-                definition,
-                (policy.workflow_rev, registration.revision),
-                binding,
-                check_binding,
-                &secrets,
-                now_ms(),
-            )?;
-            drop(admission);
-            let boundary = store.into_task_control_boundary(None);
-            (change, boundary)
+        let request = TaskCreateRequest {
+            id: launch.id.clone(),
+            definition,
         };
-        self.flush_task_controls(boundary).await?;
-        self.publish_locked(&change.events);
-        Ok(Some(change.value))
+        let goal = GoalLaunch {
+            command: launch,
+            project_policy,
+            revisions: (policy.workflow_rev, registration.revision),
+            binding,
+            check_binding,
+        };
+        self.admit_task_create(request, principal, Some(goal))
+            .await
+            .map(Some)
     }
 
     /// The path inspection precedes admission. Carry its registration fence
@@ -1136,7 +1159,6 @@ impl Router {
             ));
         };
         let request = params.decode()?;
-        request.validate()?;
         let policy = self.secret_policy_snapshot();
         if policy.contains_text(&request.id)
             || request
@@ -1156,6 +1178,10 @@ impl Router {
                 .split_plan
                 .as_ref()
                 .is_some_and(|plan| policy.contains_native_value(&serde_json::json!(plan)))
+            || request
+                .edit
+                .as_ref()
+                .is_some_and(|edit| policy.contains_native_value(&json!(edit)))
         {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
@@ -1302,9 +1328,14 @@ impl Router {
             if is_detail {
                 task.set_title(&definition.goal, &policy);
             }
+            let history = if is_detail || request.section == "task.md" {
+                store.task_request_history(&task.task_id, task.rev)?
+            } else {
+                None
+            };
             let mut response = crate::work_truth::task_record_reads::read_task_definition_section(
                 task,
-                &definition,
+                (&definition, history.as_ref()),
                 attempt,
                 claim_blocker,
                 section_value,

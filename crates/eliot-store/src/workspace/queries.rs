@@ -372,6 +372,7 @@ pub struct StandWorkspaceRecord {
     /// Stand cleanup uses it to prove the Attempt is stopped and to admit only
     /// the exact generated `.swarm/task.md` file as managed scratch.
     pub task_custody: Option<TaskWorkspaceCustody>,
+    pub task_history: Option<crate::TaskRequestHistory>,
     pub task_attempt_status: Option<eliot_core::AttemptStatus>,
     pub task_cleanup_pending: bool,
     /// Recorded runtime process of the dispatching start intent, if any.
@@ -444,6 +445,7 @@ impl Store {
                     preparation,
                     scratch,
                     task_custody: None,
+                    task_history: None,
                     task_attempt_status: None,
                     task_cleanup_pending: false,
                     task_process_identity: None,
@@ -559,6 +561,11 @@ impl Store {
                     records.push(StandWorkspaceRecord {
                         preparation,
                         scratch: vec![".swarm".to_owned()],
+                        task_history: crate::tasks::task_request_history_on(
+                            &connection,
+                            &custody.scope.task,
+                            custody.attempt.authorized_rev,
+                        )?,
                         task_custody: Some(custody),
                         task_attempt_status: Some(attempt_status),
                         task_cleanup_pending,

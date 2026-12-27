@@ -14,7 +14,7 @@ const MAX_TASK_SECTION_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn read_task_definition_section(
     task: TaskSummary,
-    definition: &TaskDefinition,
+    (definition, history): (&TaskDefinition, Option<&eliot_store::TaskRequestHistory>),
     attempt: Option<TaskAttempt>,
     claim_blocker: Option<ClaimBlocker>,
     section_value: Option<Value>,
@@ -30,7 +30,7 @@ pub(crate) fn read_task_definition_section(
     let section = request.section.as_str();
     let text = match section {
         "task.md" | "detail" => redact_record(
-            &render_task_definition(&task.task_id, task.rev, definition)?,
+            &render_task_definition(&task.task_id, task.rev, definition, history, policy)?,
             policy,
         ),
         "request" => redact_record(&definition.source_request, policy),

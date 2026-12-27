@@ -497,6 +497,7 @@ impl PluginHost {
             text.push_str(&crate::work_truth::render_task_input_context(
                 &scope,
                 &definition,
+                store.task_request_history(&scope.task, scope.rev)?.as_ref(),
                 evidence.as_ref(),
                 &policy,
             )?);
