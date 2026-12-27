@@ -660,7 +660,7 @@ fn print_task_detail(response: &TaskGetResponse, detail: &eliot_core::api::TaskD
     }
     if let Some(stop) = &detail.stop {
         outln!(
-            "  Stop {:?} revision {} generation {} attempt {} operation {}",
+            "  Recorded Stop {:?} revision {} generation {} attempt {} operation {}",
             stop.status,
             stop.scope.rev,
             stop.scope.r#gen,
@@ -669,7 +669,7 @@ fn print_task_detail(response: &TaskGetResponse, detail: &eliot_core::api::TaskD
         );
         match stop.proof_at_ms {
             Some(at) => outln!("    Proof timestamp (ms): {at}"),
-            None => outln!("    No proof timestamp recorded."),
+            None => outln!("    Proof timestamp unavailable in this view."),
         }
     }
     if detail.history.attempts.is_empty() {
