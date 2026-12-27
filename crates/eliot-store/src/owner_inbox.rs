@@ -35,9 +35,12 @@ pub(crate) const SWITCH_FENCE_NEEDS_OWNER: &str = "switch_checkout_release_needs
 pub(crate) const PROBE_RECOVERY_NEEDS_OWNER: &str = "provider_probe_artifact_unknown";
 pub(crate) const RESTART_CAPACITY_NEEDS_OWNER: &str = "restart_capacity_custody_unproven";
 const CLEANUP_WORKTREES_SUBJECT: &str = "automatic-sweep";
+const MISSING_REPOSITORIES_SUBJECT: &str = "archived-worktrees-missing-repository";
 const ARCHIVED_UNKNOWN_COMMANDS_SUBJECT: &str = "archived-unknown-commands";
 const ARCHIVED_UNKNOWN_TURNS_SUBJECT: &str = "archived-unknown-turns";
-const ARCHIVED_UNKNOWN_LISTED: usize = 8;
+const ARCHIVED_RECEIPTS_LISTED: usize = 8;
+const ARCHIVED_UNKNOWN_DESCRIPTION: &str =
+    "retained unknown receipts on archived generations with proven exit";
 const TASK_OWNER_WAIT_PAGE_SIZE: usize = 100;
 
 fn queued_sends_blocked_by(
@@ -256,6 +259,10 @@ pub(crate) fn project_item(
         OwnerInboxKind::CleanupWorktrees => {
             return if subject == CLEANUP_WORKTREES_SUBJECT {
                 cleanup_worktrees_item(db, now)
+            } else if subject == MISSING_REPOSITORIES_SUBJECT {
+                let mut rows = Vec::new();
+                project_worktree_receipts(db, now, &mut rows, &[])?;
+                Ok(rows.into_iter().find(|item| item.subject == subject))
             } else {
                 Ok(None)
             };
@@ -286,6 +293,9 @@ pub(crate) fn project_item(
             }
             Some(("restart-capacity", key)) if kind == OwnerInboxKind::Stuck => {
                 (project_restart_capacity, key)
+            }
+            Some(("worktree-removal", scope)) if kind == OwnerInboxKind::Stuck => {
+                (project_work_not_in_git, scope)
             }
             Some(("launch", id)) => (project_launch_intents, id),
             Some((agent, generation))
@@ -341,7 +351,7 @@ pub(crate) fn project_item(
                 &[&agent, &generation, &native_id],
             )?;
         }
-        "work_not_in_git" => {
+        "work_not_in_git" | "worktree-removal" => {
             let mut parts = key.splitn(3, ':');
             let (Some(agent), Some(generation)) = (parts.next(), parts.next()) else {
                 return Ok(None);
@@ -1395,10 +1405,11 @@ fn project_unknown_commands(
         items.push(projected);
     }
     if !skipped.is_empty() {
-        items.push(archived_unknown_item(
+        items.push(archived_receipts(
             OwnerInboxKind::UnknownCommand,
             ARCHIVED_UNKNOWN_COMMANDS_SUBJECT,
             "archived_unknown_commands_retained",
+            ARCHIVED_UNKNOWN_DESCRIPTION,
             &skipped,
             now,
             "No action is required: these commands stay unknown because their generations ended and were archived with proven owned exit and drained readers. If you can verify an exact outcome from retained history, resolve the individual receipt.",
@@ -1494,10 +1505,11 @@ fn project_unknown_turns(
         items.push(projected);
     }
     if !skipped.is_empty() {
-        items.push(archived_unknown_item(
+        items.push(archived_receipts(
             OwnerInboxKind::UnknownTurn,
             ARCHIVED_UNKNOWN_TURNS_SUBJECT,
             "archived_unknown_turns_retained",
+            ARCHIVED_UNKNOWN_DESCRIPTION,
             &skipped,
             now,
             "No action is required: these turns stay unknown because their generations ended and were archived with proven owned exit and drained readers. If you can verify an exact terminal outcome from the retained native session and history, resolve the individual turn.",
@@ -2165,14 +2177,26 @@ fn project_work_not_in_git(
         items.push(checkpoint);
     }
     drop(stmt);
+    project_worktree_receipts(db, now, items, bindings)
+}
+
+fn project_worktree_receipts(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    bindings: &[&dyn ToSql],
+) -> eliot_core::Result<()> {
+    use crate::workspace::RetainedRemoval;
+    let mut absent = Vec::new();
     let mut stmt = projection_query(
         db,
         "SELECT w.agent, w.target_generation, w.updated_at, w.repo_path, w.worktree_path,
-                w.requested_branch, c.checkpoint_ref, w.outcome, c.state IS NULL
+                w.requested_branch, c.checkpoint_ref, w.outcome, c.state IS NULL,
+                CASE WHEN w.phase='ready' THEN w.start_command_id END, a.archived
          FROM workspaces w JOIN agents a ON a.id = w.agent
          LEFT JOIN git_checkpoints c
              ON c.agent = w.agent AND c.generation = w.target_generation
-         WHERE w.phase = 'removed' AND a.archived = 0
+         WHERE ((w.phase = 'removed' AND a.archived = 0
            AND json_extract(w.outcome,'$.result.directory_absent_before_remove') = 1
            AND (c.state = 'snapshot'
                 OR (json_extract(w.outcome,'$.last_available_git_observation.dirty') = 1
@@ -2180,7 +2204,13 @@ fn project_work_not_in_git(
                          OR json_extract(w.outcome,'$.work_in_git.dirty_digest') IS NOT
                             json_extract(w.outcome,'$.last_available_git_observation.dirty_digest')
                          OR json_extract(w.outcome,'$.work_in_git.head') IS NOT
-                            json_extract(w.outcome,'$.last_available_git_observation.head'))))",
+                            json_extract(w.outcome,'$.last_available_git_observation.head')))))
+            OR (w.phase = 'ready' AND json_valid(w.outcome)
+                AND json_extract(w.outcome,'$.stage') = 'removal'
+                AND json_extract(w.outcome,'$.result.state') = 'failed'
+                AND EXISTS (SELECT 1 FROM artifacts art
+                    WHERE art.agent=w.agent AND art.path=w.worktree_path
+                      AND art.cleanup_rank=1 AND art.cleanup_state='registered')))",
         "w.agent = ?1 AND w.target_generation = ?2",
         bindings,
     )?;
@@ -2196,13 +2226,59 @@ fn project_work_not_in_git(
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, bool>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, bool>(10)?,
             ))
         })
         .map_err(sql_error!())?;
     for row in rows {
-        let (agent, generation, since, repo, worktree, branch, checkpoint, outcome, no_checkpoint) =
-            row.map_err(sql_error!())?;
+        let (
+            agent,
+            generation,
+            since,
+            repo,
+            worktree,
+            branch,
+            checkpoint,
+            outcome,
+            no_checkpoint,
+            failed_start,
+            archived,
+        ) = row.map_err(sql_error!())?;
         let outcome: Value = super::decode_json(&outcome)?;
+        if let Some(start) = failed_start {
+            let id = match crate::Store::failed_worktree_removal_on(
+                db, agent, generation, &start, &outcome,
+            )? {
+                Some(RetainedRemoval::CheckGit(id)) => id,
+                Some(RetainedRemoval::MissingRepository(id)) if archived && bindings.is_empty() => {
+                    absent.push((format!("a{agent} g{generation}: {id}"), since));
+                    continue;
+                }
+                _ => continue,
+            };
+            let mut blocked = item(
+                OwnerInboxKind::Stuck,
+                format!("worktree-removal:a{agent}:g{generation}"),
+                format!("{id}:{since}"),
+                now,
+                since,
+                "prior_cleanup_attempt",
+                None,
+                vec![action("inspect", "command.get", json!({"id": id}))],
+            );
+            let code = outcome["result"]["code"].as_str().unwrap_or("failed");
+            blocked.detail = Some(format!(
+                "Worktree removal {id} for a{agent} generation {generation} failed ({code}). A Git write may have run."
+            ));
+            blocked.instructions = Some(format!(
+                "Inspect swarm cmd show {id}, the archive ref, branch and worktree registration before any further removal."
+            ));
+            blocked.blocks_work = true;
+            blocked.outcome_unknown = true;
+            items.push(blocked);
+            continue;
+        }
         let observed = recorded_missing_work(db, agent, generation, &worktree, &outcome)?;
         let agent = format!("a{agent}");
         let mut choices = vec![action("inspect", "agent.get", json!({"id": &agent}))];
@@ -2255,7 +2331,117 @@ fn project_work_not_in_git(
         });
         items.push(missing);
     }
+    if !absent.is_empty() {
+        items.push(archived_receipts(
+            OwnerInboxKind::CleanupWorktrees,
+            MISSING_REPOSITORIES_SUBJECT,
+            "worktree_frozen_repository_absent",
+            "archived worktree removals found no source repository",
+            &absent,
+            now,
+            "These commands dispatched no Git writes. Run swarm why <command-id> for a listed receipt. If still missing, restore the original checkout and Git common directory. The branch and registration were not verified.",
+        ));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn archived_worktree_keeps_its_fenced_removal_visible() {
+    crate::store_regression_tests::register_test_harness_metadata();
+    let path = std::env::temp_dir().join(format!("swarm-removal-{}.db", ulid::Ulid::generate()));
+    let store = crate::Store::open(&path).unwrap();
+    let db = &store.connection;
+    // A legacy removal lacks start_command_id and generation on the marker.
+    db.execute_batch(
+        r#"INSERT INTO agents(id,generation,project,harness,profile,profile_snapshot,
+               state,origin,observe_only,depth,control,created_at,updated_at,chat,project_scope,archived)
+           VALUES(1,2,'fixture','fixture','fixture','{}','stopped','native',0,0,'self',10,10,0,'fixture',1);
+           INSERT INTO commands(id,principal,method,payload_digest,target,generation,verb,
+               args,state,outcome,created_at,updated_at,config_revision)
+           VALUES('start','owner','command.submit',zeroblob(32),1,2,'launch','{}','applied',NULL,10,10,0),
+                 ('remove','owner','command.submit',zeroblob(32),1,2,'worktree.remove',
+                  '{"target_generation":2}','failed',
+                  '{"stage":"removal","command_id":"remove","native_git_write_dispatched":true,
+                    "result":{"state":"failed","code":"unavailable"}}',20,20,0);
+           INSERT INTO workspaces(id,agent,target_generation,start_command_id,project,repo_path,repo_common_dir,
+               requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at,outcome)
+           SELECT 'agent:1',1,2,'start','fixture','repo','common','branch','base','path','[]','ready',20,outcome
+           FROM commands WHERE id='remove';
+           INSERT INTO artifacts(id,agent,generation,path,body,seq,custody_namespace)
+           VALUES('tree',1,2,'path','{"kind":"worktree","state":"registered"}',1,
+               (SELECT namespace FROM custody_binding WHERE singleton=1));"#,
+    ).unwrap();
+    let read = || {
+        let workspace = store.get_workspace("a1").unwrap().unwrap();
+        let id = store.failed_worktree_removal(&workspace).unwrap();
+        let item = project_item(db, OwnerInboxKind::Stuck, "worktree-removal:a1:g2", 30).unwrap();
+        (id, item)
+    };
+    let (id, item) = read();
+    assert_eq!(id.as_deref(), Some("remove"));
+    let item = item.unwrap();
+    assert!(item.outcome_unknown && item.blocks_work);
+    assert_eq!(item.choices.len(), 1);
+    assert_eq!(item.choices[0].method, "command.get");
+    assert_eq!(item.choices[0].args["id"], "remove");
+    db.execute(
+        r#"UPDATE commands SET args='{"target_generation":1}' WHERE id='remove'"#,
+        [],
+    )
+    .unwrap();
+    assert!(matches!(read(), (None, None)));
+    db.execute(
+        r#"UPDATE commands SET generation=1, args='{"target_generation":2}' WHERE id='remove'"#,
+        [],
+    )
+    .unwrap();
+    assert!(matches!(read(), (Some(_), Some(_))));
+    db.execute("UPDATE commands SET args='{}' WHERE id='remove'", [])
+        .unwrap();
+    assert!(matches!(read(), (None, None)));
+    db.execute("UPDATE commands SET generation=2 WHERE id='remove'", [])
+        .unwrap();
+    assert!(matches!(read(), (Some(_), Some(_))));
+    db.execute_batch(
+        "UPDATE commands SET outcome=json_set(outcome,'$.native_git_write_dispatched',json('false')) WHERE id='remove';
+         UPDATE workspaces SET outcome=(SELECT outcome FROM commands WHERE id='remove') WHERE agent=1;"
+    ).unwrap();
+    assert!(matches!(read(), (None, None)));
+    // A complete, no-write absence receipt is not a fence against observing
+    // a restored repository. It remains discoverable without the command ID.
+    let summary = |at| {
+        project_item(
+            db,
+            OwnerInboxKind::CleanupWorktrees,
+            MISSING_REPOSITORIES_SUBJECT,
+            at,
+        )
+        .unwrap()
+    };
+    assert!(summary(30).is_none());
+    db.execute_batch(
+        r#"UPDATE commands SET args='{"target_generation":2,"observe_missing":true}',
+           outcome=json_set(outcome,'$.start_command_id','start','$.generation',2,
+                '$.result.code','worktree_frozen_repository_absent') WHERE id='remove';"#,
+    )
+    .unwrap();
+    assert!(summary(30).is_none());
+    db.execute("UPDATE workspaces SET outcome=(SELECT outcome FROM commands WHERE id='remove') WHERE agent=1",[]).unwrap();
+    assert!(matches!(read(), (None, None)));
+    let group = summary(30).unwrap();
+    assert!(!group.outcome_unknown && !group.blocks_work && group.choices.is_empty());
+    assert!(group.detail.as_deref().unwrap().contains("a1 g2: remove"));
+    assert!(group.instructions.as_deref().unwrap().contains("swarm why"));
+    assert_eq!(group.revision, summary(40).unwrap().revision);
+    let mut items = Vec::new();
+    project_worktree_receipts(db, 30, &mut items, &[]).unwrap();
+    assert_eq!(items, [group]);
+    db.execute("UPDATE commands SET outcome=json_set(outcome,'$.native_git_write_dispatched',json('true')) WHERE id='remove'",[]).unwrap();
+    assert!(summary(40).is_none());
+    assert!(matches!(read(), (Some(_), Some(_))));
+    drop(store);
+    std::fs::remove_file(path).unwrap();
 }
 
 fn project_holds(
@@ -3541,13 +3727,13 @@ fn action(choice: &str, method: &str, args: Value) -> OwnerAction {
         },
     }
 }
-/// One low-priority item for unknown receipts skipped on archived generations
-/// with proven exit: the rows linger without an outcome, so they stay visible
-/// instead of silent. Deliberately choiceless and untallied.
-fn archived_unknown_item(
+/// One read-only item per cause. Bound the examples but bind its revision
+/// to the whole set so adding or losing an unlisted receipt breaks snooze.
+fn archived_receipts(
     kind: OwnerInboxKind,
     subject: &str,
     reason: &str,
+    description: &str,
     skipped: &[(String, i64)],
     now: i64,
     instructions: &str,
@@ -3557,18 +3743,15 @@ fn archived_unknown_item(
     let since = skipped.iter().map(|(_, since)| *since).min().unwrap_or(now);
     let listed = ids
         .iter()
-        .take(ARCHIVED_UNKNOWN_LISTED)
+        .take(ARCHIVED_RECEIPTS_LISTED)
         .copied()
         .collect::<Vec<_>>()
         .join(", ");
-    let mut detail = format!(
-        "{} retained unknown receipts on archived generations with proven exit: {listed}",
-        ids.len()
-    );
-    if ids.len() > ARCHIVED_UNKNOWN_LISTED {
+    let mut detail = format!("{} {description}: {listed}", ids.len());
+    if ids.len() > ARCHIVED_RECEIPTS_LISTED {
         detail.push_str(&format!(
             " and {} more",
-            ids.len() - ARCHIVED_UNKNOWN_LISTED
+            ids.len() - ARCHIVED_RECEIPTS_LISTED
         ));
     }
     let mut projected = item(

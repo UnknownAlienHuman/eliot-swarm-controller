@@ -178,6 +178,83 @@ impl Store {
     pub fn worktree_failure_may_have_effect(outcome: &Value) -> bool {
         worktree_failure_may_have_effect(outcome)
     }
+
+    /// The same retained refusal drives both the reconciliation hint and Inbox.
+    /// This never resolves an effect or replaces the admission fence.
+    pub fn failed_worktree_removal(
+        &self,
+        workspace: &WorkspacePreparation,
+    ) -> Result<Option<String>> {
+        let Some(marker) = &workspace.outcome else {
+            return Ok(None);
+        };
+        let failure = Self::failed_worktree_removal_on(
+            &self.connection,
+            parse_agent_id(&workspace.agent)?,
+            workspace.target_generation,
+            &workspace.start_command_id,
+            marker,
+        )?;
+        // Missing repositories still need fresh absence checks on a wake.
+        Ok(match failure {
+            Some(RetainedRemoval::CheckGit(id)) => Some(id),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn failed_worktree_removal_on(
+        conn: &Connection,
+        agent: i64,
+        generation: i64,
+        start: &str,
+        marker: &Value,
+    ) -> Result<Option<RetainedRemoval>> {
+        // Older markers omit the two scope fields. Never ignore a mismatch.
+        if marker["stage"] != "removal"
+            || marker["result"]["state"] != "failed"
+            || marker.get("start_command_id").is_some_and(|v| v != start)
+            || marker.get("generation").is_some_and(|v| v != generation)
+        {
+            return Ok(None);
+        }
+        let Some(id) = marker["command_id"].as_str() else {
+            return Ok(None);
+        };
+        let Some(record) = load_command_record(conn, id)? else {
+            return Ok(None);
+        };
+        let cmd = record.command;
+        // Admission freezes the workspace in args. The command generation
+        // belongs to the Agent and only scopes older commands without args.
+        let target = match cmd.args.get("target_generation") {
+            Some(value) => value.as_i64(),
+            None => cmd.generation,
+        };
+        let exact = record.target == Some(agent)
+            && cmd.verb == "worktree.remove"
+            && cmd.state == CommandState::Failed
+            && target == Some(generation);
+        let uncertain = worktree_failure_may_have_effect(marker)
+            || cmd
+                .outcome
+                .as_ref()
+                .is_some_and(worktree_failure_may_have_effect);
+        if !exact {
+            return Ok(None);
+        }
+        if uncertain {
+            return Ok(Some(RetainedRemoval::CheckGit(cmd.id)));
+        }
+        // Historical markers suffice to fence an uncertain write, but not
+        // to assert that Git never ran. Require both complete receipts.
+        let missing = marker["start_command_id"] == start
+            && marker["generation"] == generation
+            && marker["native_git_write_dispatched"] == false
+            && marker["result"]["code"] == "worktree_frozen_repository_absent"
+            && cmd.args["observe_missing"] == true
+            && cmd.outcome.as_ref() == Some(marker);
+        Ok(missing.then_some(RetainedRemoval::MissingRepository(cmd.id)))
+    }
 }
 
 pub(crate) fn require_workspace_owner_deletable(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
