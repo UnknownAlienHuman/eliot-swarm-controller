@@ -21,8 +21,6 @@ pub(super) struct LaunchRouting<'a> {
     pub(super) switch_source: Option<&'a Agent>,
     pub(super) switch_reuse_source_checkout: bool,
     pub(super) switch_allows_other_profiles: bool,
-    // Applies only while settling a retained growth switch.
-    pub(super) growth_switch: bool,
     pub(super) preview: bool,
     pub(super) harness_check_candidate: Option<&'a eliot_core::api::HarnessCandidate>,
 }
@@ -219,35 +217,6 @@ impl Router {
             )
         });
         Ok(candidates)
-    }
-
-    pub(super) async fn check_growth_switch_route(
-        &self,
-        source: &Agent,
-        candidate: &str,
-    ) -> Result<()> {
-        let mut snapshot = self.resolve_profile_cached(candidate)?;
-        crate::config::capture_native_store_inputs(
-            &mut snapshot,
-            self.inner.stand_store_root.as_deref(),
-        )?;
-        let withheld = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.withheld_provider_routes(source, now_ms()))?;
-        let route_withheld = eliot_core::provider_response_route_key(&snapshot)
-            .is_some_and(|key| withheld.contains(&key));
-        if route_withheld
-            || withheld.contains(&eliot_core::provider_profile_refusal_marker(candidate))
-        {
-            return Err(Error::new(
-                ErrorCode::ProviderRouteWithheld,
-                format!(
-                    "Preset {candidate} withheld a response for this task and is temporarily ineligible"
-                ),
-            ));
-        }
-        Ok(())
     }
 
     /// `routing.preview`: run the admission selection for `role` without a

@@ -313,7 +313,6 @@ impl Router {
             source_checkout_root,
             source_checkout_key,
             provider_failure,
-            profile_authority,
             owner_automation,
             continuation,
             requested_by,
@@ -394,22 +393,6 @@ impl Router {
                     .is_some_and(|choice| choice.owner_automation);
                 Some(self.route_provider_switch(&source, failure.kind, owner_automation).await?)
             } else {
-                if let Some(authority) = profile_authority {
-                    if eliot_core::provider_switch_authority(&source.profile_snapshot)? != authority
-                    {
-                        return Err(Error::new(
-                            ErrorCode::SourceIntegrity,
-                            "session growth switch source authority changed after reservation",
-                        ));
-                    }
-                    let candidate = request.launch.profile.as_deref().ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::Invalid,
-                            "session growth switch requires a named preset",
-                        )
-                    })?;
-                    self.check_growth_switch_route(&source, candidate).await?;
-                }
                 None
             }
             .map(|(route, choice)| {
@@ -509,18 +492,16 @@ impl Router {
                     super::SubmissionScope::Verify,
                     routing::LaunchRouting {
                         owner_automation,
-                        provider_source: (provider_failure.is_some()
-                            || profile_authority.is_some())
-                        .then_some(&source.profile_snapshot),
+                        provider_source: provider_failure
+                            .is_some()
+                            .then_some(&source.profile_snapshot),
                         switch_source: Some(&source),
                         // A targeted continuation always prepares a new worktree.
                         switch_reuse_source_checkout: target.is_none()
                             && reuse_source_checkout(&request.launch),
                         switch_allows_other_profiles: requested_by.is_none()
                             && provider_route.is_none()
-                            && profile_authority.is_none()
                             && request.launch.profile.is_some(),
-                        growth_switch: profile_authority.is_some(),
                         ..Default::default()
                     },
                 )

@@ -2033,11 +2033,8 @@ impl Router {
                     .to_owned();
                 let command_bound = if let Some(source) = routing.provider_source {
                     crate::adhoc::inherit_profile_command(&mut snapshot, source, &harness)?;
-                    let authority_matches = if routing.growth_switch {
-                        eliot_core::growth_switch_authority_matches(source, &snapshot)?
-                    } else {
-                        eliot_core::provider_failover_authority_matches(source, &snapshot)?
-                    };
+                    let authority_matches =
+                        eliot_core::provider_failover_authority_matches(source, &snapshot)?;
                     if !authority_matches {
                         return Err(Error::new(
                             ErrorCode::NotAllowed,

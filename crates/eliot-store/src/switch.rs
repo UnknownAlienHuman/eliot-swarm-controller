@@ -27,8 +27,6 @@ pub(super) use recovery::{
 const METHOD: &str = "swarm.switch";
 const PROVIDER_FAILURE: &str = "provider_failure";
 const PROVIDER_AUTHORITY: &str = "provider_authority";
-// Decode historical reservations so the original switch worker can settle them.
-const SESSION_GROWTH_AUTHORITY: &str = "session_growth_authority";
 const OWNER_AUTOMATION: &str = "owner_automation";
 const CONTINUATION: &str = "continuation";
 const REQUESTED_BY: &str = "requested_by";
@@ -418,7 +416,6 @@ pub struct SwitchWork {
     pub source_checkout_root: Option<String>,
     pub source_checkout_key: Option<String>,
     pub provider_failure: Option<ProviderSwitchFailure>,
-    pub profile_authority: Option<[u8; 32]>,
     pub owner_automation: bool,
     pub continuation: Option<SwitchContinuation>,
     /// The manager principal that requested this switch.
@@ -444,7 +441,6 @@ struct RetainedSwitch {
     target_checkout_root: Option<String>,
     target_checkout_key: Option<String>,
     provider_failure: Option<ProviderSwitchFailure>,
-    profile_authority: Option<[u8; 32]>,
     owner_automation: bool,
     continuation: Option<SwitchContinuation>,
     requested_by: Option<String>,
@@ -553,7 +549,6 @@ fn decode_switch(mut args: Value) -> Result<RetainedSwitch> {
     let args_map = args.as_object_mut().ok_or_else(malformed_switch)?;
     let failure = take_switch_field(args_map, PROVIDER_FAILURE)?;
     let authority = take_switch_field(args_map, PROVIDER_AUTHORITY)?;
-    let profile_authority = take_switch_field(args_map, SESSION_GROWTH_AUTHORITY)?;
     let owner_automation = take_switch_field(args_map, OWNER_AUTOMATION)?.unwrap_or(false);
     let continuation = take_switch_field(args_map, CONTINUATION)?;
     let requested_by = take_switch_field(args_map, REQUESTED_BY)?;
@@ -574,7 +569,6 @@ fn decode_switch(mut args: Value) -> Result<RetainedSwitch> {
         target_checkout_root,
         target_checkout_key,
         provider_failure: failure.map(|kind| ProviderSwitchFailure { kind, authority }),
-        profile_authority,
         owner_automation,
         continuation,
         requested_by,
@@ -1913,7 +1907,6 @@ impl Store {
                 target_checkout_root: _,
                 target_checkout_key: _,
                 provider_failure,
-                profile_authority,
                 owner_automation,
                 continuation,
                 requested_by,
@@ -1925,7 +1918,6 @@ impl Store {
             let owner_automation = owner_automation
                 || continuation.is_some()
                 || requested_by.is_some()
-                || profile_authority.is_some()
                 || command_cause_tx(&tx, id)?.is_some_and(|cause| cause.rule.is_some())
                 || (provider_failure.is_some()
                     && command_cause_tx(&tx, &request.task_command)?
@@ -2014,7 +2006,6 @@ impl Store {
                     source_checkout_root,
                     source_checkout_key,
                     provider_failure,
-                    profile_authority,
                     owner_automation,
                     continuation,
                     requested_by,
@@ -2135,7 +2126,6 @@ impl Store {
                 source_checkout_root,
                 source_checkout_key,
                 provider_failure,
-                profile_authority,
                 owner_automation,
                 continuation,
                 requested_by,
@@ -2224,11 +2214,7 @@ impl Store {
             } else {
                 require_switch_source_exit(&tx, id, source_stop, &source)?;
             }
-            if continuation.is_some()
-                || requested_by.is_some()
-                || provider_failure.is_some()
-                || profile_authority.is_some()
-            {
+            if continuation.is_some() || requested_by.is_some() || provider_failure.is_some() {
                 require_unwithheld_route(
                     &tx,
                     &agent,
@@ -2447,7 +2433,6 @@ impl Store {
                 Error::new(ErrorCode::SourceIntegrity, "switch launch Agent is missing")
             })?;
             let explicit_owner_profile = requested_by.is_none()
-                && profile_authority.is_none()
                 && continuation.is_none()
                 && provider_failure.is_none()
                 && !owner_automation
@@ -2561,7 +2546,6 @@ impl Store {
                 target_checkout_root,
                 target_checkout_key,
                 provider_failure,
-                profile_authority,
                 continuation,
                 requested_by,
                 target_project,
@@ -2614,7 +2598,6 @@ impl Store {
                     if continuation.is_some()
                         || requested_by.is_some()
                         || provider_failure.is_some()
-                        || profile_authority.is_some()
                     {
                         require_unwithheld_route(
                             &tx,
