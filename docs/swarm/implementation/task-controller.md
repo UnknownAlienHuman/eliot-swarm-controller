@@ -150,15 +150,12 @@ Bound launch writes require control journal compatibility version 2. Versions 0
 and 1 reject bound controls during rollback preflight. A transferred Workspace
 requires compatibility version 3. Production release `4cb6e303` advertises
 compatibility 4 and its rollback target `24a719a4` advertises compatibility 3;
-both decode version-3 control frames. Rollback preflight refuses compatibility
-version 2 while a transferred Workspace exists.
+both decode version-3 control frames.
 
 Compatibility version 5 also advertises the ability to finish an active
 `restart_clean` Workspace release. Versions 3 and 4 can decode its custody but
-cannot complete its nonterminal cleanup. Rollback preflight therefore refuses
-targets below version 5 while such a cleanup is unsettled. Once it completes,
-this condition no longer blocks rollback. This rollback boundary is checked
-against the same Store snapshot as the control journal.
+cannot complete its nonterminal cleanup. A published rollback first requires
+the previous release to open a copy of the current Store.
 
 A local secret scan retry arms its existing CheckRun receipt before starting
 the result-producing scanner. Stop or a changed Task scope revokes that
@@ -167,12 +164,6 @@ Workspace. On restart, confirmed exit without a result leaves the Task held
 and permits only a new explicit retry. Restoring a backup does not turn its
 queued or formerly unarmed scan into proof of absence. The separate scanner
 version and configuration probes do not carry a result receipt.
-
-Compatibility level 10 understands these retained scanner process receipts.
-Control journal framing is unchanged from level 9. This scanner check
-refuses an older rollback target while the selected Store contains an
-unresolved scanner process receipt. Older snapshots without that receipt
-column can still pass this check.
 
 ### Запуск Task
 

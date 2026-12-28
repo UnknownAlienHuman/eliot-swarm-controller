@@ -819,11 +819,7 @@ fn prove_retirement(
                         })
                         .ok_or_else(missing)?;
                     for backup in backups {
-                        let watermarks = backup
-                            .manifest
-                            .runtime_sources
-                            .as_deref()
-                            .expect("verified Runtime manifest");
+                        let watermarks = backup.manifest.runtime_sources.as_slice();
                         if !has_runtime_watermark(watermarks, binding, source) {
                             return Err(backup_blocker(
                                 backup,

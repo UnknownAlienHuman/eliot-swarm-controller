@@ -32,7 +32,7 @@ pub struct BackupBoundary {
     pub event_high_water: i64,
     pub control_seq: i64,
     pub control_hash: String,
-    pub runtime_sources: Option<Vec<RuntimeSourceWatermark>>,
+    pub runtime_sources: Vec<RuntimeSourceWatermark>,
 }
 
 impl Store {
@@ -241,8 +241,7 @@ impl Store {
     }
 
     /// Read every boundary from the already verified standalone snapshot.
-    /// The previous manifest format has no Runtime source section.
-    pub fn backup_boundary(destination: &Path, runtime_sources: bool) -> Result<BackupBoundary> {
+    pub fn backup_boundary(destination: &Path) -> Result<BackupBoundary> {
         #[cfg(windows)]
         let owned_path = eliot_core::verbatim_path(destination);
         #[cfg(windows)]
@@ -261,9 +260,7 @@ impl Store {
             event_high_water: super::event_high_water(&backup)?,
             control_seq,
             control_hash,
-            runtime_sources: runtime_sources
-                .then(|| runtime_source_watermarks(&backup, version))
-                .transpose()?,
+            runtime_sources: runtime_source_watermarks(&backup, version)?,
         })
     }
 }

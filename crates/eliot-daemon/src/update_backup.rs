@@ -1107,7 +1107,7 @@ pub(crate) fn create(root: &Path, id: &str, store: &Store) -> Result<()> {
     copy_database(root, id, store)?;
     let result = (|| {
         let path = update_backup_path(root, id)?;
-        let manifest = BackupControlManifest::read_snapshot(&path, BACKUP_MANIFEST_VERSION)?;
+        let manifest = BackupControlManifest::read_snapshot(&path)?;
         let raw = serde_json::to_vec(&manifest)
             .map_err(|_| control_gap("could not encode backup manifest"))?;
         if raw.len() as u64 > MAX_BACKUP_MANIFEST_BYTES {
@@ -1140,8 +1140,7 @@ struct BackupControlManifest {
     event_high_water: i64,
     control_seq: i64,
     control_hash: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    runtime_sources: Option<Vec<RuntimeSourceWatermark>>,
+    runtime_sources: Vec<RuntimeSourceWatermark>,
 }
 
 impl BackupControlManifest {
@@ -1164,16 +1163,10 @@ impl BackupControlManifest {
             .map_err(|_| Error::new(ErrorCode::BackupIntegrity, "invalid Store backup manifest"))
     }
 
-    fn read_snapshot(path: &Path, version: u8) -> Result<Self> {
-        if !matches!(version, 1 | BACKUP_MANIFEST_VERSION) {
-            return Err(Error::new(
-                ErrorCode::BackupIntegrity,
-                "unsupported Store backup manifest version",
-            ));
-        }
-        let boundary = Store::backup_boundary(path, version == BACKUP_MANIFEST_VERSION)?;
+    fn read_snapshot(path: &Path) -> Result<Self> {
+        let boundary = Store::backup_boundary(path)?;
         Ok(Self {
-            version,
+            version: BACKUP_MANIFEST_VERSION,
             backup_hash: hash_file(path, "hash Store backup")?,
             event_high_water: boundary.event_high_water,
             control_seq: boundary.control_seq,
@@ -1301,7 +1294,7 @@ impl ConfigBackup {
 
 fn verified_backup_manifest(root: &Path, id: &str, backup: &Path) -> Result<BackupControlManifest> {
     let manifest = BackupControlManifest::read(&root.join(backup_manifest_name(id)))?;
-    if manifest != BackupControlManifest::read_snapshot(backup, manifest.version)? {
+    if manifest != BackupControlManifest::read_snapshot(backup)? {
         return Err(Error::new(
             ErrorCode::BackupIntegrity,
             "Store backup differs from its manifest",
@@ -1354,9 +1347,6 @@ impl RuntimeRestorePoint {
                 return Err(restore_gap("no Runtime coverage manifest"));
             }
             let manifest = read_manifest(root, &id, &path)?;
-            if manifest.runtime_sources.is_none() {
-                return Err(restore_gap("no Runtime source watermarks"));
-            }
             Ok((Store::open_read_only(&path)?, manifest))
         };
         let (store, manifest) = read_point().map_err(|error| {
@@ -1434,7 +1424,7 @@ fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> R
     let sources = store.runtime_source_watermarks()?;
     let (control_seq, control_hash) = store.task_control_watermark()?;
     if manifest.version != BACKUP_MANIFEST_VERSION
-        || manifest.runtime_sources.as_ref() != Some(&sources)
+        || manifest.runtime_sources != sources
         || store.high_water()? != manifest.event_high_water
         || control_seq != manifest.control_seq
         || control_hash != manifest.control_hash
@@ -2531,48 +2521,6 @@ fn verify_rollback_store_reader(store: &TaskControlReader<'_>, reader: u8) -> Re
             "Stored Task definitions with a class require control reader 12",
         ));
     }
-    if reader < 11
-        && let Some(task) = store.pending_local_scanner_task(reader)?
-    {
-        return Err(Error::new(
-            ErrorCode::RollbackHeld,
-            format!(
-                "Task {task} has a retained scanner process receipt that rollback target control reader {reader} cannot finish"
-            ),
-        ));
-    }
-    let reader = if reader == 8 { 6 } else { reader };
-    if reader != 6
-        && reader < 7
-        && let Some(agent) = store.detached_workspace_agent()?
-    {
-        return Err(Error::new(
-            ErrorCode::RollbackHeld,
-            format!(
-                "Agent a{agent} retains a verified detached Workspace; rollback requires detached Workspace reader 6 or combined reader 7"
-            ),
-        ));
-    }
-    if reader == 2
-        && let Some(task) = store.transferred_workspace_task()?
-    {
-        return Err(Error::new(
-            ErrorCode::RollbackHeld,
-            format!(
-                "Task {task} still owns a transferred Workspace; rollback requires control journal compatibility version 3"
-            ),
-        ));
-    }
-    if reader < 5
-        && let Some(task) = store.pending_nonterminal_restart_clean_cleanup_task()?
-    {
-        return Err(Error::new(
-            ErrorCode::RollbackHeld,
-            format!(
-                "Task {task} has a pending restart-clean Workspace release; rollback target control reader {reader} cannot finish it (requires compatibility version 5)"
-            ),
-        ));
-    }
     Ok(())
 }
 
@@ -2838,10 +2786,7 @@ fn finish_store_replacement(root: &Path, intent: &StoreReplacement) -> Result<()
     require_unpublished_candidate(root, &intent.previous)?;
     let backup = update_backup_path(root, &intent.id)?;
     let manifest = BackupControlManifest::read(&root.join(backup_manifest_name(&intent.id)))?;
-    if manifest.version != BACKUP_MANIFEST_VERSION
-        || manifest.runtime_sources.is_none()
-        || manifest.backup_hash != intent.backup_hash
-    {
+    if manifest.version != BACKUP_MANIFEST_VERSION || manifest.backup_hash != intent.backup_hash {
         return Err(restore_gap(
             "Store replacement backup no longer matches its recorded evidence",
         ));
@@ -3393,7 +3338,7 @@ mod backup_config_tests {
             event_high_water: 5,
             control_seq: 4,
             control_hash: "control-boundary".into(),
-            runtime_sources: Some(Vec::new()),
+            runtime_sources: Vec::new(),
         };
         let manifest_name = backup_manifest_name(&id);
         let raw = serde_json::to_vec(&manifest).unwrap();

@@ -922,58 +922,6 @@ impl TaskControlReader<'_> {
         crate::event_high_water(self.0)
     }
 
-    pub fn transferred_workspace_task(&self) -> Result<Option<String>> {
-        self.0.query_row(
-                "SELECT successor.task_id FROM task_custody_with_workspace successor
-             JOIN task_custody_with_workspace prior ON prior.task_id=successor.task_id
-               AND prior.gen=json_extract(successor.workspace_json,'$.handoff.source.gen')
-               AND prior.attempt_id=json_extract(successor.workspace_json,'$.handoff.source.attempt_id')
-             WHERE successor.workspace_state='ready' AND prior.workspace_state='removed'
-               AND json_extract(successor.workspace_json,'$.worktree_path')=
-                   json_extract(prior.workspace_json,'$.worktree_path')
-             ORDER BY successor.task_id LIMIT 1",
-            [],
-            |row| row.get(0),
-        ).optional().map_err(sql_error!())
-    }
-
-    /// An older daemon can decode this custody but cannot finish the active
-    /// restart-clean cleanup while its Workspace writer gate is disabled.
-    pub fn pending_nonterminal_restart_clean_cleanup_task(&self) -> Result<Option<String>> {
-        self.0
-            .query_row(
-                "SELECT s.task_id FROM integration_steps s
-                 JOIN tasks t ON t.id=s.task_id
-                 WHERE s.kind='cleanup' AND s.state IN ('planned','sending','unknown','failed')
-                   AND json_extract(s.admissions,'$.restart_clean_release') IS NOT NULL
-                   AND t.status NOT IN ('done','cancelled')
-                 ORDER BY s.task_id LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())
-    }
-
-    pub fn detached_workspace_agent(&self) -> Result<Option<i64>> {
-        self.0
-            .query_row(
-                "SELECT w.agent FROM workspaces w
-                 WHERE w.phase!='removed'
-                   AND (json_extract(w.outcome,'$.verified_creation.state')='verified_detached'
-                     OR (json_extract(w.outcome,'$.stage')='creation'
-                         AND json_extract(w.outcome,'$.result.state')='verified_detached')
-                     OR json_extract(w.outcome,'$.resume_previous.outcome.verified_creation.state')='verified_detached'
-                     OR (json_extract(w.outcome,'$.resume_previous.outcome.stage')='creation'
-                         AND json_extract(w.outcome,'$.resume_previous.outcome.result.state')='verified_detached'))
-                 ORDER BY w.agent LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())
-    }
-
     pub fn next_pending(&self, after: i64) -> Result<Option<(i64, String, String)>> {
         self.0
             .query_row(

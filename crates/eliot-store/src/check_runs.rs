@@ -271,25 +271,6 @@ impl super::tasks::TaskControlReader<'_> {
             .optional()
             .map_err(sql_error!())
     }
-
-    /// Older binaries decode local writer receipts as policy checks, not scanners.
-    pub fn pending_local_scanner_task(&self, reader: u8) -> Result<Option<String>> {
-        if !self.has_local_check_receipts()? {
-            return Ok(None);
-        }
-        self.0
-            .query_row(
-                &format!(
-                    "SELECT r.task_id {} AND (?1<10 OR r.id GLOB 'secret-scan-first-*')
-                     ORDER BY r.task_id LIMIT 1",
-                    LOCAL_SCAN_WRITER
-                ),
-                [reader],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())
-    }
 }
 
 impl Store {
