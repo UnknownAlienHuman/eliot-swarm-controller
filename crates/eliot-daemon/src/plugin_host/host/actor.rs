@@ -439,10 +439,10 @@ async fn run_agent_startup(
             let exited = cleanup(!dispatched, None).await;
             let cancelled = Error::new(ErrorCode::Cancelled,
                 "Agent start was cancelled before readiness was established");
-            let _ = started.send(Err(if dispatched {
-                cancelled.clone()
-            } else {
+            let _ = started.send(Err(if !dispatched && exited {
                 cancelled.clone().with_code(ErrorCode::NativeNotDispatched)
+            } else {
+                cancelled.clone()
             }));
             match message {
                 RuntimeControl::Stop { reply, .. } => { let _ = reply.send(Err(cancelled)); }

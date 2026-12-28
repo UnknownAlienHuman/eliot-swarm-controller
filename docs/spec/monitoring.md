@@ -261,7 +261,7 @@ tail), `owner_marked_lost` only for an explicit Owner assertion of loss, and
 otherwise the settlement path's own cause: `stream_eof_without_session_terminal`
 when the reader reached EOF with no terminal fact and no observed exit,
 `stream_task_failed` when the reader task itself failed,
-`plugin_owner_closed_without_session_terminal` when the Owner channel closed,
+`plugin_owner_closed_without_session_terminal` when the Owner channel closed, including a reader timeout after the channel closed,
 `daemon_force_exit_without_session_terminal` for a daemon force-stop,
 `plugin_startup_exit` for a failed start, or the stop's own exit
 (`stop_exit_without_session_terminal`,
