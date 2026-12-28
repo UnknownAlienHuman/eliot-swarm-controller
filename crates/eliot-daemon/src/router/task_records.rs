@@ -1883,6 +1883,17 @@ impl Router {
                 rework.as_ref(),
             )
             .await?;
+        // Submit-time admission skips this refusal during a transient Git
+        // outage (the failure is unknown, not a proved clean tree), so the
+        // authoritative observation must repeat it once Git answers again.
+        // Otherwise uncommitted tracked edits would be silently dropped from
+        // the frozen result. MissingChange keeps the executor turn with a
+        // visible task.result_rejected, matching the submit-time invalid.
+        if workspace.tracked_dirty {
+            return Ok(TaskDoneObservation::MissingChange(
+                "Commit the changes in this worktree and submit task.done again.".to_owned(),
+            ));
+        }
         if !workspace.rework_complete {
             return Ok(TaskDoneObservation::MissingChange(format!(
                 "The Task has no corrected commit on the required publication base {}. Resolve the rejected integration before submitting done.",

@@ -38,10 +38,22 @@ impl Router {
             ));
         }
         // Inspect Git outside the writer. A receipt committed during IO
-        // still takes precedence over this observation.
+        // still takes precedence over this observation. A transient Git
+        // outage must not refuse the submission: every retry mints a new
+        // id, so refusing respawns an immediately-due duplicate of the
+        // same unchanged result and the dispatcher re-observes it in a
+        // hot loop. Admit instead; the single dispatch-time observation
+        // retries on its deadline and settles once.
         let committed_diff = if kind == TaskFactKind::Done {
             self.check_committed_diff(scope, credential_digest, &request)
                 .await
+                .or_else(|error| {
+                    if error.code.is_transient() {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                })
         } else {
             Ok(())
         };
