@@ -236,6 +236,11 @@ pub struct AcpVendor {
     pub hooks: Option<HookVendor>,
 }
 
+/// Manual compaction marker: opaque message ID, lifecycle status, and the
+/// failed marker's error object when it carries one.
+pub type ManualCompactionMarkerFn =
+    for<'a> fn(&'a Value) -> Option<(&'a str, &'a str, Option<&'a Value>)>;
+
 /// Additional methods exposed by an ACP implementation beyond the base driver.
 pub struct Extensions {
     pub verbs: &'static [&'static str],
@@ -243,8 +248,9 @@ pub struct Extensions {
         for<'a> fn(&'a crate::InitializeParams, &'a str, &'a Value) -> BoxFuture<'a, Result<Value>>,
     pub catalogue: fn(&[super::ConfigOption]) -> Vec<eliot_core::api::HarnessModelEntry>,
     pub child_update: fn(&Value) -> bool,
-    /// Manual compaction only: opaque message ID and lifecycle status.
-    pub manual_compaction: fn(&Value) -> Option<(&str, &str)>,
+    /// Manual compaction only: opaque message ID, lifecycle status, and the
+    /// failed marker's error object when it carries one.
+    pub manual_compaction: ManualCompactionMarkerFn,
     pub notice: fn(&Value, &str, &SecretPolicy) -> Option<Value>,
     pub prompt_failure: fn(&Value, &SecretPolicy) -> Option<Value>,
     pub steer: &'static str,

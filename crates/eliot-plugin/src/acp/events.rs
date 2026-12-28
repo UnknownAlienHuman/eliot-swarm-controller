@@ -150,7 +150,33 @@ enum ManualCompaction {
     Requested,
     Started(String),
     Completed,
-    Failed,
+    /// A failed marker with its redacted `type: message`, when it named one.
+    Failed(Option<String>),
+}
+
+/// Redacted `type: message` from a failed compaction marker's error, when
+/// it names either. The shape matches the retry error the marker reuses.
+fn marker_compaction_error(error: Option<&Value>, policy: &SecretPolicy) -> Option<String> {
+    let error = error?;
+    let kind = error
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty());
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty());
+    let reason = match (kind, message) {
+        (Some(kind), Some(message)) => format!("{kind}: {message}"),
+        (Some(kind), None) => kind.to_owned(),
+        (None, Some(message)) => message.to_owned(),
+        (None, None) => return None,
+    };
+    let reason = policy.redact_text(&reason);
+    let reason = reason.trim();
+    (!reason.is_empty()).then(|| reason.to_owned())
 }
 
 struct Pending {
@@ -2550,14 +2576,16 @@ impl State {
                 // text, model or session counters to the parent.
                 return Ok(());
             }
-            if let Some((id, status)) = (ext.manual_compaction)(update)
+            if let Some((id, status, error)) = (ext.manual_compaction)(update)
                 && let Some(phase) = self.pending.as_mut().and_then(|p| p.compaction.as_mut())
             {
                 use ManualCompaction::*;
                 *phase = match (&*phase, status) {
                     (Requested, "started") => Started(id.to_owned()),
                     (Started(start), "completed") if start == id => Completed,
-                    (Started(start), "failed") if start == id => Failed,
+                    (Started(start), "failed") if start == id => {
+                        Failed(marker_compaction_error(error, &self.policy))
+                    }
                     _ => {
                         return Err(Error::new(
                             ErrorCode::Unknown,
@@ -3238,6 +3266,92 @@ impl State {
         Ok(())
     }
 
+    /// Name why a compact prompt did not compact, so the command settles
+    /// failed with its reason instead of closing the chat. A terminal
+    /// prompt error names the native refusal and any provider limit it
+    /// carried; then the failed marker's own error; a normal end without
+    /// any marker means the harness answered instead of compacting.
+    fn compact_failure(
+        &self,
+        marked_failed: bool,
+        marked_reason: Option<String>,
+        status: &str,
+        failure: Option<&Value>,
+    ) -> (eliot_core::CompactionFailureStage, String) {
+        use eliot_core::CompactionFailureStage::{Lifecycle, NativeEvent, NativeReply};
+        // Redaction can only narrow text the adapter already bounded or the
+        // marker named; an emptied reason falls back to a static string so a
+        // failed compact always names something.
+        let plain = |reason: String| {
+            let trimmed = self.policy.redact_text(&reason);
+            let trimmed = trimmed.trim();
+            if trimmed.is_empty() {
+                format!("{} compact failed", super::vendor::label())
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        if let Some(failure) = failure {
+            let native = failure
+                .get("native_error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let kind = failure
+                .get("provider_restriction")
+                .and_then(|restriction| restriction.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut reason = if native.trim().is_empty() {
+                format!("{} compact prompt failed", super::vendor::label())
+            } else {
+                format!("{} compact prompt failed: {native}", super::vendor::label())
+            };
+            if !kind.trim().is_empty() {
+                reason = format!("{reason} (provider {kind})");
+            }
+            return (NativeReply, plain(reason));
+        }
+        if let Some(reason) = marked_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            return (
+                NativeEvent,
+                plain(format!(
+                    "{} compact failed: {reason}",
+                    super::vendor::label()
+                )),
+            );
+        }
+        if marked_failed {
+            return (
+                NativeEvent,
+                plain(format!(
+                    "{} reported native compaction failed",
+                    super::vendor::label()
+                )),
+            );
+        }
+        if matches!(status, "failed" | "cancelled") {
+            return (
+                NativeEvent,
+                plain(format!(
+                    "{} compact prompt ended {status} without compacting",
+                    super::vendor::label()
+                )),
+            );
+        }
+        (
+            Lifecycle,
+            plain(format!(
+                "{} prompt ended without a compaction marker; nothing was compacted",
+                super::vendor::label()
+            )),
+        )
+    }
+
     /// Settle the prepared turn from the terminal `session/prompt`
     /// response. Only the actual stop reason settles the turn: `cancelled`
     /// is the interrupt settlement and is never inferred from silence.
@@ -3276,6 +3390,15 @@ impl State {
             let command = pending.command.clone();
             let completed = native_status == "end_turn"
                 && matches!(pending.compaction, Some(ManualCompaction::Completed));
+            // A prompt that ends normally without any compaction marker
+            // proves nothing was compacted: the harness answered the
+            // prompt instead of compacting. Settle failed so the chat
+            // keeps its SEND gate. Only a lost observation stays unknown.
+            let unmarked = matches!(pending.compaction, None | Some(ManualCompaction::Requested));
+            let (marked_failed, marked_reason) = match &pending.compaction {
+                Some(ManualCompaction::Failed(reason)) => (true, reason.clone()),
+                _ => (false, None),
+            };
             let state = if completed {
                 self.commit(
                     "session.context.compacted",
@@ -3285,8 +3408,9 @@ impl State {
                 )
                 .await?;
                 "applied"
-            } else if matches!(pending.compaction, Some(ManualCompaction::Failed))
+            } else if marked_failed
                 || matches!(status, "failed" | "cancelled")
+                || (status == "completed" && unmarked)
             {
                 "failed"
             } else {
@@ -3295,10 +3419,21 @@ impl State {
             self.clear_fenced();
             self.record_settlement(turn.clone(), status == "cancelled");
             if let Some(reply) = self.pending.take().and_then(|p| p.reply) {
-                let _ = reply.send(Ok(json!({
+                let mut outcome = json!({
                     "state": state, "command_id": command, "turn_id": turn,
                     "compaction": {"completed": completed, "receipt_id": completed.then_some(&turn)}
-                })));
+                });
+                if state == "failed" {
+                    let (stage, message) = self.compact_failure(
+                        marked_failed,
+                        marked_reason,
+                        status,
+                        failure.as_ref(),
+                    );
+                    outcome["compaction_failure"] =
+                        json!(eliot_core::CompactionFailure { stage, message });
+                }
+                let _ = reply.send(Ok(outcome));
             }
             return Ok(());
         }

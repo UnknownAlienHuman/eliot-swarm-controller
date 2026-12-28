@@ -161,8 +161,10 @@ impl Router {
             .await?;
             // ACP advertises efforts for the selected model only. Join the
             // other rows by exact ID without widening live model membership.
-            if raw.models.iter().any(|m| !m.default && m.efforts.is_none()) {
-                let catalogue = self
+            // The extra read only fills in efforts: when it fails the live
+            // list still answers with the other rows' efforts missing.
+            if raw.models.iter().any(|m| !m.default && m.efforts.is_none())
+                && let Ok(catalogue) = self
                     .models_for_snapshot(
                         &harness,
                         snapshot,
@@ -174,7 +176,8 @@ impl Router {
                             mode: ModelReadMode::Exact,
                         },
                     )
-                    .await?;
+                    .await
+            {
                 let mut variants: HashMap<_, _> = catalogue
                     .models
                     .into_iter()

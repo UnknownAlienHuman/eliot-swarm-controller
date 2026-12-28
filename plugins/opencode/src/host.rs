@@ -101,6 +101,7 @@ static EXTENSIONS: Extensions = Extensions {
         Some((
             marker["messageId"].as_str().filter(|id| !id.is_empty())?,
             marker["status"].as_str()?,
+            marker.get("error"),
         ))
     },
     notice: |update, turn, policy| {
