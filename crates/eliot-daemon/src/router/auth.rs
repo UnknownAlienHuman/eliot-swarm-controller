@@ -86,9 +86,11 @@ impl Router {
         let authenticated = match kind {
             "attempt" => {
                 let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
+                let interrupt_digest = digest.clone();
+                let interrupt_method = method.to_owned();
                 let router = self.clone();
                 let method = method.to_owned();
-                let (scope, digest, payload) = self
+                let snapshot = self
                     .read_snapshot(move |store| {
                         let mut payload = payload;
                         let caller_field = eliot_core::rpc::task_caller_field(&method);
@@ -117,7 +119,25 @@ impl Router {
                         }
                         Ok((scope, digest, payload))
                     })
-                    .await?;
+                    .await;
+                let (scope, digest, payload) = match snapshot {
+                    Ok(authenticated) => authenticated,
+                    Err(error) => {
+                        // A refused stale `task.done` means the executor works
+                        // on while a newer revision waits for its turn end.
+                        // The daemon ends that turn itself; anything else,
+                        // including reads and other refusal reasons, never
+                        // interrupts.
+                        if error.code == ErrorCode::StaleRevision && interrupt_method == "task.done"
+                        {
+                            let router = self.clone();
+                            tokio::spawn(async move {
+                                router.interrupt_stale_task_turn(interrupt_digest).await;
+                            });
+                        }
+                        return Err(error);
+                    }
+                };
                 self.inner
                     .secrets
                     .lock_recover()

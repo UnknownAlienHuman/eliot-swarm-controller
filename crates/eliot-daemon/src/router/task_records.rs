@@ -1062,6 +1062,136 @@ impl Router {
         task_reply(receipt)
     }
 
+    /// Best-effort daemon interrupt after a refused stale `task.done`.
+    ///
+    /// The executor ignores the refusal text and keeps submitting, so the
+    /// planned revision correction would wait for a turn end that never
+    /// comes. The daemon ends that turn itself with the existing turn
+    /// interrupt, which carries the live turn's input revision (the latest
+    /// applied correction, or the start when there is none); the correction
+    /// then follows the ordinary revision path. Every refusal derives the
+    /// same request id for one live revision and turn, so admitting replays
+    /// instead of duplicating. An already admitted interrupt is read back
+    /// through the ordinary receipt path and dispatched only while its
+    /// outcome is still unproven; a daemon restart between the refusal and
+    /// the send resumes on the next refusal, which finds the same admission.
+    pub(super) async fn interrupt_stale_task_turn(&self, credential_digest: String) {
+        let policy = self.secret_policy_snapshot();
+        let probe = match self
+            .read_snapshot({
+                let credential_digest = credential_digest.clone();
+                move |store| store.stale_done_interrupt_request(&credential_digest)
+            })
+            .await
+        {
+            Ok(probe) => probe,
+            Err(error) => {
+                crate::logging::record(
+                    &policy,
+                    "task.turn_control_unconfirmed",
+                    &[("context_id", &credential_digest)],
+                    Some(&error),
+                );
+                return;
+            }
+        };
+        let Some((request, existed)) = probe else {
+            return;
+        };
+        // The correction can only follow on a Runtime that delivers live
+        // edits; otherwise the turn is left for the ordinary stop/resume path.
+        if self
+            .inner
+            .plugin_host
+            .task_runtime_lacks_live_edits(&request.scope())
+        {
+            return;
+        }
+        if !existed {
+            // The shared path admits (replaying a concurrent submit of the
+            // same derived id), flushes, publishes, and spawns the dispatch
+            // for a fresh admission.
+            if let Err(error) = self
+                .submit_task_turn_control(
+                    &Principal::Owner,
+                    TaskTurnAction::Interrupt,
+                    TurnControl::Interrupt(&request),
+                )
+                .await
+            {
+                crate::logging::record(
+                    &policy,
+                    "task.turn_control_unconfirmed",
+                    &[("context_id", &request.task_id)],
+                    Some(&error),
+                );
+            }
+            return;
+        }
+        let Some(admission) = self
+            .read_snapshot({
+                let (task_id, op_id) = (request.task_id.clone(), request.id.clone());
+                move |store| store.task_turn_admission(&task_id, &op_id)
+            })
+            .await
+            .unwrap_or(None)
+        else {
+            return;
+        };
+        // The ordinary receipt path resolves an ended turn (applied when
+        // interrupted, refused when it ended on its own) as well as a
+        // journaled send; only a still-unknown outcome is dispatched, and
+        // the native journal refuses a second interrupt for the same turn.
+        let receipt = self
+            .read_task_turn_control({
+                let admission = admission.clone();
+                move |_| Ok(admission)
+            })
+            .await;
+        match receipt {
+            Ok(receipt) if receipt.state != TaskTurnControlState::Unknown => {}
+            Ok(_) => {
+                if let Err(error) = self.dispatch_stale_interrupt(&admission).await {
+                    crate::logging::record(
+                        &policy,
+                        "task.turn_control_unconfirmed",
+                        &[
+                            ("context_id", &admission.receipt.scope.task),
+                            ("operation", &admission.receipt.scope.op_id),
+                        ],
+                        Some(&error),
+                    );
+                }
+            }
+            Err(error) => {
+                crate::logging::record(
+                    &policy,
+                    "task.turn_control_unconfirmed",
+                    &[
+                        ("context_id", &admission.receipt.scope.task),
+                        ("operation", &admission.receipt.scope.op_id),
+                    ],
+                    Some(&error),
+                );
+            }
+        }
+    }
+
+    async fn dispatch_stale_interrupt(
+        &self,
+        admission: &eliot_store::TaskTurnAdmission,
+    ) -> Result<()> {
+        self.inner
+            .store
+            .admission()
+            .await
+            .check_task_turn_dispatch(admission)?;
+        self.inner
+            .plugin_host
+            .dispatch_task_turn_control(admission, TaskTurnAction::Interrupt)
+            .await
+    }
+
     pub(super) async fn task_turn_control_get(
         &self,
         params: RpcParams<'_, TaskTurnControlGetRequest>,
