@@ -29,15 +29,10 @@ impl Store {
     /// Abandon interrupted work before admission. Fences that still need
     /// custody evidence are reconsidered when that generation closes.
     pub fn reconcile_switch_checkout_fences(&mut self, now: i64) -> Result<Vec<Event>> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
+        self.task_write(|tx| {
             // A rejected switch cannot dispatch again. Release its unused child IDs
             // on every boot; any materialized child still owns its ID in commands.
-            delete_rejected_switch_child_reservations_tx(&tx).map_err(sql_error!())?;
+            delete_rejected_switch_child_reservations_tx(tx).map_err(sql_error!())?;
             let ids = {
                 let mut statement = tx
                     .prepare(
@@ -56,17 +51,14 @@ impl Store {
             };
             let mut events = Vec::new();
             for id in ids {
-                let parent = switch_parent(&tx, &id)?;
-                if recover_before_source_stop(&tx, &parent, now, &mut events)? {
+                let parent = switch_parent(tx, &id)?;
+                if recover_before_source_stop(tx, &parent, now, &mut events)? {
                     continue;
                 }
-                release_recovered_fence(&tx, &parent, now, &mut events)?;
+                release_recovered_fence(tx, &parent, now, &mut events)?;
             }
-            commit_transaction(tx, &self.write_faulted)?;
             Ok(events)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 
     pub fn recoverable_workspace_start(&self, id: &str) -> Result<bool> {

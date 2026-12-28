@@ -676,14 +676,9 @@ fn provider_fallback_routes_on(
         let Some(source) = routes.route.iter().find(|route| route.id == source_id) else {
             continue;
         };
-        for id in &source.fallback {
-            if id == &source.id {
-                continue;
-            }
-            let Some(route) = routes.route.iter().find(|route| &route.id == id) else {
-                continue;
-            };
-            if !eligible_executor_route(route, &project.profiles)
+        for route in source.fallback_routes(&routes.route) {
+            if route.id == source.id
+                || !eligible_executor_route(route, &project.profiles)
                 || (role == "manager" && route.harness == "copilot")
                 || task_route_on_hold(conn, route)?
                 || fallback
@@ -894,10 +889,8 @@ pub(super) fn initial_manager_routes_on(
     };
     let mut candidates = vec![(accepted.routes_rev, primary.clone())];
     let mut seen = std::collections::HashSet::from([primary.id.as_str()]);
-    for id in &primary.fallback {
-        if seen.insert(id.as_str())
-            && let Some(route) = eligible.iter().find(|route| &route.id == id)
-        {
+    for route in primary.fallback_routes(&eligible) {
+        if seen.insert(route.id.as_str()) {
             candidates.push((accepted.routes_rev, route.clone()));
         }
     }
@@ -952,11 +945,7 @@ fn route_basis_on(
             "Selected routes definition is missing",
         )
     })?;
-    let fallbacks: Vec<_> = route
-        .fallback
-        .iter()
-        .filter_map(|id| routes.route.iter().find(|candidate| &candidate.id == id))
-        .collect();
+    let fallbacks: Vec<_> = route.fallback_routes(&routes.route).collect();
     let scope = binding.scope()?;
     let route_policy = (&route, fallbacks, routes.account.get(&route.account), scope);
     let basis = if let Some(sources) = provider_sources {

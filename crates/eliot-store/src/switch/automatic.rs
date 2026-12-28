@@ -1235,25 +1235,19 @@ impl Store {
         policy: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<Option<SwitchResponse>>> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let none = || Change {
-                value: None,
-                events: Vec::new(),
-            };
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
+        let limits = self.hierarchy_limits;
+        let startup = self.startup_recovery;
+        self.task_write(|tx| {
+            let none = || Change::without_events(None);
             let num = parse_agent_id(&candidate.agent.id)?;
-            let Some(agent) = load_agent_by_num(&tx, num)?
+            let Some(agent) = load_agent_by_num(tx, num)?
                 .filter(|agent| agent.generation == candidate.agent.generation)
             else {
                 return Ok(none());
             };
             if withheld_fresh_session
                 && (candidate.reason != HandoffReason::ProviderResponseWithheld
-                    || !withheld_fresh_session_available(&tx, &agent, now)?)
+                    || !withheld_fresh_session_available(tx, &agent, now)?)
             {
                 return Ok(none());
             }
@@ -1264,7 +1258,7 @@ impl Store {
                 let Some(event_seq) = candidate.refusal_event_seq else {
                     return Ok(none());
                 };
-                let Some(turn_id) = current_refused_turn(&tx, &agent, event_seq, candidate.reason)?
+                let Some(turn_id) = current_refused_turn(tx, &agent, event_seq, candidate.reason)?
                 else {
                     return Ok(none());
                 };
@@ -1272,21 +1266,21 @@ impl Store {
             } else {
                 None
             };
-            if !source_state_matches(&tx, num, &agent, candidate.reason)?
+            if !source_state_matches(tx, num, &agent, candidate.reason)?
                 || (candidate.reason == HandoffReason::ProviderHold
                     && !candidate
                         .held_since
-                        .map_or(Ok(false), |since| hold_is_current(&tx, &agent, since))?)
+                        .map_or(Ok(false), |since| hold_is_current(tx, &agent, since))?)
             {
                 return Ok(none());
             }
             let Some(owed) = owed_work(
-                &tx,
+                tx,
                 &agent,
                 candidate.reason,
                 refused_turn.as_deref(),
-                self.hierarchy_limits,
-                self.startup_recovery,
+                limits,
+                startup,
                 now,
             )?
             else {
@@ -1301,8 +1295,7 @@ impl Store {
                 launch: SwitchLaunch::default(),
             };
             let checkout_key = agent.workspace.as_deref().map(core::workspace_path_key);
-            if switch_blocker(&tx, &request, checkout_key.as_deref())?.is_some() {
-                commit_transaction(tx, &self.write_faulted)?;
+            if switch_blocker(tx, &request, checkout_key.as_deref())?.is_some() {
                 return Ok(none());
             }
             let checked = if owed.overflow {
@@ -1311,16 +1304,15 @@ impl Store {
                     "more input is queued than one handoff can carry; move it by hand",
                 ))
             } else {
-                source_tx(&tx, &request, self.hierarchy_limits, policy, false).map(|_| ())
+                source_tx(tx, &request, limits, policy, false).map(|_| ())
             };
             if let Err(error) = checked {
                 if error.code == ErrorCode::Busy {
-                    commit_transaction(tx, &self.write_faulted)?;
                     return Ok(none());
                 }
                 let message = core::bound_chars(&policy.redact_text(&error.message), 512);
                 let mut events = vec![insert_daemon_event(
-                    &tx,
+                    tx,
                     now,
                     HANDOFF_SETTLED,
                     "handoff",
@@ -1336,7 +1328,7 @@ impl Store {
                 )?];
                 if candidate.reason == HandoffReason::CyberPolicy {
                     events.push(insert_daemon_event(
-                        &tx,
+                        tx,
                         now,
                         HANDOFF_WAITING,
                         "handoff",
@@ -1349,8 +1341,7 @@ impl Store {
                         }),
                     )?);
                 }
-                Self::record_automatic_handoff_refusal_tx(&tx, &agent, now)?;
-                commit_transaction(tx, &self.write_faulted)?;
+                Self::record_automatic_handoff_refusal_tx(tx, &agent, now)?;
                 return Ok(Change {
                     value: None,
                     events,
@@ -1367,17 +1358,15 @@ impl Store {
             .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff reason"))?;
             args[OWNER_AUTOMATION] = json!(true);
             let digest = canonical::digest(&args)?;
-            let mut change = match reserve_switch_tx(&tx, &request, args, &digest, now, None, true)
-            {
+            let mut change = match reserve_switch_tx(tx, &request, args, &digest, now, None, true) {
                 Ok(change) => change,
                 Err(error) if error.code == ErrorCode::SwitchBudgetUnavailable => {
-                    commit_transaction(tx, &self.write_faulted)?;
                     return Ok(none());
                 }
                 Err(error) => return Err(error),
             };
             if withheld_fresh_session {
-                let (lineage, _) = lineage_for(&tx, num, agent.generation)?.ok_or_else(|| {
+                let (lineage, _) = lineage_for(tx, num, agent.generation)?.ok_or_else(|| {
                     Error::new(
                         ErrorCode::SourceIntegrity,
                         "fresh session has no task lineage",
@@ -1398,7 +1387,7 @@ impl Store {
                 }
             }
             change.events.push(insert_daemon_event(
-                &tx,
+                tx,
                 now,
                 HANDOFF_QUEUED,
                 "handoff",
@@ -1413,14 +1402,11 @@ impl Store {
                     "refusal_event_seq": candidate.refusal_event_seq,
                 }),
             )?);
-            commit_transaction(tx, &self.write_faulted)?;
             Ok(Change {
                 value: Some(change.value),
                 events: change.events,
             })
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 
     /// Record once why an owed handoff has no eligible successor right now.
@@ -1432,14 +1418,11 @@ impl Store {
         fallback_empty: bool,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
+        let limits = self.hierarchy_limits;
+        let startup = self.startup_recovery;
+        self.task_write(|tx| {
             let source = parse_agent_id(&candidate.agent.id)?;
-            let Some(agent) = load_agent_by_num(&tx, source)?
+            let Some(agent) = load_agent_by_num(tx, source)?
                 .filter(|agent| agent.generation == candidate.agent.generation && !agent.archived)
             else {
                 return Ok(Vec::new());
@@ -1447,7 +1430,7 @@ impl Store {
             let (waiting_turn, mut resume_blocker) = match candidate.reason {
                 HandoffReason::SessionLost | HandoffReason::SessionBroken => {
                     let broken = super::super::native_session_failure::is_broken(
-                        &tx,
+                        tx,
                         source,
                         agent.generation,
                     )?;
@@ -1456,23 +1439,23 @@ impl Store {
                     } else {
                         !broken && matches!(agent.state, AgentState::Lost | AgentState::Failed)
                     };
-                    if !current || handoff::current_successor(&tx, source)?.is_some() {
+                    if !current || handoff::current_successor(tx, source)?.is_some() {
                         return Ok(Vec::new());
                     }
                     let Some(owed) = owed_work(
-                        &tx,
+                        tx,
                         &agent,
                         candidate.reason,
                         None,
-                        self.hierarchy_limits,
-                        self.startup_recovery,
+                        limits,
+                        startup,
                         now,
                     )?
                     else {
                         return Ok(Vec::new());
                     };
                     (
-                        handoff::last_unfinished_turn(&tx, source, agent.generation)?,
+                        handoff::last_unfinished_turn(tx, source, agent.generation)?,
                         owed.resume_blocker,
                     )
                 }
@@ -1484,7 +1467,7 @@ impl Store {
                     "Configure routing.handoff_fallback to continue Agent {} in a fresh session.",
                     agent.id
                 );
-                let owner_action = if let Some(refusal) = handoff_resume_refusal(&tx, &agent)? {
+                let owner_action = if let Some(refusal) = handoff_resume_refusal(tx, &agent)? {
                     *reason = refusal;
                     configure
                 } else {
@@ -1502,7 +1485,7 @@ impl Store {
                     next_at_ms: None,
                     owner_action: Some(owner_action),
                 };
-                super::super::coordination::sync_owner_wait_tx(&tx, &blocker, Some(&wait), now)?;
+                super::super::coordination::sync_owner_wait_tx(tx, &blocker, Some(&wait), now)?;
             }
             let mut data = json!({
                 "reason": candidate.reason,
@@ -1518,7 +1501,7 @@ impl Store {
                 data["refusal_event_seq"] = json!(seq);
             }
             let event = insert_daemon_event(
-                &tx,
+                tx,
                 now,
                 HANDOFF_WAITING,
                 "handoff",
@@ -1526,11 +1509,8 @@ impl Store {
                 Some(candidate.agent.generation),
                 data,
             )?;
-            commit_transaction(tx, &self.write_faulted)?;
             Ok(vec![event])
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 
     /// The newest handoff fact for this exact generation, using the partial

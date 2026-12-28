@@ -1874,11 +1874,7 @@ impl Router {
             if explicit_effort {
                 snapshot["effort_source"] = json!("launch");
             }
-            crate::config::capture_native_store_inputs(
-                &mut snapshot,
-                self.inner.stand_store_root.as_deref(),
-            )?;
-            crate::config::capture_build_inputs(&mut snapshot, |name| std::env::var_os(name))?;
+            let mut snapshot = self.capture_launch_inputs(snapshot)?;
             let harness = snapshot
                 .get("harness")
                 .and_then(Value::as_str)

@@ -1795,28 +1795,17 @@ impl Store {
             live_checkouts,
         } = reservation;
         if let Some(value) = self.replay_switch(principal, request)? {
-            return Ok(Change {
-                value,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(value));
         }
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let (mut args, digest) = switch_args(principal, request)?;
-            if let Some((root, key)) = source_checkout {
-                args[SOURCE_CHECKOUT_ROOT] = json!(root);
-                args[SOURCE_CHECKOUT_KEY] = json!(key);
-            }
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            if let Some(value) = replay_on(&tx, "owner", request, &digest)? {
-                commit_transaction(tx, &self.write_faulted)?;
-                return Ok(Change {
-                    value,
-                    events: Vec::new(),
-                });
+        let (mut args, digest) = switch_args(principal, request)?;
+        if let Some((root, key)) = source_checkout {
+            args[SOURCE_CHECKOUT_ROOT] = json!(root);
+            args[SOURCE_CHECKOUT_KEY] = json!(key);
+        }
+        let limits = self.hierarchy_limits;
+        self.task_write(|tx| {
+            if let Some(value) = replay_on(tx, "owner", request, &digest)? {
+                return Ok(Change::without_events(value));
             }
             validate_id_age(&request.id, now)?;
             if policy.contains_payload_secret(&args) {
@@ -1831,10 +1820,10 @@ impl Store {
                     "switch exceeds command budget",
                 ));
             }
-            require_switch_caller(&tx, principal, request)?;
-            source_tx(&tx, request, self.hierarchy_limits, policy, false)?;
+            require_switch_caller(tx, principal, request)?;
+            source_tx(tx, request, limits, policy, false)?;
             let mut change = reserve_switch_tx(
-                &tx,
+                tx,
                 request,
                 args,
                 &digest,
@@ -1842,33 +1831,23 @@ impl Store {
                 Some(live_checkouts),
                 principal != "owner",
             )?;
-            annotate_owner_events(&tx, &mut change.events, owner_process)?;
-            commit_transaction(tx, &self.write_faulted)?;
+            annotate_owner_events(tx, &mut change.events, owner_process)?;
             Ok(change)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 
     /// Claim one worker once. Retries are readback, not continuation or another launch.
     pub fn start_switch(&mut self, id: &str, now: i64) -> Result<Change<Option<SwitchWork>>> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let command = switch_parent(&tx, id)?;
+        let limits = self.hierarchy_limits;
+        self.task_write(|tx| {
+            let command = switch_parent(tx, id)?;
             if command.state != CommandState::Accepted {
-                return Ok(Change {
-                    value: None,
-                    events: Vec::new(),
-                });
+                return Ok(Change::without_events(None));
             }
             let mut events = Vec::new();
             let value = stored_result(&command.outcome)?;
-            if !switch_child_id_reserved(&tx, &value.launch_command, "launch", id)?
-                || !switch_child_id_reserved(&tx, &value.handoff_command, "handoff", id)?
+            if !switch_child_id_reserved(tx, &value.launch_command, "launch", id)?
+                || !switch_child_id_reserved(tx, &value.handoff_command, "handoff", id)?
             {
                 let error = Error::new(
                     ErrorCode::IdConflict,
@@ -1882,17 +1861,16 @@ impl Store {
                 let outcome = serde_json::to_value(&rejected)
                     .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch result"))?;
                 let settled = Self::settle_command_tx(
-                    &tx,
+                    tx,
                     id,
                     CommandState::Rejected,
                     Some(outcome),
                     now,
                     false,
                 )?;
-                Self::settle_automatic_handoff_attempt_tx(&tx, id, CommandState::Rejected, now)?;
-                recovery::release_rejected_switch_fence_tx(&tx, &command, now)?;
+                Self::settle_automatic_handoff_attempt_tx(tx, id, CommandState::Rejected, now)?;
+                recovery::release_rejected_switch_fence_tx(tx, &command, now)?;
                 events.extend(settled.events);
-                commit_transaction(tx, &self.write_faulted)?;
                 return Ok(Change {
                     value: None,
                     events,
@@ -1918,9 +1896,9 @@ impl Store {
             let owner_automation = owner_automation
                 || continuation.is_some()
                 || requested_by.is_some()
-                || command_cause_tx(&tx, id)?.is_some_and(|cause| cause.rule.is_some())
+                || command_cause_tx(tx, id)?.is_some_and(|cause| cause.rule.is_some())
                 || (provider_failure.is_some()
-                    && command_cause_tx(&tx, &request.task_command)?
+                    && command_cause_tx(tx, &request.task_command)?
                         .is_some_and(|cause| cause.rule.is_some()))
                 || tx
                     .query_row(
@@ -1933,7 +1911,7 @@ impl Store {
                         |row| row.get::<_, bool>(0),
                     )
                     .map_err(sql_error!())?;
-            let source = load_agent_by_num(&tx, parse_agent_id(&request.from)?)?
+            let source = load_agent_by_num(tx, parse_agent_id(&request.from)?)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
             if source.generation != request.from_generation {
                 return Err(Error::new(
@@ -1958,7 +1936,7 @@ impl Store {
                     ));
                 }
                 let source_num = parse_agent_id(&source.id)?;
-                if checkout_fence(&tx, key)?.is_none_or(|(owner, generation, active)| {
+                if checkout_fence(tx, key)?.is_none_or(|(owner, generation, active)| {
                     owner != source_num
                         || generation != source.generation
                         || active.as_deref() != Some(id)
@@ -1974,13 +1952,12 @@ impl Store {
             stop.target = Some(source.id.clone());
             stop.expected_generation = Some(source.generation);
             stop.args = json!({"force": true});
-            let admitted =
-                admission::submit_tx(&tx, "owner", stop, None, now, self.hierarchy_limits)?;
-            record_switch_source_stop(&tx, &source_stop_command, id).map_err(sql_error!())?;
-            link_switch_source_stop(&tx, id, &source_stop_command).map_err(sql_error!())?;
+            let admitted = admission::submit_tx(tx, "owner", stop, None, now, limits)?;
+            record_switch_source_stop(tx, &source_stop_command, id).map_err(sql_error!())?;
+            link_switch_source_stop(tx, id, &source_stop_command).map_err(sql_error!())?;
             events.extend(admitted.events);
             update_command_state(
-                &tx,
+                tx,
                 id,
                 CommandState::Dispatched,
                 command.outcome.as_ref(),
@@ -1988,7 +1965,7 @@ impl Store {
                 now,
             )?;
             events.push(insert_daemon_command_event(
-                &tx,
+                tx,
                 now,
                 "command.dispatched",
                 None,
@@ -1996,7 +1973,6 @@ impl Store {
                 id,
                 json!({"component":"switch_orchestration"}),
             )?);
-            commit_transaction(tx, &self.write_faulted)?;
             Ok(Change {
                 value: Some(SwitchWork {
                     request,
@@ -2013,9 +1989,7 @@ impl Store {
                 }),
                 events,
             })
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 
     pub fn switch_launch_ready(&self, id: &str) -> Result<bool> {
@@ -2094,17 +2068,13 @@ impl Store {
             live_checkouts: live_checkout_snapshot,
             source_clean: source_checkout_clean,
         } = checkout;
-        self.ensure_writer_healthy()?;
         let generated_target = preparation
             .as_ref()
             .is_some_and(|input| input.generated.is_some());
-        let result = (|| {
+        let limits = self.hierarchy_limits;
+        self.task_write(|tx| {
             let request = &mut submission.request;
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let parent = switch_parent(&tx, id)?;
+            let parent = switch_parent(tx, id)?;
             let plan = stored_result(&parent.outcome)?;
             if parent.state != CommandState::Dispatched
                 || request.id != plan.launch_command
@@ -2132,7 +2102,7 @@ impl Store {
                 target_project,
                 ..
             } = decode_switch(parent.args.clone())?;
-            let (agent, target) = source_tx(&tx, &source, self.hierarchy_limits, policy, true)?;
+            let (agent, target) = source_tx(tx, &source, limits, policy, true)?;
             if let Some(reason) = request.args.get("no_policy")
                 && (target
                     .as_ref()
@@ -2147,7 +2117,7 @@ impl Store {
                     "switch can only carry the source project's existing policy opt-out",
                 ));
             }
-            let manager = require_switch_project(&tx, &source, target_project.as_ref())?;
+            let manager = require_switch_project(tx, &source, target_project.as_ref())?;
             if manager.is_some() != brief.enters_assignment {
                 return Err(Error::new(
                     ErrorCode::StaleAssignment,
@@ -2179,7 +2149,7 @@ impl Store {
                 ));
             }
             let source_num = parse_agent_id(&agent.id)?;
-            if checkout_fence(&tx, source_checkout_key)?.is_none_or(
+            if checkout_fence(tx, source_checkout_key)?.is_none_or(
                 |(owner, generation, active)| {
                     owner != source_num
                         || generation != agent.generation
@@ -2199,7 +2169,7 @@ impl Store {
             })?;
             let before_stop = continuation.is_some() || provider_failure.is_some();
             if before_stop {
-                let stop = component(&tx, id, source_stop, 3)?;
+                let stop = component(tx, id, source_stop, 3)?;
                 if !stop.is_some_and(|stop| {
                     stop.verb == "stop"
                         && stop.state == CommandState::Accepted
@@ -2212,11 +2182,11 @@ impl Store {
                     ));
                 }
             } else {
-                require_switch_source_exit(&tx, id, source_stop, &source)?;
+                require_switch_source_exit(tx, id, source_stop, &source)?;
             }
             if continuation.is_some() || requested_by.is_some() || provider_failure.is_some() {
                 require_unwithheld_route(
-                    &tx,
+                    tx,
                     &agent,
                     &request.args["profile_snapshot"],
                     request.args.get("profile").and_then(Value::as_str),
@@ -2226,7 +2196,7 @@ impl Store {
             }
             if continuation.is_some() || requested_by.is_some() {
                 require_handoff_bounds(
-                    &tx,
+                    tx,
                     &agent,
                     &request.args["profile_snapshot"],
                     request.args.get("workspace").and_then(Value::as_str),
@@ -2235,7 +2205,7 @@ impl Store {
                 )?;
             }
             if let Some(held_since) = continuation.and_then(|value| value.held_since)
-                && !automatic::hold_is_current(&tx, &agent, held_since)?
+                && !automatic::hold_is_current(tx, &agent, held_since)?
             {
                 return Err(Error::new(
                     ErrorCode::BadState,
@@ -2250,7 +2220,7 @@ impl Store {
                     )
                 })?;
                 require_provider_retry(
-                    &tx,
+                    tx,
                     &agent,
                     &source.task_command,
                     Some(source_stop),
@@ -2392,8 +2362,8 @@ impl Store {
                     "switch must keep the source execution project",
                 ));
             }
-            if load_command(&tx, &request.id)?.is_some()
-                && component(&tx, id, &request.id, 0)?.is_none()
+            if load_command(tx, &request.id)?.is_some()
+                && component(tx, id, &request.id, 0)?.is_none()
             {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
@@ -2416,20 +2386,20 @@ impl Store {
             }
             // Roll back the launch, worktree reservation and capacity together
             // on any refusal before commit. Git creation follows admission.
-            consume_switch_child_id(&tx, id, &request.id, "launch")?;
+            consume_switch_child_id(tx, id, &request.id, "launch")?;
             let admission = admission::submit_switch_launch_tx(
-                &tx,
+                tx,
                 submission,
                 preparation,
                 now,
-                self.hierarchy_limits,
+                limits,
                 before_stop.then_some((source_num, agent.generation)),
             )?;
             let target_num =
                 parse_agent_id(admission.command.target.as_deref().ok_or_else(|| {
                     Error::new(ErrorCode::SourceIntegrity, "switch launch Agent is missing")
                 })?)?;
-            let target_agent = load_agent_by_num(&tx, target_num)?.ok_or_else(|| {
+            let target_agent = load_agent_by_num(tx, target_num)?.ok_or_else(|| {
                 Error::new(ErrorCode::SourceIntegrity, "switch launch Agent is missing")
             })?;
             let explicit_owner_profile = requested_by.is_none()
@@ -2438,7 +2408,7 @@ impl Store {
                 && !owner_automation
                 && source.launch.profile.is_some();
             if explicit_owner_profile {
-                let withheld = automatic::withheld_provider_evidence(&tx, &agent, now)?;
+                let withheld = automatic::withheld_provider_evidence(tx, &agent, now)?;
                 let profile = &target_agent.profile;
                 let route = core::provider_response_route_key(&target_agent.profile_snapshot);
                 let profile_marker = core::provider_profile_refusal_marker(profile);
@@ -2453,7 +2423,7 @@ impl Store {
                         expires_at: evidence.expires_at,
                     });
                     set_command_outcome(
-                        &tx,
+                        tx,
                         &encode_json(&serde_json::to_value(plan).map_err(|_| {
                             Error::new(ErrorCode::Internal, "cannot encode switch warning")
                         })?)?,
@@ -2485,13 +2455,13 @@ impl Store {
                 ));
             }
             require_live_checkout_snapshot(
-                &tx,
+                tx,
                 live_checkout_snapshot,
                 &actual_checkout_key,
                 &agent.id,
             )?;
             claim_source_checkout(
-                &tx,
+                tx,
                 &actual_checkout_key,
                 &actual_checkout_root,
                 &agent,
@@ -2500,14 +2470,11 @@ impl Store {
             )?;
             retained_args[TARGET_CHECKOUT_ROOT] = json!(actual_checkout_root);
             retained_args[TARGET_CHECKOUT_KEY] = json!(actual_checkout_key);
-            set_switch_checkout_args(&tx, &encode_json(&retained_args)?, id)
+            set_switch_checkout_args(tx, &encode_json(&retained_args)?, id)
                 .map_err(sql_error!())?;
-            link_switch_launch(&tx, id, &plan.launch_command).map_err(sql_error!())?;
-            commit_transaction(tx, &self.write_faulted)?;
+            link_switch_launch(tx, id, &plan.launch_command).map_err(sql_error!())?;
             Ok(admission)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 
     /// Commit the H2 transfer, or roll back H2 and admit ordinary disposal of
@@ -2519,19 +2486,12 @@ impl Store {
         brief: &PreparedSwitchBrief,
         now: i64,
     ) -> Result<Change<SwitchResponse>> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let parent = switch_parent(&tx, id)?;
+        let limits = self.hierarchy_limits;
+        self.task_write(|tx| {
+            let parent = switch_parent(tx, id)?;
             if parent.state != CommandState::Dispatched {
-                let value = result_on(&tx, id)?;
-                return Ok(Change {
-                    value,
-                    events: Vec::new(),
-                });
+                let value = result_on(tx, id)?;
+                return Ok(Change::without_events(value));
             }
             if brief.switch_id != id {
                 return Err(Error::new(
@@ -2561,7 +2521,7 @@ impl Store {
             );
             let mut uncertain = false;
             let plan = stored_result(&parent.outcome)?;
-            let launch = component(&tx, id, &plan.launch_command, 0)?
+            let launch = component(tx, id, &plan.launch_command, 0)?
                 .ok_or_else(|| Error::new(ErrorCode::BadState, "switch launch not admitted"))?;
             let mut events = Vec::new();
             let mut state = CommandState::Failed;
@@ -2573,15 +2533,15 @@ impl Store {
                 tx.execute_batch("SAVEPOINT switch_transfer")
                     .map_err(sql_error!())?;
                 (|| {
-                    let destination = ready_destination_tx(&tx, &launch)?;
+                    let destination = ready_destination_tx(tx, &launch)?;
                     let handoff = request.handoff(
                         &plan.handoff_command,
                         &destination.id,
                         destination.generation,
                     );
                     let (source, _) =
-                        source_tx(&tx, &request, self.hierarchy_limits, policy, true)?;
-                    let manager = require_switch_project(&tx, &request, target_project.as_ref())?;
+                        source_tx(tx, &request, limits, policy, true)?;
+                    let manager = require_switch_project(tx, &request, target_project.as_ref())?;
                     if manager.is_some() != brief.enters_assignment
                         || manager.as_ref().is_some_and(|manager| {
                             destination.parent.as_deref() != Some(manager.id.as_str())
@@ -2600,7 +2560,7 @@ impl Store {
                         || provider_failure.is_some()
                     {
                         require_unwithheld_route(
-                            &tx,
+                            tx,
                             &source,
                             &destination.profile_snapshot,
                             Some(destination.profile.as_str()),
@@ -2615,7 +2575,7 @@ impl Store {
                                 "provider switch has no reserved source stop",
                             )
                         })?;
-                        require_switch_source_exit(&tx, id, stop, &request)?;
+                        require_switch_source_exit(tx, id, stop, &request)?;
                         let boundary = brief.provider_boundary.ok_or_else(|| {
                             Error::new(
                                 ErrorCode::SourceIntegrity,
@@ -2623,7 +2583,7 @@ impl Store {
                             )
                         })?;
                         require_provider_retry(
-                            &tx,
+                            tx,
                             &source,
                             &request.task_command,
                             Some(stop),
@@ -2637,7 +2597,7 @@ impl Store {
                     }
                     if continuation.is_some() || requested_by.is_some() {
                         require_handoff_bounds(
-                            &tx,
+                            tx,
                             &source,
                             &destination.profile_snapshot,
                             destination.workspace.as_deref(),
@@ -2647,32 +2607,32 @@ impl Store {
                     }
                     let source_num = parse_agent_id(&request.from)?;
                     uncertain =
-                        handoff::last_turn_uncertain(&tx, source_num, request.from_generation)?
-                            || has_unknown_gate(&tx, source_num)?;
-                    consume_switch_child_id(&tx, id, &plan.handoff_command, "handoff")?;
+                        handoff::last_turn_uncertain(tx, source_num, request.from_generation)?
+                            || has_unknown_gate(tx, source_num)?;
+                    consume_switch_child_id(tx, id, &plan.handoff_command, "handoff")?;
                     let change = handoff::handoff_tx(
-                        &tx,
+                        tx,
                         "owner",
                         &handoff,
                         policy,
                         now,
-                        self.hierarchy_limits,
+                        limits,
                         handoff::HandoffInput::Switch(brief),
                     )?;
                     // Assignment entries carry only the Owner's brief. Full
                     // continuations also carry Work Task and history lineage.
                     if !brief.enters_assignment {
                         super::work_truth::inherit_work_task_tx(
-                            &tx,
+                            tx,
                             &source,
                             &destination,
                             &change.value.transfers,
                             now,
                         )?;
-                        Store::transfer_handoff_lineage_tx(&tx, &source, &destination)?;
+                        Store::transfer_handoff_lineage_tx(tx, &source, &destination)?;
                     }
                     coordination::close_retired_workspace_resume_waits_tx(
-                        &tx,
+                        tx,
                         Some(source_num),
                         now,
                     )?;
@@ -2689,7 +2649,7 @@ impl Store {
                         )
                     })?;
                     transfer_switch_checkout_fences(
-                        &tx,
+                        tx,
                         id,
                         source_checkout_key.as_deref(),
                         target_key,
@@ -2697,7 +2657,7 @@ impl Store {
                         &destination,
                         now,
                     )?;
-                    link_switch_handoff(&tx, id, &plan.handoff_command).map_err(sql_error!())?;
+                    link_switch_handoff(tx, id, &plan.handoff_command).map_err(sql_error!())?;
                     // The continuation rides the existing overlay: B's
                     // link records the source it continues. Plain text,
                     // never a foreign key, so deleting the source
@@ -2717,13 +2677,13 @@ impl Store {
                             params![source_num, request.from_generation, created],
                         ));
                         super::restart_queue::close_resolved_update_stop_waits_tx(
-                            &tx,
+                            tx,
                             Some(source_num),
                             now,
                         )?;
                     }
                     coordination::sync_owner_wait_tx(
-                        &tx,
+                        tx,
                         &format!("handoff:agent:{}:{}", request.from, request.from_generation),
                         None,
                         now,
@@ -2732,7 +2692,7 @@ impl Store {
                     // moves to a new revision like any overlay write, so
                     // a menu that read it before the switch is refused.
                     db!(chat_organization::record_chat_continuation_tx(
-                        &tx,
+                        tx,
                         chat_organization::ChatContinuation {
                             agent: created,
                             continued_from: &request.from,
@@ -2741,7 +2701,7 @@ impl Store {
                     // The event names B's row as this write left it, so a
                     // loaded sidebar refreshes B by id at its revision.
                     let (organization, tags, revision) =
-                        organization::agent_organization(&tx, created)?;
+                        organization::agent_organization(tx, created)?;
                     let organization_change = OrganizationChangedEvent {
                         id: id.to_owned(),
                         method: METHOD.to_owned(),
@@ -2757,7 +2717,7 @@ impl Store {
                     organization_change.validate()?;
                     let mut change = change;
                     change.events.push(insert_daemon_event(
-                        &tx,
+                        tx,
                         now,
                         ORGANIZATION_CHANGED_KIND,
                         "organization",
@@ -2769,11 +2729,11 @@ impl Store {
                     )?);
                     // B takes A's place under A's live manager.
                     if let Some(parent_id) = source.parent.as_deref()
-                        && let Some(manager) = load_agent_by_num(&tx, parse_agent_id(parent_id)?)?
+                        && let Some(manager) = load_agent_by_num(tx, parse_agent_id(parent_id)?)?
                         && !manager.is_terminal()
                     {
                         let moved = reparent::reparent_tx(
-                            &tx,
+                            tx,
                             &ReparentRequest {
                                 id: plan.handoff_command.clone(),
                                 agent: Some(destination.id.clone()),
@@ -2782,7 +2742,7 @@ impl Store {
                                 parent: manager.id.clone(),
                                 parent_generation: manager.generation,
                             },
-                            self.hierarchy_limits,
+                            limits,
                             now,
                             true,
                         )?;
@@ -2842,10 +2802,10 @@ impl Store {
                     }
                     if refusal.code == ErrorCode::Unknown {
                         state = CommandState::Unknown;
-                    } else if let Some(destination) = launch_destination_tx(&tx, &launch)?
-                        && switch_successor_needs_stop(&tx, &destination)?
+                    } else if let Some(destination) = launch_destination_tx(tx, &launch)?
+                        && switch_successor_needs_stop(tx, &destination)?
                     {
-                        if switch_successor_has_input(&tx, &destination)? {
+                        if switch_successor_has_input(tx, &destination)? {
                             disposal_reason = Some(
                                 "Successor has a SEND or turn. Its session was left running."
                                     .to_owned(),
@@ -2856,14 +2816,14 @@ impl Store {
                             stop.expected_generation = Some(destination.generation);
                             stop.args = json!({"force": true});
                             let admitted = admission::submit_tx(
-                                &tx,
+                                tx,
                                 "owner",
                                 stop,
                                 None,
                                 now,
-                                self.hierarchy_limits,
+                                limits,
                             )?;
-                            link_switch_disposal(&tx, id, &admitted.command.id)
+                            link_switch_disposal(tx, id, &admitted.command.id)
                                 .map_err(sql_error!())?;
                             events.extend(admitted.events);
                             disposal = Some(admitted.command);
@@ -2871,7 +2831,7 @@ impl Store {
                     }
                     if refusal.code != ErrorCode::Unknown && disposal.is_none() {
                         if disposal_reason.is_some() {
-                            if let Some(destination) = launch_destination_tx(&tx, &launch)? {
+                            if let Some(destination) = launch_destination_tx(tx, &launch)? {
                                 let target_key =
                                     target_checkout_key.as_deref().ok_or_else(|| {
                                         Error::new(
@@ -2880,7 +2840,7 @@ impl Store {
                                         )
                                     })?;
                                 retain_live_successor_checkout(
-                                    &tx,
+                                    tx,
                                     id,
                                     source_checkout_key.as_deref(),
                                     target_key,
@@ -2889,10 +2849,10 @@ impl Store {
                                 )?;
                             }
                         } else if let Some(source) =
-                            load_agent_by_num(&tx, parse_agent_id(&request.from)?)?
+                            load_agent_by_num(tx, parse_agent_id(&request.from)?)?
                         {
                             release_switch_checkout_fences(
-                                &tx,
+                                tx,
                                 id,
                                 source_checkout_key.as_deref(),
                                 target_checkout_key.as_deref(),
@@ -2904,7 +2864,7 @@ impl Store {
                     error = Some(refusal);
                 }
             }
-            let mut value = result_on(&tx, id)?;
+            let mut value = result_on(tx, id)?;
             if let Some(error) = &error {
                 set_switch_error(&mut value, error, policy);
             }
@@ -2919,18 +2879,18 @@ impl Store {
             value.handoff = None;
             let outcome = serde_json::to_value(&value)
                 .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch result"))?;
-            update_command_state(&tx, id, state, Some(&outcome), None, now)?;
-            Store::settle_automatic_handoff_attempt_tx(&tx, id, state, now)?;
+            update_command_state(tx, id, state, Some(&outcome), None, now)?;
+            Store::settle_automatic_handoff_attempt_tx(tx, id, state, now)?;
             events.push(insert_daemon_command_event(
-                &tx, now, &format!("command.{}",state.as_str()), None, None, id,
+                tx, now, &format!("command.{}",state.as_str()), None, None, id,
                 json!({"launch_command":plan.launch_command,"handoff_command":plan.handoff_command,
                     "error":value.error,"reason":value.error_reason,"disposal_command":value.disposal_command}),
             )?);
-            let value = result_on(&tx, id)?;
+            let value = result_on(tx, id)?;
             if let Some(failure) = provider_failure {
                 let kind = failure.kind;
                 events.push(insert_daemon_event(
-                    &tx, now, PROVIDER_SWITCH_SETTLED, "provider",
+                    tx, now, PROVIDER_SWITCH_SETTLED, "provider",
                     Some(parse_agent_id(&request.from)?), Some(request.from_generation),
                     json!({
                         "switch_command": id,
@@ -2962,7 +2922,7 @@ impl Store {
                     && state == CommandState::Applied
                     && let Some(created) = value.created.as_ref()
                     && let Some(destination) =
-                        load_agent_by_num(&tx, parse_agent_id(&created.agent)?)?
+                        load_agent_by_num(tx, parse_agent_id(&created.agent)?)?
                 {
                     settled_data["message"] = json!(format!(
                         "Provider withheld the response; switched to {}",
@@ -2970,7 +2930,7 @@ impl Store {
                     ));
                 }
                 events.push(insert_daemon_event(
-                    &tx,
+                    tx,
                     now,
                     HANDOFF_SETTLED,
                     "handoff",
@@ -2982,7 +2942,7 @@ impl Store {
             if state != CommandState::Applied
                 && value.disposal_reason.is_none()
                 && let Some(event) = switch_failure_waiting_tx(
-                    &tx,
+                    tx,
                     &request,
                     continuation,
                     provider_failure,
@@ -2992,11 +2952,8 @@ impl Store {
             {
                 events.push(event);
             }
-            commit_transaction(tx, &self.write_faulted)?;
             Ok(Change { value, events })
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 
     pub fn fail_switch_preparation(
@@ -3006,29 +2963,21 @@ impl Store {
         policy: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<Command>> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let parent = switch_parent(&tx, id)?;
+        self.task_write(|tx| {
+            let parent = switch_parent(tx, id)?;
             if !matches!(
                 parent.state,
                 CommandState::Accepted | CommandState::Queued | CommandState::Dispatched
             ) {
-                return Ok(Change {
-                    value: parent,
-                    events: Vec::new(),
-                });
+                return Ok(Change::without_events(parent));
             }
             let retained = decode_switch(parent.args)?;
             let source_num = parse_agent_id(&retained.request.from)?;
             let mut events = Vec::new();
             let plan = stored_result(&parent.outcome)?;
-            let launch_clear = match component(&tx, id, &plan.launch_command, 0)? {
+            let launch_clear = match component(tx, id, &plan.launch_command, 0)? {
                 Some(launch) => recovery::cancel_unstarted_switch_launch(
-                    &tx,
+                    tx,
                     &launch,
                     "switch_preparation_refused",
                     now,
@@ -3036,11 +2985,11 @@ impl Store {
                 )?,
                 None => true,
             };
-            if let Some(source) = load_agent_by_num(&tx, source_num)? {
+            if let Some(source) = load_agent_by_num(tx, source_num)? {
                 let stop = retained
                     .source_stop_command
                     .as_deref()
-                    .map(|stop_id| component(&tx, id, stop_id, 3))
+                    .map(|stop_id| component(tx, id, stop_id, 3))
                     .transpose()?
                     .flatten();
                 let pending = stop.as_ref().filter(|stop| {
@@ -3052,13 +3001,13 @@ impl Store {
                 let stop_settled = stop.as_ref().is_none_or(|stop| stop.state.is_terminal());
                 let exit_proven = stop.as_ref().is_none_or(|stop| {
                     stop.state != CommandState::Applied
-                        || handoff::session_exit_blocker(&tx, &source)
+                        || handoff::session_exit_blocker(tx, &source)
                             .is_ok_and(|blocker| blocker.is_none())
                 });
                 if launch_clear && (pending.is_some() || (stop_settled && exit_proven)) {
                     if let Some(stop) = pending {
                         cancel_pending_command_tx(
-                            &tx,
+                            tx,
                             source_num,
                             source.generation,
                             &stop.id,
@@ -3068,7 +3017,7 @@ impl Store {
                         )?;
                     }
                     release_switch_checkout_fences(
-                        &tx,
+                        tx,
                         id,
                         retained.source_checkout_key.as_deref(),
                         retained.target_checkout_key.as_deref(),
@@ -3077,31 +3026,22 @@ impl Store {
                     )?;
                 }
             }
-            let mut value = result_on(&tx, id)?;
+            let mut value = result_on(tx, id)?;
             set_switch_error(&mut value, error, policy);
             value.state = CommandState::Rejected;
             value.next_action.clear();
             value.routing = error.routing.clone();
             let outcome = serde_json::to_value(value)
                 .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch result"))?;
-            let change = Self::settle_command_tx(
-                &tx,
-                id,
-                CommandState::Rejected,
-                Some(outcome),
-                now,
-                false,
-            )?;
+            let change =
+                Self::settle_command_tx(tx, id, CommandState::Rejected, Some(outcome), now, false)?;
             events.extend(change.events);
-            Self::settle_automatic_handoff_attempt_tx(&tx, id, CommandState::Rejected, now)?;
-            commit_transaction(tx, &self.write_faulted)?;
+            Self::settle_automatic_handoff_attempt_tx(tx, id, CommandState::Rejected, now)?;
             Ok(Change {
                 value: change.value,
                 events,
             })
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 
     /// Latest exact provider switch fact for this attempt, including

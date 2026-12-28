@@ -1849,12 +1849,7 @@ impl Router {
         .await
         .map_err(|error| error.with_code(ErrorCode::NativeSpawnRefused))?;
         profile[AcceptedRouteBinding::SNAPSHOT_FIELD] = json!(binding);
-        crate::config::capture_native_store_inputs(
-            &mut profile,
-            self.inner.stand_store_root.as_deref(),
-        )?;
-        crate::config::capture_build_inputs(&mut profile, |name| std::env::var_os(name))?;
-        Ok(profile)
+        self.capture_launch_inputs(profile)
     }
 
     pub(in crate::router) async fn resolve_task_profile(
@@ -2328,7 +2323,7 @@ impl Router {
             return Ok(Vec::new());
         }
         let eligible = self.cyber_policy_fallbacks(&refusal.route_id)?;
-        routes.retain(|(_, route)| eligible.iter().any(|(allowed, _)| allowed.id == route.id));
+        routes.retain(|(_, route)| eligible.iter().any(|allowed| allowed.id == route.id));
         Ok(routes)
     }
 

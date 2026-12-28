@@ -462,7 +462,10 @@ impl Router {
     /// named and child launches, so the same profile freezes the same fields
     /// on every path. Callers extract the harness with their own error.
     pub(super) fn resolved_launch_snapshot(&self, name: &str) -> Result<Value> {
-        let mut snapshot = self.resolve_profile_cached(name)?;
+        self.capture_launch_inputs(self.resolve_profile_cached(name)?)
+    }
+
+    pub(super) fn capture_launch_inputs(&self, mut snapshot: Value) -> Result<Value> {
         crate::config::capture_native_store_inputs(
             &mut snapshot,
             self.inner.stand_store_root.as_deref(),

@@ -513,6 +513,13 @@ pub struct RouteDefinition {
 }
 
 impl RouteDefinition {
+    /// Resolve one hop in policy order. Gate digests retain repeated entries.
+    pub fn fallback_routes<'a>(&'a self, routes: &'a [Self]) -> impl Iterator<Item = &'a Self> {
+        self.fallback
+            .iter()
+            .filter_map(|id| routes.iter().find(|route| &route.id == id))
+    }
+
     pub fn process_profile_id(&self) -> &str {
         self.legacy_profile.as_deref().unwrap_or(&self.id)
     }

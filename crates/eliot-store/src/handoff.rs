@@ -349,37 +349,20 @@ impl Store {
         facts: &BriefFacts,
         now: i64,
     ) -> Result<HandoffAdmission> {
-        self.ensure_writer_healthy()?;
-        let result = self.handoff_inner(principal, request, policy, owner_process, facts, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    fn handoff_inner(
-        &mut self,
-        principal: &str,
-        request: &HandoffRequest,
-        policy: &core::SecretPolicy,
-        owner_process: Option<&OwnerProcess>,
-        facts: &BriefFacts,
-        now: i64,
-    ) -> Result<HandoffAdmission> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        let mut change = handoff_tx(
-            &tx,
-            principal,
-            request,
-            policy,
-            now,
-            self.hierarchy_limits,
-            HandoffInput::Brief { facts },
-        )?;
-        annotate_owner_events(&tx, &mut change.events, owner_process)?;
-        commit_transaction(tx, &self.write_faulted)?;
-        Ok(change)
+        let limits = self.hierarchy_limits;
+        self.task_write(|tx| {
+            let mut change = handoff_tx(
+                tx,
+                principal,
+                request,
+                policy,
+                now,
+                limits,
+                HandoffInput::Brief { facts },
+            )?;
+            annotate_owner_events(tx, &mut change.events, owner_process)?;
+            Ok(change)
+        })
     }
 
     /// Owner withdrawal of one undispatched handoff input, never a native cancel.
@@ -389,31 +372,25 @@ impl Store {
         request: &CommandCancelRequest,
         now: i64,
     ) -> Result<Change<CommandCancelResponse>> {
-        self.ensure_writer_healthy()?;
-        let result = self.cancel_handoff_input_inner(principal, request, now);
-        self.fault_on_persistence_error(&result);
-        result
-    }
-
-    fn cancel_handoff_input_inner(
-        &mut self,
-        principal: &str,
-        request: &CommandCancelRequest,
-        now: i64,
-    ) -> Result<Change<CommandCancelResponse>> {
         request.validate()?;
         let digest = canonical::digest(&json!({"command_id":request.command_id}))?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        if command_binding(&tx, &request.id)?.is_some() {
+        self.task_write(|tx| Self::cancel_handoff_input_tx(tx, principal, request, &digest, now))
+    }
+
+    fn cancel_handoff_input_tx(
+        tx: &Transaction<'_>,
+        principal: &str,
+        request: &CommandCancelRequest,
+        digest: &[u8],
+        now: i64,
+    ) -> Result<Change<CommandCancelResponse>> {
+        if command_binding(tx, &request.id)?.is_some() {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "cancel id used by another mutation",
             ));
         }
-        if let Some((p, m, d, result)) = write_binding(&tx, &request.id)? {
+        if let Some((p, m, d, result)) = write_binding(tx, &request.id)? {
             if p != principal || m != "command.cancel" || d != digest {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
@@ -422,19 +399,15 @@ impl Store {
             }
             let value = serde_json::from_value(decode_json(&result)?)
                 .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cancel result"))?;
-            commit_transaction(tx, &self.write_faulted)?;
-            return Ok(Change {
-                value,
-                events: Vec::new(),
-            });
+            return Ok(Change::without_events(value));
         }
         validate_id_age(&request.id, now)?;
-        let record = load_command_record(&tx, &request.command_id)?
+        let record = load_command_record(tx, &request.command_id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "input missing"))?;
         let parent = record
             .parent_command
             .as_deref()
-            .map(|id| load_command_row(&tx, id))
+            .map(|id| load_command_row(tx, id))
             .transpose()?
             .flatten();
         let eligible = record.link_kind.as_deref() == Some("handoff")
@@ -464,7 +437,7 @@ impl Store {
             // A manager may cancel a send it issued itself while still
             // accepted/queued, before dispatch. The target must be in the
             // caller's controlled scope; dispatched work is never withdrawn.
-            let caller = hierarchy::parse_caller(&tx, principal)?;
+            let caller = hierarchy::parse_caller(tx, principal)?;
             let caller_num = match &caller {
                 hierarchy::Caller::Agent { num, .. } => *num,
                 _ => {
@@ -474,7 +447,7 @@ impl Store {
                     ));
                 }
             };
-            let caller_agent = load_agent_by_num(&tx, caller_num)?.ok_or_else(|| {
+            let caller_agent = load_agent_by_num(tx, caller_num)?.ok_or_else(|| {
                 Error::new(
                     ErrorCode::StaleGeneration,
                     "caller generation is no longer current",
@@ -490,11 +463,11 @@ impl Store {
             let target_num = record
                 .target
                 .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "input target missing"))?;
-            let target_agent = load_agent_by_num(&tx, target_num)?.ok_or_else(|| {
+            let target_agent = load_agent_by_num(tx, target_num)?.ok_or_else(|| {
                 Error::new(ErrorCode::NotFound, "cancel target is no longer retained")
             })?;
             observer::require_controlled(&target_agent)?;
-            hierarchy::caller_may_command(&tx, &caller, &target_agent)?;
+            hierarchy::caller_may_command(tx, &caller, &target_agent)?;
             let ordinary = record.parent_command.is_none() && record.link_kind.is_none();
             if selector
                 .as_ref()
@@ -524,7 +497,7 @@ impl Store {
         };
         let mut events = Vec::new();
         cancel_pending_command_tx(
-            &tx,
+            tx,
             record
                 .target
                 .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "input target missing"))?,
@@ -541,16 +514,15 @@ impl Store {
             state: CommandState::Cancelled,
         };
         coordination::retain_write_tx(
-            &tx,
+            tx,
             &request.id,
             principal,
             "command.cancel",
-            &digest,
+            digest,
             &serde_json::to_value(&value)
                 .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode cancel"))?,
             now,
         )?;
-        commit_transaction(tx, &self.write_faulted)?;
         Ok(Change { value, events })
     }
 }

@@ -481,7 +481,7 @@ impl Router {
     pub(super) fn cyber_policy_fallbacks(
         &self,
         refused_route: &str,
-    ) -> Result<Vec<(RouteDefinition, CyberAccessProgram)>> {
+    ) -> Result<Vec<RouteDefinition>> {
         let accepted = self
             .inner
             .store
@@ -493,22 +493,16 @@ impl Router {
             return Ok(Vec::new());
         };
         let refused_program = self.profile_cyber_access_program(source.process_profile_id());
-        let mut eligible = Vec::new();
-        for id in &source.fallback {
-            let Some(route) = routes.route.iter().find(|route| &route.id == id) else {
-                continue;
-            };
-            let Some(program) = self
-                .profile_cyber_access_program(route.process_profile_id())
-                .filter(|program| {
-                    *program != CyberAccessProgram::Standard && Some(*program) != refused_program
-                })
-            else {
-                continue;
-            };
-            eligible.push((route.clone(), program));
-        }
-        Ok(eligible)
+        Ok(source
+            .fallback_routes(&routes.route)
+            .filter(|route| {
+                self.profile_cyber_access_program(route.process_profile_id())
+                    .is_some_and(|program| {
+                        program != CyberAccessProgram::Standard && Some(program) != refused_program
+                    })
+            })
+            .cloned()
+            .collect())
     }
 
     /// Tell the Owner about one cyber-policy reroute through the ordinary
@@ -586,7 +580,7 @@ impl Router {
         let candidates: Vec<String> = self
             .cyber_policy_fallbacks(refused_route)?
             .into_iter()
-            .map(|(route, _)| route.process_profile_id().to_owned())
+            .map(|route| route.process_profile_id().to_owned())
             .filter(|profile| profile != &source.profile)
             .collect();
         if candidates.is_empty() {
