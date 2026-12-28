@@ -1,5 +1,5 @@
 use crate::{
-    Result,
+    Result, codemap,
     source::{self, Sources},
     workspace::Workspace,
 };
@@ -10,8 +10,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 pub(crate) const DOCS: &str = "docs/swarm";
-pub(crate) const MAP: &str = "docs/swarm/code-map.toml";
-pub(crate) const SOURCE_ROOTS: &[&str] = &["crates", "plugins", "apps", "build", "extensions"];
+pub(crate) use codemap::{MAP, SOURCE_ROOTS};
 
 macro_rules! re {
     ($value:expr) => {{
@@ -316,6 +315,7 @@ pub(crate) fn check(
         &mut errors,
     )?;
     let backlog = fs::read_to_string(root.join("docs/swarm/backlog.md"))?;
+    let (done, _) = codemap::stages(&backlog)?;
     let mut stages = BTreeSet::new();
     let mut active = None;
     let mut lines = Vec::new();
@@ -325,7 +325,9 @@ pub(crate) fn check(
     {
         let stage = re!(r"^#{2,3}\s+Этап\s+([0-9]+)\s*(?:\.|—|:|$)").captures(line);
         if stage.is_some() || re!(r"^##\s").is_match(line) {
-            if let Some(old @ 1..=12) = active {
+            if let Some(old @ 1..=12) = active
+                && !done.contains(&(old as u8))
+            {
                 stage_sections(old, &lines, &mut errors);
                 check_text(
                     &format!("{DOCS}/backlog.md (stage {old})"),

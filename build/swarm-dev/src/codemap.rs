@@ -3,9 +3,11 @@ mod refs;
 use crate::{
     Result,
     source::{self, Sources},
-    target_docs::{MAP, SOURCE_ROOTS},
     workspace::{Metadata, Workspace},
 };
+
+pub(crate) const MAP: &str = "docs/swarm/code-map.toml";
+pub(crate) const SOURCE_ROOTS: &[&str] = &["crates", "plugins", "apps", "build", "extensions"];
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -250,7 +252,7 @@ fn entry_checks(
     Ok(())
 }
 
-fn stages(backlog: &str) -> Result<(BTreeSet<u8>, BTreeSet<u8>)> {
+pub(crate) fn stages(backlog: &str) -> Result<(BTreeSet<u8>, BTreeSet<u8>)> {
     let mut marks = BTreeMap::<u8, Vec<bool>>::new();
     let mut parallel = BTreeSet::new();
     let mut active = None;
