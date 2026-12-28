@@ -390,10 +390,7 @@ impl DataDir {
     }
 
     /// Open or initialize a private data root and its persistent owner token.
-    /// The serving root keeps one spelling on every platform: the verbatim
-    /// `\\?\` form on Windows, unchanged elsewhere. The logon entry and the
-    /// updater pass the verbatim form while an ordinary command passes the
-    /// plain form; every stored row and derived path below keeps this one.
+    /// Keeps one spelling (verbatim on Windows) for every stored row and path.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = eliot_core::verbatim_path(&absolute_path(path.as_ref())?);
         refuse_package_redirected(&path)?;

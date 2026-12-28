@@ -21,6 +21,11 @@ pub fn display_path(path: &str) -> String {
 
 use std::path::{Path, PathBuf};
 
+/// Spelling-insensitive equality for retained paths from different daemons.
+pub fn workspace_paths_equal(left: &str, right: &str) -> bool {
+    workspace_path_key(left) == workspace_path_key(right)
+}
+
 /// Comparison key for an already-resolved workspace path. Keep the original
 /// spelling for filesystem access and retained Git identity.
 pub fn workspace_path_key(path: &str) -> std::borrow::Cow<'_, str> {

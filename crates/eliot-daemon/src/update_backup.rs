@@ -2050,10 +2050,8 @@ async fn import_legacy_receipt(
         // A committed import can outlive the original start evidence. The
         // writer rechecks this exact receipt before accepting a replay.
         if snapshot.active_scratch(&owner)?.is_some_and(|row| {
-            // Stored rows keep the spelling of the daemon that wrote them.
             path.to_str().is_some_and(|current| {
-                eliot_core::workspace_path_key(&row.artifact.path)
-                    == eliot_core::workspace_path_key(current)
+                eliot_core::workspace_paths_equal(&row.artifact.path, current)
             }) && row.artifact.identity == old.identity
         }) {
             return Ok(());

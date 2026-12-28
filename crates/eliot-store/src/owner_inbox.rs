@@ -509,11 +509,8 @@ fn project_task_scoped_waits(
         Some((task, None)) => ("t.id=?1 LIMIT 32", &[task]),
         None => ("", &[]),
     };
-    // Both EXISTS lookups below run once per wait. Read their small driving
-    // sides a single time (a held stop intent or an open cleanup step is
-    // rare) instead of scanning whole tables per wait row. Each coarse
-    // predicate repeats the index predicate verbatim and is a superset of
-    // the correlated one, so the same rows match.
+    // Read each small driving side once; coarse predicates stay supersets
+    // of the correlated ones.
     let mut statement = projection_query(
         db,
         &format!(
@@ -567,12 +564,7 @@ fn project_task_scoped_waits(
         let subject: String = row.get(0).map_err(sql_error!())?;
         let raw: String = row.get(1).map_err(sql_error!())?;
         let wait: OwnerWait = super::tasks::decode(&raw)?;
-        // A wait without an owner action is not an Owner item: reuse the
-        // retained Git/scratch rule instead of a second one. Gates and dirty
-        // workspaces keep their action and stay visible.
-        if subject.starts_with("task-cleanup:")
-            && super::coordination::retained_owner_wait(Some(wait.clone())).is_none()
-        {
+        if super::coordination::suppress_actionless_retained_wait(&subject, &wait) {
             continue;
         }
         let changed_at: i64 = row.get(2).map_err(sql_error!())?;
@@ -732,11 +724,7 @@ fn project_supervisor_waits(
         let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
             crate::Error::new(ErrorCode::Corrupt, "Supervisor wait Envelope is invalid")
         })?;
-        // A retained journal without an owner action is the sweep cursor,
-        // not an Owner item: the retained Git/scratch rule already says so.
-        if subject.starts_with("runtime-journal:")
-            && super::coordination::retained_owner_wait(Some(wait.clone())).is_none()
-        {
+        if super::coordination::suppress_actionless_retained_wait(&subject, &wait) {
             continue;
         }
         if task_stall_thread(&subject) {

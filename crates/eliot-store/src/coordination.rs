@@ -447,6 +447,15 @@ pub(crate) fn retained_owner_wait(
     wait.filter(|wait| wait.owner_action.is_some())
 }
 
+/// Retained sweep cursors without an owner action stay off the inbox.
+pub(crate) fn suppress_actionless_retained_wait(
+    subject: &str,
+    wait: &eliot_core::api::OwnerWait,
+) -> bool {
+    (subject.starts_with("task-cleanup:") || subject.starts_with("runtime-journal:"))
+        && retained_owner_wait(Some(wait.clone())).is_none()
+}
+
 pub(super) fn runtime_adoption_custody_released(
     tx: &Transaction<'_>,
     agent: i64,
