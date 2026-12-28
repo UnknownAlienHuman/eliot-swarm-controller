@@ -144,7 +144,7 @@ fn write_task_wait_tx(
     crate::coordination::sync_owner_wait_tx(
         tx,
         thread,
-        wait.as_ref().filter(|wait| wait.owner_action.is_some()),
+        crate::coordination::retained_owner_wait(wait).as_ref(),
         now,
     )
 }

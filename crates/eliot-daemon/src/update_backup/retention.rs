@@ -423,7 +423,9 @@ fn settle_journal_retention(
         .and_then(|metadata| metadata.modified())
         .ok();
     let wait = match retire_chain(root, plugins, name, last_part, store) {
-        Ok(()) => return Ok(()),
+        // A retired journal leaves no wait behind: the Envelope was only the
+        // sweep cursor, never an Owner item.
+        Ok(()) => return store.sync_wait(name, None),
         Err(error) if error.code == ErrorCode::OperatorBusy => return Err(error),
         Err(error) if error.code == ErrorCode::Busy => return Ok(()),
         Err(error) if retained_since.is_none_or(|since| {
@@ -434,7 +436,7 @@ fn settle_journal_retention(
                 reason: policy.redact_bounded(&format!("Runtime journal {name} is retained. {}", error.message), 1024),
                 next_step: "The cleanup sweep will recheck the original Runtime receipts and every rollback backup.".to_owned(),
                 next_at_ms: None,
-                owner_action: Some("Preserve the journal and the blocking restore point or receipt. Check the original operation and the retained Store backups.".to_owned()),
+                owner_action: None,
             }
         }
         Err(_) => return Ok(()),

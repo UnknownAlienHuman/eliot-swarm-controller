@@ -567,6 +567,14 @@ fn project_task_scoped_waits(
         let subject: String = row.get(0).map_err(sql_error!())?;
         let raw: String = row.get(1).map_err(sql_error!())?;
         let wait: OwnerWait = super::tasks::decode(&raw)?;
+        // A wait without an owner action is not an Owner item: reuse the
+        // retained Git/scratch rule instead of a second one. Gates and dirty
+        // workspaces keep their action and stay visible.
+        if subject.starts_with("task-cleanup:")
+            && super::coordination::retained_owner_wait(Some(wait.clone())).is_none()
+        {
+            continue;
+        }
         let changed_at: i64 = row.get(2).map_err(sql_error!())?;
         let task: String = row.get(3).map_err(sql_error!())?;
         let custody_unknown: bool = row.get(4).map_err(sql_error!())?;
@@ -724,6 +732,13 @@ fn project_supervisor_waits(
         let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
             crate::Error::new(ErrorCode::Corrupt, "Supervisor wait Envelope is invalid")
         })?;
+        // A retained journal without an owner action is the sweep cursor,
+        // not an Owner item: the retained Git/scratch rule already says so.
+        if subject.starts_with("runtime-journal:")
+            && super::coordination::retained_owner_wait(Some(wait.clone())).is_none()
+        {
+            continue;
+        }
         if task_stall_thread(&subject) {
             if wait.reason != eliot_core::limits::NATIVE_PROGRESS_STALLED_REASON {
                 continue;

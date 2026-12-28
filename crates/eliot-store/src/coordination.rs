@@ -400,16 +400,20 @@ pub(super) fn sync_owner_wait_tx(
     wait: Option<&eliot_core::api::OwnerWait>,
     now: i64,
 ) -> Result<()> {
-    let current: Option<String> = tx
+    let current: Option<(String, Option<String>)> = tx
         .query_row(
-            "SELECT json_extract(text,'$.reason') FROM messages
+            "SELECT json_extract(text,'$.reason'), json_extract(text,'$.owner_action') FROM messages
              WHERE recipient=0 AND thread=?1 AND owner_wait_closed_at IS NULL",
             [blocker],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sql_error!())?;
-    if current.as_deref() == wait.map(|wait| wait.reason.as_str()) {
+    if current
+        .as_ref()
+        .map(|(reason, action)| (reason.as_str(), action.as_deref()))
+        == wait.map(|wait| (wait.reason.as_str(), wait.owner_action.as_deref()))
+    {
         return Ok(());
     }
     if current.is_some() {
@@ -431,6 +435,16 @@ pub(super) fn sync_owner_wait_tx(
         ));
     }
     Ok(())
+}
+
+/// One rule for every retained wait (Git refs, scratch, journals,
+/// task cleanup): only a wait that names an owner action reaches the Owner
+/// inbox. Anything else stays readable on its own record; passing `None`
+/// closes an already open Envelope through the ordinary write path.
+pub(crate) fn retained_owner_wait(
+    wait: Option<eliot_core::api::OwnerWait>,
+) -> Option<eliot_core::api::OwnerWait> {
+    wait.filter(|wait| wait.owner_action.is_some())
 }
 
 pub(super) fn runtime_adoption_custody_released(
@@ -1226,7 +1240,10 @@ impl Store {
         Ok(match (current, wait) {
             (None, None) => true,
             (Some(id), Some(wait)) => {
-                owner_wait_envelope_on(&self.connection, id)?.wait.reason == wait.reason
+                // Compare the whole wait, not just its reason: an older
+                // Envelope may carry a retired owner action for the same
+                // blocking cause.
+                owner_wait_envelope_on(&self.connection, id)?.wait == *wait
             }
             _ => false,
         })

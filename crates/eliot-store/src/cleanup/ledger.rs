@@ -6,7 +6,7 @@ use super::native::{
     native_session_namespace,
 };
 use super::*;
-use crate::coordination::{Sender, parse_sender, retain_write_tx};
+use crate::coordination::{Sender, parse_sender, retain_write_tx, retained_owner_wait};
 use rusqlite::named_params;
 
 pub(crate) mod scratch {
@@ -876,14 +876,6 @@ impl GitParkReason {
             Self::OriginSweep => "origin_sweep",
         }
     }
-}
-
-/// One rule for every retained resource (Git refs, scratch): only a wait
-/// that names an owner action reaches the Owner inbox. Anything else stays
-/// readable on the artifact itself; passing `None` closes an already open
-/// Envelope through the ordinary write path.
-fn retained_owner_wait(wait: Option<OwnerWait>) -> Option<OwnerWait> {
-    wait.filter(|wait| wait.owner_action.is_some())
 }
 
 /// First live wait of one creating operation, if any. Every retained sync
