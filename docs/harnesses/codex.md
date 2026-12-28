@@ -175,6 +175,17 @@ See the [official Windows sandbox documentation](https://developers.openai.com/c
 and the [0.167.1 sandbox selection](https://github.com/openai/codex/blob/rust-v0.167.1/codex-rs/config/src/config_toml.rs)
 and [readiness implementation](https://github.com/openai/codex/blob/rust-v0.167.1/codex-rs/app-server/src/request_processors/windows_sandbox_processor.rs).
 
+### Headless Windows daemon
+
+An unpinned Codex profile resolves the native executable from the daemon
+process PATH at each qualification and launch, so both see the same
+executable. A daemon started over SSH inherits a minimal PATH: put the
+standalone Codex executable on that daemon PATH and keep the profile
+without `cmd`. A pinned versioned package path goes stale on every app
+update and fails closed until the pin is updated or omitted. App execution
+alias directories stay excluded from the managed child PATH, so a
+packaged-only install is not a supported headless setup.
+
 ### Commits in a managed worktree
 
 The native sandbox protects Git metadata, so a linked worktree cannot commit by default.

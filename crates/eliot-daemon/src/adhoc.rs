@@ -468,12 +468,20 @@ pub(crate) fn write_profile_command_snapshot(
     Ok(())
 }
 
-/// Build one shared refusal for an explicit pin that no longer resolves.
+/// Build one shared refusal for a profile executable that no longer
+/// resolves. A bare name failed on the daemon PATH (the headless case);
+/// an explicit path went stale, for example a versioned package path
+/// replaced by an app update.
 pub(crate) fn missing_profile_command_refusal(
     profile: &str,
     harness: &str,
     configured_cmd: &str,
 ) -> core::Error {
+    if Path::new(configured_cmd).components().count() == 1 {
+        return core::AdmissionRefusal::ProfileCommand.error(format!(
+            "{profile}: {harness} executable {configured_cmd} was not found on the daemon PATH; put the standalone native executable on the daemon process PATH and keep profiles.{profile} without cmd"
+        ));
+    }
     let fallback = if crate::harness_capabilities::ProfileCapabilities::of(harness).latest_cmd {
         format!(
             "omit cmd from profiles.{profile} to follow the installed version, or use {}",
