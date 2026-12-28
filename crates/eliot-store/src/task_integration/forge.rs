@@ -76,18 +76,7 @@ impl Store {
             }
             if progress.state == ExternalCiState::Passed {
                 let task = &step.candidate.author.task;
-                let owner_wait = task_gate_on(tx, task)?
-                    .is_some_and(|gate| gate.state == core::api::TaskGateState::Open);
-                sync_task_wait_tx(
-                    tx,
-                    task,
-                    Some(if owner_wait {
-                        MERGE_HOLD
-                    } else {
-                        "integration_preparing"
-                    }),
-                    now,
-                )?;
+                sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
                 return Ok((Some(now), Vec::new()));
             }
             sync_external_ci_wait(tx, &step, &progress, now)?;
@@ -172,7 +161,6 @@ impl Store {
             }
             let mut evidence = verify_admission(tx, &step.candidate, &step.transport)?;
             let policy = evidence.as_object_mut().ok_or_else(|| stale("Invalid publication policy evidence"))?;
-            policy.remove("merge_gate");
             if let TaskForgeIntent::PullRequest { intent, .. } = intent {
                 let action = if intent.previous.is_some() { PrAction::Update } else { PrAction::Create };
                 policy.insert("pr_action".into(), json!(action));

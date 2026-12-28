@@ -5,78 +5,47 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
-        approved_wake: Option<(&str, &eliot_core::api::SecretScanKey)>,
         previous: &mut PublicationScan,
     ) -> Result<()> {
-        let expected_merge_decision = approved_wake.map(|(decision, _)| decision);
-        if expected_merge_decision.is_none() {
-            let refreshed = self.inner.store.refresh_task_publication_gate(step).await?;
-            self.publish_locked(&refreshed);
-        }
         let new_oid = outgoing_oid(step)?;
-        let ci_observed_at = if approved_wake.is_some() {
-            // Selection required an exact gate with no external CI. If the
-            // policy changes now, transactional admission still fails closed.
-            None
-        } else {
-            match self
-                .external_ci_preflight(step, new_oid, shutdown.clone())
-                .await
-            {
-                Ok(ExternalCiPreflight::NotRequired) => None,
-                Ok(ExternalCiPreflight::Ready(observed_at)) => Some(observed_at),
-                Ok(ExternalCiPreflight::Waiting) => return Ok(()),
-                Err(error) => {
-                    return self
-                        .defer_main_push_preflight(step, error, &shutdown, expected_merge_decision)
-                        .await;
-                }
+        let ci_observed_at = match self
+            .external_ci_preflight(step, new_oid, shutdown.clone())
+            .await
+        {
+            Ok(ExternalCiPreflight::NotRequired) => None,
+            Ok(ExternalCiPreflight::Ready(observed_at)) => Some(observed_at),
+            Ok(ExternalCiPreflight::Waiting) => return Ok(()),
+            Err(error) => {
+                return self.defer_unsent_publication(step, error, &shutdown).await;
             }
         };
         let old_oid = &step.candidate.base;
         let (mut git, before) = match self
-            .qualify_publication_send(step, new_oid, &shutdown, approved_wake.is_some())
+            .qualify_publication_send(step, new_oid, &shutdown)
             .await
         {
             Ok(qualified) => qualified,
             Err(error) => {
-                return self
-                    .defer_main_push_preflight(step, error, &shutdown, expected_merge_decision)
-                    .await;
+                return self.defer_unsent_publication(step, error, &shutdown).await;
             }
         };
         let text = match previous.text(&git, step).await {
             Ok(text) => text,
             Err(error) => {
-                return self
-                    .defer_main_push_preflight(step, error, &shutdown, expected_merge_decision)
-                    .await;
+                return self.defer_unsent_publication(step, error, &shutdown).await;
             }
         };
-        let scan = if let Some((_, expected_scan)) = approved_wake {
-            let lock = self.inner.workspaces.check_lock(&step.transport.common_dir);
-            let _guard = lock.lock().await;
-            self.prepare_integration_scan(
-                step,
-                [old_oid, &step.candidate.tree, new_oid],
-                Some(&text),
-                None,
-            )
-            .await
-            .filter(|(scan, _)| scan.key == *expected_scan)
-            .map(|(scan, _)| scan.key)
-        } else {
-            self.scan_integration_range(
+        let scan = self
+            .scan_integration_range(
                 step,
                 [old_oid, &step.candidate.tree, new_oid],
                 Some(&text),
                 previous,
                 shutdown.clone(),
             )
-            .await?
-        };
+            .await?;
         let Some(scan) = scan else {
-            return if *shutdown.borrow() || expected_merge_decision.is_some() {
+            return if *shutdown.borrow() {
                 Ok(())
             } else {
                 self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
@@ -85,41 +54,23 @@ impl Router {
         };
         match git.ancestor(old_oid, new_oid).await {
             Ok(true) => {}
-            Ok(false) if expected_merge_decision.is_some() => return Ok(()),
             Ok(false) => {
                 return self
                     .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
                     .await;
             }
             Err(error) => {
-                return self
-                    .defer_main_push_preflight(step, error, &shutdown, expected_merge_decision)
-                    .await;
+                return self.defer_unsent_publication(step, error, &shutdown).await;
             }
         }
         if &before != old_oid {
-            if expected_merge_decision.is_some() {
-                return Ok(());
-            }
             return self
                 .finish_publication(step, IntegrationOutcome::LeaseLost, Some(&before), true)
                 .await;
         }
-        let owner_mode = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.publication_owner_tree_required())?;
-        let origin_tree = if owner_mode {
-            match git.commit_tree_oid(&before).await {
-                Ok(tree) => Some(tree),
-                Err(error) => {
-                    return self
-                        .defer_main_push_preflight(step, error, &shutdown, expected_merge_decision)
-                        .await;
-                }
-            }
-        } else {
-            None
+        let origin_tree = match git.commit_tree_oid(&before).await {
+            Ok(tree) => tree,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
         };
         let sender_boot = boot_id()?;
         let committed = {
@@ -132,9 +83,8 @@ impl Router {
                 TaskPushTarget {
                     transport: &step.transport,
                     old_oid: &before,
-                    origin_tree: origin_tree.as_deref(),
+                    origin_tree: &origin_tree,
                     hardened_receipt: git.hardened_receipt(),
-                    expected_merge_decision,
                 },
                 &scan,
                 &sender_boot,
@@ -144,19 +94,13 @@ impl Router {
         };
         match committed {
             Ok(TaskPushAdmission::Sending(events)) => self.publish_locked(&events),
-            Ok(TaskPushAdmission::Waiting(events)) => {
-                self.publish_locked(&events);
-                return Ok(());
-            }
             Ok(TaskPushAdmission::Settled(events)) => {
                 self.publish_locked(&events);
                 self.cleanup_publication_view(&step.id);
                 return Ok(());
             }
             Err(error) => {
-                return self
-                    .defer_main_push_preflight(step, error, &shutdown, expected_merge_decision)
-                    .await;
+                return self.defer_unsent_publication(step, error, &shutdown).await;
             }
         }
         let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
@@ -177,20 +121,6 @@ impl Router {
         let current = self.publication_step(step.id.clone()).await?;
         self.read_publication(&current, &git, matches!(reply, Ok(PushReply::AccessDenied)))
             .await
-    }
-
-    async fn defer_main_push_preflight(
-        &self,
-        step: &TaskIntegrationStep,
-        error: Error,
-        shutdown: &watch::Receiver<bool>,
-        expected_merge_decision: Option<&str>,
-    ) -> Result<()> {
-        if expected_merge_decision.is_some() {
-            // This early wake is not permission to settle or rewrite a Step.
-            return Ok(());
-        }
-        self.defer_unsent_publication(step, error, shutdown).await
     }
 
     async fn external_ci_preflight(
@@ -294,7 +224,7 @@ impl Router {
         }
         let new_oid = outgoing_oid(step)?.to_owned();
         let (mut git, observed_main) = match self
-            .qualify_publication_send(step, &new_oid, &shutdown, false)
+            .qualify_publication_send(step, &new_oid, &shutdown)
             .await
         {
             Ok(value) => value,
@@ -475,7 +405,7 @@ impl Router {
         }
         let new_oid = outgoing_oid(step)?.to_owned();
         let (git, observed_main) = match self
-            .qualify_publication_send(step, &new_oid, &shutdown, false)
+            .qualify_publication_send(step, &new_oid, &shutdown)
             .await
         {
             Ok(value) => value,

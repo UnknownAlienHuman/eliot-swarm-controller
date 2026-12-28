@@ -19,9 +19,7 @@ use settlement::{apply_publication_outcome_tx, push_evidence, settle_integration
 use train::*;
 
 pub(crate) use merge_gate::task_gate_on;
-use merge_gate::{
-    MERGE_HOLD, OwnerGateAdmission, admit_owner_gate_tx, supersede_gate_tx, workflow_asks_owner,
-};
+use merge_gate::{MERGE_HOLD, supersede_gate_tx};
 
 use super::check_runs::{
     ExternalCiObservation, ExternalCiProgress, ExternalCiScope, ExternalCiState, TaskCheckOutcome,
@@ -318,6 +316,15 @@ pub struct IntegrationRebuildInput {
     pub rebuilt_patch: Option<String>,
 }
 
+impl IntegrationRebuildInput {
+    fn same_patch(&self) -> bool {
+        self.original_patch
+            .as_deref()
+            .is_some_and(core::api::is_git_oid)
+            && self.original_patch == self.rebuilt_patch
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct RebuildAdmission {
     rebuild: IntegrationRebuildInput,
@@ -352,16 +359,10 @@ enum PrAction {
 
 pub enum TaskPushAdmission {
     Sending(Vec<Event>),
-    Waiting(Vec<Event>),
     Settled(Vec<Event>),
 }
 
 pub enum TaskPublicationWork {
-    ApprovedMerge {
-        id: String,
-        common_dir: String,
-        event: Box<Event>,
-    },
     Step {
         id: String,
         common_dir: String,
@@ -382,8 +383,7 @@ impl TaskPublicationWork {
         match self {
             Self::Step { common_dir, .. }
             | Self::Checkpoint { common_dir, .. }
-            | Self::Candidate { common_dir, .. }
-            | Self::ApprovedMerge { common_dir, .. } => common_dir,
+            | Self::Candidate { common_dir, .. } => common_dir,
         }
     }
 }
@@ -391,16 +391,8 @@ impl TaskPublicationWork {
 pub struct TaskPushTarget<'a> {
     pub transport: &'a FrozenGitFetch,
     pub old_oid: &'a str,
-    pub origin_tree: Option<&'a str>,
+    pub origin_tree: &'a str,
     pub hardened_receipt: Option<&'a str>,
-    /// For an immediate Owner approval wake, never substitute a different
-    /// approval or transition to auto mode before the native-effect fence.
-    pub expected_merge_decision: Option<&'a str>,
-}
-
-enum CiReadback {
-    Fresh { observed_at: Option<i64>, now: i64 },
-    Retained,
 }
 
 impl Store {
@@ -427,7 +419,6 @@ fn requalify_tx(tx: &Transaction<'_>, id: &str, reason: &str, now: i64) -> Resul
         return Ok(events);
     }
     let task = &step.candidate.author.task;
-    let mut events: Vec<_> = supersede_gate_tx(tx, task, now)?.into_iter().collect();
     let state = load_task_execution_state_on(tx, task)?;
     if state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen {
         return Err(stale("Task changed while requalifying its publish target"));
@@ -456,8 +447,7 @@ fn requalify_tx(tx: &Transaction<'_>, id: &str, reason: &str, now: i64) -> Resul
     // Both parked gates and expired origin waits released their tickets.
     crate::tasks::record_task_queue_ticket_tx(tx, task, event.seq)?;
     sync_task_wait_tx(tx, task, Some(reason), now)?;
-    events.push(event);
-    Ok(events)
+    Ok(vec![event])
 }
 
 impl Store {
@@ -546,7 +536,6 @@ impl Store {
                 || head.rebuild.is_some()
                 || head.origin_wait_expired
                 || head.candidate.train.is_some()
-                || workflow_asks_owner(tx)?.1
                 || !core::api::is_git_oid(main)
                 || main.len() != candidate.base.len()
                 || main == candidate.base
@@ -671,6 +660,13 @@ impl Store {
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
                 return Ok((events, None));
             }
+            // The unchanged-base shortcut is only for a fully checked source.
+            publication_check_receipts_on(
+                tx,
+                &step.candidate.author,
+                step.candidate.workflow_rev,
+                &step.candidate.check_runs,
+            )?;
             advance(
                 tx,
                 StepFrom::LocalSending,
@@ -829,55 +825,6 @@ impl Store {
         })
     }
 
-    const APPROVED_MERGE: &str = "SELECT s.id,s.common_dir
-        FROM integration_steps s JOIN tasks t ON t.id=s.task_id
-        WHERE s.kind='push_main' AND s.state='planned' AND s.outcome='gate_wait'
-          AND t.status='integrating' AND t.held_reason IS NULL
-          AND json_extract(t.gate_wait,'$.state')='approved'
-          AND NOT EXISTS (SELECT 1 FROM integration_steps a
-            WHERE a.common_dir=s.common_dir AND a.kind<>'cleanup'
-              AND a.state IN ('planned','sending','unknown')
-              AND NOT (a.kind='push_main' AND a.state='planned' AND a.outcome IS 'gate_wait'))";
-
-    pub fn approved_merge_repositories(&self, task: Option<&str>) -> Result<Vec<String>> {
-        self.ensure_committed_reads()?;
-        let filter = if task.is_some() {
-            "AND s.task_id=?1"
-        } else {
-            ""
-        };
-        let mut statement = db!(self.connection.prepare_cached(&format!(
-            "{} {filter} GROUP BY s.common_dir",
-            Self::APPROVED_MERGE
-        )));
-        let rows = db!(statement.query_map(rusqlite::params_from_iter(task), |row| row.get(1)));
-        Ok(db!(rows.collect::<rusqlite::Result<Vec<_>>>()))
-    }
-
-    /// Only the oldest still-approved send may claim this free repository slot.
-    pub fn activate_approved_merge_gate(
-        &mut self,
-        repository: &str,
-    ) -> Result<Option<TaskPublicationWork>> {
-        self.ensure_task_control_durable()?;
-        self.task_write(|tx| {
-            let mut statement = db!(tx.prepare_cached(&format!(
-                "UPDATE integration_steps SET outcome=NULL WHERE id=(
-                    SELECT id FROM ({} AND s.common_dir=?1 ORDER BY s.updated_at,s.id LIMIT 1)
-                 ) RETURNING id,common_dir",
-                Self::APPROVED_MERGE
-            )));
-            Ok(db!(statement
-                .query_row([repository], |row| {
-                    Ok(TaskPublicationWork::Step {
-                        id: row.get(0)?,
-                        common_dir: row.get(1)?,
-                    })
-                })
-                .optional()))
-        })
-    }
-
     pub fn finish_integration_rebuild(
         &mut self,
         id: &str,
@@ -921,9 +868,8 @@ impl Store {
                 insert_step(tx,&next,kind,&stack,&target,Some(&stack.commit),now)?;
                 return Ok((Vec::new(),Some(next)));
             }
-            let carried_review = if !checked.is_empty() && rebuild.original_patch.is_some()
-                && rebuild.original_patch == rebuild.rebuilt_patch
-            {
+            let carries = !checked.is_empty() && rebuild.same_patch();
+            let carried_review = if carries {
                 publication_review_on(tx, &step.candidate)?
             } else {
                 None
@@ -938,13 +884,20 @@ impl Store {
                 check_run_ids: Some(admission.check_runs), check_run_id: None,
                 secret_scan: Some(Box::new(scan.clone())),
             }))?;
+            let mut events = Vec::new();
+            if carries && !review {
+                merge_gate::carry_approval_tx(tx, &step.candidate)?;
+            } else {
+                events.extend(supersede_gate_tx(tx, &scope.task, now)?);
+            }
             apply_publication_outcome_tx(tx, &state, IntegrationTaskOutcome::Rebased { review }, now)?;
             let event = insert_task_event(tx, now, "task.step_rebased", &scope.task, json!({
                 "task_id":scope.task,"step_id":id,"base":rebuild.base,"tree":rebuild.tree,"commit":rebuild.commit,
                 "review_required":review,"carried_review":admission.carried_review.as_ref().map(|review| &review.receipt),
                 "original_patch":rebuild.original_patch,"rebuilt_patch":rebuild.rebuilt_patch,
             }))?;
-            Ok((vec![event],None))
+            events.push(event);
+            Ok((events,None))
         })
     }
 
@@ -1033,54 +986,44 @@ impl Store {
                 ));
             }
             let task = &step.candidate.author.task;
-            let (_, owner_mode) = workflow_asks_owner(tx)?;
-            if qualified.expected_merge_decision.is_some() && !owner_mode {
-                return Err(stale("Triggered merge approval no longer authorizes this Step"));
-            }
-            let mut admissions = push_evidence(tx, &step, scan, CiReadback::Fresh { observed_at: ci_observed_at, now }, owner_mode)?;
+            let mut admissions = push_evidence(tx, &step, scan, ci_observed_at, now)?;
             let mut events = Vec::new();
-            if owner_mode {
-                // The workflow can become owner-mode after the worker's mode read.
-                // The next pass obtains an exact origin tree through the frozen transport.
-                let Some(origin_tree) = qualified.origin_tree.filter(|oid| core::api::is_git_oid(oid)) else {
-                    return Ok(TaskPushAdmission::Waiting(events));
-                };
-                match admit_owner_gate_tx(tx, &step, &admissions, scan, &qualified, now)? {
-                    OwnerGateAdmission::Approved(decision) => admissions["merge_gate"] = decision,
-                    OwnerGateAdmission::Waiting(events) => return Ok(TaskPushAdmission::Waiting(events)),
-                }
-                if origin_tree == step.candidate.tree {
-                    admissions["target_read"] = json!({
-                        "binding":core::task_revision_digest(encode_json(&step.transport)?.as_bytes()),
-                        "old_oid":qualified.old_oid,
-                        "tree":origin_tree,
-                    });
-                    if let Some(receipt) = qualified.hardened_receipt {
-                        admissions["hardened_github"] = json!(receipt);
-                    }
-                    return settle_empty_squash_tx(tx, &step, &admissions, now).map(TaskPushAdmission::Settled);
-                }
-            } else {
-                events.extend(supersede_gate_tx(tx, task, now)?);
-            }
             admissions["target_read"] = json!({
                 "binding":core::task_revision_digest(encode_json(&step.transport)?.as_bytes()),
                 "old_oid":qualified.old_oid,
+                "tree":qualified.origin_tree,
             });
             if let Some(receipt) = qualified.hardened_receipt {
                 admissions["hardened_github"] = json!(receipt);
             }
-            advance(tx, StepFrom::MainPlanned, "sending", "admissions=?2,sender_boot=?3,updated_at=?4",
+            if step.candidate.train_len().unwrap_or(1) == 1
+                && qualified.origin_tree == step.candidate.tree
+            {
+                return settle_empty_squash_tx(tx, &step, &admissions, now)
+                    .map(TaskPushAdmission::Settled);
+            }
+            advance(
+                tx,
+                StepFrom::MainPlanned,
+                "sending",
+                "admissions=?2,sender_boot=?3,updated_at=?4",
                 params![id, encode_json(&admissions)?, sender_boot, now],
             )?;
             if let Some(train) = &step.candidate.train {
                 for member in train.members.iter().skip(1) {
-                    let follower=&member.candidate.author.task;
-                    let state=load_task_execution_state_on(tx,follower)?;
-                    let transition=reduce_task_execution(&state,&TaskExecutionEvent::IntegrationStarted)?;
-                    apply_task_execution_state_tx(tx,&transition.state,now)?;
-                    sync_task_wait_tx(tx,follower,Some("integration_readback"),now)?;
-                    events.push(integration_event(tx,follower,id,"task.integration_planned",now)?);
+                    let follower = &member.candidate.author.task;
+                    let state = load_task_execution_state_on(tx, follower)?;
+                    let transition =
+                        reduce_task_execution(&state, &TaskExecutionEvent::IntegrationStarted)?;
+                    apply_task_execution_state_tx(tx, &transition.state, now)?;
+                    sync_task_wait_tx(tx, follower, Some("integration_readback"), now)?;
+                    events.push(integration_event(
+                        tx,
+                        follower,
+                        id,
+                        "task.integration_planned",
+                        now,
+                    )?);
                 }
             }
             sync_task_wait_tx(tx, task, Some("integration_readback"), now)?;
@@ -1247,23 +1190,6 @@ fn train_receipt_tx(
             member.squash.commit,member.squash.base,member.squash.tree,now]
     ));
     Ok(id)
-}
-
-fn reject_main_step_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
-    advance(
-        tx,
-        StepFrom::MainPlanned,
-        "cancelled",
-        "outcome='gate_rejected',updated_at=?2",
-        params![id, now],
-    )
-}
-
-fn postpone_main_gate_probe_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
-    require_sender_write(db!(tx.execute(
-        "UPDATE integration_steps SET outcome='gate_wait',updated_at=?2 WHERE id=?1 AND kind='push_main' AND state='planned'",
-        params![id, now],
-    )))
 }
 
 fn settle_empty_squash_tx(

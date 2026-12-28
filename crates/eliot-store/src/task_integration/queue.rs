@@ -28,15 +28,14 @@ macro_rules! publication_queue_heads {
 }
 
 impl Store {
-    // These wake the repository dispatcher, never a Task Runtime. A suspended
-    // gate can only re-enter the slot through activate_approved_merge_gate.
+    // These wake the repository dispatcher, never a Task Runtime.
     pub(crate) fn publication_deadlines() -> String {
         format!(
             "SELECT task_id,outcome,updated_at+CASE WHEN outcome='remote_unreadable' AND state<>'unknown'
                  THEN {ORIGIN_RECOVERY_BACKOFF_MS} ELSE {} END AS deadline
              FROM integration_steps WHERE kind NOT IN ('cleanup','checkpoint_branch')
                AND (state IN ('sending','unknown')
-                 OR (state='planned' AND outcome IN ('gate_wait','lease_lost')))",
+                 OR (state='planned' AND outcome='lease_lost'))",
             Self::TASK_RECHECK_MS
         )
     }
@@ -107,9 +106,6 @@ impl Store {
                  WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
                    AND NOT (kind='push_main' AND state='planned' AND outcome IS 'gate_wait')
                    AND NOT (kind='checkpoint_branch' AND sender_armed=1 AND sender_process IS NULL)
-                 UNION ALL
-                 SELECT * FROM integration_steps INDEXED BY integration_steps_parked
-                 WHERE kind='push_main' AND state='planned' AND outcome='gate_wait'
              ), work AS (
                  SELECT common_dir,id AS operation_id,NULL AS project_id,task_id,
                    CASE WHEN outcome='remote_unreadable' AND state<>'unknown' THEN updated_at+?1
@@ -120,13 +116,12 @@ impl Store {
                             AND c.status='queued' AND c.ci_receipt IS NOT NULL
                             AND json_extract(c.ci_receipt,'$.subject.step_id')=s.id)
                    END AS due, state IN ('sending','unknown') AS readback,
-                   kind='push_main' AND state='planned' AND outcome IS 'gate_wait' AS parked,
                    kind='checkpoint_branch' AS checkpoint
                  FROM retained_steps s
                  UNION ALL
-                 SELECT common_dir,task_id,project_id,task_id,NULL,0,0,0 FROM queued_publications
+                 SELECT common_dir,task_id,project_id,task_id,NULL,0,0 FROM queued_publications
              )
-             SELECT common_dir,operation_id,w.project_id,due,t.updated_at,readback,parked,checkpoint FROM work w
+             SELECT common_dir,operation_id,w.project_id,due,t.updated_at,readback,checkpoint FROM work w
              LEFT JOIN tasks t ON t.id=w.task_id
              ORDER BY common_dir,operation_id",
             publication_queue_heads!("")
@@ -135,13 +130,6 @@ impl Store {
         let mut ready = Vec::new();
         let mut next = None;
         while let Some(row) = db!(rows.next()) {
-            // Refresh policy and approval on the next pass without admitting
-            // the suspended Step into an occupied repository slot.
-            if db!(row.get(6)) {
-                let at = now.saturating_add(Self::TASK_RECHECK_MS);
-                next = Some(next.map_or(at, |prior: i64| prior.min(at)));
-                continue;
-            }
             let id: String = db!(row.get(1));
             let due: Option<i64> = db!(row.get(3));
             let changed: Option<i64> = db!(row.get(4));
@@ -172,7 +160,7 @@ impl Store {
                     project_id,
                     common_dir,
                 },
-                None if db!(row.get::<_, bool>(7)) => {
+                None if db!(row.get::<_, bool>(6)) => {
                     TaskPublicationWork::Checkpoint { id, common_dir }
                 }
                 None => TaskPublicationWork::Step { id, common_dir },
@@ -236,6 +224,11 @@ impl Store {
             Err(error) => return Err(error),
         };
         if !wake.matches_candidate(tx, &candidate)? {
+            return Ok(None);
+        }
+        // Owner mode needs a pass over *all* ready Candidates before
+        // selecting the head, even if this hint could take the free slot.
+        if accepted_task_workflow(tx)?.1.gate.merge == "owner" {
             return Ok(None);
         }
         wake_preview(&repository);
@@ -481,6 +474,14 @@ pub(super) fn verify_admission(
     if let Some(train) = &candidate.train {
         return train.verify(conn, candidate, transport);
     }
+    verify_source_admission(conn, candidate, transport)
+}
+
+pub(super) fn verify_source_admission(
+    conn: &Connection,
+    candidate: &TaskPublicationCandidate,
+    transport: &FrozenGitFetch,
+) -> Result<Value> {
     crate::cleanup::require_workspace_unreserved(
         conn,
         &transport.canonical_checkout,
@@ -508,7 +509,7 @@ pub(super) fn verify_admission(
         ));
     }
     verify_publication_target(conn, &summary.project_id, transport)?;
-    let (workflow_rev, _) = accepted_task_workflow(conn)?;
+    let (workflow_rev, workflow) = accepted_task_workflow(conn)?;
     if candidate.workflow_rev < workflow_rev {
         return Err(stale("Candidate checks predate the current workflow")
             .with_where("publication.admission.workflow"));
@@ -518,7 +519,7 @@ pub(super) fn verify_admission(
     }
     let ResultEvidence { checks, review } = result_evidence_on(conn, candidate, summary.review)?;
     Ok(json!({
-        "workflow_rev":workflow_rev,"merge_gate":"auto",
+        "workflow_rev":workflow_rev,"merge_gate":merge_gate::decision_on(conn, candidate, &workflow.gate.merge)?,
         "check_workflow_rev":candidate.workflow_rev,"checks":checks,"review":review,
     }))
 }
@@ -533,11 +534,11 @@ fn result_evidence_on(
     candidate: &TaskPublicationCandidate,
     review_required: bool,
 ) -> Result<ResultEvidence> {
-    let checks = publication_check_receipts_on(
+    let checks = crate::check_runs::check_receipts_on(
         conn,
         &candidate.author,
-        candidate.workflow_rev,
         &candidate.check_runs,
+        candidate.source_checks(conn, review_required)?,
     )?;
     let review = publication_review_on(conn, candidate)?.map(|review| review.receipt);
     if (review_required || checks.is_empty()) && review.is_none() {
@@ -764,8 +765,7 @@ pub(super) fn publication_review_on(
             && crate::tasks::recheck_review_on(conn, scope, candidate.workflow_rev)?.as_ref()
                 != Some(&evidence.receipt))
         || check_runs.is_empty()
-        || rebuild.original_patch.is_none()
-        || rebuild.original_patch != rebuild.rebuilt_patch
+        || !rebuild.same_patch()
         || evidence.subject.coordinates() != (scope.task.as_str(), scope.rev, scope.r#gen)
         || accepted_code_review_on(conn, &evidence.subject)?.as_ref() != Some(&evidence.receipt)
     {
@@ -844,8 +844,7 @@ pub(super) fn publication_ready_head_on(
                      (s.kind IN ('push_branch','pr') AND s.state='failed' AND s.task_id<>q.task_id
                        AND s.outcome IN ('not_sent','lease_lost')) OR
                      (s.sender_started=0 AND (
-                       (s.kind='push_main' AND s.state='planned' AND s.outcome='gate_wait')
-                       OR (s.state='failed' AND (s.task_id<>q.task_id OR s.outcome='train_split'))
+                       (s.state='failed' AND (s.task_id<>q.task_id OR s.outcome='train_split'))
                        OR (s.kind='merge_test' AND s.state='done' AND s.outcome='rebased' AND s.task_id<>q.task_id)
                      )) OR (s.kind='push_main' AND s.state='done' AND (s.outcome='published' OR (
                        s.outcome='empty_squash' AND s.observed_oid=s.new_oid

@@ -138,10 +138,6 @@ pub(super) fn settle_integration_tx(
     {
         return release_train_tx(tx, &step, true, detail, now);
     }
-    let mut gate_events = Vec::new();
-    if !step.phase.effect_pending() {
-        gate_events.extend(supersede_gate_tx(tx, task, now)?);
-    }
     let state = load_task_execution_state_on(tx, task)?;
     if state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen {
         return Err(stale(
@@ -256,10 +252,12 @@ pub(super) fn settle_integration_tx(
         Published | Unknown | OriginUnreadable | AccessUnknown
     ) && integration_control_pending(tx, task)?
     {
-        gate_events.extend(finish_cancelled_preparation(tx, &step, now)?);
-        return Ok(gate_events);
+        return finish_cancelled_preparation(tx, &step, now);
     }
-    if matches!(outcome, Conflict | Red) {
+    // Only rework discards the Candidate. A retry after NotSent or
+    // Unexpected revalidates the same approval at normal admission.
+    if matches!(outcome, Conflict | Red | Rejected) {
+        let mut gate_events: Vec<_> = supersede_gate_tx(tx, task, now)?.into_iter().collect();
         gate_events.extend(reject_for_rework_tx(
             tx,
             &state,
@@ -290,44 +288,35 @@ pub(super) fn settle_integration_tx(
         .then_some(step.new_oid.as_deref())
         .flatten();
     set_publication_result_tx(tx, task, ticket, merged, now)?;
-    if result == IntegrationTaskOutcome::Rejected {
-        set_integration_task_result_tx(tx, task, None)?;
-    }
-    gate_events.push(event);
+    let mut events = vec![event];
     if outcome == Published {
-        gate_events.extend(settle_deferred_integration_controls_tx(
+        events.extend(settle_deferred_integration_controls_tx(
             tx, task, true, now,
         )?);
     }
-    Ok(gate_events)
+    Ok(events)
 }
 
 pub(super) fn push_evidence(
     conn: &Connection,
     step: &TaskIntegrationStep,
     scan: &SecretScanKey,
-    readback: CiReadback,
-    owner_mode: bool,
+    observed_at: Option<i64>,
+    now: i64,
 ) -> Result<Value> {
     let mut admissions = verify_admission(conn, &step.candidate, &step.transport)?;
-    let predecessor = verify_forge_predecessor(conn, step)?;
-    if owner_mode {
-        admissions["merge_forge_step"] = json!(predecessor);
-    }
+    admissions["merge_forge_step"] = json!(verify_forge_predecessor(conn, step)?);
     if let Some(ci) = external_ci_policy_on(conn, step)? {
-        let timestamp = match readback {
-            CiReadback::Retained => None,
-            CiReadback::Fresh { observed_at, now } => Some(
-                observed_at
-                    .filter(|observed| {
-                        now >= *observed && now.saturating_sub(*observed) < EXTERNAL_CI_POLL_MS
-                    })
-                    .ok_or_else(|| {
-                        ci_stale("External CI requires a current exact readback")
-                            .with_where("publication.admission.refresh_ci")
-                    })?,
-            ),
-        };
+        let timestamp = Some(
+            observed_at
+                .filter(|observed| {
+                    now >= *observed && now.saturating_sub(*observed) < EXTERNAL_CI_POLL_MS
+                })
+                .ok_or_else(|| {
+                    ci_stale("External CI requires a current exact readback")
+                        .with_where("publication.admission.refresh_ci")
+                })?,
+        );
         let checks = passing_external_ci_on(
             conn,
             &step.candidate.author,
@@ -337,9 +326,7 @@ pub(super) fn push_evidence(
         )?;
         admissions["ci_check_runs"] =
             json!(checks.iter().map(|check| &check.id).collect::<Vec<_>>());
-        if owner_mode {
-            admissions["merge_ci_receipts"] = json!(checks);
-        }
+        admissions["merge_ci_receipts"] = json!(checks);
     }
     admissions["secret_scan"] = json!({
         "key":scan, "receipt":clean_secret_scan_receipt_on(conn, scan)?

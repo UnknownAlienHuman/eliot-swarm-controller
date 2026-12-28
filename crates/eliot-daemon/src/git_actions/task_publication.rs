@@ -365,7 +365,7 @@ pub(crate) async fn fetch_cloud_result_branch(
     // main-only, while the private transport may fetch the exact agent
     // branch with the same repository-scoped read credential.
     let frozen = freeze_origin(registration, expected_oid).await?;
-    let git = match PublicationGit::open_transport(root, &id, &frozen, shutdown, false).await {
+    let git = match PublicationGit::open_transport(root, &id, &frozen, shutdown).await {
         Ok(git) => git,
         Err(error) => {
             if error.code != ErrorCode::Unknown {
@@ -480,7 +480,7 @@ pub(crate) async fn fetch_workspace_base(
     let base_name = publication_base_ref(registration);
     let source_ref = format!("refs/heads/{base_name}");
     let id = Ulid::generate().to_string();
-    let git = match PublicationGit::open_transport(root, &id, &transport, shutdown, false).await {
+    let git = match PublicationGit::open_transport(root, &id, &transport, shutdown).await {
         Ok(git) => git,
         Err(error) => {
             if error.code != ErrorCode::Unknown {
@@ -557,7 +557,7 @@ impl PublicationGit {
         frozen: &FrozenGitFetch,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Self> {
-        Self::open_transport(root, id, frozen, shutdown, false).await
+        Self::open_transport(root, id, frozen, shutdown).await
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -574,14 +574,7 @@ impl PublicationGit {
                 "Checkpoint transport differs from its admitted Project",
             ));
         }
-        Self::open_transport(
-            root,
-            &step.input.scope.op_id,
-            &step.transport,
-            shutdown,
-            false,
-        )
-        .await
+        Self::open_transport(root, &step.input.scope.op_id, &step.transport, shutdown).await
     }
 
     pub(crate) async fn open(
@@ -589,31 +582,13 @@ impl PublicationGit {
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Self> {
-        Self::open_step(root, step, shutdown, false).await
-    }
-
-    /// Inspect the frozen private transport without creating or repairing it.
-    pub(crate) async fn open_existing(
-        root: &Path,
-        step: &TaskIntegrationStep,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Self> {
-        Self::open_step(root, step, shutdown, true).await
-    }
-
-    async fn open_step(
-        root: &Path,
-        step: &TaskIntegrationStep,
-        shutdown: watch::Receiver<bool>,
-        existing_only: bool,
-    ) -> Result<Self> {
         let frozen = &step.transport;
         if frozen.source_ref != MAIN || frozen.advertised_oid != step.candidate.base {
             return Err(not_allowed(
                 "Task publication target differs from its frozen input",
             ));
         }
-        Self::open_transport(root, &step.id, frozen, shutdown, existing_only).await
+        Self::open_transport(root, &step.id, frozen, shutdown).await
     }
 
     async fn open_transport(
@@ -621,7 +596,6 @@ impl PublicationGit {
         id: &str,
         frozen: &FrozenGitFetch,
         shutdown: watch::Receiver<bool>,
-        existing_only: bool,
     ) -> Result<Self> {
         frozen.validate()?;
         validate_approved_endpoint(&frozen.endpoint)?;
@@ -632,7 +606,6 @@ impl PublicationGit {
             .map_err(|error| error.with_where("publication.target.helper"))?;
         let object_directory = match verify_transport_view(root, id, frozen) {
             Ok(directory) => directory,
-            Err(error) if existing_only => return Err(error),
             Err(_) => {
                 ensure_transport_view(root, id, &git, &repo, frozen, shutdown.clone()).await?
             }

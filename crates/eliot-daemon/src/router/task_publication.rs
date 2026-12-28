@@ -100,10 +100,6 @@ enum PublicationExit {
 }
 
 impl PublicationExit {
-    fn after_step(step: Option<String>) -> Self {
-        step.map_or(Self::RecheckHead, Self::Released)
-    }
-
     async fn next_work(
         self,
         router: &Router,
@@ -111,17 +107,6 @@ impl PublicationExit {
     ) -> Result<Option<(TaskPublicationWork, Option<PublicationHint>)>> {
         if matches!(self, Self::CheckpointWaiting(_)) {
             return Ok(None);
-        }
-        // A committed check leaves the same Step in the repository slot.
-        // The new worker reads its current phase and custody before acting.
-        if !matches!(self, Self::CheckReady(_))
-            && let Some(work) = router
-                .lock_after_task_controls()
-                .await?
-                .0
-                .activate_approved_merge_gate(repository)?
-        {
-            return Ok(Some((work, None)));
         }
         let repository = repository.to_owned();
         router
@@ -165,7 +150,6 @@ impl PublicationExit {
 }
 
 enum PublicationRepair {
-    Gate(String),
     Inputs(String),
     Reservation(String),
 }
@@ -180,7 +164,6 @@ struct PublicationDiscovery {
 
 #[derive(Default)]
 struct PublicationSlot {
-    approved_merge_wake: Option<Box<eliot_core::Event>>,
     pending: Vec<PublicationRepair>,
     reconciling: bool,
 }
@@ -293,7 +276,6 @@ impl Router {
                         self.repair_publication(repository, slot, exit, &shutdown, &mut workers);
                         continue;
                     }
-                    let approval = slot.approved_merge_wake.take();
                     running.remove(&repository);
                     let mut readback = false;
                     match &exit {
@@ -322,14 +304,6 @@ impl Router {
                     if let PublicationExit::Waiting(id) | PublicationExit::Released(id) = &exit {
                         completed.insert(id.clone(), now_ms());
                         readback = true;
-                    }
-                    if let Some(event) = approval
-                        && let Ok(Some(work)) = self.approved_merge_work(event).await
-                        && work.repository() == repository
-                        && !publication_stopping(&shutdown)
-                    {
-                        self.spawn_publication_work(work, None, &shutdown, &mut workers, &mut running);
-                        continue;
                     }
                     // A stale hint or a worker error can race a committed
                     // release. Only the Store can tell whether a head is ready.
@@ -431,7 +405,7 @@ impl Router {
                         // A worker can finish during discovery. Its newer wait
                         // wins over an older snapshot of the same operation.
                         let id = match &item {
-                            TaskPublicationWork::Step { id, .. } | TaskPublicationWork::ApprovedMerge { id, .. }
+                            TaskPublicationWork::Step { id, .. }
                             | TaskPublicationWork::Checkpoint { id, .. } => id,
                             TaskPublicationWork::Candidate { task_id, .. } => task_id,
                         };
@@ -488,22 +462,8 @@ impl Router {
             return;
         }
         if event.kind == "task.gate_approved" {
-            let integrating = event.data["status"] == "integrating";
-            let Ok(Some(work)) = self.approved_merge_work(Box::new(event)).await else {
-                if integrating {
-                    self.inner.publication_wake.notify_one();
-                }
-                return;
-            };
-            if publication_stopping(shutdown) {
-                return;
-            }
-            if let Some(slot) = running.get_mut(work.repository()) {
-                if let TaskPublicationWork::ApprovedMerge { event, .. } = work {
-                    slot.approved_merge_wake = Some(event);
-                }
-            } else {
-                self.spawn_publication_work(work, None, shutdown, workers, running);
+            if event.data["status"] == "queued" {
+                self.inner.publication_wake.notify_one();
             }
             return;
         }
@@ -547,7 +507,11 @@ impl Router {
         }
         // A rechecked member retains its earlier FIFO ticket, so its green
         // event can wake discovery even when it cannot claim the slot directly.
-        let queued = event.data["status"] == "queued" || event.kind == "task.checks_green";
+        let queued = event.data["status"] == "queued"
+            || matches!(
+                event.kind.as_str(),
+                "task.checks_green" | "task.review_accepted"
+            );
         let router = self.clone();
         let stop = shutdown.clone();
         let work = self
@@ -575,36 +539,6 @@ impl Router {
         }
     }
 
-    async fn approved_merge_work(
-        &self,
-        event: Box<eliot_core::Event>,
-    ) -> Result<Option<TaskPublicationWork>> {
-        let Some(task) = event.data["task_id"].as_str().map(str::to_owned) else {
-            return Ok(None);
-        };
-        for repository in self
-            .read_snapshot(move |store| store.approved_merge_repositories(Some(&task)))
-            .await?
-        {
-            self.lock_after_task_controls()
-                .await?
-                .0
-                .activate_approved_merge_gate(&repository)?;
-        }
-        self.read_snapshot(move |store| {
-            let Some((id, _)) = store.approved_merge_gate_wake_step(&event)? else {
-                return Ok(None);
-            };
-            let step = store.integration_step(&id)?;
-            Ok(Some(TaskPublicationWork::ApprovedMerge {
-                id,
-                common_dir: step.transport.common_dir,
-                event,
-            }))
-        })
-        .await
-    }
-
     async fn discover_publication(
         &self,
         mut completed: HashMap<String, i64>,
@@ -616,15 +550,15 @@ impl Router {
             &[],
             &[],
         );
+        let gates = self
+            .lock_after_task_controls()
+            .await?
+            .0
+            .refresh_merge_gates(now_ms())?;
+        self.publish_locked(&gates);
         self.read_snapshot(move |store| {
             let now = now_ms();
             let mut repairs: HashMap<_, Vec<_>> = HashMap::new();
-            for (repo, step) in store.invalidated_merge_gates()? {
-                repairs
-                    .entry(repo)
-                    .or_default()
-                    .push(PublicationRepair::Gate(step));
-            }
             for (repo, task) in store.changed_publication_inputs()? {
                 repairs
                     .entry(repo)
@@ -637,10 +571,6 @@ impl Router {
                     .entry(repo)
                     .or_default()
                     .push(PublicationRepair::Reservation(task));
-            }
-            // RecheckHead activates the oldest approved merge before the FIFO head.
-            for repo in store.approved_merge_repositories(None)? {
-                repairs.entry(repo).or_default();
             }
             let (work, next) = store.task_publication_work(now, &mut completed)?;
             let due = next.into_iter().chain(review_due).min();
@@ -691,9 +621,6 @@ impl Router {
                     }
                 };
                 let result = match repair {
-                    PublicationRepair::Gate(id) => {
-                        store.requalify_invalidated_merge_gate(&id, now_ms())
-                    }
                     PublicationRepair::Inputs(task) => {
                         store.recheck_publication_inputs(&task, now_ms())
                     }
@@ -824,12 +751,6 @@ impl Router {
                     let exit = PublicationExit::CheckpointWaiting(id);
                     return (repository, exit, false);
                 }
-                TaskPublicationWork::ApprovedMerge { id, event, .. } => {
-                    let result = router
-                        .resume_approved_merge(&id, &repository, &event, shutdown.clone())
-                        .await;
-                    (id, result.map(PublicationExit::after_step))
-                }
                 TaskPublicationWork::Step { id, .. } => {
                     let step = router.publication_step(id.clone()).await;
                     let result = match step {
@@ -898,46 +819,6 @@ impl Router {
             };
             (repository, exit, false)
         });
-    }
-
-    async fn resume_approved_merge(
-        &self,
-        id: &str,
-        repository: &str,
-        event: &eliot_core::Event,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<String>> {
-        let Some(decision) = event.data["id"].as_str() else {
-            return Ok(None);
-        };
-        let wake = event.clone();
-        let Some((step, scan)) = self
-            .read_snapshot(move |store| {
-                let Some((current, scan)) = store.approved_merge_gate_wake_step(&wake)? else {
-                    return Ok(None);
-                };
-                Ok(Some((store.integration_step(&current)?, scan)))
-            })
-            .await?
-        else {
-            return Ok(None);
-        };
-        if step.id != id
-            || step.transport.common_dir != repository
-            || step.origin_wait_expired
-            || step.phase != IntegrationPhase::PushPlanned
-            || publication_stopping(&shutdown)
-        {
-            return Ok(None);
-        }
-        self.send_publication(
-            &step,
-            shutdown,
-            Some((decision, &scan)),
-            &mut PublicationScan::default(),
-        )
-        .await?;
-        Ok(Some(step.id))
     }
 
     async fn start_publication(
@@ -1268,7 +1149,7 @@ impl Router {
             }
             PushPlanned => {
                 self.preview_parent(step, &shutdown);
-                self.send_publication(step, shutdown, None, scan).await?;
+                self.send_publication(step, shutdown, scan).await?;
             }
             PushSending | PushUnknown => self.reconcile_publication(step, shutdown).await?,
             BranchPlanned | BranchSending | BranchUnknown => {
@@ -1286,7 +1167,6 @@ impl Router {
         step: &TaskIntegrationStep,
         new_oid: &str,
         shutdown: &watch::Receiver<bool>,
-        existing_view_only: bool,
     ) -> Result<(PublicationGit, String)> {
         let task = step.candidate.author.task.clone();
         let transport = step.transport.clone();
@@ -1320,11 +1200,7 @@ impl Router {
                 )
                 .with_where("publication.target.registration")
             })?;
-        let mut git = if existing_view_only {
-            PublicationGit::open_existing(&self.inner.data_root, step, shutdown.clone()).await?
-        } else {
-            PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?
-        };
+        let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
         if step.candidate.train_members().next().is_some() {
             for (candidate, rebuilt) in step.candidate.train_members() {
                 if let Some(finding) = self.member_scope_finding(&git, candidate, rebuilt).await? {
