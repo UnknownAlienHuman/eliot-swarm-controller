@@ -189,6 +189,53 @@ impl Store {
             finding.as_ref(),
         ))
     }
+
+    /// Retained finding of the previous settled rejection of this Task
+    /// revision, so a fresh reviewer can return the identical triple when
+    /// the same defect remains instead of wording it anew.
+    pub fn prior_settled_review_finding(
+        &self,
+        subject: &TaskVerdictSubject,
+    ) -> Result<Option<core::api::TaskReviewFinding>> {
+        let TaskVerdictSubject::CodeCandidate { task_id, rev, .. } = subject else {
+            return Ok(None);
+        };
+        self.ensure_committed_reads()?;
+        let prior: Option<String> = db!(self.connection.query_row(
+            "SELECT json_extract(counters,'$.settled_review_finding') FROM tasks WHERE id=?1",
+            [task_id],
+            |row| row.get(0),
+        ));
+        let Some(raw) = prior else { return Ok(None) };
+        let retained: tasks::SettledReviewFinding = tasks::decode(&raw)?;
+        if !matches!(&retained.subject,
+            TaskVerdictSubject::CodeCandidate { task_id: prior_task, rev: prior_rev, .. }
+            if prior_task == task_id && prior_rev == rev)
+        {
+            return Ok(None);
+        }
+        let receipt: Option<String> = db!(self
+            .connection
+            .query_row(
+                "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2 AND method='task.verdict'",
+                params![retained.verdict_id, task_id],
+                |row| row.get(0),
+            )
+            .optional());
+        let Some(receipt) = receipt else {
+            return Ok(None);
+        };
+        let receipt: VerdictReceipt = serde_json::from_str(&receipt).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Stored review Verdict is invalid",
+            )
+        })?;
+        let VerdictReceipt::Recorded { verdict, .. } = receipt else {
+            return Ok(None);
+        };
+        Ok(verdict.finding)
+    }
 }
 
 /// Preserve the failure evidence for diagnosis without inferring a
