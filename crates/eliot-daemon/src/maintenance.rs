@@ -256,11 +256,15 @@ pub(crate) async fn run_sweep(
             return Ok(total);
         }
         incomplete = remaining;
-        let (space, _, _) = store.apply_timed(RetentionBatch::reclaim_space()).await;
-        let space = space?;
-        total.pages_reclaimed = space.pages_reclaimed;
-        total.freelist_pages = space.freelist_pages;
-        total.auto_vacuum_mode = space.auto_vacuum_mode;
+        // No rows went away, so no new freelist pages exist: skip the
+        // bounded vacuum (and its WAL frames) until a pass deletes again.
+        if total.rows_deleted() > 0 {
+            let (space, _, _) = store.apply_timed(RetentionBatch::reclaim_space()).await;
+            let space = space?;
+            total.pages_reclaimed = space.pages_reclaimed;
+            total.freelist_pages = space.freelist_pages;
+            total.auto_vacuum_mode = space.auto_vacuum_mode;
+        }
         Ok(finish_sweep(data_root, policy, total).await)
     }
     .await;
@@ -558,17 +562,18 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     .await
     .unwrap();
     assert_eq!(idle.rows_deleted(), 0);
-    assert!((1..=4).contains(&idle.pages_reclaimed), "{idle:?}");
-    assert!(idle.freelist_pages > 0, "{idle:?}");
+    assert_eq!(idle.pages_reclaimed, 0, "{idle:?}");
+    assert_eq!(idle.freelist_pages, 0, "{idle:?}");
     let idle_holds = holds();
     assert_eq!(idle.pruned_through, logical.pruned_through);
     assert!(idle.pruned_through > 0);
-    // An empty sweep acquires Mail, ProcessesDisabled, and Reclaim only.
+    // An empty sweep acquires Mail and ProcessesDisabled only; the bounded
+    // vacuum is skipped when nothing was deleted.
     let idle_acquisitions: u64 = idle_holds
         .iter()
         .map(|(site, count)| count - before_idle.get(site).unwrap_or(&0))
         .sum();
-    assert_eq!(idle_acquisitions, 3, "{idle_holds:?}");
+    assert_eq!(idle_acquisitions, 2, "{idle_holds:?}");
 
     // Exercise the real Store owner and writer from an idle history with
     // several cleanup pages. More plan pages must not multiply history work.
@@ -582,8 +587,10 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
         truncated: false,
         continuation: None,
     };
-    for _ in 0..13 {
-        let plan = empty_plan(ulid::Ulid::generate().to_string());
+    for n in 0..13_u128 {
+        // Old ULID ids match the old created_at below: the settled/stale
+        // discovery seeks p.id below the cutoff ULID first.
+        let plan = empty_plan(ulid::Ulid::from_parts(10, n).to_string());
         store
             .admission()
             .await
@@ -606,13 +613,20 @@ async fn retention_bounds_reclaim_without_stopping_logical_batches() {
     assert_eq!(drained.cleanup_plans_deleted, 13);
     assert_eq!(drained.rows_deleted(), 13);
     let after = holds();
+    // The drained pass deleted rows, so it alone takes the single
+    // bounded-vacuum hold the idle pass skips; history holds repeat exactly.
+    let mut vacuum_extra = 0;
     for (site, idle_count) in &idle_holds {
-        assert_eq!(
-            after[site] - before_drain[site],
-            idle_count - before_idle.get(site).unwrap_or(&0),
-            "{site}",
-        );
+        let idle_delta = idle_count - before_idle.get(site).unwrap_or(&0);
+        let drained_delta = after[site] - before_drain[site];
+        if drained_delta == idle_delta {
+            continue;
+        }
+        assert_eq!(drained_delta, idle_delta + 1, "{site}");
+        vacuum_extra += 1;
     }
+    assert_eq!(vacuum_extra, 1, "{after:?}");
+    assert!((1..=4).contains(&drained.pages_reclaimed), "{drained:?}");
     let cleanup_holds: u64 = after
         .iter()
         .filter(|(site, _)| !idle_holds.contains_key(*site))

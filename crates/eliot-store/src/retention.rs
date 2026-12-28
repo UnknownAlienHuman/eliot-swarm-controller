@@ -1597,9 +1597,14 @@ pub(super) fn write_candidates(plans: &str, recheck: bool) -> String {
                UNION ALL SELECT 1 FROM owner_decision_batches WHERE id=writes.id
                UNION ALL SELECT 1 FROM trigger_checkpoints WHERE pending_id=writes.effect_id
                UNION ALL SELECT 1 FROM checkpoint_restore_intents WHERE id=writes.effect_id
+               -- Split arms stay sargable: the prefix arm seeks the
+               -- messages_unread_effect expression index and the exact arm
+               -- seeks the delivery_id index. The OR form scanned the whole
+               -- unread index once per writes row.
                UNION ALL SELECT 1 FROM messages WHERE read_at IS NULL
-                 AND (delivery_id=writes.effect_id OR
-                      substr(delivery_id,1,instr(delivery_id,'/')-1)=writes.effect_id)
+                 AND substr(delivery_id,1,instr(delivery_id,'/')-1)=writes.effect_id
+               UNION ALL SELECT 1 FROM messages WHERE read_at IS NULL
+                 AND delivery_id=writes.effect_id
                UNION ALL SELECT 1 FROM {plans} p WHERE p.apply_id=writes.effect_id
                UNION ALL SELECT 1 FROM writes w WHERE w.settled_at IS NULL AND w.effect_id=writes.effect_id
                UNION ALL SELECT 1 FROM task_admissions a WHERE a.id=writes.effect_id

@@ -29,8 +29,9 @@ pub(crate) use ledger::scratch;
 pub(super) use ledger::{
     CLEANUP_PLAN_AGE, ChatDirectoryResume, CleanupPrune, REMOVED_ARTIFACT,
     WorkspaceArtifactTransfer, artifact_tombstone_select, cleanup_metadata_cutoff,
-    delete_agent_tree_artifacts_tx, resume_chat_directory_artifact_tx, settled_cleanup_plan_select,
-    stale_cleanup_plan_select, start_chat_directory_artifact_tx, transfer_workspace_artifacts_tx,
+    delete_agent_tree_artifacts_tx, plan_cutoff_id, resume_chat_directory_artifact_tx,
+    settled_cleanup_plan_select, stale_cleanup_plan_select, start_chat_directory_artifact_tx,
+    transfer_workspace_artifacts_tx,
 };
 pub use ledger::{
     DueGitResourceHead, GitParkReason, GitRemovalOutcome, GitResource, ModelCatalogueArtifact,

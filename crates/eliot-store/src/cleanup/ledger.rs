@@ -2214,9 +2214,13 @@ pub(crate) fn artifact_tombstone_select(plans: &str) -> String {
 
 // A completed apply is still needed until the outer Agent deletion settles.
 // Use an uncorrelated set so a retention pass reads the write ledger once.
+// A pending deletion receipt is exactly an unsettled agent.delete write:
+// inserts store settled_at NULL and settling stamps it alongside the result,
+// so the exclusion seeks the writes_pending_effect partial index instead of
+// scanning the ledger. The JSON predicate stays for exactness.
 const UNBOUND_DELETE_PLAN: &str = "p.id NOT IN (
     SELECT COALESCE(json_extract(result,'$.__eliot_agent_delete.binding.cleanup.request.plan_id'),'')
-    FROM writes WHERE method='agent.delete'
+    FROM writes WHERE settled_at IS NULL AND method='agent.delete'
       AND json_extract(result,'$.__eliot_agent_delete.state')='pending'
 )";
 
@@ -2225,9 +2229,14 @@ pub(crate) fn settled_cleanup_plan_select() -> String {
 }
 
 fn settled_plans(keys: &str) -> String {
+    // CROSS JOIN keeps the small plans side outside: each plan probes its
+    // receipt by primary key instead of scanning the whole writes ledger
+    // once per pass. The same rows match; only the join order is fixed.
+    // The PK bound seeks old ids first without reading young plan bodies;
+    // the exact created_at predicate stays next to it.
     format!(
-        "SELECT p.id FROM cleanup_plans p JOIN writes w ON w.id = p.apply_id
-             WHERE {keys} w.method = 'cleanup.apply'
+        "SELECT p.id FROM cleanup_plans p CROSS JOIN writes w ON w.id = p.apply_id
+             WHERE {keys} p.id < :plan_cutoff_id AND w.method = 'cleanup.apply'
                AND {CLEANUP_PLAN_AGE} AND {UNBOUND_DELETE_PLAN}
                AND json_extract(w.result, '$.state') IS NOT 'running'
                AND json_type(w.result, '$.items') = 'array'
@@ -2261,13 +2270,21 @@ pub(crate) fn stale_cleanup_plan_select() -> String {
 fn stale_plans(keys: &str) -> String {
     format!(
         "SELECT p.id FROM cleanup_plans p
-        WHERE {keys} p.apply_id IS NULL AND {CLEANUP_PLAN_AGE} AND {UNBOUND_DELETE_PLAN}
+        WHERE {keys} p.id < :plan_cutoff_id AND p.apply_id IS NULL AND {CLEANUP_PLAN_AGE} AND {UNBOUND_DELETE_PLAN}
         ORDER BY p.id LIMIT :plan_limit"
     )
 }
 
 pub(crate) fn cleanup_metadata_cutoff(now: i64) -> i64 {
     now.saturating_sub(RETRY_WINDOW_MS + RETRY_CLOCK_SKEW_MS + 1)
+}
+
+/// ULID-text upper bound for plan age: timestamp part of cutoff + 1 ms for
+/// the generation skew verified on production (plan id time equals
+/// body.created_at within 1 ms), randomness zeros. Rows older than the
+/// cutoff sort below it; the exact created_at predicate stays next to it.
+pub(crate) fn plan_cutoff_id(cutoff: i64) -> String {
+    ulid::Ulid::from_parts(cutoff.saturating_add(1) as u64, 0).to_string()
 }
 
 /// The reader checks the partial index for work. Only the writer sees
@@ -2287,7 +2304,11 @@ impl CleanupPrune {
         let select = |sql: String| {
             db.query_row(
                 &format!("SELECT json_group_array(id) FROM ({sql})"),
-                named_params! { ":plan_cutoff": cutoff, ":plan_limit": (limit / 4).max(1) },
+                named_params! {
+                    ":plan_cutoff": cutoff,
+                    ":plan_limit": (limit / 4).max(1),
+                    ":plan_cutoff_id": plan_cutoff_id(cutoff),
+                },
                 |row| row.get::<_, String>(0),
             )
             .map_err(sql_error!())
@@ -2374,8 +2395,15 @@ impl Store {
                     let sql = select("p.id IN (SELECT value FROM json_each(:ids)) AND");
                     tx.execute(
                         &format!("DELETE FROM cleanup_plans WHERE id IN ({sql})"),
-                        named_params! { ":ids": ids, ":plan_cutoff": cutoff, ":plan_limit": (limit / 4).max(1) },
-                    ).map(|n| n as i64).map_err(sql_error!())
+                        named_params! {
+                            ":ids": ids,
+                            ":plan_cutoff": cutoff,
+                            ":plan_limit": (limit / 4).max(1),
+                            ":plan_cutoff_id": plan_cutoff_id(cutoff),
+                        },
+                    )
+                    .map(|n| n as i64)
+                    .map_err(sql_error!())
                 };
                 (
                     delete(&settled, settled_plans)? + delete(&stale, stale_plans)?,

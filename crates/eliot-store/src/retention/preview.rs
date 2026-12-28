@@ -2,7 +2,7 @@
 use super::*;
 use crate::cleanup::{
     CLEANUP_PLAN_AGE, REMOVED_ARTIFACT, artifact_tombstone_select, cleanup_metadata_cutoff,
-    settled_cleanup_plan_select, stale_cleanup_plan_select,
+    plan_cutoff_id, settled_cleanup_plan_select, stale_cleanup_plan_select,
 };
 use crate::coordination::{
     ACK_UNPINNED, MAIL_ACKNOWLEDGED, OWNER_WAIT_CLOSED, prune_acknowledged_mail_select,
@@ -39,6 +39,7 @@ impl Store {
             commands(db, cutoffs.commands)?,
         ];
         let plan_cutoff = cleanup_metadata_cutoff(now);
+        let plan_cutoff_id = plan_cutoff_id(plan_cutoff);
         let expiring_plans = format!(
             "SELECT * FROM ({}) UNION ALL SELECT * FROM ({})",
             settled_cleanup_plan_select(),
@@ -53,7 +54,7 @@ impl Store {
             "cleanup ledger",
             "SELECT id,json_extract(body,'$.created_at') FROM cleanup_plans",
             &expiring_plans,
-            named_params! {":plan_cutoff": plan_cutoff, ":plan_limit": ALL_ROWS},
+            named_params! {":plan_cutoff": plan_cutoff, ":plan_limit": ALL_ROWS, ":plan_cutoff_id": plan_cutoff_id},
         )?;
         let held = count(
             db,
@@ -71,7 +72,7 @@ impl Store {
                 "SELECT id,json_extract(body,'$.created_at') FROM artifacts a WHERE {REMOVED_ARTIFACT}"
             ),
             &artifact_tombstone_select(&kept_plans),
-            named_params! {":plan_cutoff": plan_cutoff, ":plan_limit": ALL_ROWS, ":tombstone_limit": ALL_ROWS},
+            named_params! {":plan_cutoff": plan_cutoff, ":plan_limit": ALL_ROWS, ":plan_cutoff_id": plan_cutoff_id, ":tombstone_limit": ALL_ROWS},
         )?;
         let kept = tombstones.kept;
         protect(&mut tombstones, "custody_or_ledger_anchor", kept);
@@ -91,6 +92,7 @@ impl Store {
                     ":write_limit": ALL_ROWS,
                     ":plan_cutoff": plan_cutoff,
                     ":plan_limit": ALL_ROWS,
+                    ":plan_cutoff_id": plan_cutoff_id,
                 },
             )?;
             let old = count(
