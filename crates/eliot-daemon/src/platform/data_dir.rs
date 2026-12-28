@@ -189,13 +189,17 @@ pub(crate) fn unrepairable_root_acl(error: &Error) -> bool {
 }
 
 pub fn repair_startup_data_root(path: &Path) -> Result<Vec<ForeignDataDirAce>> {
-    // DataDir::open handles a new root and reports any other refusal.
+    // Only startup may initialize a missing root. Never hide a refusal
+    // from an operator preparing to stop the current daemon.
     #[cfg(windows)]
-    if let Err(error) = DataDir::open_existing(path)
-        && repairable_data_dir_acl(&error)
-    {
-        check_acl_repair_target(path, error)?;
-        return repair_data_root(path);
+    if let Err(error) = DataDir::open_existing(path) {
+        if repairable_data_dir_acl(&error) {
+            check_acl_repair_target(path, error)?;
+            return repair_data_root(path);
+        }
+        if error.code != ErrorCode::DataDirUnavailable {
+            return Err(error);
+        }
     }
     let _ = path;
     Ok(Vec::new())
@@ -213,7 +217,8 @@ pub(crate) fn repair_live_data_root(path: &Path) -> Result<Vec<ForeignDataDirAce
 }
 
 fn repair_data_root(path: &Path) -> Result<Vec<ForeignDataDirAce>> {
-    let checked = validate_existing_file(&path.join(OWNER_TOKEN_FILE), validate_private_file)
+    // A live daemon must not claim a replacement directory without its marker.
+    let checked = validate_private_file(&path.join(OWNER_TOKEN_FILE))
         .and_then(|()| validate_existing_file(&path.join(DAEMON_LOCK_FILE), validate_private_file));
     #[cfg(windows)]
     let checked = checked.and_then(|()| {

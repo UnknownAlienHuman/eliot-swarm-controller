@@ -330,6 +330,8 @@ fn root_repair_allows_inherited_read_but_refuses_write() {
     for (mask, repairable) in [("0x1200a9", true), ("0x120116", false)] {
         let root = std::env::temp_dir().join(format!("swarm-acl-{}", ulid::Ulid::generate()));
         fs::create_dir(&root).unwrap();
+        let token = root.join(eliot_client::data_dir::OWNER_TOKEN_FILE);
+        drop(create_private_file_new(&token).unwrap());
         // The Null SID exercises inheritance without granting another user access.
         let sddl = format!("D:P(A;OICI;FA;;;{owner})(A;OICI;{mask};;;S-1-0-0)");
         let handle = open_security_handle(&root, READ_CONTROL | WRITE_DAC, true).unwrap();
@@ -347,6 +349,7 @@ fn root_repair_allows_inherited_read_but_refuses_write() {
             assert!(validate_store_file(&wal).is_err());
         }
         fs::remove_file(wal).unwrap();
+        fs::remove_file(token).unwrap();
         fs::remove_dir(root).unwrap();
     }
 }

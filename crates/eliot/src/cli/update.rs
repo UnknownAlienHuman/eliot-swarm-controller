@@ -241,6 +241,18 @@ pub(super) async fn run_interrupting(
     .await
 }
 
+fn check_update_root(path: &Path) -> Result<(), Failure> {
+    let removed =
+        eliot_daemon::operator::repair_startup_data_root(path).map_err(Failure::for_read)?;
+    if !removed.is_empty() {
+        diag!(
+            "Repaired data directory ACL. Removed entries:\n{}",
+            super::reads::format_foreign_data_dir_aces(&removed)
+        );
+    }
+    Ok(())
+}
+
 async fn run_update(
     source: PathBuf,
     data_dir: PathBuf,
@@ -248,6 +260,12 @@ async fn run_update(
     interrupt: bool,
     json_output: bool,
 ) -> Result<u8, Failure> {
+    // The first RPC cannot read daemon.json or owner.token through a bad ACL.
+    // Check local authority before repair, then authenticate as usual.
+    if !eliot_client::client_is_owner(&data_dir).map_err(Failure::for_read)? {
+        return Err(Failure::new(3, "daemon update requires the local Owner"));
+    }
+    check_update_root(&data_dir)?;
     let (old, _) = require_running(&data_dir).await?;
     let identity: IdentityResponse =
         crate::cli::support::call_typed(&data_dir, "api.identity", &IdentityRequest::default())
@@ -1202,6 +1220,9 @@ async fn drain_prepared(
                         started.elapsed().as_secs_f64()
                     );
                 }
+                // The drain (also used for rollback) may have outlived the
+                // initial ACL check. Refuse before committing the restart.
+                check_update_root(path)?;
                 match call_shutdown(path, commit).await {
                     Ok(()) => return Ok(()),
                     Err(error) if error.code.as_deref() == Some("restart_busy") => error.message,
@@ -1835,8 +1856,9 @@ async fn rollback(
         "sha256": previous.sha256,
         "continuation": "read the current daemon state and retain the Store backup before resolving this rollback",
     });
-    persist_health_decision(path, backup.restart_id, &mut pending);
     let restored = async {
+        check_update_root(path)?;
+        persist_health_decision(path, backup.restart_id, &mut pending);
         if binary_sha256(previous.binary).map_err(Failure::for_read)? != previous.sha256 {
             return Err(Failure::new(
                 4,
@@ -1859,6 +1881,7 @@ async fn rollback(
             let check = RollbackReaderCheck::scan(path, &live_store, previous.readers)
                 .map_err(rollback_journal_failure)?;
             retire_failed_candidate(path, current, &check).await?;
+            check_update_root(path)?;
             Some(check)
         } else {
             None

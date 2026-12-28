@@ -281,6 +281,11 @@ pub fn check_acl_repair_target(path: &Path, mut problem: Error) -> Result<()> {
 
 pub fn unsafe_data_dir_error(path: &Path, mut error: Error) -> Error {
     if repairable_data_dir_acl(&error) {
+        // Also cover direct metadata reads that don't use the RPC startup wait.
+        let command_path = path.to_string_lossy().replace('\'', "''");
+        error.message.push_str(&format!(
+            ". The Owner can run `swarm --data-dir '{command_path}' daemon` to retry startup ACL repair"
+        ));
         return error;
     }
     let name = path

@@ -145,13 +145,8 @@ pub(crate) async fn open_client_data_dir(data_dir: &Path) -> Result<DataDir> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         match DataDir::open_existing(data_dir) {
-            Err(mut error) if repairable_data_dir_acl(&error) => {
+            Err(error) if repairable_data_dir_acl(&error) => {
                 if tokio::time::Instant::now() >= deadline {
-                    // Windows startup hints use PowerShell single-quoted paths.
-                    let command_path = data_dir.to_string_lossy().replace('\'', "''");
-                    error.message.push_str(&format!(
-                        ". The Owner can run `swarm --data-dir '{command_path}' daemon` to retry startup ACL repair"
-                    ));
                     return Err(error);
                 }
                 #[expect(

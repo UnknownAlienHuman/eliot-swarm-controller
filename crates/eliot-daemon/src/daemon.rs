@@ -1480,7 +1480,10 @@ async fn supervise(
                     };
                     match repaired {
                         Ok(removed) => {
+                            // A recurring root grant blocks every client. Deduplicate
+                            // its notice, not the next check of the root.
                             if router.report_acl_repairs(&policy, removed).await
+                                && !root
                                 && check.defer()
                             {
                                 let operation = format!("Recurring grant. Next ACL check in {} s", check.delay.as_secs());

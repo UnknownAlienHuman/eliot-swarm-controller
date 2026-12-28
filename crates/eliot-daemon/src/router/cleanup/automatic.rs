@@ -707,6 +707,12 @@ impl Router {
             return Ok(());
         }
         let retention_ms = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
+        let policy = self.secret_policy_snapshot();
+        #[cfg(windows)]
+        {
+            let removed = crate::platform::data_dir::repair_live_data_root(&self.inner.data_root)?;
+            self.report_acl_repairs(&policy, removed).await;
+        }
         let mut retention = std::mem::take(
             &mut self
                 .inner
@@ -716,7 +722,6 @@ impl Router {
         );
         let root = self.inner.data_root.clone();
         let store = self.inner.store.clone();
-        let policy = self.secret_policy_snapshot();
         let (retention, result) = tokio::task::spawn_blocking(move || {
             let result = crate::update_backup::sweep_runtime_retention(
                 &root,
