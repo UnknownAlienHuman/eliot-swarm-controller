@@ -411,7 +411,6 @@ fn contracts(md: &str, transitions: &[Option<&Table>], problems: &mut Vec<String
                 "replacements",
                 "no_progress_turns",
                 "no_progress",
-                "restarts_10min",
                 "cant",
             ][..],
         ),
@@ -454,16 +453,11 @@ fn contracts(md: &str, transitions: &[Option<&Table>], problems: &mut Vec<String
         if source.contains("held") && event == "verdict" && !guard.contains("author_attempt_id") {
             problems.push("analyst Verdict не привязан к текущему author_attempt_id".into());
         }
-        if source.contains("review") && matches!(event, "review_ttl" | "aux_died") {
+        if source.contains("review") && event == "aux_died" {
             if cell(&row, "В") != "=" {
                 problems.push(format!(
                     "{event} должен оставить Task в review без счётчика"
                 ));
-            }
-            if event == "review_ttl"
-                && (!guard.contains("starting") || !writes.contains("останавливается"))
-            {
-                problems.push("review_ttl должен останавливать только запуск reviewer".into());
             }
             required(
                 writes,
@@ -578,7 +572,6 @@ fn counters(
             "stop_blocks" => &["f", "k", "оба известны и изменились"],
             "replacements" => &["не сбрасывается"],
             "no_progress_turns" | "no_progress" => &["доказанном прогрессе", "gen+1"],
-            "restarts_10min" => &["скользящем 10-минутном окне"],
             "cant" => &["иной тип blocked", "прогресс"],
             _ => &[],
         };

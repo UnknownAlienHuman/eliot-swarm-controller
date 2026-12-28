@@ -561,7 +561,6 @@ fn numeric_required(
             ("no_progress", TWO),
         ],
         ("running", "blocked") => &[("cant", TWO)],
-        ("running", "runtime_died") => &[("restarts_10min", THREE)],
         _ => &[],
     }
 }
