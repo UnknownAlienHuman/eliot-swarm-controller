@@ -257,7 +257,7 @@ impl Store {
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
-        if secrets.contains_native_value(&launch.args) {
+        if secrets.contains_payload_secret(&launch.args) {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
                 "Task launch contains a credential",

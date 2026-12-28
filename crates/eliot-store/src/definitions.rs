@@ -908,7 +908,7 @@ impl Store {
         request.validate()?;
         if [&request.words, &request.document]
             .into_iter()
-            .any(|text| policy.contains_text(text) || policy.contains_native_secret(text))
+            .any(|text| policy.contains_native_secret(text))
         {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,

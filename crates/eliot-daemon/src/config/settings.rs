@@ -1127,11 +1127,7 @@ pub(crate) fn owner_rules_snapshot(data_root: &Path) -> core::Result<Option<(Str
 }
 
 pub(crate) fn validate_owner_rules_text(text: &str, policy: &SecretPolicy) -> core::Result<()> {
-    if policy.contains_text(text)
-        || policy.redact_text(text) != text
-        || text.contains(eliot_core::api::REDACTION_MARKER)
-        || crate::work_truth::CREDENTIAL_PATTERN.is_match(text)
-    {
+    if policy.contains_native_secret(text) {
         return Err(core::Error::new(
             ErrorCode::NotAllowed,
             "owner_rules.text contains secret-like content. Keep credentials out of owner rules.",

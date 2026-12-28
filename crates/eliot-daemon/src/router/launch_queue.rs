@@ -606,7 +606,10 @@ impl Router {
                     Error::new(ErrorCode::SourceIntegrity, "source snapshot is missing")
                 })?
                 .to_value()?;
-            if self.secret_policy_snapshot().contains_value(&candidate) {
+            if self
+                .secret_policy_snapshot()
+                .contains_payload_secret(&candidate)
+            {
                 return Err(Error::new(
                     ErrorCode::SecretInPayload,
                     "queued source contains a known credential",

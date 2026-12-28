@@ -114,7 +114,7 @@ impl Router {
                         routing::LaunchRouting::default(),
                     )
                     .await?;
-                    if policy.contains_value(&launch.args) {
+                    if policy.contains_payload_secret(&launch.args) {
                         return Err(Error::new(
                             ErrorCode::SecretInPayload,
                             "replacement launch contains a known credential",

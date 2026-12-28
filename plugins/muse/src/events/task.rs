@@ -202,7 +202,7 @@ impl TaskSource {
         let policy = &self.0.policy;
         for event in &mut events {
             if policy.contains_native_key(&event.data)
-                || policy.contains_native_secret(&event.native_id)
+                || policy.contains_sensitive_output(&event.native_id)
             {
                 return Err(Error::new(
                     ErrorCode::SecretInPayload,

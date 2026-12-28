@@ -196,7 +196,7 @@ impl Store {
         let limits = self.hierarchy_limits;
         let remote_manager_policy = self.remote_manager_policy.clone();
         self.change_project_assignment(write, |tx| {
-            if policy.contains_value(&payload) {
+            if policy.contains_payload_secret(&payload) {
                 return Err(Error::new(ErrorCode::SecretInPayload, "project transfer contains a known credential"));
             }
             let assignment = current_assignment(tx, request)?;

@@ -262,11 +262,11 @@ pub(super) fn redact_source_gap(gap: &mut SourceGap, credentials: &[String]) -> 
     if [&gap.gap_id, &gap.agent_id, &gap.source]
         .into_iter()
         .chain(gap.families.iter())
-        .any(|value| policy.contains_native_secret(value))
+        .any(|value| policy.contains_sensitive_output(value))
         || [&gap.from, &gap.to]
             .into_iter()
             .flatten()
-            .any(|value| policy.contains_native_secret(value))
+            .any(|value| policy.contains_sensitive_output(value))
     {
         return Err(Error::new(
             ErrorCode::SecretInPayload,

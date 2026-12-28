@@ -1661,7 +1661,7 @@ impl Store {
                     "provider retry input has no text",
                 )
             })?;
-            if policy.contains_text(text) {
+            if policy.contains_native_secret(text) {
                 return Err(Error::new(
                     ErrorCode::SecretInPayload,
                     "retry input contains a known secret",
@@ -1825,7 +1825,7 @@ impl Store {
                 });
             }
             validate_id_age(&request.id, now)?;
-            if policy.contains_value(&args) {
+            if policy.contains_payload_secret(&args) {
                 return Err(Error::new(
                     ErrorCode::SecretInPayload,
                     "switch contains a known secret",

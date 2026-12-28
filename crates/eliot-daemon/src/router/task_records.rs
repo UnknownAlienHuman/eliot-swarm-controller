@@ -1156,29 +1156,9 @@ impl Router {
             ));
         };
         let request = params.decode()?;
-        let policy = self.secret_policy_snapshot();
-        if policy.contains_text(&request.id)
-            || request
-                .note
-                .as_deref()
-                .is_some_and(|text| policy.contains_native_secret(text))
-            || request
-                .evidence
-                .as_deref()
-                .is_some_and(|text| policy.contains_native_secret(text))
-            || request.finding.as_ref().is_some_and(|finding| {
-                [&finding.criterion_id, &finding.file, &finding.substance]
-                    .into_iter()
-                    .any(|text| policy.contains_native_secret(text))
-            })
-            || request
-                .split_plan
-                .as_ref()
-                .is_some_and(|plan| policy.contains_native_value(&serde_json::json!(plan)))
-            || request
-                .edit
-                .as_ref()
-                .is_some_and(|edit| policy.contains_native_value(&json!(edit)))
+        if self
+            .secret_policy_snapshot()
+            .contains_payload_secret(params.as_value())
         {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
@@ -1338,9 +1318,8 @@ impl Router {
                     wait: store.task_current_wait(&request.task_id, now_ms())?,
                     decisions: store.task_decisions(&request.task_id, now_ms())?,
                     edit_goal: (definition.goal.len() <= 12 * 1024
-                        && !policy.contains_native_secret(&definition.goal)
-                        && policy.redact_text(&definition.goal) == definition.goal)
-                        .then(|| definition.goal.clone()),
+                        && !policy.contains_native_secret(&definition.goal))
+                    .then(|| definition.goal.clone()),
                 })
             } else {
                 None

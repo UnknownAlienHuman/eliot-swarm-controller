@@ -699,7 +699,7 @@ impl State {
     }
 
     pub fn contains_secret(&self, text: &str) -> bool {
-        self.policy.contains_text(text)
+        self.policy.contains_native_secret(text)
     }
 
     fn capture_hook_turn(

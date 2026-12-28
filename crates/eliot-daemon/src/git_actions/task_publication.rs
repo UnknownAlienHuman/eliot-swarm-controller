@@ -223,7 +223,7 @@ fn public_prose(text: &str, local_identity: &[String], policy: &SecretPolicy) ->
         || !text.chars().any(|c| c.is_alphabetic())
         || text.chars().any(|c| c.is_control() || is_bidi_control(c))
         || PRIVATE_SHAPE.is_match(text)
-        || policy.contains_native_secret(text)
+        || policy.contains_sensitive_output(text)
     {
         return None;
     }

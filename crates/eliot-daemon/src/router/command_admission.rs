@@ -784,12 +784,7 @@ impl Router {
                 "git.integrate must be targetless and have no Agent command bindings",
             ));
         }
-        if contains_known_secret(&request.args, &self.inner.secrets) {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "git.integrate request contains a known credential",
-            ));
-        }
+        self.reject_secret_command_args(&request)?;
         let caller = match principal {
             Principal::Owner => None,
             Principal::Agent { id, generation } => {
@@ -969,12 +964,7 @@ impl Router {
             ));
         }
         authorize_command(principal, &mut request)?;
-        if contains_known_secret(&request.args, &self.inner.secrets) {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "git.fetch request contains a known credential",
-            ));
-        }
+        self.reject_secret_command_args(&request)?;
         self.check_command_admission_mode(&request.verb)?;
 
         let registration = match principal {
@@ -1231,22 +1221,23 @@ impl Router {
             }
         }
         self.reject_secret_command_args(&request)?;
+        let policy = self.secret_policy_snapshot();
         if let Some(input) = &workspace {
             let metadata = serde_json::to_value(input).map_err(|_| {
                 Error::new(ErrorCode::Internal, "workspace input could not be encoded")
             })?;
-            if contains_known_secret(&metadata, &self.inner.secrets) {
+            if policy.contains_payload_secret(&metadata) {
                 return Err(Error::new(
                     ErrorCode::SecretInPayload,
                     "workspace input contains a known credential",
                 ));
             }
         }
-        if request.request_id.as_deref().is_some_and(|value| {
-            contains_known_secret(&Value::String(value.to_owned()), &self.inner.secrets)
-        }) || request.expected_turn_id.as_deref().is_some_and(|value| {
-            contains_known_secret(&Value::String(value.to_owned()), &self.inner.secrets)
-        }) {
+        if [&request.request_id, &request.expected_turn_id]
+            .into_iter()
+            .flatten()
+            .any(|value| policy.contains_native_secret(value))
+        {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
                 "durable command binding contains a known credential",
@@ -1579,12 +1570,7 @@ impl Router {
             return Ok(None);
         }
         let (project_slug, task_slug) = generated_naming(&self.inner.data_root, request).await?;
-        if contains_known_secret(&request.args, &self.inner.secrets) {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "durable launch contains a known credential",
-            ));
-        }
+        self.reject_secret_command_args(request)?;
         let snapshot = request
             .args
             .get("profile_snapshot")

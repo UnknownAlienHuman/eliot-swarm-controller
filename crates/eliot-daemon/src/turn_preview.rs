@@ -107,7 +107,7 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     pub fn render(&self) -> Option<TurnPreview> {
         let policy = SecretPolicy::new(self.credentials.iter());
-        if policy.contains_native_secret(&self.message_id) {
+        if policy.contains_sensitive_output(&self.message_id) {
             return None;
         }
         let (_, end) = policy.redact_prefix(self.text.as_bytes(), false);

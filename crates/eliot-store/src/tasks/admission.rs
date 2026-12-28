@@ -183,7 +183,7 @@ impl<'a> TaskAdmission<'a> {
             validate_id_age(id, now)?;
             None
         };
-        if secrets.contains_native_value(&payload) {
+        if secrets.contains_payload_secret(&payload) {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
                 "Task definition contains a credential",
@@ -591,7 +591,7 @@ impl Store {
         if let Some(submission) = &record.submission
             && self.high_water()? == record.before - 1
         {
-            if secrets.contains_native_value(&submission.data) {
+            if secrets.contains_payload_secret(&submission.data) {
                 return Err(control_error("owner submission contains a credential"));
             }
             // The original RPC committed this audit Event before entering its
@@ -774,14 +774,14 @@ impl Store {
             if seq.checked_add(1) != Some(record.seq)
                 || previous != record.previous
                 || record.payload["expected_rev"].as_i64() != Some(summary.rev)
-                || secrets.contains_native_value(&record.payload)
+                || secrets.contains_payload_secret(&record.payload)
             {
                 return Err(control_error("retired Task control has a different admission basis"));
             }
             if let Some(submission) = &record.submission
                 && event_high_water(tx)? == record.before - 1
             {
-                if secrets.contains_native_value(&submission.data) {
+                if secrets.contains_payload_secret(&submission.data) {
                     return Err(control_error("owner submission contains a credential"));
                 }
                 let event = insert_daemon_event(
@@ -1173,12 +1173,12 @@ pub(crate) fn record_task_control_tx(
             })
         })
         .transpose()?
-        .filter(|entry| !secrets.contains_native_value(&entry.data));
+        .filter(|entry| !secrets.contains_payload_secret(&entry.data));
     let adoption_claim = (method == "task.adopt")
         .then(|| Store::adoption_control_claim_on(tx, &id))
         .transpose()?;
     if let Some(claim) = &adoption_claim
-        && secrets.contains_native_value(&admission_response(claim)?)
+        && secrets.contains_payload_secret(&admission_response(claim)?)
     {
         return Err(Error::new(
             ErrorCode::SecretInPayload,
@@ -1526,6 +1526,14 @@ fn change_admission_requires_registered_origin_but_preserves_report_replay() {
     change.id = id();
     change.definition.kind = core::api::TaskKind::Change;
     let secrets = core::SecretPolicy::default();
+    for prefix in ["proj", "svcacct", "admin"] {
+        let mut sensitive = report.clone();
+        sensitive.definition.goal = format!("example sk-{prefix}-{}", "x".repeat(24));
+        let refusal = store
+            .create_task("owner", &sensitive, Ok(()), &secrets, at)
+            .unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::SecretInPayload);
+    }
     let refusal = store
         .create_task("owner", &change, Ok(()), &secrets, at)
         .unwrap_err();

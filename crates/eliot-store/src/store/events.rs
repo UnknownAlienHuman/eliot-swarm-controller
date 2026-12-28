@@ -579,6 +579,13 @@ fn insert_event_inner(
         }
     }
     let policy = core::SecretPolicy::default();
+    // Daemon Task facts feed analyst and manager inputs, not just diagnostics.
+    let task_payload = event.source == "daemon" && event.family == Some("task");
+    let sensitive_data = if task_payload {
+        policy.contains_payload_secret(&event.data)
+    } else {
+        policy.contains_native_key(&event.data)
+    };
     if [
         Some(event.kind),
         Some(event.source),
@@ -588,18 +595,19 @@ fn insert_event_inner(
     ]
     .into_iter()
     .flatten()
-    .any(|value| policy.contains_native_secret(value))
-        || policy.contains_native_key(&event.data)
+    .any(|value| policy.contains_sensitive_output(value))
+        || sensitive_data
     {
         return Err(Error::new(
             ErrorCode::SecretInPayload,
             "event binding contains a credential",
         ));
     }
+    if !task_payload && policy.redact_values(&mut event.data) {
+        encoded = None;
+    }
     let fresh;
-    let data_json = if !policy.redact_values(&mut event.data)
-        && let Some(data) = encoded
-    {
+    let data_json = if let Some(data) = encoded {
         data
     } else {
         fresh = encode_event_data(&event.data)?;
@@ -613,7 +621,7 @@ fn insert_event_inner(
     if [&subject_json, &cause_json]
         .into_iter()
         .flatten()
-        .any(|value| policy.contains_native_secret(value))
+        .any(|value| policy.contains_sensitive_output(value))
     {
         return Err(Error::new(
             ErrorCode::SecretInPayload,

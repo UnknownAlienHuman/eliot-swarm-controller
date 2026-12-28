@@ -33,7 +33,7 @@ impl Store {
         }
         let payload = serde_json::to_value(request)
             .map_err(|_| Error::new(ErrorCode::Internal, "Task plan could not be encoded"))?;
-        if secrets.contains_native_value(&payload) {
+        if secrets.contains_payload_secret(&payload) {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
                 "Task plan contains a credential",

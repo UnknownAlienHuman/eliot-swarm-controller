@@ -1660,7 +1660,7 @@ fn rejection_gap(
     if gap
         .to
         .as_deref()
-        .is_some_and(|cursor| policy.contains_native_secret(cursor))
+        .is_some_and(|cursor| policy.contains_sensitive_output(cursor))
     {
         gap.to = None;
     }

@@ -844,7 +844,7 @@ fn source_sends(
                 "handoff transfers only SENDs issued by the caller",
             ));
         }
-        if input_before_owner_rules(c).is_some_and(|text| policy.contains_text(text)) {
+        if input_before_owner_rules(c).is_some_and(|text| policy.contains_native_secret(text)) {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
                 "successor input contains a known secret",
@@ -1099,7 +1099,7 @@ pub(super) fn handoff_tx(
             },
         )?,
         HandoffInput::Switch(plan) => {
-            if policy.contains_text(&plan.brief.text) {
+            if policy.contains_native_secret(&plan.brief.text) {
                 return Err(Error::new(
                     ErrorCode::SecretInPayload,
                     "the frozen handoff input contains a known secret",

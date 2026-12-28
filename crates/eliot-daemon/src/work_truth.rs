@@ -112,23 +112,21 @@ pub(crate) struct TaskRecord {
     pub(crate) inputs: TaskInputs,
 }
 
-/// A task file saved with the record, already redacted.
+/// A task file checked before capture.
 pub(crate) struct TaskSource {
     pub(crate) name: String,
     pub(crate) text: String,
 }
 
-pub(crate) static CREDENTIAL_PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
-    || {
-        regex::Regex::new(concat!(
+static CREDENTIAL_PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(concat!(
             r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
             r"|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{16,}",
             r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
             r#"|(?i:\b(?:authorization["']?\s*:\s*["']?bearer\s+|(?:[A-Z0-9]+_)*(?:api_key|access_key|token|password|secret)["']?\s*[:=]\s*["']?)[A-Za-z0-9_./+=-]{16,})"#,
         ))
         .expect("credential pattern is valid")
-    },
-);
+});
 
 /// Replace text shaped like a credential, for records no literal policy knows.
 fn redact_credential_shapes(text: &str) -> String {
@@ -145,23 +143,39 @@ fn redact_credential_shapes(text: &str) -> String {
         .into_owned()
 }
 
-/// Task text and report text as stored in Git: known secrets and anything
-/// shaped like a credential are replaced.
-pub(crate) fn redact_record(text: &str, policy: &SecretPolicy) -> String {
+/// Journal entries and Git diagnostics, not instructions.
+pub(crate) fn redact_log(text: &str, policy: &SecretPolicy) -> String {
     redact_credential_shapes(&policy.redact_text(text))
 }
 
-pub(crate) fn redact_record_value(value: &mut Value, policy: &SecretPolicy) {
+/// A stored record can predate a registered secret. Mask before JSON escaping.
+pub(crate) fn mask_record(value: &mut Value, policy: &SecretPolicy) {
     match value {
-        Value::String(text) => *text = redact_record(text, policy),
-        Value::Array(values) => values
-            .iter_mut()
-            .for_each(|value| redact_record_value(value, policy)),
-        Value::Object(values) => values
+        Value::String(text) => {
+            let safe = policy.payload_text(text);
+            if safe != text {
+                *text = safe.to_owned();
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| mask_record(item, policy)),
+        Value::Object(fields) if fields.keys().any(|key| policy.contains_native_secret(key)) => {
+            *value = Value::String(eliot_core::api::REDACTION_MARKER.into());
+        }
+        Value::Object(fields) => fields
             .values_mut()
-            .for_each(|value| redact_record_value(value, policy)),
+            .for_each(|item| mask_record(item, policy)),
         _ => {}
     }
+}
+
+pub(crate) fn check_record(value: &Value, policy: &SecretPolicy) -> Result<()> {
+    if policy.contains_payload_secret(value) {
+        return Err(Error::new(
+            ErrorCode::SecretInPayload,
+            "Task record contains a credential",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn task_ref(command: &eliot_core::Command) -> String {
@@ -1197,7 +1211,7 @@ pub(crate) async fn append_journal(
 
 /// Redact before bounding, so a cut cannot leave part of a known secret.
 fn bounded_text(bytes: &[u8], limit: usize, policy: &SecretPolicy) -> String {
-    let text = redact_record(&String::from_utf8_lossy(bytes), policy);
+    let text = redact_log(&String::from_utf8_lossy(bytes), policy);
     let text = text.trim_end();
     if text.len() <= limit {
         return text.to_owned();

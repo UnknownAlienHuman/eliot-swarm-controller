@@ -134,12 +134,10 @@ impl Router {
                 shutdown.clone(),
             )
             .await?;
-            if prompt.len() > MAX_PROMPT_BYTES
-                || self.secret_policy_snapshot().contains_text(&prompt)
-            {
+            if prompt.len() > MAX_PROMPT_BYTES {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
-                    "The Task card exceeds the cloud prompt bound or contains a secret",
+                    "The Task card exceeds the cloud prompt bound",
                 )
                 .into());
             }
@@ -187,9 +185,13 @@ impl Router {
             .read(|store| store.executor_rework(scope))?
         {
             prompt.push_str("\n\n");
-            prompt.push_str(&self.secret_policy_snapshot().redact_text(&work));
+            prompt.push_str(self.secret_policy_snapshot().payload_text(&work));
         }
-        if prompt.len() > MAX_PROMPT_BYTES || self.secret_policy_snapshot().contains_text(&prompt) {
+        if prompt.len() > MAX_PROMPT_BYTES
+            || self
+                .secret_policy_snapshot()
+                .contains_native_secret(&prompt)
+        {
             return self
                 .refuse_task_start(
                     scope,

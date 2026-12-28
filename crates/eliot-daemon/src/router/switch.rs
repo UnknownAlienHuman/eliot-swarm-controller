@@ -635,7 +635,7 @@ impl Router {
             }
             let checked_policy = || {
                 let policy = self.secret_policy_snapshot();
-                if policy.contains_value(&prepared.request.args) {
+                if policy.contains_payload_secret(&prepared.request.args) {
                     return Err(Error::new(
                         ErrorCode::SecretInPayload,
                         "switch launch contains a known secret",

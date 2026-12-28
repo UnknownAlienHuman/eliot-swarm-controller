@@ -1737,7 +1737,7 @@ impl StreamSource<'_> {
 
     fn singleton_batch(&self, events: Vec<NativeEvent>, nonce: &str) -> SourceBatch {
         let native_id = &events[0].native_id;
-        let batch_id = if SecretPolicy::default().contains_native_secret(nonce) {
+        let batch_id = if SecretPolicy::default().contains_sensitive_output(nonce) {
             ulid::Ulid::generate().to_string()
         } else {
             format!("{native_id}:batch:{nonce}")
@@ -1754,7 +1754,7 @@ impl StreamSource<'_> {
 
     fn event_batch(&self, events: Vec<NativeEvent>) -> SourceBatch {
         let native_id = &events[0].native_id;
-        let batch_id = if SecretPolicy::default().contains_native_secret(native_id) {
+        let batch_id = if SecretPolicy::default().contains_sensitive_output(native_id) {
             ulid::Ulid::generate().to_string()
         } else {
             format!("{native_id}:batch")

@@ -129,7 +129,7 @@ impl PreparedSourceBatch {
         if [&batch.batch_id, &batch.agent_id, &batch.source]
             .into_iter()
             .chain(batch.cursor.iter())
-            .any(|value| policy.contains_native_secret(value))
+            .any(|value| policy.contains_sensitive_output(value))
         {
             return Err(secret_in_batch_binding());
         }
@@ -137,8 +137,8 @@ impl PreparedSourceBatch {
         let warning_batch =
             batch.events.len() == 1 && batch.source == "stream" && batch.cursor.is_none();
         for (index, event) in batch.events.iter_mut().enumerate() {
-            let id = policy.contains_native_secret(&event.native_id);
-            let kind = policy.contains_native_secret(&event.kind);
+            let id = policy.contains_sensitive_output(&event.native_id);
+            let kind = policy.contains_sensitive_output(&event.kind);
             if id || kind {
                 // Native kind and ID are authority and deduplication inputs.
                 // Keep this batch position as a diagnostic without assigning
@@ -242,7 +242,7 @@ fn secret_in_batch_binding() -> Error {
 fn protected_data_has_secret(value: &Value, policy: &core::SecretPolicy, bound: bool) -> bool {
     match value {
         Value::Object(values) => values.iter().any(|(key, value)| {
-            policy.contains_native_secret(key)
+            policy.contains_sensitive_output(key)
                 || protected_data_has_secret(
                     value,
                     policy,
@@ -262,7 +262,7 @@ fn protected_data_has_secret(value: &Value, policy: &core::SecretPolicy, bound: 
         Value::Array(values) => values
             .iter()
             .any(|value| protected_data_has_secret(value, policy, bound)),
-        Value::String(value) => bound && policy.contains_native_secret(value),
+        Value::String(value) => bound && policy.contains_sensitive_output(value),
         _ => false,
     }
 }

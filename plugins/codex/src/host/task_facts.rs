@@ -633,7 +633,7 @@ impl TaskFactSink {
             || self
                 .runtime
                 .secrets
-                .contains_native_secret(&event.native_id)
+                .contains_sensitive_output(&event.native_id)
         {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,

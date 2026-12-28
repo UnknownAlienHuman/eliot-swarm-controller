@@ -221,7 +221,7 @@ impl Router {
                 let main = git.checkpoint_main(base, old.is_none()).await?;
                 let mut paths = git.checkpoint_history_paths(base, &step.tip, &main).await?;
                 let policy = self.secret_policy_snapshot();
-                paths.retain(|path| !policy.contains_native_secret(path));
+                paths.retain(|path| !policy.contains_sensitive_output(path));
                 {
                     let mut store = self.inner.store.admission().await;
                     if let Some(mail) = store.prepare_task_checkpoint_send(

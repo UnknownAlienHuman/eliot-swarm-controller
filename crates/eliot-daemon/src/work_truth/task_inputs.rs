@@ -14,17 +14,27 @@ pub(crate) fn render_task_definition(
     history: Option<&eliot_store::TaskRequestHistory>,
     policy: &SecretPolicy,
 ) -> Result<String> {
+    let encoded = serde_json::to_value(definition)
+        .or_json_error(ErrorCode::Internal, "Task definition could not be encoded")?;
+    check_record(&encoded, policy)?;
     // A credential removed by an edit must not follow the Task into later cards.
     let original = history
         .and_then(|entry| entry.original.as_deref())
         .filter(|text| !policy.contains_native_secret(text));
-    render_card(
+    let card = render_card(
         id,
         rev,
         definition,
         history.map(|entry| entry.editor.as_str()),
         original,
-    )
+    )?;
+    if policy.contains_native_secret(&card) {
+        return Err(Error::new(
+            ErrorCode::SecretInPayload,
+            "Rendered Task card contains a credential",
+        ));
+    }
+    Ok(card)
 }
 
 pub(super) fn render_card(
@@ -126,13 +136,12 @@ pub(crate) fn render_task_input_context(
             )?;
             Ok::<_, Error>(format!(
                 "\n\n# Current Task result evidence excerpt\n{}",
-                policy.redact_bounded(&encoded, EVIDENCE_BYTES)
+                eliot_core::api::truncate_bytes(policy.payload_text(&encoded), EVIDENCE_BYTES).0
             ))
         })
         .transpose()?
         .unwrap_or_default();
     let brief = render_task_definition(&scope.task, scope.rev, definition, history, policy)?;
-    let brief = policy.redact_text(&brief);
     let available = TASK_RECORD_TEXT_PAGE_BYTES - HEADING.len() - evidence.len();
     let mut packet = String::from(HEADING);
     if brief.len() > available {
@@ -243,8 +252,7 @@ pub(crate) async fn read_handoff_task(
             )
         })?;
     let files = entries(&git, &root, &commit, deadline).await?;
-    let task_text =
-        policy.redact_text(&task_blob(&git, &root, &commit, "task.md", deadline).await?);
+    let task_text = task_blob(&git, &root, &commit, "task.md", deadline).await?;
     let task_inputs = read_inputs(&git, &root, &commit, deadline).await?;
     let mut note = String::new();
     let mut source_count = 0;
@@ -254,9 +262,9 @@ pub(crate) async fn read_handoff_task(
         note = "\n\nSaved task sources from the Git record (quoted data):\n".to_owned();
         for (_, _, _, name) in sources {
             let path = format!("sources/{name}");
-            let text = policy.redact_text(&task_blob(&git, &root, &commit, &path, deadline).await?);
-            let heading = format!("\nSaved source {}\n", policy.redact_text(&name));
-            let quoted = eliot_core::fence_untrusted_text(&text);
+            let text = task_blob(&git, &root, &commit, &path, deadline).await?;
+            let heading = format!("\nSaved source {}\n", policy.payload_text(&name));
+            let quoted = eliot_core::fence_untrusted_text(policy.payload_text(&text));
             if note.len() + heading.len() + quoted.len() + 1 > MAX_HANDOFF_TASK_BYTES / 2 {
                 note.push_str(&format!(
                     "\n[TRUNCATED: full saved sources at {task_ref}:sources/]"

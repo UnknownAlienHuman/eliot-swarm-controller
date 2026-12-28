@@ -90,7 +90,7 @@ pub(super) async fn record_source_health(
     let policy = SecretPolicy::new(secrets);
     if [&update.agent_id, &update.source, &update.health]
         .into_iter()
-        .any(|value| policy.contains_native_secret(value))
+        .any(|value| policy.contains_sensitive_output(value))
     {
         return Err(CoreError::new(
             ErrorCode::SecretInPayload,

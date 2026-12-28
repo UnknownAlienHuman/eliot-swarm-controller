@@ -57,9 +57,19 @@ impl SecretPolicy {
         safe
     }
 
-    /// Check exact credentials and recognizable shapes without altering an identity.
+    /// The string case of contains_payload_secret, including native turn input.
     pub fn contains_native_secret(&self, text: &str) -> bool {
-        self.contains_text(text) || credentials::contains(text)
+        self.contains_text(text) || credentials::contains_payload_provider(text)
+    }
+
+    /// Older records and optional excerpts may predate the current secret set.
+    /// Withhold a sensitive field before clipping; never rewrite ordinary input.
+    pub fn payload_text<'a>(&self, text: &'a str) -> &'a str {
+        if self.contains_native_secret(text) {
+            crate::api::REDACTION_MARKER
+        } else {
+            text
+        }
     }
 
     /// Redact string values with context from explicit secret fields.
@@ -110,29 +120,23 @@ impl SecretPolicy {
         }
     }
 
-    /// Check a Memory API payload for a literal known secret or a narrowly
-    /// scoped provider key. Scan every string key and value; broader native
-    /// shape matching remains available for redaction only.
+    /// Check every string key and value for literal secrets and provider keys.
     pub fn contains_payload_secret(&self, value: &Value) -> bool {
-        self.contains_value(value) || contains_payload_provider(value)
-    }
-
-    /// Recognize credentials in a structured input without changing its bindings.
-    pub fn contains_native_value(&self, value: &Value) -> bool {
-        self.contains_native_field(value, None)
-    }
-
-    fn contains_native_field(&self, value: &Value, field: Option<&str>) -> bool {
         match value {
-            Value::String(text) => matches!(self.redact_field_text(text, field), Cow::Owned(_)),
+            Value::String(text) => self.contains_native_secret(text),
             Value::Array(values) => values
                 .iter()
-                .any(|value| self.contains_native_field(value, field)),
+                .any(|value| self.contains_payload_secret(value)),
             Value::Object(values) => values.iter().any(|(key, value)| {
-                self.contains_native_secret(key) || self.contains_native_field(value, Some(key))
+                self.contains_native_secret(key) || self.contains_payload_secret(value)
             }),
             _ => false,
         }
+    }
+
+    /// Log identities and public output cannot safely be rewritten in place.
+    pub fn contains_sensitive_output(&self, text: &str) -> bool {
+        self.contains_text(text) || credentials::contains(text)
     }
 
     /// Publishing keys is safe only if they are credential-free. Keys carry
@@ -140,7 +144,7 @@ impl SecretPolicy {
     pub fn contains_native_key(&self, value: &Value) -> bool {
         match value {
             Value::Object(values) => values.iter().any(|(key, value)| {
-                self.contains_native_secret(key) || self.contains_native_key(value)
+                self.contains_sensitive_output(key) || self.contains_native_key(value)
             }),
             Value::Array(values) => values.iter().any(|value| self.contains_native_key(value)),
             _ => false,
@@ -202,16 +206,5 @@ impl SecretPolicy {
             }
         }
         (safe, consumed)
-    }
-}
-
-fn contains_payload_provider(value: &Value) -> bool {
-    match value {
-        Value::String(text) => credentials::contains_payload_provider(text),
-        Value::Array(values) => values.iter().any(contains_payload_provider),
-        Value::Object(values) => values.iter().any(|(key, value)| {
-            credentials::contains_payload_provider(key) || contains_payload_provider(value)
-        }),
-        _ => false,
     }
 }

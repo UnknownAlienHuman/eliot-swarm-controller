@@ -28,12 +28,9 @@ impl Router {
         };
         let request = params.decode()?;
         request.validate(kind)?;
-        let policy = self.secret_policy_snapshot();
-        if policy.contains_text(&request.id)
-            || request
-                .text
-                .as_deref()
-                .is_some_and(|text| policy.contains_native_secret(text))
+        if self
+            .secret_policy_snapshot()
+            .contains_payload_secret(params.as_value())
         {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,

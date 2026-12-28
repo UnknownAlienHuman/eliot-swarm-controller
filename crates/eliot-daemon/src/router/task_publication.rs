@@ -1369,7 +1369,7 @@ impl Router {
         .await
         .ok()?;
         let policy = self.secret_policy_snapshot();
-        if rendered.is_some_and(|s| policy.contains_native_secret(&s)) {
+        if rendered.is_some_and(|s| policy.contains_sensitive_output(&s)) {
             return None;
         }
         Some((scan, policy))

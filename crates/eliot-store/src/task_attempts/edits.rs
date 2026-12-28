@@ -679,7 +679,7 @@ impl Store {
         }
         let payload = serde_json::to_value(request)
             .map_err(|_| Error::new(ErrorCode::Internal, "Task cancel encoding failed"))?;
-        if policy.contains_native_value(&payload) {
+        if policy.contains_payload_secret(&payload) {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
                 "Task cancellation contains a credential",

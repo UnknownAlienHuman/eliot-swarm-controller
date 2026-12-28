@@ -428,7 +428,7 @@ impl Store {
                 )
             })?;
             if let Some(mut input) =
-                crate::TaskInstruction::from_command(&command, policy.redact_text(text))
+                crate::TaskInstruction::from_command(&command, policy.payload_text(text).to_owned())
             {
                 input.admission_order = Some(order);
                 corrections.push(input);

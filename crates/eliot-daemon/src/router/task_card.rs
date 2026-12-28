@@ -172,7 +172,7 @@ pub(super) fn without_source_block(text: &str) -> &str {
 }
 
 fn bounded_field(text: &str, max_bytes: usize, policy: &SecretPolicy) -> String {
-    let redacted = policy.redact_text(text);
+    let redacted = policy.payload_text(text);
     let single_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     if single_line.len() <= max_bytes {
         return single_line;

@@ -577,7 +577,7 @@ fn decode_start_failure(actor: &AgentActorConfig, value: &Value) -> Result<Start
                 && value.len() <= 1024
                 && value.trim() == value
                 && !value.chars().any(char::is_control)
-                && !policy.contains_native_secret(value)
+                && !policy.contains_sensitive_output(value)
         };
         if is_proven_no_effect(fact.point)
             || !valid_identity(&subject.native_scope)

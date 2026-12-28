@@ -1771,7 +1771,8 @@ pub struct TaskListResponse {
 
 impl TaskSummary {
     pub fn set_title(&mut self, goal: &str, policy: &crate::SecretPolicy) {
-        let title = policy.redact_bounded(goal, MAX_TASK_TITLE_BYTES);
+        let title = policy.payload_text(goal);
+        let title = &title[..title.floor_char_boundary(MAX_TASK_TITLE_BYTES)];
         self.title = title
             .lines()
             .find(|line| !line.trim().is_empty())

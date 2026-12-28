@@ -389,7 +389,7 @@ fn snapshot_sources(root: &Path, paths: &[String], policy: &SecretPolicy) -> Sou
                 let content = std::str::from_utf8(&bytes)
                     .ok()
                     .filter(|text| !text.contains('\0'));
-                let redacted_text = content.map(|text| policy.redact_text(text));
+                let redacted_text = content.map(|text| policy.payload_text(text).to_owned());
                 SnapshotFile {
                     path: relative,
                     status: if content.is_some() {

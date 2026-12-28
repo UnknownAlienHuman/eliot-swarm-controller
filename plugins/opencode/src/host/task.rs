@@ -56,7 +56,7 @@ impl TaskSource {
         }
         self.secrets.redact_values(&mut data);
         if self.secrets.contains_native_key(&data)
-            || self.secrets.contains_native_secret(&native_id)
+            || self.secrets.contains_sensitive_output(&native_id)
         {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,

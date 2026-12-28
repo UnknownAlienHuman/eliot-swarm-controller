@@ -1481,29 +1481,13 @@ impl Router {
                 "Task project changed during runtime dispatch",
             ));
         }
-        let policy = self.secret_policy_snapshot();
-        let encoded = serde_json::to_value(&definition)
-            .map_err(|_| Error::new(ErrorCode::Internal, "Task definition could not be encoded"))?;
-        if policy.contains_native_value(&encoded) {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "Task definition contains a native credential",
-            ));
-        }
-        let task_md = crate::work_truth::render_task_definition(
+        crate::work_truth::render_task_definition(
             &intent.scope.task,
             intent.scope.rev,
             &definition,
             history.as_ref(),
-            &policy,
-        )?;
-        if policy.contains_native_secret(&task_md) {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "Rendered Task card contains a native credential",
-            ));
-        }
-        Ok(task_md)
+            &self.secret_policy_snapshot(),
+        )
     }
 
     async fn reconcile_edited_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
@@ -1847,7 +1831,10 @@ impl Router {
                 "Task process profile changed after admission",
             ));
         }
-        if self.secret_policy_snapshot().contains_value(&profile) {
+        if self
+            .secret_policy_snapshot()
+            .contains_payload_secret(&profile)
+        {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
                 "Task profile contains a credential",
@@ -1991,12 +1978,7 @@ impl Router {
                 .inner
                 .store
                 .read(|snapshot| snapshot.task_manager_plan_context(scope))?;
-            if self.secret_policy_snapshot().contains_value(&context) {
-                return Err(Error::new(
-                    ErrorCode::SecretInPayload,
-                    "Task plan context contains a credential",
-                ));
-            }
+            crate::work_truth::check_record(&context, &self.secret_policy_snapshot())?;
             format!(
                 "Read the Task definition below, including the original request and goal, and plan without editing project files. \
                  Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
@@ -2019,12 +2001,7 @@ impl Router {
             let mut subject = json!(subject);
             subject["kind"] = json!("analysis");
             let packet = json!({"subject":subject,"evidence":evidence});
-            if self.secret_policy_snapshot().contains_value(&packet) {
-                return Err(Error::new(
-                    ErrorCode::SecretInPayload,
-                    "Task analysis packet contains a credential",
-                ));
-            }
+            crate::work_truth::check_record(&packet, &self.secret_policy_snapshot())?;
             format!(
                 "Read .swarm/task.md. Analyze why the executor stalled, and propose a concrete next step. This is an analysis assignment. The Task Workspace and required checks use its frozen base; do not advise merging or rebasing onto newer main unless the packet records an integration rework with a required publication base. Submit task.verdict with kind=analysis, this exact subject, and your decision and evidence.\n\n{packet}"
             )
@@ -2036,10 +2013,11 @@ impl Router {
                 .store
                 .read(|snapshot| snapshot.previous_review_findings(&intent.scope))?;
             if let Some(findings) = findings {
-                let safe = self.secret_policy_snapshot().redact_text(&findings);
                 format!(
                     "{TASK_INITIAL_INPUT}\n\nAddress the previous review findings before submitting done.\n\n{}",
-                    eliot_core::fence_untrusted_text(&safe)
+                    eliot_core::fence_untrusted_text(
+                        self.secret_policy_snapshot().payload_text(&findings)
+                    )
                 )
             } else {
                 TASK_INITIAL_INPUT.to_owned()
@@ -2053,7 +2031,7 @@ impl Router {
                 .read(|store| store.executor_rework(&intent.scope))?
         {
             initial_input.push_str("\n\n");
-            initial_input.push_str(&self.secret_policy_snapshot().redact_text(&work));
+            initial_input.push_str(self.secret_policy_snapshot().payload_text(&work));
         }
         if let Some(handoff) = handoff {
             initial_input.push_str(&format!(
@@ -2065,6 +2043,15 @@ impl Router {
                 handoff.source_revision,
                 handoff.tip,
                 handoff.comparison_base,
+            ));
+        }
+        if self
+            .secret_policy_snapshot()
+            .contains_native_secret(&initial_input)
+        {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task input contains a credential",
             ));
         }
         let request = TaskAttemptRuntime {

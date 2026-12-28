@@ -1001,7 +1001,7 @@ impl CommitSink {
         if [&batch.agent_id, &batch.batch_id, &batch.source]
             .into_iter()
             .chain(batch.cursor.iter())
-            .any(|field| policy.contains_native_secret(field))
+            .any(|field| policy.contains_sensitive_output(field))
         {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -1009,14 +1009,14 @@ impl CommitSink {
             ));
         }
         for event in &mut batch.events {
-            if policy.contains_native_secret(&event.native_id)
-                || policy.contains_native_secret(&event.kind)
+            if policy.contains_sensitive_output(&event.native_id)
+                || policy.contains_sensitive_output(&event.kind)
                 || policy.contains_native_key(&event.data)
                 || (event.kind == "request.opened"
                     && ["request_id", "turn_id"].iter().any(|key| {
                         event.data[*key]
                             .as_str()
-                            .is_some_and(|id| policy.contains_native_secret(id))
+                            .is_some_and(|id| policy.contains_sensitive_output(id))
                     }))
             {
                 return Err(Error::new(

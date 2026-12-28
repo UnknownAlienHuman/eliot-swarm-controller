@@ -51,7 +51,7 @@ impl Router {
                     "drain prevents new handoffs",
                 ));
             }
-            if policy.contains_value(params.as_value()) {
+            if policy.contains_payload_secret(params.as_value()) {
                 return Err(Error::new(
                     ErrorCode::SecretInPayload,
                     "handoff request contains a known credential",

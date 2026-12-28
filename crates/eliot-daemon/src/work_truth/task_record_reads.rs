@@ -30,17 +30,27 @@ pub(crate) fn read_task_definition_section(
     let section = request.section.as_str();
     let text = match section {
         "task.md" | "detail" => {
-            let mut brief =
-                render_task_definition(&task.task_id, task.rev, definition, history, policy)?;
+            let mut brief = match render_task_definition(
+                &task.task_id,
+                task.rev,
+                definition,
+                history,
+                policy,
+            ) {
+                Err(error) if error.code == ErrorCode::SecretInPayload => {
+                    eliot_core::api::REDACTION_MARKER.to_owned()
+                }
+                result => result?,
+            };
             if section == "detail"
                 && let Some(Value::String(reason)) = section_value
             {
                 brief.insert_str(0, &format!("Origin checkpoint: {reason}\n\n"));
             }
-            redact_record(&brief, policy)
+            brief
         }
-        "request" => redact_record(&definition.source_request, policy),
-        "goal" => redact_record(&definition.goal, policy),
+        "request" => definition.source_request.clone(),
+        "goal" => definition.goal.clone(),
         _ if task_definition_source_index(section).is_some() => {
             let source = task_definition_source_index(section)
                 .and_then(|index| definition.required_sources.get(index))
@@ -50,7 +60,7 @@ pub(crate) fn read_task_definition_section(
                         "Task source is not in the current revision",
                     )
                 })?;
-            redact_record(source, policy)
+            source.clone()
         }
         _ => {
             let mut value = match section {
@@ -64,11 +74,17 @@ pub(crate) fn read_task_definition_section(
                 _ => section_value
                     .ok_or_else(|| Error::invalid_field("section", "Task definition section"))?,
             };
-            redact_record_value(&mut value, policy);
+            mask_record(&mut value, policy);
             value.to_string()
         }
     };
-    task_section_page(task, attempt, claim_blocker, &text, request)
+    task_section_page(
+        task,
+        attempt,
+        claim_blocker,
+        policy.payload_text(&text),
+        request,
+    )
 }
 
 pub(crate) fn task_section_page(
@@ -157,7 +173,7 @@ pub(crate) async fn read_task_record_section(
                     "saved task source is not in this revision",
                 )
             })?;
-            redact_record(&read_blob(&git, &root, oid, deadline).await?, policy)
+            read_blob(&git, &root, oid, deadline).await?
         } else {
             let inputs = task_inputs::read_inputs(&git, &root, &commit, deadline).await?;
             let referenced = if files.iter().any(|(_, _, _, name)| name == "card.json") {
@@ -227,12 +243,12 @@ pub(crate) async fn read_task_record_section(
             };
             let mut rendered = serde_json::to_value(&manifest)
                 .map_err(|_| Error::new(ErrorCode::Internal, "task manifest encoding failed"))?;
-            redact_record_value(&mut rendered, policy);
+            mask_record(&mut rendered, policy);
             rendered.to_string()
         }
     } else {
         let spec = format!("{commit}:{section}");
-        redact_record(&read_blob(&git, &root, &spec, deadline).await?, policy)
+        read_blob(&git, &root, &spec, deadline).await?
     };
     if task_commit(&git, &root, task_ref, deadline)
         .await
@@ -244,7 +260,11 @@ pub(crate) async fn read_task_record_section(
             "Git task record moved during read",
         ));
     }
-    let (text, next, digest) = text_page(&text, offset, request.content_digest.as_deref())?;
+    let (text, next, digest) = text_page(
+        policy.payload_text(&text),
+        offset,
+        request.content_digest.as_deref(),
+    )?;
     Ok((text, next, commit, digest))
 }
 

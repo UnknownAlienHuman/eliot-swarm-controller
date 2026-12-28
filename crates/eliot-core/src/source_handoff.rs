@@ -115,21 +115,21 @@ impl SourceHandoff {
             self.mechanism.as_str(),
         ]
         .into_iter()
-        .any(|value| policy.contains_native_secret(value))
+        .any(|value| policy.contains_sensitive_output(value))
             || self
                 .families
                 .iter()
-                .any(|family| policy.contains_native_secret(family))
+                .any(|family| policy.contains_sensitive_output(family))
             || self
                 .cursor
                 .as_deref()
-                .is_some_and(|cursor| policy.contains_native_secret(cursor))
+                .is_some_and(|cursor| policy.contains_sensitive_output(cursor))
             || self.gap.as_ref().is_some_and(|gap| {
-                policy.contains_native_secret(&gap.gap_id)
+                policy.contains_sensitive_output(&gap.gap_id)
                     || [&gap.from, &gap.to]
                         .into_iter()
                         .flatten()
-                        .any(|cursor| policy.contains_native_secret(cursor))
+                        .any(|cursor| policy.contains_sensitive_output(cursor))
             });
         // Check every immutable field before redacting even the mutable reason.
         if immutable_secret {

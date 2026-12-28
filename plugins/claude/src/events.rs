@@ -83,7 +83,8 @@ impl Source {
                 "Claude Task publisher ended",
             ));
         }
-        if self.policy.contains_native_key(&data) || self.policy.contains_native_secret(&native_id)
+        if self.policy.contains_native_key(&data)
+            || self.policy.contains_sensitive_output(&native_id)
         {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,

@@ -644,7 +644,7 @@ impl PluginHost {
         }
         if let Some(card) = revised_card {
             text.push_str("\n\n");
-            text.push_str(&policy.redact_text(card));
+            text.push_str(card);
         } else {
             let evidence = store.task_result(&scope.task)?;
             text.push_str(&crate::work_truth::render_task_input_context(
@@ -654,6 +654,12 @@ impl PluginHost {
                 evidence.as_ref(),
                 &policy,
             )?);
+        }
+        if policy.contains_native_secret(&text) {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task input contains a credential",
+            ));
         }
         Ok(text)
     }

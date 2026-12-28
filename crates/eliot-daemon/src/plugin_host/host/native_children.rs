@@ -193,7 +193,7 @@ fn check_registration_secrets(registration: &ChildRegistration, secrets: &[Strin
         registration.native_ref.as_str(),
     ]
     .into_iter()
-    .any(|value| policy.contains_native_secret(value))
+    .any(|value| policy.contains_sensitive_output(value))
     {
         return Err(Error::new(
             ErrorCode::SecretInPayload,

@@ -676,17 +676,6 @@ impl Router {
         id: Option<&str>,
     ) -> Result<()> {
         let mut store = self.inner.store.admission().await;
-        self.queue_fact_note_locked(&mut store, event, kind, text, id)
-    }
-
-    fn queue_fact_note_locked(
-        &self,
-        store: &mut crate::rpc_latency::StoreAdmission<'_>,
-        event: &Event,
-        kind: &str,
-        text: &str,
-        id: Option<&str>,
-    ) -> Result<()> {
         let text = self.secret_policy_snapshot().redact_text(text);
         self.publish_fact_note(store.queue_fact_note(event, kind, &text, id, now_ms()))
     }
@@ -722,6 +711,7 @@ impl Router {
         brief: Option<&str>,
         selected_task: Option<&str>,
     ) -> Result<()> {
+        let policy = self.secret_policy_snapshot();
         if let (Some(agent), Some(generation)) = (event.agent.as_deref(), event.generation)
             && let Some(text) = super::task_card::read_task_card(
                 store,
@@ -729,10 +719,16 @@ impl Router {
                 generation,
                 brief,
                 selected_task,
-                &self.secret_policy_snapshot(),
+                &policy,
             )?
         {
-            self.queue_fact_note_locked(store, event, "task_card", &text, None)?;
+            self.publish_fact_note(store.queue_fact_note(
+                event,
+                "task_card",
+                policy.payload_text(&text),
+                None,
+                now_ms(),
+            ))?;
         }
         Ok(())
     }

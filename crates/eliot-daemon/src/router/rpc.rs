@@ -711,29 +711,9 @@ pub(super) fn principal_name(principal: &Principal) -> String {
     }
 }
 
-pub(super) fn contains_known_secret(value: &Value, secrets: &SecretSet) -> bool {
-    let secrets = secrets.lock_recover();
-    contains_secret_value(value, &secrets)
-}
-
 pub(super) fn contains_known_secret_including_keys(value: &Value, secrets: &SecretSet) -> bool {
     let secrets = secrets.lock_recover();
-    SecretPolicy::new(secrets.iter()).contains_value(value)
-}
-
-fn contains_secret_value(value: &Value, secrets: &HashSet<String>) -> bool {
-    match value {
-        Value::String(text) => secrets
-            .iter()
-            .any(|secret| !secret.is_empty() && text.contains(secret)),
-        Value::Array(items) => items
-            .iter()
-            .any(|item| contains_secret_value(item, secrets)),
-        Value::Object(object) => object
-            .values()
-            .any(|item| contains_secret_value(item, secrets)),
-        _ => false,
-    }
+    SecretPolicy::new(secrets.iter()).contains_payload_secret(value)
 }
 
 pub(super) fn required_text<'a>(params: &'a Value, field: &str) -> Result<&'a str> {

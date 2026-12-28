@@ -128,7 +128,7 @@ pub(crate) fn build(
     } else if delivered_separately {
         "(delivered once as a separate successor SEND)".to_owned()
     } else if let Some(text) = text {
-        policy.redact_text(text)
+        policy.payload_text(text).to_owned()
     } else if prior_brief {
         "(previous handoff is retained history; verify effects before continuing)".to_owned()
     } else {
@@ -208,7 +208,7 @@ pub(crate) fn build(
         .and_then(|facts| facts.git.as_deref())
         .unwrap_or_default();
     let git = policy.redact_text(git);
-    let saved_context = saved_context.map(|text| policy.redact_text(text));
+    let saved_context = saved_context.map(|text| policy.payload_text(text));
     let (store, store_clipped) = bounded(
         &policy.redact_text(&store_facts(tx, request, last_turn.as_ref(), now)?),
         12 * 1024,
@@ -246,7 +246,7 @@ pub(crate) fn build(
         let (git, git_clipped) = bounded(&git, budget);
         let git = core::fence_untrusted_text(&git);
         let (instructions, omitted) = later.render(budget);
-        let (context, context_clipped) = saved_context.as_deref().map_or_else(
+        let (context, context_clipped) = saved_context.map_or_else(
             || (String::new(), false),
             |text| {
                 let (text, clipped) = bounded(text, budget);
@@ -472,12 +472,14 @@ fn priority_instructions(
         let text = if kind == 3 {
             String::new()
         } else {
-            policy.redact_text(input_before_owner_rules(&command).ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "retained handoff input has no text",
-                )
-            })?)
+            policy
+                .payload_text(input_before_owner_rules(&command).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "retained handoff input has no text",
+                    )
+                })?)
+                .to_owned()
         };
         let instruction = TaskInstruction::from_command(&command, text).ok_or_else(|| {
             Error::new(
@@ -550,7 +552,7 @@ fn later_instructions(
             let mut rendered = instruction_label(record);
             if record.state == CommandState::Applied {
                 let (excerpt, clipped) =
-                    bounded(&policy.redact_text(&record.text), MAX_INSTRUCTION_BYTES);
+                    bounded(policy.payload_text(&record.text), MAX_INSTRUCTION_BYTES);
                 out.truncated |= clipped;
                 rendered.push(' ');
                 rendered.push_str(&excerpt);
@@ -626,7 +628,7 @@ fn later_instructions(
         );
         if state == "applied" {
             let text: String = row.get(4).map_err(sql_error!())?;
-            let (text, clipped) = bounded(&policy.redact_text(&text), MAX_INSTRUCTION_BYTES);
+            let (text, clipped) = bounded(policy.payload_text(&text), MAX_INSTRUCTION_BYTES);
             out.truncated |= clipped;
             rendered.push(' ');
             rendered.push_str(&text);

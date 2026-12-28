@@ -73,7 +73,7 @@ impl TaskSource {
         mut data: Value,
     ) -> Result<()> {
         self.secrets.redact_values(&mut data);
-        if self.secrets.contains_native_secret(&native_id)
+        if self.secrets.contains_sensitive_output(&native_id)
             || self.secrets.contains_native_key(&data)
         {
             return Err(Error::new(

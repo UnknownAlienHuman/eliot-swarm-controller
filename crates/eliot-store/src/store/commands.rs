@@ -773,7 +773,7 @@ pub(crate) fn admit_linked_send(
 }
 
 pub(crate) fn reject_shaped_command_args(args: &Value) -> Result<()> {
-    if core::SecretPolicy::default().contains_native_value(args) {
+    if core::SecretPolicy::default().contains_payload_secret(args) {
         return Err(Error::new(
             ErrorCode::SecretInPayload,
             "command arguments contain a credential",

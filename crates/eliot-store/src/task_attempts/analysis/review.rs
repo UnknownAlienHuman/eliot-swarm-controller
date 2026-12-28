@@ -985,7 +985,11 @@ fn settled_repeat_enters_analysis_before_counter_limit() {
     let binding = json!({"route_id":"fixture","routes_rev":1,
         "harness":core::api::SUPPORTED_HARNESSES[0],"verified_version":"1","model":"fixture",
         "account_id":"fixture","process_profile_id":"fixture","process_profile_rev":"fixture"});
-    let note = "n".repeat(core::api::MAX_TASK_REASON_BYTES);
+    let example = "Authorization: Bearer abcdefghijklmnop ";
+    let note = format!(
+        "{example}{}",
+        "n".repeat(core::api::MAX_TASK_REASON_BYTES - example.len())
+    );
     let evidence = "e".repeat(core::api::MAX_TASK_REASON_BYTES);
 
     for same_finding in [false, true] {

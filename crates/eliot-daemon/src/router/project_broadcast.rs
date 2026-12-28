@@ -13,7 +13,7 @@ impl Router {
         request.validate()?;
         if self
             .secret_policy_snapshot()
-            .contains_value(params.as_value())
+            .contains_payload_secret(params.as_value())
         {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,

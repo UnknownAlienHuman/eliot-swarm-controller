@@ -47,7 +47,7 @@ const PROVIDER: &str = concat!(
     r"(?P<jwt>eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{12,})"
 );
 const PAYLOAD_PROVIDER_PATTERN: &str = concat!(
-    r"sk-ant-[A-Za-z0-9_-]{24,}|",
+    r"sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{24,}|",
     r"sk-or-v1-[0-9a-fA-F]{64}|",
     r"gh[pousr]_[A-Za-z0-9]{36}|",
     r"github_pat_[A-Za-z0-9_]{48,}"
@@ -174,7 +174,7 @@ pub(super) fn contains(text: &str) -> bool {
     matches(text).next().is_some()
 }
 
-/// Detect only provider-key families that block Memory API payloads.
+/// Detect only provider-key families that block payloads.
 /// Generic `sk-`, JWT, bearer and field heuristics remain redaction-only.
 pub(super) fn contains_payload_provider(text: &str) -> bool {
     PAYLOAD_PROVIDER.is_match(text)

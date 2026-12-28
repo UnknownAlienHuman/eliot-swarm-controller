@@ -152,22 +152,26 @@ impl Router {
                 TaskExportReadiness::Ready(pending) => pending,
                 TaskExportReadiness::Exhausted => break,
             };
-            let text = work_truth::render_task_definition(
+            let result = match work_truth::render_task_definition(
                 &pending.task_id,
                 pending.rev,
                 &pending.definition,
                 pending.history.as_ref(),
                 &self.secret_policy_snapshot(),
-            )?;
-            let result = work_truth::export_task_revision(
-                &self.inner.data_root,
-                &pending.task_id,
-                pending.rev,
-                pending.parent_rev,
-                pending.parent_oid.as_deref(),
-                &text,
-            )
-            .await;
+            ) {
+                Ok(text) => {
+                    work_truth::export_task_revision(
+                        &self.inner.data_root,
+                        &pending.task_id,
+                        pending.rev,
+                        pending.parent_rev,
+                        pending.parent_oid.as_deref(),
+                        &text,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
             match result {
                 Ok(work_truth::TaskExportOutcome::Published(oid)) => {
                     self.inner
@@ -269,7 +273,7 @@ fn journal_entry(
             },
         );
     let report = eliot_core::bound_chars(
-        &work_truth::redact_record(
+        &work_truth::redact_log(
             turn.final_text.as_deref().unwrap_or("(no final report)"),
             policy,
         ),
@@ -305,14 +309,15 @@ fn referenced_files(text: &str) -> Vec<PathBuf> {
 }
 
 /// Path, size and hash of each file a task the Owner wrote names. When the
-/// task is only a pointer to its file, that file is the task, so its redacted
+/// task is only a pointer to its file, that file is the task, so its checked
 /// text is saved too. A file holding a known secret gets neither hash nor copy.
 fn read_task_files(text: &str, policy: &eliot_core::SecretPolicy) -> (Vec<Value>, Vec<TaskSource>) {
     let named = super::task_card::without_source_block(text);
     let pointer = named.trim().len() <= MAX_POINTER_TASK_BYTES;
     let (mut facts, mut sources) = (Vec::new(), Vec::new());
     for path in referenced_files(named) {
-        if work_truth::is_credential_path(&path.to_string_lossy()) {
+        let display = path.to_string_lossy();
+        if work_truth::is_credential_path(&display) || policy.contains_native_secret(&display) {
             continue;
         }
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
@@ -326,7 +331,7 @@ fn read_task_files(text: &str, policy: &eliot_core::SecretPolicy) -> (Vec<Value>
             .flatten()
             .filter(|bytes| {
                 bytes.len() as u64 <= MAX_TASK_SOURCE_BYTES
-                    && !policy.contains_text(&String::from_utf8_lossy(bytes))
+                    && !policy.contains_native_secret(&String::from_utf8_lossy(bytes))
             });
         let sha256 = bytes.as_deref().map(eliot_core::api::inference::sha256_hex);
         let captured = bytes
@@ -336,12 +341,12 @@ fn read_task_files(text: &str, policy: &eliot_core::SecretPolicy) -> (Vec<Value>
                 let name = source_name(&path, &sources)?;
                 sources.push(TaskSource {
                     name: name.clone(),
-                    text: work_truth::redact_record(&content, policy),
+                    text: policy.payload_text(&content).to_owned(),
                 });
                 Some(format!("sources/{name}"))
             });
         facts.push(json!({
-            "path": path.to_string_lossy(),
+            "path": display,
             "bytes": metadata.len(),
             "sha256": sha256,
             "captured": captured,
@@ -563,7 +568,7 @@ impl Router {
         };
         let policy = self.secret_policy_snapshot();
         let raw = eliot_store::input_before_owner_rules(&command).unwrap_or_default();
-        let text = work_truth::redact_record(raw, &policy);
+        let text = policy.payload_text(raw).to_owned();
         let owner_authored = !row
             .profile_choice
             .as_ref()
@@ -592,7 +597,7 @@ impl Router {
             "referenced_files": referenced,
             "recorded_at": now_ms(),
         });
-        work_truth::redact_record_value(&mut card, &policy);
+        work_truth::mask_record(&mut card, &policy);
         work_truth::ensure_task(
             &self.inner.data_root,
             &workspace,
@@ -674,7 +679,7 @@ impl Router {
         if let (Some(reference), Some(command)) =
             (facts.task_ref.as_deref(), facts.task_command.as_deref())
         {
-            let (original, mut corrections, omitted, history_unresolved) = {
+            let (original, corrections, omitted, history_unresolved) = {
                 let store = self.inner.store.readers().snapshot()?;
                 let original_id = facts
                     .task_inputs
@@ -724,9 +729,6 @@ impl Router {
                 let history_unresolved = store.handoff_history_unresolved(agent)?;
                 (original, corrections, omitted, history_unresolved)
             };
-            for correction in &mut corrections {
-                correction.text = work_truth::redact_record(&correction.text, &policy);
-            }
             facts.task_inputs = work_truth::record_task_inputs(
                 &self.inner.data_root,
                 reference,
