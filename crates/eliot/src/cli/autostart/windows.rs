@@ -21,6 +21,23 @@ use windows_sys::Win32::{
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 // Windows limits Run and RunOnce command lines to 260 characters.
 const RUN_CHARS: usize = 260;
+// Short Run value names stay well under the task budget of 40 characters.
+// The 83-character name used before 28.12.2026 was skipped by Explorer at
+// the first real logon; see docs/swarm/implementation/daemon.md.
+const VALUE_PREFIX: &str = "Eliot Swarm ";
+const SHORT_HASH_CHARS: usize = 16;
+
+// Single source for the current Run value name. Every read and write of
+// the live entry goes through this function.
+fn value_name(hash: &str) -> String {
+    format!("{VALUE_PREFIX}{}", &hash[..SHORT_HASH_CHARS])
+}
+
+// Name written before 28.12.2026. Only the migration and uninstall paths
+// use it, never a live lookup.
+fn retired_value_name(hash: &str) -> String {
+    format!("Eliot Swarm Daemon {hash}")
+}
 
 pub(crate) async fn install(root: &Path, json: bool, dry_run: bool) -> Result<u8, Failure> {
     register(root, json, dry_run, true).await
@@ -39,7 +56,8 @@ async fn register(
     let root = canonical_data_dir(root, install && !dry_run, true, Failure::for_read)?;
     let sid = current_user_sid_string().map_err(Failure::for_read)?;
     let hash = registration_hash(&root, &sid)?;
-    let name = format!("Eliot Swarm Daemon {hash}");
+    let name = value_name(&hash);
+    let retired = retired_value_name(&hash);
     let system = PathBuf::from(
         std::env::var_os("SystemRoot")
             .ok_or_else(|| Failure::new(1, "Windows system directory is unavailable"))?,
@@ -73,15 +91,29 @@ async fn register(
         None
     };
 
+    let retired_previous = read_value(&key, &wide(&retired))?;
+    let mut retired_removed = false;
     let state = if dry_run {
         "dry_run"
     } else {
-        let legacy = remove_legacy(&system, &name, &hash, &sid, install).await?;
+        // Legacy scheduled tasks carry the retired long name.
+        let legacy_task = remove_legacy(&system, &retired, &hash, &sid, install).await?;
         if previous != command {
             write_value(&key, &value, command.as_deref())?;
             if read_value(&key, &value)? != command {
                 return Err(Failure::new(4, "cannot confirm the Windows Run value"));
             }
+        }
+        // The retired Run value of this data directory goes only after the
+        // new one reads back (already established above: either `previous`
+        // matched, or the write just read back). Exact-name strangers
+        // (another data directory) are never touched.
+        if retired_previous.is_some() {
+            write_value(&key, &wide(&retired), None)?;
+            if read_value(&key, &wide(&retired))?.is_some() {
+                return Err(Failure::new(4, "cannot confirm the Windows Run value"));
+            }
+            retired_removed = true;
         }
         if install {
             super::select_installed_image(&root)?;
@@ -93,7 +125,7 @@ async fn register(
                     .try_supervisor_lock()
                     .map_err(Failure::for_read)?
                     .is_some();
-                if free || !legacy {
+                if free || !legacy_task {
                     break free;
                 }
                 if Instant::now() >= deadline {
@@ -120,29 +152,49 @@ async fn register(
             }
             match previous {
                 None => "installed",
-                _ if previous == command => "already_installed",
+                _ if previous == command && !retired_removed => "already_installed",
                 _ => "updated",
             }
-        } else if previous.is_some() || legacy {
+        } else if previous.is_some() || retired_removed || legacy_task {
             "removed"
         } else {
             "not_installed"
         }
     };
     let operation = if install { "install" } else { "uninstall" };
-    let line = command.as_ref().or(previous.as_ref());
-    if json_output {
-        print_value(
-            &json!({
-                "state": state, "operation": operation, "scope": "current_user", "trigger": "logon",
-                "key": format!(r"HKCU\{RUN}"), "name": name, "value": line, "os_mutations": !dry_run,
-            }),
-            true,
-        );
+    // An uninstall preview names the entry that is actually registered, so
+    // a machine holding only the retired value shows that exact name and
+    // command instead of an absent short one.
+    let (shown_name, shown_line) = if !install && previous.is_none() && retired_previous.is_some() {
+        (&retired, retired_previous.as_ref())
     } else {
-        outln!(r"{state}: {operation} HKCU\{RUN}\{name}");
-        if let Some(line) = line {
+        (&name, command.as_ref().or(previous.as_ref()))
+    };
+    if json_output {
+        let mut response = json!({
+            "state": state, "operation": operation, "scope": "current_user", "trigger": "logon",
+            "key": format!(r"HKCU\{RUN}"), "name": shown_name, "value": shown_line, "os_mutations": !dry_run,
+            "retired_removed": retired_removed,
+        });
+        if retired_previous.is_some() {
+            response["retired_name"] = json!(&retired);
+            response["retired_value"] = json!(&retired_previous);
+        }
+        print_value(&response, true);
+    } else {
+        outln!(r"{state}: {operation} HKCU\{RUN}\{shown_name}");
+        if let Some(line) = shown_line {
             outln!("{line}");
+        }
+        if retired_previous.is_some() && shown_name != &retired {
+            if dry_run {
+                outln!(r"would remove retired HKCU\{RUN}\{retired}");
+            } else {
+                outln!(r"removed retired HKCU\{RUN}\{retired}");
+            }
+            if let Some(retired_line) = retired_previous.as_ref() {
+                outln!("{retired_line}");
+            }
         }
     }
     Ok(0)
