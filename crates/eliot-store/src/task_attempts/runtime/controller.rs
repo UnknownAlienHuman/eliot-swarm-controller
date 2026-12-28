@@ -276,18 +276,19 @@ impl Store {
         // Resolve the changed routes once, then use the same project restrictions
         // and fallback selection as admission, without acquiring the writer.
         let accepted = self.routes_definition()?;
+        let routes = accepted.definition.map(|d| d.route).unwrap_or_default();
         let mut changed = HashSet::new();
         let mut independent = HashSet::new();
-        for route in accepted.definition.into_iter().flat_map(|d| d.route) {
+        for route in &routes {
             // A route Hold carries an opaque scope. Re-evaluate potential
             // candidates; admission checks the exact resolved binding.
             if !accounts.contains(&route.account) && holds.is_empty() {
                 continue;
             }
             if route.has_task_model() && route.harness != "copilot" {
-                independent.insert((route.process_profile_id().to_owned(), route.model));
+                independent.insert((route.process_profile_id().to_owned(), route.model.clone()));
             }
-            changed.insert(route.id);
+            changed.insert(route.id.clone());
         }
         if changed.is_empty() {
             return Ok(keys);
@@ -295,9 +296,11 @@ impl Store {
         // Manager admission follows its whole route list. Only a parked
         // executor can resume an existing session on its original route.
         let mut query = db!(self.connection.prepare_cached(&format!(
-            "SELECT t.id,t.project_id,1 AS manager,t.current_attempt_id IS NOT NULL FROM tasks t
+            "SELECT t.id,t.project_id,1 AS manager,t.current_attempt_id IS NOT NULL,
+               (SELECT p.profiles FROM project_registrations p WHERE p.id=t.project_id) FROM tasks t
                WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0 AND {TASK_MANAGER_AUTO_DUE}
-             UNION ALL SELECT t.id,t.project_id,0,0 FROM tasks t
+             UNION ALL SELECT t.id,t.project_id,0,0,
+               (SELECT p.profiles FROM project_registrations p WHERE p.id=t.project_id) FROM tasks t
                WHERE t.mode='direct' AND t.held_reason IN ('provider','gate:replace_executor')"
         )));
         let mut initial_matches = std::collections::HashMap::new();
@@ -306,10 +309,35 @@ impl Store {
                 .iter()
                 .any(|(_, route)| changed.contains(&route.id))
         };
+        // Every resolution below keeps only routes the Task project admits,
+        // so a project that admits none of the changed routes can never
+        // match. Filter on that restriction once per project, before any
+        // per-Task route resolution.
+        let mut project_admits: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
         let mut rows = db!(query.query([]));
         while let Some(row) = db!(rows.next()) {
             let task: String = db!(row.get(0));
             let project: String = db!(row.get(1));
+            let admits = match project_admits.entry(project.clone()) {
+                std::collections::hash_map::Entry::Occupied(hit) => *hit.get(),
+                std::collections::hash_map::Entry::Vacant(miss) => {
+                    let raw: Option<String> = db!(row.get(4));
+                    let profiles = raw
+                        .map(|raw| decode_runtime_json::<Vec<String>>(&raw))
+                        .transpose()?
+                        .unwrap_or_default();
+                    *miss.insert(routes.iter().any(|route| {
+                        changed.contains(&route.id)
+                            && super::super::admission_gate::eligible_executor_route(
+                                route, &profiles,
+                            )
+                    }))
+                }
+            };
+            if !admits {
+                continue;
+            }
             let matches = if !db!(row.get::<_, bool>(2)) {
                 matches_changed(self.select_task_executor_routes(&task, &project)?)
             } else if db!(row.get::<_, bool>(3))

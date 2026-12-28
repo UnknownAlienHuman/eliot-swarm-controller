@@ -706,7 +706,7 @@ fn provider_fallback_routes_on(
     Ok(fallback)
 }
 
-fn eligible_executor_route(route: &RouteDefinition, profiles: &[String]) -> bool {
+pub(super) fn eligible_executor_route(route: &RouteDefinition, profiles: &[String]) -> bool {
     route.has_task_model()
         && (profiles.is_empty()
             || profiles.iter().any(|profile| {
