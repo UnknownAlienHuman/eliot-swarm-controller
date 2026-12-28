@@ -9,7 +9,7 @@ use eliot_core::{Error, Result};
 use eliot_plugin::native_cli::{
     WORKER_SWARM_MCP_SERVER_NAME, require_agent_mcp_root, worker_swarm_mcp_args,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub(crate) const MCP_TOKEN_ENV: &str = "ELIOT_CLAUDE_MCP_TOKEN";
 
@@ -36,8 +36,13 @@ impl ClaudeMcpConfigFile {
         )
     }
 
-    /// Write public selectors and a reference Claude expands from its own
-    /// environment. The generation credential never enters this file.
+    /// Write public selectors and references Claude expands from its own
+    /// environment. The generation credential never enters this file:
+    /// credential-bearing environment values travel as the token reference,
+    /// and allow-listed owner entries arrive with their literals hoisted
+    /// into the worker environment, so literals reach the file only as
+    /// `${VAR}` references; strings the owner wrote with `${VAR}`
+    /// references stay verbatim. The file is removed with the session.
     pub(crate) fn create(
         instance_dir: &Path,
         swarm_binary: &Path,
@@ -45,6 +50,7 @@ impl ClaudeMcpConfigFile {
         environment: &[(OsString, OsString)],
         agent_mcp_url: Option<&str>,
         task: bool,
+        allowed: &serde_json::Map<String, Value>,
     ) -> Result<Self> {
         if !instance_dir.is_absolute() || !instance_dir.is_dir() {
             return Err(Error::new(
@@ -116,7 +122,10 @@ impl ClaudeMcpConfigFile {
             let args = worker_swarm_mcp_args(data_dir, task);
             json!({"command":command,"args":args,"env":environment_json})
         };
-        let config = json!({"mcpServers": {WORKER_SWARM_MCP_SERVER_NAME: server}});
+        let mut servers = serde_json::Map::with_capacity(allowed.len() + 1);
+        servers.insert(WORKER_SWARM_MCP_SERVER_NAME.to_owned(), server);
+        servers.extend(allowed.clone());
+        let config = json!({"mcpServers": servers});
         let contents = serde_json::to_vec(&config).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,

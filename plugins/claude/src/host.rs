@@ -34,7 +34,7 @@ use eliot_plugin::{
     skill,
     start_classification::{StartPoint, format_start_reason, start_failure},
 };
-use serde_json::{Value, json};
+use serde_json::{Map as JsonMap, Value, json};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -216,6 +216,14 @@ struct StartPlan {
     inherit_cloud_hostname: Option<String>,
     requested_mcp_policy: McpPolicy,
     requested_mcp_allow: Vec<String>,
+    /// Owner MCP entries selected by the frozen `mcp_allow` list, merged
+    /// into the per-run `--mcp-config` file under `--strict-mcp-config`
+    /// with literal strings as `${VAR}` references. Empty unless minimal
+    /// with a non-empty list.
+    allowed_mcp_servers: JsonMap<String, Value>,
+    /// Worker environment values for those references, in file order.
+    /// Empty unless minimal with a non-empty list.
+    allowed_mcp_environment: Vec<(OsString, OsString)>,
     /// Frozen native-subagent switch: `deny` disables the native subagent
     /// tool for the session via `--disallowedTools Task`.
     native_subagents_deny: bool,
@@ -534,7 +542,6 @@ impl ClaudePlugin {
             eliot_core::parse_snapshot_allow_list(profile).map_err(|error| {
                 Error::new(ErrorCode::ProfileError, format!("Claude {}", error.message))
             })?;
-        check_mcp_allow_empty(&requested_mcp_allow)?;
         let native_subagents_deny =
             profile.get("native_subagents").and_then(Value::as_str) != Some("allow");
         let workspace = frozen_start_workspace(params, "Claude")?;
@@ -622,6 +629,41 @@ impl ClaudePlugin {
         } else {
             None
         };
+        // Selective inclusion for minimal: the named owner entries resolve
+        // against the user-level owner Claude MCP sources. Literal entry
+        // strings ride the worker environment as `${VAR}` references in the
+        // per-run config, so `--strict-mcp-config` admits exactly the Swarm
+        // server plus the allowed set; owner-written `${VAR}` strings stay
+        // verbatim. An unknown name fails closed here, like the other
+        // selective-inclusion harnesses.
+        let allowed =
+            if requested_mcp_policy == McpPolicy::Minimal && !requested_mcp_allow.is_empty() {
+                crate::owner_scan::allowed_owner_mcp_servers(
+                    &workspace,
+                    config_dir.as_deref(),
+                    &requested_mcp_allow,
+                    swarm_binary.to_str(),
+                    eliot_core::parse_snapshot_cloud_hostname(profile).as_deref(),
+                )
+                .map_err(|error| {
+                    let message = format!("Claude {}", error.message);
+                    error.with_message(message)
+                })?
+            } else if !requested_mcp_allow.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    "Claude mcp_allow requires mcp = \"minimal\"",
+                ));
+            } else {
+                crate::owner_scan::AllowedMcp::default()
+            };
+        let allowed_mcp_servers = allowed.servers;
+        let allowed_mcp_environment: Vec<(OsString, OsString)> = allowed
+            .environment
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect();
+        secrets.extend(allowed.secrets);
         secrets.push(initialized.credential.clone());
         if let Some(subject) = resume_subject.as_ref()
             && subject.native_scope != crate::history::claude_scope(config_dir.as_deref())
@@ -663,6 +705,8 @@ impl ClaudePlugin {
             inherit_cloud_hostname,
             requested_mcp_policy,
             requested_mcp_allow,
+            allowed_mcp_servers,
+            allowed_mcp_environment,
             native_subagents_deny,
             resume_ref,
         })
@@ -2000,6 +2044,7 @@ async fn launch_session(
         &plan.mcp_environment,
         plan.agent_mcp_url.as_deref(),
         task.is_some(),
+        &plan.allowed_mcp_servers,
     )
     .map_err(|error| PhaseFailure {
         phase: StartPhase::McpConfig,
@@ -2113,6 +2158,13 @@ async fn launch_session(
     argv.push(skill_root.clone().into_os_string());
     let mut environment = plan.environment.clone();
     environment.push((crate::native::MCP_TOKEN_ENV.into(), token.to_owned()));
+    // Hoisted allow-list literals for the per-run `${VAR}` references. A
+    // generated name wins over any same-named inherited entry so the
+    // reference always resolves to the value the file was written with.
+    for (name, value) in &plan.allowed_mcp_environment {
+        environment.retain(|(existing, _)| existing != name);
+        environment.push((name.clone(), value.clone()));
+    }
     let launch = NativeLaunch {
         program: plan.program.clone(),
         args: argv,
@@ -2335,30 +2387,15 @@ fn setter_error(error: Error, subtype: &str) -> Error {
     }
 }
 
-/// Claude has no selective-inclusion mechanism: minimal is the Eliot-only
-/// per-run config plus `--strict-mcp-config`, so a non-empty allow list
-/// would be silently dropped. Reject it as unsupported at config load, so a
-/// stale snapshot fails closed instead of losing explicitly allowed
-/// integrations.
-fn check_mcp_allow_empty(allow: &[String]) -> Result<()> {
-    if allow.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "Claude mcp_allow has no selective-inclusion mapping",
-        ))
-    }
-}
-
 /// MCP argv pair for the frozen policy. Minimal adds `--strict-mcp-config`
-/// ahead of the per-run config so only it applies (installed CLI 2.1.325:
-/// the flag ignores all other MCP configurations); inherit passes only the
-/// additive per-run config and keeps the normal precedence, with owner
-/// Swarm entries refused pre-spawn by the `owner_scan` gate (no per-server
-/// disable or deny switch exists on 2.1.325: `--strict-mcp-config` is
-/// all-or-nothing, `--setting-sources` selects whole sources, and `mcp`
-/// offers no deny list).
+/// ahead of the per-run config so only it applies (installed CLI 2.1.335:
+/// the flag ignores all other MCP configurations, and the per-run file
+/// carries the Swarm server plus the resolved `mcp_allow` entries);
+/// inherit passes only the additive per-run config and keeps the normal
+/// precedence, with owner Swarm entries refused pre-spawn by the
+/// `owner_scan` gate (no per-server disable or deny switch exists on
+/// 2.1.335: `--strict-mcp-config` is all-or-nothing, `--setting-sources`
+/// selects whole sources, and `mcp` offers no deny list).
 fn mcp_argv(policy: McpPolicy, config_path: &std::ffi::OsStr) -> Vec<OsString> {
     let mut argv = Vec::with_capacity(3);
     if policy == McpPolicy::Minimal {

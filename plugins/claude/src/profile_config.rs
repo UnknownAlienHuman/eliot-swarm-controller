@@ -18,7 +18,7 @@ pub(super) const MAPPING: NativeProfileMapping = NativeProfileMapping {
     fields,
     route: None,
     mcp_minimal: true,
-    mcp_allow: false,
+    mcp_allow: true,
     control_before_mcp: true,
 };
 
