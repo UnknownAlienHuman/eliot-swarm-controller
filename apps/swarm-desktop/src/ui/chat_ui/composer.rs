@@ -31,15 +31,15 @@ impl DesktopApp {
                 return Some(Message::Chat(ChatMsg::Refused(reason)));
             }
         };
-        let action = match (&detail.active_turn, resumable(detail)) {
-            (_, true) => DraftAction::Resume {
+        let action = if detail.resumable() {
+            DraftAction::Resume {
                 agent,
-                generation: detail.generation,
-            },
-            (Some(turn), false) if !detail.observe_only => {
-                DraftAction::Steer(BoundAction::turn_control(&agent, detail.generation, turn))
+                generation: detail.agent().generation,
             }
-            _ => DraftAction::Send { agent },
+        } else if let Some(bound) = detail.turn_control() {
+            DraftAction::Steer(bound)
+        } else {
+            DraftAction::Send { agent }
         };
         Some(Message::Chat(ChatMsg::DraftRequested(action)))
     }
@@ -62,12 +62,12 @@ impl DesktopApp {
         // the card keeps the shape its sidebar row implies.
         let detail = self.bound_detail().ok();
         let home = agent.is_none();
-        let running =
-            detail.is_some_and(|detail| detail.active_turn.is_some() && !detail.observe_only);
+        let turn = detail.and_then(UiDetail::turn_control);
+        let running = turn.is_some();
         let reading = self.reading_row();
         let placeholder = match detail.filter(|_| !home) {
             None if home => "Ask Eliot Swarm to do anything",
-            Some(detail) if resumable(detail) => "Type a message to resume and continue…",
+            Some(detail) if detail.resumable() => "Type a message to resume and continue…",
             None if reading == Some(RowMode::Resume) => "Type a message to resume and continue…",
             _ if running || reading == Some(RowMode::Running) => "Type to steer the running turn",
             _ => "Send a follow-up",
@@ -99,22 +99,16 @@ impl DesktopApp {
         let primary =
             match (agent.clone(), detail) {
                 (Some(agent), _) if retry => Primary::Retry(agent),
-                (Some(agent), Some(detail)) if resumable(detail) => {
-                    Primary::Resume(agent, detail.generation)
+                (Some(agent), Some(detail)) if detail.resumable() => {
+                    Primary::Resume(agent, detail.agent().generation)
                 }
                 (Some(_), None) if reading == Some(RowMode::Resume) => Primary::ReadingResume,
                 (Some(_), None) if reading == Some(RowMode::Running) => Primary::ReadingRunning,
                 (Some(agent), detail) => Primary::Turn {
-                    running: detail
-                        .filter(|detail| !detail.observe_only)
-                        .and_then(|detail| {
-                            detail.active_turn.as_deref().map(|turn| {
-                                BoundAction::turn_control(&agent, detail.generation, turn)
-                            })
-                        }),
+                    running: turn,
                     held: detail.is_some_and(|detail| {
-                        detail.active_turn.is_none()
-                            && detail.provider_hold.as_ref().is_some_and(|hold| {
+                        detail.agent().active_turn.is_none()
+                            && detail.reply.provider_hold.as_ref().is_some_and(|hold| {
                                 hold.state == eliot_core::ProviderHoldState::Held
                             })
                     }),
@@ -143,7 +137,6 @@ impl DesktopApp {
             primed: self.fields_primed,
             placeholder,
             field: self.chat.composer_ref.clone(),
-            retry,
             attached: self.attached_to(&self.composer_target()).to_vec(),
             chips,
             // Home's bar is the design's (+, the chips, Start task): the
@@ -167,8 +160,8 @@ impl DesktopApp {
             },
             // Add as a note: a live Agent the daemon can take a note for.
             note: detail
-                .filter(|detail| !home && !detail.observe_only && !resumable(detail))
-                .map(|detail| detail.generation),
+                .filter(|detail| !home && !detail.agent().observe_only && !detail.resumable())
+                .map(|detail| detail.agent().generation),
             primary,
             enabled: !self.submitting() && !(home && self.launch_folder_missing()),
             pending,
@@ -255,7 +248,7 @@ impl DesktopApp {
     /// or at once from its Retry).
     pub(in crate::ui) fn agent_catalog(&self) -> Option<&Result<HarnessModelsResponse, String>> {
         let agent = self.selected_agent_id()?;
-        let generation = self.bound_detail().ok()?.generation;
+        let generation = self.bound_detail().ok()?.agent().generation;
         self.configure
             .catalog
             .as_ref()
@@ -304,7 +297,7 @@ impl DesktopApp {
     /// plain line.
     pub(in crate::ui) fn effort_popover(&self, context: &mut ViewContext<Self>) -> Option<View> {
         let detail = self.bound_detail().ok()?;
-        let harness = crate::picker::harness_label(&detail.harness);
+        let harness = crate::picker::harness_label(&detail.agent().harness);
         let read = self.agent_catalog();
         let (model_locked, effort_locked) = match read {
             Some(Ok(reply)) => (
@@ -320,13 +313,15 @@ impl DesktopApp {
                 .automation_name(shown.map_or_else(|| "default effort".to_owned(), effort_name)),
             controls::secondary(detail.settings.next_model_words()),
         ));
-        let preview = self.agent_launch_catalog(&detail.harness);
+        let preview = self.agent_launch_catalog(&detail.agent().harness);
         let efforts = match preview {
-            Some(Ok(catalog)) => {
-                configure::launch_model(catalog, &detail.harness, detail.settings.next_model())
-                    .and_then(|model| model.efforts.clone())
-                    .unwrap_or_default()
-            }
+            Some(Ok(catalog)) => configure::launch_model(
+                catalog,
+                &detail.agent().harness,
+                detail.settings.next_model(),
+            )
+            .and_then(|model| model.efforts.clone())
+            .unwrap_or_default(),
             _ => self.agent_efforts(),
         };
         let ready = matches!(read, Some(Ok(_)));
@@ -392,31 +387,33 @@ impl DesktopApp {
             None => "Checking what this task can change…".to_owned(),
             Some(Err(_)) => String::new(),
         };
-        let change_model: Option<View> =
-            if (ready && !model_locked) || preview.is_some() || detail.harness == "opencode" {
-                Some(
-                    StackPanel::new()
-                        .spacing(tokens::spacing::XS)
-                        .children((
-                            controls::divider(),
-                            controls::row(false)
-                                .is_enabled(!self.submitting())
-                                .automation_name("Change model")
-                                .on_click(
-                                    context.message(Message::Launch(LaunchMsg::Toggle(Pop::Model))),
-                                )
-                                .content(controls::row_content(
-                                    Some(controls::glyph::MODEL),
-                                    "Change model…",
-                                    "",
-                                    controls::icon(controls::glyph::CHEVRON_RIGHT),
-                                )),
-                        ))
-                        .into(),
-                )
-            } else {
-                None
-            };
+        let change_model: Option<View> = if (ready && !model_locked)
+            || preview.is_some()
+            || detail.agent().harness == "opencode"
+        {
+            Some(
+                StackPanel::new()
+                    .spacing(tokens::spacing::XS)
+                    .children((
+                        controls::divider(),
+                        controls::row(false)
+                            .is_enabled(!self.submitting())
+                            .automation_name("Change model")
+                            .on_click(
+                                context.message(Message::Launch(LaunchMsg::Toggle(Pop::Model))),
+                            )
+                            .content(controls::row_content(
+                                Some(controls::glyph::MODEL),
+                                "Change model…",
+                                "",
+                                controls::icon(controls::glyph::CHEVRON_RIGHT),
+                            )),
+                    ))
+                    .into(),
+            )
+        } else {
+            None
+        };
         let hints: Option<View> = if effort_locked || !ready || efforts.is_empty() {
             None
         } else {
@@ -514,7 +511,7 @@ impl DesktopApp {
                 .chat
                 .detail
                 .as_ref()
-                .map(|detail| detail.harness.clone());
+                .map(|detail| detail.agent().harness.clone());
         }
         match &self.launch.choice {
             crate::picker::Choice::Model(pick) => Some(pick.harness.clone()),
@@ -634,8 +631,9 @@ impl DesktopApp {
     /// usage indicator's, not this.
     fn context_label(&self, context: &mut ViewContext<Self>) -> Option<View> {
         let detail = self.bound_detail().ok()?;
-        let fill = detail.context.as_ref();
+        let fill = detail.context();
         let age = fill
+            .as_ref()
             .and_then(|fill| fill.observed_at)
             .map_or_else(String::new, |at| {
                 format!(
@@ -720,16 +718,6 @@ impl DesktopApp {
     }
 }
 
-fn resumable(detail: &UiDetail) -> bool {
-    matches!(
-        detail.state,
-        eliot_core::AgentState::Stopped
-            | eliot_core::AgentState::Failed
-            | eliot_core::AgentState::Lost
-    ) && detail.active_turn.is_none()
-        && !detail.observe_only
-}
-
 /// The composer's trailing button, bound by the window from the detail on
 /// screen ([`DesktopApp::composer_view`]); the draft decides between its
 /// forms (Stop or Steer, Resume or Resume with the message).
@@ -772,8 +760,6 @@ pub(in crate::ui) struct ComposerInput {
     primed: bool,
     placeholder: &'static str,
     field: ElementRef<TextBox>,
-    /// An unresolved submission: an edit abandons it, in the window.
-    retry: bool,
     attached: Vec<String>,
     /// The chip lines, Home's (`composer_chips`) or a conversation's: one
     /// at the card's full width, else two ([`controls::chip_lines`]).
@@ -814,7 +800,7 @@ impl Composer {
         if text == previous {
             return true;
         }
-        if input.retry || enter_send_text(previous, text).is_some() {
+        if matches!(input.primary, Primary::Retry(_)) || enter_send_text(previous, text).is_some() {
             return false;
         }
         // Every edit spends an earlier plain Enter, as in the window.

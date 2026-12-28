@@ -180,7 +180,7 @@ impl DesktopApp {
                     .chat
                     .detail
                     .as_ref()
-                    .map(|detail| crate::picker::harness_label(&detail.harness).to_owned())
+                    .map(|detail| crate::picker::harness_label(&detail.agent().harness).to_owned())
                     .unwrap_or_else(|| "the Agent".to_owned());
                 if let Some(convo) = self.chat.convo.as_mut()
                     && convo.agent() == outcome.agent

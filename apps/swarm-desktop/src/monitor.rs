@@ -29,6 +29,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use eliot_core::api::{
     ATTENTION_EVENT_KIND as ATTENTION_KIND, AgentGetResponse, AgentListRequest, AgentListResponse,
@@ -1020,7 +1021,7 @@ impl DetailParts {
 /// One refresh. None means a successful read was reused.
 #[derive(Clone, Debug)]
 pub struct DetailUpdate {
-    pub agent: AgentGetResponse,
+    pub agent: Arc<AgentGetResponse>,
     usage: Option<Result<UsageSummaryResponse, String>>,
     diagnosis: Option<Result<DiagnoseResponse, String>>,
     mail: Option<Result<eliot_core::api::MailInboxResponse, String>>,
@@ -1076,7 +1077,7 @@ impl DetailUpdate {
                 ),
             )
             .await,
-            agent,
+            agent: Arc::new(agent),
         }
     }
 
@@ -1096,7 +1097,7 @@ impl DetailUpdate {
 /// Selected-Agent details for display, including last successful values.
 #[derive(Clone, Debug)]
 pub struct DetailRead {
-    pub agent: AgentGetResponse,
+    pub agent: Arc<AgentGetResponse>,
     pub usage: Result<UsageSummaryResponse, String>,
     pub diagnosis: Result<DiagnoseResponse, String>,
     /// The Agent's unread mail (`mail.inbox`; reading marks nothing).
@@ -1471,9 +1472,7 @@ pub struct Monitor {
     /// once, since the end of a generation does not change.
     pub losses: HashMap<(String, i64), DiagnoseResponse>,
     /// The attention read's cursor (`None` until the first read).
-    attention_cursor: Option<i64>,
-    attention_request: u64,
-    attention_reading: bool,
+    pub attention_cursor: Option<i64>,
     attention_error: Option<String>,
     /// A live row left the live states: read the stopped rows next, so a
     /// just-stopped Agent does not vanish until the periodic read.
@@ -1537,54 +1536,13 @@ impl Monitor {
         self.incidents.get(&(agent.to_owned(), generation))
     }
 
-    /// One attention read for all surfaces, independent of any selected Agent.
-    pub fn begin_attention_read(&mut self) -> Option<(u64, Option<i64>)> {
-        if self.attention_reading {
-            return None;
+    pub fn attention_failed(&mut self, error: &eliot_core::Error) {
+        if error.code == eliot_core::ErrorCode::HistoryGap {
+            // A pruned recovery may have closed any cached incident.
+            self.incidents.clear();
+            self.attention_cursor = None;
         }
-        self.attention_request += 1;
-        self.attention_reading = true;
-        Some((self.attention_request, self.attention_cursor))
-    }
-
-    pub fn stop_attention_read(&mut self) {
-        self.attention_reading = false;
-    }
-
-    /// A different data directory has different rows, Agent IDs and event sequences.
-    pub fn reset_store(&mut self) {
-        *self = Self {
-            attention_request: self.attention_request,
-            ..Self::default()
-        };
-    }
-
-    /// A cancelled/superseded read cannot advance the cursor or clear a newer read.
-    pub fn finish_attention_read(
-        &mut self,
-        request: u64,
-        read: Option<eliot_core::Result<AttentionRead>>,
-    ) -> bool {
-        if !self.attention_reading || request != self.attention_request {
-            return false;
-        }
-        self.stop_attention_read();
-        match read {
-            Some(Ok(read)) => {
-                self.take_attention(read);
-                self.attention_error = None;
-            }
-            Some(Err(error)) => {
-                if error.code == eliot_core::ErrorCode::HistoryGap {
-                    // A pruned recovery may have closed any cached incident.
-                    self.incidents.clear();
-                    self.attention_cursor = None;
-                }
-                self.attention_error = Some(format!("attention reports: {error}"));
-            }
-            None => {}
-        }
-        true
+        self.attention_error = Some(format!("attention reports: {error}"));
     }
 
     pub fn read_errors(&self) -> impl Iterator<Item = &str> {
@@ -1696,7 +1654,8 @@ impl Monitor {
         });
     }
 
-    fn take_attention(&mut self, read: AttentionRead) {
+    pub fn take_attention(&mut self, read: AttentionRead) {
+        self.attention_error = None;
         let generations = if read.reports.is_empty() {
             HashMap::new()
         } else {
@@ -2407,7 +2366,7 @@ mod monitor_detail_refresh_tests {
             }
         })).unwrap();
         DetailUpdate {
-            agent: read,
+            agent: Arc::new(read),
             usage: Some(Ok(usage)),
             diagnosis: Some(Ok(serde_json::from_value(json!({
                 "target": "fixture-agent", "summary": "healthy", "steps": []
@@ -2500,7 +2459,7 @@ mod monitor_detail_refresh_tests {
 
         let due = DetailParts::due(8, monitor.cached_detail_generation(selected, false));
         let retry = DetailUpdate {
-            agent: agent_read(8),
+            agent: Arc::new(agent_read(8)),
             usage: read_detail_part(due.usage, async { panic!("usage already succeeded") }).await,
             diagnosis: read_detail_part(due.diagnosis, async {
                 panic!("diagnosis already succeeded")

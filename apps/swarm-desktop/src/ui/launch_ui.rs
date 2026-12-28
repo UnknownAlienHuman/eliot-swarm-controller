@@ -421,7 +421,7 @@ impl DesktopApp {
             // Preview this harness's launch catalogue until the Agent's
             // exact route is known. Only the route's choices can apply.
             let route = self.agent_catalog();
-            let preview = self.agent_launch_catalog(&detail.harness);
+            let preview = self.agent_launch_catalog(&detail.agent().harness);
             let catalog = route.map(|read| {
                 read.as_ref()
                     .map(|reply| {
@@ -435,7 +435,7 @@ impl DesktopApp {
                     .map_err(Clone::clone)
             });
             let current = Choice::Model(Pick {
-                harness: detail.harness.clone(),
+                harness: detail.agent().harness.clone(),
                 model: detail.settings.next_model().map(str::to_owned),
                 effort: detail.settings.next_effort().map(str::to_owned),
             });
@@ -447,7 +447,7 @@ impl DesktopApp {
                 catalog: catalog.as_ref().or(preview),
                 query: &self.launch.query,
                 prefs: &self.prefs,
-                only_harness: Some(&detail.harness),
+                only_harness: Some(&detail.agent().harness),
                 presets: &[],
                 current: &current,
                 auto_detail: "",
@@ -458,6 +458,7 @@ impl DesktopApp {
             // The Agent's account or profile under a hold: every row says
             // so (its next turn waits for the provider).
             let held = detail
+                .reply
                 .provider_hold
                 .as_ref()
                 .is_some_and(|hold| hold.state == eliot_core::ProviderHoldState::Held);
@@ -668,7 +669,7 @@ impl DesktopApp {
                 // re-reads the unified catalogue.
                 if self
                     .popover_agent()
-                    .is_some_and(|detail| detail.harness == "opencode")
+                    .is_some_and(|detail| detail.agent().harness == "opencode")
                 {
                     self.open_popover(Pop::Model, context);
                 } else if self.popover_agent().is_some() {
@@ -1032,8 +1033,8 @@ impl DesktopApp {
             (true, Pop::Model)
                 if self.agent_model_allowed()
                     || self.popover_agent().is_some_and(|detail| {
-                        detail.harness == "opencode"
-                            || self.agent_launch_catalog(&detail.harness).is_some()
+                        detail.agent().harness == "opencode"
+                            || self.agent_launch_catalog(&detail.agent().harness).is_some()
                     }) =>
             {
                 pop
@@ -1062,7 +1063,7 @@ impl DesktopApp {
                 if agent {
                     if self
                         .popover_agent()
-                        .is_some_and(|detail| detail.harness == "opencode")
+                        .is_some_and(|detail| detail.agent().harness == "opencode")
                     {
                         self.configure.catalog = None;
                     }

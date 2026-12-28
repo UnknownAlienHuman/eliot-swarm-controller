@@ -130,9 +130,12 @@ impl DesktopApp {
                 }
                 self.configure.loading = None;
                 let loaded = (catalog.agent.clone(), catalog.generation);
-                let current = self
-                    .selected_agent_id()
-                    .zip(self.chat.detail.as_ref().map(|detail| detail.generation));
+                let current = self.selected_agent_id().zip(
+                    self.chat
+                        .detail
+                        .as_ref()
+                        .map(|detail| detail.agent().generation),
+                );
                 if current == Some(loaded) {
                     if catalog.reply.is_ok() {
                         self.configure.catalog = Some(catalog);
@@ -146,7 +149,7 @@ impl DesktopApp {
                             if self.agent_model_allowed()
                                 || self
                                     .popover_agent()
-                                    .is_some_and(|detail| detail.harness == "opencode")
+                                    .is_some_and(|detail| detail.agent().harness == "opencode")
                             {
                                 self.keep_highlight();
                             } else {
@@ -181,10 +184,10 @@ impl DesktopApp {
                 ) else {
                     return;
                 };
-                if detail.agent != agent {
+                if detail.agent().id != agent {
                     return;
                 }
-                let generation = detail.generation;
+                let generation = detail.agent().generation;
                 // An unresolved change owns this generation even if the
                 // refreshed settings would now give a different or empty delta.
                 let key = format!("configure:{agent}:{generation}");
@@ -245,8 +248,8 @@ impl DesktopApp {
                     self.chat
                         .detail
                         .as_ref()
-                        .filter(|detail| detail.agent == target.agent)
-                        .map(|detail| detail.generation),
+                        .filter(|detail| detail.agent().id == target.agent)
+                        .map(|detail| detail.agent().generation),
                     self.chat.epoch,
                 );
                 let settled = result.settled(&mut self.ledger, &key, action, current);
@@ -333,7 +336,7 @@ impl DesktopApp {
         ) else {
             return;
         };
-        let generation = detail.generation;
+        let generation = detail.agent().generation;
         let success = self
             .configure
             .catalog
@@ -371,7 +374,7 @@ impl DesktopApp {
         self.catalog_seq += 1;
         let request = self.catalog_seq;
         self.configure.loading = Some((request, agent.clone(), generation));
-        let harness = detail.harness.clone();
+        let harness = detail.agent().harness.clone();
         let _task = context.spawn_background(move |_| {
             let reply = client::load(
                 &data_dir,

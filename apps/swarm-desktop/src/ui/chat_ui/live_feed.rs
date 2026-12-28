@@ -160,16 +160,17 @@ impl DesktopApp {
             return;
         }
         let detail = detail_from(&projection.detail.agent);
+        let agent = detail.agent();
         let target = ConversationTarget {
-            agent: detail.agent.clone(),
-            generation: detail.generation,
+            agent: agent.id.clone(),
+            generation: agent.generation,
             epoch: self.chat.epoch,
         };
         if self
             .chat
             .detail
             .as_ref()
-            .is_some_and(|old| old.generation != detail.generation)
+            .is_some_and(|old| old.agent().generation != agent.generation)
         {
             self.chat.answers.clear();
             self.chat.decide_reason.clear();
@@ -183,11 +184,11 @@ impl DesktopApp {
         });
         if let Some(summary) = projection.detail.diagnosis().filter(|_| {
             matches!(
-                detail.state,
+                agent.state,
                 eliot_core::AgentState::Failed | eliot_core::AgentState::Lost
             )
         }) {
-            let words = if detail.state == eliot_core::AgentState::Failed {
+            let words = if agent.state == eliot_core::AgentState::Failed {
                 summary
                     .summary
                     .lines()
@@ -197,9 +198,9 @@ impl DesktopApp {
             } else {
                 monitor::restart_loss(summary).then(|| "Stopped by a Swarm restart".to_owned())
             };
-            self.chat.loss = Some((detail.agent.clone(), detail.generation, words));
+            self.chat.loss = Some((agent.id.clone(), agent.generation, words));
         }
-        if self.chat_details_shown() && self.monitor.selected.as_ref() == Some(&detail.agent) {
+        if self.chat_details_shown() && self.monitor.selected.as_ref() == Some(&agent.id) {
             self.monitor.detail_due = false;
             self.monitor
                 .data
@@ -271,14 +272,14 @@ impl DesktopApp {
         let agent = self.selected_agent_id()?;
         let (read, generation, words) = self.chat.loss.as_ref()?;
         let words = words.as_deref()?;
-        if *read != agent || *generation != detail.generation {
+        if *read != agent || *generation != detail.agent().generation {
             return None;
         }
         let place = Border::new()
             .grid_row(4)
             .column(tokens::layout::READING_WIDTH, tokens::spacing::SM, 0.0)
             .automation_name(words);
-        match detail.state {
+        match detail.agent().state {
             eliot_core::AgentState::Lost => Some(
                 place
                     .content(controls::row_grid(
@@ -456,13 +457,13 @@ impl DesktopApp {
     /// the transcript does not hold the turn's end yet.
     fn visible_turn(&self) -> Option<(&str, i64, &str)> {
         let convo = self.chat.convo.as_ref()?;
-        let detail = self.chat.detail.as_ref()?;
+        let detail = self.chat.detail.as_ref()?.agent();
         let turn_id = detail.active_turn.as_deref()?;
         (self.main == Main::Conversation
             && self.nav.selection.agent.as_deref() == Some(convo.agent())
-            && detail.agent == convo.agent()
+            && detail.id == convo.agent()
             && !convo.turn_ended(detail.generation, turn_id))
-        .then_some((detail.agent.as_str(), detail.generation, turn_id))
+        .then_some((detail.id.as_str(), detail.generation, turn_id))
     }
 
     /// Keep exactly one watch, for the visible running turn (run after

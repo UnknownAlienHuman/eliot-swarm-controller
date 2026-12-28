@@ -967,12 +967,7 @@ impl DesktopApp {
                         return;
                     }
                 };
-                let bound = detail
-                    .active_turn
-                    .as_deref()
-                    .filter(|_| !detail.observe_only)
-                    .map(|turn| BoundAction::turn_control(&detail.agent, detail.generation, turn));
-                match bound {
+                match detail.turn_control() {
                     Some(bound) => self.chat_update(ChatMsg::InterruptRequested(bound), context),
                     None => self.alert("No turn is running now; nothing was stopped."),
                 }
@@ -1004,7 +999,7 @@ impl DesktopApp {
                     self.chat
                         .detail
                         .as_ref()
-                        .and_then(|detail| detail.provider_hold.as_ref()),
+                        .and_then(|detail| detail.reply.provider_hold.as_ref()),
                 ) {
                     self.chat.hold_waited = Some((agent, hold.held_since));
                 }
@@ -1015,7 +1010,7 @@ impl DesktopApp {
                 else {
                     return;
                 };
-                let harness = detail.harness.clone();
+                let harness = detail.agent().harness.clone();
                 let epoch = self.chat.epoch;
                 self.chat.sign_in_status =
                     Some((epoch, format!("Requesting a {harness} sign-in…")));
@@ -1037,7 +1032,7 @@ impl DesktopApp {
                 if epoch != self.chat.epoch
                     || !self
                         .bound_detail()
-                        .is_ok_and(|detail| detail.harness == harness)
+                        .is_ok_and(|detail| detail.agent().harness == harness)
                 {
                     return;
                 }
@@ -1206,8 +1201,8 @@ impl DesktopApp {
                 match self.bound_detail() {
                     Ok(detail) => {
                         let binding = MenuBinding {
-                            agent: detail.agent.clone(),
-                            generation: detail.generation,
+                            agent: detail.agent().id.clone(),
+                            generation: detail.agent().generation,
                         };
                         self.agent_menu(action, binding, context);
                     }
@@ -1263,7 +1258,7 @@ impl DesktopApp {
         // The Agent and generation together, from one readback of the open
         // Agent.
         let (agent, generation) = match self.bound_detail() {
-            Ok(detail) => (detail.agent.clone(), detail.generation),
+            Ok(detail) => (detail.agent().id.clone(), detail.agent().generation),
             Err(reason) => {
                 self.alert(reason);
                 return;
@@ -1331,10 +1326,10 @@ impl DesktopApp {
             .detail
             .as_ref()
             .ok_or_else(|| "The task's details are still being read; try again.".to_owned())?;
-        if detail.agent != agent {
+        if detail.agent().id != agent {
             return Err(format!(
                 "The details shown are of {}, not of the open task {agent}; nothing was sent. Try again once they are read.",
-                detail.agent
+                detail.agent().id
             ));
         }
         Ok(detail)
@@ -1452,12 +1447,12 @@ impl DesktopApp {
     fn show_control_failure(&mut self) {
         let Some(failure) = self.chat.detail.as_ref().and_then(|detail| {
             let ended = matches!(
-                detail.state,
+                detail.agent().state,
                 eliot_core::AgentState::Stopped
                     | eliot_core::AgentState::Failed
                     | eliot_core::AgentState::Lost
             );
-            detail.control_failure.clone().filter(|_| !ended)
+            detail.reply.last_control_failure.clone().filter(|_| !ended)
         }) else {
             return;
         };

@@ -89,7 +89,7 @@ impl DesktopApp {
             .chat
             .detail
             .as_ref()
-            .and_then(|detail| detail.workspace.clone())
+            .and_then(|detail| detail.agent().workspace.clone())
             .unwrap_or_default();
         let path_scope = format!("chat:{}:", self.chat.epoch);
         let path_failure = self
@@ -113,7 +113,7 @@ impl DesktopApp {
                 .chat
                 .detail
                 .as_ref()
-                .filter(|detail| eliot_core::api::is_supported_harness(&detail.harness))
+                .filter(|detail| eliot_core::api::is_supported_harness(&detail.agent().harness))
                 .map(|_| context.callback(|()| Message::Launch(LaunchMsg::OpenModel))),
             toggle_tools: context.callback(|(key, expanded): (String, bool)| {
                 Message::Chat(ChatMsg::ToolsToggled(key, expanded))

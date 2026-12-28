@@ -468,11 +468,7 @@ fn copy_glyph() -> View {
 /// Code or output on the code ground: monospace, selectable, its long
 /// lines scrolled sideways rather than cut.
 fn code_ground(text: &str) -> Border {
-    Border::new()
-        .background(ThemeBrush::CardBackground)
-        .border_brush(ThemeBrush::CardStroke)
-        .border_thickness(Thickness::uniform(tokens::layout::HAIRLINE))
-        .corner_radius(tokens::radius::CONTAINER)
+    crate::controls::card_frame()
         .padding(Thickness::xy(tokens::spacing::INSET, tokens::spacing::SM))
         .content(
             ScrollViewer::new()

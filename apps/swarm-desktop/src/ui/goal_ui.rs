@@ -147,9 +147,8 @@ pub(super) struct GoalState {
 
 /// The check command's help: its tooltip and UI Automation help text.
 const CHECK_HELP: &str = "The approved check runs without a shell in the Task worktree";
-/// The goal's state in a few words, for the dialog's context line.
-fn status_words(goal: &GoalView) -> String {
-    let (state, reason) = match goal.status {
+pub(super) fn status(goal: &GoalView) -> (&'static str, Option<String>) {
+    match goal.status {
         GoalStatus::Active => ("Active", None),
         // The caller's own words ("Paused by the owner from the desktop.").
         GoalStatus::Paused => ("Paused", goal.paused_reason.clone()),
@@ -159,7 +158,12 @@ fn status_words(goal: &GoalView) -> String {
         ),
         GoalStatus::Completed => ("Met", None),
         GoalStatus::Cleared => ("Cleared", None),
-    };
+    }
+}
+
+/// The goal's state in a few words, for the dialog's context line.
+fn status_words(goal: &GoalView) -> String {
+    let (state, reason) = status(goal);
     let rounds = match goal.definition.max_rounds {
         Some(max) => format!("round {} of {max}", goal.counters.rounds),
         None => format!("round {}", goal.counters.rounds),
@@ -279,8 +283,8 @@ impl DesktopApp {
                 text: self
                     .bound_detail()
                     .ok()
-                    .filter(|detail| detail.agent == open.agent)
-                    .and_then(|detail| detail.default_goal_objective.clone())
+                    .filter(|detail| detail.agent().id == open.agent)
+                    .and_then(|detail| detail.reply.default_goal_objective.clone())
                     .unwrap_or_default(),
                 ..Draft::empty()
             };

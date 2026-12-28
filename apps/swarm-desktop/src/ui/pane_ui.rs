@@ -785,8 +785,8 @@ impl DesktopApp {
             .chat
             .detail
             .as_ref()
-            .filter(|detail| detail.agent == id)
-            .map(|detail| detail.generation)
+            .filter(|detail| detail.agent().id == id)
+            .map(|detail| detail.agent().generation)
             .or_else(|| self.find_agent(&id).map(|agent| agent.generation))
             .or_else(|| {
                 self.monitor
@@ -842,8 +842,8 @@ impl DesktopApp {
             self.chat
                 .detail
                 .as_ref()
-                .filter(|detail| detail.agent == open && !detail.root.is_empty())
-                .map_or(open, |detail| detail.root.clone()),
+                .filter(|detail| detail.agent().id == open && !detail.agent().root.is_empty())
+                .map_or(open, |detail| detail.agent().root.clone()),
         )
     }
 
@@ -853,8 +853,8 @@ impl DesktopApp {
         self.chat
             .detail
             .as_ref()
-            .filter(|detail| detail.agent == open)
-            .and_then(|detail| detail.workspace.clone())
+            .filter(|detail| detail.agent().id == open)
+            .and_then(|detail| detail.agent().workspace.clone())
             .or_else(|| self.find_agent(&open).and_then(|row| row.workspace.clone()))
             .filter(|workspace| !workspace.is_empty())
     }
@@ -1089,26 +1089,28 @@ impl DesktopApp {
             .chat
             .detail
             .as_ref()
-            .filter(|detail| detail.agent == open)
+            .filter(|detail| detail.agent().id == open)
             .ok_or("The task is still being read.")?;
         if !self
             .nav
             .projects
             .iter()
-            .any(|project| project.id == detail.project)
+            .any(|project| project.id == detail.agent().project)
         {
             return Err("Merge and check needs a registered project.".to_owned());
         }
         let branch = detail
+            .agent()
             .branch
             .clone()
             .ok_or("Merge and check needs the task's own branch.")?;
         let base = detail
+            .agent()
             .base_ref
             .clone()
             .ok_or("Merge and check needs the branch the task started from.")?;
         Ok(eliot_core::api::GitIntegrateDefinitionArgs {
-            repository: detail.project.clone(),
+            repository: detail.agent().project.clone(),
             base_branch: base,
             branches: vec![branch],
             fast_forward_to: None,
@@ -1501,8 +1503,8 @@ impl DesktopApp {
             .chat
             .detail
             .as_ref()
-            .filter(|detail| Some(&detail.agent) == open.as_ref())
-            .and_then(|detail| detail.base_ref.clone());
+            .filter(|detail| Some(&detail.agent().id) == open.as_ref())
+            .and_then(|detail| detail.agent().base_ref.clone());
         // Line totals: the patch's own when every file's are known, else
         // the daemon's Branch totals; never a guessed zero.
         let lines = shown

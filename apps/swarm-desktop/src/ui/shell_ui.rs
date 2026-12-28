@@ -12,6 +12,7 @@ use super::sidebar_ui::{
 };
 use super::*;
 use crate::controls::StatusTone;
+use crate::monitor::LIST_PERIOD_MS;
 use crate::nav::{Branch, Checkout, Fleet, Row, Shown};
 use crate::settings::{Startup, ThemeChoice};
 use crate::shortcuts::{Input, Shortcut};
@@ -320,8 +321,6 @@ const FOCUS_RETRY_MS: u64 = 100;
 const ARROW_CHOICE_MS: u64 = 500;
 /// How long the foreground watch sleeps while no focus is held.
 const FOREGROUND_IDLE_MS: u64 = 1000;
-/// The sidebar's states and Recents follow the daemon at this cadence.
-const LIST_REFRESH_MS: u64 = 10_000;
 /// One attention fetch carries at most this many live and attention rows.
 const ATTENTION_PAGE: usize = 1000;
 /// The attention fetch states: the running ones plus every state that needs
@@ -515,7 +514,7 @@ impl DesktopApp {
                     self.load_catalog(context);
                     self.load_projects(context);
                     if first_connection {
-                        self.watch_list(LIST_REFRESH_MS, context);
+                        self.watch_list(LIST_PERIOD_MS, context);
                     } else {
                         // Reconnected: the open conversation and the panel
                         // (the Monitor or the details, one refresh chain)
@@ -779,7 +778,7 @@ impl DesktopApp {
                 for reply in replies {
                     self.shell_update(reply, context);
                 }
-                let delay = self.nav.pace.next(!failed, LIST_REFRESH_MS);
+                let delay = self.nav.pace.next(!failed, LIST_PERIOD_MS);
                 if !failed {
                     self.link_answered();
                 }
@@ -788,64 +787,61 @@ impl DesktopApp {
             ShellMsg::Inbox(msg) => self.inbox_update(msg, context),
             ShellMsg::Task(msg) => self.task_update(msg, context),
             ShellMsg::AttentionReports(request, read) => {
-                let read = if self.daemon_down() { None } else { read };
-                let (read, status) = match read {
-                    Some(Ok((reports, changes))) => (Some(Ok(reports)), Some(Ok(changes))),
-                    Some(Err(error)) => {
-                        let class = live::classify(&error.code);
-                        (Some(Err(error)), Some(Err(class)))
-                    }
-                    None => (None, None),
-                };
-                if self.monitor.data.finish_attention_read(request, read) {
-                    self.monitor.attention_task = None;
-                    match status {
-                        Some(Ok(changes)) => {
-                            self.reconcile_incidents();
-                            if self.monitor.replaying && !changes.replaying {
-                                self.monitor.last_snapshot = None;
-                            }
-                            self.monitor.replaying = changes.replaying;
-                            if !changes.rows.is_empty()
-                                && nav::apply_changes(
-                                    &mut self.nav.agents,
-                                    &mut self.nav.branches,
-                                    &changes.rows,
-                                ) > 0
-                            {
-                                self.refresh_search();
-                            }
-                            // Lease writes and time-based waits can change without an event.
-                            let snapshot = self.monitor.last_snapshot.is_none_or(|last| {
-                                last.elapsed().as_millis() >= u128::from(LIST_REFRESH_MS)
-                            });
-                            if snapshot {
-                                self.monitor.last_snapshot = Some(std::time::Instant::now());
-                            }
-                            if snapshot || changes.projects {
-                                self.load_organization(context);
-                            }
-                            if snapshot || changes.inbox {
-                                self.refresh_owner_views(snapshot || changes.tasks, context);
-                            }
-                            self.link_answered();
-                            self.load_attention_reports(context);
-                        }
-                        Some(Err(class)) => {
+                if request != self.monitor.attention_request
+                    || self.monitor.attention_task.take().is_none()
+                    || self.daemon_down()
+                {
+                    return;
+                }
+                match read {
+                    Some(Ok((reports, changes))) => {
+                        self.monitor.data.take_attention(reports);
+                        self.reconcile_incidents();
+                        if self.monitor.replaying && !changes.replaying {
                             self.monitor.last_snapshot = None;
-                            if class == live::ErrorClass::HistoryGap {
-                                // The missing range may include placement changes.
-                                self.load_agents(context, None);
-                                self.load_projects(context);
-                                self.invalidate_organization(context);
-                                self.refresh_owner_views(true, context);
-                                self.load_attention_reports(context);
-                            } else if class == live::ErrorClass::Transient {
-                                self.link_suspect(context);
-                            }
                         }
-                        _ => {}
+                        self.monitor.replaying = changes.replaying;
+                        if !changes.rows.is_empty()
+                            && nav::apply_changes(
+                                &mut self.nav.agents,
+                                &mut self.nav.branches,
+                                &changes.rows,
+                            ) > 0
+                        {
+                            self.refresh_search();
+                        }
+                        // Lease writes and time-based waits can change without an event.
+                        let snapshot = self.monitor.last_snapshot.is_none_or(|last| {
+                            last.elapsed().as_millis() >= u128::from(LIST_PERIOD_MS)
+                        });
+                        if snapshot {
+                            self.monitor.last_snapshot = Some(std::time::Instant::now());
+                        }
+                        if snapshot || changes.projects {
+                            self.load_organization(context);
+                        }
+                        if snapshot || changes.inbox {
+                            self.refresh_owner_views(snapshot || changes.tasks, context);
+                        }
+                        self.link_answered();
+                        self.load_attention_reports(context);
                     }
+                    Some(Err(error)) => {
+                        self.monitor.data.attention_failed(&error);
+                        let class = live::classify(&error.code);
+                        self.monitor.last_snapshot = None;
+                        if class == live::ErrorClass::HistoryGap {
+                            // The missing range may include placement changes.
+                            self.load_agents(context, None);
+                            self.load_projects(context);
+                            self.invalidate_organization(context);
+                            self.refresh_owner_views(true, context);
+                            self.load_attention_reports(context);
+                        } else if class == live::ErrorClass::Transient {
+                            self.link_suspect(context);
+                        }
+                    }
+                    None => {}
                 }
             }
             ShellMsg::SearchLoaded(epoch, query, append, page) => {
@@ -1325,7 +1321,7 @@ impl DesktopApp {
                 // round waiting longer (one ask per 15 s at most).
                 if self.daemon_down() {
                     self.link_watch(context);
-                    let delay = self.nav.pace.fail(LIST_REFRESH_MS);
+                    let delay = self.nav.pace.fail(LIST_PERIOD_MS);
                     self.watch_list(delay, context);
                     return;
                 }
@@ -1334,9 +1330,7 @@ impl DesktopApp {
                 }
                 // Resume a hidden window or retry a failed read on the existing
                 // sidebar cadence. A healthy subscription chains its own pages.
-                if self.monitor.attention_task.is_none() {
-                    self.load_attention_reports(context);
-                }
+                self.load_attention_reports(context);
                 self.nav.batch = Some(Vec::new());
                 // While the Agents page shows, its fleet read (the Monitor's
                 // chain) feeds the sidebar's rows instead (`take_fleet_rows`),
@@ -1363,7 +1357,7 @@ impl DesktopApp {
                 self.poll_projects(context);
                 let reads = self.nav.batch.take().unwrap_or_default();
                 if reads.is_empty() {
-                    self.watch_list(LIST_REFRESH_MS, context);
+                    self.watch_list(LIST_PERIOD_MS, context);
                 } else {
                     let _task = context.spawn_background(move |_| {
                         let replies = std::thread::scope(|scope| {
@@ -2033,7 +2027,7 @@ impl DesktopApp {
         let (Some(id), Some(detail)) = (self.selected_agent_id(), self.chat.detail.as_ref()) else {
             return;
         };
-        if id != detail.agent {
+        if id != detail.agent().id {
             return;
         }
         let children = self
@@ -2045,7 +2039,7 @@ impl DesktopApp {
                 _ => &mut [],
             });
         for agent in self.nav.agents.iter_mut().chain(children) {
-            agent.apply_detail_state(&id, detail.generation, detail.state);
+            agent.apply_detail_state(&id, detail.agent().generation, detail.agent().state);
         }
         self.reconcile_incidents();
     }
@@ -2428,12 +2422,16 @@ impl DesktopApp {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
         };
-        if self.daemon_down() || !self.preferences_loaded || crate::window_place::hidden() {
+        if self.monitor.attention_task.is_some()
+            || self.daemon_down()
+            || !self.preferences_loaded
+            || crate::window_place::hidden()
+        {
             return;
         }
-        let Some((request, cursor)) = self.monitor.data.begin_attention_read() else {
-            return;
-        };
+        self.monitor.attention_request += 1;
+        let request = self.monitor.attention_request;
+        let cursor = self.monitor.data.attention_cursor;
         let replaying = self.monitor.replaying;
         self.monitor.attention_task = Some(context.spawn_background(move |cancel| {
             let cancelled = || cancel.is_cancelled();
@@ -2453,7 +2451,6 @@ impl DesktopApp {
 
     pub(super) fn stop_attention_reports(&mut self) {
         self.monitor.last_snapshot = None;
-        self.monitor.data.stop_attention_read();
         if let Some(task) = self.monitor.attention_task.take() {
             task.cancel();
         }
@@ -2540,12 +2537,13 @@ impl DesktopApp {
             .chain(branch_rows)
             .chain(&self.nav.found.rows)
             .map(|row| (row.id.as_str(), row.generation, row.state))
-            .chain(
-                self.chat
-                    .detail
-                    .iter()
-                    .map(|detail| (detail.agent.as_str(), detail.generation, detail.state)),
-            );
+            .chain(self.chat.detail.iter().map(|detail| {
+                (
+                    detail.agent().id.as_str(),
+                    detail.agent().generation,
+                    detail.agent().state,
+                )
+            }));
         self.monitor
             .data
             .reconcile_incidents(rows, monitor_visible, crate::handoff::now_ms());

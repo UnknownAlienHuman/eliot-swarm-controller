@@ -139,8 +139,8 @@ impl DesktopApp {
                     self.chat
                         .detail
                         .as_ref()
-                        .filter(|detail| detail.agent == id)
-                        .map(|detail| detail.harness.clone())
+                        .filter(|detail| detail.agent().id == id)
+                        .map(|detail| detail.agent().harness.clone())
                 })
         });
         let place = match (self.main, &open) {

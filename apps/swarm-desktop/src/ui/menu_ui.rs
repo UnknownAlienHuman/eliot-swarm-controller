@@ -1402,9 +1402,10 @@ impl DesktopApp {
                 });
             } else if busy {
                 lifecycle.push(Entry::unavailable(Action::Stop, WAITING));
-            } else if header
-                .is_none_or(|detail| self.stop_button(&agent.id, detail.generation).is_some())
-            {
+            } else if header.is_none_or(|detail| {
+                self.stop_button(&agent.id, detail.agent().generation)
+                    .is_some()
+            }) {
                 lifecycle.push(Entry::item(Action::Stop));
                 lifecycle.push(Entry::item(Action::ForceStop));
             }
@@ -1429,7 +1430,7 @@ impl DesktopApp {
         if agent_folder(agent).is_some() {
             copy.push(Entry::item(Action::OpenFolder));
         }
-        if header.is_some_and(|detail| detail.branch.is_some()) {
+        if header.is_some_and(|detail| detail.agent().branch.is_some()) {
             copy.push(Entry::item(Action::CopyBranch));
         }
         grouped([

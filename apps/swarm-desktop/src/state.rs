@@ -51,63 +51,6 @@ impl ConversationTarget {
     }
 }
 
-/// One composer draft per Agent plus a revision counter. The UI submits the
-/// revision alongside the text; the submit acknowledgement clears the draft
-/// only when the revision still matches.
-#[derive(Clone, Debug, Default)]
-pub struct DraftStore {
-    drafts: HashMap<String, (String, u64)>,
-}
-
-impl DraftStore {
-    /// Replace the draft for one Agent, bumping its revision.
-    pub fn set(&mut self, agent: &str, text: String) -> u64 {
-        let revision = self.revision(agent).wrapping_add(1);
-        self.drafts.insert(agent.to_owned(), (text, revision));
-        revision
-    }
-
-    /// Current draft text, empty when the Agent has none.
-    pub fn get(&self, agent: &str) -> &str {
-        self.drafts
-            .get(agent)
-            .map(|(text, _)| text.as_str())
-            .unwrap_or_default()
-    }
-
-    /// Current draft revision, zero when the Agent has no draft.
-    pub fn revision(&self, agent: &str) -> u64 {
-        self.drafts.get(agent).map(|(_, rev)| *rev).unwrap_or(0)
-    }
-
-    /// Give a submission's text back after it did not go through: only
-    /// while the draft is still empty at that same revision (nothing typed
-    /// since), so a retry keeps the revision and its mutation id.
-    pub fn restore(&mut self, agent: &str, text: String, submitted: u64) -> bool {
-        if self.revision(agent) == submitted && self.get(agent).is_empty() {
-            self.drafts.insert(agent.to_owned(), (text, submitted));
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Clear the draft only when `submitted` is still the current revision.
-    /// Returns true when the draft was cleared. A late reply carrying an
-    /// older revision leaves newer text untouched. The revision itself is
-    /// kept, so the next draft never reuses a submitted revision (and the
-    /// mutation id an uncertain submission of it may still hold).
-    pub fn ack(&mut self, agent: &str, submitted: u64) -> bool {
-        if self.revision(agent) == submitted {
-            self.drafts
-                .insert(agent.to_owned(), (String::new(), submitted));
-            true
-        } else {
-            false
-        }
-    }
-}
-
 /// The composer's text: each Agent's draft, and the new task's text with
 /// its revision (part of a launch's ledger key). The window and its
 /// composer share it: the composer stores a keystroke itself
@@ -116,9 +59,8 @@ impl DraftStore {
 /// composer's input differs afterwards and it redraws too.
 #[derive(Clone, Debug, Default)]
 pub struct Drafts {
-    agents: DraftStore,
-    launch_text: String,
-    launch_rev: u64,
+    agents: HashMap<String, (String, u64)>,
+    launch: (String, u64),
     version: u64,
 }
 
@@ -131,23 +73,19 @@ impl Drafts {
     /// One Agent's draft, or the new task's text (`None`).
     pub fn text(&self, agent: Option<&str>) -> &str {
         match agent {
-            Some(agent) => self.agents.get(agent),
-            None => &self.launch_text,
+            Some(agent) => self.agents.get(agent).map_or("", |(text, _)| text),
+            None => &self.launch.0,
         }
     }
 
     /// The composer stored an edit: a new revision, `version` unchanged
     /// (the composer redraws itself).
     pub fn typed(&mut self, agent: Option<&str>, text: String) {
-        match agent {
-            Some(agent) => {
-                self.agents.set(agent, text);
-            }
-            None => {
-                self.launch_text = text;
-                self.launch_rev = self.launch_rev.wrapping_add(1);
-            }
-        }
+        let draft = match agent {
+            Some(agent) => self.agents.entry(agent.to_owned()).or_default(),
+            None => &mut self.launch,
+        };
+        *draft = (text, draft.1.wrapping_add(1));
     }
 
     /// The window replaced the text, bumping its revision.
@@ -156,32 +94,41 @@ impl Drafts {
         self.version += 1;
     }
 
-    /// One Agent's draft revision ([`DraftStore::revision`]).
     pub fn revision(&self, agent: &str) -> u64 {
-        self.agents.revision(agent)
+        self.agents.get(agent).map_or(0, |(_, rev)| *rev)
     }
 
-    /// [`DraftStore::restore`].
+    /// Restore only the still-empty submitted revision, keeping its mutation id.
     pub fn restore(&mut self, agent: &str, text: String, submitted: u64) -> bool {
         self.version += 1;
-        self.agents.restore(agent, text, submitted)
+        if self.revision(agent) != submitted || !self.text(Some(agent)).is_empty() {
+            return false;
+        }
+        self.agents.insert(agent.to_owned(), (text, submitted));
+        true
     }
 
-    /// [`DraftStore::ack`].
+    /// A late acknowledgement must not erase a newer edit or reset the revision.
     pub fn ack(&mut self, agent: &str, submitted: u64) -> bool {
         self.version += 1;
-        self.agents.ack(agent, submitted)
+        if self.revision(agent) != submitted {
+            return false;
+        }
+        if let Some((text, _)) = self.agents.get_mut(agent) {
+            *text = String::new();
+        }
+        true
     }
 
     /// The new task's text revision.
     pub fn launch_rev(&self) -> u64 {
-        self.launch_rev
+        self.launch.1
     }
 
     /// Give text back to an empty new-task composer; its revision stays.
     pub fn restore_launch(&mut self, text: String) {
-        if self.launch_text.is_empty() {
-            self.launch_text = text;
+        if self.launch.0.is_empty() {
+            self.launch.0 = text;
             self.version += 1;
         }
     }
@@ -189,7 +136,7 @@ impl Drafts {
     /// Empty the new-task composer; its revision stays, so a retry of an
     /// unconfirmed start reuses its mutation id.
     pub fn clear_launch(&mut self) {
-        self.launch_text.clear();
+        self.launch.0.clear();
         self.version += 1;
     }
 }

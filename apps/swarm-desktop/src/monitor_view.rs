@@ -247,60 +247,6 @@ fn chart_card(
         .into()
 }
 
-/// The Agent's identity and settings from the monitor's detail read (when
-/// its conversation is not the open one), in words; rows with nothing to
-/// say are left out. The effort reads short (`med`).
-pub fn identity_lines(read: &DetailRead) -> Vec<String> {
-    identity_lines_with(read, |effort| {
-        crate::picker::effort_label(effort).to_owned()
-    })
-}
-
-/// [`identity_lines`] with the effort in full words ("medium"): what a
-/// screen reader says for it.
-pub fn identity_spoken_lines(read: &DetailRead) -> Vec<String> {
-    identity_lines_with(read, crate::picker::effort_name)
-}
-
-fn identity_lines_with(read: &DetailRead, words: impl Fn(&str) -> String) -> Vec<String> {
-    let agent = &read.agent.agent;
-    let effective = agent.effective.as_ref();
-    let field = |name: &str| {
-        effective
-            .and_then(|value| value.get(name))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    };
-    let harness = crate::picker::harness_label(&agent.harness).to_owned();
-    let mut lines = vec![format!(
-        "{harness} · {}",
-        eliot_core::agent_verdict(agent.state, None).label
-    )];
-    match (field("model"), field("effort")) {
-        (Some(model), Some(effort)) => lines.push(format!("{model} · {} effort", words(&effort))),
-        (Some(model), None) => lines.push(model),
-        _ => lines.push(format!("Model not reported by {harness} yet")),
-    }
-    if !agent.profile.starts_with("adhoc-") {
-        lines.push(format!("Preset {}", agent.profile));
-    }
-    if agent.observe_only {
-        lines.push(format!(
-            "{harness} runs this one itself: Swarm shows it but cannot steer or stop it."
-        ));
-    }
-    if agent.active_turn.is_some() {
-        lines.push("Working on a turn".to_owned());
-    }
-    match agent.pending.len() {
-        0 => {}
-        1 => lines.push("1 request waits for you".to_owned()),
-        many => lines.push(format!("{many} requests wait for you")),
-    }
-
-    lines
-}
-
 /// The heavy-work rollup for the Agent Details panel, in words; `None`
 /// when no heavy episode was recorded (the section is then hidden). Only
 /// committed rollups render: never full commands or paths.

@@ -80,11 +80,7 @@ pub(super) fn group_heading(value: impl Into<String>) -> View {
 /// A panel (`.panel`): a hairline, the medium corner, 12/16 inside, its parts 8 DIPs apart
 /// (`gap` overrides it).
 pub(super) fn panel(gap: f64, children: Vec<KeyedView>) -> View {
-    Border::new()
-        .background(ThemeBrush::CardBackground)
-        .border_brush(ThemeBrush::CardStroke)
-        .border_thickness(Thickness::uniform(tokens::layout::HAIRLINE))
-        .corner_radius(tokens::radius::CONTAINER)
+    controls::card_frame()
         .padding(Thickness::xy(
             tokens::spacing::MD - tokens::layout::HAIRLINE,
             tokens::spacing::INSET - tokens::layout::HAIRLINE,
@@ -309,14 +305,7 @@ pub(crate) fn agent_mark(state: AgentState, status_line: Option<&str>) -> Option
 /// shared verdict's tone and label.
 pub(crate) fn state_mark(state: AgentState) -> Option<View> {
     let verdict = eliot_core::agent_verdict(state, None);
-    let mark = match verdict.tone {
-        eliot_core::AgentTone::Working => Some(controls::RowMark::Working),
-        eliot_core::AgentTone::Waiting => Some(controls::RowMark::Waiting),
-        eliot_core::AgentTone::Idle => Some(controls::RowMark::Idle),
-        eliot_core::AgentTone::Failed => Some(controls::RowMark::Failed),
-        eliot_core::AgentTone::None => None,
-    };
-    mark.map(|mark| controls::row_mark(mark, verdict.label))
+    controls::RowMark::from_tone(verdict.tone).map(|mark| controls::row_mark(mark, verdict.label))
 }
 
 /// A row's text (`.item .tx`): the title and one supporting line, both

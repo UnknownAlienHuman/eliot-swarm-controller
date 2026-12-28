@@ -1212,11 +1212,7 @@ impl DesktopApp {
                 .iter()
                 .filter(|item| inbox.selected.contains(&selection_key(item)))
                 .all(|item| task_approval(item).is_some());
-        Border::new()
-            .background(ThemeBrush::CardBackground)
-            .border_brush(ThemeBrush::CardStroke)
-            .border_thickness(Thickness::uniform(tokens::layout::HAIRLINE))
-            .corner_radius(tokens::radius::CONTAINER)
+        controls::card_frame()
             .min_height(tokens::height::CONTROL + tokens::spacing::MD)
             .padding(Thickness::new(
                 tokens::spacing::INSET,

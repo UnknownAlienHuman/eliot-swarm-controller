@@ -838,23 +838,14 @@ fn task_item(
 /// whether its title is muted (stopped).
 fn task_look(task: &TaskEntry) -> (Option<controls::RowMark>, Option<&'static str>) {
     let agent = &task.row.agent;
-    let held = agent.status_line.as_deref().is_some_and(|line| {
-        line.starts_with("Provider hold") || line.starts_with("Waiting for the provider")
-    });
     if let Some((word, _)) = task.reported {
         return (Some(controls::RowMark::Waiting), Some(word));
     }
-    if held {
+    if page_ui::held(agent.status_line.as_deref()) {
         return (Some(controls::RowMark::Waiting), Some("Provider hold"));
     }
     let verdict = eliot_core::agent_verdict(agent.state, None);
-    let mark = match verdict.tone {
-        eliot_core::AgentTone::Working => Some(controls::RowMark::Working),
-        eliot_core::AgentTone::Waiting => Some(controls::RowMark::Waiting),
-        eliot_core::AgentTone::Idle => Some(controls::RowMark::Idle),
-        eliot_core::AgentTone::Failed => Some(controls::RowMark::Failed),
-        eliot_core::AgentTone::None => None,
-    };
+    let mark = controls::RowMark::from_tone(verdict.tone);
     // Working and ready rows show their mark alone; attention and failure
     // rows name the shared label.
     let word = match verdict.class {

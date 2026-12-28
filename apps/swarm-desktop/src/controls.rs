@@ -242,13 +242,16 @@ pub fn section_row(value: &str) -> View {
 
 /// A card (§4.1): the theme's card background and stroke on the container
 /// corner (call `.content(..)`).
-pub fn card() -> Border {
+pub fn card_frame() -> Border {
     Border::new()
         .background(ThemeBrush::CardBackground)
         .border_brush(ThemeBrush::CardStroke)
         .border_thickness(Thickness::uniform(layout::HAIRLINE))
         .corner_radius(radius::CONTAINER)
-        .padding(Thickness::uniform(spacing::MD))
+}
+
+pub fn card() -> Border {
+    card_frame().padding(Thickness::uniform(spacing::MD))
 }
 
 /// A static status mark of `size` DIPs whose shape tells states apart: a
@@ -832,11 +835,7 @@ pub fn suggestion() -> Button {
 
 /// The owner's message (§3.3): a neutral card surface at the right.
 pub fn bubble(content: impl Into<View>, max_width: Option<f64>) -> View {
-    Border::new()
-        .background(ThemeBrush::CardBackground)
-        .border_brush(ThemeBrush::CardStroke)
-        .border_thickness(Thickness::uniform(layout::HAIRLINE))
-        .corner_radius(radius::CONTAINER)
+    card_frame()
         .padding(Thickness::xy(spacing::TEXT_INSET, spacing::ROW))
         .horizontal_alignment(HorizontalAlignment::Right)
         .maybe_max_width(max_width)
@@ -847,11 +846,7 @@ pub fn bubble(content: impl Into<View>, max_width: Option<f64>) -> View {
 /// The composer card: a card surface; `place` sizes it.
 pub fn composer_card(place: Grid, content: impl Into<View>) -> View {
     place
-        .children((Border::new()
-            .background(ThemeBrush::CardBackground)
-            .border_brush(ThemeBrush::CardStroke)
-            .border_thickness(Thickness::uniform(layout::HAIRLINE))
-            .corner_radius(radius::CONTAINER)
+        .children((card_frame()
             .padding(Thickness::new(
                 spacing::MD,
                 spacing::INSET,
@@ -1142,6 +1137,16 @@ pub enum RowMark {
 }
 
 impl RowMark {
+    pub fn from_tone(tone: eliot_core::AgentTone) -> Option<Self> {
+        match tone {
+            eliot_core::AgentTone::Working => Some(Self::Working),
+            eliot_core::AgentTone::Waiting => Some(Self::Waiting),
+            eliot_core::AgentTone::Idle => Some(Self::Idle),
+            eliot_core::AgentTone::Failed => Some(Self::Failed),
+            eliot_core::AgentTone::None => None,
+        }
+    }
+
     /// The mark's own name for a screen reader, when the row gives no more
     /// precise word (`Lost`, `Provider hold`).
     pub fn word(self) -> &'static str {

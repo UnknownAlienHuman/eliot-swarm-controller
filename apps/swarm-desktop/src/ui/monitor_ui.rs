@@ -67,7 +67,6 @@ pub(super) struct MonitorState {
     pub(super) epoch: u64,
     task: Option<ComponentTask>,
     refresh_gate: Arc<tokio::sync::Mutex<()>>,
-    refreshing: bool,
     /// Refreshes in a row that reported read errors: the next waits longer.
     pace: live::Pace,
     /// The Agent whose details (and usage) each refresh reads.
@@ -89,6 +88,8 @@ pub(super) struct MonitorState {
     pub(super) liveness_seq: u64,
     /// The app-level attention read; separate from the panel refresh.
     pub(super) attention_task: Option<ComponentTask>,
+    /// Survives a store switch so a cancelled read cannot settle its successor.
+    pub(super) attention_request: u64,
     pub(super) last_snapshot: Option<std::time::Instant>,
     pub(super) replaying: bool,
     pub(super) autonomy: AutonomyState,
@@ -242,7 +243,7 @@ impl DesktopApp {
                 if epoch != self.monitor.epoch || !self.monitor_panel() {
                     return;
                 }
-                self.monitor.refreshing = false;
+                self.monitor.task = None;
                 if let Some(snapshot) = snapshot {
                     if snapshot.tree.is_some() {
                         self.monitor.tree_started_ms = Some(snapshot.read_at_ms);
@@ -433,12 +434,8 @@ impl DesktopApp {
     /// more, so the running read (a wait or a read) is cancelled now
     /// rather than at its next result.
     pub(super) fn sync_monitor(&mut self) {
-        if !self.monitor_panel()
-            && let Some(task) = self.monitor.task.take()
-        {
-            task.cancel();
-            self.monitor.epoch += 1;
-            self.monitor.refreshing = false;
+        if !self.monitor_panel() && self.monitor.task.is_some() {
+            self.stop_monitor_refresh();
         }
     }
 
@@ -449,7 +446,6 @@ impl DesktopApp {
     }
 
     pub(super) fn stop_monitor_refresh(&mut self) {
-        self.monitor.refreshing = false;
         self.monitor.epoch += 1;
         if let Some(task) = self.monitor.task.take() {
             task.cancel();
@@ -506,19 +502,16 @@ impl DesktopApp {
             .filter(|_| shown && self.panel == Panel::Agents);
         self.monitor.tree_requested = tree.clone();
         if self.daemon_down() {
-            self.monitor.refreshing = false;
             return;
         }
         self.monitor.epoch += 1;
         if self.chat_details_shown() {
-            self.monitor.refreshing = false;
             self.refresh_chat(context);
             return;
         }
         let data_dir = match self.data_dir.clone() {
             Ok(data_dir) => data_dir,
             Err(error) => {
-                self.monitor.refreshing = false;
                 self.monitor.data.errors = vec![format!("no data directory: {error}")];
                 return;
             }
@@ -552,7 +545,6 @@ impl DesktopApp {
             tree,
         };
         let refresh_gate = self.monitor.refresh_gate.clone();
-        self.monitor.refreshing = true;
         self.monitor.task = Some(context.spawn_background(move |cancel| {
             let cancelled = || cancel.is_cancelled();
             let snapshot = client::block_on(async {
@@ -882,7 +874,7 @@ impl DesktopApp {
         items.push(KeyedView::new("filters", page_ui::chip_strip(chips)));
 
         let errors: Vec<_> = data.read_errors().collect();
-        if data.read_at_ms.is_none() && self.monitor.refreshing && errors.is_empty() {
+        if data.read_at_ms.is_none() && self.monitor.task.is_some() && errors.is_empty() {
             items.push(KeyedView::new(
                 "reading",
                 page_ui::quiet("Reading the swarm…"),
@@ -1017,11 +1009,7 @@ impl DesktopApp {
         }
         items.push(KeyedView::new(
             "tree",
-            Border::new()
-                .background(ThemeBrush::CardBackground)
-                .border_brush(ThemeBrush::CardStroke)
-                .border_thickness(Thickness::uniform(tokens::layout::HAIRLINE))
-                .corner_radius(tokens::radius::CONTAINER)
+            controls::card_frame()
                 .padding(Thickness::uniform(
                     tokens::spacing::SM - tokens::layout::HAIRLINE,
                 ))
@@ -1089,13 +1077,17 @@ impl DesktopApp {
             .as_ref()
             .filter(|_| self.selected_agent_id().as_deref() == Some(id.as_str()));
         let generation = detail
-            .map(|detail| detail.generation)
+            .map(|detail| detail.agent().generation)
             .or_else(|| self.find_agent(&id).map(|agent| agent.generation));
         let cached = data.detail.as_ref().filter(|cached| {
             let agent = &cached.read.agent.agent;
             agent.id == id && generation.is_none_or(|generation| agent.generation == generation)
         });
         let read = cached.map(|cached| &cached.read);
+        let reply = detail
+            .map(|detail| &detail.reply)
+            .or_else(|| read.map(|read| &read.agent));
+        let identity = reply.map(|reply| &reply.agent);
         let previous_generation = data
             .row(&id)
             .is_some_and(|row| generation.is_some_and(|generation| row.generation != generation));
@@ -1130,90 +1122,27 @@ impl DesktopApp {
         // No cached read and no error yet: the first read is still due.
         let pending = data.detail_errors.is_empty();
 
-        // Summary: state, harness, model and effort, access and preset, who
-        // chose the model, the generation, when it started, its parent.
-        // Effort words read short; `spoken` holds the same lines in full
-        // words where they start, for the accessible name.
-        let mut agent_lines: Vec<String> = Vec::new();
-        let mut spoken: Option<(usize, Vec<String>)> = None;
-        match (detail, read) {
-            (Some(detail), _) => {
-                let harness = crate::picker::harness_label(&detail.harness);
-                agent_lines.push(format!(
-                    "{harness} · {}",
-                    eliot_core::agent_verdict(detail.state, None).label
-                ));
-                spoken = Some((agent_lines.len(), detail.settings.spoken_lines()));
-                agent_lines.extend(detail.settings.lines());
-                agent_lines.push(format!(
-                    "Access: {}",
-                    launch_ui::agent_access_label(&detail.settings)
-                ));
-                if !detail.settings.profile.starts_with("adhoc-") {
-                    agent_lines.push(format!("Preset {}", detail.settings.profile));
-                }
-                if detail.observe_only {
-                    agent_lines.push(format!(
-                        "{harness} runs this one itself: Swarm shows it but cannot steer or stop it."
-                    ));
-                }
-                if detail.active_turn.is_some() {
-                    agent_lines.push("Working on a turn".to_owned());
-                }
-            }
-            (None, Some(read)) => {
-                spoken = Some((agent_lines.len(), monitor_view::identity_spoken_lines(read)));
-                agent_lines.extend(monitor_view::identity_lines(read));
-                let settings = configure::Settings::from_reply(&read.agent);
-                agent_lines.push(format!(
-                    "Access: {}",
-                    launch_ui::agent_access_label(&settings)
-                ));
-            }
-            (None, None) => agent_lines.push(
-                if pending {
-                    "Reading…"
-                } else {
-                    "Details unavailable."
-                }
-                .to_owned(),
-            ),
+        let body = match reply {
+            Some(reply) => identity_summary(reply, detail.map(|detail| &detail.settings)),
+            None if pending => controls::body("Reading…"),
+            None => controls::body("Details unavailable."),
         }
+        .text_wrapping(TextWrapping::Wrap)
+        .is_text_selection_enabled(true);
         if let Some(status) = detail.and_then(|detail| {
             self.configure
-                .status_for(&id, detail.generation, self.chat.epoch)
+                .status_for(&id, detail.agent().generation, self.chat.epoch)
         }) {
             technical.push(format!("Last configure: {status}"));
         }
-        let mut agent_spoken = agent_lines.clone();
-        if let Some((at, words)) = spoken {
-            for (line, said) in agent_spoken.iter_mut().skip(at).zip(words) {
-                *line = said;
-            }
-        }
-        let body = controls::body(agent_lines.join("\n"))
-            .text_wrapping(TextWrapping::Wrap)
-            .is_text_selection_enabled(true);
-        let body = if agent_spoken == agent_lines {
-            body
-        } else {
-            body.automation_name(agent_spoken.join("\n"))
-        };
         let mut summary: Vec<KeyedView> = vec![KeyedView::new("lines", body)];
         // How the profile was chosen: the routing decision frozen at
         // admission; the skipped candidates go to Technical.
-        let choice = match (detail, read) {
-            (Some(detail), _) => Some((detail.routing.clone(), detail.settings.profile.clone())),
-            (None, Some(read)) => Some((
-                read.agent.agent.profile_choice.clone(),
-                read.agent.agent.profile.clone(),
-            )),
-            (None, None) => None,
-        };
-        if let Some((decision, profile)) = choice {
-            let chosen = match decision {
+        if let Some(agent) = identity {
+            let profile = detail.map_or(&agent.profile, |detail| &detail.settings.profile);
+            let chosen = match &agent.profile_choice {
                 Some(decision) => {
-                    let (headline, skipped) = crate::settings_model::decision_lines(&decision);
+                    let (headline, skipped) = crate::settings_model::decision_lines(decision);
                     technical.extend(skipped);
                     headline.replacen("Routing picks", "Routing picked", 1)
                 }
@@ -1231,13 +1160,9 @@ impl DesktopApp {
         // Where it works: its project (a chat has none), its folders (each
         // opens in File Explorer) and its branch.
         let sidebar_row = self.find_agent(&id);
-        let (project_id, workspace) = match (detail, read) {
-            (Some(detail), _) => (Some(detail.project.clone()), detail.workspace.clone()),
-            (None, Some(read)) => (
-                Some(read.agent.agent.project.clone()),
-                read.agent.agent.workspace.clone(),
-            ),
-            (None, None) => (
+        let (project_id, workspace) = match identity {
+            Some(agent) => (Some(agent.project.clone()), agent.workspace.clone()),
+            None => (
                 sidebar_row.map(|agent| agent.project_id.clone()),
                 sidebar_row.and_then(|agent| agent.workspace.clone()),
             ),
@@ -1278,7 +1203,7 @@ impl DesktopApp {
             ));
         }
         let branch = detail
-            .and_then(|detail| detail.branch.clone())
+            .and_then(|detail| detail.agent().branch.clone())
             .or_else(|| read.and_then(|read| read.agent.agent.branch.clone()));
         if let Some(branch) = &branch {
             summary.push(KeyedView::new(
@@ -1286,10 +1211,7 @@ impl DesktopApp {
                 page_ui::kv_text("Branch", branch.clone()),
             ));
         }
-        let created = detail
-            .map(|detail| detail.created_at)
-            .or_else(|| read.map(|read| read.agent.agent.created_at))
-            .filter(|at| *at > 0);
+        let created = identity.map(|agent| agent.created_at).filter(|at| *at > 0);
         if let Some(created) = created.and_then(monitor::last_read_label) {
             summary.push(KeyedView::new(
                 "started",
@@ -1313,7 +1235,7 @@ impl DesktopApp {
             ));
         }
         let parent = detail
-            .and_then(|detail| detail.parent.clone())
+            .and_then(|detail| detail.agent().parent.clone())
             .or_else(|| read.and_then(|read| read.agent.agent.parent.clone()));
         if let Some(parent) = parent {
             summary.push(KeyedView::new(
@@ -1363,7 +1285,7 @@ impl DesktopApp {
         let goal = generation
             .filter(|generation| {
                 self.bound_detail()
-                    .is_ok_and(|detail| detail.generation == *generation)
+                    .is_ok_and(|detail| detail.agent().generation == *generation)
             })
             .and_then(|_| self.shown_goal(&id));
         let mut task: Vec<KeyedView> = Vec::new();
@@ -1456,7 +1378,7 @@ impl DesktopApp {
         });
         let mut work_rows: Vec<KeyedView> = Vec::new();
         let base_ref = detail
-            .and_then(|detail| detail.base_ref.clone())
+            .and_then(|detail| detail.agent().base_ref.clone())
             .or_else(|| read.and_then(|read| read.agent.agent.base_ref.clone()));
         let base_oid = read
             .and_then(|read| read.agent.agent.base_oid.clone())
@@ -1598,11 +1520,11 @@ impl DesktopApp {
             // the Monitor's row, when it is lost or failed and idle.
             let resume = match detail {
                 Some(detail) => (matches!(
-                    detail.state,
+                    detail.agent().state,
                     eliot_core::AgentState::Lost | eliot_core::AgentState::Failed
-                ) && !detail.observe_only
-                    && detail.active_turn.is_none())
-                .then_some(detail.generation),
+                ) && !detail.agent().observe_only
+                    && detail.agent().active_turn.is_none())
+                .then_some(detail.agent().generation),
                 None => row.filter(|row| row.resumable()).map(|row| row.generation),
             };
             if let Some(generation) = resume {
@@ -1711,7 +1633,7 @@ impl DesktopApp {
         // Context: the fill and the session's tokens, then what Swarm
         // loads (project instructions and the owner rules' delivery).
         let mut context_rows: Vec<KeyedView> = Vec::new();
-        if let Some(fill) = detail.and_then(|detail| detail.context.as_ref()) {
+        if let Some(fill) = detail.and_then(UiDetail::context) {
             context_rows.push(KeyedView::new(
                 "used",
                 page_ui::kv_text(
@@ -1767,7 +1689,7 @@ impl DesktopApp {
             ));
         }
         if let Some(lines) = detail
-            .and_then(|detail| detail.project_instructions.clone())
+            .and_then(|detail| monitor_view::project_instruction_lines(&detail.reply))
             .or_else(|| read.and_then(|read| monitor_view::project_instruction_lines(&read.agent)))
         {
             context_rows.push(KeyedView::new(
@@ -1815,7 +1737,7 @@ impl DesktopApp {
                 technical.push(format!("Profile {}", read.agent.agent.profile));
             }
             (None, Some(detail)) => {
-                technical.push(format!("Generation {}", detail.generation));
+                technical.push(format!("Generation {}", detail.agent().generation));
                 technical.push(format!("Profile {}", detail.settings.profile));
             }
             (None, None) => {}
@@ -1858,26 +1780,79 @@ impl DesktopApp {
     }
 }
 
+/// Chat includes next-turn settings; the monitor fallback reports only the
+/// effective model and names any waiting requests before the access line.
+fn identity_summary(reply: &AgentGetResponse, chat: Option<&configure::Settings>) -> TextBlock {
+    let agent = &reply.agent;
+    let harness = crate::picker::harness_label(&agent.harness);
+    let mut lines = vec![format!(
+        "{harness} · {}",
+        eliot_core::agent_verdict(agent.state, None).label
+    )];
+    let fallback;
+    let settings = match chat {
+        Some(settings) => settings,
+        None => {
+            fallback = configure::Settings::from_reply(reply);
+            &fallback
+        }
+    };
+    let access = format!("Access: {}", launch_ui::agent_access_label(settings));
+    let spoken = if chat.is_some() {
+        lines.extend(settings.lines());
+        lines.push(access.clone());
+        settings.spoken_lines()
+    } else {
+        let model = |words: fn(&str) -> String| match (
+            &settings.effective_model,
+            &settings.effective_effort,
+        ) {
+            (Some(model), Some(effort)) => format!("{model} · {} effort", words(effort)),
+            (Some(model), None) => model.clone(),
+            _ => format!("Model not reported by {harness} yet"),
+        };
+        lines.push(model(|effort| {
+            crate::picker::effort_label(effort).to_owned()
+        }));
+        vec![model(crate::picker::effort_name)]
+    };
+    if !settings.profile.starts_with("adhoc-") {
+        lines.push(format!("Preset {}", settings.profile));
+    }
+    if agent.observe_only {
+        lines.push(format!(
+            "{harness} runs this one itself: Swarm shows it but cannot steer or stop it."
+        ));
+    }
+    if agent.active_turn.is_some() {
+        lines.push("Working on a turn".to_owned());
+    }
+    if chat.is_none() {
+        match agent.pending.len() {
+            0 => {}
+            1 => lines.push("1 request waits for you".to_owned()),
+            many => lines.push(format!("{many} requests wait for you")),
+        }
+        lines.push(access);
+    }
+    let body = controls::body(lines.join("\n"));
+    if lines.iter().skip(1).take(spoken.len()).eq(&spoken) {
+        return body;
+    }
+    for (line, words) in lines.iter_mut().skip(1).zip(spoken) {
+        *line = words;
+    }
+    body.automation_name(lines.join("\n"))
+}
+
 /// The Goal section's facts: its state, rounds and turns against the
 /// budget, the turns without progress, cost, the check and its last
 /// result, cadence and scope; facts it does not have are left out.
 fn goal_lines(goal: &eliot_core::api::GoalView, now: i64) -> Vec<KeyedView> {
-    use eliot_core::api::GoalStatus;
     let definition = &goal.definition;
     let counters = &goal.counters;
-    let state = match goal.status {
-        GoalStatus::Active => "Active".to_owned(),
-        GoalStatus::Paused => match goal.paused_reason.as_deref() {
-            Some(reason) => format!("Paused · {reason}"),
-            None => "Paused".to_owned(),
-        },
-        GoalStatus::Blocked => match goal.blocked_reason.as_deref() {
-            Some(reason) => format!("Blocked · {}", eliot_core::reason_words(reason)),
-            None => "Blocked".to_owned(),
-        },
-        GoalStatus::Completed => "Met".to_owned(),
-        GoalStatus::Cleared => "Cleared".to_owned(),
-    };
+    let (label, reason) = goal_ui::status(goal);
+    let state = reason.map_or_else(|| label.to_owned(), |why| format!("{label} · {why}"));
     let mut rows = vec![KeyedView::new("state", page_ui::kv_text("State", state))];
     rows.push(KeyedView::new(
         "rounds",

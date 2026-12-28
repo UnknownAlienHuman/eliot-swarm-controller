@@ -48,16 +48,6 @@ fn subject_agent(subject: &str) -> Option<&str> {
     (!digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())).then_some(first)
 }
 
-/// A choice's words ("interrupted" → "Interrupted").
-fn choice_words(choice: &str) -> String {
-    let words = choice.replace(['_', '.'], " ");
-    let mut chars = words.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => words,
-    }
-}
-
 impl HoldTarget {
     fn unique_scope(&self, holds: Vec<eliot_core::ProviderHold>) -> Option<String> {
         let mut matching = holds.into_iter().filter(|hold| {
@@ -127,7 +117,9 @@ impl DesktopApp {
     pub(super) fn decision_target_is_current(&self, target: &ConversationTarget) -> bool {
         target.is_current(
             self.nav.selection.agent.as_deref(),
-            self.bound_detail().ok().map(|detail| detail.generation),
+            self.bound_detail()
+                .ok()
+                .map(|detail| detail.agent().generation),
             self.chat.epoch,
         )
     }
@@ -179,11 +171,11 @@ impl DesktopApp {
 
     fn hold_target(&self) -> Option<HoldTarget> {
         let detail = self.bound_detail().ok()?;
-        let hold = detail.provider_hold.as_ref()?;
+        let hold = detail.reply.provider_hold.as_ref()?;
         Some(HoldTarget {
             conversation: ConversationTarget {
-                agent: detail.agent.clone(),
-                generation: detail.generation,
+                agent: detail.agent().id.clone(),
+                generation: detail.agent().generation,
                 epoch: self.chat.epoch,
             },
             kind: hold.kind,
@@ -353,7 +345,7 @@ impl DesktopApp {
         }
         let detail = self.bound_detail().ok()?;
         let at = self.chat.decision_at.min(items.len() - 1);
-        let harness = crate::picker::harness_label(&detail.harness).to_owned();
+        let harness = crate::picker::harness_label(&detail.agent().harness).to_owned();
         let enabled = !self.submitting();
         let count = if items.len() > 1 {
             format!(" \u{b7} {} of {}", at + 1, items.len())
@@ -361,22 +353,14 @@ impl DesktopApp {
             String::new()
         };
         // Stop turn stays: the daemon takes a stop while a request is open.
-        let stop: Option<View> = match detail.active_turn.as_deref() {
-            Some(turn) if !detail.observe_only => {
-                let agent = self.selected_agent_id().unwrap_or_default();
-                Some(
-                    controls::text_button()
-                        .is_enabled(enabled)
-                        .automation_name("Stop turn")
-                        .on_click(context.message(Message::Chat(ChatMsg::InterruptRequested(
-                            BoundAction::turn_control(&agent, detail.generation, turn),
-                        ))))
-                        .content(controls::label("Stop turn"))
-                        .into(),
-                )
-            }
-            _ => None,
-        };
+        let stop: Option<View> = detail.turn_control().map(|bound| {
+            controls::text_button()
+                .is_enabled(enabled)
+                .automation_name("Stop turn")
+                .on_click(context.message(Message::Chat(ChatMsg::InterruptRequested(bound))))
+                .content(controls::label("Stop turn"))
+                .into()
+        });
         let snooze =
             |item: Option<&OwnerInboxItem>, context: &mut ViewContext<Self>| -> Option<View> {
                 item.map(|item| {
@@ -634,7 +618,7 @@ impl DesktopApp {
                         .filter(|choice| Some(*choice) != recommended.as_deref()),
                 );
                 for choice in choices {
-                    let words = choice_words(choice);
+                    let words = inbox_ui::choice_words(choice);
                     let decide = context.message(Message::Chat(ChatMsg::OwnerDecide(
                         reference.clone(),
                         if Some(choice) == recommended.as_deref() {
@@ -792,11 +776,7 @@ impl DesktopApp {
             None
         } else {
             Some(
-                Border::new()
-                    .background(ThemeBrush::CardBackground)
-                    .border_brush(ThemeBrush::CardStroke)
-                    .border_thickness(Thickness::uniform(tokens::layout::HAIRLINE))
-                    .corner_radius(tokens::radius::CONTAINER)
+                controls::card_frame()
                     .padding(Thickness::xy(tokens::spacing::INSET, tokens::spacing::SM))
                     .content(
                         controls::body(subject)
@@ -1115,7 +1095,7 @@ impl DesktopApp {
         use eliot_core::ProviderRestrictionKind as Kind;
         let agent = self.selected_agent_id()?;
         let detail = self.bound_detail().ok()?;
-        let hold = detail.provider_hold.as_ref()?;
+        let hold = detail.reply.provider_hold.as_ref()?;
         if self
             .chat
             .hold_waited
@@ -1124,7 +1104,7 @@ impl DesktopApp {
         {
             return None;
         }
-        let harness = crate::picker::harness_label(&detail.harness).to_owned();
+        let harness = crate::picker::harness_label(&detail.agent().harness).to_owned();
         let now = crate::handoff::now_ms();
         let when = match (hold.retry_after, hold.next_probe_at) {
             _ if hold.state == eliot_core::ProviderHoldState::Probing => {
@@ -1207,11 +1187,7 @@ impl DesktopApp {
             })
             .collect();
         Some(
-            Border::new()
-                .background(ThemeBrush::CardBackground)
-                .border_brush(ThemeBrush::CardStroke)
-                .border_thickness(Thickness::uniform(tokens::layout::HAIRLINE))
-                .corner_radius(tokens::radius::CONTAINER)
+            controls::card_frame()
                 .padding(Thickness::new(
                     tokens::spacing::INSET,
                     tokens::layout::STRIP_INSET,

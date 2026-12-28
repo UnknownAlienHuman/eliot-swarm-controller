@@ -81,9 +81,10 @@ impl DesktopApp {
                     .detail
                     .as_ref()
                     .filter(|detail| {
-                        detail.agent == binding.agent && detail.generation == binding.generation
+                        detail.agent().id == binding.agent
+                            && detail.agent().generation == binding.generation
                     })
-                    .and_then(|detail| detail.branch.clone());
+                    .and_then(|detail| detail.agent().branch.clone());
                 match branch.map(|branch| (crate::clipboard::set_text(&branch), branch)) {
                     Some((Ok(()), branch)) => self.set_status(format!("Copied {branch}.")),
                     Some((Err(error), _)) => self.alert(format!("Copy failed: {error}")),
@@ -102,31 +103,17 @@ impl DesktopApp {
                 .detail
                 .as_ref()
                 .filter(|detail| {
-                    detail.agent == binding.agent && detail.generation == binding.generation
+                    detail.agent().id == binding.agent
+                        && detail.agent().generation == binding.generation
                 })
                 .map(|detail| UiAgent {
-                    id: binding.agent.clone(),
-                    generation: binding.generation,
-                    harness: detail.harness.clone(),
-                    state: detail.state,
-                    status_line: None,
-                    project_id: detail.project.clone(),
-                    project_scope: detail.project_scope.clone(),
-                    repo_common_dir: None,
-                    workspace: detail.workspace.clone(),
-                    parent: detail.parent.clone(),
                     updated_at: 0,
                     title: self.agent_title(&binding.agent),
-                    native_child: detail.observe_only,
-                    tokens: None,
+                    native_child: detail.agent().observe_only,
                     chat: false,
                     archived: false,
-                    pending: false,
-                    organization: None,
-                    tags: Vec::new(),
-                    organization_revision: None,
                     model: detail.settings.effective_model.clone(),
-                    work: None,
+                    ..UiAgent::from_read(detail.agent(), None)
                 })
         })?;
         agent.generation = binding.generation;
@@ -142,12 +129,12 @@ impl DesktopApp {
     fn header_menu(&self, agent: &str, detail: &UiDetail) -> (Vec<MenuItem>, bool) {
         let binding = MenuBinding {
             agent: agent.to_owned(),
-            generation: detail.generation,
+            generation: detail.agent().generation,
         };
         let entries = match self.find_agent(agent) {
             Some(row) => {
                 let mut row = row.clone();
-                row.generation = detail.generation;
+                row.generation = detail.agent().generation;
                 self.task_entries(&row, Some(detail))
             }
             None => self
@@ -201,11 +188,11 @@ impl DesktopApp {
         // opening a task never flashes "Unknown".
         let row = self.find_agent(agent);
         let state = detail
-            .map(|detail| detail.state)
+            .map(|detail| detail.agent().state)
             .or(row.map(|row| row.state))
             .unwrap_or(eliot_core::AgentState::Unknown);
         let held = detail
-            .and_then(|detail| detail.provider_hold.as_ref())
+            .and_then(|detail| detail.reply.provider_hold.as_ref())
             .is_some_and(|hold| hold.state == eliot_core::ProviderHoldState::Held);
         // A hold shows on a task that is waiting for its provider; an
         // ended one says it ended. A busy agent keeps working through it.
@@ -232,19 +219,19 @@ impl DesktopApp {
         };
         // Project · branch under the title.
         let workspace = detail
-            .and_then(|detail| detail.workspace.clone())
+            .and_then(|detail| detail.agent().workspace.clone())
             .or_else(|| row.and_then(|row| row.workspace.clone()))
             .unwrap_or_default();
         // The project's name (its registration), else the folder's.
         let project = detail
-            .map(|detail| detail.project.as_str())
+            .map(|detail| detail.agent().project.as_str())
             .or(row.map(|row| row.project_id.as_str()))
             .and_then(|id| self.nav.projects.iter().find(|project| project.id == id));
         let place = match project {
             Some(project) => self.project_label(project),
             None => self.place_title(&workspace),
         };
-        let subtitle = match detail.and_then(|detail| detail.branch.as_deref()) {
+        let subtitle = match detail.and_then(|detail| detail.agent().branch.as_deref()) {
             Some(branch) => format!("{place} \u{b7} {branch}"),
             None => place,
         };
@@ -255,7 +242,7 @@ impl DesktopApp {
         let objective = goal_read
             .filter(Option::is_none)
             .and(detail)
-            .and_then(|detail| detail.default_goal_objective.as_deref())
+            .and_then(|detail| detail.reply.default_goal_objective.as_deref())
             .and_then(crate::nav::title);
         // Unknown until a read succeeds: shown as unknown, never as "no goal".
         let goal_unknown = goal_read.is_none().then(|| {
@@ -280,9 +267,9 @@ impl DesktopApp {
             Some((menu, offered)) => (Some(menu), offered),
             None => (None, true),
         };
-        let running = detail
-            .is_some_and(|detail| detail.active_turn.is_some() && !detail.observe_only)
-            || (detail.is_none() && state == eliot_core::AgentState::Busy);
+        let running = detail.is_some_and(|detail| {
+            detail.agent().active_turn.is_some() && !detail.agent().observe_only
+        }) || (detail.is_none() && state == eliot_core::AgentState::Busy);
         View::component::<Header>(HeaderInput {
             title,
             subtitle,

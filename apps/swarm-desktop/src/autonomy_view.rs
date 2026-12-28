@@ -462,11 +462,7 @@ impl Component for Autonomy {
                 }
             }
         }
-        Border::new()
-            .background(ThemeBrush::CardBackground)
-            .border_brush(ThemeBrush::CardStroke)
-            .border_thickness(Thickness::uniform(tokens::layout::HAIRLINE))
-            .corner_radius(tokens::radius::CONTAINER)
+        crate::controls::card_frame()
             .padding(Thickness::xy(
                 tokens::spacing::MD - tokens::layout::HAIRLINE,
                 tokens::spacing::INSET - tokens::layout::HAIRLINE,

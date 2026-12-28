@@ -161,47 +161,44 @@ struct UiPending {
 /// Readback for the selected Agent.
 #[derive(Clone, Debug)]
 struct UiDetail {
-    /// The Agent this readback is of: every control checks it against the
-    /// open Agent before binding to the generation and turn below.
-    agent: String,
-    generation: i64,
-    active_turn: Option<String>,
+    /// Shared with the Details panel; controls bind to this exact readback.
+    reply: Arc<AgentGetResponse>,
     pending: Vec<UiPending>,
-    harness: String,
+    /// Configure can refresh these independently after an expired receipt.
     settings: configure::Settings,
-    state: eliot_core::AgentState,
-    /// Observe-only Agents reject native control verbs.
-    observe_only: bool,
-    /// Retained project identity and optional distinct authorization scope.
-    project: String,
-    project_scope: Option<String>,
-    parent: Option<String>,
-    /// Actual task checkout, which can differ from its project on a worktree.
-    workspace: Option<String>,
-    project_instructions: Option<Vec<String>>,
-    /// The routing decision recorded at admission (None: an explicit
-    /// profile or harness).
-    routing: Option<eliot_core::RoutingDecision>,
-    /// The latest Owner stop or interrupt the daemon retained as refused.
-    control_failure: Option<eliot_core::api::AgentControlFailure>,
-    /// The task's Git branch.
-    branch: Option<String>,
-    /// The branch or commit the task's worktree was made from (`base_ref`).
-    base_ref: Option<String>,
-    /// The frozen hierarchy root: the task this Agent works under (itself
-    /// for a task).
-    root: String,
-    /// When the Agent was created (ms since the epoch).
-    created_at: i64,
-    /// The hold on the Agent's frozen account or profile, if any.
-    provider_hold: Option<eliot_core::api::AgentProviderHold>,
-    /// The session's context fill, when the harness reports the tokens
-    /// used.
-    context: Option<ContextFill>,
-    /// With no Eliot Goal installed, the first linked input as the Goal
-    /// objective (`default_goal_objective`, automation.md "Default Goal
-    /// objective"): the header and the Goal dialog show it.
-    default_goal_objective: Option<String>,
+}
+
+impl UiDetail {
+    fn agent(&self) -> &eliot_core::Agent {
+        &self.reply.agent
+    }
+
+    fn context(&self) -> Option<ContextFill> {
+        let usage = self.reply.session_usage.as_ref()?;
+        let fill = ContextFill {
+            used: usage.context_used_tokens.filter(|used| *used >= 0),
+            window: usage.context_window_tokens.filter(|window| *window > 0),
+            observed_at: usage.observed_at,
+        };
+        (fill.used.is_some() || fill.window.is_some()).then_some(fill)
+    }
+
+    fn turn_control(&self) -> Option<BoundAction> {
+        let agent = self.agent();
+        let turn = agent.active_turn.as_deref()?;
+        (!agent.observe_only).then(|| BoundAction::turn_control(&agent.id, agent.generation, turn))
+    }
+
+    fn resumable(&self) -> bool {
+        let agent = self.agent();
+        matches!(
+            agent.state,
+            eliot_core::AgentState::Stopped
+                | eliot_core::AgentState::Failed
+                | eliot_core::AgentState::Lost
+        ) && agent.active_turn.is_none()
+            && !agent.observe_only
+    }
 }
 
 /// Admission of one draft submission (Send, Steer or Resume): bound Agent,
@@ -715,7 +712,7 @@ fn read_agent_row(data_dir: &Path, id: &str) -> MutationResult<UiAgent> {
     Ok(UiAgent::from_read(&reply.agent, listed))
 }
 
-fn detail_from(reply: &AgentGetResponse) -> UiDetail {
+fn detail_from(reply: &Arc<AgentGetResponse>) -> UiDetail {
     let pending = reply
         .agent
         .pending
@@ -741,35 +738,9 @@ fn detail_from(reply: &AgentGetResponse) -> UiDetail {
         })
         .collect();
     UiDetail {
-        agent: reply.agent.id.clone(),
-        generation: reply.agent.generation,
-        active_turn: reply.agent.active_turn.clone(),
+        reply: Arc::clone(reply),
         pending,
-        harness: reply.agent.harness.clone(),
         settings: configure::Settings::from_reply(reply),
-        state: reply.agent.state,
-        observe_only: reply.agent.observe_only,
-        project: reply.agent.project.clone(),
-        project_scope: reply.agent.project_scope.clone(),
-        parent: reply.agent.parent.clone(),
-        workspace: reply.agent.workspace.clone(),
-        project_instructions: crate::monitor_view::project_instruction_lines(reply),
-        routing: reply.agent.profile_choice.clone(),
-        control_failure: reply.last_control_failure.clone(),
-        branch: reply.agent.branch.clone(),
-        base_ref: reply.agent.base_ref.clone(),
-        root: reply.agent.root.clone(),
-        created_at: reply.agent.created_at,
-        provider_hold: reply.provider_hold.clone(),
-        context: reply.session_usage.as_ref().and_then(|usage| {
-            let fill = ContextFill {
-                used: usage.context_used_tokens.filter(|used| *used >= 0),
-                window: usage.context_window_tokens.filter(|window| *window > 0),
-                observed_at: usage.observed_at,
-            };
-            (fill.used.is_some() || fill.window.is_some()).then_some(fill)
-        }),
-        default_goal_objective: reply.default_goal_objective.clone(),
     }
 }
 
