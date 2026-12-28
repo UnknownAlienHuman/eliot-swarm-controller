@@ -744,7 +744,7 @@ impl Store {
                 return Ok(Vec::new());
             }
             let mut state = load_task_execution_state_on(tx, &current.task_id)?;
-            let (workflow_rev, workflow) = crate::tasks::accepted_task_workflow(tx)?;
+            let (workflow_rev, _) = crate::tasks::accepted_task_workflow(tx)?;
             let mut events = Vec::new();
             if state.status == TaskStatus::Held {
                 let review = reduce_task_execution(&state, &TaskExecutionEvent::AggregateChildrenDone)?;
@@ -770,9 +770,7 @@ impl Store {
             let routes = definitions::routes(tx)?;
             let mut selected = None;
             for choice in choices {
-                if workflow.review.independence == "require"
-                    && choice.independence == core::RouteIndependence::SameModel
-                {
+                if choice.independence != core::RouteIndependence::OtherFamily {
                     continue;
                 }
                 let Some(route) = routes.definition.as_ref().and_then(|definition| {

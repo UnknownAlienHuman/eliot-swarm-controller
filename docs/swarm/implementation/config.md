@@ -145,7 +145,7 @@ artifact = "subject.commit"    # Candidate.commit либо frozen base_oid дл�
 
 [review]
 enabled = true                # политика проекта, а не обязательство каждой задачи
-independence = "prefer"       # prefer: лучшая доступная независимость ревьюера и разборщика, работа не ждёт; require: ждать маршрут другой модели (routing.md)
+independence = "prefer"       # prefer: разборщик берёт лучшую доступную независимость и не ждёт; reviewer всегда ждёт другую семью; require: разборщик ждёт другую модель (routing.md)
 
 [plan]
 manager = "auto"               # auto: менеджера цели назначает controller; owner: только task.manager.start

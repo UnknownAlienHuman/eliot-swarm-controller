@@ -1948,11 +1948,20 @@ pub fn catalog_cursor(harness: &str, id: &str) -> String {
 
 /// Lowercase model-family stem for reviewer-independence checks, derived from
 /// the leading alphabetic stem of the model leaf (provider prefix stripped).
-/// For example `qwen2.5-coder` yields `qwen` and `llama3.1-70b` yields
-/// `llama`. Returns `None` when the id carries no usable stem: empty ids
-/// and the `auto`/`default` placeholders.
+/// A vendor tag is not the model: `meta-` is stripped first, so one model
+/// keeps one family whatever the provider or vendor prefix (backlog 1k).
+/// For example `qwen2.5-coder` yields `qwen`, `llama3.1-70b` yields `llama`,
+/// and `command-code/meta-muse-ember-1.1` yields `muse`. Returns `None` when
+/// the id carries no usable stem: empty ids and the `auto`/`default`
+/// placeholders.
 pub fn model_family(id: &str) -> Option<String> {
     let leaf = id.rsplit('/').next()?.trim();
+    let leaf = if leaf.len() > b"meta-".len() && leaf.as_bytes()[..5].eq_ignore_ascii_case(b"meta-")
+    {
+        &leaf[5..]
+    } else {
+        leaf
+    };
     let family: String = leaf
         .chars()
         .take_while(|ch| ch.is_ascii_alphabetic())

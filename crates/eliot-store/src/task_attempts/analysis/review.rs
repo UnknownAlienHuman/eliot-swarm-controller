@@ -34,12 +34,18 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &scope.task)?;
-            if state.rev != scope.rev || state.r#gen != scope.r#gen || !review_slot_available(tx, &state)? {
+            if state.rev != scope.rev
+                || state.r#gen != scope.r#gen
+                || !review_slot_available(tx, &state)?
+            {
                 return Ok(Vec::new());
             }
             let review = require_review_input(tx, &state)?;
             if review.subject != *subject || review.author.attempt_id == scope.attempt_id {
-                return Err(Error::new(ErrorCode::StaleSubject, "Reviewer admission differs from the frozen result"));
+                return Err(Error::new(
+                    ErrorCode::StaleSubject,
+                    "Reviewer admission differs from the frozen result",
+                ));
             }
             if matches!(subject, TaskVerdictSubject::CodeCandidate { .. }) {
                 let clean = match &review.clean_scan_key {
@@ -53,25 +59,25 @@ impl Store {
             }
             let author = review_author_route(tx, &review.author)?;
             let admission = admit_independent_attempt_tx(
-                tx, &state, &author, choices, scope, Some(&review), now,
+                tx,
+                &state,
+                &author,
+                choices,
+                scope,
+                Some(&review),
+                now,
             )?;
             let mut events = admission.events;
             let Some(independence) = admission.value else {
                 return Ok(events);
             };
             record_review_assignment_tx(tx, scope, subject, now)?;
-            if independence == RouteIndependence::SameModel {
-                events.push(insert_task_event(
-                    tx, now, "x.user.notify", &scope.task,
-                    json!({
-                        "title":"Review assigned to the same model",
-                        "message":"Swarm will run the reviewer in a fresh session using the author's model.",
-                        "task_id":scope.task,"attempt_id":scope.attempt_id,"independence":independence,
-                    }),
-                )?);
-            }
             events.push(insert_task_event(
-                tx, now, "task.review_admitted", &scope.task, json!({"scope":scope,"subject":subject,"independence":independence}),
+                tx,
+                now,
+                "task.review_admitted",
+                &scope.task,
+                json!({"scope":scope,"subject":subject,"independence":independence}),
             )?);
             Ok(events)
         })

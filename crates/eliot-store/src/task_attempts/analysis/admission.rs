@@ -219,6 +219,11 @@ pub(super) fn admit_independent_attempt_tx(
     let mut held_count = 0usize;
     let mut held_scope = None;
     for choice in choices {
+        // Reviewer admission always needs another family (backlog 1k);
+        // an analyst keeps the configured policy.
+        if choice.independence != RouteIndependence::OtherFamily && review.is_some() {
+            continue;
+        }
         if workflow.review.independence == "require"
             && choice.independence == RouteIndependence::SameModel
         {
@@ -307,12 +312,7 @@ pub(super) fn admit_independent_attempt_tx(
                     events,
                 });
             }
-            let reason = if workflow.review.independence == "require" {
-                "review_independent_route"
-            } else {
-                "review_route"
-            };
-            tasks::sync_task_wait_tx(tx, &scope.task, Some(reason), now)?;
+            tasks::sync_task_wait_tx(tx, &scope.task, Some("review_independent_route"), now)?;
         }
         return Ok(Change::without_events(None));
     };

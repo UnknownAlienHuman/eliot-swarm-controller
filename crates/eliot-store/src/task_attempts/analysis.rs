@@ -256,13 +256,24 @@ impl Store {
                         }
                     }
                     let workflow = task_verdict_workflow(tx, &scope.task)?;
-                    if aggregate {
-                        if !matches!(review.subject, TaskVerdictSubject::Report { .. }) {
-                            return Err(Error::new(ErrorCode::StaleSubject, "Aggregate review requires its frozen report"));
-                        }
-                        if workflow.review.independence == "require" && independence == RouteIndependence::SameModel {
-                            return Err(Error::new(ErrorCode::NotAllowed, "Aggregate review requires an independent route"));
-                        }
+                    if aggregate && !matches!(review.subject, TaskVerdictSubject::Report { .. }) {
+                        return Err(Error::new(ErrorCode::StaleSubject, "Aggregate review requires its frozen report"));
+                    }
+                    // Backlog 1k: another family is verified at acceptance
+                    // against the actual author binding, whatever the policy.
+                    let author_binding = review_author_route(tx, &review.author)?;
+                    let author_family = analysis_author_family_on(tx, &author_binding)?;
+                    let reviewer_family = analysis_author_family_on(tx, &attempt.route_binding)?;
+                    let other_family = reviewer_family.as_deref().is_some_and(|family| {
+                        RouteIndependence::compare(
+                            &author_binding.model,
+                            author_family.as_deref(),
+                            &attempt.route_binding.model,
+                            family,
+                        ) == RouteIndependence::OtherFamily
+                    });
+                    if !other_family {
+                        return Err(Error::new(ErrorCode::NotAllowed, "Review requires a reviewer from another family"));
                     }
                     let approved = request.verdict == TaskVerdictDecision::Accept;
                     if approved {
