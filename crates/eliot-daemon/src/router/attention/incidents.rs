@@ -165,12 +165,7 @@ pub(super) async fn persist_loss_report(
     state: &Arc<Mutex<AttentionState>>,
     key: &IncidentKey,
 ) -> Result<()> {
-    let resume_enabled = state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .config
-        .agent_lost
-        .enabled;
+    let resume_enabled = router.attention_config().agent_lost.enabled;
     let Some((incident_id, delivery)) = ({
         let state = state.lock().unwrap_or_else(|error| error.into_inner());
         state.active.get(key).map(|incident| {
@@ -267,36 +262,21 @@ pub(super) async fn report_cleared_incidents(
                         "recovery process observation is unavailable",
                     )
                 })?;
-                let report =
-                    build_report(
-                        captured,
-                        key.kind,
-                        ReportContext {
-                            phase: ReportPhase::Recovery,
-                            incident_id: incident.incident_id.clone(),
-                            activity: "condition_cleared".to_owned(),
-                            observed_at: now_ms(),
-                            suspicion_window: match key.kind {
-                                IncidentKind::NoProgress => Some(Duration::from_secs(
-                                    thresholds.no_progress.threshold_secs as u64,
-                                )),
-                                IncidentKind::CodeProgress => Some(Duration::from_secs(
-                                    thresholds.no_code_progress.threshold_secs as u64,
-                                )),
-                                IncidentKind::ChildrenUnattended
-                                | IncidentKind::SourceUnhealthy => None,
-                            },
-                            threshold_basis: match key.kind {
-                                IncidentKind::NoProgress => Some(thresholds.no_progress),
-                                IncidentKind::CodeProgress => Some(thresholds.no_code_progress),
-                                IncidentKind::ChildrenUnattended
-                                | IncidentKind::SourceUnhealthy => None,
-                            },
-                            trigger_event_seq: None,
-                            native_status: NativeStatus::not_requested(),
-                            process_observation: process_observation.clone(),
-                        },
-                    );
+                let report = build_report(
+                    captured,
+                    key.kind,
+                    ReportContext {
+                        phase: ReportPhase::Recovery,
+                        incident_id: incident.incident_id.clone(),
+                        activity: "condition_cleared".to_owned(),
+                        observed_at: now_ms(),
+                        suspicion_window: None,
+                        threshold_basis: thresholds.for_kind(key.kind),
+                        trigger_event_seq: None,
+                        native_status: NativeStatus::not_requested(),
+                        process_observation: process_observation.clone(),
+                    },
+                );
                 let delivery = freeze_report(report);
                 let mut state_guard = state.lock().unwrap_or_else(|error| error.into_inner());
                 let Some(current) = state_guard.active.get_mut(&key) else {
@@ -401,77 +381,36 @@ fn recovery_candidates(
         .collect()
 }
 
-fn incident_condition_cleared(
+pub(super) fn incident_condition_cleared(
     key: &IncidentKey,
     incident: &ActiveIncident,
     captured: &CapturedAgent,
 ) -> bool {
-    match key.kind {
-        IncidentKind::ChildrenUnattended => false,
-        IncidentKind::SourceUnhealthy => {
-            captured.source_healthy == Some(true)
-                && !source_is_unhealthy(captured.agent.state, &captured.source_states)
-        }
+    let agent = &captured.agent;
+    let healthy = captured.source_healthy == Some(true);
+    let progressed = match key.kind {
+        IncidentKind::ChildrenUnattended => return false,
+        IncidentKind::SourceUnhealthy => return healthy,
         IncidentKind::NoProgress => {
-            if captured.agent.state == AgentState::Stopped {
-                return true;
-            }
-            let progressed =
-                timestamp_advanced(captured.progress_basis_at, incident.baseline_progress_at)
-                    || timestamp_advanced(
-                        captured.last_model_progress_at,
-                        incident.baseline_model_progress_at,
-                    );
-            if progressed {
-                return true;
-            }
-            if captured.source_healthy != Some(true) {
-                return false;
-            }
-            let waiting =
-                captured.agent.state == AgentState::Waiting || !captured.agent.pending.is_empty();
-            let idle =
-                captured.agent.state == AgentState::Idle && captured.agent.active_turn.is_none();
-            let turn_changed = captured
-                .agent
-                .active_turn
-                .as_deref()
-                .is_some_and(|turn_id| key.turn_id.as_deref() != Some(turn_id));
-            waiting || idle || turn_changed
+            captured.progress_basis_at > incident.baseline_progress_at
+                || captured.last_model_progress_at > incident.baseline_model_progress_at
+                || (healthy && (agent.state == AgentState::Waiting || !agent.pending.is_empty()))
         }
         IncidentKind::CodeProgress => {
-            if captured.agent.state == AgentState::Stopped {
-                return true;
-            }
-            let progressed = captured
+            captured
                 .code_progress
                 .as_ref()
                 .and_then(|cp| cp.last_code_progress_at)
-                .is_some_and(|at| at > incident.baseline_progress_at.unwrap_or(0));
-            if progressed {
-                return true;
-            }
-            if captured.source_healthy != Some(true) {
-                return false;
-            }
-            let idle =
-                captured.agent.state == AgentState::Idle && captured.agent.active_turn.is_none();
-            let turn_changed = captured
-                .agent
-                .active_turn
-                .as_deref()
-                .is_some_and(|turn_id| key.turn_id.as_deref() != Some(turn_id));
-            idle || turn_changed
+                > incident.baseline_progress_at
         }
-    }
-}
-
-fn timestamp_advanced(current: Option<i64>, baseline: Option<i64>) -> bool {
-    match (current, baseline) {
-        (Some(current), Some(baseline)) => current > baseline,
-        (Some(_), None) => true,
-        _ => false,
-    }
+    };
+    agent.state == AgentState::Stopped
+        || progressed
+        || (healthy
+            && match &agent.active_turn {
+                Some(turn) => key.turn_id.as_ref() != Some(turn),
+                None => agent.state == AgentState::Idle,
+            })
 }
 
 pub(super) fn freeze_report(report: AttentionReport) -> FrozenReport {
@@ -580,10 +519,9 @@ pub(super) async fn deliver_active_incident(
 pub(super) fn desired_incident(
     captured: &CapturedAgent,
     config: &crate::config::AttentionConfig,
-    no_progress_window: Duration,
-    no_code_window: Duration,
+    thresholds: super::PairAttentionThresholds,
+    children_window: Duration,
 ) -> Option<(IncidentKey, String)> {
-    let children_window = super::attention_duration(config.children_unattended.threshold_secs);
     if config.children_unattended.enabled
         && let Some(activity) = child_attention_activity(captured, children_window)
     {
@@ -599,8 +537,11 @@ pub(super) fn desired_incident(
     }
     if config.source_unhealthy.enabled
         && captured.agent.state != AgentState::Stopped
-        && source_is_unhealthy(captured.agent.state, &captured.source_states)
+        && captured.source_healthy == Some(false)
     {
+        if super::owned_exit_source(captured) {
+            return None;
+        }
         return Some((
             IncidentKey {
                 agent: captured.agent.id.clone(),
@@ -612,63 +553,47 @@ pub(super) fn desired_incident(
         ));
     }
 
-    let no_code_threshold_ms = i64::try_from(no_code_window.as_millis()).ok()?;
-    if config.no_code_progress.enabled
+    let turn = captured.agent.active_turn.as_ref()?;
+    if captured.agent.state != AgentState::Busy
+        || captured.source_healthy != Some(true)
+        || !captured.agent.pending.is_empty()
+    {
+        return None;
+    }
+    let age = captured.progress_age_ms?;
+    let no_code_threshold_ms = thresholds.no_code_progress.threshold_secs * 1_000;
+    let (kind, activity) = if config.no_code_progress.enabled
+        && age < no_code_threshold_ms
+        && captured.agent.workspace.is_some()
         && !is_read_only_or_audit_profile(
             &captured.agent,
             HarnessCapabilities::declarations()
                 .iter()
                 .flat_map(|(_, caps)| caps.profile.read_only_markers.iter().copied()),
         )
-        && captured.agent.workspace.is_some()
-        && captured.agent.state == AgentState::Busy
-        && captured.source_healthy == Some(true)
-        && captured.agent.active_turn.is_some()
-        && captured.agent.pending.is_empty()
-        && captured
-            .progress_age_ms
-            .is_some_and(|age| age < no_code_threshold_ms)
         && code_progress_basis(captured).is_some_and(|at| {
             now_ms()
                 .checked_sub(at)
                 .is_some_and(|age| age >= no_code_threshold_ms)
-        })
-    {
-        let activity = "no_code_progress".to_owned();
-        return Some((
-            IncidentKey {
-                agent: captured.agent.id.clone(),
-                generation: captured.agent.generation,
-                kind: IncidentKind::CodeProgress,
-                turn_id: captured.agent.active_turn.clone(),
-            },
-            activity,
-        ));
-    }
-
-    if !config.no_progress.enabled {
+        }) {
+        (IncidentKind::CodeProgress, "no_code_progress".to_owned())
+    } else if config.no_progress.enabled && age >= thresholds.no_progress.threshold_secs * 1_000 {
+        let activity = match captured.tool_coverage {
+            eliot_store::ActiveToolCoverage::Clear => "no_progress_suspected".to_owned(),
+            _ => activity_context(captured),
+        };
+        (IncidentKind::NoProgress, activity)
+    } else {
         return None;
-    }
-    let threshold_ms = i64::try_from(no_progress_window.as_millis()).ok()?;
-    if captured.agent.state != AgentState::Busy
-        || captured.agent.active_turn.is_none()
-        || captured.source_healthy != Some(true)
-        || !captured.agent.pending.is_empty()
-        || !captured
-            .progress_age_ms
-            .is_some_and(|age| age >= threshold_ms)
-    {
-        return None;
-    }
-    let turn_id = captured.agent.active_turn.clone()?;
+    };
     Some((
         IncidentKey {
             agent: captured.agent.id.clone(),
             generation: captured.agent.generation,
-            kind: IncidentKind::NoProgress,
-            turn_id: Some(turn_id),
+            kind,
+            turn_id: Some(turn.clone()),
         },
-        activity_classification(captured, no_progress_window),
+        activity,
     ))
 }
 /// When the active turn last made code progress: the later of the
@@ -706,30 +631,6 @@ pub(super) fn child_attention_activity(
     } else {
         None
     }
-}
-
-fn activity_classification(captured: &CapturedAgent, suspicion_window: Duration) -> String {
-    let context = activity_context(captured);
-    if matches!(
-        context.as_str(),
-        "waiting_approval"
-            | "waiting_question"
-            | "waiting_request"
-            | "active_tool"
-            | "tool_coverage_unknown"
-    ) {
-        return context;
-    }
-    let threshold_ms = i64::try_from(suspicion_window.as_millis()).unwrap_or(i64::MAX);
-    if captured.agent.state == AgentState::Busy
-        && captured.source_healthy == Some(true)
-        && captured
-            .progress_age_ms
-            .is_some_and(|age| age >= threshold_ms)
-    {
-        return "no_progress_suspected".to_owned();
-    }
-    context
 }
 
 pub(super) fn activity_context(captured: &CapturedAgent) -> String {
@@ -816,9 +717,7 @@ fn incident_identity(captured: &CapturedAgent, kind: IncidentKind, activity: &st
         let mut sources = captured
             .source_states
             .iter()
-            .filter(|source| {
-                source_is_unhealthy(captured.agent.state, std::slice::from_ref(source))
-            })
+            .filter(|source| source_is_unhealthy(captured.agent.state, source))
             .map(|source| {
                 format!(
                     "{}:{}:{}:{}:{}",

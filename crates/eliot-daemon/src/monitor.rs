@@ -209,13 +209,14 @@ struct Target {
     workspace: Option<WorkspaceProcessContext>,
     observe: Mutex<ObserveTracker>,
     pinned_wake: Mutex<Option<(ProcessIdentity, crate::platform::PinnedProcess)>>,
-    turn_progress: Mutex<(u64, TurnProgress)>,
+    // The epoch fences queued stall writes; only the detector measures silence.
+    turn_progress: Mutex<(u64, Option<TurnProgress>)>,
 }
 
-#[derive(Default)]
 struct TurnProgress {
-    observed: Option<(String, Option<CommandScope>, StallDetector)>,
-    pulse: Option<(String, Option<CommandScope>)>,
+    turn_id: String,
+    scope: Option<CommandScope>,
+    detector: StallDetector,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1059,7 +1060,11 @@ impl Monitoring {
             state: agent.state,
             processes,
             last_model_progress,
-            source_healthy: sources.ok().and_then(native_sources_healthy),
+            source_healthy: sources
+                .and_then(decode_source_states)
+                .ok()
+                .as_deref()
+                .and_then(native_sources_healthy),
             workspace,
             git,
             cacheable,
@@ -2387,25 +2392,14 @@ impl Monitoring {
         result: Result<ProcessSnapshot>,
         sampled_at: i64,
     ) -> Result<()> {
-        if matches!(target.key, ProcessKey::Task(_)) {
-            match result {
-                Ok(snapshot) => {
-                    return self
-                        .observe_turn_progress(target, &snapshot, sampled_at)
-                        .await;
-                }
-                Err(error) => {
-                    target.turn_progress.lock_recover().1.observed = None;
-                    return Err(error);
-                }
-            }
-        }
         let mut snapshot = match result {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                target.turn_progress.lock_recover().1.observed = None;
-                target.cache.lock_recover().error = Some(error.code.as_str().to_owned());
-                let _ = self.set_source_status(target, "error", false).await;
+                target.turn_progress.lock_recover().1 = None;
+                if !matches!(target.key, ProcessKey::Task(_)) {
+                    target.cache.lock_recover().error = Some(error.code.as_str().to_owned());
+                    let _ = self.set_source_status(target, "error", false).await;
+                }
                 return Err(error);
             }
         };
@@ -2416,16 +2410,18 @@ impl Monitoring {
                     sample.record.role = context.role.to_owned();
                 }
             }
+        } else {
+            self.observe_turn_progress(target, &snapshot, sampled_at)
+                .await?;
+            if matches!(target.key, ProcessKey::Task(_)) {
+                return Ok(());
+            }
         }
         let final_exit = snapshot.complete
             && snapshot
                 .samples
                 .iter()
                 .all(|sample| sample.record.state == ProcessState::Exited);
-        if matches!(target.key, ProcessKey::Agent(..)) {
-            self.observe_turn_progress(target, &snapshot, sampled_at)
-                .await?;
-        }
         let observed = {
             let mut store = self.inner.store.admission().await;
             let mut result = Ok(());
@@ -2505,7 +2501,7 @@ impl Monitoring {
             .iter()
             .find(|sample| sample.record.role == "plugin")
         else {
-            target.turn_progress.lock_recover().1.observed = None;
+            target.turn_progress.lock_recover().1 = None;
             return Ok(());
         };
         let activity = target.observer.activity_snapshot();
@@ -2522,37 +2518,35 @@ impl Monitoring {
         let turn = match turn {
             Ok(Some(turn)) => turn,
             outcome => {
-                target.turn_progress.lock_recover().1.observed = None;
+                target.turn_progress.lock_recover().1 = None;
                 return outcome.map(|_| ());
             }
         };
         let (pulse_at_sample, quiet_ms) = {
             let mut sample = target.turn_progress.lock_recover();
             let pulse_at_sample = sample.0;
-            let progress = &mut sample.1;
-            let pulse_seq = progress
-                .pulse
+            if sample
+                .1
                 .as_ref()
-                .filter(|(id, scope)| *id == turn.turn_id && scope.as_ref() == turn.task_scope())
-                .map_or(0, |_| pulse_at_sample);
-            let observed = progress
-                .observed
-                .get_or_insert_with(|| new_turn_observation(&turn));
-            if observed.0 != turn.turn_id || observed.1.as_ref() != turn.task_scope() {
-                *observed = new_turn_observation(&turn);
+                .is_some_and(|p| p.turn_id != turn.turn_id || p.scope.as_ref() != turn.task_scope())
+            {
+                sample.1 = None;
             }
-            let native_seq = u64::try_from(turn.native_seq)
-                .unwrap_or_default()
-                .saturating_add(pulse_seq);
+            let progress = sample.1.get_or_insert_with(|| TurnProgress {
+                turn_id: turn.turn_id.clone(),
+                scope: turn.task_scope().cloned(),
+                detector: StallDetector::new(SAMPLE_INTERVAL * 3),
+            });
+            let native_seq = u64::try_from(turn.native_seq).unwrap_or_default();
             let observed_at = std::time::Instant::now();
-            if observed
-                .2
+            if progress
+                .detector
                 .observe(observed_at, native_seq, activity, NATIVE_PROGRESS_WINDOW)
                 != StallObservation::Stalled
             {
                 return Ok(());
             }
-            let quiet = observed.2.observed_quiet_duration(observed_at);
+            let quiet = progress.detector.observed_quiet_duration(observed_at);
             (pulse_at_sample, quiet.as_millis() as u64)
         };
         let (Some(cpu_time_ns), Some(read_bytes), Some(written_bytes)) = (
@@ -2783,25 +2777,13 @@ impl Target {
         let mut sample = self.turn_progress.lock_recover();
         if sample
             .1
-            .observed
             .as_ref()
-            .is_some_and(|(id, observed_scope, _)| id != turn || *observed_scope != scope)
+            .is_some_and(|p| p.turn_id == turn && p.scope == scope)
         {
-            return;
+            sample.0 = sample.0.wrapping_add(1);
+            sample.1 = None;
         }
-        sample.0 = sample.0.saturating_add(1);
-        sample.1.pulse = Some((turn.to_owned(), scope));
     }
-}
-
-fn new_turn_observation(
-    turn: &eliot_store::NativeTurnProgress,
-) -> (String, Option<CommandScope>, StallDetector) {
-    (
-        turn.turn_id.clone(),
-        turn.task_scope().cloned(),
-        StallDetector::new(SAMPLE_INTERVAL * 3),
-    )
 }
 
 fn verified_file_hints(workspace: &str, input: &GitBindingInput) -> (Vec<FileChangeHint>, bool) {
@@ -2861,14 +2843,23 @@ fn verified_file_hints(workspace: &str, input: &GitBindingInput) -> (Vec<FileCha
     (hints, gap)
 }
 
+pub(crate) fn decode_source_states(sources: Vec<Value>) -> Result<Vec<SourceState>> {
+    sources
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<serde_json::Result<_>>()
+        .or_json_error(
+            ErrorCode::Internal,
+            "Agent source state projection is invalid",
+        )
+}
+
 /// Only committed owners of native lifecycle families determine live-source health.
 /// Retained gap boundaries and predecessors without those families are independent.
-fn native_sources_healthy(states: Vec<Value>) -> Option<bool> {
+pub(crate) fn native_sources_healthy(states: &[SourceState]) -> Option<bool> {
     let mut selected = false;
     let mut unknown = false;
-    let mut unhealthy = false;
     for state in states {
-        let state: SourceState = serde_json::from_value(state).ok()?;
         if matches!(
             state.source.as_str(),
             "daemon" | "os" | "git" | "workspace_process"
@@ -2883,17 +2874,11 @@ fn native_sources_healthy(states: Vec<Value>) -> Option<bool> {
         selected = true;
         match (state.state.as_str(), state.health.as_str()) {
             ("open", "ok") => {}
-            ("closed", _) | ("open", "slow" | "stale" | "error") => unhealthy = true,
+            ("closed", _) | ("open", "slow" | "stale" | "error") => return Some(false),
             _ => unknown = true,
         }
     }
-    if unhealthy {
-        Some(false)
-    } else if selected && !unknown {
-        Some(true)
-    } else {
-        None
-    }
+    (selected && !unknown).then_some(true)
 }
 
 fn age_ms(now: i64, timestamp: i64) -> Option<i64> {

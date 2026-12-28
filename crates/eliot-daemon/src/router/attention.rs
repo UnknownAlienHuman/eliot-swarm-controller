@@ -89,7 +89,6 @@ struct AttentionState {
     sweep_waiter: Option<oneshot::Sender<()>>,
     // A blocked resume needs a new signal or sweep, not a self-triggered retry.
     retry_loss_seq: Option<i64>,
-    config: crate::config::AttentionConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -128,6 +127,16 @@ struct PairAttentionThresholds {
     no_code_progress: AttentionThreshold,
 }
 
+impl PairAttentionThresholds {
+    fn for_kind(self, kind: IncidentKind) -> Option<AttentionThreshold> {
+        match kind {
+            IncidentKind::NoProgress => Some(self.no_progress),
+            IncidentKind::CodeProgress => Some(self.no_code_progress),
+            IncidentKind::ChildrenUnattended | IncidentKind::SourceUnhealthy => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ActiveIncident {
     incident_id: String,
@@ -137,6 +146,20 @@ struct ActiveIncident {
     recovery_delivery: Option<FrozenReport>,
     /// A loss delivery is terminal. No recovery follows a lost Agent.
     is_loss: bool,
+}
+
+impl ActiveIncident {
+    fn new(delivery: FrozenReport) -> Self {
+        let report = &delivery.report;
+        Self {
+            incident_id: report.incident_id.clone(),
+            baseline_progress_at: report.code_progress_at.or(report.progress_basis_at),
+            baseline_model_progress_at: report.last_model_progress_at,
+            is_loss: report.reason == "agent_lost",
+            incident_delivery: Some(delivery),
+            recovery_delivery: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -293,7 +316,7 @@ enum Trigger {
 }
 
 fn attention_duration(threshold_secs: Option<i64>) -> Duration {
-    Duration::from_secs(threshold_secs.unwrap_or(15 * 60) as u64)
+    Duration::from_secs(threshold_secs.unwrap_or(ATTENTION_THRESHOLD_FLOOR_SECS) as u64)
 }
 
 fn attention_threshold(samples_ms: &[i64], configured_secs: Option<i64>) -> AttentionThreshold {
@@ -455,9 +478,8 @@ pub(crate) async fn run_attention(
     let mut liveness_ticks = interval(Duration::from_secs(180));
     liveness_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut previous_stuck = eliot_store::StuckStates::new();
-    let mut liveness_result: Option<oneshot::Receiver<Result<eliot_store::StuckStates>>> = None;
-    let suspicion_window = attention_duration(attention_config.no_progress.threshold_secs);
-    let mut checks = Checks::new(attention_config, suspicion_window);
+    let mut liveness = JoinSet::new();
+    let mut checks = Checks::new(attention_config);
     let mut tasks = JoinSet::new();
     let mut scans = JoinSet::new();
     let mut lagged = false;
@@ -520,18 +542,11 @@ pub(crate) async fn run_attention(
                     ),
                 }
             }
-            _ = liveness_ticks.tick(), if liveness_result.is_none() => {
-                let (sender, receiver) = oneshot::channel();
+            _ = liveness_ticks.tick(), if liveness.is_empty() => {
                 let router = router.clone();
-                tasks.spawn(async move {
-                    let _ = sender.send(router.sweep_liveness().await);
-                });
-                liveness_result = Some(receiver);
+                liveness.spawn(async move { router.sweep_liveness().await });
             }
-            result = async { liveness_result.as_mut().expect("pending sweep").await },
-                if liveness_result.is_some() =>
-            {
-                liveness_result = None;
+            Some(result) = liveness.join_next(), if !liveness.is_empty() => {
                 let result = result.unwrap_or_else(|_| Err(eliot_core::Error::new(
                     ErrorCode::Internal, "owner inbox sweep ended without a sample",
                 )));
@@ -545,12 +560,12 @@ pub(crate) async fn run_attention(
                     }
                     Err(error) => {
                         previous_stuck.clear();
-                    crate::logging::record(
-                        &router.secret_policy_snapshot(),
-                        "daemon.liveness_sweep_failed",
-                        &[],
-                        Some(&error),
-                    );
+                        crate::logging::record(
+                            &router.secret_policy_snapshot(),
+                            "daemon.liveness_sweep_failed",
+                            &[],
+                            Some(&error),
+                        );
                     }
                 }
             }
@@ -572,8 +587,8 @@ pub(crate) async fn run_attention(
     }
 
     scans.shutdown().await;
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    liveness.shutdown().await;
+    tasks.shutdown().await;
     Ok(())
 }
 
@@ -599,14 +614,10 @@ async fn inspect_agent(
     check: &CheckGuard,
     agent_id: &str,
     generation: i64,
-    suspicion_window: Duration,
+    config: crate::config::AttentionConfig,
     trigger: Trigger,
 ) -> Result<()> {
     let state = &check.state;
-    let config = state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .config;
     let children_window = attention_duration(config.children_unattended.threshold_secs);
     let trigger_event_seq = match trigger {
         Trigger::SourceEvent { event_seq, .. } => Some(event_seq),
@@ -634,7 +645,7 @@ async fn inspect_agent(
             &captured.agent,
             &captured.source_states,
             captured.progress_basis_at,
-            suspicion_window,
+            attention_duration(config.no_progress.threshold_secs),
         )
         .await?
     {
@@ -695,32 +706,16 @@ async fn inspect_agent(
         let _slot = check.read_slot().await;
         pair_thresholds_for_agent(router, &captured.agent, config).await?
     };
-    let no_progress_window = Duration::from_secs(thresholds.no_progress.threshold_secs as u64);
-    let no_code_progress_window =
-        Duration::from_secs(thresholds.no_code_progress.threshold_secs as u64);
-    let desired = desired_incident(
-        &captured,
-        &config,
-        no_progress_window,
-        no_code_progress_window,
-    );
+    let desired =
+        |agent: &CapturedAgent| desired_incident(agent, &config, thresholds, children_window);
+    let incident = desired(&captured);
     report_cleared_incidents(router, state, &captured, thresholds).await?;
 
-    let Some((key, _activity)) = desired else {
+    let Some((key, _)) = incident else {
         return Ok(());
     };
-    if key.kind == IncidentKind::SourceUnhealthy && owned_exit_source(&captured) {
-        return Ok(());
-    }
     if deliver_active_incident(router, state, &key).await? {
-        if matches!(
-            key.kind,
-            IncidentKind::NoProgress | IncidentKind::CodeProgress
-        ) {
-            steps::advance_time_ladder(router, state, &key, &captured, config, no_progress_window)
-                .await?;
-        }
-        return Ok(());
+        return steps::advance_time_ladder(router, state, &key, &captured, thresholds).await;
     }
     let process_observation = process_observation(router, &captured.agent).await;
     let native_status = if key.kind == IncidentKind::ChildrenUnattended {
@@ -738,17 +733,10 @@ async fn inspect_agent(
     if after_probe.agent.state == AgentState::Lost && key.kind != IncidentKind::ChildrenUnattended {
         return Ok(());
     }
-    let Some((still_key, still_activity)) = desired_incident(
-        &after_probe,
-        &config,
-        no_progress_window,
-        no_code_progress_window,
-    ) else {
+    let Some((still_key, still_activity)) = desired(&after_probe) else {
         return Ok(());
     };
-    if still_key != key
-        || (key.kind == IncidentKind::SourceUnhealthy && owned_exit_source(&after_probe))
-    {
+    if still_key != key {
         return Ok(());
     }
     let report = build_report(
@@ -759,26 +747,14 @@ async fn inspect_agent(
             incident_id: incident_id(&after_probe, key.kind, still_activity.as_str()),
             activity: still_activity,
             observed_at: now_ms(),
-            suspicion_window: match key.kind {
-                IncidentKind::NoProgress => Some(no_progress_window),
-                IncidentKind::CodeProgress => Some(no_code_progress_window),
-                IncidentKind::ChildrenUnattended => Some(children_window),
-                IncidentKind::SourceUnhealthy => None,
-            },
-            threshold_basis: match key.kind {
-                IncidentKind::NoProgress => Some(thresholds.no_progress),
-                IncidentKind::CodeProgress => Some(thresholds.no_code_progress),
-                IncidentKind::ChildrenUnattended | IncidentKind::SourceUnhealthy => None,
-            },
+            suspicion_window: (key.kind == IncidentKind::ChildrenUnattended)
+                .then_some(children_window),
+            threshold_basis: thresholds.for_kind(key.kind),
             trigger_event_seq,
             native_status,
             process_observation,
         },
     );
-    let frozen = freeze_report(report);
-    let incident_id = frozen.report.incident_id.clone();
-    let baseline_progress_at = frozen.report.progress_basis_at;
-    let baseline_model_progress_at = frozen.report.last_model_progress_at;
     {
         let child_guard = if key.kind == IncidentKind::ChildrenUnattended {
             Some(router.inner.store.admission().await)
@@ -794,34 +770,10 @@ async fn inspect_agent(
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .active
-            .insert(
-                key.clone(),
-                ActiveIncident {
-                    incident_id,
-                    baseline_progress_at,
-                    baseline_model_progress_at,
-                    incident_delivery: Some(frozen),
-                    recovery_delivery: None,
-                    is_loss: false,
-                },
-            );
+            .insert(key.clone(), ActiveIncident::new(freeze_report(report)));
     }
-    let _ = deliver_active_incident(router, state, &key).await?;
-    if matches!(
-        key.kind,
-        IncidentKind::NoProgress | IncidentKind::CodeProgress
-    ) {
-        steps::advance_time_ladder(
-            router,
-            state,
-            &key,
-            &after_probe,
-            config,
-            no_progress_window,
-        )
-        .await?;
-    }
-    Ok(())
+    deliver_active_incident(router, state, &key).await?;
+    steps::advance_time_ladder(router, state, &key, &after_probe, thresholds).await
 }
 
 fn owned_exit_source(captured: &CapturedAgent) -> bool {
@@ -966,24 +918,13 @@ async fn inspect_lost_agent(
         report.turn_id = Some(turn_id);
     }
     report.reason = "agent_lost".to_owned();
-    let frozen = freeze_loss_report(report, loss_ts);
-    let incident_id = frozen.report.incident_id.clone();
-    let baseline_progress_at = frozen.report.progress_basis_at;
-    let baseline_model_progress_at = frozen.report.last_model_progress_at;
     state
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .active
         .insert(
             key.clone(),
-            ActiveIncident {
-                incident_id,
-                baseline_progress_at,
-                baseline_model_progress_at,
-                incident_delivery: Some(frozen),
-                recovery_delivery: None,
-                is_loss: true,
-            },
+            ActiveIncident::new(freeze_loss_report(report, loss_ts)),
         );
     persist_loss_report(router, state, &key).await
 }

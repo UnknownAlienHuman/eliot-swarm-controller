@@ -1,48 +1,28 @@
 use super::super::Principal;
 use super::{AttentionReport, CapturedAgent, IncidentKey, IncidentKind, Router};
 use crate::common::{OrJsonError, now_ms};
-use crate::config::AttentionConfig;
 use crate::rpc_latency::StoreChecks as _;
-use eliot_core::ErrorCode;
-use eliot_core::{CommandState, Error, Result, api::CommandSubmitRequest};
+use eliot_core::{Error, ErrorCode, Result, api::CommandSubmitRequest};
 use serde_json::json;
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use tokio::time::timeout;
-
-const STEP_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(15);
+use std::sync::{Arc, Mutex};
 
 pub(super) async fn advance_time_ladder(
     router: &Router,
     state: &Arc<Mutex<super::AttentionState>>,
     key: &IncidentKey,
     captured: &CapturedAgent,
-    config: AttentionConfig,
-    no_progress_window: Duration,
+    thresholds: super::PairAttentionThresholds,
 ) -> Result<()> {
+    // Only a current timed incident selected by desired_incident has a turn.
+    let Some(turn_id) = key.turn_id.as_deref() else {
+        return Ok(());
+    };
     let Some(incident) = ({
         let state = state.lock().unwrap_or_else(|error| error.into_inner());
         state.active.get(key).cloned()
     }) else {
         return Ok(());
     };
-    if incident.is_loss
-        || !matches!(
-            key.kind,
-            IncidentKind::NoProgress | IncidentKind::CodeProgress
-        )
-        || key.turn_id.as_deref() != captured.agent.active_turn.as_deref()
-        || captured.agent.state != eliot_core::AgentState::Busy
-    {
-        return Ok(());
-    }
-    if (key.kind == IncidentKind::NoProgress && !config.no_progress.enabled)
-        || (key.kind == IncidentKind::CodeProgress && !config.no_code_progress.enabled)
-    {
-        return Ok(());
-    }
 
     let report_event = {
         let store = router.inner.store.readers().snapshot()?;
@@ -68,9 +48,6 @@ pub(super) async fn advance_time_ladder(
         return Ok(());
     }
 
-    let Some(turn_id) = key.turn_id.as_deref() else {
-        return Ok(());
-    };
     let question = {
         let store = router.inner.store.readers().snapshot()?;
         store.attention_turn_step(
@@ -82,7 +59,7 @@ pub(super) async fn advance_time_ladder(
         )?
     };
     let notice_after_question =
-        key.kind == IncidentKind::CodeProgress || !config.no_progress.interrupt;
+        key.kind == IncidentKind::CodeProgress || !router.attention_config().no_progress.interrupt;
     let Some((question_seq, question_at)) = question else {
         let point = super::super::attention_inject_point(&captured.agent);
         if let Some(id) = claim_step(
@@ -117,10 +94,10 @@ pub(super) async fn advance_time_ladder(
     if notice_after_question {
         return send_turn_notice(router, key, &report).await;
     }
-    let window_ms = i64::try_from(no_progress_window.as_millis()).unwrap_or(i64::MAX);
+    let window_ms = thresholds.no_progress.threshold_secs * 1_000;
     // A later stall in this turn starts its own observation window, but
     // retains the first question and any subsequent Owner intervention.
-    if !no_progress_is_still_same_episode(captured, &incident)
+    if super::incidents::incident_condition_cleared(key, &incident, captured)
         || now_ms().saturating_sub(question_at.max(report_event.ts)) < window_ms
     {
         return Ok(());
@@ -134,29 +111,9 @@ pub(super) async fn advance_time_ladder(
     )
     .await?
     {
-        submit_step(router, bound_request(key, turn_id, id, "interrupt"), true).await?;
+        submit_interrupt(router, key, turn_id, id).await?;
     }
     send_turn_notice(router, key, &report).await
-}
-
-fn no_progress_is_still_same_episode(
-    captured: &CapturedAgent,
-    incident: &super::ActiveIncident,
-) -> bool {
-    let model_progress = match (
-        captured.last_model_progress_at,
-        incident.baseline_model_progress_at,
-    ) {
-        (Some(current), Some(baseline)) => current > baseline,
-        (Some(_), None) => true,
-        _ => false,
-    };
-    let progress_basis = match (captured.progress_basis_at, incident.baseline_progress_at) {
-        (Some(current), Some(baseline)) => current > baseline,
-        (Some(_), None) => true,
-        _ => false,
-    };
-    !model_progress && !progress_basis
 }
 
 fn question_text(kind: IncidentKind, report: &AttentionReport) -> String {
@@ -277,14 +234,6 @@ async fn claim_step(
     Ok(command_id)
 }
 
-fn bound_request(key: &IncidentKey, turn: &str, id: String, verb: &str) -> CommandSubmitRequest {
-    let mut request = CommandSubmitRequest::new(id, verb);
-    request.target = Some(key.agent.clone());
-    request.expected_generation = Some(key.generation);
-    request.expected_turn_id = Some(turn.to_owned());
-    request
-}
-
 async fn send_turn_notice(
     router: &Router,
     key: &IncidentKey,
@@ -351,8 +300,16 @@ async fn send_turn_notice(
     super::delivery::send_notice(router, &original_report, &operation_id, &operation_id).await
 }
 
-async fn submit_step(router: &Router, request: CommandSubmitRequest, wait: bool) -> Result<()> {
-    let id = request.id.clone();
+async fn submit_interrupt(
+    router: &Router,
+    key: &IncidentKey,
+    turn: &str,
+    id: String,
+) -> Result<()> {
+    let mut request = CommandSubmitRequest::new(id.clone(), "interrupt");
+    request.target = Some(key.agent.clone());
+    request.expected_generation = Some(key.generation);
+    request.expected_turn_id = Some(turn.to_owned());
     let params = serde_json::to_value(request).or_json_error(
         ErrorCode::Internal,
         "attention command could not be encoded",
@@ -367,25 +324,6 @@ async fn submit_step(router: &Router, request: CommandSubmitRequest, wait: bool)
             &[("command", &id)],
             Some(&error),
         );
-        return Ok(());
-    }
-    if wait {
-        let mut progress = router.progress_receiver();
-        let _ = timeout(STEP_SETTLEMENT_TIMEOUT, async {
-            loop {
-                let command = router
-                    .inner
-                    .store
-                    .read(|snapshot| snapshot.get_command(&id))?;
-                if command.is_none_or(|command| {
-                    command.state.is_terminal() || command.state == CommandState::Unknown
-                }) || progress.changed().await.is_err()
-                {
-                    return Ok::<_, Error>(());
-                }
-            }
-        })
-        .await;
     }
     Ok(())
 }

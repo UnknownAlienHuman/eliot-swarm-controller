@@ -11,7 +11,7 @@ use eliot_core::Result;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokio::{
     sync::{Semaphore, SemaphorePermit, oneshot},
@@ -37,16 +37,14 @@ pub(super) struct Checks {
     agents: HashMap<AgentKey, Arc<Mutex<AttentionState>>>,
     sweep_readers: Arc<Semaphore>,
     config: crate::config::AttentionConfig,
-    suspicion_window: Duration,
 }
 
 impl Checks {
-    pub(super) fn new(config: crate::config::AttentionConfig, suspicion_window: Duration) -> Self {
+    pub(super) fn new(config: crate::config::AttentionConfig) -> Self {
         Self {
             agents: HashMap::new(),
             sweep_readers: Arc::new(Semaphore::new(SWEEP_READERS)),
             config,
-            suspicion_window,
         }
     }
 
@@ -57,12 +55,7 @@ impl Checks {
         key: AgentKey,
         trigger: Trigger,
     ) {
-        let state = self.agents.entry(key.clone()).or_insert_with(|| {
-            Arc::new(Mutex::new(AttentionState {
-                config: self.config,
-                ..AttentionState::default()
-            }))
-        });
+        let state = self.agents.entry(key.clone()).or_default();
         let mut next = {
             let mut guard = state.lock().unwrap_or_else(|error| error.into_inner());
             guard.queue(trigger);
@@ -78,13 +71,13 @@ impl Checks {
             armed: true,
         };
         let router = router.clone();
-        let window = self.suspicion_window;
+        let config = self.config;
         let readers = Arc::clone(&self.sweep_readers);
         tasks.spawn(async move {
             while let Some(trigger) = next {
                 guard.sweep_readers =
                     matches!(trigger, Trigger::Sweep).then(|| Arc::clone(&readers));
-                if let Err(error) = run_check(&router, &guard, &key, window, trigger).await {
+                if let Err(error) = run_check(&router, &guard, &key, config, trigger).await {
                     record_error("daemon.attention_check_failed", &error);
                 }
                 next = guard.follow_up();
@@ -319,7 +312,7 @@ async fn run_check(
     router: &Router,
     check: &CheckGuard,
     key: &AgentKey,
-    suspicion_window: Duration,
+    config: crate::config::AttentionConfig,
     trigger: Trigger,
 ) -> Result<()> {
     let state = &check.state;
@@ -332,15 +325,7 @@ async fn run_check(
         retire_superseded_incidents(router, state, key).await?;
         retry_pending_deliveries(router, state).await;
     }
-    inspect_agent(
-        router,
-        check,
-        &key.agent,
-        key.generation,
-        suspicion_window,
-        trigger,
-    )
-    .await
+    inspect_agent(router, check, &key.agent, key.generation, config, trigger).await
 }
 
 async fn retry_pending_deliveries(router: &Router, state: &Arc<Mutex<AttentionState>>) {

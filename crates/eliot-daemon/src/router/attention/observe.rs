@@ -5,6 +5,7 @@ use super::{
     ProcessObservation, ReportContext, Router, SourceFact,
 };
 use crate::common::now_ms;
+use crate::monitor::{decode_source_states, native_sources_healthy};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     ObservationView, SourceState, agent_state_name, process_state_name, stats_coverage_name,
@@ -146,17 +147,7 @@ fn capture_agent_on(
     {
         return Ok(None);
     }
-    let source_states = store
-        .list_source_states(agent_id, generation)?
-        .into_iter()
-        .map(serde_json::from_value::<SourceState>)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Agent source state projection is invalid",
-            )
-        })?;
+    let source_states = decode_source_states(store.list_source_states(agent_id, generation)?)?;
     let (last_model_progress_at, native_progress_at) =
         store.model_progress_times(agent_id, generation)?;
     let turn = agent
@@ -172,21 +163,17 @@ fn capture_agent_on(
         None => None,
     };
     let source_healthy = native_sources_healthy(&source_states);
-    let unhealthy_source_seq = if source_is_unhealthy(agent.state, &source_states) {
-        source_states
-            .iter()
-            .filter(|source| source_is_unhealthy(agent.state, std::slice::from_ref(source)))
-            .filter_map(|source| {
-                store
-                    .latest_unhealthy_source_event_seq(agent_id, generation, &source.source)
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .max()
-    } else {
-        None
-    };
+    let unhealthy_source_seq = source_states
+        .iter()
+        .filter(|source| source_is_unhealthy(agent.state, source))
+        .filter_map(|source| {
+            store
+                .latest_unhealthy_source_event_seq(agent_id, generation, &source.source)
+                .transpose()
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .max();
     let tool_coverage = match (agent.active_turn.as_deref(), source_healthy) {
         (Some(turn_id), Some(true)) => store.active_tool_coverage(agent_id, generation, turn_id)?,
         (Some(_), _) => eliot_store::ActiveToolCoverage::Unknown,
@@ -202,12 +189,7 @@ fn capture_agent_on(
         .as_ref()
         .is_some_and(|turn| turn.native_trigger.is_some());
     let turn_started_at = turn.and_then(|turn| turn.started_at);
-    let progress_basis_at = match (last_model_progress_at, turn_started_at) {
-        (Some(progress), Some(started)) => Some(progress.max(started)),
-        (Some(progress), None) => Some(progress),
-        (None, Some(started)) => Some(started),
-        (None, None) => None,
-    };
+    let progress_basis_at = last_model_progress_at.max(turn_started_at);
     let now = now_ms();
     let progress_age_ms = progress_basis_at
         .and_then(|at| now.checked_sub(at))
@@ -257,19 +239,8 @@ pub(super) async fn source_incident_recovered(
     if agent.generation != generation {
         return Ok(true);
     }
-    let source_states = store
-        .list_source_states(agent_id, generation)?
-        .into_iter()
-        .map(serde_json::from_value::<SourceState>)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Agent source state projection is invalid",
-            )
-        })?;
-    Ok(native_sources_healthy(&source_states) == Some(true)
-        && !source_is_unhealthy(agent.state, &source_states))
+    let source_states = decode_source_states(store.list_source_states(agent_id, generation)?)?;
+    Ok(native_sources_healthy(&source_states) == Some(true))
 }
 
 pub(super) async fn capture_child_activity(
@@ -351,54 +322,11 @@ pub(super) async fn capture_child_activity(
     Ok(Some((children, Some(revision))))
 }
 
-fn native_sources_healthy(states: &[SourceState]) -> Option<bool> {
-    let mut selected = false;
-    let mut unknown = false;
-    let mut unhealthy = false;
-    for source in states {
-        if matches!(
-            source.source.as_str(),
-            "daemon" | "os" | "git" | "workspace_process"
-        ) || !source.families.iter().any(|family| {
-            matches!(
-                family.as_str(),
-                "session" | "turn" | "message" | "tool" | "request" | "child" | "goal" | "usage"
-            )
-        }) {
-            continue;
-        }
-        selected = true;
-        match (source.state.as_str(), source.health.as_str()) {
-            ("open", "ok") => {}
-            ("closed", _) | ("open", "slow" | "stale" | "error") => unhealthy = true,
-            _ => unknown = true,
-        }
-    }
-    if unhealthy {
-        Some(false)
-    } else if selected && !unknown {
-        Some(true)
-    } else {
-        None
-    }
-}
-
-pub(super) fn source_is_unhealthy(agent_state: AgentState, states: &[SourceState]) -> bool {
-    states.iter().any(|source| {
-        !matches!(
-            source.source.as_str(),
-            "daemon" | "os" | "git" | "workspace_process"
-        ) && source.families.iter().any(|family| {
-            matches!(
-                family.as_str(),
-                "session" | "turn" | "message" | "tool" | "request" | "child" | "goal" | "usage"
-            )
-        }) && if source.state == "closed" {
-            agent_state != AgentState::Stopped || source.health == "error"
-        } else {
-            source.state == "open" && matches!(source.health.as_str(), "slow" | "stale" | "error")
-        }
-    })
+pub(super) fn source_is_unhealthy(agent_state: AgentState, source: &SourceState) -> bool {
+    native_sources_healthy(std::slice::from_ref(source)) == Some(false)
+        && (agent_state != AgentState::Stopped
+            || source.state != "closed"
+            || source.health == "error")
 }
 
 pub(super) fn build_report(
@@ -500,8 +428,9 @@ pub(super) fn build_report(
         turn_id: captured.agent.active_turn.clone(),
         parent_agent: captured.agent.parent.clone(),
         observed_at,
-        suspicion_window_ms: suspicion_window
-            .and_then(|window| i64::try_from(window.as_millis()).ok()),
+        suspicion_window_ms: threshold_basis
+            .map(|basis| basis.threshold_secs * 1_000)
+            .or_else(|| suspicion_window.and_then(|window| i64::try_from(window.as_millis()).ok())),
         observed_quiet_ms,
         normal_quiet_gap_p90_ms: threshold_basis.and_then(|basis| {
             basis

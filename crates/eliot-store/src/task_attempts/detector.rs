@@ -17,15 +17,26 @@ const OWNER_STEER: &str = "owner-steer-";
 const STEER_RECHECK_MS: i64 = 30_000;
 
 pub(super) fn task_detector_steer_dispatch_sql() -> String {
+    // A deferred steer is due when its recorded wait says so. A send
+    // interrupted before settlement has no wait yet: read back that same ID.
     format!(
-        "SELECT s.*, CASE WHEN s.state='planned' AND NOT EXISTS (
-           SELECT 1 FROM tasks t WHERE t.id=s.task_id
-             AND json_extract(t.counters,'$.waits.\"task-steer:' || s.op_id || '\"') IS NOT NULL
-         ) THEN s.updated_at ELSE s.updated_at+{STEER_RECHECK_MS} END AS deadline
-         FROM task_detector_steers s WHERE s.state IN ('planned','sending','unknown')
+        "SELECT s.*, COALESCE(
+           json_extract(task.counters,'$.waits.\"task-steer:' || s.op_id || '\".value.next_at_ms'),
+           CASE WHEN s.state='planned' THEN s.updated_at ELSE s.updated_at+{STEER_RECHECK_MS} END
+         ) AS deadline
+         FROM task_detector_steers s JOIN tasks task ON task.id=s.task_id
+         WHERE s.state IN ('planned','sending','unknown')
            AND NOT EXISTS(SELECT 1 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE}
                           AND t.id=s.task_id AND a.attempt_id=s.attempt_id)"
     )
+}
+
+fn pending_done(conn: &Connection, task: &str) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)"),
+        [task],
+        |row| row.get(0),
+    )))
 }
 
 /// F is supplied by the daemon's Git port for an exact admitted turn.
@@ -83,6 +94,20 @@ impl TaskDetectorSteer {
             "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria."
         }
     }
+}
+
+fn running_attempt<'a>(
+    state: &'a core::TaskExecutionState,
+    scope: &CommandScope,
+) -> Option<&'a core::TaskAttempt> {
+    state.current_attempt.as_ref().filter(|attempt| {
+        attempt
+            .role
+            .matches_task(state.status, state.held_reason.as_deref())
+            && state.rev == scope.rev
+            && attempt.status == AttemptStatus::Running
+            && scope.validate_for(attempt).is_ok()
+    })
 }
 
 impl Store {
@@ -354,23 +379,20 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &steer.scope.task)?;
-            let current = state.current_attempt.as_ref().filter(|attempt| {
-                attempt.role.matches_task(state.status, state.held_reason.as_deref())
-                    && (match attempt.role {
+            let current = running_attempt(&state, &steer.scope).filter(|attempt| {
+                steer.op_id.starts_with(OWNER_STEER)
+                    || match attempt.role {
                         AttemptRole::Executor | AttemptRole::Reviewer => true,
                         AttemptRole::Analyst => steer.op_id.starts_with(ANALYST_REQUEST),
                         AttemptRole::Manager => steer.op_id.starts_with(MANAGER_REQUEST),
-                    } || steer.op_id.starts_with(OWNER_STEER))
-                    && state.rev == steer.scope.rev
-                    && attempt.status == AttemptStatus::Running
-                    && steer.scope.validate_for(attempt).is_ok()
+                    }
             });
             let scope_json = encode_json(&steer.scope)?;
             let active: bool = db!(tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM task_detector_steers s
                  JOIN task_counter_observations o ON o.source_seq=s.source_seq
                  JOIN task_attempt_custody c ON c.attempt_id=s.attempt_id
-                 WHERE s.op_id=?1 AND s.scope=?2 AND c.turn_id=o.native_turn_id
+                 WHERE s.op_id=?1 AND s.scope=?2 AND s.state='planned' AND c.turn_id=o.native_turn_id
                    AND c.turn_id=?3 AND c.turn_start_state='applied'
                    AND c.stop_proof_json IS NULL AND EXISTS (
                      SELECT 1 FROM task_runtime_intents i WHERE i.scope_json=s.scope
@@ -397,24 +419,17 @@ impl Store {
                     )?,
                 });
             }
-            let pending_done = format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)");
-            if db!(tx.query_row(&pending_done, [&steer.scope.task], |row| row.get::<_, bool>(0))) {
+            if pending_done(tx, &steer.scope.task)? {
                 return Ok(Change::without_events(None));
             }
             let wait_thread = format!("task-steer:{}", steer.op_id);
             if let Some(detail) = disk_blocker {
-                let changed = db!(tx.execute(
-                    "UPDATE task_detector_steers SET updated_at=?2 WHERE op_id=?1 AND scope=?3 AND state='planned'",
-                    params![steer.op_id, now, scope_json],
-                ));
-                if changed == 1 {
-                    crate::tasks::sync_task_notice_tx(tx, &wait_thread, Some(&core::api::OwnerWait {
-                        reason: "detector_steer_disk_reserve".into(),
-                        next_step: format!("{detail} Swarm will recheck disk space before retrying this steer."),
-                        next_at_ms: Some(now.saturating_add(STEER_RECHECK_MS)),
-                        owner_action: None,
-                    }), now)?;
-                }
+                crate::tasks::sync_task_notice_tx(tx, &wait_thread, Some(&core::api::OwnerWait {
+                    reason: "detector_steer_disk_reserve".into(),
+                    next_step: format!("{detail} Swarm will recheck disk space before retrying this steer."),
+                    next_at_ms: Some(now.saturating_add(STEER_RECHECK_MS)),
+                    owner_action: None,
+                }), now)?;
                 return Ok(Change::without_events(None));
             }
             let config = super::super::config_overlay::task_send_config(tx, &steer.scope)?;
@@ -878,8 +893,10 @@ pub(crate) fn record_task_turn_observation_tx(
         None
     };
     let digest = observation_digest(runtime, scope, event, turn_id, event.seq, snapshot.as_ref())?;
-    let mut counters = read_detector_counters(tx, &scope.task)?;
-    let action = if eligible {
+    let report_terminal = event.data["current"] == true
+        && matches!(event.data["outcome"].as_str(), Some("success" | "failure"));
+    let decision = if let Some(snapshot) = snapshot.as_ref() {
+        let mut counters = read_detector_counters(tx, &scope.task)?;
         let previous: Option<String> = db!(tx
             .query_row(
                 "SELECT snapshot FROM task_counter_observations
@@ -890,24 +907,22 @@ pub(crate) fn record_task_turn_observation_tx(
             )
             .optional());
         let previous = previous.as_deref().map(decode_snapshot).transpose()?;
-        if let Some(snapshot) = snapshot.as_ref()
-            && counters.stop_blocks != 0
-        {
+        if counters.stop_blocks != 0 {
             let last_stop_snapshot = previous_stop_snapshot(tx, scope, event.seq)?;
             counters.observe_stop_progress(last_stop_snapshot.as_ref(), snapshot);
         }
         // A terminal successful or failed turn has its own report decision.
         // Never race its submission or request with a no-progress steer.
-        if previous == snapshot
-            && snapshot.is_some()
-            && (event.data["outcome"] == "success"
-                || event.data["outcome"] == "failure"
+        let action = if previous.as_ref() == Some(snapshot)
+            && (report_terminal
                 || turn_blocker_on(tx, scope, &runtime.op_id, turn_id, event.seq)?.is_some())
         {
             None
         } else {
-            counters.observe_turn(previous.as_ref(), snapshot.as_ref(), false)
-        }
+            counters.observe_turn(previous.as_ref(), Some(snapshot), false)
+        };
+        crate::tasks::set_task_detector_counters_tx(tx, scope, counters)?;
+        action.map(|action| (action, counters.no_progress_turns))
     } else {
         None
     };
@@ -926,18 +941,13 @@ pub(crate) fn record_task_turn_observation_tx(
             digest,
             snapshot.as_ref().map(encode_json).transpose()?,
             eligible,
-            encode_json(&action)?
+            encode_json(&decision.map(|(action, _)| action))?
         ],
     ));
-    if eligible && snapshot.is_some() {
-        super::super::tasks::set_task_detector_counters_tx(tx, scope, counters)?;
-    }
-    if event.data["current"] == true
-        && matches!(event.data["outcome"].as_str(), Some("success" | "failure"))
-    {
+    if report_terminal {
         return settle_observed_report_tx(tx, scope, turn_id, now);
     }
-    let Some(action) = action else {
+    let Some((action, turns)) = decision else {
         return Ok(Vec::new());
     };
     let stop = insert_task_event(
@@ -947,7 +957,7 @@ pub(crate) fn record_task_turn_observation_tx(
         &scope.task,
         json!({
             "scope":scope, "reason":"no_progress", "action":action, "source_seq":event.seq,
-            "no_progress_turns":counters.no_progress_turns,
+            "no_progress_turns":turns,
         }),
     )?;
     let mut events = vec![stop];
@@ -1248,35 +1258,20 @@ pub(super) fn settle_observed_report_tx(
         return Ok(Vec::new());
     };
     let state = load_task_execution_state_on(tx, &scope.task)?;
-    let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
-        attempt.status == AttemptStatus::Running
-            && scope.validate_for(attempt).is_ok()
-            && state.rev == scope.rev
-    }) else {
+    let Some(attempt) = running_attempt(&state, scope) else {
         return Ok(Vec::new());
     };
-    let (prefix, blocker) = match (state.status, attempt.role) {
-        (TaskStatus::Review, AttemptRole::Reviewer) => (REVIEW_REQUEST, None),
-        (TaskStatus::Held, AttemptRole::Analyst)
-            if attempt
-                .role
-                .matches_task(state.status, state.held_reason.as_deref()) =>
-        {
-            (ANALYST_REQUEST, None)
-        }
-        (TaskStatus::Held, AttemptRole::Manager)
-            if attempt
-                .role
-                .matches_task(state.status, state.held_reason.as_deref()) =>
-        {
+    let (prefix, blocker) = match attempt.role {
+        AttemptRole::Reviewer => (REVIEW_REQUEST, None),
+        AttemptRole::Analyst => (ANALYST_REQUEST, None),
+        AttemptRole::Manager => {
             if super::claim_admission::pending_task_plan_on(tx, &scope.task)?.is_some() {
                 return Ok(Vec::new());
             }
             (MANAGER_REQUEST, None)
         }
-        (TaskStatus::Running, AttemptRole::Executor) => {
-            let sql = format!("SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} AND t.id=?1)");
-            if db!(tx.query_row(&sql, [&scope.task], |row| row.get(0))) {
+        AttemptRole::Executor => {
+            if state.status != TaskStatus::Running || pending_done(tx, &scope.task)? {
                 return Ok(Vec::new());
             }
             (
@@ -1284,7 +1279,6 @@ pub(super) fn settle_observed_report_tx(
                 turn_blocker_on(tx, scope, &observed_runtime, turn_id, source_seq)?,
             )
         }
-        _ => return Ok(Vec::new()),
     };
     let mut stop_data = json!({"scope": scope, "source_seq": source_seq, "role":attempt.role});
     let event = if let Some((seq, text)) = blocker {
@@ -1395,29 +1389,9 @@ pub(super) fn settle_observed_report_tx(
     Ok(events)
 }
 
-/// The caller has just closed the current Stop in this transaction. Only
-/// the preceding Manager assignment can establish recurrence; an older
-/// failure may belong to an already diagnosed series.
-pub(super) fn previous_manager_omission_on(
-    conn: &Connection,
-    current: &CommandScope,
-) -> Result<Option<String>> {
-    Ok(db!(conn.query_row(
-        "WITH assignment AS (
-           SELECT a.* FROM task_attempts a JOIN tasks t
-             ON t.id=a.task_id AND t.rev=a.authorized_rev AND t.gen=a.gen
-            AND t.current_attempt_id=a.attempt_id
-           WHERE a.task_id=?1 AND a.authorized_rev=?2 AND a.gen=?3 AND a.attempt_id=?4
-             AND a.role='manager' AND a.status='stopped' AND t.status='held'
-             AND t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
-         ), pair AS (
-           SELECT attempt_id FROM assignment
-           UNION ALL SELECT p.attempt_id FROM task_attempts p
-             WHERE p.attempt_id=(SELECT a.attempt_id FROM task_attempts a, assignment c
-               WHERE a.task_id=c.task_id AND a.gen=c.gen AND a.authorized_rev=c.authorized_rev
-                 AND a.role='manager' AND a.n<c.n ORDER BY a.n DESC LIMIT 1)
-               AND p.status='stopped'
-         ), proved AS (
+// Both auxiliary roles need two exact, adjacent unanswered reminders.
+// The assignment and the evidence which consumes a failure are role-specific.
+const PROVED_OMISSION: &str = "
            SELECT p.attempt_id,i.op_id FROM pair p
            JOIN task_attempt_custody c ON c.attempt_id=p.attempt_id AND c.task_id=?1 AND c.gen=?3
            JOIN task_detector_steers s ON s.attempt_id=p.attempt_id AND s.task_id=?1
@@ -1434,7 +1408,34 @@ pub(super) fn previous_manager_omission_on(
              AND i.kind='stop' AND i.state='confirmed_absent' AND i.source_state='closed'
              AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason') ELSE i.reason END
                ='missing_report'
-             AND c.stop_proof_json IS NOT NULL
+             AND c.stop_proof_json IS NOT NULL";
+
+/// The caller has just closed the current Stop in this transaction. Only
+/// the preceding Manager assignment can establish recurrence; an older
+/// failure may belong to an already diagnosed series.
+pub(super) fn previous_manager_omission_on(
+    conn: &Connection,
+    current: &CommandScope,
+) -> Result<Option<String>> {
+    Ok(db!(conn
+        .query_row(
+            &format!(
+                "WITH assignment AS (
+           SELECT a.* FROM task_attempts a JOIN tasks t
+             ON t.id=a.task_id AND t.rev=a.authorized_rev AND t.gen=a.gen
+            AND t.current_attempt_id=a.attempt_id
+           WHERE a.task_id=?1 AND a.authorized_rev=?2 AND a.gen=?3 AND a.attempt_id=?4
+             AND a.role='manager' AND a.status='stopped' AND t.status='held'
+             AND t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
+         ), pair AS (
+           SELECT attempt_id FROM assignment
+           UNION ALL SELECT p.attempt_id FROM task_attempts p
+             WHERE p.attempt_id=(SELECT a.attempt_id FROM task_attempts a, assignment c
+               WHERE a.task_id=c.task_id AND a.gen=c.gen AND a.authorized_rev=c.authorized_rev
+                 AND a.role='manager' AND a.n<c.n ORDER BY a.n DESC LIMIT 1)
+               AND p.status='stopped'
+         ), proved AS (
+           {PROVED_OMISSION}
              AND NOT EXISTS (
                SELECT 1 FROM task_analysis_subjects seen
                WHERE seen.task_id=?1 AND seen.rev=?2 AND seen.gen=?3
@@ -1444,13 +1445,20 @@ pub(super) fn previous_manager_omission_on(
          SELECT prior.op_id FROM proved prior
          WHERE prior.attempt_id<>?4 AND EXISTS (
            SELECT 1 FROM proved latest WHERE latest.attempt_id=?4 AND latest.op_id=?5
-         )",
-        params![
-            current.task, current.rev, current.r#gen, current.attempt_id, current.op_id,
-            MANAGER_REQUEST, MISSING_REPORT_STOP,
-        ],
-        |row| row.get(0),
-    ).optional()))
+         )"
+            ),
+            params![
+                current.task,
+                current.rev,
+                current.r#gen,
+                current.attempt_id,
+                current.op_id,
+                MANAGER_REQUEST,
+                MISSING_REPORT_STOP,
+            ],
+            |row| row.get(0),
+        )
+        .optional()))
 }
 
 /// Retain only adjacent omissions of the current immutable analysis packet.
@@ -1463,7 +1471,7 @@ pub(super) fn repeated_analyst_omission_on(
     packet: &str,
 ) -> Result<Option<String>> {
     Ok(db!(conn.query_row(
-        "WITH assigned AS (
+        &format!("WITH assigned AS (
            SELECT a.attempt_id,a.n,a.status FROM task_attempts a
            WHERE a.task_id=?1 AND a.authorized_rev=?2 AND a.gen=?3 AND a.role='analyst'
              AND EXISTS (SELECT 1 FROM task_runtime_intents start
@@ -1477,26 +1485,11 @@ pub(super) fn repeated_analyst_omission_on(
                WHERE current.attempt_id=?4 AND a.n<current.n ORDER BY a.n DESC LIMIT 1)
                AND p.status='stopped'
          ), proved AS (
-           SELECT p.attempt_id,i.op_id FROM pair p
-           JOIN task_attempt_custody c ON c.attempt_id=p.attempt_id AND c.task_id=?1 AND c.gen=?3
-           JOIN task_detector_steers s ON s.attempt_id=p.attempt_id AND s.task_id=?1
-           JOIN task_counter_observations reminder ON reminder.source_seq=s.source_seq
-           JOIN task_counter_observations terminal ON terminal.attempt_id=p.attempt_id
-             AND terminal.task_id=?1 AND terminal.rev=?2 AND terminal.gen=?3
-             AND terminal.runtime_id=reminder.runtime_id AND terminal.native_turn_id=s.applied_turn_id
-             AND terminal.native_turn_id<>reminder.native_turn_id AND terminal.source_seq>reminder.source_seq
-           JOIN task_runtime_intents i ON i.op_id=?7 || terminal.source_seq
-             AND i.task_id=?1 AND i.rev=?2 AND i.gen=?3 AND i.attempt_id=p.attempt_id
-           WHERE s.state='applied' AND s.op_id=?6 || reminder.source_seq
-             AND reminder.task_id=?1 AND reminder.attempt_id=p.attempt_id
-             AND reminder.rev=?2 AND reminder.gen=?3
-             AND i.kind='stop' AND i.state='confirmed_absent' AND i.source_state='closed'
-             AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason') ELSE i.reason END='missing_report'
+           {PROVED_OMISSION}
              AND CASE WHEN json_valid(i.reason) THEN json_type(i.reason,'$.analysis_repair_pending') IS NULL ELSE 1 END
-             AND c.stop_proof_json IS NOT NULL
          )
          SELECT latest.op_id FROM proved latest WHERE latest.attempt_id=?4
-         AND EXISTS (SELECT 1 FROM proved prior WHERE prior.attempt_id<>?4)",
+         AND EXISTS (SELECT 1 FROM proved prior WHERE prior.attempt_id<>?4)"),
         params![task,rev,generation,attempt,packet,ANALYST_REQUEST,MISSING_REPORT_STOP],
         |row| row.get(0),
     ).optional()))
