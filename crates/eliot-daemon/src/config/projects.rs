@@ -238,15 +238,6 @@ pub(super) struct ProjectEntry {
     /// Explicit argv run after a debounced file edit to format the Agent worktree.
     #[serde(default)]
     format: Vec<String>,
-    /// Legacy #879 input. Settings read/save migrate this into `policy.check.argv`.
-    #[serde(default)]
-    check: Vec<String>,
-    /// Legacy #879 input. Settings read/save migrate this into `policy.check`.
-    #[serde(default)]
-    check_at_turn_end: bool,
-    /// Legacy #879 input. Settings read/save migrate this into `policy.budget`.
-    #[serde(default)]
-    max_rounds: Option<i64>,
     #[serde(default)]
     policy: Option<ProjectPolicyConfig>,
     #[serde(default)]
@@ -380,15 +371,9 @@ pub(super) fn project_registrations_in(
                     )
             })?;
         let format = normalize_project_command_argv(&entry.format, source, offset, id, "format")?;
-        let policy = normalize_project_policy(
-            id,
-            entry.policy.clone(),
-            &entry.check,
-            entry.check_at_turn_end,
-            entry.max_rounds,
-            source,
-            offset,
-        )?;
+        // Retired flat #879 keys are no longer decoded; only the canonical policy applies.
+        let policy =
+            normalize_project_policy(id, entry.policy.clone(), &[], false, None, source, offset)?;
         let git = entry.git.clone();
         if let Some(git) = &git {
             validate_project_git_config(git, source, offset, id)?;

@@ -159,7 +159,7 @@ pub(crate) async fn read_task_record_section(
             })?;
             redact_record(&read_blob(&git, &root, oid, deadline).await?, policy)
         } else {
-            let inputs = task_inputs::read_inputs(&git, &root, &commit, &files, deadline).await?;
+            let inputs = task_inputs::read_inputs(&git, &root, &commit, deadline).await?;
             let referenced = if files.iter().any(|(_, _, _, name)| name == "card.json") {
                 let card: Value = serde_json::from_str(
                     &read_blob(&git, &root, &format!("{commit}:card.json"), deadline).await?,

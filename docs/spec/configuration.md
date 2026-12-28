@@ -972,31 +972,35 @@ threshold_secs = 900
 
 `no_progress.interrupt` defaults to `false`. Set it to `true` to opt in.
 Reading settings emits these defaults while retaining any configured per-kind
-threshold; when a per-kind threshold is omitted, the legacy
-`attention_suspicion_secs` value continues to supply it.
+threshold; an omitted per-kind threshold behaves as 900 seconds.
 
 Time windows must be positive integers whose millisecond value fits in `i64`.
-An older `daemon.attention_suspicion_secs` supplies the default for omitted
-per-kind windows. The configured `no_progress` and `no_code_progress`
+An older `daemon.attention_suspicion_secs` key is no longer read; an unknown
+configuration key is reported once and ignored. The configured `no_progress`
+and `no_code_progress`
 windows, with a 900-second minimum, provide the fallback for a profile and
 project with too few successful turns. See [automatic attention](monitoring.md#automatic-attention)
 for when Swarm derives a larger window from the Store. Source-health failures
 are observed promptly. The configured `no_progress` window also bounds
 recovery for an unhealthy source ([plugin protocol](plugin-protocol.md)).
 
-`agent_lost`, `source_unhealthy`, `provider_refusal`, and
-`repeated_command_failure` each have an `enabled` setting under
-`[daemon.attention.<kind>]`. Repeated-command detection uses three matching
-failures in one turn. Provider eligibility and budgets still follow
-[routing](#routing) and provider holds. `on_restart` governs daemon restart
-continuation independently of the `agent_lost` attention setting.
+`agent_lost`, `source_unhealthy`, and `provider_refusal` each have an
+`enabled` setting under `[daemon.attention.<kind>]`. Repeated-command
+detection uses three matching failures in one turn. Provider eligibility and
+budgets still follow [routing](#routing) and provider holds. `on_restart`
+governs daemon restart continuation independently of the `agent_lost`
+attention setting.
 
-Existing configs may still carry `daemon.session_growth_ratio_permille`,
-`daemon.session_file_bytes`, `daemon.attention.session_growth` or a profile's
-`context_ceiling_tokens`. The daemon ignores these settings and logs
-`config.retired_session_growth_settings_ignored` once per run when they are
-present. They can be removed from the file. Native context usage remains
-available for diagnostics and explicit chat actions.
+Retired keys (`daemon.session_growth_ratio_permille`,
+`daemon.session_file_bytes`, `daemon.attention.session_growth`,
+`daemon.attention.repeated_command_failure`, a profile's
+`context_ceiling_tokens`, `checkpoint_max_file_bytes`,
+`checkpoint_max_total_bytes`, `max_live`, `quota_reserve_percent`,
+`quota_unknown`) are no longer read. An unknown configuration key is reported
+once and ignored; settings save drops it from every section it rewrites.
+Capacity is set on the Account through `routes.edit`, not in the
+configuration file. Native context usage remains available for diagnostics
+and explicit chat actions.
 
 ### Observation thresholds
 
@@ -1014,8 +1018,6 @@ A child-process tree whose wall time, consumed CPU or peak RSS crosses any one
 heavy threshold closes as one `activity.heavy` event (defaults: 30 s wall, 60 s CPU,
 1 GiB RSS). `background_wake_max_wait_secs` (1 to 86,400) bounds an
 [automatic background-process wake](automation.md#automatic-background-process-wake).
-Existing `checkpoint_max_file_bytes` and `checkpoint_max_total_bytes` keys are
-accepted for compatibility with older configuration files.
 `swarm doctor` shows each installed harness version with its self-check record
 (installed version plus when that version last passed Swarm's own scenario,
 #932) without blocking launch; no version gate pins executable selection.
@@ -1150,8 +1152,9 @@ remains visible in Agent and Project readback. Older configurations may retain
 `policy.check.at_turn_end`. This field no longer schedules a check.
 
 The settings API reads and saves this same canonical policy with the other project
-settings. Legacy flat `check`, `check_at_turn_end` and `max_rounds` values are accepted
-as migration input; settings readback exposes the nested policy shape. The desktop's
+settings. Legacy flat `check`, `check_at_turn_end` and `max_rounds` file keys are not
+decoded; only `[projects.ID.policy]` applies. Settings readback exposes the nested
+policy shape. The desktop's
 project editor edits this block from the same settings data and saves it as one
 revision-checked projects save; Validate is a dry run, and a refusal shows the
 store's message. It shows `policy_usage` from `project.list`, read again while the
@@ -1674,7 +1677,7 @@ switch keeps the executable bound to the source generation.
 #### Owner quota reserve (#872)
 
 `quota_reserve_percent` and `quota_unknown` are retired profile keys: the
-parser accepts and ignores them, settings save strips them, and routing
+parser reports and ignores them, settings save strips them, and routing
 produces no quota skip reason or quota status from them.
 `swarm quota` shows the route's reserve readback.
 Provider holds and real provider limits retain their existing force.

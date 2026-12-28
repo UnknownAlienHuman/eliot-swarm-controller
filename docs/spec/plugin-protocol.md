@@ -1092,7 +1092,8 @@ monitor makes at most four read-only snapshot attempts with backoff, for every
 adapter. Fresh evidence that the exact turn is still running, or a terminal marked
 `write_pending`, keeps it open for the next sweep. A `busy` read (the Agent's snapshot slot or queue is occupied)
 proves nothing and spends no attempt: it also defers to the next sweep while the turn
-has committed progress within `daemon.attention_suspicion_secs`. After that window a
+has committed progress within the configured attention window (900 seconds by
+default). After that window a
 busy read counts as inconclusive, so a source that stays busy still settles. The host
 marks an `events.put` frame carrying this exact turn's `turn.completed` from decode
 until intake finishes it, and no recovered outcome settles the turn while such a write

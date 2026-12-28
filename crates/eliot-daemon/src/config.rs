@@ -24,7 +24,7 @@ use eliot_core::ErrorCode;
 use eliot_core::validate_profile_name;
 pub(crate) use eliot_core::{RoutingConfig, validate_routing_role};
 use eliot_store::read_definition_source;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -45,8 +45,7 @@ pub(crate) use projects::{
 };
 
 use eliot_core::api::{
-    config_error_at, default_attention_suspicion_secs, desktop_window_in_bounds, source_location,
-    validate_absolute_setting_path,
+    config_error_at, desktop_window_in_bounds, source_location, validate_absolute_setting_path,
 };
 
 const MAX_PROFILE_NAME_LEN: usize = 128;
@@ -598,8 +597,6 @@ struct FileConfig {
     #[serde(default)]
     profiles: HashMap<String, toml::Spanned<ProfileEntry>>,
     #[serde(default)]
-    accounts: HashMap<String, toml::Spanned<AccountEntry>>,
-    #[serde(default)]
     proxies: HashMap<String, toml::Spanned<ProxyEntry>>,
     #[serde(default)]
     projects: HashMap<String, toml::Spanned<ProjectEntry>>,
@@ -1148,21 +1145,6 @@ fn default_attention_enabled() -> bool {
     true
 }
 
-// Keep only presence for the cutover notice. The old values have no policy effect.
-fn retired_growth_setting<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
-}
-
-fn ignore_retired_setting<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    serde::de::IgnoredAny::deserialize(deserializer).map(|_| false)
-}
-
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 pub(crate) struct AttentionConfig {
     #[serde(default)]
@@ -1177,23 +1159,10 @@ pub(crate) struct AttentionConfig {
     pub(crate) agent_lost: SwitchAttentionConfig,
     #[serde(default)]
     pub(crate) provider_refusal: SwitchAttentionConfig,
-    #[serde(
-        default,
-        rename = "session_growth",
-        deserialize_with = "retired_growth_setting"
-    )]
-    legacy_session_growth: bool,
-    /// Retained only so existing deny-unknown-fields configuration continues to load.
-    #[serde(
-        rename = "repeated_command_failure",
-        default,
-        deserialize_with = "ignore_retired_setting"
-    )]
-    pub(crate) _legacy_repeated_command_failure: bool,
 }
 
 impl AttentionConfig {
-    fn validate_with_legacy_threshold(mut self, legacy_secs: i64) -> core::Result<Self> {
+    fn validate_thresholds(mut self) -> core::Result<Self> {
         for (name, config) in [
             ("no_progress", &mut self.no_progress.threshold_secs),
             (
@@ -1205,8 +1174,9 @@ impl AttentionConfig {
                 &mut self.children_unattended.threshold_secs,
             ),
         ] {
-            let threshold = config.get_or_insert(legacy_secs);
-            if *threshold <= 0 || *threshold > i64::MAX / 1_000 {
+            if let Some(threshold) = *config
+                && (threshold <= 0 || threshold > i64::MAX / 1_000)
+            {
                 return Err(core::Error::new(
                     ErrorCode::ProfileError,
                     format!(
@@ -1241,11 +1211,6 @@ pub(crate) struct DaemonConfig {
     /// unset value keeps its coordination-contract default.
     #[serde(default)]
     pub(crate) limits: core::api::HierarchyLimits,
-    /// Legacy fallback for per-kind attention thresholds. Retained for older
-    /// config files; new settings belong under daemon.attention.<kind>.
-    /// The value remains advisory and never infers agent death.
-    #[serde(default = "default_attention_suspicion_secs")]
-    pub(crate) attention_suspicion_secs: i64,
     #[serde(default)]
     pub(crate) attention: AttentionConfig,
     /// Heavy-episode thresholds for one `activity.heavy` event: a child
@@ -1257,36 +1222,10 @@ pub(crate) struct DaemonConfig {
     pub(crate) heavy_cpu_secs: i64,
     #[serde(default = "default_heavy_rss_bytes")]
     pub(crate) heavy_rss_bytes: i64,
-    #[serde(
-        default,
-        rename = "session_growth_ratio_permille",
-        deserialize_with = "retired_growth_setting"
-    )]
-    legacy_growth_ratio: bool,
-    #[serde(
-        default,
-        rename = "session_file_bytes",
-        deserialize_with = "retired_growth_setting"
-    )]
-    legacy_growth_file_size: bool,
     /// Maximum seconds Swarm waits after turn end for an Agent-started
     /// background process to exit before delivering a still-running Swarm note.
     #[serde(default = "default_background_wake_max_wait_secs")]
     pub(crate) background_wake_max_wait_secs: i64,
-    /// Accept the retired key so existing strict config files still load.
-    #[serde(
-        default,
-        rename = "checkpoint_max_file_bytes",
-        deserialize_with = "ignore_retired_setting"
-    )]
-    _legacy_checkpoint_max_file_bytes: bool,
-    /// Accept the retired key so existing strict config files still load.
-    #[serde(
-        default,
-        rename = "checkpoint_max_total_bytes",
-        deserialize_with = "ignore_retired_setting"
-    )]
-    _legacy_checkpoint_max_total_bytes: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -1310,16 +1249,11 @@ impl Default for DaemonConfig {
             retention: RetentionConfig::default(),
             log_level: default_log_level(),
             limits: core::api::HierarchyLimits::default(),
-            attention_suspicion_secs: default_attention_suspicion_secs(),
             attention: AttentionConfig::default(),
             heavy_wall_secs: default_heavy_wall_secs(),
             heavy_cpu_secs: default_heavy_cpu_secs(),
             heavy_rss_bytes: default_heavy_rss_bytes(),
-            legacy_growth_ratio: false,
-            legacy_growth_file_size: false,
             background_wake_max_wait_secs: default_background_wake_max_wait_secs(),
-            _legacy_checkpoint_max_file_bytes: false,
-            _legacy_checkpoint_max_total_bytes: false,
         }
     }
 }
@@ -1370,15 +1304,7 @@ impl DaemonConfig {
                 format!("config.toml: {}", error.message),
             )
         })?;
-        if self.attention_suspicion_secs <= 0 || self.attention_suspicion_secs > i64::MAX / 1_000 {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.attention_suspicion_secs must be a positive integer whose millisecond value fits in i64",
-            ));
-        }
-        let attention = self
-            .attention
-            .validate_with_legacy_threshold(self.attention_suspicion_secs)?;
+        let attention = self.attention.validate_thresholds()?;
         // Parse here so an invalid level is a config error, not a silent
         // fallback. The live value is applied at startup and on every
         // `settings.save` through `crate::logging`.
@@ -1418,17 +1344,12 @@ impl DaemonConfig {
             artifact_roots: self.artifact_roots,
             retention: self.retention.validate()?,
             limits: self.limits,
-            attention_suspicion_secs: self.attention_suspicion_secs,
             attention,
             log_level: self.log_level,
             heavy_wall_secs: self.heavy_wall_secs,
             heavy_cpu_secs: self.heavy_cpu_secs,
             heavy_rss_bytes: self.heavy_rss_bytes,
-            legacy_growth_ratio: self.legacy_growth_ratio,
-            legacy_growth_file_size: self.legacy_growth_file_size,
             background_wake_max_wait_secs: self.background_wake_max_wait_secs,
-            _legacy_checkpoint_max_file_bytes: self._legacy_checkpoint_max_file_bytes,
-            _legacy_checkpoint_max_total_bytes: self._legacy_checkpoint_max_total_bytes,
         })
     }
 
@@ -1458,16 +1379,6 @@ impl DaemonConfig {
     }
 }
 
-#[derive(Deserialize)]
-struct AccountEntry {
-    // Import once into the accepted Account policy.
-    #[serde(default, rename = "max_live")]
-    legacy_max_live: Option<u64>,
-    #[serde(default, rename = "quota_reserve_percent")]
-    legacy_quota_reserve: Option<serde::de::IgnoredAny>,
-    #[serde(default, rename = "quota_unknown")]
-    legacy_quota_unknown: Option<serde::de::IgnoredAny>,
-}
 struct ProxyBaseUrls {
     provider_url: String,
 }
@@ -1529,18 +1440,6 @@ struct ProfileEntry {
     proxy: Option<String>,
     #[serde(default)]
     account: Option<String>,
-    #[serde(default, rename = "max_live")]
-    legacy_max_live: Option<u64>,
-    #[serde(
-        default,
-        rename = "context_ceiling_tokens",
-        deserialize_with = "retired_growth_setting"
-    )]
-    legacy_context_ceiling: bool,
-    #[serde(default, rename = "quota_reserve_percent")]
-    legacy_quota_reserve: Option<serde::de::IgnoredAny>,
-    #[serde(default, rename = "quota_unknown")]
-    legacy_quota_unknown: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     cmd: Option<String>,
     #[serde(default)]
@@ -1698,8 +1597,6 @@ pub(crate) fn metadata_route(profile: &Value) -> core::Result<MetadataRoute> {
 
 fn captured_store_inputs_valid(values: &JsonMap<String, Value>) -> bool {
     let frozen = frozen_store_selectors;
-    let legacy =
-        || profile_environments().flat_map(|profile| profile.legacy_captured_paths.iter().copied());
     let has_exact_key = |selector| {
         values
             .keys()
@@ -1711,8 +1608,7 @@ fn captured_store_inputs_valid(values: &JsonMap<String, Value>) -> bool {
         .values()
         .all(|value| value.is_null() || value.is_string())
         && frozen().all(has_exact_key)
-        && (values.len() == frozen().count()
-            || (values.len() == frozen().count() + legacy().count() && legacy().all(has_exact_key)))
+        && values.len() == frozen().count()
 }
 
 fn prepare_process_environment(
@@ -1803,8 +1699,9 @@ fn prepare_process_environment(
                     // A captured null suppresses future ambient values. Empty
                     // stays empty.
                     Some(_) => continue,
-                    // A legacy snapshot predates this selector: keep the
-                    // previous live lookup instead of failing the launch.
+                    // The snapshot predates this selector (it is outside the
+                    // frozen vocabulary): keep the previous live lookup
+                    // instead of failing the launch.
                     None => {}
                 }
             }
@@ -2475,7 +2372,7 @@ fn seed_configured_profiles(routes: &mut core::api::RoutesDefinition, config: &F
     let mut profiles: Vec<_> = config.profiles.iter().collect();
     profiles.sort_unstable_by_key(|(name, _)| name.as_str());
     for (name, entry) in profiles {
-        seed_configured_profile(routes, config, name, entry.get_ref());
+        seed_configured_profile(routes, name, entry.get_ref());
     }
 }
 
@@ -2499,7 +2396,6 @@ fn seed_configured_routes(data_root: &Path) -> core::Result<core::api::RoutesDef
 
 fn seed_configured_profile(
     routes: &mut core::api::RoutesDefinition,
-    config: &FileConfig,
     name: &str,
     profile: &ProfileEntry,
 ) {
@@ -2507,26 +2403,21 @@ fn seed_configured_profile(
     if !core::api::is_supported_harness(harness) || validate_profile_name(name).is_err() {
         return;
     }
+    // Capacity comes from the accepted Account policy via routes.edit; the
+    // file no longer carries per-profile bounds.
     let account = profile.account.as_deref();
-    let max_live = match account {
-        Some(account) => config
-            .accounts
-            .get(account)
-            .and_then(|entry| entry.get_ref().legacy_max_live),
-        None => profile.legacy_max_live,
-    };
     let model = profile
         .model
         .as_deref()
         .map(str::trim)
         .filter(|model| !model.is_empty());
-    routes.seed_profile_route(name, harness, model, account, max_live);
+    routes.seed_profile_route(name, harness, model, account, None);
     for model in profile
         .launch_models
         .iter()
         .filter(|model| !model.is_empty())
     {
-        routes.seed_profile_route(name, harness, Some(model), account, max_live);
+        routes.seed_profile_route(name, harness, Some(model), account, None);
     }
 }
 
@@ -2603,45 +2494,6 @@ pub(crate) fn load_daemon_config(data_root: &Path) -> core::Result<DaemonConfig>
         *last = config.ignored_fields;
     }
     let daemon = config.daemon.validate()?;
-    if daemon.legacy_growth_ratio
-        || daemon.legacy_growth_file_size
-        || daemon.attention.legacy_session_growth
-        || config
-            .profiles
-            .values()
-            .any(|profile| profile.get_ref().legacy_context_ceiling)
-    {
-        static NOTICE: std::sync::Once = std::sync::Once::new();
-        NOTICE.call_once(|| {
-            crate::logging::record(
-                &core::SecretPolicy::default(),
-                "config.retired_session_growth_settings_ignored",
-                &[],
-                None,
-            );
-        });
-    }
-    // settings.save rejects retired capacity fields on write; the file
-    // parser keeps accepting them so old configs still boot. Report them
-    // once instead of dropping them silently.
-    let retired_capacity = config.profiles.values().any(|profile| {
-        let entry = profile.get_ref();
-        entry.legacy_quota_reserve.is_some() || entry.legacy_quota_unknown.is_some()
-    }) || config.accounts.values().any(|account| {
-        let entry = account.get_ref();
-        entry.legacy_quota_reserve.is_some() || entry.legacy_quota_unknown.is_some()
-    });
-    if retired_capacity {
-        static NOTICE: std::sync::Once = std::sync::Once::new();
-        NOTICE.call_once(|| {
-            crate::logging::record(
-                &core::SecretPolicy::default(),
-                "config.retired_capacity_settings_ignored",
-                &[],
-                None,
-            );
-        });
-    }
     Ok(daemon)
 }
 

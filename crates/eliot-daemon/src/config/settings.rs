@@ -404,7 +404,7 @@ pub(crate) fn read_snapshot(
         Some(error) => Err(error.clone()),
         None => toml::Table::deserialize(Deserializer::from(parsed.clone())),
     };
-    let (document, table, invalid_sections) = match table {
+    let (document, mut table, invalid_sections) = match table {
         Ok(table) => (Some(&parsed), table, BTreeMap::new()),
         Err(error) => {
             let offset = error.span().map(|span| span.start);
@@ -445,6 +445,19 @@ pub(crate) fn read_snapshot(
             (None, table, invalid_sections)
         }
     };
+    // Retired daemon keys are not read: drop them before the settings
+    // projection so a stale `attention_suspicion_secs` value cannot
+    // synthesize attention thresholds and a retired
+    // `attention.repeated_command_failure` toggle cannot surface in the read.
+    if let Some(daemon) = table.get_mut("daemon").and_then(toml::Value::as_table_mut) {
+        daemon.remove("attention_suspicion_secs");
+        if let Some(attention) = daemon
+            .get_mut("attention")
+            .and_then(toml::Value::as_table_mut)
+        {
+            attention.remove("repeated_command_failure");
+        }
+    }
     let recovery_blocks = if document.is_none() {
         blocks.as_slice()
     } else {
@@ -587,6 +600,23 @@ pub(crate) fn read_snapshot(
             strip_retired_capacity(&mut value);
         }
         if *section == SettingsSection::Daemon {
+            // Retired keys the daemon parser no longer reads must not
+            // round-trip through settings save.
+            if let Some(daemon) = value.as_object_mut() {
+                for key in [
+                    "attention_suspicion_secs",
+                    "checkpoint_max_file_bytes",
+                    "checkpoint_max_total_bytes",
+                ] {
+                    daemon.remove(key);
+                }
+                if let Some(attention) = daemon
+                    .get_mut("attention")
+                    .and_then(JsonValue::as_object_mut)
+                {
+                    attention.remove("repeated_command_failure");
+                }
+            }
             // Explicit and default roots resolve through the same
             // launch-time validator, so a stored root inside the owner
             // chat tree is refused at readback too.
@@ -926,7 +956,7 @@ fn plan_profile_routes(
     let before = definition.route.len();
     changed.sort_unstable_by_key(|(name, _)| name.as_str());
     for (name, profile) in changed {
-        seed_configured_profile(&mut definition, &config, name, profile.get_ref());
+        seed_configured_profile(&mut definition, name, profile.get_ref());
     }
     if definition.route.len() == before {
         return Ok(None);
@@ -1312,6 +1342,31 @@ fn replacements(
                 "settings draft contains a redaction marker",
             ));
         }
+        // Retired daemon keys are not read, so a save must drop them
+        // instead of persisting a stale draft back into the file.
+        let stripped_daemon;
+        let value = if *section == SettingsSection::Daemon && value.is_object() {
+            let mut owned = value.clone();
+            if let Some(daemon) = owned.as_object_mut() {
+                for key in [
+                    "attention_suspicion_secs",
+                    "checkpoint_max_file_bytes",
+                    "checkpoint_max_total_bytes",
+                ] {
+                    daemon.remove(key);
+                }
+                if let Some(attention) = daemon
+                    .get_mut("attention")
+                    .and_then(JsonValue::as_object_mut)
+                {
+                    attention.remove("repeated_command_failure");
+                }
+            }
+            stripped_daemon = owned;
+            &stripped_daemon
+        } else {
+            value
+        };
         result.insert(
             section_name(*section).to_owned(),
             section_source(

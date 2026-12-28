@@ -245,7 +245,7 @@ pub(crate) async fn read_handoff_task(
     let files = entries(&git, &root, &commit, deadline).await?;
     let task_text =
         policy.redact_text(&task_blob(&git, &root, &commit, "task.md", deadline).await?);
-    let task_inputs = read_inputs(&git, &root, &commit, &files, deadline).await?;
+    let task_inputs = read_inputs(&git, &root, &commit, deadline).await?;
     let mut note = String::new();
     let mut source_count = 0;
     let mut task_sources_truncated = false;
@@ -286,36 +286,8 @@ pub(super) async fn read_inputs(
     git: &GitProbe,
     root: &Path,
     commit: &str,
-    files: &[(String, String, String, String)],
     deadline: Instant,
 ) -> Result<TaskInputs> {
-    if !files.iter().any(|entry| entry.3 == INSTRUCTIONS) {
-        let card = task_blob(git, root, commit, "card.json", deadline).await?;
-        let card: Value = serde_json::from_str(&card)
-            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "legacy task card is malformed"))?;
-        let original = match (
-            card["task_command"].as_str(),
-            card["agent"].as_str(),
-            card["generation"].as_i64(),
-        ) {
-            (Some(id), Some(source), Some(generation)) => Some(TaskInstruction {
-                command_id: id.to_owned(),
-                source: source.to_owned(),
-                generation,
-                principal: "unverified".to_owned(),
-                verb: "send".to_owned(),
-                state: eliot_core::CommandState::Unknown,
-                admission_order: None,
-                text: String::new(),
-            }),
-            _ => None,
-        };
-        return Ok(TaskInputs {
-            original,
-            history_incomplete: true,
-            ..TaskInputs::default()
-        });
-    }
     let text = task_blob(git, root, commit, INSTRUCTIONS, deadline).await?;
     serde_json::from_str(&text).map_err(|_| {
         Error::new(
@@ -346,7 +318,7 @@ pub(crate) async fn record_task_inputs(
             )
         })?;
     let mut files = entries(&git, &root, &commit, deadline).await?;
-    let mut inputs = read_inputs(&git, &root, &commit, &files, deadline).await?;
+    let mut inputs = read_inputs(&git, &root, &commit, deadline).await?;
     let previous = inputs.clone();
     inputs.history_unresolved |= history_unresolved;
     if let Some(original) = original
