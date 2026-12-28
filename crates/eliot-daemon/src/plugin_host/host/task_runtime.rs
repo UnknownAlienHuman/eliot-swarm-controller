@@ -266,7 +266,18 @@ impl PluginHost {
             ErrorCode::Internal,
             "Task turn control could not be encoded",
         )?;
-        endpoint.effect(scope, "task.turn_control", params).await?;
+        let value = endpoint.effect(scope, "task.turn_control", params).await?;
+        // A harness without live steer (Muse) reports Unsupported as a receipt,
+        // not a dispatch error. Surface it so the caller logs one line with
+        // the reason; the mail stays queued for the inbox and the correction path.
+        if serde_json::from_value::<TaskTurnControlReceipt>(value).is_ok_and(|receipt| {
+            receipt.state == eliot_core::api::TaskTurnControlState::Unsupported
+        }) {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Task harness does not support live steer; mail stays unread",
+            ));
+        }
         Ok(())
     }
 

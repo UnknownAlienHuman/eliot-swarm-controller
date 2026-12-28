@@ -29,6 +29,22 @@ pub(crate) fn workspace_card_guidance(role: eliot_core::AttemptRole, base: &str)
         "\n# Task branch\nFrozen base: `{base}`\n\n\
          Do not merge newer main into this branch or rebase onto newer main. \
          The integrator rebuilds the result on fresh main. If the integrator requests \
+         rework, integrate only the exact main commit it specifies.\n\n\
+         Before `swarm task done`, read your unread contract mail with `swarm msg inbox` \
+         and settle any overlap with the named Task via `swarm msg send --to task:<id> --thread contract:<name>`.\n"
+    )
+}
+
+// Cards written before the contract-mail sentence carry the shorter branch
+// section above; cleanup still recognises them as reserved Task cards.
+fn legacy_workspace_card_guidance(role: eliot_core::AttemptRole, base: &str) -> String {
+    if role != eliot_core::AttemptRole::Executor {
+        return String::new();
+    }
+    format!(
+        "\n# Task branch\nFrozen base: `{base}`\n\n\
+         Do not merge newer main into this branch or rebase onto newer main. \
+         The integrator rebuilds the result on fresh main. If the integrator requests \
          rework, integrate only the exact main commit it specifies.\n"
     )
 }
@@ -54,8 +70,15 @@ pub(crate) fn matches_workspace_card(
         )?;
         if actual == card.as_bytes()
             || workspace.comparison_base().is_some_and(|base| {
-                actual.strip_prefix(card.as_bytes())
-                    == Some(workspace_card_guidance(workspace.attempt.role, base).as_bytes())
+                match actual.strip_prefix(card.as_bytes()) {
+                    Some(suffix) => {
+                        suffix == workspace_card_guidance(workspace.attempt.role, base).as_bytes()
+                            || suffix
+                                == legacy_workspace_card_guidance(workspace.attempt.role, base)
+                                    .as_bytes()
+                    }
+                    None => false,
+                }
             })
         {
             return Ok(true);

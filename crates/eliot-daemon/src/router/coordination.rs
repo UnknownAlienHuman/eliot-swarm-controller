@@ -441,12 +441,7 @@ impl Router {
     pub(super) async fn wake_recipients(&self, response: &MailSendResponse) {
         for delivery in &response.deliveries {
             if let Some(task) = delivery.recipient.strip_prefix("task:") {
-                if let Err(error) = self.offer_task_mail(task, &delivery.delivery_id).await
-                    && !matches!(
-                        error.code,
-                        ErrorCode::StaleTurn | ErrorCode::StaleGeneration
-                    )
-                {
+                if let Err(error) = self.offer_task_mail(task, &delivery.delivery_id).await {
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
                         "task.mail_unconfirmed",
