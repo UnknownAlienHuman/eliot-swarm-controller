@@ -297,8 +297,6 @@ fn unsafe_cleanup_root() -> Error {
 
 #[cfg(unix)]
 const STAGED_FILE: &str = "data";
-#[cfg(target_os = "linux")]
-const STAGED_CLEANUP_DIRECTORY: &str = "directory";
 
 struct StagedFile {
     #[cfg(unix)]
@@ -385,155 +383,6 @@ impl Directory {
         {
             Ok(self.path.join(name))
         }
-    }
-
-    /// POSIX cannot unlink a directory by inode. Move the public name into
-    /// private staging, then verify the captured directory before removal.
-    /// The caller persists the rollback fence before the move can take effect.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn cleanup_staged_directory(
-        &self,
-        name: &std::ffi::OsStr,
-        expected: &str,
-        mut journal: impl FnMut(&Self, &std::ffi::OsStr, Option<&Self>) -> Result<()>,
-        remove: impl FnOnce(&Self, &Path) -> std::io::Result<bool>,
-    ) -> Result<()> {
-        if !self.cleanup_child_matches(name, expected)? {
-            return Ok(());
-        }
-        let stage_name = cleanup_stage_name(name);
-        let stage = self
-            .open_cleanup_stage(&stage_name, true)?
-            .ok_or_else(refused)?;
-        let entry = std::ffi::OsStr::new(STAGED_CLEANUP_DIRECTORY);
-        let path = stage.path.join(entry);
-        match std::fs::symlink_metadata(stage.direct_child_path(&path).map_err(io)?) {
-            Ok(_) => return Err(refused()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io(error)),
-        }
-        native::sync(self.handle()).map_err(io)?;
-        journal(self, name, Some(&stage))?;
-        let mut failure = None;
-        match native::move_cleanup_entry(self.handle(), name, stage.handle(), entry) {
-            Ok(()) => {
-                let removed = if stage.cleanup_child_matches(entry, expected)? {
-                    remove(&stage, &path)
-                } else {
-                    Ok(false)
-                };
-                if !matches!(removed, Ok(true)) {
-                    // A refused or failed removal returns what remains to its
-                    // public name now; only a failed restore keeps the fence.
-                    native::move_cleanup_entry(stage.handle(), entry, self.handle(), name)
-                        .map_err(io)?;
-                }
-                failure = removed.err();
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io(error)),
-        }
-        native::sync(stage.handle()).map_err(io)?;
-        native::sync(self.handle()).map_err(io)?;
-        journal(self, name, None)?;
-        native::remove_stage_dir(self.handle(), stage.handle(), &stage_name);
-        failure.map_or(Ok(()), |error| {
-            Err(Error::new(
-                ErrorCode::Unavailable,
-                format!(
-                    "stand chat directory {} was kept: {error}",
-                    self.path.join(name).display()
-                ),
-            ))
-        })
-    }
-
-    /// Restore the public entry captured by the journal, without overwriting a
-    /// replacement. Persist the restored name before the fence can be cleared.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn restore_staged_cleanup(
-        &self,
-        name: &std::ffi::OsStr,
-        expected_stage: &str,
-        empty_root_identity: Option<&str>,
-        settle: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        let stage_name = cleanup_stage_name(name);
-        let changed = || {
-            Error::new(
-                ErrorCode::IdentityChanged,
-                "stand chat staging directory changed",
-            )
-        };
-        let stage = self
-            .open_cleanup_stage(&stage_name, false)?
-            .ok_or_else(changed)?;
-        if stage.identity()? != expected_stage {
-            return Err(changed());
-        }
-        let entry = std::ffi::OsStr::new(STAGED_CLEANUP_DIRECTORY);
-        match native::move_cleanup_entry(stage.handle(), entry, self.handle(), name) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Some(expected) = empty_root_identity
-                    && stage.cleanup_child_matches(entry, expected)?
-                {
-                    let staged = stage
-                        .direct_child_path(&stage.path.join(entry))
-                        .map_err(io)?;
-                    // The kernel checks emptiness at removal. The replacement at
-                    // the public name is outside this operation.
-                    std::fs::remove_dir(staged).map_err(io)?;
-                } else {
-                    return Err(io(error));
-                }
-            }
-            Err(error) => return Err(io(error)),
-        }
-        native::sync(stage.handle()).map_err(io)?;
-        native::sync(self.handle()).map_err(io)?;
-        settle()?;
-        native::remove_stage_dir(self.handle(), stage.handle(), &stage_name);
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn open_cleanup_stage(&self, name: &str, create: bool) -> Result<Option<Self>> {
-        let stage = match native::open(self.handle(), name.as_ref(), true, create) {
-            Ok(stage) => stage,
-            Err(error) if create && error.kind() == std::io::ErrorKind::AlreadyExists => {
-                native::open(self.handle(), name.as_ref(), true, false).map_err(io)?
-            }
-            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(error) => return Err(io(error)),
-        };
-        if !native::stage_is_private(&stage).map_err(io)? {
-            return Err(refused());
-        }
-        Ok(Some(Self {
-            chain: vec![stage],
-            path: self.path.join(name),
-        }))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn cleanup_child_matches(&self, name: &std::ffi::OsStr, expected: &str) -> Result<bool> {
-        let child = match native::open(self.handle(), name, true, false) {
-            Ok(child) => child,
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
-                ) =>
-            {
-                return Ok(false);
-            }
-            Err(error) => return Err(io(error)),
-        };
-        Ok(stand_chat_cleanup_identity(&child)?.as_deref() == Some(expected))
     }
 
     pub(crate) fn open(path: &Path) -> Result<Self> {
@@ -1231,12 +1080,6 @@ impl Directory {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn cleanup_stage_name(name: &std::ffi::OsStr) -> String {
-    let hash = eliot_core::api::inference::sha256_hex(name.as_encoded_bytes());
-    format!(".eliot-stand-cleanup-{hash}")
-}
-
 fn conflict() -> Error {
     Error::new(
         ErrorCode::Conflict,
@@ -1588,9 +1431,7 @@ impl CleanupTree {
 
     /// Every error after the first attempted disposition is unknown. No retry.
     pub(crate) fn remove(self, cancelled: impl Fn() -> bool) -> Result<u64> {
-        let expected_bytes = self.bytes;
-        self.remove_inner(cancelled, Some(expected_bytes))
-            .map_err(|(error, _)| *error)
+        self.remove_inner(cancelled).map_err(|(error, _)| *error)
     }
 
     /// Cache reclamation can stop partway through its bounded removal window.
@@ -1602,13 +1443,12 @@ impl CleanupTree {
         if !self.cache {
             return Err((Box::new(refused()), 0));
         }
-        self.remove_inner(exhausted, None)
+        self.remove_inner(exhausted)
     }
 
     fn remove_inner(
         mut self,
         exhausted: impl Fn() -> bool,
-        success_bytes: Option<u64>,
     ) -> std::result::Result<u64, (Box<Error>, u64)> {
         let mut removed = 0u64;
         let delete = if self.access == CleanupTreeAccess::TaskCache {
@@ -1640,108 +1480,60 @@ impl CleanupTree {
                     removed,
                 ));
             }
+            // The scan already checked the sum of all entries for overflow.
+            // Count each group once, and the tag even if its directory is busy.
+            let unknown = |message| (Box::new(Error::new(ErrorCode::Unknown, message)), removed);
             match entry {
                 CleanupEntry::CargoLinks(group, bytes) => {
-                    if let Err(error) = group.remove(&exhausted) {
-                        return Err((Box::new(error), removed));
-                    }
-                    removed = match removed.checked_add(bytes) {
-                        Some(total) => total,
-                        None => return Err((Box::new(refused()), removed)),
-                    };
+                    group
+                        .remove(&exhausted)
+                        .map_err(|error| (Box::new(error), removed))?;
+                    removed += bytes;
                 }
                 CleanupEntry::CacheRoot {
                     tag,
                     tag_bytes,
                     directory,
                 } => {
-                    if delete(&tag).is_err() {
-                        return Err((
-                            Box::new(Error::new(
-                                ErrorCode::Unknown,
-                                "cache tag could not be removed",
-                            )),
-                            removed,
-                        ));
-                    }
+                    delete(&tag).map_err(|_| unknown("cache tag could not be removed"))?;
                     drop(tag);
-                    removed = match removed.checked_add(tag_bytes) {
-                        Some(total) => total,
-                        None => return Err((Box::new(refused()), removed)),
-                    };
-                    if directory.metadata().is_err() {
-                        return Err((
-                            Box::new(Error::new(ErrorCode::Unknown, "partial cleanup; no replay")),
-                            removed,
-                        ));
-                    }
-                    if let Err(error) = delete(&directory) {
-                        return Err((
+                    removed += tag_bytes;
+                    delete(&directory).map_err(|error| {
+                        (
                             Box::new(Error::new(
                                 ErrorCode::Unknown,
                                 format!("cache root could not be removed: {error}"),
                             )),
                             removed,
-                        ));
-                    }
-                    drop(directory);
+                        )
+                    })?;
                 }
                 CleanupEntry::Plain(file, bytes) => {
-                    let metadata = match file.metadata() {
-                        Ok(metadata) => metadata,
-                        Err(_) => {
-                            return Err((
-                                Box::new(Error::new(
-                                    ErrorCode::Unknown,
-                                    "cleanup validation failed after reservation; no replay",
-                                )),
-                                removed,
-                            ));
-                        }
-                    };
-                    // Guarded Task caches use POSIX disposition on the pinned
-                    // name only. Neither data nor shared attributes are changed.
-                    if metadata.is_file() && self.access != CleanupTreeAccess::TaskCache {
-                        let links = match native::links(&file) {
-                            Ok(links) => links,
-                            Err(_) => {
-                                return Err((
-                                    Box::new(Error::new(
-                                        ErrorCode::Unknown,
-                                        "cleanup validation failed after reservation; no replay",
-                                    )),
-                                    removed,
-                                ));
-                            }
-                        };
-                        if links != 1 {
-                            return Err((
-                                Box::new(Error::new(
-                                    ErrorCode::Unknown,
-                                    "link count changed after preflight; no replay",
-                                )),
-                                removed,
-                            ));
+                    // POSIX disposition on a pinned Task name leaves all other
+                    // links and their shared attributes untouched.
+                    if self.access != CleanupTreeAccess::TaskCache {
+                        let invalid =
+                            |_| unknown("cleanup validation failed after reservation; no replay");
+                        if file.metadata().map_err(invalid)?.is_file()
+                            && native::links(&file).map_err(invalid)? != 1
+                        {
+                            return Err(unknown("link count changed after preflight; no replay"));
                         }
                     }
-                    if let Err(error) = delete(&file) {
-                        return Err((
+                    delete(&file).map_err(|error| {
+                        (
                             Box::new(Error::new(
                                 ErrorCode::Unknown,
                                 format!("partial cleanup; no replay: {error}"),
                             )),
                             removed,
-                        ));
-                    }
-                    drop(file);
-                    removed = match removed.checked_add(bytes) {
-                        Some(total) => total,
-                        None => return Err((Box::new(refused()), removed)),
-                    };
+                        )
+                    })?;
+                    removed += bytes;
                 }
             }
         }
-        Ok(success_bytes.unwrap_or(removed))
+        Ok(removed)
     }
 }
 

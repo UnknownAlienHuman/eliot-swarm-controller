@@ -224,10 +224,9 @@ pub(super) fn reconcile_worktrees(
         }
         let artifact = &candidate.artifact;
         let id = cleanup_worktree_command_id(&request.id, &artifact.id)?;
-        // Resume advances the Agent and its workspace together, but leaves
-        // the artifact at its creation generation. Only the exact removal
-        // marker can bridge that gap. Older unmarked rows need an exact
-        // generation match, as before.
+        // Resume can advance the workspace past the artifact generation.
+        // Even at the same generation, require the command ID committed with
+        // the removed workspace. Missing evidence leaves the item unknown.
         let applied: bool = tx
             .query_row(
                 "SELECT EXISTS(
@@ -239,8 +238,6 @@ pub(super) fn reconcile_worktrees(
                       AND c.generation>=?4 AND w.worktree_path=?5 AND w.phase='removed'
                       AND CASE WHEN json_valid(w.outcome) THEN
                           json_extract(w.outcome,'$.command_id')=c.id
-                          OR (c.generation=?4 AND json_type(w.outcome,'$.command_id') IS NULL
-                              AND json_type(w.outcome,'$.stage') IS NULL)
                       END
                 )",
                 params![

@@ -45,11 +45,8 @@ use native::{
 };
 pub(super) use native::{native_session_custody, needs_owner_native_subtree};
 #[cfg(windows)]
-use paths::{is_cargo_target_artifact, open_cleanup_tree};
-use paths::{
-    is_stand_artifact, require_cleanup_outside_native_home, require_same_cleanup_path,
-    validate_cleanup_path,
-};
+use paths::open_cleanup_tree;
+use paths::{is_stand_artifact, require_cleanup_outside_native_home, validate_cleanup_path};
 use plan::{
     PREFLIGHT_UNMEASURED, cleanup_plan_refusal, cleanup_plan_request_binding, empty_cleanup_plan,
 };

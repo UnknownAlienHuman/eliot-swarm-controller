@@ -39,6 +39,21 @@ fn catalogue_changed() -> Error {
     )
 }
 
+// Release 883fb4d4 could leave a catalogue under this private name.
+// Never create a new stage or infer ownership from the name alone.
+#[cfg(target_os = "linux")]
+fn legacy_catalogue_stage(parent: &Directory) -> Result<Option<(String, Directory)>> {
+    let hash = eliot_core::api::inference::sha256_hex(MODEL_READER_DIR.as_bytes());
+    let name = format!(".eliot-stand-cleanup-{hash}");
+    let Some(stage) = parent.open_chat_child(&name)? else {
+        return Ok(None);
+    };
+    if !super::native::stage_is_private(stage.handle()).map_err(super::io)? {
+        return Err(refused());
+    }
+    Ok(Some((name, stage)))
+}
+
 /// The removing receipt was committed after family exit. Read the source
 /// before attempting an effect, including on recovery from a lost reply.
 pub(crate) fn remove_model_catalogue_dir(row: &ModelCatalogueArtifact) -> Result<()> {
@@ -47,20 +62,24 @@ pub(crate) fn remove_model_catalogue_dir(row: &ModelCatalogueArtifact) -> Result
     remove_exact_directory(parent, Path::new(&row.path), &row.identity)?;
     #[cfg(target_os = "linux")]
     {
-        let name = MODEL_READER_DIR.as_ref();
-        // A crash can leave the exact child under the staging name. A
-        // different staged entry is never restored or removed by name.
-        if let Some(stage) = parent.open_cleanup_stage(&super::cleanup_stage_name(name), false)?
-            && stage
-                .open_chat_child(super::STAGED_CLEANUP_DIRECTORY)?
-                .is_some()
-        {
-            if !stage
-                .cleanup_child_matches(super::STAGED_CLEANUP_DIRECTORY.as_ref(), &row.identity)?
-            {
-                return Err(refused());
+        use super::{io, native};
+        if let Some((name, stage)) = legacy_catalogue_stage(&parent)? {
+            if let Some(child) = stage.open_chat_child("directory")? {
+                if child.stand_chat_identity()?.as_deref() != Some(&row.identity) {
+                    return Err(refused());
+                }
+                // RENAME_NOREPLACE leaves a replacement at the public name intact.
+                native::move_cleanup_entry(
+                    stage.handle(),
+                    "directory".as_ref(),
+                    parent.handle(),
+                    MODEL_READER_DIR.as_ref(),
+                )
+                .map_err(io)?;
+                native::sync(stage.handle()).map_err(io)?;
+                native::sync(parent.handle()).map_err(io)?;
             }
-            parent.restore_staged_cleanup(name, &stage.identity()?, None, || Ok(()))?;
+            native::remove_stage_dir(parent.handle(), stage.handle(), &name);
         }
         if parent.open_chat_child(MODEL_READER_DIR)?.is_none() {
             return Ok(());
@@ -70,12 +89,8 @@ pub(crate) fn remove_model_catalogue_dir(row: &ModelCatalogueArtifact) -> Result
         if child.stand_chat_identity()?.as_deref() != Some(&row.identity) {
             return Err(refused());
         }
-        parent.cleanup_staged_directory(
-            name,
-            &row.identity,
-            |_, _, _| Ok(()),
-            |stage, path| remove_dir_all(stage, path).map(|()| true),
-        )?;
+        remove_dir_all(&parent, &child.path).map_err(io)?;
+        native::sync(parent.handle()).map_err(io)?;
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = parent;
@@ -194,11 +209,8 @@ fn absent(path: &Path) -> bool {
 pub(crate) fn confirm_catalogue_absent(row: &ModelCatalogueArtifact) -> Result<()> {
     let parent = catalogue_parent(row)?;
     #[cfg(target_os = "linux")]
-    if let Some(stage) =
-        parent.open_cleanup_stage(&super::cleanup_stage_name(MODEL_READER_DIR.as_ref()), false)?
-        && stage
-            .open_chat_child(super::STAGED_CLEANUP_DIRECTORY)?
-            .is_some()
+    if let Some((_, stage)) = legacy_catalogue_stage(&parent)?
+        && stage.open_chat_child("directory")?.is_some()
     {
         return Err(refused());
     }

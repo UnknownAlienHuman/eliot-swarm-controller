@@ -5,8 +5,9 @@ use std::path::Component;
 pub(super) async fn open_cleanup_tree(
     path: CleanupPath,
     budget: Duration,
-    cargo_links: bool,
+    artifact: &ArtifactView,
 ) -> Result<CleanupTree> {
+    let cargo_links = is_cargo_target_artifact(artifact);
     let deadline = std::time::Instant::now() + budget;
     let retry_until = Instant::now() + budget.min(Duration::from_secs(2));
     let (parent, path) = path.into_parent()?;
@@ -24,7 +25,25 @@ pub(super) async fn open_cleanup_tree(
             .is_err_and(|error| error.code == ErrorCode::Busy)
             || Instant::now() >= retry_until
         {
-            return result;
+            let tree = result?;
+            // Both preview and apply reopen the leaf under the pinned parent.
+            if tree.identity != artifact.identity {
+                return Err(Error::new(
+                    ErrorCode::IdentityChanged,
+                    "artifact directory was substituted",
+                ));
+            }
+            if tree.contains_daemon_lock
+                && (ownership::is_retired_opencode_store(artifact)
+                    || artifact.state == "ownership_root"
+                    || artifact.is_owned_cleanup_child())
+            {
+                return Err(Error::new(
+                    ErrorCode::NestedDaemonLock,
+                    "owned artifact contains a private daemon.lock marker",
+                ));
+            }
+            return Ok(tree);
         }
         tokio::time::sleep_until((Instant::now() + Duration::from_millis(100)).min(retry_until))
             .await;
@@ -35,7 +54,7 @@ pub(super) fn is_stand_artifact(artifact: &ArtifactView) -> bool {
     artifact.kind == ArtifactKind::DataDir && artifact.purpose == SWARM_STAND_ARTIFACT_PURPOSE
 }
 
-pub(super) fn is_cargo_target_artifact(artifact: &ArtifactView) -> bool {
+fn is_cargo_target_artifact(artifact: &ArtifactView) -> bool {
     artifact.kind == ArtifactKind::Build && artifact.purpose == SWARM_CARGO_TARGET_ARTIFACT_PURPOSE
 }
 
@@ -81,8 +100,8 @@ pub(super) fn require_cleanup_outside_native_home(canonical: &Path) -> Result<()
 }
 
 pub(super) struct DirectoryProbe {
-    path: CleanupPath,
-    workspace: Option<(String, bool)>,
+    pub(super) path: CleanupPath,
+    pub(super) workspace: Option<(String, bool)>,
 }
 
 pub(super) struct AutomaticPlan {
@@ -178,37 +197,6 @@ impl Router {
             .map_err(|_| Error::new(ErrorCode::NotAllowed, "managed worktree unavailable"))
     }
 
-    pub(super) fn checked_cleanup_artifact_path(
-        &self,
-        store: &eliot_store::Store,
-        agent: &Agent,
-        artifact: &ArtifactView,
-        allow_fenced_root: bool,
-    ) -> Result<PathBuf> {
-        if artifact.purpose == SWARM_CARGO_TARGET_ARTIFACT_PURPOSE
-            || (artifact.generation < agent.generation
-                && (is_stand_artifact(artifact)
-                    || matches!(artifact.kind, ArtifactKind::Build | ArtifactKind::Temp)))
-        {
-            return self.checked_owned_cleanup_child(store, artifact);
-        }
-        if artifact.kind == ArtifactKind::Other
-            && artifact.state == "ownership_root"
-            && artifact.purpose == SWARM_ARTIFACT_ROOT_PURPOSE
-        {
-            return self.checked_owned_artifact_root(store, agent, artifact, allow_fenced_root);
-        }
-        if artifact.kind == ArtifactKind::Other && artifact.purpose == SWARM_PLUGIN_INSTANCE_PURPOSE
-        {
-            return self.checked_plugin_instance_path(agent, artifact);
-        }
-        if ownership::is_retired_opencode_store(artifact) {
-            // require_cleanup_ownership pins and checks this exact path.
-            return Ok(PathBuf::from(&artifact.path));
-        }
-        self.artifact_path(store, agent, &artifact.path)
-    }
-
     fn checked_owned_artifact_root(
         &self,
         store: &eliot_store::Store,
@@ -260,11 +248,6 @@ impl Router {
                     "owned artifact root binding changed",
                 ));
             }
-        } else if !allow_fenced_unknown {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "unknown artifact root is not eligible for cleanup",
-            ));
         }
         let source = Path::new(&artifact.path);
         validate_cleanup_path(source)?;
@@ -496,13 +479,6 @@ impl Router {
         ) {
             return Ok(Some(ErrorCode::ManualOnly));
         }
-        // An absent generation directory cannot be canonicalized. Preflight
-        // and apply still check ownership, custody and pinned-parent absence.
-        if eliot_store::Store::generation_directory(artifact)
-            && self.cleanup_directory_absent(artifact)?
-        {
-            return Ok(None);
-        }
         match self.automatic_cleanup_path_is_managed(store, &agent, artifact, allow_fenced_root) {
             Ok(true) => Ok(too_young.then_some(ErrorCode::RetentionAge)),
             Ok(false) => Ok(Some(ErrorCode::OutsideManagedRoot)),
@@ -570,19 +546,6 @@ impl Router {
         scan_budget: Option<Duration>,
     ) -> Result<(u64, bool)> {
         let owned_path = self.require_cleanup_ownership(artifact)?;
-        if artifact.kind == ArtifactKind::NativeSession {
-            // The archive itself runs at apply through the harness native
-            // API; the plan verdict already gated harness and quiescence.
-            return Ok((0, false));
-        }
-        if artifact.kind == ArtifactKind::Branch {
-            let git = artifact
-                .git
-                .as_ref()
-                .ok_or_else(|| Error::new(ErrorCode::Invalid, "branch Git binding absent"))?;
-            let tip = self.cleanup_branch_tip(artifact, git).await?;
-            return Ok((0, tip.is_none()));
-        }
         let probe = self
             .inner
             .store
@@ -629,17 +592,55 @@ impl Router {
         if artifact.kind == ArtifactKind::DataDir {
             Self::cleanup_check_daemon_lock(Path::new(&artifact.path))?;
         }
+        self.checked_directory(store, artifact, owned_path, false)
+            .map(Some)
+    }
+
+    pub(super) fn checked_directory(
+        &self,
+        store: &eliot_store::Store,
+        artifact: &ArtifactView,
+        owned_path: Option<CleanupPath>,
+        allow_fenced_root: bool,
+    ) -> Result<DirectoryProbe> {
         let agent = store
             .get_agent(&artifact.agent)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
-        let path = self.checked_cleanup_artifact_path(store, &agent, artifact, false)?;
-        let path = require_same_cleanup_path(owned_path, &path)?;
+        let checked = if artifact.purpose == SWARM_CARGO_TARGET_ARTIFACT_PURPOSE
+            || (artifact.generation < agent.generation
+                && (is_stand_artifact(artifact)
+                    || matches!(artifact.kind, ArtifactKind::Build | ArtifactKind::Temp)))
+        {
+            self.checked_owned_cleanup_child(store, artifact)?
+        } else if artifact.kind == ArtifactKind::Other
+            && artifact.state == "ownership_root"
+            && artifact.purpose == SWARM_ARTIFACT_ROOT_PURPOSE
+        {
+            self.checked_owned_artifact_root(store, &agent, artifact, allow_fenced_root)?
+        } else if artifact.kind == ArtifactKind::Other
+            && artifact.purpose == SWARM_PLUGIN_INSTANCE_PURPOSE
+        {
+            self.checked_plugin_instance_path(&agent, artifact)?
+        } else if ownership::is_retired_opencode_store(artifact) {
+            // require_cleanup_ownership pins and checks this exact path.
+            PathBuf::from(&artifact.path)
+        } else {
+            self.artifact_path(store, &agent, &artifact.path)?
+        };
+        let path = owned_path
+            .filter(|path| path.path() == checked)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::IdentityChanged,
+                    "cleanup path changed after custody verification",
+                )
+            })?;
         let workspace = Self::cleanup_git_workspace(
             store,
             &agent,
             ownership::is_retired_opencode_store(artifact) || artifact.is_owned_cleanup_child(),
         )?;
-        Ok(Some(DirectoryProbe { path, workspace }))
+        Ok(DirectoryProbe { path, workspace })
     }
 
     pub(super) async fn finish_directory_probe(
@@ -684,27 +685,7 @@ impl Router {
                 // Apply still opens and verifies the full tree before removing it.
                 return Ok((0, false));
             };
-            let tree =
-                open_cleanup_tree(owned_path, scan_budget, is_cargo_target_artifact(artifact))
-                    .await?;
-            // The leaf was reopened by name under the held parent. Verify
-            // the reopened directory against the retained artifact identity.
-            if tree.identity != artifact.identity {
-                return Err(Error::new(
-                    ErrorCode::IdentityChanged,
-                    "artifact directory was substituted",
-                ));
-            }
-            if (ownership::is_retired_opencode_store(artifact)
-                || artifact.state == "ownership_root"
-                || artifact.is_owned_cleanup_child())
-                && tree.contains_daemon_lock
-            {
-                return Err(Error::new(
-                    ErrorCode::NestedDaemonLock,
-                    "owned artifact contains a private daemon.lock marker",
-                ));
-            }
+            let tree = open_cleanup_tree(owned_path, scan_budget, artifact).await?;
             Ok((tree.bytes, false))
         }
         #[cfg(not(windows))]
@@ -754,18 +735,6 @@ impl Router {
         }
         Ok(())
     }
-}
-
-pub(super) fn require_same_cleanup_path(
-    owned: Option<CleanupPath>,
-    checked: &Path,
-) -> Result<CleanupPath> {
-    owned.filter(|path| path.path() == checked).ok_or_else(|| {
-        Error::new(
-            ErrorCode::IdentityChanged,
-            "cleanup path changed after custody verification",
-        )
-    })
 }
 
 /// Whether the `daemon.json` beside a present `daemon.lock` names a process

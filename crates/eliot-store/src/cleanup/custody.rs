@@ -789,46 +789,33 @@ impl Store {
         // be removed only after the Attempt is stopped, its native
         // work has a settled readback, and no Task runtime intent remains in
         // flight. Older Stores without Task execution tables have no such rows.
-        let task_tables: Vec<bool> = [
-            "task_attempts",
-            "task_attempt_custody",
-            "task_runtime_intents",
-        ]
-        .into_iter()
-        .map(|table| {
-            self.connection
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                    [table],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!())
-        })
-        .collect::<Result<_>>()?;
-        if task_tables.iter().any(|exists| *exists) && task_tables.iter().any(|exists| !*exists) {
+        let task_tables: i64 = self
+            .connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table'
+               AND name IN ('task_attempts','task_attempt_custody','task_runtime_intents')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        if task_tables == 0 {
+            return Ok(false);
+        }
+        if task_tables != 3 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Task Attempt custody schema is incomplete",
             ));
         }
-        if task_tables.iter().all(|exists| *exists) {
-            return self
-                .connection
-                .query_row(
-                    "SELECT EXISTS(
+        self.connection
+            .query_row(
+                "SELECT EXISTS(
                        SELECT 1 FROM task_attempts a
                        LEFT JOIN task_custody_with_workspace c
                          ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
                        WHERE a.status <> 'stopped'
                           OR a.native_work='unknown'
                           OR (a.native_work='observed' AND c.stop_proof_json IS NULL)
-                          OR c.workspace_state IN ('reserved','unknown')
-                          OR (c.workspace_state='ready' AND c.workspace_ready=0)
-                          OR (c.workspace_process_json IS NOT NULL AND c.workspace_ready=0)
-                          OR EXISTS(
-                             SELECT 1 FROM task_runtime_intents i
-                             WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
-                               AND i.state IN ('planned','sending','unknown'))
                     )
                       OR EXISTS(SELECT 1 FROM task_runtime_intents
                                 WHERE state IN ('planned','sending','unknown'))
@@ -842,12 +829,10 @@ impl Store {
                                 AND (c.workspace_ready=0 OR c.workspace_json IS NULL))
                             OR (c.workspace_process_json IS NOT NULL AND c.workspace_ready=0)
                       )",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(sql_error!());
-        }
-        Ok(false)
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())
     }
 }
 

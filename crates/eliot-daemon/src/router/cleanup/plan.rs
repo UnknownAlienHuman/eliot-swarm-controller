@@ -664,7 +664,10 @@ impl Router {
             return Ok(candidate);
         }
         let classify = async {
-            if candidate.artifact.kind != ArtifactKind::Worktree {
+            if matches!(
+                candidate.artifact.kind,
+                ArtifactKind::Branch | ArtifactKind::NativeSession
+            ) {
                 self.require_cleanup_ownership(&candidate.artifact)?;
             }
             match candidate.artifact.kind {
@@ -680,19 +683,14 @@ impl Router {
                     candidate.verdict = "safe".to_owned();
                 }
                 _ => {
-                    let (bytes, absent) = self
+                    let result = self
                         .cleanup_preflight_inner(&candidate.artifact, None)
-                        .await?;
-                    candidate.verdict = "safe".to_owned();
-                    candidate.reason = if absent {
-                        "already_absent"
-                    } else if is_stand_artifact(&candidate.artifact) {
-                        "expired_stand"
-                    } else {
-                        "terminal_owned_artifact"
+                        .await;
+                    directory_verdict(&mut candidate, result, false);
+                    // No scan budget on manual pages: only absence proves zero bytes.
+                    if candidate.reason != "already_absent" {
+                        candidate.bytes = None;
                     }
-                    .to_owned();
-                    candidate.bytes = absent.then_some(bytes);
                 }
             }
             Ok(())

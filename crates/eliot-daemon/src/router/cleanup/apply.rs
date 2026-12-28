@@ -902,30 +902,8 @@ impl Router {
                     }
                 });
         }
-        if let Some((missing, parent)) = self.observe_cleanup_directory_absence(artifact)? {
-            if item.reason != "already_absent" && missing != Path::new(&artifact.path) {
-                return Err(Error::new(
-                    ErrorCode::IdentityChanged,
-                    "artifact ancestor disappeared after planning",
-                ));
-            }
-            let absence_deadline = Instant::now() + CLEANUP_ABSENCE_OBSERVATION_BUDGET;
-            {
-                let store = self.inner.store.readers().snapshot()?;
-                self.check_cleanup_worker_shutdown()?;
-                if !store.cleanup_authorized(principal, artifact)?
-                    || !store.cleanup_agent_quiescent(artifact)?
-                {
-                    return Err(Error::new(
-                        ErrorCode::AgentNotQuiescent,
-                        "cleanup authority or generation changed",
-                    ));
-                }
-            }
-            if !eliot_store::Store::generation_directory(artifact) {
-                crate::workspace_git::wait_for_absence_grace(absence_deadline).await?;
-            }
-            let store = self.inner.store.readers().snapshot()?;
+        let check_authority = |store: &eliot_store::Projection<'_>| {
+            self.check_cleanup_worker_shutdown()?;
             if !store.cleanup_authorized(principal, artifact)?
                 || !store.cleanup_agent_quiescent(artifact)?
             {
@@ -934,7 +912,21 @@ impl Router {
                     "cleanup authority or generation changed",
                 ));
             }
-            drop(store);
+            Ok(())
+        };
+        if let Some((missing, parent)) = self.observe_cleanup_directory_absence(artifact)? {
+            if item.reason != "already_absent" && missing != Path::new(&artifact.path) {
+                return Err(Error::new(
+                    ErrorCode::IdentityChanged,
+                    "artifact ancestor disappeared after planning",
+                ));
+            }
+            if !eliot_store::Store::generation_directory(artifact) {
+                let deadline = Instant::now() + CLEANUP_ABSENCE_OBSERVATION_BUDGET;
+                check_authority(&self.inner.store.readers().snapshot()?)?;
+                crate::workspace_git::wait_for_absence_grace(deadline).await?;
+            }
+            check_authority(&self.inner.store.readers().snapshot()?)?;
             crate::workspace_git::confirm_worktree_absence(&missing, &parent).map_err(|error| {
                 if error.code == ErrorCode::WorktreePresent {
                     Error::new(
@@ -987,34 +979,17 @@ impl Router {
                 })?
                 .require_identity(&artifact.identity)?;
         }
-        let (path, workspace) = self.inner.store.read(|store| {
-            let agent = store
-                .get_agent(&artifact.agent)?
-                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
-            let path = self.checked_cleanup_artifact_path(store, &agent, artifact, true)?;
-            let workspace = Self::cleanup_git_workspace(
-                store,
-                &agent,
-                retired_store || artifact.is_owned_cleanup_child(),
-            )?;
-            Ok((path, workspace))
-        })?;
-        let owned_path = require_same_cleanup_path(owned_path, &path)?;
-        Self::check_cleanup_git_paths(&path, workspace).await?;
+        let paths::DirectoryProbe {
+            path: owned_path,
+            workspace,
+        } = self
+            .inner
+            .store
+            .read(|store| self.checked_directory(store, artifact, owned_path, true))?;
+        Self::check_cleanup_git_paths(owned_path.path(), workspace).await?;
         if is_stand_artifact(artifact) {
             Self::cleanup_check_daemon_lock(Path::new(&artifact.path))?;
-            {
-                let store = self.inner.store.readers().snapshot()?;
-                self.check_cleanup_worker_shutdown()?;
-                if !store.cleanup_authorized(principal, artifact)?
-                    || !store.cleanup_agent_quiescent(artifact)?
-                {
-                    return Err(Error::new(
-                        ErrorCode::AgentNotQuiescent,
-                        "cleanup authority or generation changed",
-                    ));
-                }
-            }
+            check_authority(&self.inner.store.readers().snapshot()?)?;
             return crate::stand_cleanup::apply_stand_artifact(
                 &self.inner.data_root,
                 owned_path,
@@ -1025,18 +1000,7 @@ impl Router {
         }
         #[cfg(windows)]
         {
-            let tree = open_cleanup_tree(
-                owned_path,
-                Duration::from_secs(120),
-                is_cargo_target_artifact(artifact),
-            )
-            .await?;
-            if tree.identity != artifact.identity {
-                return Err(Error::new(
-                    ErrorCode::IdentityChanged,
-                    "artifact directory was substituted",
-                ));
-            }
+            let tree = open_cleanup_tree(owned_path, Duration::from_secs(120), artifact).await?;
             if artifact.kind == ArtifactKind::DataDir {
                 // Re-verify at apply time: a live private daemon or a process
                 // holding the directory keeps it, even if the lock lapsed at
@@ -1045,7 +1009,6 @@ impl Router {
             }
             {
                 let store = self.inner.store.readers().snapshot()?;
-                self.check_cleanup_worker_shutdown()?;
                 if let Some(anchor) = &retired_anchor {
                     let current = store.retired_native_store_anchor(&artifact.agent)?;
                     if current.generation != artifact.generation
@@ -1058,31 +1021,15 @@ impl Router {
                         ));
                     }
                 }
-                let owned_tree =
-                    artifact.state == "ownership_root" || artifact.is_owned_cleanup_child();
-                if (owned_tree || retired_store) && tree.contains_daemon_lock {
-                    return Err(Error::new(
-                        ErrorCode::NestedDaemonLock,
-                        "owned artifact root contains a private daemon.lock marker",
-                    ));
-                }
                 if store.cleanup_root_has_descendants(artifact)? {
                     return Err(Error::new(
                         ErrorCode::ArtifactRootHasDescendants,
                         "owned artifact root still has retained descendants",
                     ));
                 }
-                if !store.cleanup_authorized(principal, artifact)?
-                    || !store.cleanup_agent_quiescent(artifact)?
-                {
-                    return Err(Error::new(
-                        ErrorCode::AgentNotQuiescent,
-                        "cleanup authority or generation changed",
-                    ));
-                }
+                check_authority(&store)?;
             }
-            // The reservation fences resume and competing cleanup while
-            // the pinned tree is removed outside Store.
+            // Remove outside Store; the reservation fences resume and competing cleanup.
             let router = self.clone();
             tokio::task::spawn_blocking(move || tree.remove(|| router.is_force_requested()))
                 .await

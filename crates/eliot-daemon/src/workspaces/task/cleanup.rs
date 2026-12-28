@@ -340,7 +340,7 @@ impl WorkspaceManager {
             return Ok(None);
         }
 
-        if let Some(preflight) = preflight {
+        let staged_removal = if let Some(preflight) = preflight {
             let refs = git.refs(deadline).await?;
             git.require_archive(&refs, &tip, deadline).await?;
             if let Some((parent, bytes)) = preflight.card {
@@ -358,12 +358,8 @@ impl WorkspaceManager {
                     .await?;
                 Self::remove_task_tagged_caches(caches, deadline).await?;
             }
-            let covered = removal_coverage(step, branch_tip);
-            if let Some(wip) = covered {
-                // Covered dirt: move aside first so racing writers lose the
-                // path, then verify and delete only the staged copy. Anything
-                // changed after the live proof travels with the move and fails
-                // the staged re-proof instead of being force-deleted.
+            if let Some(wip) = removal_coverage(step, branch_tip) {
+                // Move covered edits aside before the final WIP comparison.
                 let staged =
                     covered_staging_path(&git.preparation.worktree_path, &step.id).ok_or_else(
                         || {
@@ -388,10 +384,7 @@ impl WorkspaceManager {
                         "staged covered worktree path is not text; refusing to force-delete",
                     )
                 })?;
-                // The move is a filesystem and Git administrative write, so it
-                // runs under the journaled cleanup sender like every other
-                // effect: after a daemon loss, reconcile proves this sender
-                // settled before trusting any readback.
+                // Journal the move under the same sender lease as removal.
                 let move_command = git
                     .probe
                     .prepare_workspace_command(
@@ -414,17 +407,7 @@ impl WorkspaceManager {
                     })?;
                 self.run_cleanup_git(&step.id, move_command, Vec::new(), shutdown.clone())
                     .await;
-                git.verify_staged_move(&git.preparation.worktree_path, &staged, deadline)
-                    .await?;
-                let mut staged_preparation = git.preparation.clone();
-                staged_preparation.worktree_path = staged.to_string_lossy().into_owned();
-                staged_preparation.phase = WorkspacePhase::Removing;
-                let staged_git = TaskCleanupGit::new(staged_preparation, &step.archive_ref)?;
-                let command = staged_git
-                    .prepare_staged_covered_removal(&step.id, &tip, branch_tip, wip, deadline)
-                    .await?;
-                self.run_cleanup_git(&step.id, command, Vec::new(), shutdown)
-                    .await;
+                Some((staged, wip))
             } else {
                 let command = git
                     .workspace
@@ -436,8 +419,9 @@ impl WorkspaceManager {
                     .await?;
                 git.require_archive(&git.refs(deadline).await?, &tip, deadline)
                     .await?;
-                self.run_cleanup_git(&step.id, command, Vec::new(), shutdown)
+                self.run_cleanup_git(&step.id, command, Vec::new(), shutdown.clone())
                     .await;
+                None
             }
         } else if let Some(transaction) = mutation {
             if step.effect == Effect::RemoveBranch {
@@ -449,32 +433,39 @@ impl WorkspaceManager {
                 .await?;
             }
             let command = git.prepare_ref_transaction(deadline).await?;
-            self.run_cleanup_git(&step.id, command, transaction.into_bytes(), shutdown)
-                .await;
+            self.run_cleanup_git(
+                &step.id,
+                command,
+                transaction.into_bytes(),
+                shutdown.clone(),
+            )
+            .await;
+            None
         } else if step.effect == Effect::RemoveWorktree
             && let Some(wip) = removal_coverage(step, branch_tip)
         {
-            // Resume: an earlier drive, possibly under a crashed step id,
-            // moved the checkout aside; discover the staged copy from Git
-            // registration and re-verify it before deleting only that copy.
-            // Without a staged copy there is nothing to resume here. The
-            // discovered path is untrusted Git data: fence it to the exact
-            // managed sibling boundary before any deletion proof.
-            if let Some(staged) = git.discover_staged_sibling(deadline).await? {
-                require_managed_cleanup_path(&self.inner.data_root, &staged)?;
-                require_staged_sibling_parent(&git.preparation.worktree_path, &staged)?;
-                git.verify_staged_move(&git.preparation.worktree_path, &staged, deadline)
-                    .await?;
-                let mut staged_preparation = git.preparation.clone();
-                staged_preparation.worktree_path = staged.to_string_lossy().into_owned();
-                staged_preparation.phase = WorkspacePhase::Removing;
-                let staged_git = TaskCleanupGit::new(staged_preparation, &step.archive_ref)?;
-                let command = staged_git
-                    .prepare_staged_covered_removal(&step.id, &tip, branch_tip, wip, deadline)
-                    .await?;
-                self.run_cleanup_git(&step.id, command, Vec::new(), shutdown)
-                    .await;
-            }
+            // A previous sender may have moved the checkout under its own step id.
+            git.discover_staged_sibling(deadline)
+                .await?
+                .map(|path| (path, wip))
+        } else {
+            None
+        };
+
+        // New and interrupted moves require the same proof before force-removal.
+        if let Some((staged, wip)) = staged_removal {
+            require_managed_cleanup_path(&self.inner.data_root, &staged)?;
+            require_staged_sibling_parent(&git.preparation.worktree_path, &staged)?;
+            git.verify_staged_move(&git.preparation.worktree_path, &staged, deadline)
+                .await?;
+            let mut preparation = git.preparation.clone();
+            preparation.worktree_path = staged.to_string_lossy().into_owned();
+            let staged_git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
+            let command = staged_git
+                .prepare_staged_covered_removal(&step.id, &tip, branch_tip, wip, deadline)
+                .await?;
+            self.run_cleanup_git(&step.id, command, Vec::new(), shutdown)
+                .await;
         }
 
         let sent = self.cleanup_step(step.id.clone()).await?;
@@ -608,7 +599,9 @@ impl TaskCleanupGit {
         staged: &std::path::Path,
         deadline: Instant,
     ) -> Result<()> {
-        if std::fs::symlink_metadata(live).is_ok() {
+        if !std::fs::symlink_metadata(live)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
             return Err(problem(
                 ErrorCode::Dirty,
                 "staged covered worktree unverified (live checkout still present); refusing to force-delete",

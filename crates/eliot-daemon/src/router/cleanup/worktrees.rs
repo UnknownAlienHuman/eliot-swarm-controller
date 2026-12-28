@@ -543,30 +543,17 @@ impl Router {
         let path = canonical.as_path();
         let probe = crate::git_monitor::GitProbe::new()?;
         let deadline = Instant::now() + Duration::from_secs(10);
-        // Check both the retained workspace and the candidate's actual containing
-        // repository. Another checkout's tracked descendants are protected too.
-        // Both locations are checked with their own rev-parse identity and
-        // root-protection verdict at decision time. Only the `ls-files`
-        // tracked-content listing is reused: for one repository and one
-        // absolute pathspec its emptiness (the only verdict the caller reads,
-        // alongside the exit code) cannot depend on which directory of that
-        // repository the query runs in, so a second location under an
-        // already-checked top reuses that listing instead of spawning the
-        // same query again.
-        let mut prior_ls_files: Option<(PathBuf, i32, Vec<u8>)> = None;
+        // Each checkout must independently prove that the artifact is not
+        // a repository root and contains no tracked paths.
+        let argument = crate::git_monitor::git_path_argument(path)?;
+        let rev_args = ["rev-parse", "--path-format=absolute", "--show-toplevel"];
+        let ls_args = ["ls-files", "-z", "--", argument.as_str()];
         for (location, required) in workspace
             .as_ref()
             .map(|(root, required)| (Path::new(root), *required))
             .into_iter()
             .chain(std::iter::once((path, false)))
         {
-            // The identity and tracked-content probes are independent reads:
-            // the pathspec depends only on the artifact path, so both spawn
-            // together and the verdict logic below reads the joined results
-            // in the same order as the former sequential probes.
-            let argument = crate::git_monitor::git_path_argument(path)?;
-            let rev_args = ["rev-parse", "--path-format=absolute", "--show-toplevel"];
-            let ls_args = ["ls-files", "-z", "--", argument.as_str()];
             let (top, files) = tokio::join!(
                 probe.workspace_command(location, &rev_args, deadline),
                 probe.workspace_command(location, &ls_args, deadline)
@@ -593,23 +580,14 @@ impl Router {
                 ));
             }
             if path.starts_with(&top) {
-                let (code, stdout) = if let Some((prior_top, code, stdout)) =
-                    prior_ls_files.as_ref()
-                    && *prior_top == top
-                {
-                    (*code, stdout.clone())
-                } else {
-                    let files = files?;
-                    prior_ls_files = Some((top.clone(), files.code, files.stdout.clone()));
-                    (files.code, files.stdout)
-                };
-                if code != 0 {
+                let files = files?;
+                if files.code != 0 {
                     return Err(Error::new(
                         ErrorCode::Unavailable,
                         "tracked content check unavailable",
                     ));
                 }
-                if !stdout.is_empty() {
+                if !files.stdout.is_empty() {
                     return Err(Error::new(
                         ErrorCode::TrackedContent,
                         "artifact contains tracked source",
@@ -855,7 +833,10 @@ impl Router {
             .git
             .as_ref()
             .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "branch Git binding absent"))?;
-        candidate.reason = if let Some(tip) = self.cleanup_branch_tip(artifact, git).await? {
+        self.require_detached_cleanup_branch(artifact, git)?;
+        let state =
+            read_local_branch_state(&git.repo, Path::new(&git.common), &git.branch, None).await?;
+        candidate.reason = if let Some(tip) = state.branch {
             if tip != artifact.identity {
                 self.inner
                     .store
@@ -871,19 +852,6 @@ impl Router {
         candidate.verdict = "safe".to_owned();
         candidate.bytes = Some(0);
         Ok(())
-    }
-
-    pub(super) async fn cleanup_branch_tip(
-        &self,
-        artifact: &ArtifactView,
-        git: &CleanupGitBinding,
-    ) -> Result<Option<String>> {
-        self.require_detached_cleanup_branch(artifact, git)?;
-        Ok(
-            read_local_branch_state(&git.repo, Path::new(&git.common), &git.branch, None)
-                .await?
-                .branch,
-        )
     }
 }
 
