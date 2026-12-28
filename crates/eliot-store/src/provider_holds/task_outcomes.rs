@@ -68,7 +68,7 @@ pub(crate) struct TaskTurnOutcome {
     pub(super) runtime_id: String,
     pub(super) current: bool,
     turn_id: String,
-    pub(super) outcome: core::TurnOutcome,
+    pub(crate) outcome: core::TurnOutcome,
     pub(super) origin: Option<String>,
     pub(super) provider_restriction: Option<ProviderRestriction>,
     #[serde(default)]
@@ -212,10 +212,12 @@ pub(crate) fn task_turn_start_receipt_pending(
         "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
          JOIN task_attempt_custody c ON c.attempt_id=i.attempt_id
          JOIN tasks t ON t.id=i.task_id
-         WHERE i.op_id=?1 AND c.turn_start_state='sending' AND c.turn_id IS NULL
+         WHERE i.op_id=?1 AND ((c.turn_start_state='sending' AND c.turn_id IS NULL)
+           OR (c.turn_id<>?3 AND EXISTS (SELECT 1 FROM task_detector_steers s
+               WHERE s.attempt_id=i.attempt_id AND s.state='sending')))
            AND t.current_attempt_id=i.attempt_id AND t.rev=?2
            AND c.process_identity_json IS NOT NULL AND c.stop_proof_json IS NULL)",
-        params![turn.runtime_id, turn.scope.rev],
+        params![turn.runtime_id, turn.scope.rev, turn.turn_id],
         |row| row.get(0),
     )
     .map_err(sql_error!())
@@ -302,7 +304,7 @@ pub(crate) fn apply_task_turn_outcome_tx(
     now: i64,
 ) -> Result<Change<Option<TaskProviderTransition>>> {
     let scope = &outcome.scope;
-    let route: Option<(String, bool, bool, i64, Option<i64>)> = tx.query_row(
+    let route: Option<(String, bool, bool, i64, Option<i64>, bool)> = tx.query_row(
         "SELECT a.route_binding_json,
            t.status='running' AND a.role='executor' AND t.rev=?6 AND t.gen=i.gen
              AND t.current_attempt_id IS i.attempt_id AND a.authorized_rev=t.rev,
@@ -316,20 +318,21 @@ pub(crate) fn apply_task_turn_outcome_tx(
            (SELECT MIN(e.seq) FROM events e WHERE e.task_id=i.task_id AND e.task_gen=i.gen
             AND e.attempt_id=i.attempt_id AND e.runtime_id=i.op_id AND e.source='runtime'
             AND e.kind='turn.started' AND e.current=1 AND e.native_id IS NOT NULL
-            AND json_extract(e.data,'$.turn_id')=?5)
+            AND json_extract(e.data,'$.turn_id')=?5),
+           c.attempt_id IS NOT NULL
          FROM task_runtime_intents i
          JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
-         JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
          JOIN tasks t ON t.id=i.task_id
-         WHERE i.op_id=?1 AND i.task_id=?2 AND i.gen=?3 AND i.attempt_id=?4 AND i.kind='start'
+         LEFT JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
            AND ((c.turn_id=?5 AND c.turn_start_state='applied')
              OR (c.turn_id IS NULL AND c.turn_start_state='unknown' AND ?7=i.op_id
-               AND EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op=i.op_id)))",
+               AND EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op=i.op_id)))
+         WHERE i.op_id=?1 AND i.task_id=?2 AND i.gen=?3 AND i.attempt_id=?4 AND i.kind='start'",
         params![outcome.runtime_id, scope.task, scope.r#gen, scope.attempt_id,
             outcome.turn_id, scope.rev, scope.op_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
     ).optional().map_err(sql_error!())?;
-    let Some((route, current, auxiliary, started_at, start_seq)) = route else {
+    let Some((route, current, auxiliary, started_at, start_seq, bound)) = route else {
         return Ok(Change {
             value: None,
             events: Vec::new(),
@@ -337,6 +340,17 @@ pub(crate) fn apply_task_turn_outcome_tx(
     };
     let route = decode_task_route(&route)?;
     let route_scope = route.scope()?;
+    // The frozen start identifies the route even after a report or done
+    // advances custody. Only the streak, not a Hold, can be cleared here.
+    let success =
+        outcome.outcome == core::TurnOutcome::Success && outcome.provider_restriction.is_none();
+    if success {
+        tx.execute(writes::CLEAR_ROUTE_STREAK, [&route_scope])
+            .map_err(sql_error!())?;
+    }
+    if !bound {
+        return Ok(Change::without_events(None));
+    }
     if outcome.runtime_id == scope.op_id
         && let Some(held) = task_probe_scope_on(tx, &scope.op_id)?
     {
@@ -348,18 +362,17 @@ pub(crate) fn apply_task_turn_outcome_tx(
             events: Vec::new(),
         });
     }
-    if outcome.outcome == core::TurnOutcome::Success
-        && outcome.provider_restriction.is_none()
-        && let Some(start_seq) = start_seq
-    {
-        let events =
-            clear_hold_after_route_success(tx, &route_scope, started_at, start_seq, seq, now)?;
-        if !events.is_empty() {
-            return Ok(Change {
-                value: None,
-                events,
-            });
-        }
+    if success {
+        let events = match start_seq {
+            Some(start) => {
+                clear_hold_after_route_success(tx, &route_scope, started_at, start, seq, now)?
+            }
+            None => Vec::new(),
+        };
+        return Ok(Change {
+            value: None,
+            events,
+        });
     }
     if outcome.provider_policy_refusal() {
         // Never an outage, Hold or breaker failure: other Tasks on this route

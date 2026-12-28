@@ -598,7 +598,7 @@ impl Store {
         if !retrying_disk
             && read_executor_gate_on(&self.connection, task)?.is_none()
             && (prior_executor_on(&self.connection, task, &proposal.prior_attempt_id)?.is_none()
-                || (!proposal.reason.uses_fallback()
+                || (matches!(proposal.reason, ReplacementReason::OwnerMove { .. })
                     && selected_routes_for_task_on(&self.connection, task, &summary.project_id)?
                         .is_empty()))
         {
@@ -703,7 +703,20 @@ impl Store {
                 }
             }
             let Some(route) = &input.route_binding else {
-                if !proposal.reason.uses_fallback() {
+                if let ReplacementReason::Analysis { verdict_id } = &proposal.reason {
+                    let wait = core::api::OwnerWait {
+                        reason: "replacement_route".into(),
+                        next_step: format!(
+                            "Analyst verdict {verdict_id} requires a replacement for Attempt {}. No eligible route is available. Swarm will recheck the Task class, Holds and capacity.",
+                            proposal.prior_attempt_id
+                        ),
+                        next_at_ms: None,
+                        owner_action: input.prior_routes.is_empty().then(||
+                            "Configure another Project-allowed route in this Task's class.".into()
+                        ),
+                    };
+                    tasks::sync_task_notice_tx(tx, &format!("task:{}", task.task_id), Some(&wait), now)?;
+                } else if !proposal.reason.uses_fallback() {
                     super::super::tasks::sync_task_wait_tx(
                         tx,
                         &task.task_id,

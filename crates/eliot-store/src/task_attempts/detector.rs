@@ -1203,6 +1203,9 @@ fn observed_report_terminal_on(
     scope: &CommandScope,
     turn_id: &str,
 ) -> Result<Option<(i64, String)>> {
+    // A report request advances custody to another turn; its omission can
+    // stop the Attempt. Let routing settle this failure first, under its
+    // original turn binding, even when the terminal beats the SEND receipt.
     Ok(db!(conn
         .query_row(
             "SELECT o.source_seq,o.runtime_id FROM task_counter_observations o
@@ -1212,6 +1215,8 @@ fn observed_report_terminal_on(
            AND (o.runtime_id=?2 OR (?5 AND c.native_ref IS NOT NULL AND c.native_scope IS NOT NULL))
            AND o.rev=?4 AND e.kind='turn.completed' AND e.source='runtime' AND e.family='turn'
            AND e.current=1 AND json_extract(e.data,'$.outcome') IN ('success','failure')
+           AND (json_extract(e.data,'$.outcome')='success'
+             OR e.seq <= (SELECT seq FROM task_provider_cursor WHERE id=1))
            AND COALESCE(json_type(e.data,'$.provider_restriction'),'null') != 'object'
            AND (json_extract(e.data,'$.outcome') != 'failure'
              OR COALESCE(json_extract(e.data,'$.origin'),'null') != 'provider'
@@ -1280,7 +1285,7 @@ impl Store {
     }
 }
 
-/// Whichever commits last (native terminal or input receipt) owns the decision.
+/// The last required fact (terminal, input receipt or routing decision) settles the report.
 /// The same outbox row fences replay and identifies a refused report request.
 pub(super) fn settle_observed_report_tx(
     tx: &Transaction<'_>,

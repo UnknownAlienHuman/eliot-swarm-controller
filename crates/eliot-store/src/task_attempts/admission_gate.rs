@@ -200,6 +200,10 @@ impl ReplacementAuthority {
     pub(super) fn prior_attempt_id(&self) -> &str {
         &self.proposal.prior_attempt_id
     }
+
+    pub(super) fn reason(&self) -> &ReplacementReason {
+        &self.proposal.reason
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,7 +214,7 @@ struct ReplacementProposal {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
-enum ReplacementReason {
+pub(super) enum ReplacementReason {
     OwnerMove {
         id: String,
         route_id: Option<String>,
@@ -789,6 +793,26 @@ fn executor_routes_on(
                 provider_fallback_routes_on(conn, project, prior_attempt_id, "executor")?
                     .candidates,
             );
+        }
+        Some(ReplacementProposal {
+            prior_attempt_id,
+            reason: ReplacementReason::Analysis { verdict_id },
+        }) if !tasks::task_control_replay_active(conn)? => {
+            // Replace may use an earlier class member. Restart-clean changes
+            // the Workspace, not the set of permitted routes.
+            let failed: Option<String> = db!(conn.query_row(
+                "SELECT json_extract(a.route_binding_json,'$.route_id')
+                 FROM task_analysis_subjects s JOIN task_attempts a ON a.attempt_id=s.executor_attempt_id
+                 WHERE s.task_id=?1 AND s.executor_attempt_id=?2
+                   AND json_extract(s.verdict,'$.request.id')=?3
+                   AND json_extract(s.verdict,'$.request.verdict')='replace'",
+                params![task, prior_attempt_id, verdict_id],
+                |row| row.get(0),
+            ).optional());
+            let mut routes =
+                class_routes_on(conn, project, tasks::task_class_on(conn, task)?, None)?;
+            routes.retain(|(_, route)| Some(&route.id) != failed.as_ref());
+            return Ok(routes);
         }
         _ => None,
     };

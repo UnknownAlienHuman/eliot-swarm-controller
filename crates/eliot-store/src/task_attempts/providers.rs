@@ -180,6 +180,14 @@ impl Store {
                 }
                 if live {
                     provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
+                    if turn.outcome == core::TurnOutcome::Failure {
+                        events.extend(detector::settle_observed_report_tx(
+                            tx,
+                            &turn.scope,
+                            turn.turn_id(),
+                            now,
+                        )?);
+                    }
                 }
             }
             for (attempt, hold) in provider_holds::held_executors_on(tx)? {

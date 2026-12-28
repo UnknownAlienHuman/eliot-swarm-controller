@@ -162,37 +162,39 @@ impl Store {
         Ok((child, artifact))
     }
 
-    pub fn previous_review_findings(&self, scope: &CommandScope) -> Result<Option<String>> {
-        self.ensure_committed_reads()?;
+    pub(in crate::task_attempts) fn previous_review_findings(
+        &self,
+        scope: &CommandScope,
+    ) -> Result<Option<String>> {
         if scope.r#gen <= 1 {
             return Ok(None);
         }
-        let row: Option<(Option<String>, Option<String>, Option<String>)> = db!(self
+        // A move can cross several generations without another review.
+        // A later acceptance closes the previous findings.
+        let receipt: Option<String> = db!(self
             .connection
             .query_row(
-                "SELECT json_extract(receipt,'$.verdict.request.note'),
-                        json_extract(receipt,'$.verdict.request.evidence'),
-                        json_extract(receipt,'$.verdict.finding')
-             FROM task_admissions WHERE task_id=?1 AND method='task.verdict'
-               AND json_extract(receipt,'$.verdict.request.verdict')='reject'
+                "SELECT receipt FROM task_admissions WHERE task_id=?1 AND method='task.verdict'
+               AND json_extract(receipt,'$.verdict.request.kind')='review'
                AND json_extract(receipt,'$.verdict.request.subject.rev')=?2
-               AND json_extract(receipt,'$.verdict.request.subject.gen')=?3
-             ORDER BY created_at DESC,id DESC LIMIT 1",
-                params![scope.task, scope.rev, scope.r#gen - 1],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+               AND json_extract(receipt,'$.verdict.request.subject.gen')<?3
+             ORDER BY control_seq DESC,created_at DESC,id DESC LIMIT 1",
+                params![scope.task, scope.rev, scope.r#gen],
+                |row| row.get(0),
             )
             .optional());
-        let Some((note, evidence, finding)) = row else {
+        let Some(VerdictReceipt::Recorded { verdict, .. }) =
+            receipt.as_deref().map(decode_runtime_json).transpose()?
+        else {
             return Ok(None);
         };
-        let finding = finding
-            .as_deref()
-            .map(runtime::decode_runtime_json)
-            .transpose()?;
+        if verdict.request.verdict != TaskVerdictDecision::Reject {
+            return Ok(None);
+        }
         Ok(review_findings(
-            note.as_deref(),
-            evidence.as_deref(),
-            finding.as_ref(),
+            verdict.request.note.as_deref(),
+            verdict.request.evidence.as_deref(),
+            verdict.finding.as_ref(),
         ))
     }
 

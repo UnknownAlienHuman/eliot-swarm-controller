@@ -154,39 +154,35 @@ impl Router {
         {
             return self.defer_task_disk_reserve(scope, detail).await;
         }
-        if let Err(error) = self
+        let handoff = match self
             .inner
             .workspaces
             .prepare_task_workspace(&intent, &project, &mut prompt, shutdown.clone())
             .await
         {
-            if transient_admission_change(&error) {
-                return Ok(());
-            }
-            if error.failure_where.as_deref()
-                == Some(crate::workspaces::WorkspaceManager::WORKSPACE_BASE_FETCH_WAIT)
-            {
+            Ok((_, handoff)) => handoff,
+            Err(error) => {
+                if transient_admission_change(&error) {
+                    return Ok(());
+                }
+                if error.failure_where.as_deref()
+                    == Some(crate::workspaces::WorkspaceManager::WORKSPACE_BASE_FETCH_WAIT)
+                {
+                    return self
+                        .defer_task_intent(
+                            scope,
+                            TaskIntentWork::Dispatch,
+                            crate::workspaces::WorkspaceManager::WORKSPACE_BASE_FETCH_WAIT,
+                            &error,
+                        )
+                        .await;
+                }
                 return self
-                    .defer_task_intent(
-                        scope,
-                        TaskIntentWork::Dispatch,
-                        crate::workspaces::WorkspaceManager::WORKSPACE_BASE_FETCH_WAIT,
-                        &error,
-                    )
+                    .refuse_task_start(scope, TaskLaunchRefusal::Other, None, &error)
                     .await;
             }
-            return self
-                .refuse_task_start(scope, TaskLaunchRefusal::Other, None, &error)
-                .await;
-        }
-        if let Some(work) = self
-            .inner
-            .store
-            .read(|store| store.executor_rework(scope))?
-        {
-            prompt.push_str("\n\n");
-            prompt.push_str(self.secret_policy_snapshot().payload_text(&work));
-        }
+        };
+        prompt.push_str(&self.executor_handoff(&intent, handoff.as_ref())?);
         if prompt.len() > MAX_PROMPT_BYTES
             || self
                 .secret_policy_snapshot()

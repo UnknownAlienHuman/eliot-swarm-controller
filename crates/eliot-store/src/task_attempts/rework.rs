@@ -34,17 +34,137 @@ struct ExecutorRework {
 }
 
 impl Store {
-    pub fn executor_rework(&self, scope: &CommandScope) -> Result<Option<String>> {
+    /// Build the first input from the accepted claim, not the current Gate
+    /// (already consumed) or the most recent move on the Task.
+    pub fn executor_handoff(
+        &self,
+        intent: &TaskRuntimeIntent,
+        workspace: Option<&TaskWorkspaceHandoff>,
+        policy: &core::SecretPolicy,
+    ) -> Result<String> {
         self.ensure_committed_reads()?;
-        let mut text = rework_instructions_on(&self.connection, scope)?;
-        if let Some((route, detail)) = infra::launch_failure_on(&self.connection, &scope.task)? {
-            let detail = core::fence_untrusted_text(&detail);
-            text.get_or_insert_default().push_str(&format!(
-                "\nPrevious executor launch failed on route {route}.\n{detail}"
+        let scope = &intent.scope;
+        let conn = &self.connection;
+        let fence = |text: &str| core::fence_untrusted_text(policy.payload_text(text));
+        let mut text = String::new();
+        if let Some(replacement) =
+            admission_gate::claim_authority_on(conn, scope)?.and_then(|claim| claim.replacement)
+        {
+            text.push_str("\n\n");
+            text.push_str(&replacement_reason(conn, &scope.task, &replacement, fence)?);
+        }
+        if let Some((route, detail)) = infra::launch_failure_on(conn, &scope.task)? {
+            text.push_str(&format!(
+                "\n\nPrevious executor launch failed on route {route}.\n{}",
+                fence(&detail)
+            ));
+        }
+        if let Some(handoff) = workspace {
+            text.push_str(&format!(
+                "\n\nTask handoff from executor Attempt {} (generation {}, revision {}). \
+                 The verified handoff tip is {}. The previous comparison base was {}.",
+                handoff.source.attempt_id,
+                handoff.source.r#gen,
+                handoff.source_revision,
+                handoff.tip,
+                handoff.comparison_base,
+            ));
+            if intent.attempt.route_binding.harness != "copilot" {
+                text.push_str(" Inspect the retained Workspace and continue the remaining work using the current task card.");
+            }
+        }
+        if let Some(work) = rework_instructions_on(conn, scope)? {
+            text.push_str("\n\n");
+            text.push_str(policy.payload_text(&work));
+        }
+        if let Some(findings) = self.previous_review_findings(scope)? {
+            text.push_str(&format!(
+                "\n\nAddress the previous review findings before submitting done.\n\n{}",
+                fence(&findings)
             ));
         }
         Ok(text)
     }
+}
+
+fn replacement_reason(
+    conn: &Connection,
+    task: &str,
+    replacement: &admission_gate::ReplacementAuthority,
+    fence: impl Fn(&str) -> String,
+) -> Result<String> {
+    use admission_gate::ReplacementReason;
+    let prior = replacement.prior_attempt_id();
+    let (mut reason, diagnostic) = match replacement.reason() {
+        ReplacementReason::OwnerMove { .. } => {
+            return Ok(format!(
+                "The Owner moved this Task from executor Attempt {prior}."
+            ));
+        }
+        ReplacementReason::Analysis { verdict_id } => {
+            let (raw, failure): (String, Option<String>) = db!(conn.query_row(
+                "SELECT json_extract(s.verdict,'$.request'),json_extract(e.data,'$.native_error.message')
+                 FROM task_analysis_subjects s LEFT JOIN events e
+                   ON e.seq=json_extract(s.evidence,'$.stop.source_seq')
+                  AND e.task_id=s.task_id AND e.attempt_id=s.executor_attempt_id AND e.task_rev=s.rev
+                  AND e.source='runtime' AND e.kind='turn.completed' AND json_extract(e.data,'$.outcome')='failure'
+                 WHERE s.task_id=?1 AND s.executor_attempt_id=?2 AND json_extract(s.verdict,'$.request.id')=?3",
+                params![task, prior, verdict_id], |r| Ok((r.get(0)?, r.get(1)?)),
+            ));
+            let verdict: core::api::TaskVerdictRequest = decode_runtime_json(&raw)?;
+            let mut reason = format!(
+                "Analyst verdict for Attempt {prior}: {}.",
+                enum_text(verdict.verdict)?
+            );
+            if let Some(note) = verdict.note {
+                reason.push_str(&format!("\n{}", fence(&note)));
+            }
+            if let Some(evidence) = verdict.evidence {
+                reason.push_str(&format!("\nEvidence:\n{}", fence(&evidence)));
+            }
+            (reason, failure)
+        }
+        ReplacementReason::Provider { hold_scope } => {
+            // A shared Hold can originate on another Task. Only quote
+            // evidence from the replaced Attempt, never another caller.
+            let cause: Option<(String, Option<String>)> = db!(conn.query_row(
+                "SELECT json_extract(h.data,'$.kind'),json_extract(e.data,'$.native_error.message')
+                 FROM events h JOIN events e ON e.seq=json_extract(h.data,'$.task_terminal_seq')
+                 WHERE h.kind='provider.hold_updated' AND h.source='daemon' AND json_extract(h.data,'$.scope')=?3
+                   AND e.task_id=?1 AND e.attempt_id=?2 AND e.source='runtime'
+                 ORDER BY h.seq DESC LIMIT 1",
+                params![task, prior, hold_scope], |r| Ok((r.get(0)?,r.get(1)?)),
+            ).optional());
+            let mut reason = format!("Provider Hold on the route of Attempt {prior}.");
+            let failure = if let Some((kind, message)) = cause {
+                reason.push_str(&format!(" Reason: {kind}."));
+                message
+            } else {
+                db!(conn
+                    .query_row(
+                        "SELECT json_extract(e.data,'$.message') FROM events e
+                     JOIN task_runtime_intents i ON i.op_id=json_extract(e.data,'$.operation_id')
+                     WHERE e.kind='x.user.notify' AND e.source='daemon' AND i.task_id=?1
+                       AND i.attempt_id=?2 AND i.kind='start' AND i.state='refused'
+                     ORDER BY e.seq DESC LIMIT 1",
+                        params![task, prior],
+                        |r| r.get(0),
+                    )
+                    .optional())
+            };
+            (reason, failure)
+        }
+        ReplacementReason::CyberPolicy { refusal_seq } => (
+            format!("Provider policy refused Attempt {prior}."),
+            latest_task_cyber_policy_refusal_on(conn, task)?
+                .filter(|r| r.seq == *refusal_seq && r.attempt_id == prior)
+                .and_then(|r| r.message),
+        ),
+    };
+    if let Some(message) = diagnostic {
+        reason.push_str(&format!("\nNative failure:\n{}", fence(&message)));
+    }
+    Ok(reason)
 }
 
 pub(crate) fn task_integration_rework_on(

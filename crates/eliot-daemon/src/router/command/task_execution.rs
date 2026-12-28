@@ -1957,9 +1957,7 @@ impl Router {
             &profile,
             target_environment.as_object(),
         )?;
-        let fresh_start = intent.continuation.is_none() && resume_session.is_none();
-        let handoff = handoff.filter(|_| fresh_start);
-        let mut initial_input = if intent.attempt.role == AttemptRole::Reviewer {
+        let initial_input = if intent.attempt.role == AttemptRole::Reviewer {
             task_review_input(
                 &self.inner.store,
                 &self.inner.secrets,
@@ -2003,43 +2001,12 @@ impl Router {
         } else if let Some(continuation) = intent.continuation {
             continuation
         } else {
-            let findings = self
-                .inner
-                .store
-                .read(|snapshot| snapshot.previous_review_findings(&intent.scope))?;
-            if let Some(findings) = findings {
-                format!(
-                    "{TASK_INITIAL_INPUT}\n\nAddress the previous review findings before submitting done.\n\n{}",
-                    eliot_core::fence_untrusted_text(
-                        self.secret_policy_snapshot().payload_text(&findings)
-                    )
-                )
-            } else {
-                TASK_INITIAL_INPUT.to_owned()
+            let mut input = TASK_INITIAL_INPUT.to_owned();
+            if resume_session.is_none() || matches!(intent.retained_initial_turn(), Ok(None)) {
+                input.push_str(&self.executor_handoff(&intent, handoff.as_ref())?);
             }
+            input
         };
-        if fresh_start
-            && intent.attempt.role == AttemptRole::Executor
-            && let Some(work) = self
-                .inner
-                .store
-                .read(|store| store.executor_rework(&intent.scope))?
-        {
-            initial_input.push_str("\n\n");
-            initial_input.push_str(self.secret_policy_snapshot().payload_text(&work));
-        }
-        if let Some(handoff) = handoff {
-            initial_input.push_str(&format!(
-                "\n\nTask handoff from executor Attempt {} (generation {}, revision {}). \
-                 The verified handoff tip is {}. Inspect the retained Workspace and continue the remaining work \
-                 using the current task card. The previous comparison base was {}.",
-                handoff.source.attempt_id,
-                handoff.source.r#gen,
-                handoff.source_revision,
-                handoff.tip,
-                handoff.comparison_base,
-            ));
-        }
         if self
             .secret_policy_snapshot()
             .contains_native_secret(&initial_input)
@@ -2264,6 +2231,17 @@ impl Router {
             .await?;
         self.publish_locked(&events);
         Ok(())
+    }
+
+    fn executor_handoff(
+        &self,
+        intent: &TaskRuntimeIntent,
+        handoff: Option<&eliot_store::TaskWorkspaceHandoff>,
+    ) -> Result<String> {
+        let policy = self.secret_policy_snapshot();
+        self.inner
+            .store
+            .read(|store| store.executor_handoff(intent, handoff, &policy))
     }
 
     async fn reconcile_task_executor_replacement(&self, task: TaskClaimCandidate) -> Result<()> {
