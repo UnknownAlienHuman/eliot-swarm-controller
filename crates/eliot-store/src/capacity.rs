@@ -1160,10 +1160,14 @@ impl Store {
                                WHERE a.state = 'idle' AND a.observe_only = 0
                                  AND c.state IN ('accepted', 'queued', 'dispatched', 'unknown')
                                  AND c.state = 'unknown' AND c.verb = 'send' AND c.turn_id IS NULL)
-                     OR EXISTS(SELECT 1 FROM task_attempts a
-                               WHERE a.status IN ('starting', 'running', 'stopping')
+                     OR EXISTS(SELECT 1 FROM task_attempts a INDEXED BY task_attempts_account_occupied
+                               WHERE a.status IN ('starting', 'running', 'stopping', 'lost')
+                                 AND a.status <> 'lost'
                                  -- Power only; capacity is still reserved.
                                  -- Each operation independently observed family exit.
+                                 -- The redundant 'lost' value matches the partial
+                                 -- index predicate verbatim so SQLite can prove
+                                 -- the index applies; it changes no outcome.
                                  AND NOT (a.status='stopping' AND EXISTS(
                                    SELECT 1 FROM tasks t JOIN task_attempt_custody c
                                      ON c.task_id=t.id AND c.gen=t.gen AND c.attempt_id=t.current_attempt_id

@@ -1214,9 +1214,15 @@ impl Store {
     pub fn next_runtime_retention_wait(&self, after: Option<&str>) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
         const PREFIX: &str = "runtime-journal:retention:";
+        // The range bounds the GLOB to the retention-thread slice of the
+        // existing messages_open_owner_wait partial index instead of
+        // evaluating the pattern on every open wait.
         self.connection
             .query_row(
-                "SELECT thread FROM messages WHERE recipient=0 AND owner_wait_closed_at IS NULL
+                "SELECT thread FROM messages INDEXED BY messages_open_owner_wait
+                 WHERE recipient=0 AND owner_wait_closed_at IS NULL
+                 AND thread >= 'runtime-journal:retention:runtime-'
+                 AND thread < 'runtime-journal:retention:runtime.'
                  AND thread GLOB 'runtime-journal:retention:runtime-*.journal'
                  ORDER BY thread<=?1, thread LIMIT 1",
                 [format!("{PREFIX}{}", after.unwrap_or_default())],
