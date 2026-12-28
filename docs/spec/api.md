@@ -3675,15 +3675,13 @@ Desktop, to that package's private cache, where the out-of-package stand daemon
 cannot see them. A packaged process refuses a stand root or designated parent
 under AppData ([packaged-process rule](configuration.md#private-data-directory)).
 It binds the random creation token to the canonical stand path outside the
-stand itself and records the handle identity (volume serial and file index) of
-the directory `stand up` created and the issuing daemon root when created
-inside an Agent session; a `stand up` run without an Agent environment records
-no issuing parent. While starting the daemon it created, `stand up`
-records the SHA-256 of the owner token that daemon minted. From creation
-through that bind it holds the new root and every ancestor by handle without
-delete sharing, so none can be renamed or swapped for a junction; the bind
-first refuses protected roots and reads the token relative to a root held by
-handle (no reparse point) after matching its identity and marker. A token
+stand itself and records the directory identity of the directory `stand up`
+created and the issuing daemon root when created inside an Agent session;
+a `stand up` run without an Agent environment records no issuing parent.
+While starting the daemon it created, `stand up` records the SHA-256 of
+the owner token that daemon minted. The transition lock guards registration
+through daemon start; the bind first refuses protected roots and reads the
+token after matching the recorded directory identity and marker. A token
 still being written is retried, never bound. While a stand daemon prepares a
 managed worktree, before any Git effect, it records the repository common
 directory, branch, creation OID and worktree path in a sidecar of its
@@ -3714,10 +3712,12 @@ marker and owner binding before any action. It refuses every daemon root the cal
 as its own: the root resolved without `--data-dir`, `ELIOT_HOME`, the durable
 selected root and the default, read from the environment and from the account's
 fixed profile location, plus the issuing daemon persisted in the registration
-(never inherited environment). Through the root held by handle, its identity
-must equal the recorded creation identity, its marker must match and its
-`owner.token` must hash to the value `stand up` recorded, so a copied, forged
-or junction-swapped root cannot qualify without the target's own secret. A
+(never inherited environment). The root is resolved through its canonicalized
+parent, so a link at the root cannot redirect the lookup; its directory
+identity must equal the recorded creation identity, its marker must match and
+its `owner.token` must hash to the value `stand up` recorded, so a copied,
+forged or junction-swapped root cannot qualify without the target's own
+secret. A
 root with a live daemon is refused unless it carries that full binding. It then stops owned processes, records exit proof
 before removal, and deletes the marker last. Its local stand owner-credential
 helper applies the same checks and permits only stand lifecycle and readback
@@ -3732,10 +3732,10 @@ A stand whose startup failed before owner-token binding and daemon publication
 can also be removed offline. Teardown rechecks the registered directory and
 marker while holding the offline daemon lock and checks for external Git
 resources before removing the stand. This path cannot authorize daemon RPCs.
-A retry uses the recorded removal phase. On Windows, the daemon startup fence
-stays held through root disposition. If marker deletion succeeded and the root
-is still present, a retry removes it only when its identity matches the external
-registration and the directory is empty, before reopening any daemon lock.
+A retry uses the recorded removal phase. If marker deletion succeeded and the
+root is still present, a retry removes it only when its identity matches the
+external registration and the directory is empty, before reopening any daemon
+lock.
 After a crash without
 exit proof, start the registered stand again so boot can reconcile custody,
 then retry teardown. [Workspace cancellation recovery](monitoring.md#workspace-preparation)
@@ -3751,7 +3751,8 @@ bound. `stand down` and `stand prune` report the skipped count as
 After proving the stand daemon stopped, `stand down`, `stand prune`, and parent
 `cleanup` remove stand files owned by the stand, including its scratch
 repository, and remove stand-created clean worktrees in external repositories
-under the `#885` write fence. Recorded chat workspaces under the stand's
+in two passes: worktrees first, then detached branches, using non-force Git
+commands settled by repository readback. Recorded chat workspaces under the stand's
 derived chats root are removed with a matching directory identity, and the
 chats root itself once empty; chats under an explicit `daemon.chats_root`
 and the Owner's chats root are never touched. Detached stand-created branches in external

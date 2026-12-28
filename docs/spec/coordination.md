@@ -168,15 +168,15 @@ items are `removed`, `skipped` with reason, `failed` for known operational failu
 waits for the cleanup worker, and an interrupted worker leaves durable attempt fences.
 For an
 expired stand candidate, apply performs `#885` two-pass external worktree and detached
-branch cleanup under `WorktreeWriteGuard` + `OwnedChild`, keeps the stand if any
-external item is kept/unknown, and deletes the offline stand root and external registry
-entry only when external cleanup is complete.
+branch cleanup with the same registry, marker and owner checks as `stand down`,
+keeps the stand if any external item is kept/unknown, and deletes the offline
+stand root and external registry entry only when external cleanup is complete.
 
 On Windows, both parent cleanup and the standalone `stand down` and `stand prune`
-commands hold the parent chain, reopen the stand by name and check its identity.
-They open descendants and admitted external-worktree scratch files relative to
-held directory handles without following links, then delete through those handles.
-The stand marker is the last entry removed before the root.
+commands resolve the stand through its canonicalized parent and re-check its
+registry binding, marker and directory identity under the removal locks,
+refusing links and nested daemon roots. The stand marker is the last entry
+removed before the root.
 On Unix, parent stand planning and apply report `unsupported`, while the standalone
 `stand down` and `stand prune` commands use verified paths for offline deletion.
 
