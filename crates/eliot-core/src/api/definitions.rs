@@ -1491,6 +1491,10 @@ impl TriggersDefinition {
 }
 
 impl TriggersGetRequest {
+    pub fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+
     pub fn validate_response(&self, response: &TriggersGetResponse) -> Result<()> {
         if response.triggers_rev < 0
             || (response.triggers_rev == 0) != response.definition.is_none()
@@ -1556,17 +1560,6 @@ impl TriggersEditRequest {
             ));
         }
         Ok(())
-    }
-}
-
-impl super::discovery::Checked for TriggersGetRequest {
-    type Reply = TriggersGetResponse;
-    const METHOD: &'static str = super::discovery::MethodHandler::TriggersGet.name();
-    fn check(&self) -> Result<()> {
-        Ok(())
-    }
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
-        self.validate_response(reply)
     }
 }
 

@@ -352,17 +352,8 @@ impl ServerHandler for EliotMcpHandler {
             let mut params_map = parsed.args;
             let output_id = if read_only {
                 None
-            } else if http {
-                params_map
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| {
-                        id.len() <= eliot_core::limits::MAX_COMMAND_ID_BYTES
-                            && is_mutation_id_method(&parsed.command)
-                    })
-                    .map(|id| Value::String(id.to_owned()))
             } else {
-                mutation_caller_id(&parsed.command, &mut params_map)
+                mutation_caller_id(&parsed.command, &mut params_map, caller)
             };
             let mut params = Value::Object(params_map);
             if matches!(caller, ToolCaller::Local) && !read_only {
@@ -487,10 +478,12 @@ fn context_agent_http_identity(context: &RequestContext<RoleServer>) -> Option<A
         .cloned()
 }
 
-/// Mint one fresh ULID into `args` when a registered mutation call omits `id`
-/// (absent or null). Return the explicit or minted caller id for response
-/// readback. Non-mutation methods and unknown methods pass through unchanged.
-fn mutation_caller_id(method: &str, params: &mut Map<String, Value>) -> Option<Value> {
+/// Only local tools mint missing mutation ids. Remote callers supply their own.
+fn mutation_caller_id(
+    method: &str,
+    params: &mut Map<String, Value>,
+    caller: ToolCaller<'_>,
+) -> Option<Value> {
     if !is_mutation_id_method(method) {
         return None;
     }
@@ -498,7 +491,7 @@ fn mutation_caller_id(method: &str, params: &mut Map<String, Value>) -> Option<V
         Some(Value::String(id)) if id.len() <= eliot_core::limits::MAX_COMMAND_ID_BYTES => {
             return Some(Value::String(id.clone()));
         }
-        Some(Value::Null) | None => {}
+        Some(Value::Null) | None if !matches!(caller, ToolCaller::Remote { .. }) => {}
         _ => return None,
     }
     let id = ulid::Ulid::generate().to_string();
@@ -773,19 +766,23 @@ fn search_tool_definition() -> Tool {
         .with_annotations(ToolAnnotations::new().read_only(true).open_world(false))
 }
 
-fn run_tool_definition(remote: bool) -> Tool {
-    let schema = Arc::new(
+fn command_schema(description: &str) -> Arc<Map<String, Value>> {
+    Arc::new(
         serde_json::from_value(json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string", "description": "Canonical registered Eliot method." },
+                "command": { "type": "string", "description": description },
                 "args": { "type": "object", "description": "Method arguments; authentication is inherited and cannot be overridden." }
             },
             "required": ["command", "args"],
             "additionalProperties": false
         }))
         .unwrap_or_default(),
-    );
+    )
+}
+
+fn run_tool_definition(remote: bool) -> Tool {
+    let schema = command_schema("Canonical registered Eliot method.");
     let description = if remote {
         REMOTE_RUN_DESCRIPTION
     } else {
@@ -802,18 +799,7 @@ fn run_tool_definition(remote: bool) -> Tool {
 }
 
 fn read_tool_definition() -> Tool {
-    let schema = Arc::new(
-        serde_json::from_value(json!({
-            "type": "object",
-            "properties": {
-                "command": { "type": "string", "description": "Canonical registered read-only Eliot method." },
-                "args": { "type": "object", "description": "Method arguments; authentication is inherited and cannot be overridden." }
-            },
-            "required": ["command", "args"],
-            "additionalProperties": false
-        }))
-        .unwrap_or_default(),
-    );
+    let schema = command_schema("Canonical registered read-only Eliot method.");
     Tool::new(READ_TOOL, READ_DESCRIPTION, schema).with_annotations(
         ToolAnnotations::new()
             .read_only(true)

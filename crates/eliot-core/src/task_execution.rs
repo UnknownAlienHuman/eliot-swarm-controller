@@ -151,10 +151,11 @@ pub enum TaskFactKind {
 
 impl TaskFactKind {
     pub const fn method(self) -> &'static str {
+        use crate::api::discovery::MethodHandler;
         match self {
-            Self::Done => "task.done",
-            Self::Note => "task.note",
-            Self::Blocked => "task.blocked",
+            Self::Done => MethodHandler::TaskDone.name(),
+            Self::Note => MethodHandler::TaskNote.name(),
+            Self::Blocked => MethodHandler::TaskBlocked.name(),
         }
     }
 

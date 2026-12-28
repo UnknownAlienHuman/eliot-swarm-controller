@@ -2,7 +2,7 @@
 use super::args::{
     EditsArgs, EventsArgs, GenerationArgs, GitStatusArgs, HeavyArgs, HistoryArgs, ListFilterArgs,
     LsArgs, OptionalAgent, PageArgs, ProcessesArgs, ReadGenerationArgs, ResultArgs, ShowArgs,
-    StatsArgs, TopArgs, UsageArgs, WatchArgs, WhyArgs,
+    StatsArgs, UsageArgs, WatchArgs, WhyArgs,
 };
 use super::support::read_and_print;
 use super::support::{
@@ -23,7 +23,7 @@ use eliot_core::api::{
     SwarmWaitRequest, TaskGetRequest, TurnCounterMissing, UsageCost, UsageSummaryRequest,
     UsageSummaryResponse, UsageTurn, WaitTurnRef,
 };
-use eliot_core::api::{AgentSummary, activity_state_name};
+use eliot_core::api::{AgentSummary, Checked, activity_state_name};
 use eliot_core::{AgentState, Error as CoreError, TurnState};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -60,23 +60,21 @@ pub(crate) async fn run_ls(
 ) -> Result<u8, Failure> {
     validate_limit(limit)?;
     let params = list_params(after, limit, false, json_output, filter)?;
+    let response = super::support::read_checked(&data_dir, &params).await?;
     if json_output {
-        let response = super::support::read_checked(&data_dir, &params).await?;
         super::render::read_json(&response);
-        Ok(0)
     } else {
-        let response = read_agent_list(&data_dir, &params).await?;
         print_agent_table(&response, false, 0, false);
-        Ok(0)
     }
+    Ok(0)
 }
 
 pub(crate) async fn run_top(
-    TopArgs {
+    LsArgs {
         after,
         page: PageArgs { limit },
         filter,
-    }: TopArgs,
+    }: LsArgs,
     data_dir: PathBuf,
     json_output: bool,
 ) -> Result<u8, Failure> {
@@ -1735,19 +1733,12 @@ pub(crate) fn list_params(
     })
 }
 
-pub(crate) async fn read_agent_list(
-    data_dir: &Path,
-    params: &AgentListRequest,
-) -> Result<AgentListResponse, Failure> {
-    super::support::read_checked(data_dir, params).await
-}
-
 async fn read_top_agent_list(
     data_dir: &Path,
     params: &AgentListRequest,
 ) -> Result<TopListRead, Failure> {
     params.validate().map_err(Failure::for_read)?;
-    let raw: Value = eliot_client::client_call_typed(data_dir, "agent.list", params)
+    let raw: Value = eliot_client::client_call_typed(data_dir, AgentListRequest::METHOD, params)
         .await
         .map_err(Failure::for_read)?;
     let Some(raw_object) = raw.as_object() else {

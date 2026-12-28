@@ -10,17 +10,17 @@ use super::reads::resolve_agent_target;
 use super::render;
 use super::support::{
     Failure, command_value, mutate_and_print, mutation_id, print_value, print_value_or_human,
-    read_and_print, sleep_before_deadline, validate_limit, wait_deadline,
+    read_and_print, read_checked, sleep_before_deadline, validate_limit, wait_deadline,
 };
-use eliot_core::api::discovery::{IdentityRequest, IdentityResponse};
+use eliot_core::api::discovery::{Checked, IdentityRequest, IdentityResponse};
 use eliot_core::api::{
     ClaimListRequest, ClaimReleaseRequest, ClaimSetRequest, CommandChildrenRequest,
     CommandGetRequest, CommandResolution, CommandResolveRequest, MAX_BULK_OWNER_DECISIONS,
-    MAX_VAR_VALUE_BYTES, MailAckRequest, MailInboxRequest, MailInboxResponse, MailMode,
-    MailReadRequest, MailSendRequest, OwnerBulkDecideRequest, OwnerBulkDecideResponse,
-    OwnerDecideRequest, OwnerDecideResponse, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxRequest,
-    OwnerInboxResponse, SettleStoppedRequest, SettleStoppedResponse, TurnResolveRequest,
-    TurnResolveStatus, VarGetRequest, VarGetResponse, VarListRequest, VarSetRequest, WhoRequest,
+    MAX_VAR_VALUE_BYTES, MailAckRequest, MailInboxRequest, MailMode, MailReadRequest,
+    MailSendRequest, OwnerBulkDecideRequest, OwnerBulkDecideResponse, OwnerDecideRequest,
+    OwnerDecideResponse, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxRequest, OwnerInboxResponse,
+    SettleStoppedRequest, SettleStoppedResponse, TurnResolveRequest, TurnResolveStatus,
+    VarGetRequest, VarListRequest, VarSetRequest, WhoRequest,
 };
 use serde_json::Value;
 use std::{
@@ -168,7 +168,7 @@ pub(crate) async fn run_cmd(
         }
         CmdCommand::Show(CmdShowArgs { command_id }) => {
             let params = CommandGetRequest::new(command_id);
-            let response = super::support::read_checked(&data_dir, &params).await?;
+            let response = read_checked(&data_dir, &params).await?;
             let result = command_value(response.clone())?;
             print_value_or_human(&result, json_output, || {
                 outln!(
@@ -346,6 +346,10 @@ pub(crate) async fn run_inbox(
     json_output: bool,
     id: Option<String>,
 ) -> Result<u8, Failure> {
+    let owner_paging = page.agent.is_none()
+        && page.thread.is_none()
+        && page.reply_to.is_none()
+        && page.wait.is_none();
     if let Some(command) = command {
         if aged {
             return Err(Failure::new(
@@ -369,15 +373,7 @@ pub(crate) async fn run_inbox(
                 .await;
             }
             OwnerInboxCommand::Apply { kind, items, yes } => {
-                let InboxArgs {
-                    agent,
-                    limit,
-                    after,
-                    thread,
-                    reply_to,
-                    wait,
-                } = page;
-                if agent.is_some() || thread.is_some() || reply_to.is_some() || wait.is_some() {
+                if !owner_paging {
                     return Err(Failure::new(
                         2,
                         "inbox apply accepts Owner inbox paging only",
@@ -388,7 +384,10 @@ pub(crate) async fn run_inbox(
                     kind,
                     items,
                     yes,
-                    OwnerInboxRequest { after, limit },
+                    OwnerInboxRequest {
+                        after: page.after,
+                        limit: page.limit,
+                    },
                     json_output,
                     id,
                 )
@@ -396,24 +395,12 @@ pub(crate) async fn run_inbox(
             }
         }
     }
-    let InboxArgs {
-        agent,
-        limit,
-        after,
-        thread,
-        reply_to,
-        wait,
-    } = page;
-    // Agent's historical unflagged invocation remains its mailbox. Owner
-    // calls default to the unified decision queue; mail-specific selectors
-    // retain their original meaning for Owner mail access.
-    if agent.is_none()
-        && thread.is_none()
-        && reply_to.is_none()
-        && wait.is_none()
-        && std::env::var_os("ELIOT_AGENT_ID").is_none()
-    {
-        let request = OwnerInboxRequest { after, limit };
+    // Agent's unflagged invocation is its mailbox, not the Owner decision queue.
+    if owner_paging && std::env::var_os("ELIOT_AGENT_ID").is_none() {
+        let request = OwnerInboxRequest {
+            after: page.after,
+            limit: page.limit,
+        };
         let method = if aged {
             "owner.inbox.aged"
         } else {
@@ -431,19 +418,7 @@ pub(crate) async fn run_inbox(
             "--aged requires the Owner inbox without mail selectors",
         ));
     }
-    run_mail_inbox(
-        InboxArgs {
-            agent,
-            limit,
-            after,
-            thread,
-            reply_to,
-            wait,
-        },
-        data_dir,
-        json_output,
-    )
-    .await
+    run_mail_inbox(page, data_dir, json_output).await
 }
 
 async fn decide_inbox(
@@ -689,7 +664,7 @@ async fn run_mail_inbox(
     data_dir: PathBuf,
     json_output: bool,
 ) -> Result<u8, Failure> {
-    let mut request = MailInboxRequest {
+    let request = MailInboxRequest {
         agent,
         limit,
         after,
@@ -697,82 +672,54 @@ async fn run_mail_inbox(
         thread,
         reply_to,
     };
-    request.validate().map_err(Failure::for_read)?;
-    // One checked absolute deadline bounds every wait RPC and sleep; a short
-    // requested wait can no longer last until the full RPC timeout, and an
-    // extreme value is rejected instead of panicking on `Instant` overflow.
-    // The last validated page is kept so expiry prints it instead of
-    // dropping the JSON result.
-    let (deadline, waited) = inbox_deadline(wait)?;
-    let mut last: Option<MailInboxResponse> = None;
+    let (page, exit) = wait_for_read(
+        &data_dir,
+        request,
+        wait,
+        |request, ms| request.wait_ms = ms,
+        |page| !page.deliveries.is_empty(),
+        Failure::inbox_timeout,
+    )
+    .await?;
+    render::reply(page, json_output, "mail.inbox response is invalid")?;
+    Ok(exit)
+}
+
+// No --wait reads once; --wait 0 also reports an unmet condition as exit 5.
+// A positive wait bounds every RPC and sleep, retaining the last checked page.
+async fn wait_for_read<R: Checked>(
+    data_dir: &Path,
+    mut request: R,
+    wait: Option<u64>,
+    set_wait: impl Fn(&mut R, u64),
+    ready: impl Fn(&R::Reply) -> bool,
+    timeout: impl FnOnce() -> Failure,
+) -> Result<(R::Reply, u8), Failure> {
+    let Some(seconds) = wait.filter(|&seconds| seconds > 0) else {
+        let page = read_checked(data_dir, &request).await?;
+        let exit = if wait.is_some() && !ready(&page) {
+            5
+        } else {
+            0
+        };
+        return Ok((page, exit));
+    };
+    let end = wait_deadline(seconds).map_err(|_| Failure::new(2, "--wait value is too large"))?;
+    let mut last = None;
     loop {
-        // Each wait RPC long-polls the server for the time left under the
-        // deadline (the server clamps past 30 seconds); the client loop
-        // stays for the exit-5 accounting and the kept page.
-        request.wait_ms = match deadline {
-            Some(end) => end
-                .checked_duration_since(Instant::now())
-                .map(|left| left.as_millis().min(30_000) as u64)
-                .unwrap_or(0),
-            None => 0,
+        let remaining = end.saturating_duration_since(Instant::now());
+        set_wait(&mut request, remaining.as_millis().min(30_000) as u64);
+        let Ok(result) = timeout_at(end, read_checked(data_dir, &request)).await else {
+            return last.map(|page| (page, 5)).ok_or_else(timeout);
         };
-        let response: MailInboxResponse = match deadline {
-            Some(end) => {
-                match timeout_at(
-                    end,
-                    crate::cli::support::call_typed(&data_dir, "mail.inbox", &request),
-                )
-                .await
-                {
-                    Ok(Ok(response)) => response,
-                    // A completed inbox RPC failed before any wait expiry:
-                    // the read-only path wrote nothing, so this is a plain
-                    // read error (exit 1), not an uncertain command outcome.
-                    // Exit 5 stays for deadline expiry below.
-                    Ok(Err(error)) => return Err(Failure::for_read(error)),
-                    Err(_) => {
-                        if let Some(page) = last {
-                            print_inbox_page(&page, json_output)?;
-                            return Ok(5);
-                        }
-                        return Err(Failure::inbox_timeout());
-                    }
-                }
-            }
-            None => crate::cli::support::call_typed(&data_dir, "mail.inbox", &request)
-                .await
-                .map_err(Failure::for_read)?,
-        };
-        request
-            .validate_response(&response)
-            .map_err(Failure::invalid_response)?;
-        let done = match deadline {
-            None => true,
-            Some(end) => !response.deliveries.is_empty() || Instant::now() >= end,
-        };
-        if done {
-            print_inbox_page(&response, json_output)?;
-            if waited && response.deliveries.is_empty() {
-                return Ok(5);
-            }
-            return Ok(0);
+        let page = result?;
+        if ready(&page) {
+            return Ok((page, 0));
         }
-        last = Some(response);
-        match deadline {
-            Some(end) => {
-                if sleep_before_deadline(end).await.is_err() {
-                    // The deadline expired between validated reads: print
-                    // the kept page, then report the timeout.
-                    if let Some(page) = last {
-                        print_inbox_page(&page, json_output)?;
-                    }
-                    return Ok(5);
-                }
-            }
-            // Without a wait every iteration is already done; this is only
-            // defensive against a future loop change.
-            None => return Ok(0),
+        if Instant::now() >= end || sleep_before_deadline(end).await.is_err() {
+            return Ok((page, 5));
         }
+        last = Some(page);
     }
 }
 
@@ -861,27 +808,6 @@ fn print_owner_inbox(response: &OwnerInboxResponse, json_output: bool) -> Result
     Ok(0)
 }
 
-/// Print one validated inbox page; serialization failure stays exit 4.
-fn print_inbox_page(response: &MailInboxResponse, json_output: bool) -> Result<(), Failure> {
-    render::reply(response, json_output, "mail.inbox response is invalid")
-}
-
-/// Deadline plan for `inbox --wait`: no `--wait` reads once and exits 0
-/// even when the inbox is empty; `--wait 0` reads once and reports an empty
-/// inbox as a timeout (exit 5); a positive wait bounds every RPC and sleep
-/// by one checked absolute deadline. Extreme values are rejected instead of
-/// panicking on `Instant` overflow.
-pub(crate) fn inbox_deadline(wait: Option<u64>) -> Result<(Option<Instant>, bool), Failure> {
-    match wait {
-        None => Ok((None, false)),
-        Some(0) => Ok((None, true)),
-        Some(secs) => Ok((
-            Some(wait_deadline(secs).map_err(|_| Failure::new(2, "--wait value is too large"))?),
-            true,
-        )),
-    }
-}
-
 pub(crate) async fn run_var(
     VarArgs { command }: VarArgs,
     data_dir: PathBuf,
@@ -952,82 +878,23 @@ pub(crate) async fn run_var(
             if wait.unwrap_or(0) > 0 && after_version.is_none() {
                 return Err(Failure::new(2, "--wait needs --after-version"));
             }
-            let mut request = VarGetRequest {
+            let request = VarGetRequest {
                 scope,
                 key,
                 after_version,
                 wait_ms: 0,
             };
-            request.validate().map_err(Failure::for_read)?;
-            // Same deadline plan as `inbox --wait`: no wait reads once and
-            // exits 0; a wait exits 5 when the version never moves. Each wait
-            // RPC long-polls the server for the time left under the deadline.
-            let (deadline, waited) = inbox_deadline(wait)?;
-            let mut last: Option<VarGetResponse> = None;
-            loop {
-                request.wait_ms = match deadline {
-                    Some(end) => end
-                        .checked_duration_since(Instant::now())
-                        .map(|left| left.as_millis().min(30_000) as u64)
-                        .unwrap_or(0),
-                    None => 0,
-                };
-                let response: VarGetResponse = match deadline {
-                    Some(end) => {
-                        match timeout_at(
-                            end,
-                            crate::cli::support::call_typed(&data_dir, "var.get", &request),
-                        )
-                        .await
-                        {
-                            Ok(Ok(response)) => response,
-                            Ok(Err(error)) => return Err(Failure::for_read(error)),
-                            Err(_) => {
-                                if let Some(read) = last {
-                                    render::reply(
-                                        read,
-                                        json_output,
-                                        "var.get response is invalid",
-                                    )?;
-                                    return Ok(5);
-                                }
-                                return Err(Failure::new(
-                                    5,
-                                    "variable wait timed out before a read completed",
-                                ));
-                            }
-                        }
-                    }
-                    None => crate::cli::support::call_typed(&data_dir, "var.get", &request)
-                        .await
-                        .map_err(Failure::for_read)?,
-                };
-                request
-                    .validate_response(&response)
-                    .map_err(Failure::invalid_response)?;
-                let changed = after_version.is_none_or(|baseline| response.version != baseline);
-                let done = match deadline {
-                    None => true,
-                    Some(end) => changed || Instant::now() >= end,
-                };
-                if done {
-                    render::reply(response, json_output, "var.get response is invalid")?;
-                    if waited && !changed {
-                        return Ok(5);
-                    }
-                    return Ok(0);
-                }
-                last = Some(response);
-                if sleep_before_deadline(deadline.expect("wait has a deadline"))
-                    .await
-                    .is_err()
-                {
-                    if let Some(read) = last {
-                        render::reply(read, json_output, "var.get response is invalid")?;
-                    }
-                    return Ok(5);
-                }
-            }
+            let (response, exit) = wait_for_read(
+                &data_dir,
+                request,
+                wait,
+                |request, ms| request.wait_ms = ms,
+                |response| after_version.is_none_or(|baseline| response.version != baseline),
+                || Failure::new(5, "variable wait timed out before a read completed"),
+            )
+            .await?;
+            render::reply(response, json_output, "var.get response is invalid")?;
+            Ok(exit)
         }
     }
 }
@@ -1037,7 +904,11 @@ pub(crate) async fn run_who(
     data_dir: PathBuf,
     json_output: bool,
 ) -> Result<u8, Failure> {
-    run_who_command(&data_dir, json_output, project, history).await
+    let request = WhoRequest {
+        project,
+        history: Some(history),
+    };
+    read_and_print!(&data_dir, json_output, request)
 }
 
 pub(crate) async fn run_identity(data_dir: PathBuf, json_output: bool) -> Result<u8, Failure> {
@@ -1057,28 +928,7 @@ pub(crate) async fn run_claim(
     json_output: bool,
     id: Option<String>,
 ) -> Result<u8, Failure> {
-    run_claim_command(&data_dir, json_output, id, command).await
-}
-
-pub(crate) async fn run_who_command(
-    data_dir: &Path,
-    json_output: bool,
-    project: Option<String>,
-    history: bool,
-) -> Result<u8, Failure> {
-    let request = WhoRequest {
-        project,
-        history: Some(history),
-    };
-    read_and_print!(data_dir, json_output, request)
-}
-
-pub(crate) async fn run_claim_command(
-    data_dir: &Path,
-    json_output: bool,
-    id: Option<String>,
-    command: ClaimCommand,
-) -> Result<u8, Failure> {
+    let data_dir = data_dir.as_path();
     match command {
         ClaimCommand::Set(ClaimSetArgs {
             glob,

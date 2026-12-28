@@ -1,25 +1,27 @@
+use super::discovery::MethodHandler;
 use crate::{Error, Result, parse_agent_id};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub const PROJECT_ASSIGNMENT_CLAIM_ACTION: &str = "project.assignment.claim";
+pub const PROJECT_ASSIGNMENT_CLAIM_ACTION: &str = MethodHandler::ProjectAssignmentClaim.name();
+// Manager authority is narrower than Agent visibility, not a new list of wire names.
 pub const PROJECT_MANAGER_TASK_METHODS: &[&str] = &[
-    "task.create",
-    "task.list",
-    "task.get",
-    "task.edit",
-    "task.steer",
-    "task.interrupt",
-    "task.stop",
-    "task.resume",
-    "task.cancel",
-    "task.gate.get",
-    "task.gate.decide",
-    "task.turn_control.get",
+    MethodHandler::TaskCreate.name(),
+    MethodHandler::TaskList.name(),
+    MethodHandler::TaskGet.name(),
+    MethodHandler::TaskEdit.name(),
+    MethodHandler::TaskSteer.name(),
+    MethodHandler::TaskInterrupt.name(),
+    MethodHandler::TaskStop.name(),
+    MethodHandler::TaskResume.name(),
+    MethodHandler::TaskCancel.name(),
+    MethodHandler::TaskGateGet.name(),
+    MethodHandler::TaskGateDecide.name(),
+    MethodHandler::TaskTurnControlGet.name(),
 ];
 pub const PROJECT_MANAGER_TASK_AUTHORITY_ARG: &str = "project_manager_task_authority";
 pub const PROJECT_MANAGER_DECISIONS_ARG: &str = "project_manager_decision_registration";
-pub const CURRENT_PROJECT_DECISIONS: &str = "project.owner_policy.current";
+pub const CURRENT_PROJECT_DECISIONS: &str = MethodHandler::ProjectOwnerPolicyCurrent.name();
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

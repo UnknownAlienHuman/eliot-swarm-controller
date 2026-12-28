@@ -11,6 +11,7 @@ use eliot_core::api::{
     ProjectOwnerDecisionEdit, ProjectOwnerDecisionGet, ProjectOwnerDecisionsCurrent,
     ProjectRegistrationView, ProviderClearHoldRequest, ProviderCorrectiveEvidence,
     ProviderHoldsRequest,
+    discovery::{ProjectGetRequest, ProjectListViewRequest},
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -125,15 +126,15 @@ pub(crate) async fn run_project(
             super::project_broadcast::run(project, text, &data_dir, json_output, id).await
         }
         ProjectCommand::List => {
-            let response = eliot_client::client_call(&data_dir, "project.list", json!({}))
-                .await
-                .map_err(Failure::for_read)?;
-            let Some(projects) = response.as_array() else {
-                return Err(Failure::new(4, "project.list response is invalid"));
-            };
-            let projects: Vec<ProjectRegistrationView> =
-                serde_json::from_value(Value::Array(projects.clone()))
-                    .map_err(|_| Failure::new(4, "project.list response is invalid"))?;
+            let response = eliot_client::client_call(
+                &data_dir,
+                "project.list",
+                json!(ProjectListViewRequest::default()),
+            )
+            .await
+            .map_err(Failure::for_read)?;
+            let projects: Vec<ProjectRegistrationView> = serde::Deserialize::deserialize(&response)
+                .map_err(|_| Failure::new(4, "project.list response is invalid"))?;
             for project in &projects {
                 project
                     .validate()
@@ -160,11 +161,15 @@ pub(crate) async fn run_project(
             Ok(0)
         }
         ProjectCommand::Show(ProjectShowArgs { id }) => {
+            let request = ProjectGetRequest {
+                id,
+                include_git_state: false,
+            };
             let response: ProjectRegistrationView =
-                crate::cli::support::call_typed(&data_dir, "project.get", &json!({"id":id}))
+                crate::cli::support::call_typed(&data_dir, "project.get", &request)
                     .await
                     .map_err(Failure::for_read)?;
-            if response.id != id || response.validate().is_err() {
+            if response.id != request.id || response.validate().is_err() {
                 return Err(Failure::new(4, "project.get response is invalid"));
             }
             let value = serde_json::to_value(&response)

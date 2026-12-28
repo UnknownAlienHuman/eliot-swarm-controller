@@ -2,12 +2,12 @@
 use std::{collections::BTreeMap, io::Read, path::Path, path::PathBuf};
 
 use eliot_core::api::{
-    REDACTION_MARKER, SettingsClientSource, SettingsReadRequest, SettingsReadResponse,
-    SettingsSaveRequest, SettingsSaveResponse, SettingsSection,
+    REDACTION_MARKER, SettingsClientSource, SettingsReadRequest, SettingsSaveRequest,
+    SettingsSection,
 };
 
 use super::args::{ClaudeCmdArgs, SettingsArgs, SettingsCommand};
-use super::support::{Failure, print_value};
+use super::support::{Failure, mutate_checked, read_checked};
 use serde_json::Value;
 
 pub(crate) async fn run(
@@ -15,18 +15,11 @@ pub(crate) async fn run(
     data_dir: PathBuf,
     json_output: bool,
 ) -> Result<u8, Failure> {
-    let value = match args.command {
+    let request = match args.command {
         SettingsCommand::Read => {
-            let request = SettingsReadRequest::default();
-            request.validate().map_err(Failure::for_read)?;
-            let reply: SettingsReadResponse =
-                crate::cli::support::call_typed(&data_dir, "settings.read", &request)
-                    .await
-                    .map_err(Failure::for_read)?;
-            request
-                .validate_response(&reply)
-                .map_err(Failure::invalid_response)?;
-            serde_json::to_value(reply).map_err(|_| Failure::new(4, "invalid settings response"))?
+            let reply = read_checked(&data_dir, &SettingsReadRequest::default()).await?;
+            super::render::reply(reply, json_output, "invalid settings response")?;
+            return Ok(0);
         }
         SettingsCommand::Save { file, dry_run } => {
             let mut bytes = Vec::new();
@@ -40,34 +33,26 @@ pub(crate) async fn run(
                 .map_err(|_| Failure::new(2, "invalid settings.save JSON request"))?;
             request.client = SettingsClientSource::Cli;
             request.dry_run |= dry_run;
-            request.validate().map_err(Failure::for_mutation)?;
-            let reply: SettingsSaveResponse =
-                crate::cli::support::call_typed(&data_dir, "settings.save", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
             request
-                .validate_response(&reply)
-                .map_err(Failure::invalid_response)?;
-            serde_json::to_value(reply).map_err(|_| Failure::new(4, "invalid settings response"))?
         }
-        SettingsCommand::ClaudeCmd(args) => update_claude_cmd(&data_dir, args).await?,
+        SettingsCommand::ClaudeCmd(args) => claude_cmd_request(&data_dir, args).await?,
     };
-    print_value(&value, json_output);
+    let saved = mutate_checked(&data_dir, &request).await?;
+    super::render::reply(saved, json_output, "invalid settings response")?;
     Ok(0)
 }
 
-async fn update_claude_cmd(data_dir: &Path, args: ClaudeCmdArgs) -> Result<Value, Failure> {
-    let read_request = SettingsReadRequest {
-        sections: Some(vec![SettingsSection::Profiles]),
-    };
-    read_request.validate().map_err(Failure::for_read)?;
-    let read: SettingsReadResponse =
-        crate::cli::support::call_typed(data_dir, "settings.read", &read_request)
-            .await
-            .map_err(Failure::for_read)?;
-    read_request
-        .validate_response(&read)
-        .map_err(Failure::invalid_response)?;
+async fn claude_cmd_request(
+    data_dir: &Path,
+    args: ClaudeCmdArgs,
+) -> Result<SettingsSaveRequest, Failure> {
+    let read = read_checked(
+        data_dir,
+        &SettingsReadRequest {
+            sections: Some(vec![SettingsSection::Profiles]),
+        },
+    )
+    .await?;
     if let Some(issue) = read
         .issues
         .iter()
@@ -111,19 +96,10 @@ async fn update_claude_cmd(data_dir: &Path, args: ClaudeCmdArgs) -> Result<Value
 
     let mut sections = BTreeMap::new();
     sections.insert(SettingsSection::Profiles, profiles);
-    let save_request = SettingsSaveRequest {
+    Ok(SettingsSaveRequest {
         expected_revision: read.revision,
         sections,
         dry_run: false,
         client: SettingsClientSource::Cli,
-    };
-    save_request.validate().map_err(Failure::for_mutation)?;
-    let saved: SettingsSaveResponse =
-        crate::cli::support::call_typed(data_dir, "settings.save", &save_request)
-            .await
-            .map_err(Failure::for_mutation)?;
-    save_request
-        .validate_response(&saved)
-        .map_err(Failure::invalid_response)?;
-    serde_json::to_value(saved).map_err(|_| Failure::new(4, "invalid settings response"))
+    })
 }

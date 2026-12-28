@@ -95,7 +95,7 @@ fn nanos(duration: Duration) -> u64 {
 pub async fn client_call(path: &Path, method: &str, params: Value) -> Result<Value> {
     validate_client_call(method, &params)?;
     let identity = caller_identity_for_target(path).map_err(before_send)?;
-    client_call_with_identity(path, method, params, identity).await
+    client_call_with_identity_measured(path, method, params, identity, None, None, false).await
 }
 
 /// Carry a read-only MCP invocation to the live Router while keeping the
@@ -199,15 +199,6 @@ fn required_agent_identity_for(target: &Path) -> Result<ClientIdentity> {
             "a complete Agent identity is required; Owner and Task Attempt contexts are rejected",
         )),
     }
-}
-
-async fn client_call_with_identity(
-    path: &Path,
-    method: &str,
-    params: Value,
-    identity: ClientIdentity,
-) -> Result<Value> {
-    client_call_with_identity_measured(path, method, params, identity, None, None, false).await
 }
 
 async fn open_client_daemon_info(path: &Path) -> Result<(DataDir, DaemonInfo)> {
@@ -323,10 +314,11 @@ async fn load_harness_ui(
     let (auth, policy) = authenticated_parts(data_dir, identity)?;
     let request = HarnessListRequest::default();
     request.validate()?;
-    let value = raw_client_call(info, "harness.list", json!({}), auth, &policy, false)
+    let method = HarnessListRequest::METHOD;
+    let result = raw_client_call_measured(info, method, json!(request), auth, &policy, None, false)
         .await
-        .map_err(|error| with_connect_hint(path, error))?;
-    let response: HarnessListResponse = decode_client_result("harness.list", Ok(value))?;
+        .map_err(|error| with_connect_hint(path, error));
+    let response = decode_client_result(method, result)?;
     request.validate_response(&response)?;
     Ok(Arc::new(response))
 }
@@ -406,7 +398,7 @@ pub async fn client_call_with_owner_credential(
         "credential": owner_credential,
     });
     let policy = SecretPolicy::new([owner_credential]);
-    raw_client_call(&info, method, params, auth, &policy, false)
+    raw_client_call_measured(&info, method, params, auth, &policy, None, false)
         .await
         .map_err(|error| with_connect_hint(path, error))
 }
@@ -432,7 +424,7 @@ pub async fn client_call_with_remote_context(
         &remote.identity.audience,
     ]);
     let auth = json!({"kind":"remote_mcp", "credential": credential, "remote_call": remote});
-    let result = raw_client_call(&info, method, params, auth, &policy, read_only)
+    let result = raw_client_call_measured(&info, method, params, auth, &policy, None, read_only)
         .await
         .map_err(|error| with_connect_hint(path, error))?;
     let echoed: eliot_core::RemoteCallContext = result
@@ -452,17 +444,6 @@ pub async fn client_call_with_remote_context(
         ));
     }
     Ok(result["result"].clone())
-}
-
-async fn raw_client_call(
-    daemon: &DaemonInfo,
-    method: &str,
-    params: Value,
-    auth: Value,
-    policy: &SecretPolicy,
-    read_only: bool,
-) -> Result<Value> {
-    raw_client_call_measured(daemon, method, params, auth, policy, None, read_only).await
 }
 
 async fn raw_client_call_measured(
@@ -1052,8 +1033,8 @@ pub async fn wait_command(
 ) -> Result<Option<Command>> {
     wait.read(
         deadline,
-        |request| async move { client_call_typed(data_dir, "swarm.wait", &request).await },
-        |request| async move { client_call_typed(data_dir, "command.get", &request).await },
+        |request| async move { client_call_typed(data_dir, SwarmWaitRequest::METHOD, &request).await },
+        |request| async move { client_call_typed(data_dir, CommandGetRequest::METHOD, &request).await },
         |_| {},
     )
     .await

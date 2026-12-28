@@ -1,7 +1,10 @@
 use super::{
     args::{TaskArgs, TaskCommand, TaskDoneArgs, TaskFactArgs},
     reads::print_task_usage,
-    support::{Failure, load_text, mutate_and_print, mutation_id, print_value, read_and_print},
+    support::{
+        Failure, load_text, mutate_and_print, mutation_id, print_value, read_and_print,
+        read_checked,
+    },
 };
 use crate::task_edit::{TaskFieldEditPreparation, prepare_task_field_edit, read_field_edit_race};
 use eliot_core::api::discovery::Checked;
@@ -132,8 +135,14 @@ pub(crate) async fn run_codex_stop_hook(data_dir: &Path) -> Result<u8, Failure> 
     }
 }
 
-fn fact_text(text: Option<String>, text_file: Option<PathBuf>) -> Result<Option<String>, Failure> {
-    load_text(text, text_file.as_deref())
+fn required_fact(args: TaskFactArgs, id: Option<String>) -> Result<TaskFactRequest, Failure> {
+    let text = super::support::required_text(load_text(args.text, args.text_file.as_deref())?)?;
+    Ok(TaskFactRequest {
+        id: mutation_id(id)?,
+        text: Some(text),
+        rev: args.rev,
+        no_change: false,
+    })
 }
 
 async fn submit_turn_control<R: Checked<Reply = TaskTurnControlReceipt>>(
@@ -238,14 +247,7 @@ async fn current_task(
         content_digest: None,
         offset: None,
     };
-    request.validate().map_err(Failure::for_read)?;
-    let response: TaskGetResponse = super::support::call_typed(data_dir, "task.get", &request)
-        .await
-        .map_err(Failure::for_read)?;
-    request
-        .validate_response(&response)
-        .map_err(Failure::invalid_response)?;
-    Ok(response.task)
+    Ok(read_checked(data_dir, &request).await?.task)
 }
 
 async fn edit_definition(
@@ -307,38 +309,18 @@ async fn run_command(
         }) => {
             let request = TaskFactRequest {
                 id: mutation_id(supplied_id)?,
-                text: fact_text(text, text_file)?,
+                text: load_text(text, text_file.as_deref())?,
                 rev,
                 no_change,
             };
             submit_fact(&data_dir, json_output, TaskFactKind::Done, request).await
         }
-        TaskCommand::Note(TaskFactArgs {
-            rev,
-            text,
-            text_file,
-        }) => {
-            let text = super::support::required_text(fact_text(text, text_file)?)?;
-            let request = TaskFactRequest {
-                id: mutation_id(supplied_id)?,
-                text: Some(text),
-                rev,
-                no_change: false,
-            };
+        TaskCommand::Note(args) => {
+            let request = required_fact(args, supplied_id)?;
             submit_fact(&data_dir, json_output, TaskFactKind::Note, request).await
         }
-        TaskCommand::Blocked(TaskFactArgs {
-            rev,
-            text,
-            text_file,
-        }) => {
-            let text = super::support::required_text(fact_text(text, text_file)?)?;
-            let request = TaskFactRequest {
-                id: mutation_id(supplied_id)?,
-                text: Some(text),
-                rev,
-                no_change: false,
-            };
+        TaskCommand::Blocked(args) => {
+            let request = required_fact(args, supplied_id)?;
             submit_fact(&data_dir, json_output, TaskFactKind::Blocked, request).await
         }
         TaskCommand::Create {
@@ -591,24 +573,12 @@ async fn run_command(
                 content_digest,
                 offset,
             };
-            request.validate().map_err(Failure::for_read)?;
-            let response: TaskGetResponse =
-                super::support::call_typed(&data_dir, "task.get", &request)
-                    .await
-                    .map_err(Failure::for_read)?;
-            request
-                .validate_response(&response)
-                .map_err(Failure::invalid_response)?;
-            if json_output {
-                let value = serde_json::to_value(&response)
-                    .map_err(|_| Failure::new(4, "task.get response is invalid"))?;
-                print_value(&value, true);
-            } else if let Some(detail) = &response.detail {
+            let response = read_checked(&data_dir, &request).await?;
+            if !json_output && let Some(detail) = &response.detail {
                 print_task_detail(&response, detail);
             } else {
-                let value = serde_json::to_value(&response)
-                    .map_err(|_| Failure::new(4, "task.get response is invalid"))?;
-                print_value(&value, false);
+                let value = super::support::encode_checked_reply(&request, &response)?;
+                print_value(&value, json_output);
             }
             Ok(0)
         }

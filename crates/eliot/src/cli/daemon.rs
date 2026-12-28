@@ -7,8 +7,7 @@ use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     AutomaticCleanupPolicy, DaemonShutdownRequest, DaemonShutdownResponse, DaemonStatusRequest,
-    DaemonStatusResponse, MaintenanceRunRequest, ProviderHoldsRequest, ProviderHoldsResponse,
-    ShutdownMode, StatusBlocker,
+    DaemonStatusResponse, MaintenanceRunRequest, ProviderHoldsRequest, ShutdownMode, StatusBlocker,
 };
 use eliot_core::{ProviderHold, ProviderHoldState};
 use serde_json::Value;
@@ -332,13 +331,7 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
         .validate_response(&response)
         .map_err(Failure::invalid_response)?;
     let hold_request = ProviderHoldsRequest::default();
-    let hold_page: ProviderHoldsResponse =
-        crate::cli::support::call_typed(&data_dir, "provider.holds", &hold_request)
-            .await
-            .map_err(Failure::for_read)?;
-    hold_request
-        .validate_response(&hold_page)
-        .map_err(Failure::invalid_response)?;
+    let hold_page = super::support::read_checked(&data_dir, &hold_request).await?;
     let more_holds = hold_page
         .next
         .as_deref()

@@ -1,19 +1,18 @@
 //! CLI access to the accepted routing and workflow definitions.
 use std::{fs::File, io::Read, path::Path};
 
-use eliot_core::api::{ConfigEditRequest, ConfigGetRequest, ConfigGetResponse, ExtensionConfig};
 use eliot_core::api::{
-    RoutesDefinition, RoutesEditRequest, RoutesGetRequest, RoutesGetResponse, TaskMutationResponse,
-    TriggerFolderIntakeRequest, TriggersDefinition, TriggersEditRequest, TriggersEditResponse,
-    TriggersGetRequest, TriggersGetResponse, WorkflowDefinition, WorkflowEditRequest,
-    WorkflowGetRequest, WorkflowGetResponse,
+    Checked, RoutesDefinition, RoutesEditRequest, RoutesGetRequest, RoutesGetResponse,
+    TriggerFolderIntakeRequest, TriggersDefinition, TriggersEditRequest, TriggersGetRequest,
+    WorkflowDefinition, WorkflowEditRequest, WorkflowGetRequest, WorkflowGetResponse,
 };
+use eliot_core::api::{ConfigEditRequest, ConfigGetRequest, ConfigGetResponse, ExtensionConfig};
 use eliot_core::{Error, ErrorCode};
 
 use super::{
     args::{DefinitionsArgs, DefinitionsCommand, TriggersArgs, TriggersCommand},
     render,
-    support::{Failure, load_text, mutation_id},
+    support::{Failure, load_text, mutate_checked, mutation_id, read_checked},
 };
 
 const MAX_DEFINITION_BYTES: usize = 128 * 1024;
@@ -76,10 +75,13 @@ pub(crate) async fn run_routes(
     match args.command {
         DefinitionsCommand::Get => {
             let request = RoutesGetRequest::default();
-            let response: RoutesGetResponse =
-                crate::cli::support::call_typed(data_dir.as_ref(), "routes.get", &request)
-                    .await
-                    .map_err(Failure::for_read)?;
+            let response: RoutesGetResponse = crate::cli::support::call_typed(
+                data_dir.as_ref(),
+                RoutesGetRequest::METHOD,
+                &request,
+            )
+            .await
+            .map_err(Failure::for_read)?;
             if json_output {
                 render::reply(&response, json_output, "invalid routes response")?;
             } else {
@@ -94,10 +96,7 @@ pub(crate) async fn run_routes(
                 expected_rev,
                 definition,
             };
-            let response: RoutesGetResponse =
-                crate::cli::support::call_typed(data_dir.as_ref(), "routes.edit", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
+            let response = mutate_checked(data_dir.as_ref(), &request).await?;
             render::reply(response, json_output, "invalid routes response")?;
         }
     }
@@ -113,10 +112,13 @@ pub(crate) async fn run_workflow(
     match args.command {
         DefinitionsCommand::Get => {
             let request = WorkflowGetRequest::default();
-            let response: WorkflowGetResponse =
-                crate::cli::support::call_typed(data_dir.as_ref(), "workflow.get", &request)
-                    .await
-                    .map_err(Failure::for_read)?;
+            let response: WorkflowGetResponse = crate::cli::support::call_typed(
+                data_dir.as_ref(),
+                WorkflowGetRequest::METHOD,
+                &request,
+            )
+            .await
+            .map_err(Failure::for_read)?;
             if json_output {
                 render::reply(&response, json_output, "invalid workflow response")?;
             } else {
@@ -131,10 +133,7 @@ pub(crate) async fn run_workflow(
                 expected_rev,
                 definition,
             };
-            let response: WorkflowGetResponse =
-                crate::cli::support::call_typed(data_dir.as_ref(), "workflow.edit", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
+            let response = mutate_checked(data_dir.as_ref(), &request).await?;
             render::reply(response, json_output, "invalid workflow response")?;
         }
     }
@@ -149,11 +148,7 @@ pub(crate) async fn run_triggers(
 ) -> Result<u8, Failure> {
     match args.command {
         TriggersCommand::Get => {
-            let request = TriggersGetRequest {};
-            let response: TriggersGetResponse =
-                crate::cli::support::call_typed(data_dir.as_ref(), "triggers.get", &request)
-                    .await
-                    .map_err(Failure::for_read)?;
+            let response = read_checked(data_dir.as_ref(), &TriggersGetRequest {}).await?;
             if json_output {
                 render::reply(&response, true, "invalid triggers response")?;
             } else {
@@ -218,10 +213,7 @@ pub(crate) async fn run_triggers(
                 expected_rev,
                 definition,
             };
-            let response: TriggersEditResponse =
-                crate::cli::support::call_typed(data_dir.as_ref(), "triggers.edit", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
+            let response = mutate_checked(data_dir.as_ref(), &request).await?;
             render::reply(response, json_output, "invalid triggers edit response")?;
         }
         TriggersCommand::FolderIntake {
@@ -235,17 +227,7 @@ pub(crate) async fn run_triggers(
                 expected_rev,
                 include,
             };
-            request.validate().map_err(Failure::for_mutation)?;
-            let response: TaskMutationResponse = crate::cli::support::call_typed(
-                data_dir.as_ref(),
-                "triggers.folder_intake",
-                &request,
-            )
-            .await
-            .map_err(Failure::for_mutation)?;
-            request
-                .validate_response(&response)
-                .map_err(Failure::invalid_response)?;
+            let response = mutate_checked(data_dir.as_ref(), &request).await?;
             render::reply(response, json_output, "invalid folder intake response")?;
         }
     }

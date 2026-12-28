@@ -7,9 +7,8 @@ use super::{
 use eliot_client::{CheckedCallError, CheckedReplyShape};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    Checked, CleanupJobStatus, CommandChildrenRequest, CommandChildrenResponse, CommandGetRequest,
-    CommandSubmitResponse, SwarmWaitRequest, SwarmWaitResponse, TaskTurnControlGetRequest,
-    TaskTurnControlReceipt, TurnGetRequest,
+    Checked, CleanupJobStatus, CommandChildrenRequest, CommandGetRequest, CommandSubmitResponse,
+    SwarmWaitRequest, SwarmWaitResponse, TaskTurnControlGetRequest, TurnGetRequest,
     discovery::{is_mutation_id_method, method},
 };
 use eliot_core::limits::{MAX_EVENT_BYTES, MAX_TEXT_BYTES};
@@ -424,11 +423,7 @@ pub(super) async fn call_typed_at<P: Serialize + ?Sized, R: DeserializeOwned>(
             "daemon RPC parameters could not be serialized",
         )
     })?;
-    let seconds = if name == "daemon.shutdown" && params["backup"] == true {
-        150
-    } else {
-        method(name).map_or(DEFAULT_WAIT_SECONDS, |entry| entry.deadline_s)
-    };
+    let seconds = method(name).map_or(DEFAULT_WAIT_SECONDS, |entry| entry.deadline_s);
     let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(seconds));
     let value = call_mutation(data_dir, name, params, deadline).await?;
     serde_json::from_value(value).map_err(|_| eliot_client::unreadable_daemon_result(name))
@@ -532,12 +527,7 @@ async fn read_mutation(
                 task_id: params["task_id"].as_str().unwrap_or_default().to_owned(),
                 op_id: id.to_owned(),
             };
-            query.validate()?;
-            let value =
-                read_receipt(data_dir, "task.turn_control.get", json!(query), deadline).await?;
-            let receipt: TaskTurnControlReceipt = serde_json::from_value(value)
-                .map_err(|_| CoreError::new(ErrorCode::Unknown, "invalid turn-control readback"))?;
-            query.validate_response(&receipt)?;
+            let receipt = checked_receipt(data_dir, &query, deadline).await?;
             Ok(Some(json!(receipt)))
         }
         "cleanup.apply" | "cleanup.apply_all" => {
@@ -558,11 +548,7 @@ async fn read_mutation(
             }
         }
         _ => {
-            let request = CommandGetRequest::new(id);
-            let value = read_receipt(data_dir, "command.get", json!(request), deadline).await?;
-            let command: CoreCommand = serde_json::from_value(value)
-                .map_err(|_| CoreError::new(ErrorCode::Unknown, "invalid command readback"))?;
-            request.validate_response(&command)?;
+            let command = checked_receipt(data_dir, &CommandGetRequest::new(id), deadline).await?;
             if command.method != name {
                 return Ok(None);
             }
@@ -597,13 +583,7 @@ async fn read_mutation(
                     .is_some_and(|value| !value.trim().is_empty())
             {
                 let query = CommandChildrenRequest::new(&command.id);
-                let children =
-                    read_receipt(data_dir, "command.children", json!(query), deadline).await?;
-                let children: CommandChildrenResponse =
-                    serde_json::from_value(children).map_err(|_| {
-                        CoreError::new(ErrorCode::Unknown, "invalid linked command readback")
-                    })?;
-                query.validate_response(&children)?;
+                let children = checked_receipt(data_dir, &query, deadline).await?;
                 let expected = format!("{}/send", command.id);
                 children
                     .children
@@ -625,13 +605,26 @@ async fn read_mutation(
     }
 }
 
+async fn checked_receipt<R: Checked>(
+    data_dir: &Path,
+    request: &R,
+    deadline: Instant,
+) -> eliot_core::Result<R::Reply> {
+    request.check()?;
+    let value = read_receipt(data_dir, R::METHOD, json!(request), deadline).await?;
+    let reply = serde_json::from_value(value)
+        .map_err(|_| eliot_client::unreadable_daemon_result(R::METHOD))?;
+    request.check_reply(&reply)?;
+    Ok(reply)
+}
+
 async fn read_receipt(
     data_dir: &Path,
     name: &str,
     params: Value,
     deadline: Instant,
 ) -> eliot_core::Result<Value> {
-    let probe = if name == "command.get"
+    let probe = if name == CommandGetRequest::METHOD
         && let Some(id) = params["id"].as_str()
     {
         Some(SwarmWaitRequest::new(
@@ -649,7 +642,8 @@ async fn read_receipt(
                 // Admission may still commit after the caller lost its reply.
                 // A wait snapshot represents an absent command as a status.
                 let snapshot: SwarmWaitResponse =
-                    eliot_client::client_call_typed(data_dir, "swarm.wait", probe).await?;
+                    eliot_client::client_call_typed(data_dir, SwarmWaitRequest::METHOD, probe)
+                        .await?;
                 probe.validate_response(&snapshot)?;
                 if snapshot.results[0].status == "not_found" {
                     return Ok(None);
@@ -714,7 +708,7 @@ pub(super) async fn submit_command_at(
         .map_err(|_| Failure::new(2, "command request could not be serialized"))?;
     let deadline =
         deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(DEFAULT_WAIT_SECONDS));
-    let value = call_mutation(data_dir, "command.submit", payload, deadline)
+    let value = call_mutation(data_dir, SubmitCommand::METHOD, payload, deadline)
         .await
         .map_err(Failure::for_mutation)?;
     let response = CommandSubmitResponse::deserialize(&value)
@@ -887,7 +881,7 @@ pub(crate) async fn wait_for_turn(
     let params = TurnGetRequest::new(agent, generation, turn_id);
     params.validate().map_err(Failure::readback)?;
     let turn: CoreTurn = wait_read(
-        eliot_client::client_call_typed(data_dir, "turn.get", &params),
+        eliot_client::client_call_typed(data_dir, TurnGetRequest::METHOD, &params),
         deadline,
         &format!("command {command_id}"),
         "exact turn read unavailable",
@@ -917,25 +911,14 @@ pub(crate) async fn wait_for_linked_turn(
         Ok(turn) => Ok(turn),
         Err(linked) if linked.exit_code == INTERRUPTED_EXIT_CODE => {
             let params = CommandGetRequest::new(root_id);
-            if params.validate().is_err() {
-                return Err(linked);
-            }
             // Best-effort diagnostic within the remaining budget: the final
             // root readback must not outlive the wait deadline, and the
             // linked outcome stays authoritative when the budget is gone or
             // the readback fails.
-            let root: CoreCommand = match timeout_at(
-                deadline,
-                eliot_client::client_call_typed(data_dir, "command.get", &params),
-            )
-            .await
-            {
+            let root = match timeout_at(deadline, read_checked(data_dir, &params)).await {
                 Ok(Ok(command)) => command,
                 _ => return Err(linked),
             };
-            if params.validate_response(&root).is_err() {
-                return Err(linked);
-            }
             match command_state_result(&root) {
                 Ok(_) => Err(linked),
                 Err(root_failure) if root_failure.exit_code == INTERRUPTED_EXIT_CODE => Err(linked),

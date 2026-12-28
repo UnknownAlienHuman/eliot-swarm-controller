@@ -6,7 +6,7 @@ use crate::{Error, Result, parse_agent_id};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub const PROJECT_TRANSFER_METHOD: &str = "project.transfer";
+pub const PROJECT_TRANSFER_METHOD: &str = super::discovery::MethodHandler::ProjectTransfer.name();
 
 #[derive(Clone, Debug, JsonSchema, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -145,11 +145,6 @@ impl ProjectMoveRequest {
     }
 }
 
-/// Empty request for clients using the original list reply.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ProjectListRequest {}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectListViewRequest {
@@ -183,11 +178,6 @@ impl ProjectGetRequest {
 }
 
 impl IdentityRequest {
-    pub fn validate(&self) -> Result<()> {
-        Ok(())
-    }
-}
-impl ProjectListRequest {
     pub fn validate(&self) -> Result<()> {
         Ok(())
     }
@@ -587,7 +577,6 @@ pub struct Method {
     pub example: fn() -> Value,
     request_schema: std::sync::OnceLock<Value>,
     response_schema: std::sync::OnceLock<Value>,
-    carries_id: std::sync::OnceLock<bool>,
 }
 
 impl Method {
@@ -1001,7 +990,7 @@ macro_rules! swarm_methods {
                 checked, "Read a bounded page of observed workspace edits.", {"id":"a1","limit":20};
             TurnGet: "turn.get", $crate::api::TurnGetRequest => $crate::Turn,
                 false, [Owner, Agent], false, 30, direct turn_get(request, principal),
-                "Read one exact Agent/generation/turn binding.", {"agent":"a1","generation":1,"turn_id":"turn-1"};
+                checked, "Read one exact Agent/generation/turn binding.", {"agent":"a1","generation":1,"turn_id":"turn-1"};
             TurnPreviewWatch: "turn.preview.watch", $crate::api::TurnPreviewWatchRequest => $crate::api::TurnPreviewWatchResponse,
                 false, [Owner, Agent], false, 30, direct turn_preview_watch(request, principal),
                 checked, "Long-poll an in-memory assistant preview for one exact live turn.", {"agent":"a1","generation":1,"turn_id":"turn-1"};
@@ -1022,7 +1011,7 @@ macro_rules! swarm_methods {
                 checked, "Long-poll a bounded event page, at most 30 seconds.", {"after":0,"limit":20,"wait_ms":1000};
             SwarmWait: "swarm.wait", $crate::api::SwarmWaitRequest => $crate::api::SwarmWaitResponse,
                 false, [Owner, Agent], false, 30, direct swarm_wait(request, principal),
-                "Wait up to 30 s for frozen child commands/turns (all/any); completed turns return final_text.", {"commands":[$crate::api::discovery::EXAMPLE_ID],"turns":[],"mode":"all","wait_ms":30000};
+                checked, "Wait up to 30 s for frozen child commands/turns (all/any); completed turns return final_text.", {"commands":[$crate::api::discovery::EXAMPLE_ID],"turns":[],"mode":"all","wait_ms":30000};
             SwarmReparent: "swarm.reparent", $crate::api::ReparentRequest => $crate::api::ReparentResponse,
                 true, [Owner], false, 30, direct swarm_reparent(request, principal),
                 "Move one Agent subtree or all children to a controlled manager; Owner only.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a2","expected_generation":1,"parent":"a3","parent_generation":1};
@@ -1106,7 +1095,7 @@ macro_rules! swarm_methods {
                 checked, "Validate and accept a complete workflow definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{}};
             TriggersGet: "triggers.get", $crate::api::TriggersGetRequest => $crate::api::TriggersGetResponse,
                 false, [Owner], false, 30, direct triggers_get(request, principal),
-                "Read the accepted trigger definitions and bounded firing checkpoints.", {};
+                checked, "Read the accepted trigger definitions and bounded firing checkpoints.", {};
             TriggersEdit: "triggers.edit", $crate::api::TriggersEditRequest => $crate::api::TriggersEditResponse,
                 true, [Owner], false, 30, direct triggers_edit(request, principal),
                 checked, "Validate and accept complete trigger definitions guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"trigger":[]}};
@@ -1142,7 +1131,7 @@ macro_rules! swarm_methods {
                 checked, "Set a shared variable, optionally using compare-and-swap.", {"id":$crate::api::discovery::EXAMPLE_ID,"key":"progress","value":"working","expect_version":0};
             VarGet: "var.get", $crate::api::VarGetRequest => $crate::api::VarGetResponse,
                 false, [Owner, Agent], false, 30, direct var_get(request, principal),
-                "Read a shared variable or wait for a version after after_version; absent keys are version 0.", {"key":"progress"};
+                checked, "Read a shared variable or wait for a version after after_version; absent keys are version 0.", {"key":"progress"};
             VarList: "var.list", $crate::api::VarListRequest => $crate::api::VarListResponse,
                 false, [Owner, Agent], false, 30, direct var_list(request, principal),
                 checked, "Page shared-variable keys and versions in one readable scope.", {"scope":"global","limit":10};
@@ -1209,7 +1198,6 @@ macro_rules! define_methods {
                 example: || json!($example),
                 request_schema: std::sync::OnceLock::new(),
                 response_schema: std::sync::OnceLock::new(),
-                carries_id: std::sync::OnceLock::new(),
             },)*
         ];
 
@@ -1233,13 +1221,6 @@ pub fn is_read_only(name: &str) -> bool {
 /// Whether the method mutates and its request schema declares a caller id.
 pub fn is_mutation_id_method(name: &str) -> bool {
     method(name).is_some_and(|method| {
-        method.mutates
-            && *method.carries_id.get_or_init(|| {
-                method
-                    .request_schema()
-                    .get("properties")
-                    .and_then(|properties| properties.get("id"))
-                    .is_some()
-            })
+        method.mutates && method.request_schema()["properties"].get("id").is_some()
     })
 }

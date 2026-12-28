@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-pub const PROJECT_BROADCAST_METHOD: &str = "project.broadcast";
+pub const PROJECT_BROADCAST_METHOD: &str = super::discovery::MethodHandler::ProjectBroadcast.name();
 pub const MAX_PROJECT_BROADCAST_AGENTS: usize = 256;
 
 #[derive(Clone, Debug, JsonSchema, Serialize, Deserialize)]

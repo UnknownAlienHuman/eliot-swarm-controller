@@ -18,9 +18,10 @@ use super::waits::{WaitClient, unsettled};
 use eliot_core::ErrorCode;
 use eliot_core::api::harness::{QuotaUsageOrigin, RECOMMENDED_QUOTA_RESERVE_PERCENT};
 use eliot_core::api::{
-    AgentDiscoverRequest, AgentGetRequest, AgentGetResponse, CommandGetRequest,
-    ExternalSessionAdoptionPreflight, HarnessListRequest, HarnessModelsRequest,
-    HarnessQuotaRequest, MAX_SWARM_WAIT_TARGETS, SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
+    AgentArchiveRequest, AgentDeleteRequest, AgentDiscoverRequest, AgentGetRequest,
+    AgentGetResponse, CommandGetRequest, ExternalSessionAdoptionPreflight, HarnessListRequest,
+    HarnessModelsRequest, HarnessQuotaRequest, MAX_SWARM_WAIT_TARGETS, SwarmWaitRequest,
+    SwarmWaitResponse, WaitTurnRef,
 };
 use eliot_core::{
     CommandText, ConfigureCommandArgs, InjectArgs, InjectPoint, ResumeCommandArgs, StopCommandArgs,
@@ -1426,21 +1427,23 @@ pub(crate) async fn run_tree_change(
     id: Option<String>,
 ) -> Result<u8, Failure> {
     let id = mutation_id(id)?;
-    let method = if archived.is_some() {
-        "agent.archive"
+    let value: Value = if let Some(archived) = archived {
+        let request = AgentArchiveRequest {
+            id,
+            agent,
+            archived,
+        };
+        super::support::call_typed(&data_dir, "agent.archive", &request).await
     } else {
-        "agent.delete"
-    };
-    let mut params = json!({"id":id,"agent":agent});
-    if let Some(archived) = archived {
-        params["archived"] = json!(archived);
-    } else if let Some(generation) = native_subtree {
-        params["native_subtree"] = json!(true);
-        params["native_subtree_generation"] = json!(generation);
+        let request = AgentDeleteRequest {
+            id,
+            agent,
+            native_subtree: native_subtree.is_some(),
+            native_subtree_generation: native_subtree,
+        };
+        super::support::call_typed(&data_dir, "agent.delete", &request).await
     }
-    let value: Value = crate::cli::support::call_typed(&data_dir, method, &params)
-        .await
-        .map_err(Failure::for_mutation)?;
+    .map_err(Failure::for_mutation)?;
     print_value(&value, json_output);
     Ok(0)
 }

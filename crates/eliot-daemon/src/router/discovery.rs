@@ -311,9 +311,7 @@ impl Router {
             !PROJECT_MANAGER_TASK_METHODS.contains(&request.method.as_str())
                 || self.local_manager_methods(principal)?.0
         };
-        let Some(method) = METHODS
-            .iter()
-            .find(|m| m.name == request.method && allowed && visible(m, principal))
+        let Some(method) = method(&request.method).filter(|m| allowed && visible(m, principal))
         else {
             return Err(unavailable_method(&request.method, principal));
         };
@@ -453,7 +451,7 @@ impl Router {
 }
 
 fn mutation_id_help(method: &Method) -> &'static str {
-    if is_read_only(method.name) {
+    if !method.mutates {
         "Read-only operation."
     } else if !is_mutation_id_method(method.name) {
         let properties = &method.request_schema()["properties"];

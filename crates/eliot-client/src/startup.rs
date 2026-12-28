@@ -4,7 +4,7 @@ use eliot_core::ErrorCode;
 use std::path::Path;
 use std::time::Duration;
 
-use eliot_core::api::{DaemonStatusRequest, DaemonStatusResponse};
+use eliot_core::api::{Checked, DaemonStatusRequest, DaemonStatusResponse};
 use eliot_core::{Error, FailureOrigin, Result};
 
 use crate::DataDir;
@@ -194,13 +194,7 @@ async fn probe(data_dir: &Path) -> Result<bool> {
 /// starts one for. Any other failure, such as a refused identity, is
 /// returned as it is.
 pub async fn reachable(data_dir: &Path) -> Result<bool> {
-    match crate::client_call_typed::<_, DaemonStatusResponse>(
-        data_dir,
-        "daemon.status",
-        &DaemonStatusRequest::default(),
-    )
-    .await
-    {
+    match status(data_dir).await {
         Ok(_) => Ok(true),
         Err(error) if unreachable_before_admission(error.code.as_str()) => Ok(false),
         Err(error) => Err(error),
@@ -215,14 +209,19 @@ pub const STARTUP_WAIT: Duration = Duration::from_secs(30);
 const STARTUP_POLL: Duration = Duration::from_millis(200);
 pub const STARTUP_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
+async fn status(data_dir: &Path) -> Result<DaemonStatusResponse> {
+    crate::client_call_typed(
+        data_dir,
+        DaemonStatusRequest::METHOD,
+        &DaemonStatusRequest::default(),
+    )
+    .await
+}
+
 pub async fn probe_status(
     data_dir: &Path,
 ) -> std::result::Result<Result<DaemonStatusResponse>, tokio::time::error::Elapsed> {
-    tokio::time::timeout(
-        STARTUP_RPC_TIMEOUT,
-        crate::client_call_typed(data_dir, "daemon.status", &DaemonStatusRequest::default()),
-    )
-    .await
+    tokio::time::timeout(STARTUP_RPC_TIMEOUT, status(data_dir)).await
 }
 
 pub async fn pause_before_probe(deadline: tokio::time::Instant) {

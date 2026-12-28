@@ -6,7 +6,7 @@ use eliot_client::{
 pub(super) use eliot_client::{
     retryable_wait_read, wait_pause as pause, wait_retry_jitter as retry_jitter,
 };
-use eliot_core::api::{CommandGetRequest, SwarmWaitRequest, SwarmWaitResponse};
+use eliot_core::api::{Checked, CommandGetRequest, SwarmWaitRequest, SwarmWaitResponse};
 use eliot_core::{Command, CommandState, ContextWaitRequest, ErrorCode};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -46,7 +46,7 @@ impl WaitClient<'_> {
             |wait_ms| {
                 let mut request = request.clone();
                 request.wait_ms = wait_ms;
-                async move { self.call("swarm.wait", &request).await }
+                async move { self.call(SwarmWaitRequest::METHOD, &request).await }
             },
             |reply: &SwarmWaitResponse| {
                 request
@@ -77,8 +77,8 @@ impl WaitClient<'_> {
         let command = wait
             .read(
                 deadline,
-                |request| async move { self.call("swarm.wait", &request).await },
-                |request| async move { self.call("command.get", &request).await },
+                |request| async move { self.call(SwarmWaitRequest::METHOD, &request).await },
+                |request| async move { self.call(CommandGetRequest::METHOD, &request).await },
                 |observation| match observation {
                     CommandWaitObservation::Snapshot(state) => {
                         super::render::observe(&json!({"state": state}));
@@ -119,7 +119,7 @@ impl WaitClient<'_> {
         let mut retry_owner_peer = matches!(self, Self::UpdateOwner(_));
         loop {
             let result = wait_read(
-                self.call("command.get", query),
+                self.call(CommandGetRequest::METHOD, query),
                 deadline,
                 &subject,
                 observation,

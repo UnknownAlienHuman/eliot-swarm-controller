@@ -169,7 +169,7 @@ pub(crate) enum CliCommand {
     /// List compact Agent summaries in your scope.
     Ls(LsArgs),
     /// List compact Agent summaries with cached observations in your scope.
-    Top(TopArgs),
+    Top(LsArgs),
     /// Show one Agent.
     Show(ShowArgs),
     /// Read one page of an Agent's process records.
@@ -880,16 +880,6 @@ pub(crate) struct ListFilterArgs {
 
 #[derive(Args)]
 pub(crate) struct LsArgs {
-    #[arg(long, value_name = "AGENT")]
-    pub(crate) after: Option<String>,
-    #[command(flatten)]
-    pub(crate) page: PageArgs,
-    #[command(flatten)]
-    pub(crate) filter: ListFilterArgs,
-}
-
-#[derive(Args)]
-pub(crate) struct TopArgs {
     #[arg(long, value_name = "AGENT")]
     pub(crate) after: Option<String>,
     #[command(flatten)]
