@@ -13,7 +13,7 @@ impl PluginHost {
     #[cfg(windows)]
     async fn force_detached_agents(
         &self,
-        attached: &HashMap<AgentKey, mpsc::Sender<RuntimeMessage>>,
+        attached: &HashMap<AgentKey, mpsc::Sender<RuntimeControl>>,
         until: Instant,
     ) {
         use futures_util::{StreamExt, stream};
@@ -138,7 +138,7 @@ impl PluginHost {
                 .running
                 .lock_recover()
                 .agents()
-                .map(|(key, entry)| (key, entry.sender.clone()))
+                .map(|(key, entry)| (key, entry.control.clone()))
                 .collect()
         };
         let until = Instant::now() + RPC_DEADLINE + STOP_GRACE + STOP_GRACE + RPC_GRACE;

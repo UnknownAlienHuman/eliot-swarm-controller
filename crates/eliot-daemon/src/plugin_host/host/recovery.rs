@@ -603,39 +603,20 @@ impl PluginHost {
         );
         let stderr = capture.view();
         let client = connection.client();
-        let (sender, messages) = mpsc::channel(16);
-        self.state.running.lock_recover().0.insert(
-            key.execution_scope(),
-            RunningPlugin::Agent(RuntimeEntry {
-                sender,
-                start_command_id: start.id.clone(),
-                verbs,
-                endpoint: PluginEndpoint {
-                    client: client.clone(),
-                    journal: journal.clone(),
-                    stderr: stderr.clone(),
-                    source_credentials: Arc::clone(&source_credentials),
-                },
-            }),
-        );
-        let event_task = spawn_tracked_source_reader(
-            &self.state,
+        let (messages, event_task) = self.install_agent(
             &key,
             connection,
-            EventSource {
-                store: Arc::clone(&self.state.store),
-                bus: self.state.bus.clone(),
-                monitoring: self.state.monitoring.clone(),
+            start.id,
+            verbs,
+            PluginEndpoint {
+                client: client.clone(),
+                journal: journal.clone(),
+                stderr: stderr.clone(),
                 source_credentials: Arc::clone(&source_credentials),
-                state: Arc::downgrade(&self.state),
-                key: key.clone(),
-                agent_id: key.id.clone(),
-                generation: key.generation,
-                expected_credential: credential.clone(),
-                command_guard_policy,
-                journal: Some(journal.clone()),
             },
-        );
+            credential.clone(),
+            command_guard_policy,
+        )?;
         let actor = actor::ReadyAgentActor {
             state: Arc::downgrade(&self.state),
             monitoring: self.state.monitoring.clone(),
@@ -647,13 +628,12 @@ impl PluginHost {
             stderr,
         };
         let owner = tokio::spawn(async move {
-            let _ = actor::run_ready_agent(
-                actor,
+            let _ = actor::run_runtime(
+                actor::RuntimeOwner::Agent(Box::new(actor)),
                 Some(child),
                 client,
                 event_task,
                 messages,
-                Vec::new(),
             )
             .await;
             drop(capture);

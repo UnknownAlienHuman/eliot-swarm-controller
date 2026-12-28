@@ -133,36 +133,72 @@ pub(super) struct SelectedModel {
     pub(super) catalogue_omits_model: bool,
 }
 
-pub(super) fn agent_resume_params(
+pub(super) fn agent_thread_params(
     plan: &ValidatedStartPlan,
-    start: &AgentStartParams,
-    model: &str,
-    thread_id: &str,
-    config: Option<NativeThreadConfigOverrides>,
-) -> Result<Value> {
-    serde_json::to_value(NativeThreadResumeParams {
-        thread_id: thread_id.to_owned(),
-        exclude_turns: true,
-        // Codex restores runtimeWorkspaceRoots from the earlier turn unless
-        // this field is explicit. A checkout must replace its old Git roots,
-        // not accumulate them alongside the new, confined branch files.
-        runtime_workspace_roots: (!start.commit_roots.is_empty()).then(|| {
-            std::iter::once(plan.workspace.to_string_lossy().into_owned())
-                .chain(start.commit_roots.iter().cloned())
-                .collect()
-        }),
-        model: Some(model.to_owned()),
-        model_provider: Some(plan.route.provider().to_owned()),
+    params: &AgentStartParams,
+    selected: &SelectedModel,
+    thread: Option<&str>,
+) -> Result<(&'static str, Value)> {
+    // Deny via agents.enabled=false and multi_agent_v2=false: the deprecated
+    // features.multi_agent key is ignored by the version override and only
+    // logs a deprecation warning per session.
+    // Apply the documented dotted config overrides to every start and resume,
+    // including profiles that preserve the native reasoning-effort default.
+    let thread_config = NativeThreadConfigOverrides::from_profile(
+        selected.effort.clone(),
+        plan.native_subagents.as_deref(),
+        params.pass_agent_identity_to_shell.unwrap_or(true),
+        &params.commit_roots,
+    );
+    let thread_params = NativeThreadStartParams {
         cwd: Some(plan.workspace.to_string_lossy().into_owned()),
+        model: Some(selected.id.clone()),
+        model_provider: Some(plan.route.provider().to_owned()),
         sandbox: Some(plan.sandbox_mode),
         approval_policy: Some(json!(plan.approval_policy)),
-        developer_instructions: start.owner_rules.clone(),
-        config,
-    })
-    .map_err(|_| {
+        developer_instructions: params.owner_rules.clone(),
+        config: thread_config,
+        service_tier: None,
+        ephemeral: None,
+    };
+    let resume = thread.map(|id| {
+        let roots = (!params.commit_roots.is_empty()).then(|| {
+            std::iter::once(plan.workspace.to_string_lossy().into_owned())
+                .chain(params.commit_roots.iter().cloned())
+                .collect()
+        });
+        (id, roots)
+    });
+    thread_launch_params(thread_params, resume)
+}
+
+pub(super) fn thread_launch_params(
+    start: NativeThreadStartParams,
+    resume: Option<(&str, Option<Vec<String>>)>,
+) -> Result<(&'static str, Value)> {
+    let (method, params) = if let Some((thread_id, runtime_workspace_roots)) = resume {
+        (
+            "thread/resume",
+            serde_json::to_value(NativeThreadResumeParams {
+                thread_id: thread_id.to_owned(),
+                exclude_turns: true,
+                runtime_workspace_roots,
+                model: start.model,
+                model_provider: start.model_provider,
+                cwd: start.cwd,
+                sandbox: start.sandbox,
+                approval_policy: start.approval_policy,
+                developer_instructions: start.developer_instructions,
+                config: start.config,
+            }),
+        )
+    } else {
+        ("thread/start", serde_json::to_value(start))
+    };
+    params.map(|params| (method, params)).map_err(|_| {
         Error::new(
             ErrorCode::Internal,
-            "Codex thread/resume params could not be encoded",
+            "Codex thread start/resume params could not be encoded",
         )
     })
 }

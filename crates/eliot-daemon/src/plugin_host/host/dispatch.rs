@@ -7,8 +7,15 @@ pub(super) const RPC_GRACE: Duration = Duration::from_secs(2);
 pub(super) const MAX_PENDING_SNAPSHOT_READS: usize = 1;
 
 pub(super) enum RuntimeMessage {
+    Task {
+        scope: Box<eliot_core::CommandScope>,
+        op_id: String,
+        method: &'static str,
+        params: Value,
+        reply: oneshot::Sender<Result<Value>>,
+    },
     Command {
-        command: Command,
+        command: Box<Command>,
         context: Vec<ContextItem>,
         interrupt_deadline: Option<Instant>,
         reply: oneshot::Sender<Result<Value>>,
@@ -21,8 +28,21 @@ pub(super) enum RuntimeMessage {
         wait: SnapshotWait,
         reply: oneshot::Sender<Result<Value>>,
     },
+}
+
+pub(super) struct RuntimeInbox {
+    pub(super) work: mpsc::Receiver<RuntimeMessage>,
+    pub(super) control: mpsc::Receiver<RuntimeControl>,
+}
+
+pub(super) enum RuntimeControl {
+    TaskStop {
+        shutdown: Option<Box<eliot_core::CommandScope>>,
+        reply: oneshot::Sender<Result<Option<i32>>>,
+    },
+    LaunchError(Box<Error>),
     Stop {
-        command: Command,
+        command_id: String,
         force: bool,
         deadlines: StopDeadlines,
         reply: oneshot::Sender<Result<Value>>,
@@ -36,7 +56,7 @@ pub(super) enum RuntimeMessage {
 /// One budget to reserve capacity and receive the actor reply. Neither a
 /// mailbox timeout nor completion of this wait is proof of native exit.
 pub(super) async fn await_daemon_force_reply(
-    sender: &mpsc::Sender<RuntimeMessage>,
+    sender: &mpsc::Sender<RuntimeControl>,
     restart: bool,
     until: Instant,
 ) -> Result<()> {
@@ -56,7 +76,7 @@ pub(super) async fn await_daemon_force_reply(
         }
     };
     let (reply, response) = oneshot::channel();
-    permit.send(RuntimeMessage::DaemonForce { restart, reply });
+    permit.send(RuntimeControl::DaemonForce { restart, reply });
     match timeout_at(until, response).await {
         Ok(Ok(Ok(()))) if Instant::now() < until => Ok(()),
         Ok(Ok(Err(_))) if Instant::now() < until => Err(Error::new(
@@ -214,14 +234,15 @@ impl PluginHost {
             }
             _ => {}
         }
-        let (sender, stderr, credentials) = self.sender(&key, &command.verb)?;
+        let (sender, stderr, credentials) =
+            self.sender(&key, Some(&command.verb), |entry| entry.work.clone())?;
         let (reply, response) = oneshot::channel();
         let interrupt_deadline = command
             .is_owner_interrupt()
             .then(|| Instant::now() + OWNER_INTERRUPT_TIMEOUT);
         sender
             .try_send(RuntimeMessage::Command {
-                command,
+                command: Box::new(command),
                 context,
                 interrupt_deadline,
                 reply,
@@ -254,7 +275,7 @@ impl PluginHost {
             id: agent.id.clone(),
             generation: agent.generation,
         };
-        let (sender, stderr, credentials) = self.runtime_sender(&key)?;
+        let (sender, stderr, credentials) = self.sender(&key, None, |entry| entry.work.clone())?;
         let wait = SnapshotWait::new();
         let (reply, response) = oneshot::channel();
         timeout_at(
@@ -330,27 +351,12 @@ impl PluginHost {
             id: agent.id.clone(),
             generation: agent.generation,
         };
-        let (sender, command_id, stderr, credentials) = {
-            let running = self.state.running.lock_recover();
-            let entry = running.get(&key).ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotFound,
-                    format!(
-                        "no owned plugin exists for {} generation {}",
-                        key.id, key.generation
-                    ),
-                )
-            })?;
-            (
-                entry.sender.clone(),
-                command_id_override
-                    .map(str::to_owned)
-                    .or_else(|| turn.map(|(command_id, _)| command_id.to_owned()))
-                    .unwrap_or_else(|| entry.start_command_id.clone()),
-                entry.endpoint.stderr.clone(),
-                Arc::clone(&entry.endpoint.source_credentials),
-            )
-        };
+        let ((sender, command_id), stderr, credentials) = self.sender(&key, None, |entry| {
+            let id = command_id_override
+                .or_else(|| turn.map(|(command_id, _)| command_id))
+                .unwrap_or(&entry.start_command_id);
+            (entry.work.clone(), id.to_owned())
+        })?;
         let wait = SnapshotWait::new();
         let (reply, response) = oneshot::channel();
         sender
@@ -476,66 +482,40 @@ impl PluginHost {
         Ok(())
     }
 
-    pub(super) fn sender(
+    /// Only host snapshot reads bypass the advertised verb check.
+    pub(super) fn sender<T>(
         &self,
         key: &AgentKey,
-        verb: &str,
-    ) -> Result<(mpsc::Sender<RuntimeMessage>, StderrView, Arc<[String]>)> {
-        self.state
-            .running
-            .lock_recover()
-            .get(key)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NativeNotDispatched,
-                    format!(
-                        "no owned plugin exists for {} generation {}",
-                        key.id, key.generation
-                    ),
-                )
-            })
-            .and_then(|entry| {
-                if entry.verbs.contains(verb) {
-                    Ok((
-                        entry.sender.clone(),
-                        entry.endpoint.stderr.clone(),
-                        Arc::clone(&entry.endpoint.source_credentials),
-                    ))
+        verb: Option<&str>,
+        select: impl FnOnce(&RuntimeEntry) -> T,
+    ) -> Result<(T, StderrView, Arc<[String]>)> {
+        let running = self.state.running.lock_recover();
+        let entry = running.get(key).ok_or_else(|| {
+            Error::new(
+                if verb.is_some() {
+                    ErrorCode::NativeNotDispatched
                 } else {
-                    Err(Error::new(
-                        ErrorCode::NativeNotDispatched,
-                        format!("Agent plugin does not advertise {verb}"),
-                    ))
-                }
-            })
-    }
-
-    /// Channel to an owned plugin runtime without a harness-verb gate, for
-    /// host-level readback (`agent.snapshot`) rather than dispatched verbs.
-    fn runtime_sender(
-        &self,
-        key: &AgentKey,
-    ) -> Result<(mpsc::Sender<RuntimeMessage>, StderrView, Arc<[String]>)> {
-        self.state
-            .running
-            .lock_recover()
-            .get(key)
-            .map(|entry| {
-                (
-                    entry.sender.clone(),
-                    entry.endpoint.stderr.clone(),
-                    Arc::clone(&entry.endpoint.source_credentials),
-                )
-            })
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotFound,
-                    format!(
-                        "no owned plugin exists for {} generation {}",
-                        key.id, key.generation
-                    ),
-                )
-            })
+                    ErrorCode::NotFound
+                },
+                format!(
+                    "no owned plugin exists for {} generation {}",
+                    key.id, key.generation
+                ),
+            )
+        })?;
+        if let Some(verb) = verb
+            && !entry.verbs.contains(verb)
+        {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                format!("Agent plugin does not advertise {verb}"),
+            ));
+        }
+        Ok((
+            select(entry),
+            entry.endpoint.stderr.clone(),
+            Arc::clone(&entry.endpoint.source_credentials),
+        ))
     }
 
     pub(super) fn install_runtime_verbs(
@@ -615,7 +595,7 @@ mod daemon_force_mailbox_tests {
         let (reply, _response) = oneshot::channel();
         assert!(
             sender
-                .try_send(RuntimeMessage::DaemonForce {
+                .try_send(RuntimeControl::DaemonForce {
                     restart: false,
                     reply
                 })
@@ -632,7 +612,7 @@ mod daemon_force_mailbox_tests {
         let original = receiver.try_recv().unwrap();
         assert!(matches!(
             original,
-            RuntimeMessage::DaemonForce { restart: false, .. }
+            RuntimeControl::DaemonForce { restart: false, .. }
         ));
         assert!(matches!(
             receiver.try_recv(),
@@ -655,7 +635,7 @@ mod daemon_force_mailbox_tests {
         let limit = Instant::now() + Duration::from_millis(25);
         let timed_out = await_daemon_force_reply(&sender, true, limit).await;
         assert_eq!(timed_out.unwrap_err().code, ErrorCode::Unknown);
-        let Ok(RuntimeMessage::DaemonForce { restart, reply }) = receiver.try_recv() else {
+        let Ok(RuntimeControl::DaemonForce { restart, reply }) = receiver.try_recv() else {
             panic!("the first force must have been queued");
         };
         assert!(restart);
@@ -672,7 +652,7 @@ mod daemon_force_mailbox_tests {
             let limit = Instant::now() + Duration::from_secs(2);
             let (result, ()) =
                 tokio::join!(await_daemon_force_reply(&sender, false, limit), async {
-                    let Some(RuntimeMessage::DaemonForce { restart, reply }) =
+                    let Some(RuntimeControl::DaemonForce { restart, reply }) =
                         timeout_at(limit, receiver.recv()).await.unwrap()
                     else {
                         panic!("expected new force request");

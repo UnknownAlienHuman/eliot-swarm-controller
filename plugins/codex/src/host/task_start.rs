@@ -591,8 +591,7 @@ impl CodexPlugin {
             "Use this Attempt's MCP server `{server}`. In Code Mode the tool is `mcp__{server}__swarm_run`.\n\n{}",
             task_reporting_instructions(params.role)
         );
-        let thread_method;
-        let mut thread_params = if let Some(session) = &params.native_session {
+        let resume = if let Some(session) = &params.native_session {
             session.validate()?;
             if session.native_scope != native_scope {
                 return Err(Error::new(
@@ -614,49 +613,27 @@ impl CodexPlugin {
                     ));
                 }
             }
-            thread_method = "thread/resume";
-            serde_json::to_value(NativeThreadResumeParams {
-                thread_id: session.native_ref.clone(),
-                exclude_turns: true,
-                runtime_workspace_roots: None,
-                model: Some(selected.id.clone()),
-                model_provider: Some(route.provider().to_owned()),
-                cwd: Some(workspace.to_string_lossy().into_owned()),
-                sandbox: Some(sandbox_mode),
-                approval_policy: Some(json!(approval_policy)),
-                developer_instructions: Some(developer_instructions),
-                config: NativeThreadConfigOverrides::from_profile(
-                    selected.effort.clone(),
-                    fields.native_subagents.as_deref(),
-                    true,
-                    &[],
-                ),
-            })
+            Some((session.native_ref.as_str(), None))
         } else {
-            thread_method = "thread/start";
-            serde_json::to_value(NativeThreadStartParams {
-                cwd: Some(workspace.to_string_lossy().into_owned()),
-                model: Some(selected.id.clone()),
-                model_provider: Some(route.provider().to_owned()),
-                sandbox: Some(sandbox_mode),
-                approval_policy: Some(json!(approval_policy)),
-                developer_instructions: Some(developer_instructions),
-                config: NativeThreadConfigOverrides::from_profile(
-                    selected.effort.clone(),
-                    fields.native_subagents.as_deref(),
-                    true,
-                    &[],
-                ),
-                service_tier: None,
-                ephemeral: None,
-            })
-        }
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Codex TaskAttempt thread params could not be encoded",
-            )
-        })?;
+            None
+        };
+        let thread_params = NativeThreadStartParams {
+            cwd: Some(workspace.to_string_lossy().into_owned()),
+            model: Some(selected.id.clone()),
+            model_provider: Some(route.provider().to_owned()),
+            sandbox: Some(sandbox_mode),
+            approval_policy: Some(json!(approval_policy)),
+            developer_instructions: Some(developer_instructions),
+            config: NativeThreadConfigOverrides::from_profile(
+                selected.effort.clone(),
+                fields.native_subagents.as_deref(),
+                true,
+                &[],
+            ),
+            service_tier: None,
+            ephemeral: None,
+        };
+        let (thread_method, mut thread_params) = thread_launch_params(thread_params, resume)?;
         if let Some(config) = &hook_config {
             config.configure(&mut thread_params);
         }

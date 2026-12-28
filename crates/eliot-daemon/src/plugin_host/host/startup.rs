@@ -336,24 +336,18 @@ impl PluginHost {
         let journal = open_runtime_journal(&self.state.data_root, binding.clone(), true)
             .await?
             .expect("creating a journal returns a writer");
-        let prepared_mcp =
-            if let Some(layout) = HarnessCapabilities::of(&agent.harness).prepared_mcp_config {
-                match mcp_sources::prepare(
-                    layout,
-                    &agent.profile_snapshot,
-                    agent.workspace.as_deref().map(Path::new),
-                    &target_environment,
-                    &instance_dir,
-                ) {
-                    Ok(config) => config,
-                    Err(error) => {
-                        remove_empty_instance_dir(&instance_dir);
-                        return Err(error.with_code(ErrorCode::NativeNotDispatched));
-                    }
-                }
-            } else {
-                None
-            };
+        let mut prepared_mcp = mcp_sources::prepare(
+            &agent.harness,
+            &agent.profile_snapshot,
+            agent.workspace.as_deref().map(Path::new),
+            &target_environment,
+            &instance_dir,
+        )?;
+        let mut cleanup_error = |error| {
+            drop(prepared_mcp.take());
+            remove_empty_instance_dir(&instance_dir);
+            error
+        };
         {
             let mut credentials = self.state.agent_credentials.lock_recover();
             credentials.insert((key.id.clone(), key.generation), agent_token.clone());
@@ -369,35 +363,33 @@ impl PluginHost {
         // before executing and never receives this path. Remove exactly the
         // generated directory, never recursively.
         let monitoring_started = Instant::now();
-        if let Err(error) = self.state.monitoring.prepare_generation(&agent).await {
-            drop(prepared_mcp);
-            remove_empty_instance_dir(&instance_dir);
-            return Err(error);
-        }
+        self.state
+            .monitoring
+            .prepare_generation(&agent)
+            .await
+            .map_err(&mut cleanup_error)?;
         let spawn_started = Instant::now();
         // Per-spawn crash nonce, written as the plugin's first stdin line
         // (never argv or environment): only reports carrying it and the owned
         // PID count as plugin crashes.
         let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
-        let spawned = self
+        let mut starting = match self
             .spawn_plugin(&agent, binding, Some(scratch.as_str()))
-            .await;
-        let mut starting = match spawned {
+            .await
+        {
             Ok(child) => {
                 *may_have_spawned = true;
                 child
             }
             Err(error) => {
-                drop(prepared_mcp);
-                remove_empty_instance_dir(&instance_dir);
-                return Err(match error {
+                return Err(cleanup_error(match error {
                     AgentSpawnError::NotSpawned(error)
                     | AgentSpawnError::ProgramUnrunnable(error) => error,
                     AgentSpawnError::Uncertain(error) => {
                         *may_have_spawned = true;
                         error
                     }
-                });
+                }));
             }
         };
         let spawned_at = Instant::now();
@@ -503,51 +495,28 @@ impl PluginHost {
         let stderr_view = stderr_capture.view();
 
         let client = connection.client();
-        let event_task = spawn_tracked_source_reader(
-            &self.state,
+        let (messages, event_task) = self.install_agent(
             &key,
             connection,
-            EventSource {
-                store: Arc::clone(&self.state.store),
-                bus: self.state.bus.clone(),
-                monitoring: self.state.monitoring.clone(),
+            command.id.clone(),
+            ["launch", "send", "stop"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            PluginEndpoint {
+                client: client.clone(),
+                journal: journal.clone(),
+                stderr: stderr_view.clone(),
                 source_credentials: Arc::clone(&source_credentials),
-                state: Arc::downgrade(&self.state),
-                key: key.clone(),
-                agent_id: key.id.clone(),
-                generation: key.generation,
-                expected_credential: credential.clone(),
-                command_guard_policy: CommandGuardPolicy::from_profile(&agent.profile_snapshot)?,
-                journal: Some(journal.clone()),
             },
-        );
-        let (message_tx, message_rx) = mpsc::channel(16);
+            credential.clone(),
+            CommandGuardPolicy::from_profile(&agent.profile_snapshot)?,
+        )?;
         let (started_tx, started_rx) = oneshot::channel();
-        let actor_key = key.clone();
-        {
-            let mut running = self.state.running.lock_recover();
-            running.0.insert(
-                actor_key.execution_scope(),
-                RunningPlugin::Agent(RuntimeEntry {
-                    sender: message_tx,
-                    start_command_id: command.id.clone(),
-                    verbs: ["launch", "send", "stop"]
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
-                    endpoint: PluginEndpoint {
-                        client: client.clone(),
-                        journal: journal.clone(),
-                        stderr: stderr_view.clone(),
-                        source_credentials: Arc::clone(&source_credentials),
-                    },
-                }),
-            );
-        }
         let actor = AgentActorConfig {
             state: Arc::downgrade(&self.state),
             monitoring: self.state.monitoring.clone(),
-            key: actor_key,
+            key: key.clone(),
             agent: agent.clone(),
             start_command: command.clone(),
             journal,
@@ -575,7 +544,7 @@ impl PluginHost {
                 child,
                 client,
                 event_task,
-                message_rx,
+                messages,
                 started_tx,
                 stderr_capture,
             )
@@ -671,6 +640,99 @@ impl PluginHost {
             "Swarm could not set up the owned plugin before its handshake",
         )
     }
+    /// New and adopted generations publish the same routes and authenticated reader.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The reader and command routes must use the same generation, credentials and endpoint."
+    )]
+    pub(super) fn install_agent(
+        &self,
+        key: &AgentKey,
+        connection: PluginConnection,
+        start_command_id: String,
+        verbs: HashSet<String>,
+        endpoint: PluginEndpoint,
+        expected_credential: String,
+        command_guard_policy: CommandGuardPolicy,
+    ) -> Result<(RuntimeInbox, tokio::task::JoinHandle<()>)> {
+        let source = EventSource {
+            store: Arc::clone(&self.state.store),
+            bus: self.state.bus.clone(),
+            monitoring: self.state.monitoring.clone(),
+            source_credentials: Arc::clone(&endpoint.source_credentials),
+            state: Arc::downgrade(&self.state),
+            key: key.clone(),
+            expected_credential,
+            command_guard_policy,
+            journal: endpoint.journal.clone(),
+        };
+        self.install_runtime(
+            connection,
+            source.into(),
+            endpoint,
+            start_command_id,
+            verbs,
+            None,
+        )
+    }
+
+    pub(super) fn install_runtime(
+        &self,
+        connection: PluginConnection,
+        source: source_intake::IntakeSource,
+        endpoint: PluginEndpoint,
+        start_command_id: String,
+        verbs: HashSet<String>,
+        task: Option<(Box<TaskBinding>, &OwnedChild)>,
+    ) -> Result<(RuntimeInbox, tokio::task::JoinHandle<()>)> {
+        let scope = match &source {
+            source_intake::IntakeSource::Agent(source) => source.key.execution_scope(),
+            source_intake::IntakeSource::Task(source) => source.runtime.execution_scope(),
+        };
+        let (work, messages) = mpsc::channel(16);
+        let (control, controls) = mpsc::channel(16);
+        let mut running = self.state.running.lock_recover();
+        let std::collections::hash_map::Entry::Vacant(slot) = running.0.entry(scope) else {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Execution already has an owned plugin",
+            ));
+        };
+        let task = task.map(|(binding, child)| {
+            // Attach before the source can report progress or detach on EOF.
+            if let source_intake::IntakeSource::Task(source) = &source {
+                match child.observer() {
+                    Ok(observer) => self
+                        .state
+                        .monitoring
+                        .attach_task_progress(&source.runtime, observer),
+                    Err(error) => crate::logging::record(
+                        &SecretPolicy::new(endpoint.source_credentials.iter()),
+                        "task.progress_observation_unavailable",
+                        &[("context_id", &source.runtime.task)],
+                        Some(&error),
+                    ),
+                }
+            }
+            binding
+        });
+        slot.insert(RuntimeEntry {
+            work,
+            control,
+            start_command_id,
+            verbs,
+            endpoint,
+            task,
+        });
+        let reader = spawn_tracked_source_reader(&self.state, connection, source);
+        Ok((
+            RuntimeInbox {
+                work: messages,
+                control: controls,
+            },
+            reader,
+        ))
+    }
 }
 
 async fn run_agent(
@@ -678,7 +740,7 @@ async fn run_agent(
     child: OwnedChild,
     client: PluginClient,
     event_task: tokio::task::JoinHandle<()>,
-    messages: mpsc::Receiver<RuntimeMessage>,
+    messages: RuntimeInbox,
     started: oneshot::Sender<Result<Value>>,
     stderr_capture: StderrCapture,
 ) {
@@ -738,22 +800,34 @@ async fn run_agent(
     }
 }
 
+pub(super) fn initialize_params(
+    credential: &str,
+    instance: &str,
+    store_root: &Path,
+    config: Value,
+) -> Value {
+    json!({
+        "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
+        "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
+        "credential": credential,
+        "instance_dir": instance,
+        "store_root": store_root.to_string_lossy(),
+        "config": config,
+    })
+}
+
 pub(super) async fn initialize_agent(
     actor: &AgentActorConfig,
     client: &PluginClient,
 ) -> Result<Value> {
+    let params = initialize_params(
+        &actor.plugin_credential,
+        &actor.instance_dir,
+        &actor.store_root,
+        json!({"harness": actor.agent.harness}),
+    );
     let init = client
-        .runtime_call(
-            "initialize",
-            json!({
-                "protocol": eliot_plugin::protocol::PLUGIN_PROTOCOL,
-                "protocol_range": eliot_plugin::protocol::PLUGIN_PROTOCOL_RANGE,
-                "credential": actor.plugin_credential,
-                "instance_dir": actor.instance_dir,
-                "store_root": actor.store_root,
-                "config": {"harness": actor.agent.harness},
-            }),
-        )
+        .runtime_call("initialize", params)
         .await
         .map_err(|error| redact_native_error(error, &actor.source_credentials))?;
     let mut manifest = compatible_manifest(init, &actor.agent.harness)?;

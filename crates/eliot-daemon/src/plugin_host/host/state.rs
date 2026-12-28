@@ -45,10 +45,12 @@ impl AgentKey {
 }
 
 pub(super) struct RuntimeEntry {
-    pub(super) sender: mpsc::Sender<RuntimeMessage>,
+    pub(super) work: mpsc::Sender<RuntimeMessage>,
+    pub(super) control: mpsc::Sender<RuntimeControl>,
     pub(super) start_command_id: String,
     pub(super) verbs: HashSet<String>,
     pub(super) endpoint: PluginEndpoint,
+    pub(super) task: Option<Box<TaskBinding>>,
 }
 
 #[derive(Clone)]
@@ -59,10 +61,12 @@ pub(super) struct PluginEndpoint {
     pub(super) source_credentials: Arc<[String]>,
 }
 
-pub(super) struct TaskPluginEntry {
-    pub(super) endpoint: PluginEndpoint,
+/// Attempt-specific binding, not a process handle. The Runtime owner alone
+/// observes the child and answers custody requests.
+pub(super) struct TaskBinding {
+    pub(super) detached: bool,
+    pub(super) reader_exit: watch::Receiver<Option<TaskSourceReaderExit>>,
     pub(super) live_edits: bool,
-    pub(super) process: Arc<AsyncMutex<TaskPluginProcess>>,
     pub(super) identity: ProcessIdentity,
     pub(super) instance_dir: PathBuf,
     #[cfg(windows)]
@@ -77,38 +81,16 @@ pub(super) enum TaskSourceReaderExit {
     Unsettled,
 }
 
-pub(super) struct TaskPluginProcess {
-    pub(super) child: OwnedChild,
-    pub(super) stderr: Option<StderrCapture>,
-    pub(super) launch_error: Option<Error>,
-    pub(super) shutdown_requested: bool,
-    pub(super) exit: Option<ProcessExit>,
-    pub(super) family_closed: bool,
-    /// None until the authenticated reader finishes.
-    pub(super) source_reader_exit: watch::Receiver<Option<TaskSourceReaderExit>>,
-}
-
-pub(super) enum RunningPlugin {
-    Agent(RuntimeEntry),
-    Task(TaskPluginEntry),
-}
-
 #[derive(Default)]
-pub(super) struct RunningPlugins(pub(super) HashMap<ExecutionScope, RunningPlugin>);
+pub(super) struct RunningPlugins(pub(super) HashMap<ExecutionScope, RuntimeEntry>);
 
 impl RunningPlugins {
     pub(super) fn get(&self, key: &AgentKey) -> Option<&RuntimeEntry> {
-        match self.0.get(&key.execution_scope())? {
-            RunningPlugin::Agent(entry) => Some(entry),
-            RunningPlugin::Task(_) => None,
-        }
+        self.0.get(&key.execution_scope())
     }
 
     pub(super) fn get_mut(&mut self, key: &AgentKey) -> Option<&mut RuntimeEntry> {
-        match self.0.get_mut(&key.execution_scope())? {
-            RunningPlugin::Agent(entry) => Some(entry),
-            RunningPlugin::Task(_) => None,
-        }
+        self.0.get_mut(&key.execution_scope())
     }
 
     pub(super) fn contains_key(&self, key: &AgentKey) -> bool {
@@ -116,14 +98,11 @@ impl RunningPlugins {
     }
 
     pub(super) fn agents(&self) -> impl Iterator<Item = (AgentKey, &RuntimeEntry)> {
-        self.0.iter().filter_map(|(scope, plugin)| {
-            let (
-                ExecutionScope::AgentGeneration {
-                    agent_id,
-                    generation,
-                },
-                RunningPlugin::Agent(entry),
-            ) = (scope, plugin)
+        self.0.iter().filter_map(|(scope, entry)| {
+            let ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            } = scope
             else {
                 return None;
             };
@@ -137,73 +116,9 @@ impl RunningPlugins {
         })
     }
 
-    pub(super) fn task(&self, scope: &ExecutionScope) -> Option<&TaskPluginEntry> {
-        match self.0.get(scope)? {
-            RunningPlugin::Task(entry) => Some(entry),
-            RunningPlugin::Agent(_) => None,
-        }
-    }
-}
-
-impl TaskPluginProcess {
-    pub(super) async fn observe_exit(&mut self, scope: &ExecutionScope, endpoint: &PluginEndpoint) {
-        if self.family_closed {
-            return;
-        }
-        let (closed, exit) =
-            wait_owned_plugin_exit(&mut self.child, STOP_GRACE, STOP_GRACE, None).await;
-        self.exit = exit.or(self.exit.take());
-        if !closed {
-            return;
-        }
-        self.family_closed = true;
-        let Some(capture) = self.stderr.take() else {
-            return;
-        };
-        let snapshot = capture.finish(Instant::now() + STOP_GRACE).await;
-        let exit_code = self
-            .exit
-            .as_ref()
-            .and_then(|exit| exit.exit_code)
-            .and_then(|code| i32::try_from(code).ok());
-        if let ExecutionScope::TaskAttempt {
-            task_id,
-            attempt_id,
-            ..
-        } = scope
-        {
-            let diagnostic = self.launch_error.take().unwrap_or_else(|| {
-                if self.shutdown_requested && exit_code == Some(0) {
-                    Error::new(
-                        ErrorCode::Unavailable,
-                        "Task plugin exited after requested shutdown",
-                    )
-                } else if snapshot.text.trim().is_empty() {
-                    Error::new(
-                        ErrorCode::PluginRuntime,
-                        "Task plugin exited without a failure reason",
-                    )
-                    .with_origin(
-                        eliot_core::FailureOrigin::Swarm,
-                        "Missing Task plugin exit diagnostic",
-                    )
-                } else {
-                    Error::new(
-                        ErrorCode::Unavailable,
-                        "Task plugin exited with stderr diagnostics",
-                    )
-                }
-            });
-            let diagnostic = diagnostic
-                .with_exit(exit_code)
-                .with_stderr(StderrSource::Plugin, snapshot);
-            crate::logging::record(
-                &SecretPolicy::new(endpoint.source_credentials.iter()),
-                "task.plugin_exit",
-                &[("context_id", task_id), ("attempt", attempt_id)],
-                Some(&diagnostic),
-            );
-        }
+    pub(super) fn task(&self, scope: &ExecutionScope) -> Option<(&RuntimeEntry, &TaskBinding)> {
+        let entry = self.0.get(scope)?;
+        Some((entry, entry.task.as_deref()?))
     }
 }
 
@@ -279,7 +194,8 @@ pub(super) struct PluginSnapshotCompletion {
     pub(super) result: Result<Value>,
 }
 
-pub(super) type PendingSteerFuture = Pin<Box<dyn Future<Output = PluginCommandCompletion> + Send>>;
+pub(super) type PendingCommandFuture =
+    Pin<Box<dyn Future<Output = PluginCommandCompletion> + Send>>;
 pub(super) type PendingSnapshotFuture =
     Pin<Box<dyn Future<Output = PluginSnapshotCompletion> + Send>>;
 
@@ -290,11 +206,9 @@ pub(super) struct EventSource {
     pub(super) source_credentials: Arc<[String]>,
     pub(super) state: Weak<HostState>,
     pub(super) key: AgentKey,
-    pub(super) agent_id: String,
-    pub(super) generation: i64,
     pub(super) expected_credential: String,
     pub(super) command_guard_policy: CommandGuardPolicy,
-    pub(super) journal: Option<eliot_plugin::peer::journal::Journal>,
+    pub(super) journal: eliot_plugin::peer::journal::Journal,
 }
 
 #[derive(Clone)]

@@ -104,9 +104,9 @@ use dispatch::{CodexPlugin, FailedStart, Initialized, RPC_TIMEOUT, wait_task_eve
 use native_setup::verify_windows_sandbox_ready;
 use native_setup::{
     CodexPrincipal, NativeStartContext, SelectedModel, account_unavailable_error,
-    agent_resume_params, discover_models, pre_dispatch_read_error, profile_cyber_access_program,
+    agent_thread_params, discover_models, pre_dispatch_read_error, profile_cyber_access_program,
     prove_current_principal, prove_replacement_principal, require_cyber_access_program,
-    restart_deadline_error, sandbox_matches, unconfirmed_start_cleanup_error,
+    restart_deadline_error, sandbox_matches, thread_launch_params, unconfirmed_start_cleanup_error,
     verify_catalogue_effort, verify_sandbox, verify_thread_settings,
 };
 use plan::{

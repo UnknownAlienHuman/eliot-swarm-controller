@@ -568,7 +568,7 @@ impl MusePlugin {
             .as_ref()
             .filter(|_| resume_subject.is_none())
             .map(|_| new_command_id());
-        let (session_method, params_value) = if let Some(subject) = &resume_subject {
+        let (session_method, encoded_params) = if let Some(subject) = &resume_subject {
             let native_params = NativeSessionResumeParams {
                 command_id: native_operation,
                 session_id: subject.native_ref.clone(),
@@ -576,24 +576,7 @@ impl MusePlugin {
                 model_id: requested_model.clone(),
                 exclude_items: Some(true),
             };
-            let encoded = serde_json::to_value(native_params).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "Muse session/resume params could not be encoded",
-                )
-            });
-            match encoded {
-                Ok(value) => ("session/resume", value),
-                Err(error) => {
-                    return self.fail_session_start(
-                        &params,
-                        session,
-                        StartPoint::NativeRefusalBeforeDispatch,
-                        "encode",
-                        error,
-                    );
-                }
-            }
+            ("session/resume", serde_json::to_value(native_params))
         } else {
             let native_params = NativeSessionStartParams {
                 command_id: native_operation,
@@ -601,23 +584,21 @@ impl MusePlugin {
                 workspace_root: Some(workspace.to_string_lossy().into_owned()),
                 approval_mode: requested_approval.clone(),
             };
-            let encoded = serde_json::to_value(native_params).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "Muse session/start params could not be encoded",
-                )
-            });
-            match encoded {
-                Ok(value) => ("session/start", value),
-                Err(error) => {
-                    return self.fail_session_start(
-                        &params,
-                        session,
-                        StartPoint::NativeRefusalBeforeDispatch,
-                        "encode",
-                        error,
-                    );
-                }
+            ("session/start", serde_json::to_value(native_params))
+        };
+        let params_value = match encoded_params {
+            Ok(value) => value,
+            Err(_) => {
+                return self.fail_session_start(
+                    &params,
+                    session,
+                    StartPoint::NativeRefusalBeforeDispatch,
+                    "encode",
+                    Error::new(
+                        ErrorCode::Internal,
+                        format!("Muse {session_method} params could not be encoded"),
+                    ),
+                );
             }
         };
         if let Some(task) = &task {
@@ -705,29 +686,6 @@ impl MusePlugin {
             if !resumed.pending_requests.is_empty() {
                 resume_pointers = std::mem::take(&mut resumed.pending_requests);
             }
-            if resumed.session.status != "idle" {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Muse session/resume did not prove the resumed session idle; no input was sent",
-                ));
-            }
-            if let Some(task) = task
-                .as_ref()
-                .filter(|_| workspace_proof)
-            {
-                let target = Path::new(&task.params.workspace).canonicalize().map_err(|_| {
-                    Error::new(
-                        ErrorCode::NativeReadback,
-                        "Muse external Task workspace could not be canonicalized after resume",
-                    )
-                })?;
-                verify_task_workspace_user_shell(
-                    &session.native_client,
-                    &resumed.session.session_id,
-                    &target,
-                )
-                .await?;
-            }
             (resumed.session, resumed.view_cursor)
         } else {
             let started = match serde_json::from_value::<NativeSessionStartResult>(
@@ -751,16 +709,39 @@ impl MusePlugin {
                     ));
                 }
             };
-            if started.session.status != "idle" {
-                session.session_id = Some(started.session.session_id.clone());
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Muse session/start did not prove the new session idle; no input was sent",
-                ));
-            }
             (started.session, started.view_cursor)
         };
         session.session_id = Some(native_session.session_id.clone());
+        if native_session.status != "idle" {
+            let state = if resume_subject.is_some() {
+                "resumed"
+            } else {
+                "new"
+            };
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                format!(
+                    "Muse {session_method} did not prove the {state} session idle; no input was sent"
+                ),
+            ));
+        }
+        if let Some(task) = task
+            .as_ref()
+            .filter(|_| workspace_proof && resume_subject.is_some())
+        {
+            let target = Path::new(&task.params.workspace).canonicalize().map_err(|_| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "Muse external Task workspace could not be canonicalized after resume",
+                )
+            })?;
+            verify_task_workspace_user_shell(
+                &session.native_client,
+                &native_session.session_id,
+                &target,
+            )
+            .await?;
+        }
         let effective_effort = Self::apply_start_effort(
                 &session,
                 &native_session,

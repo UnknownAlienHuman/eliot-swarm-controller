@@ -52,7 +52,7 @@ struct BatchIntake<'a> {
     monitoring: &'a Monitoring,
     policy: &'a CommandGuardPolicy,
     credentials: &'a [String],
-    journal: Option<&'a journal::Journal>,
+    journal: &'a journal::Journal,
 }
 
 struct RejectedBatchGap {
@@ -343,14 +343,12 @@ async fn dispatch_agent_request(
         source_credentials,
         state,
         key,
-        agent_id,
-        generation,
         expected_credential,
         command_guard_policy,
         journal,
     } = source;
-    let generation = *generation;
-    let agent_id = agent_id.as_str();
+    let generation = key.generation;
+    let agent_id = key.id.as_str();
     let binding = source_handoff::SourceBinding {
         agent_id,
         generation,
@@ -395,122 +393,84 @@ async fn dispatch_agent_request(
             Ok(params) => params,
             Err(error) => return (Err(error), false),
         };
+        let is_producer = params.get("agent_id").and_then(Value::as_str) == Some(agent_id)
+            && params.get("generation").and_then(Value::as_i64) == Some(generation);
+        let current = || {
+            state
+                .upgrade()
+                .is_some_and(|host| host.running.lock_recover().contains_key(key))
+        };
         match method.as_str() {
-            journal::CAPACITY_REPORT => match journal {
-                Some(journal) => {
-                    report_journal_full(
-                        store,
-                        journal,
-                        &eliot_core::ExecutionScope::AgentGeneration {
-                            agent_id: agent_id.to_owned(),
-                            generation,
-                        },
-                        request_deadline,
-                    )
-                    .await
-                }
-                None => Err(Error::new(
-                    ErrorCode::Conflict,
-                    "Agent Runtime journal is unavailable",
-                )),
-            },
+            journal::CAPACITY_REPORT => {
+                report_journal_full(store, journal, &key.execution_scope(), request_deadline).await
+            }
             "runtime.progress" => runtime_progress_turn(&params).map(|turn| {
                 monitoring.note_agent_turn_progress(agent_id, generation, turn);
                 Value::Bool(true)
             }),
-            PUT_PREVIEW => {
-                let current = state
-                    .upgrade()
-                    .is_some_and(|state| state.running.lock_recover().contains_key(key));
-                match serde_json::from_value::<TurnPreviewChunk>(params) {
-                    Ok(chunk)
-                        if current
-                            && chunk.agent_id == agent_id
-                            && chunk.generation == generation
-                            && chunk.valid() =>
-                    {
-                        monitoring.note_agent_turn_progress(agent_id, generation, &chunk.turn_id);
-                        bus.previews().put(chunk, Arc::clone(source_credentials));
-                        Ok(Value::Bool(true))
-                    }
-                    _ => Err(Error::new(
-                        ErrorCode::Invalid,
-                        "preview chunk or source binding is invalid",
-                    )),
-                }
-            }
-            "process.put" => {
-                let current = state
-                    .upgrade()
-                    .is_some_and(|state| state.running.lock_recover().contains_key(key));
-                if !current
-                    || params.get("agent_id").and_then(Value::as_str) != Some(agent_id)
-                    || params.get("generation").and_then(Value::as_i64) != Some(generation)
+            PUT_PREVIEW => match serde_json::from_value::<TurnPreviewChunk>(params) {
+                Ok(chunk)
+                    if current()
+                        && chunk.agent_id == agent_id
+                        && chunk.generation == generation
+                        && chunk.valid() =>
                 {
-                    Err(Error::new(
-                        ErrorCode::StaleGeneration,
-                        "process.put does not match the current plugin generation",
-                    ))
-                } else {
-                    match (
-                        params
-                            .get("pid")
-                            .and_then(Value::as_u64)
-                            .and_then(|pid| u32::try_from(pid).ok())
-                            .filter(|pid| *pid > 0),
-                        params.get("role").and_then(Value::as_str),
-                    ) {
-                        (Some(pid), Some("harness")) => {
-                            match timeout_at(
-                                request_deadline,
-                                monitoring.process_put(agent_id, generation, pid, "harness"),
-                            )
-                            .await
-                            {
-                                Ok(result) => result,
-                                Err(_) => Err(Error::new(
-                                    ErrorCode::Unknown,
-                                    "process.put acknowledgement deadline elapsed",
-                                )),
-                            }
-                        }
-                        _ => Err(Error::new(
-                            ErrorCode::Invalid,
-                            "process.put requires a nonzero PID and the harness role",
+                    monitoring.note_agent_turn_progress(agent_id, generation, &chunk.turn_id);
+                    bus.previews().put(chunk, Arc::clone(source_credentials));
+                    Ok(Value::Bool(true))
+                }
+                _ => Err(Error::new(
+                    ErrorCode::Invalid,
+                    "preview chunk or source binding is invalid",
+                )),
+            },
+            "process.put" | "usage.sample" if !is_producer || !current() => Err(Error::new(
+                ErrorCode::StaleGeneration,
+                format!("{method} does not match the current plugin generation"),
+            )),
+            "process.put" => match (
+                params
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .filter(|pid| *pid > 0),
+                params.get("role").and_then(Value::as_str),
+            ) {
+                (Some(pid), Some("harness")) => {
+                    match timeout_at(
+                        request_deadline,
+                        monitoring.process_put(agent_id, generation, pid, "harness"),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(Error::new(
+                            ErrorCode::Unknown,
+                            "process.put acknowledgement deadline elapsed",
                         )),
                     }
                 }
-            }
+                _ => Err(Error::new(
+                    ErrorCode::Invalid,
+                    "process.put requires a nonzero PID and the harness role",
+                )),
+            },
             "usage.sample" => {
-                let current = state
-                    .upgrade()
-                    .is_some_and(|state| state.running.lock_recover().contains_key(key));
-                if !current
-                    || params.get("agent_id").and_then(Value::as_str) != Some(agent_id)
-                    || params.get("generation").and_then(Value::as_i64) != Some(generation)
-                {
-                    Err(Error::new(
-                        ErrorCode::StaleGeneration,
-                        "usage.sample does not match the current plugin generation",
-                    ))
-                } else {
-                    put_usage_sample(
-                        store,
-                        monitoring,
-                        params,
-                        agent_id,
-                        generation,
-                        source_credentials,
-                        request_deadline,
-                    )
-                    .await
-                }
+                put_usage_sample(
+                    store,
+                    monitoring,
+                    params,
+                    agent_id,
+                    generation,
+                    source_credentials,
+                    request_deadline,
+                )
+                .await
             }
             "events.put" => {
                 if let Some(order) = stream_order
                     && params["source"].as_str() == Some("stream")
-                    && params["agent_id"].as_str() == Some(agent_id)
-                    && params["generation"].as_i64() == Some(generation)
+                    && is_producer
                 {
                     match timeout_at(request_deadline, order.lock()).await {
                         Ok(guard) => stream_guard = Some(guard),
@@ -539,7 +499,7 @@ async fn dispatch_agent_request(
                         monitoring,
                         credentials: source_credentials,
                         policy: command_guard_policy,
-                        journal: journal.as_ref(),
+                        journal,
                     },
                     request_deadline,
                     &mut rejected_batch,
@@ -556,8 +516,6 @@ async fn dispatch_agent_request(
                 }
             }
             "source.gap" => {
-                let is_producer = params.get("agent_id").and_then(Value::as_str) == Some(agent_id)
-                    && params.get("generation").and_then(Value::as_i64) == Some(generation);
                 if is_producer {
                     record_source_gap(
                         store,
@@ -604,8 +562,6 @@ async fn dispatch_agent_request(
                 .await
             }
             "source.state" => {
-                let is_producer = params.get("agent_id").and_then(Value::as_str) == Some(agent_id)
-                    && params.get("generation").and_then(Value::as_i64) == Some(generation);
                 if is_producer {
                     match source_state_binding(&params, agent_id, generation) {
                         Ok(source_name) => match timeout_at(request_deadline, store.admission())
@@ -1175,25 +1131,21 @@ async fn put_events(
     let gap = batch_gap(&params).ok_or_else(invalid_batch)?;
     let is_child = gap.agent_id != binding.agent_id || gap.generation != binding.generation;
     if let Some(frame) = runtime_source_frame {
-        let proved = match intake.journal {
-            Some(journal) => {
-                journal
-                    .proves_agent_source(
-                        frame,
-                        digest,
-                        eliot_core::ExecutionScope::AgentGeneration {
-                            agent_id: binding.agent_id.to_owned(),
-                            generation: binding.generation,
-                        },
-                        eliot_core::ExecutionScope::AgentGeneration {
-                            agent_id: gap.agent_id.clone(),
-                            generation: gap.generation,
-                        },
-                    )
-                    .await?
-            }
-            None => false,
-        };
+        let proved = intake
+            .journal
+            .proves_agent_source(
+                frame,
+                digest,
+                eliot_core::ExecutionScope::AgentGeneration {
+                    agent_id: binding.agent_id.to_owned(),
+                    generation: binding.generation,
+                },
+                eliot_core::ExecutionScope::AgentGeneration {
+                    agent_id: gap.agent_id.clone(),
+                    generation: gap.generation,
+                },
+            )
+            .await?;
         if !proved {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -1256,10 +1208,8 @@ async fn put_events(
         record_planned_restart_cutoff(credentials, &gap, &batch_id, &event_kinds, &cutoff);
         return Err(planned_restart_cutoff_error(&cutoff));
     }
-    let journaled = if runtime_source_frame.is_none()
-        && !is_child
-        && let Some(journal) = intake.journal
-    {
+    let journaled = if runtime_source_frame.is_none() && !is_child {
+        let journal = intake.journal;
         let (batch, refused) = batch.journal_source();
         let frame = match journal
             .source(journal::Batch::Agent { batch, refused }, digest)

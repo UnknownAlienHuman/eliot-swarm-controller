@@ -497,50 +497,14 @@ impl CodexPlugin {
                 "owned app-server cleanup is unconfirmed; no thread/resume or input was sent",
             );
         }
-        // Deny via agents.enabled=false and multi_agent_v2=false: the deprecated
-        // features.multi_agent key is ignored by the version override and only
-        // logs a deprecation warning per session.
-        // Apply the documented dotted config overrides to every start and resume,
-        // including profiles that preserve the native reasoning-effort default.
-        let thread_config = NativeThreadConfigOverrides::from_profile(
-            selected.effort.clone(),
-            plan.native_subagents.as_deref(),
-            params.pass_agent_identity_to_shell.unwrap_or(true),
-            &params.commit_roots,
-        );
-        let (thread_method, params_value) = if let Some(subject) = &plan.resume_subject {
-            (
-                "thread/resume",
-                agent_resume_params(
-                    &plan,
-                    &params,
-                    &selected.id,
-                    &subject.native_ref,
-                    thread_config,
-                )?,
-            )
-        } else {
-            let params = NativeThreadStartParams {
-                cwd: Some(plan.workspace.to_string_lossy().into_owned()),
-                model: Some(selected.id.clone()),
-                model_provider: Some(plan.route.provider().to_owned()),
-                sandbox: Some(plan.sandbox_mode),
-                approval_policy: Some(json!(plan.approval_policy.clone())),
-                developer_instructions: params.owner_rules.clone(),
-                config: thread_config,
-                service_tier: None,
-                ephemeral: None,
-            };
-            (
-                "thread/start",
-                serde_json::to_value(params).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Codex thread/start params could not be encoded",
-                    )
-                })?,
-            )
-        };
+        let (thread_method, params_value) = agent_thread_params(
+            &plan,
+            &params,
+            &selected,
+            plan.resume_subject
+                .as_ref()
+                .map(|subject| subject.native_ref.as_str()),
+        )?;
         let response_value = match session
             .native_client
             .call(thread_method, params_value, Instant::now() + RPC_TIMEOUT)

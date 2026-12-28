@@ -224,21 +224,22 @@ impl PluginHost {
             id: agent.id.clone(),
             generation: agent.generation,
         };
-        let (sender, stderr, credentials) = match self.sender(&key, "stop") {
-            Ok(sender) => sender,
-            Err(error) => {
-                let mut value = self
-                    .reconcile_stop_error(agent, error, deadlines.reply_until)
-                    .await?;
-                value["stop_basis"] = json!("runtime_already_exited");
-                return Ok((value, None));
-            }
-        };
+        let (sender, stderr, credentials) =
+            match self.sender(&key, Some("stop"), |entry| entry.control.clone()) {
+                Ok(sender) => sender,
+                Err(error) => {
+                    let mut value = self
+                        .reconcile_stop_error(agent, error, deadlines.reply_until)
+                        .await?;
+                    value["stop_basis"] = json!("runtime_already_exited");
+                    return Ok((value, None));
+                }
+            };
         let (reply, response) = oneshot::channel();
         if let Err(error) = enqueue_stop(
             &sender,
-            RuntimeMessage::Stop {
-                command,
+            RuntimeControl::Stop {
+                command_id: command.id,
                 force,
                 deadlines,
                 reply,
@@ -580,8 +581,8 @@ impl PluginHost {
 }
 
 async fn enqueue_stop(
-    sender: &mpsc::Sender<RuntimeMessage>,
-    message: RuntimeMessage,
+    sender: &mpsc::Sender<RuntimeControl>,
+    message: RuntimeControl,
     until: Instant,
 ) -> Result<()> {
     // Cancelling pending mpsc::send cannot enqueue its value. SendError likewise

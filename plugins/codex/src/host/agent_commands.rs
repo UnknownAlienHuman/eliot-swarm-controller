@@ -562,18 +562,10 @@ impl CodexPlugin {
             verify_windows_sandbox_ready(&client).await?;
         }
         verify_resume_preflight(&client, thread_id, retained_turn, false).await?;
-        let config = NativeThreadConfigOverrides::from_profile(
-            selected.effort.clone(),
-            plan.native_subagents.as_deref(),
-            params.pass_agent_identity_to_shell.unwrap_or(true),
-            &params.commit_roots,
-        );
+        let (thread_method, thread_params) =
+            agent_thread_params(plan, params, &selected, Some(thread_id))?;
         let response = client
-            .call(
-                "thread/resume",
-                agent_resume_params(plan, params, &selected.id, thread_id, config)?,
-                Instant::now() + RPC_TIMEOUT,
-            )
+            .call(thread_method, thread_params, Instant::now() + RPC_TIMEOUT)
             .await?;
         let idle = response
             .get("thread")
