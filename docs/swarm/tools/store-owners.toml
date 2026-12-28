@@ -55,12 +55,6 @@ legacy_writers = []
 callers = ["src/router.rs"]
 
 [[table]]
-name = "agent_result_reads"
-owner = "src/schema.rs"
-legacy_writers = []
-callers = []
-
-[[table]]
 name = "agent_successors"
 owner = "src/switch.rs"
 legacy_writers = []
@@ -164,12 +158,6 @@ name = "assignment_legacy_floors"
 owner = "src/assignment.rs"
 legacy_writers = []
 callers = ["src/router/folder_intake/assignment.rs", "src/router/folder_intake.rs"]
-
-[[table]]
-name = "assignment_waits"
-owner = "src/schema.rs"
-legacy_writers = []
-callers = []
 
 [[table]]
 name = "attention_wakes"
@@ -356,12 +344,6 @@ name = "generation_releases"
 owner = "src/capacity.rs"
 legacy_writers = []
 callers = ["src/restart_capacity.rs", "src/plugin_host/host.rs"]
-
-[[table]]
-name = "git_checkpoint_intents"
-owner = "src/schema.rs"
-legacy_writers = []
-callers = []
 
 [[table]]
 name = "git_checkpoint_restore_points"
@@ -595,12 +577,6 @@ legacy_writers = []
 callers = ["src/router/owner_inbox.rs", "src/router/status.rs"]
 
 [[table]]
-name = "paused_assignment_timers"
-owner = "src/schema.rs"
-legacy_writers = []
-callers = []
-
-[[table]]
 name = "pending_requests"
 owner = "src/native_events.rs"
 legacy_writers = []
@@ -661,12 +637,6 @@ legacy_writers = []
 callers = ["src/router/provider_resilience.rs"]
 
 [[table]]
-name = "repeat_failure_alerts"
-owner = "src/schema.rs"
-legacy_writers = []
-callers = []
-
-[[table]]
 name = "restart_deferred_sends"
 owner = "src/restart_queue.rs"
 legacy_writers = []
@@ -683,24 +653,6 @@ name = "rule_history_coverage"
 owner = "src/retention.rs"
 legacy_writers = []
 callers = ["src/maintenance.rs"]
-
-[[table]]
-name = "rule_key_usage"
-owner = "src/schema.rs"
-legacy_writers = []
-callers = []
-
-[[table]]
-name = "rule_once_keys"
-owner = "src/schema.rs"
-legacy_writers = []
-callers = []
-
-[[table]]
-name = "rule_state"
-owner = "src/schema.rs"
-legacy_writers = []
-callers = []
 
 [[table]]
 name = "schema_migrations"
@@ -761,12 +713,6 @@ name = "switch_child_id_reservations"
 owner = "src/switch.rs"
 legacy_writers = []
 callers = ["src/router/switch.rs"]
-
-[[table]]
-name = "timers"
-owner = "src/schema.rs"
-legacy_writers = []
-callers = []
 
 [[table]]
 name = "turn_attention_steps"

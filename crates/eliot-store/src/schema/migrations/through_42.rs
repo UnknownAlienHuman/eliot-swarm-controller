@@ -268,53 +268,13 @@ impl Store {
             (
                 11,
                 "ALTER TABLE events ADD COLUMN subject TEXT;
-                 CREATE TABLE rule_state (
-                     principal TEXT NOT NULL,
-                     rule TEXT NOT NULL,
-                     revision INTEGER NOT NULL CHECK(revision >= 0),
-                     current_definition TEXT NOT NULL,
-                     definition_digest BLOB NOT NULL CHECK(length(definition_digest) = 32),
-                     current_cursor INTEGER NOT NULL CHECK(current_cursor >= 0),
-                     enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
-                     paused_reason TEXT,
-                     updated_at INTEGER NOT NULL,
-                     PRIMARY KEY(principal, rule)
-                 );
-                 CREATE INDEX commands_rule_action_window ON commands(created_at)
-                     WHERE link_kind = 'rule_action';
                  INSERT INTO schema_migrations(version) VALUES (11);",
             ),
-            (
-                12,
-                "CREATE TABLE timers (
-                     principal TEXT NOT NULL,
-                     rule TEXT NOT NULL,
-                     schedule_revision INTEGER NOT NULL CHECK(schedule_revision > 0),
-                     trigger TEXT NOT NULL,
-                     anchor INTEGER NOT NULL,
-                     last_key INTEGER,
-                     next_due_at INTEGER,
-                     catch_up TEXT NOT NULL DEFAULT 'none'
-                         CHECK(catch_up IN ('latest','none')),
-                     PRIMARY KEY(principal, rule),
-                     FOREIGN KEY(principal, rule) REFERENCES rule_state(principal, rule)
-                         ON DELETE CASCADE
-                 );
-                 CREATE INDEX timers_due ON timers(next_due_at, principal, rule)
-                     WHERE next_due_at IS NOT NULL;
-                 INSERT INTO schema_migrations(version) VALUES (12);",
-            ),
+            (12, "INSERT INTO schema_migrations(version) VALUES (12);"),
             (
                 13,
                 "ALTER TABLE events ADD COLUMN cause TEXT;
                  ALTER TABLE commands ADD COLUMN cause TEXT;
-                 ALTER TABLE rule_state ADD COLUMN retiring_revision INTEGER
-                     CHECK(retiring_revision IS NULL OR retiring_revision > 0);
-                 ALTER TABLE rule_state ADD COLUMN retiring_definition TEXT;
-                 ALTER TABLE rule_state ADD COLUMN retiring_cursor INTEGER
-                     CHECK(retiring_cursor IS NULL OR retiring_cursor >= 0);
-                 ALTER TABLE rule_state ADD COLUMN retire_through INTEGER
-                     CHECK(retire_through IS NULL OR retire_through >= 0);
                  INSERT INTO schema_migrations(version) VALUES (13);",
             ),
             (

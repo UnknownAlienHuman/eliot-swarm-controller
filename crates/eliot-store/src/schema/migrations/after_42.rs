@@ -177,13 +177,7 @@ impl Store {
                    ON agents(COALESCE(project_scope, project), id);
                  INSERT INTO schema_migrations(version) VALUES (53);",
             ),
-            (
-                54,
-                "ALTER TABLE rule_state ADD COLUMN source_present INTEGER NOT NULL DEFAULT 1
-                   CHECK(source_present IN (0, 1));
-                 CREATE TABLE paused_assignment_timers (rule TEXT NOT NULL PRIMARY KEY);
-                 INSERT INTO schema_migrations(version) VALUES (54);",
-            ),
+            (54, "INSERT INTO schema_migrations(version) VALUES (54);"),
             (
                 55,
                 "CREATE TABLE project_assignments (
@@ -323,14 +317,6 @@ impl Store {
                      route TEXT
                  );
                  CREATE INDEX launch_intents_project ON launch_intents(project, id);
-                 CREATE TABLE assignment_waits (
-                     timer TEXT PRIMARY KEY,
-                     revision INTEGER NOT NULL,
-                     due INTEGER NOT NULL,
-                     project TEXT NOT NULL,
-                     reason TEXT NOT NULL,
-                     route TEXT
-                 );
                 INSERT INTO schema_migrations(version) VALUES (62);",
             ),
             // The sidebar's recent order reads one activity key the Store
@@ -428,13 +414,7 @@ impl Store {
             ),
             // Keep the receipt sequence intact after retiring the budget table.
             (69, "INSERT INTO schema_migrations(version) VALUES (69);"),
-            // The code that skipped or rejected a timer's last scheduled
-            // slot; NULL once a slot admits its action.
-            (
-                70,
-                "ALTER TABLE timers ADD COLUMN last_outcome TEXT;
-                 INSERT INTO schema_migrations(version) VALUES (70);",
-            ),
+            (70, "INSERT INTO schema_migrations(version) VALUES (70);"),
             (
                 71,
                 "ALTER TABLE provider_holds ADD COLUMN next_probe_at INTEGER
@@ -763,9 +743,7 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
             tx.execute_batch(
-                "ALTER TABLE rule_state ADD COLUMN rate_limited_firings INTEGER NOT NULL DEFAULT 0
-                     CHECK(rate_limited_firings >= 0);
-                 CREATE INDEX commands_fact_note_settlements ON commands(updated_at)
+                "CREATE INDEX commands_fact_note_settlements ON commands(updated_at)
                      WHERE verb = 'inject' AND principal GLOB 'swarm_note:*';
                  INSERT INTO schema_migrations(version) VALUES (87);",
             )
@@ -813,8 +791,6 @@ impl Store {
                 91,
                 "ALTER TABLE launch_intents ADD COLUMN owner_automation INTEGER NOT NULL
                      DEFAULT 0 CHECK(owner_automation IN (0,1));
-                 ALTER TABLE assignment_waits ADD COLUMN owner_automation INTEGER NOT NULL
-                     DEFAULT 1 CHECK(owner_automation IN (0,1));
                  INSERT INTO schema_migrations(version) VALUES(91);",
             ),
             (
@@ -837,9 +813,6 @@ impl Store {
                      ON events(CAST(json_extract(data,'$.scope') AS TEXT),seq)
                      WHERE kind IN ('provider.hold_updated','provider.hold_probe_started',
                                     'provider.hold_probe_outcome_unknown','provider.hold_cleared','provider.hold_probe_deferred');
-                 CREATE INDEX owner_inbox_timer_events
-                     ON events(CAST(json_extract(data,'$.rule') AS TEXT),json_extract(data,'$.schedule_revision'),seq)
-                     WHERE kind IN ('rule.fired','rule.skipped','rule.rejected');
                  CREATE INDEX owner_inbox_active_goals ON goals(agent,mode)
                      WHERE json_extract(state,'$.status') IN ('active','blocked');
                  CREATE INDEX owner_inbox_unknown_turns ON turns(agent,generation,turn_id)
@@ -883,32 +856,7 @@ impl Store {
                      WHERE phase <> 'removed' AND branch_reservation = 1;
                  INSERT INTO schema_migrations(version) VALUES (95);",
             ),
-            (
-                96,
-                "ALTER TABLE rule_state ADD COLUMN suppressed_count INTEGER NOT NULL DEFAULT 0
-                     CHECK(suppressed_count >= 0);
-                 CREATE TABLE rule_once_keys (
-                     principal TEXT NOT NULL,
-                     rule TEXT NOT NULL,
-                     key_digest BLOB NOT NULL CHECK(length(key_digest) = 32),
-                     fired_at INTEGER NOT NULL,
-                     expires_at INTEGER NOT NULL,
-                     PRIMARY KEY(principal, rule, key_digest),
-                     FOREIGN KEY(principal, rule) REFERENCES rule_state(principal, rule)
-                         ON DELETE CASCADE
-                 );
-                 CREATE INDEX rule_once_keys_oldest ON rule_once_keys(principal, rule, fired_at, key_digest);
-                 CREATE TABLE rule_key_usage (
-                     action_id TEXT PRIMARY KEY REFERENCES commands(id) ON DELETE CASCADE,
-                     principal TEXT NOT NULL,
-                     rule TEXT NOT NULL,
-                     key_digest BLOB NOT NULL CHECK(length(key_digest) = 32),
-                     used_at INTEGER NOT NULL
-                 );
-                 CREATE INDEX rule_key_usage_window
-                     ON rule_key_usage(principal, rule, key_digest, used_at);
-                 INSERT INTO schema_migrations(version) VALUES (96);",
-            ),
+            (96, "INSERT INTO schema_migrations(version) VALUES (96);"),
             (
                 97,
                 "ALTER TABLE agents ADD COLUMN owner_rules_delivery TEXT;

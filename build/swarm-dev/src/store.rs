@@ -47,18 +47,9 @@ fn migration_helper(path: &str, function: &str) -> bool {
 
 fn without_writer(table: &str) -> Option<&'static str> {
     match table {
-        "git_checkpoint_intents"
-        | "agent_result_reads"
-        | "assignment_waits"
-        | "paused_assignment_timers"
-        | "rule_key_usage"
-        | "rule_once_keys"
-        | "rule_state"
-        | "timers"
-        | "repeat_failure_alerts"
-        | "goal_check_history"
-        | "route_qualifications"
-        | "schema_migrations" => Some("src/schema.rs"),
+        "goal_check_history" | "route_qualifications" | "schema_migrations" => {
+            Some("src/schema.rs")
+        }
         "assignment_legacy_floors" => Some("src/assignment.rs"),
         "store_identity" => Some("src/capacity.rs"),
         "git_work_task_revisions" => Some("src/work_truth/task_records.rs"),

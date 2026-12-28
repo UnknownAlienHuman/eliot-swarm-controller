@@ -1233,9 +1233,10 @@ mod store_regression_tests {
             .unwrap();
         drop(store);
         let db = Connection::open(&path).unwrap();
-        // Recreate schema 226 on this isolated copy, undoing the additive migrations.
+        // Recreate schema 226 on this isolated copy.
         db.execute_batch(
             "BEGIN;
+            ALTER TABLE goals ADD COLUMN repeat_alert_epoch INTEGER NOT NULL DEFAULT 0;
             DROP TABLE project_owner_policy;
             DROP TABLE task_paths;
             DROP INDEX task_instance_drained;

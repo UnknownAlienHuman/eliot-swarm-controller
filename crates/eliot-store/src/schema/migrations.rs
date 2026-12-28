@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = TASK_PATHS_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = DROP_RETIRED_TABLES_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -15,7 +15,7 @@ const HANDOFF_BUDGET_VERSION: i64 = 116;
 const WORK_TASK_BINDINGS_VERSION: i64 = 117;
 const CHECKPOINT_RESTORE_POINTS_VERSION: i64 = 118;
 const MODEL_MISMATCH_HOLD_VERSION: i64 = 119;
-const REPEAT_FAILURE_ALERTS_VERSION: i64 = 120;
+const GOAL_ALERT_EPOCH_VERSION: i64 = 120;
 const NATIVE_FOLLOWUP_SCHEMA_VERSION: i64 = 121;
 const MUSE_TURN_MODEL_VERSION: i64 = 122;
 const AUTH_LOGIN_SCHEMA_VERSION: i64 = 123;
@@ -39,7 +39,7 @@ const NEXT_INPUT_CONTEXT_EXPIRY_VERSION: i64 = 140;
 const SOURCE_REPLAY_COMPARISON_VERSION: i64 = 141;
 const RETIRED_VERSION_142: i64 = 142;
 const OWNER_PROJECTION_LOOKUP_VERSION: i64 = 143;
-const AGENT_RESULT_READS_VERSION: i64 = 144;
+const RETIRED_VERSION_144: i64 = 144;
 const FLUENT_READ_REVISIONS_VERSION: i64 = 145;
 const DESKTOP_USAGE_LOOKUP_VERSION: i64 = 146;
 const SWITCH_CHILD_ID_RESERVATIONS_VERSION: i64 = 147;
@@ -130,6 +130,7 @@ const TASK_INSTANCE_START_RECEIPT_VERSION: i64 = 232;
 const PROJECT_OWNER_POLICY_VERSION: i64 = 233;
 const TASK_CHECKPOINT_STEP_VERSION: i64 = 234;
 const TASK_PATHS_VERSION: i64 = 235;
+const DROP_RETIRED_TABLES_VERSION: i64 = 236;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -291,15 +292,7 @@ impl Store {
                  CREATE INDEX agent_successors_successor ON agent_successors(successor);",
         );
         migrate!(WORK_TRUTH_INTENT_VERSION =>
-            "ALTER TABLE git_checkpoints ADD COLUMN task_command TEXT;
-                 CREATE TABLE git_checkpoint_intents (
-                     common_dir TEXT PRIMARY KEY,
-                     agent INTEGER NOT NULL,
-                     generation INTEGER NOT NULL,
-                     workspace TEXT NOT NULL,
-                     input TEXT NOT NULL,
-                     UNIQUE(agent, generation)
-                 );",
+            "ALTER TABLE git_checkpoints ADD COLUMN task_command TEXT;",
         );
         for (version, sql) in [
             (
@@ -324,8 +317,10 @@ impl Store {
             }
         }
         self.migrate_model_mismatch_hold(current)?;
-        migrate!(REPEAT_FAILURE_ALERTS_VERSION =>
-            include_str!("../../migrations/repeat_failure_alerts.sql"),
+        // SQLite has no DROP COLUMN IF EXISTS. Keep the same column through 235
+        // even when an upgrade stops and resumes between migrations.
+        migrate!(GOAL_ALERT_EPOCH_VERSION =>
+            "ALTER TABLE goals ADD COLUMN repeat_alert_epoch INTEGER NOT NULL DEFAULT 0;",
         );
         migrate!(NATIVE_FOLLOWUP_SCHEMA_VERSION =>
             "ALTER TABLE turns ADD COLUMN native_followup_pending INTEGER NOT NULL DEFAULT 0
@@ -502,15 +497,7 @@ impl Store {
         migrate!(OWNER_PROJECTION_LOOKUP_VERSION =>
             include_str!("../../migrations/owner_projection_lookup.sql"),
         );
-        migrate!(AGENT_RESULT_READS_VERSION =>
-            "CREATE TABLE agent_result_reads (
-                     child INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-                     generation INTEGER NOT NULL,
-                     parent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-                     turn_id TEXT NOT NULL,
-                     PRIMARY KEY(child,generation)
-                 ) WITHOUT ROWID;",
-        );
+        migrate!(RETIRED_VERSION_144 => "");
         migrate!(FLUENT_READ_REVISIONS_VERSION =>
             include_str!("../../migrations/fluent_read_revisions.sql"),
         );
@@ -912,6 +899,22 @@ impl Store {
                  peer TEXT NOT NULL DEFAULT '',
                  PRIMARY KEY(repository,path,peer,task_id)
              ) WITHOUT ROWID;");
+        migrate!(DROP_RETIRED_TABLES_VERSION =>
+            "DROP TRIGGER IF EXISTS repeat_failure_goal_replaced;
+             DROP TRIGGER IF EXISTS repeat_failure_goal_closed;
+             DROP TRIGGER IF EXISTS repeat_failure_agent_ended;
+             DROP TABLE IF EXISTS repeat_failure_alerts;
+             ALTER TABLE goals DROP COLUMN repeat_alert_epoch;
+             DROP INDEX IF EXISTS commands_rule_action_window;
+             DROP INDEX IF EXISTS owner_inbox_timer_events;
+             DROP TABLE IF EXISTS rule_once_keys;
+             DROP TABLE IF EXISTS rule_key_usage;
+             DROP TABLE IF EXISTS timers;
+             DROP TABLE IF EXISTS rule_state;
+             DROP TABLE IF EXISTS paused_assignment_timers;
+             DROP TABLE IF EXISTS assignment_waits;
+             DROP TABLE IF EXISTS git_checkpoint_intents;
+             DROP TABLE IF EXISTS agent_result_reads;");
         Ok(())
     }
 

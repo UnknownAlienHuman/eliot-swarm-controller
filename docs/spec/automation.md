@@ -1527,11 +1527,7 @@ check, or automatic round.
 
 ## Durable tables
 
-The [Store migrations](../../crates/eliot-store/src/schema.rs) own the
-`rule_state`, `timers`, `goals` and `goal_markers` schemas. They persist
-revision-bound rule traversal and scheduling and retain historical Goal records.
-
-Historical `goal_markers` record the exact generation, revision, round key,
+Historical Goal markers record the exact generation, revision, round key,
 and retained checker custody. A closed `unknown` marker supports historical
 readback of an accepted round that ended without a result. Surviving Goal
 definitions and receipts retain the original counters, cadence and
