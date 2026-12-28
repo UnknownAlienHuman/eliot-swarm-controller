@@ -2452,13 +2452,10 @@ path = "crates/eliot-daemon/src/platform/worktree_guard.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "Retain the shared guard for current stand cleanup and unfinished legacy journals while P7b removes its ordinary Workspace use."
-why = "The ordinary local cleanup reduction does not remove the independent stand_cleanup consumers or prove their retained journals settled."
+take = "Restore an existing Windows Workspace ACL journal only. No cleanup creates a new fence."
+why = "Workspace restart still has to restore the permissions saved by an older writer before Git readback."
 src = "checked"
-edits = [
-  { stage = 12, what = "P7b leaves ACL creation with private stand cleanup. Ordinary Workspace cleanup uses Store custody and Git, restoring only a pending legacy journal before readback.", refs = ["crates/eliot-daemon/src/workspaces.rs:1485", "crates/eliot-daemon/src/workspaces.rs:2284", "crates/eliot-daemon/src/stand_cleanup.rs:2854", "crates/eliot-daemon/src/stand_cleanup.rs:2908"], symbols = ["WorktreeWriteGuard", "WorktreeWriteGuard::prepare"] },
-  { stage = 12, what = "Preserve worktree ACL index grouping during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-daemon/src/platform/worktree_guard.rs:151"], symbols = ["BTreeMap::entry"] },
-]
+edits = [{ stage = 12, what = "Keep only recovery of an interrupted ordinary Workspace removal.", refs = ["crates/eliot-daemon/src/workspaces.rs:2445"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/connection.rs"
@@ -3984,8 +3981,11 @@ stage = 0
 target = "operations.md"
 take = "swarm stand up и stand down для приватного стенда"
 why = "стенд — принятый порядок проверки (AGENTS.md); удаляется только вместе с заменой (перепроверено 01.12.2026 слепой проверкой)"
-src = "inventory"
-edits = [{ stage = 2, what = "Include Task Attempt Workspace ownership and closed process custody in private stand teardown." }]
+src = "checked"
+edits = [
+  { stage = 2, what = "Include Task Attempt Workspace ownership and closed process custody in private stand teardown." },
+  { stage = 12, what = "After offline custody, reconcile worktrees with Git and remove the stand marker last. No recursive ACL fence or stand cleanup journal." },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/startup.rs"
@@ -4277,7 +4277,7 @@ path = "crates/eliot-plugin/src/file_identity.rs"
 fate = "keep"
 stage = 0
 target = "security.md"
-take = "идентичность открытого файла без изменений: используется в daemon platform/data_dir.rs:226, script_file.rs:99-966, worktree_guard.rs:527, stand_cleanup.rs:1121"
+take = "Идентичность открытого файла и каталога для проверки владения и восстановления старых разрешений Workspace."
 why = "удаление на этапе 3 ломает проверки подмены в путях безопасности (data_dir, script_file, worktree_guard, stand_cleanup); замены нет (migration.md:10 «старое не удаляется раньше замены»); каталог 0700 и reparse points — security.md:61-62"
 src = "checked"
 

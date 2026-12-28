@@ -10,14 +10,14 @@ use eliot_core::api::{
     SWARM_STAND_ARTIFACT_PURPOSE,
 };
 use eliot_daemon::operator::{
-    PinnedStandRoot, STAND_MARKER, StandExternalCleanupReport, StandMarker, StandRegistration,
-    StandRegistryScan, UnusableStandRegistration, check_directory_chain, check_nested_roots,
-    cleanup_stand_chats, cleanup_stand_external_git, create_stand_root, data_dirs_match,
+    STAND_MARKER, StandExternalCleanupReport, StandMarker, StandRegistration, StandRegistryScan,
+    UnusableStandRegistration, check_directory_chain, check_nested_roots, cleanup_stand_chats,
+    cleanup_stand_external_git, create_stand_root, data_dirs_match, discard_unstarted_stand,
     ensure_registry_is_external, inherited_agent_parent_data_dir, list_stand_registrations,
     locate_stand_registration, lock_stand_removal, lock_transition, parse_stand_ttl_ms,
     read_stand_registration, registry_name, remove_offline_stand_root, remove_stand_registration,
-    stand_base, stand_now_ms, stand_registry, verify_stand_marker, verify_stand_target,
-    verify_unpublished_stand, write_stand_registration,
+    stand_base, stand_now_ms, stand_registry, stand_root_identity, verify_stand_marker,
+    verify_stand_target, verify_unpublished_stand, write_stand_registration,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -145,13 +145,7 @@ pub(crate) async fn up(
     let root = root
         .canonicalize()
         .map_err(|error| io_failure("resolve created stand", error))?;
-    // Hold the directory just created and every ancestor by handle until the
-    // stand is fully created (for a live stand, until the daemon's owner
-    // token is bound): none of them can be renamed or swapped
-    // for a junction meanwhile. Every later owner operation requires this
-    // exact directory identity.
-    let pinned_root = PinnedStandRoot::open(&root).map_err(Failure::for_read)?;
-    let root_identity = pinned_root.identity().to_owned();
+    let root_identity = stand_root_identity(&root).map_err(Failure::for_read)?;
     let workspace = root.join("repo");
     let preparation = match read_only_source.clone() {
         Some(source) => {
@@ -166,7 +160,7 @@ pub(crate) async fn up(
         None => prepare(&root, &workspace, profiles).await,
     };
     if let Err(failure) = preparation {
-        pinned_root.discard_unstarted().map_err(|error| {
+        discard_unstarted_stand(&root, &root_identity).map_err(|error| {
             io_failure(
                 &format!(
                     "{}; remove incomplete stand {}",
@@ -198,8 +192,6 @@ pub(crate) async fn up(
         parent_data_dir: agent_parent.clone(),
         owner_token_sha256: None,
         root_identity: Some(root_identity),
-        pending_write_guard: None,
-        pending_chat_cleanup: None,
         settled_external_worktrees: Vec::new(),
         settled_external_branches: Vec::new(),
     };
@@ -211,7 +203,6 @@ pub(crate) async fn up(
         .write_all(&bytes)
         .and_then(|()| marker.sync_all())
         .map_err(|error| io_failure("write stand marker", error))?;
-    // Close the marker before later steps read it through the pinned root.
     drop(marker);
     write_stand_registration(&registry, &reg_name, &registration).map_err(Failure::for_read)?;
     // A read-only copy mints no owner token, so there is nothing to bind:
@@ -246,7 +237,10 @@ pub(crate) async fn up(
             Err(error) => {
                 drop(_transition);
                 let _ = remove_stand_registration(&registry, &reg_name);
-                let _ = pinned_root.discard_unstarted();
+                let _ = discard_unstarted_stand(
+                    &root,
+                    registration.root_identity.as_deref().unwrap_or_default(),
+                );
                 return Err(Failure::for_mutation(error));
             }
         }
@@ -267,8 +261,6 @@ pub(crate) async fn up(
     } else {
         None
     };
-    // All stand creation work is complete; release the creation pin.
-    drop(pinned_root);
     let data_dir = display(&root);
     let workspace = display(&workspace);
     if json_output {
@@ -426,9 +418,6 @@ async fn down_inner(
     let mut record = located.record.clone();
     require_stand_registrant(agent, &record)?;
     let finish_removed = |record: &StandRegistration| -> Result<DownOutcome, Failure> {
-        record
-            .require_chat_cleanup_settled()
-            .map_err(Failure::for_read)?;
         remove_stand_registration(&located.registry, &reg_name).map_err(Failure::for_read)?;
         Ok(DownOutcome {
             state: "removed",
@@ -450,18 +439,17 @@ async fn down_inner(
     check_directory_chain(&root).map_err(Failure::for_read)?;
     verify_stand_marker(&root, &record).map_err(Failure::for_read)?;
     verify_stand_cleanup_target(&root, &record, agent.is_none())?;
+    if eliot_daemon::operator::resume_empty_stand_removal(&root, &record)
+        .map_err(Failure::for_read)?
+    {
+        return finish_removed(&record);
+    }
     let _transition = lock_transition(&root).map_err(Failure::for_read)?;
     record =
         read_stand_registration(&located.registry, &reg_name, &root).map_err(Failure::for_read)?;
     require_stand_registrant(agent, &record)?;
     verify_stand_marker(&root, &record).map_err(Failure::for_read)?;
     let unpublished = verify_stand_cleanup_target(&root, &record, agent.is_none())?;
-    #[cfg(windows)]
-    if eliot_daemon::operator::resume_empty_stand_removal(&root, &record)
-        .map_err(Failure::for_read)?
-    {
-        return finish_removed(&record);
-    }
     let read_only_copy = read_only_copy_store(&root)? || record.removing_pid == Some(0);
     if read_only_copy && record.removing_pid.is_some_and(|pid| pid != 0) {
         return Err(Failure::new(
@@ -469,7 +457,6 @@ async fn down_inner(
             "read-only Store copy has an unexpected daemon removal record",
         ));
     }
-    check_nested_roots(&root).map_err(Failure::for_read)?;
     let (daemon_pid, force_blocker) = if read_only_copy || unpublished {
         (None, None)
     } else {
@@ -491,23 +478,20 @@ async fn down_inner(
             ));
         }
     } else if let Some(info) = current_daemon
-        && ((record.removing_pid.is_none() && Some(info.pid) != daemon_pid)
-            || daemon_alive(&info).map_err(Failure::for_read)?)
+        && (Some(info.pid) != daemon_pid || daemon_alive(&info).map_err(Failure::for_read)?)
     {
         return Err(Failure::new(
             4,
             "stand daemon identity changed; files retained",
         ));
     }
-    let registry = located.registry.clone();
-    let cleanup = if read_only_copy {
+    check_nested_roots(&root).map_err(Failure::for_read)?;
+    let registry = located.registry;
+    let cleanup = if read_only_copy || record.removing_pid.is_some() {
         StandExternalCleanupReport::default()
     } else {
         Box::pin(cleanup_stand_external_git(
-            &root,
-            &registry,
-            &reg_name,
-            &mut record,
+            &root, &registry, &reg_name, &record,
         ))
         .await
         .map_err(Failure::for_mutation)?
@@ -515,12 +499,11 @@ async fn down_inner(
     let state = if cleanup.has_retained_or_unknown() {
         "retained"
     } else {
+        if !read_only_copy && !unpublished {
+            cleanup_stand_chats(&root).map_err(Failure::for_mutation)?;
+        }
         record.removing_pid = Some(daemon_pid.unwrap_or_default());
         write_stand_registration(&registry, &reg_name, &record).map_err(Failure::for_read)?;
-        if !read_only_copy && !unpublished {
-            cleanup_stand_chats(&root, &registry, &reg_name, &mut record)
-                .map_err(Failure::for_mutation)?;
-        }
         remove_offline_stand_root(&root, offline).map_err(Failure::for_read)?;
         remove_stand_registration(&registry, &reg_name).map_err(Failure::for_read)?;
         "removed"
@@ -867,10 +850,6 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
             match (|| {
                 let _removal = lock_stand_removal(&root).map_err(Failure::for_read)?;
                 let located = locate_stand_registration(&root).map_err(Failure::for_read)?;
-                located
-                    .record
-                    .require_chat_cleanup_settled()
-                    .map_err(Failure::for_read)?;
                 if !fs::symlink_metadata(&root)
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                 {

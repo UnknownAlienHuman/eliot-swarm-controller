@@ -687,6 +687,26 @@ impl WorkspaceGit {
         expected_tip: Option<&str>,
         deadline: Instant,
     ) -> Result<Option<MissingWorktreeRemoval>> {
+        match self
+            .inspect_missing_remove(preparation, expected_tip, deadline)
+            .await?
+        {
+            Some((_, Some(_))) => Err(problem(
+                ErrorCode::CustodyUnproven,
+                "missing worktree still has a Git registration; no checkout removal was attempted",
+            )),
+            other => Ok(other.map(|(missing, _)| missing)),
+        }
+    }
+
+    // Only offline stand teardown can finish removing a stale registration.
+    // Ordinary Workspace removal must not dispatch Git for an absent path.
+    async fn inspect_missing_remove(
+        &self,
+        preparation: &WorkspacePreparation,
+        expected_tip: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Option<(MissingWorktreeRemoval, Option<Repository>)>> {
         let path = Path::new(&preparation.worktree_path);
         let Some(parent) = observe_worktree_absence(path)? else {
             return Ok(None);
@@ -718,7 +738,7 @@ impl WorkspaceGit {
         let Some(entry) = matches.next() else {
             confirm_missing_source(preparation, missing_source_parent.as_ref())?;
             confirm_worktree_absence(path, &parent)?;
-            return Ok(Some(MissingWorktreeRemoval { parent, branch_tip }));
+            return Ok(Some((MissingWorktreeRemoval { parent, branch_tip }, None)));
         };
         if entry.locked {
             return Err(problem(
@@ -743,10 +763,12 @@ impl WorkspaceGit {
                 "missing worktree registration and retained branch tip disagree",
             ));
         }
-        Err(problem(
-            ErrorCode::CustodyUnproven,
-            "missing worktree still has a Git registration; no checkout removal was attempted",
-        ))
+        confirm_missing_source(preparation, missing_source_parent.as_ref())?;
+        confirm_worktree_absence(path, &parent)?;
+        Ok(Some((
+            MissingWorktreeRemoval { parent, branch_tip },
+            Some(source),
+        )))
     }
 
     /// Non-force worktree removal command for an offline private stand whose
@@ -758,11 +780,39 @@ impl WorkspaceGit {
     pub(crate) async fn prepare_stand_worktree_remove(
         &self,
         preparation: &WorkspacePreparation,
-        verified_tip: &str,
+        verified_tip: Option<&str>,
         deadline: Instant,
     ) -> Result<Command> {
-        self.prepare_remove_checked(preparation, verified_tip, None, deadline)
-            .await
+        if let Some(tip) = verified_tip {
+            return self
+                .prepare_remove_checked(preparation, tip, None, deadline)
+                .await;
+        }
+        let Some((missing, Some(source))) = self
+            .inspect_missing_remove(preparation, None, deadline)
+            .await?
+        else {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "missing stand worktree registration changed",
+            ));
+        };
+        let path = Path::new(&preparation.worktree_path);
+        let target = git_path_argument(path)?;
+        let command = self
+            .git
+            .prepare_workspace_command(
+                &source.root,
+                &["worktree", "remove", "--", &target],
+                GitBinding {
+                    git_dir: &source.git_dir,
+                    common_dir: &source.common_dir,
+                },
+                deadline,
+            )
+            .await?;
+        confirm_worktree_absence(path, &missing.parent)?;
+        Ok(command)
     }
 
     #[expect(

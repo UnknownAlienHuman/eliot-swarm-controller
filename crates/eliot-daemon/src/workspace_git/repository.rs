@@ -63,9 +63,9 @@ pub(super) fn verify_source_common_dir(
 }
 
 #[derive(Clone)]
-pub(super) struct WorktreeEntry {
-    pub(super) path: PathBuf,
-    pub(super) branch: Option<String>,
+pub(crate) struct WorktreeEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) branch: Option<String>,
     pub(super) head: Option<String>,
     pub(super) detached: bool,
     pub(super) incomplete: bool,
@@ -509,7 +509,7 @@ impl WorkspaceGit {
         }
     }
 
-    pub(super) async fn entries(
+    pub(crate) async fn entries(
         &self,
         root: &Path,
         deadline: Option<Instant>,

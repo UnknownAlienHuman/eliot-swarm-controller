@@ -6,17 +6,15 @@ use crate::platform::data_dir::{
     DaemonLock, check_directory_chain, create_stand_root, lock_stand_removal, lock_transition,
     validate_stand_directory, write_stand_record,
 };
-#[cfg(not(windows))]
+use crate::platform::is_reparse_point;
 use crate::platform::script_file::cleanup::remove_dir_all;
-use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
 #[cfg(windows)]
-use crate::platform::script_file::{CleanupTree, remove_cleanup_file, remove_guarded_cleanup_file};
-use crate::platform::{is_reparse_point, worktree_guard::WorktreeWriteGuard};
+use crate::platform::script_file::remove_cleanup_file;
+use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
 use crate::scripts::process::GitProcess;
 use crate::workspace_git::{
     RemovalBranch, WorkspaceGit,
     branch_retirement::{delete_local_branch, read_local_branch_state},
-    containment::branch_rev_parse,
 };
 use eliot_client::data_dir::{path_comparison_key, read_only_stand_exists};
 use eliot_client::{daemon_alive, daemon_info, identity_data_dirs_equal as data_dirs_match};
@@ -58,23 +56,6 @@ pub struct StandMarker {
     pub created_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StandWriteGuardJournal {
-    pub worktree_path: String,
-    pub journal: serde_json::Value,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StandChatCleanupJournal {
-    path: PathBuf,
-    parent_identity: String,
-    stage_identity: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    empty_root_identity: Option<String>,
 }
 
 const STAND_CHAT_OWNERSHIP_DIR: &str = "stand-chat-ownership";
@@ -262,27 +243,11 @@ pub struct StandRegistration {
     /// `stand up` created as this stand's root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_identity: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_write_guard: Option<StandWriteGuardJournal>,
-    /// Older teardown binaries refuse this registration while a chat may be staged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_chat_cleanup: Option<StandChatCleanupJournal>,
+    // Read exclusions from older releases; new removals reconcile against Git.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settled_external_worktrees: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settled_external_branches: Vec<String>,
-}
-
-impl StandRegistration {
-    pub fn require_chat_cleanup_settled(&self) -> Result<()> {
-        if self.pending_chat_cleanup.is_some() {
-            return Err(Error::new(
-                ErrorCode::Busy,
-                "stand has interrupted chat cleanup; finish recovery before removing its records",
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -417,18 +382,6 @@ fn error_outcome(code: &ErrorCode) -> &'static str {
     }
 }
 
-fn guarded_scratch_failure(mutated: bool, code: &str) -> GuardedOutcome {
-    let code = code.to_owned();
-    if mutated {
-        GuardedOutcome::Unknown {
-            code,
-            leave_guard_active: false,
-        }
-    } else {
-        GuardedOutcome::Kept(code)
-    }
-}
-
 fn stand_cleanup_reason(reason: Option<&str>) -> ErrorCode {
     match reason {
         Some("dirty") => ErrorCode::Dirty,
@@ -447,7 +400,6 @@ fn stand_cleanup_reason(reason: Option<&str>) -> ErrorCode {
         Some("merge_check_failed") => ErrorCode::MergeCheckFailed,
         Some("merge_scan_limit") => ErrorCode::MergeScanLimit,
         Some("merge_scan_deadline") => ErrorCode::MergeScanDeadline,
-        Some("pending_write_guard") => ErrorCode::PendingWriteGuard,
         Some("source_integrity") => ErrorCode::SourceIntegrity,
         Some("identity_changed") => ErrorCode::IdentityChanged,
         Some("not_allowed") => ErrorCode::NotAllowed,
@@ -862,6 +814,12 @@ fn read_record<T: serde::de::DeserializeOwned>(
 }
 
 pub fn verify_stand_marker(root: &Path, registration: &StandRegistration) -> Result<()> {
+    if registration.root_identity.as_deref() != Some(directory_identity(root)?.as_str()) {
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "stand root is not the directory stand up created",
+        ));
+    }
     let path = root.join(STAND_MARKER);
     match read_record::<StandMarker>(&path) {
         Ok(marker)
@@ -918,126 +876,20 @@ pub fn stand_key_root(path: &Path) -> Result<PathBuf> {
     Ok(parent.join(name))
 }
 
-/// A stand root opened by handle. Every ancestor stays held without delete
-/// sharing, so no component can be renamed or swapped for a junction while
-/// held, no component may be a reparse point, and files are read relative to
-/// the held root. `stand up` holds one from creation through the owner bind.
-pub struct PinnedStandRoot {
-    root: PathBuf,
-    dir: Directory,
-    identity: String,
-    #[cfg(windows)]
-    marker_identity: Option<eliot_plugin::FileIdentity>,
+pub fn stand_root_identity(root: &Path) -> Result<String> {
+    directory_identity(root)
 }
 
-impl PinnedStandRoot {
-    pub fn open(root: &Path) -> Result<Self> {
-        let dir = Directory::open(root).map_err(|_| {
-            Error::new(
-                ErrorCode::NotAllowed,
-                "stand root must be a plain directory chain without links or reparse points",
-            )
-        })?;
-        let identity = dir.identity()?;
-        Ok(Self {
-            root: root.to_owned(),
-            dir,
-            identity,
-            #[cfg(windows)]
-            marker_identity: None,
-        })
+/// Only for the newly created directory before the daemon has started.
+pub fn discard_unstarted_stand(root: &Path, identity: &str) -> std::io::Result<()> {
+    if directory_identity(root).map_err(std::io::Error::other)? != identity {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
     }
-
-    /// Handle identity (volume serial and file index) of the held root.
-    pub fn identity(&self) -> &str {
-        &self.identity
-    }
-
-    /// Dispose of an exclusively created stand before it is ever started.
-    pub fn discard_unstarted(self) -> std::io::Result<()> {
-        #[cfg(windows)]
-        return self.remove_tree(None, None).map_err(std::io::Error::other);
-        #[cfg(not(windows))]
-        {
-            let parent = self.root.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-            let parent = Directory::open(parent).map_err(std::io::Error::other)?;
-            let Self { root, dir, .. } = self;
-            drop(dir);
-            remove_dir_all(&parent, &root)
-        }
-    }
-
-    #[cfg(windows)]
-    fn remove_tree(self, scratch_git: Option<&str>, offline: Option<DaemonLock>) -> Result<()> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        CleanupTree::open_stand(
-            self.dir,
-            self.marker_identity,
-            scratch_git,
-            offline,
-            deadline,
-        )?
-        .remove(|| false)
-        .map(|_| ())
-    }
-
-    /// Open `name` relative to the held root; `None` when it does not exist.
-    fn file(&self, name: &str) -> Result<Option<File>> {
-        if fs::symlink_metadata(self.root.join(name))
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
-            return Ok(None);
-        }
-        self.dir.file(name).map(Some).map_err(|_| {
-            Error::new(
-                ErrorCode::NotAllowed,
-                "stand file must be a plain single-link file inside the held root",
-            )
-        })
-    }
-}
-
-fn registered_stand_root(root: &Path, registration: &StandRegistration) -> Result<PinnedStandRoot> {
-    let pinned = PinnedStandRoot::open(root)?;
-    let expected = registration.root_identity.as_deref().ok_or_else(|| {
-        Error::new(
-            ErrorCode::NotAllowed,
-            "stand registration carries no creation identity from stand up",
-        )
-    })?;
-    if pinned.identity != expected {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "stand root is not the directory stand up created",
-        ));
-    }
-    Ok(pinned)
-}
-
-/// Prove the held directory and marker are the ones `stand up` registered.
-fn pinned_stand_root(root: &Path, registration: &StandRegistration) -> Result<PinnedStandRoot> {
-    let pinned = registered_stand_root(root, registration)?;
-    let marker_changed = || {
-        Error::new(
-            ErrorCode::IdentityChanged,
-            "stand ownership marker does not match the external registration",
-        )
-    };
-    let mut file = pinned.file(STAND_MARKER)?.ok_or_else(marker_changed)?;
-    let bytes = crate::platform::script_file::read(&mut file)?;
-    let marker = serde_json::from_slice::<StandMarker>(&bytes).map_err(|_| marker_changed())?;
-    if marker.format != registration.marker.format
-        || marker.root != registration.marker.root
-        || marker.token != registration.marker.token
-    {
-        return Err(marker_changed());
-    }
-    #[cfg(windows)]
-    let pinned = PinnedStandRoot {
-        marker_identity: Some(eliot_plugin::file_identity(&file).map_err(|_| marker_changed())?),
-        ..pinned
-    };
-    Ok(pinned)
+    let parent = root.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    remove_dir_all(
+        &Directory::open(parent).map_err(std::io::Error::other)?,
+        root,
+    )
 }
 
 fn same_root(target: &Path, candidate: &Path) -> bool {
@@ -1131,7 +983,7 @@ pub fn verify_unpublished_stand(root: &Path, registration: &StandRegistration) -
     if daemon_info(root)?.is_some() {
         return Ok(false);
     }
-    verify_registered_stand(root, registration)?;
+    verify_stand_marker(root, registration)?;
     Ok(true)
 }
 
@@ -1145,13 +997,8 @@ fn verify_stand_root_protection(root: &Path, registration: &StandRegistration) -
     refuse_issuing_root(root, registration)
 }
 
-pub(crate) fn verify_registered_stand(root: &Path, registration: &StandRegistration) -> Result<()> {
-    pinned_stand_root(root, registration).map(drop)
-}
-
-/// Finish the last disposition of an interrupted removal. The caller holds
-/// the startup and operator guards and has verified the stand target.
-#[cfg(windows)]
+/// A crash between unlinking the marker and rmdir leaves only the original
+/// empty directory. Finish before taking a Unix lock that creates a file.
 pub fn resume_empty_stand_removal(root: &Path, registration: &StandRegistration) -> Result<bool> {
     if registration.removing_pid.is_none()
         || !fs::symlink_metadata(root.join(STAND_MARKER))
@@ -1159,44 +1006,14 @@ pub fn resume_empty_stand_removal(root: &Path, registration: &StandRegistration)
     {
         return Ok(false);
     }
-    let pinned = registered_stand_root(root, registration)?;
-    if pinned
-        .dir
-        .entries()
-        .map_err(registry_remove_io)?
-        .next()
-        .is_some()
-    {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "markerless stand is not empty",
-        ));
-    }
-    pinned.dir.remove_empty()?;
+    verify_stand_marker(root, registration)?;
+    fs::remove_dir(root).map_err(registry_remove_io)?;
     Ok(true)
-}
-
-impl PinnedStandRoot {
-    /// The owner token read from the held root, if minted.
-    fn owner_token(&self) -> Result<Option<String>> {
-        self.file("owner.token")?
-            .map(|mut file| {
-                let bytes = crate::platform::script_file::read(&mut file)?;
-                String::from_utf8(bytes)
-                    .map(|token| token.trim().to_owned())
-                    .map_err(|_| {
-                        Error::new(ErrorCode::NotAllowed, "stand owner token is not UTF-8")
-                    })
-            })
-            .transpose()
-    }
 }
 
 /// Bind the registration to the owner token the stand's own daemon minted at
 /// creation. Only `stand up` calls this while starting the daemon it just
-/// created; `Ok(false)` means the daemon has not minted the token yet. The
-/// protection check runs first, and the token is read from the same held
-/// root whose identity and marker were verified.
+/// created; `Ok(false)` means the daemon has not minted the token yet.
 pub fn bind_stand_owner_token(root: &Path) -> Result<bool> {
     if target_is_protected_from_stand_owner_auth(root) {
         return Err(Error::new(
@@ -1209,10 +1026,8 @@ pub fn bind_stand_owner_token(root: &Path) -> Result<bool> {
     let name = registry_name(&root);
     let mut registration = read_stand_registration(&registry, &name, &root)?;
     refuse_issuing_root(&root, &registration)?;
-    let pinned = pinned_stand_root(&root, &registration)?;
-    // A token still being written (or unreadable) is "not minted yet": retry,
-    // never bind anything but a complete token from the held root.
-    let Ok(Some(token)) = pinned.owner_token() else {
+    verify_stand_marker(&root, &registration)?;
+    let Ok(token) = eliot_client::data_dir::read_existing_owner_token(&root) else {
         return Ok(false);
     };
     let digest = owner_token_digest(&token);
@@ -1230,11 +1045,10 @@ pub fn bind_stand_owner_token(root: &Path) -> Result<bool> {
             true
         }
     };
-    drop(pinned);
     Ok(bound)
 }
 
-/// Require the held root to be the directory `stand up` created, its marker
+/// Require the root to be the directory `stand up` created, its marker
 /// to match, and its owner token to be the one its daemon minted at stand
 /// creation, so a copied or forged marker cannot qualify without the target's
 /// own secret. Returns that token.
@@ -1245,10 +1059,8 @@ pub fn verify_stand_owner_binding(root: &Path, registration: &StandRegistration)
             "stand registration carries no owner binding from stand up",
         )
     })?;
-    let pinned = pinned_stand_root(root, registration)?;
-    let token = pinned
-        .owner_token()?
-        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "stand has no owner token"))?;
+    verify_stand_marker(root, registration)?;
+    let token = eliot_client::data_dir::read_existing_owner_token(root)?;
     if owner_token_digest(&token) != bound {
         return Err(Error::new(
             ErrorCode::NotAllowed,
@@ -1334,6 +1146,7 @@ fn check_worktree_record(
 /// unseen. Interrupted-write temporaries (dot-prefixed) are not records.
 fn unusable_worktree_records(registry: &Path, registry_file: &str) -> Result<Vec<String>> {
     let dir = worktree_records_dir(registry, registry_file);
+    reject_links(&dir)?;
     let list_failed = |error: std::io::Error| {
         Error::new(
             ErrorCode::PlatformIo,
@@ -1403,6 +1216,7 @@ fn registry_remove_io(error: std::io::Error) -> Error {
 #[cfg(not(windows))]
 pub fn remove_stand_registration(registry: &Path, registry_file: &str) -> Result<()> {
     let dir = worktree_records_dir(registry, registry_file);
+    reject_links(&dir)?;
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries {
             let path = entry.map_err(registry_remove_io)?.path();
@@ -1428,9 +1242,23 @@ pub fn remove_stand_registration(registry: &Path, registry_file: &str) -> Result
 }
 
 pub fn check_nested_roots(root: &Path) -> Result<()> {
+    check_cleanup_tree(root, false)
+}
+
+fn check_cleanup_tree(root: &Path, chat: bool) -> Result<()> {
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
-        if dir != root
+        if chat
+            && ["HEAD", "objects", "refs"]
+                .iter()
+                .all(|name| dir.join(name).exists())
+        {
+            return Err(Error::new(
+                ErrorCode::ProtectedContent,
+                "repository root is protected",
+            ));
+        }
+        if (chat || dir != root)
             && (dir.join(STAND_MARKER).exists()
                 || (dir.join("owner.token").exists() && dir.join("daemon.lock").exists()))
         {
@@ -1442,40 +1270,26 @@ pub fn check_nested_roots(root: &Path) -> Result<()> {
                 ),
             ));
         }
-        let contents = match fs::read_dir(&dir) {
-            Ok(contents) => contents,
-            // A descendant can disappear while the recursive scan is in
-            // progress (for example, a task workspace being cleaned up).
-            // It cannot contain a nested stand once it is gone. Keep the
-            // stand root itself strict so a missing or replaced target still
-            // fails closed.
-            Err(error) if dir != root && error.kind() == std::io::ErrorKind::NotFound => {
-                continue;
-            }
-            Err(error) => {
+        let inspect = |error| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                format!("inspect stand files at {}: {error}", dir.display()),
+            )
+        };
+        for entry in fs::read_dir(&dir).map_err(inspect)? {
+            let entry = entry.map_err(inspect)?;
+            if chat
+                && crate::platform::script_file::protected_cleanup_name(
+                    &entry.file_name().to_string_lossy(),
+                )
+            {
                 return Err(Error::new(
-                    ErrorCode::PlatformIo,
-                    format!(
-                        "inspect stand files at {}: {error}",
-                        eliot_core::display_path(&dir.to_string_lossy())
-                    ),
+                    ErrorCode::ProtectedContent,
+                    "repository or configuration entry is protected",
                 ));
             }
-        };
-        for contents in contents {
-            let entry = contents.map_err(|error| {
-                Error::new(
-                    ErrorCode::PlatformIo,
-                    format!("inspect stand file: {error}"),
-                )
-            })?;
             let path = entry.path();
-            let metadata = fs::symlink_metadata(&path).map_err(|error| {
-                Error::new(
-                    ErrorCode::PlatformIo,
-                    format!("inspect stand file type: {error}"),
-                )
-            })?;
+            let metadata = fs::symlink_metadata(&path).map_err(inspect)?;
             if is_reparse_point(&metadata) || metadata.file_type().is_symlink() {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -1492,27 +1306,11 @@ pub fn check_nested_roots(root: &Path) -> Result<()> {
 
 pub fn remove_offline_stand_root(root: &Path, offline: DaemonLock) -> Result<()> {
     let registration = locate_stand_registration(root)?.record;
-    registration.require_chat_cleanup_settled()?;
-    remove_pinned_offline_stand_root(pinned_stand_root(root, &registration)?, offline, None)
-}
-
-#[cfg(windows)]
-fn remove_pinned_offline_stand_root(
-    pinned: PinnedStandRoot,
-    offline: DaemonLock,
-    scratch_git: Option<&str>,
-) -> Result<()> {
-    pinned.remove_tree(scratch_git, Some(offline))
-}
-
-#[cfg(not(windows))]
-fn remove_pinned_offline_stand_root(
-    pinned: PinnedStandRoot,
-    offline: DaemonLock,
-    _scratch_git: Option<&str>,
-) -> Result<()> {
-    // This path-based teardown is compiled only outside Windows.
-    let root = &pinned.root;
+    verify_stand_root_protection(root, &registration)?;
+    verify_stand_marker(root, &registration)?;
+    let directory = Directory::open(root)?;
+    // Keep the external removal receipt and the marker until all other
+    // contents are gone. A retry must not depend on a partly deleted Store.
     let io_fail = |error| {
         Error::new(
             ErrorCode::PlatformIo,
@@ -1522,6 +1320,11 @@ fn remove_pinned_offline_stand_root(
             ),
         )
     };
+    // Retire chat ownership before the Store it needs for nested-root checks.
+    let chats = root.join(STAND_CHAT_OWNERSHIP_DIR);
+    if chats.try_exists().map_err(io_fail)? {
+        remove_dir_all(&directory, &chats).map_err(io_fail)?;
+    }
     for entry in fs::read_dir(root).map_err(io_fail)? {
         let entry = entry.map_err(io_fail)?;
         if [STAND_MARKER, "daemon.lock", "operator.lock"]
@@ -1532,10 +1335,8 @@ fn remove_pinned_offline_stand_root(
         }
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path).map_err(io_fail)?;
-        if metadata.is_dir() && (is_reparse_point(&metadata) || metadata.file_type().is_symlink()) {
-            fs::remove_dir(path).map_err(io_fail)?;
-        } else if metadata.is_dir() {
-            remove_dir_all(&pinned.dir, &path).map_err(io_fail)?;
+        if metadata.is_dir() {
+            remove_dir_all(&directory, &path).map_err(io_fail)?;
         } else {
             fs::remove_file(path).map_err(io_fail)?;
         }
@@ -1548,7 +1349,7 @@ fn remove_pinned_offline_stand_root(
             Err(error) => return Err(io_fail(error)),
         }
     }
-    drop(pinned.dir);
+    drop(directory);
     fs::remove_dir(root).map_err(io_fail)
 }
 
@@ -1658,7 +1459,18 @@ fn load_external_workspaces(stand_root: &Path) -> Result<(Vec<StandWorkspaceReco
             }
         }
     }
+    // A dead daemon alone does not prove that its detached Runtimes exited.
+    // Never signal a PID from the offline Store; let its daemon reconcile it.
+    if !read_only_stand_exists(stand_root)?
+        && Store::open_read_only(&db_path)?.live_process_owners(1)?.1 != 0
+    {
+        return Err(Error::new(
+            ErrorCode::StandCustodyUnsettled,
+            "stand has running or unknown processes; restart its daemon to reconcile custody, then retry stand down",
+        ));
+    }
     let (owned, skipped) = load_stand_workspaces(stand_root, &db_path)?;
+    require_task_workspace_custody_closed(stand_root, &owned)?;
     let mut external = Vec::new();
     for record in owned {
         if is_external_repo(stand_root, &record.preparation.repo_common_dir)? {
@@ -1738,82 +1550,8 @@ fn check_stand_worktree_location(stand_root: &Path, worktree_path: &str) -> Resu
     Ok(())
 }
 
-async fn branch_exists(
-    probe: &GitProbe,
-    common: &Path,
-    branch: &str,
-    deadline: Instant,
-) -> Result<bool> {
-    let branch_ref = format!("refs/heads/{branch}");
-    match branch_rev_parse(
-        probe,
-        common,
-        &branch_ref,
-        ErrorCode::BranchAbsent,
-        deadline,
-    )
-    .await
-    {
-        Ok(_) => Ok(true),
-        Err(error) if error.code == ErrorCode::BranchAbsent => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-async fn worktree_registry_entries(
-    probe: &GitProbe,
-    common: &Path,
-    deadline: Instant,
-) -> Result<(BTreeSet<String>, Vec<(String, Option<String>)>)> {
-    let output = probe
-        .workspace_command(common, &["worktree", "list", "--porcelain", "-z"], deadline)
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "external worktree registry is unreadable",
-            )
-        })?;
-    if output.code != 0 {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "external worktree registry could not be listed",
-        ));
-    }
-    let text = std::str::from_utf8(&output.stdout).map_err(|_| {
-        Error::new(
-            ErrorCode::Unavailable,
-            "external worktree registry is not UTF-8",
-        )
-    })?;
-    let mut keys = BTreeSet::new();
-    let mut attachments = Vec::new();
-    for record in text.split("\0\0").filter(|record| !record.is_empty()) {
-        let mut fields = record.split('\0');
-        let Some(wt_path) = fields
-            .next()
-            .and_then(|field| field.strip_prefix("worktree "))
-        else {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "external worktree registry entry omitted its path",
-            ));
-        };
-        let key = external_worktree_key(wt_path);
-        let mut branch = None;
-        for field in fields {
-            if let Some(name) = field.strip_prefix("branch ") {
-                branch = Some(name.to_owned());
-            }
-        }
-        keys.insert(key.clone());
-        attachments.push((key, branch));
-    }
-    Ok((keys, attachments))
-}
-
 async fn worktree_present_or_registered(
-    probe: &GitProbe,
+    git: &WorkspaceGit,
     rec: &StandWorkspaceRecord,
     deadline: Instant,
 ) -> Result<bool> {
@@ -1831,116 +1569,12 @@ async fn worktree_present_or_registered(
         return Ok(true);
     }
     let common = canonical_root(&rec.preparation.repo_common_dir)?;
-    let (keys, _) = worktree_registry_entries(probe, &common, deadline).await?;
-    Ok(keys.contains(&external_worktree_key(&rec.preparation.worktree_path)))
-}
-
-#[cfg(windows)]
-struct StandScratchFile {
-    _parent: Directory,
-    file: File,
-}
-
-#[cfg(not(windows))]
-type StandScratchFile = PathBuf;
-
-fn checked_stand_scratch_file(
-    stand_root: &Path,
-    preparation: &WorkspacePreparation,
-    scratch: &[String],
-    candidate: &Path,
-    #[cfg(windows)] guard: &WorktreeWriteGuard,
-) -> Result<StandScratchFile> {
-    let managed = fs::canonicalize(stand_root.join("worktrees"))
-        .map_err(|_| Error::new(ErrorCode::NotAllowed, "stand worktree root unavailable"))?;
-    let workspace = canonical_root(&preparation.worktree_path)?;
-    let source = canonical_root(&preparation.repo_path)?;
-    if workspace == managed
-        || !workspace.starts_with(&managed)
-        || workspace == source
-        || !candidate.is_absolute()
-        || candidate
-            .components()
-            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "scratch file is outside its stand worktree",
-        ));
-    }
-    #[cfg(windows)]
-    let (pinned, file) = {
-        let parent = Directory::open(
-            candidate
-                .parent()
-                .ok_or_else(|| Error::new(ErrorCode::Invalid, "scratch file has no parent"))?,
-        )?;
-        let name = candidate
-            .file_name()
-            .ok_or_else(|| Error::new(ErrorCode::Invalid, "scratch file has no name"))?;
-        let file = parent
-            .open_guarded_cleanup_file(name)?
-            .ok_or_else(|| Error::new(ErrorCode::Unknown, "scratch file cannot be inspected"))?;
-        let path = eliot_plugin::file_final_path(&file)
-            .map_err(|_| Error::new(ErrorCode::Unknown, "scratch file cannot be resolved"))?;
-        (
-            StandScratchFile {
-                _parent: parent,
-                file,
-            },
-            path,
-        )
-    };
-    #[cfg(not(windows))]
-    let file = {
-        reject_links(candidate)?;
-        let metadata = fs::symlink_metadata(candidate)
-            .map_err(|_| Error::new(ErrorCode::Unknown, "scratch file cannot be inspected"))?;
-        if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "scratch candidate is not a regular file",
-            ));
-        }
-        fs::canonicalize(candidate)
-            .map_err(|_| Error::new(ErrorCode::Unknown, "scratch file cannot be resolved"))?
-    };
-    if !file.starts_with(&workspace) || file == workspace {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "scratch file escaped its worktree",
-        ));
-    }
-    for directory in scratch {
-        let path = workspace.join(directory);
-        reject_links(&path)?;
-        if let Ok(root) = fs::canonicalize(&path)
-            && root != workspace
-            && root.starts_with(&workspace)
-            && file != root
-            && file.starts_with(&root)
-        {
-            #[cfg(windows)]
-            {
-                let relative = file
-                    .strip_prefix(&workspace)
-                    .ok()
-                    .and_then(Path::to_str)
-                    .ok_or_else(|| {
-                        Error::new(ErrorCode::NotAllowed, "scratch file escaped its worktree")
-                    })?
-                    .replace('\\', "/");
-                guard.require_entry_identity(&relative, &pinned.file)?;
-                return Ok(pinned);
-            }
-            #[cfg(not(windows))]
-            return Ok(file);
-        }
-    }
-    Err(Error::new(
-        ErrorCode::NotAllowed,
-        "file is outside admitted scratch directories",
-    ))
+    let key = external_worktree_key(&rec.preparation.worktree_path);
+    Ok(git
+        .entries(&common, Some(deadline))
+        .await?
+        .iter()
+        .any(|entry| external_worktree_key(&entry.path.to_string_lossy()) == key))
 }
 
 #[expect(
@@ -1954,7 +1588,7 @@ async fn run_prepared_stand_command(command: Command, deadline: Instant) -> Resu
             format!("stand worktree removal command could not start: {error}"),
         )
     })?;
-    // The guarded caller determines the effect by repository readback.
+    // The caller determines the effect by repository readback.
     if child
         .workspace(deadline, None)
         .await
@@ -1975,12 +1609,6 @@ pub(crate) async fn plan_external_git(
     registry_file: &str,
     registration: &StandRegistration,
 ) -> Result<()> {
-    if registration.pending_write_guard.is_some() {
-        return Err(Error::new(
-            ErrorCode::PendingWriteGuard,
-            "prior stand worktree removal requires stand recovery",
-        ));
-    }
     if let Some(message) = unusable_worktree_records(registry, registry_file)?
         .into_iter()
         .next()
@@ -1988,12 +1616,10 @@ pub(crate) async fn plan_external_git(
         return Err(Error::new(ErrorCode::NotAllowed, message));
     }
     let (workspaces, _) = load_external_workspaces(stand_root)?;
-    require_task_workspace_custody_closed(stand_root, &workspaces)?;
     if workspaces.is_empty() {
         return Ok(());
     }
     let git = WorkspaceGit::new()?;
-    let probe = GitProbe::new()?;
     let deadline = Instant::now() + STAND_GIT_TIME;
     let mut planned_worktrees = BTreeSet::new();
 
@@ -2002,7 +1628,7 @@ pub(crate) async fn plan_external_git(
         if registration.settled_external_worktrees.contains(&wt_key) {
             continue;
         }
-        if !worktree_present_or_registered(&probe, rec, deadline).await? {
+        if !worktree_present_or_registered(&git, rec, deadline).await? {
             continue;
         }
         check_worktree_record(registry, registry_file, &rec.preparation)?;
@@ -2026,21 +1652,6 @@ pub(crate) async fn plan_external_git(
             continue;
         }
         let common = canonical_root(&rec.preparation.repo_common_dir)?;
-        if !branch_exists(&probe, &common, &rec.preparation.requested_branch, deadline).await? {
-            continue;
-        }
-        check_worktree_record(registry, registry_file, &rec.preparation)?;
-        let branch_ref = format!("refs/heads/{}", rec.preparation.requested_branch);
-        let (_, attachments) = worktree_registry_entries(&probe, &common, deadline).await?;
-        if attachments.iter().any(|(wt_key, attached_branch)| {
-            attached_branch.as_deref() == Some(branch_ref.as_str())
-                && !planned_worktrees.contains(wt_key)
-        }) {
-            return Err(Error::new(
-                ErrorCode::BranchCheckedOut,
-                "stand branch is checked out in another worktree",
-            ));
-        }
         let Some(tip) = read_local_branch_state(
             &rec.preparation.repo_path,
             &common,
@@ -2052,6 +1663,23 @@ pub(crate) async fn plan_external_git(
         else {
             continue;
         };
+        check_worktree_record(registry, registry_file, &rec.preparation)?;
+        let branch_ref = format!("refs/heads/{}", rec.preparation.requested_branch);
+        if git
+            .entries(&common, Some(deadline))
+            .await?
+            .iter()
+            .any(|entry| {
+                entry.branch.as_deref() == Some(branch_ref.as_str())
+                    && !planned_worktrees
+                        .contains(&external_worktree_key(&entry.path.to_string_lossy()))
+            })
+        {
+            return Err(Error::new(
+                ErrorCode::BranchCheckedOut,
+                "stand branch is checked out in another worktree",
+            ));
+        }
         git.require_automatic_removal_merge(&rec.preparation, &tip, deadline)
             .await?;
     }
@@ -2060,84 +1688,8 @@ pub(crate) async fn plan_external_git(
 
 /// Remove recorded chat workspaces only after external worktree cleanup permits
 /// stand removal. An explicit chats root belongs to the operator.
-pub fn cleanup_stand_chats(
-    stand_root: &Path,
-    registry: &Path,
-    reg_name: &str,
-    registration: &mut StandRegistration,
-) -> Result<()> {
-    if let Some(pending) = registration.pending_chat_cleanup.clone() {
-        restore_pending_chat_cleanup(&pending, || {
-            registration.pending_chat_cleanup = None;
-            write_stand_registration(registry, reg_name, registration)
-        })?;
-    }
-    cleanup_derived_stand_chats(
-        stand_root,
-        &mut |parent, name, stage, empty_root_identity| {
-            registration.pending_chat_cleanup = match stage {
-                Some(stage) => Some(StandChatCleanupJournal {
-                    path: parent.path.join(name),
-                    parent_identity: parent.identity()?,
-                    stage_identity: stage.identity()?,
-                    empty_root_identity: empty_root_identity.map(str::to_owned),
-                }),
-                None => None,
-            };
-            write_stand_registration(registry, reg_name, registration)
-        },
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn restore_pending_chat_cleanup(
-    pending: &StandChatCleanupJournal,
-    settle: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let (parent, name) = pending
-        .path
-        .parent()
-        .zip(pending.path.file_name())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "stand chat cleanup path is invalid",
-            )
-        })?;
-    let parent = Directory::open(parent)?;
-    if parent.identity()? != pending.parent_identity {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "stand chat cleanup parent changed",
-        ));
-    }
-    // The public name may have been replaced just before it was captured.
-    // Recovery restores whatever was moved, even when its identity means
-    // cleanup would have refused to delete it.
-    parent.restore_staged_cleanup(
-        name,
-        &pending.stage_identity,
-        pending.empty_root_identity.as_deref(),
-        settle,
-    )
-}
-
-#[cfg(not(target_os = "linux"))]
-fn restore_pending_chat_cleanup(
-    _pending: &StandChatCleanupJournal,
-    _settle: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    Err(Error::new(
-        ErrorCode::Unsupported,
-        "stand chat recovery requires Linux",
-    ))
-}
-
 #[cfg(any(windows, target_os = "linux"))]
-fn cleanup_derived_stand_chats(
-    stand_root: &Path,
-    journal: &mut ChatCleanupJournal<'_>,
-) -> Result<()> {
+pub fn cleanup_stand_chats(stand_root: &Path) -> Result<()> {
     let records = stand_root.join(STAND_CHAT_OWNERSHIP_DIR);
     match fs::symlink_metadata(&records) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2190,9 +1742,13 @@ fn cleanup_derived_stand_chats(
         };
         if let Some(parent) = open_chat_directory(parent)?
             && parent.identity()? == *parent_identity
+            && let Some(child) = open_chat_directory(&record.path)?
+            && child.stand_chat_identity()?.as_deref() == Some(record.identity.as_str())
         {
             refuse_nested_managed_path(&record.path, &managed)?;
-            remove_recorded_stand_chat(parent, name, &record.identity, journal)?;
+            check_cleanup_tree(&record.path, true)?;
+            drop(child);
+            remove_dir_all(&parent, &parent.path.join(name)).map_err(chat_cleanup_io)?;
         }
     }
     for root in roots {
@@ -2200,7 +1756,12 @@ fn cleanup_derived_stand_chats(
             && directory.stand_chat_identity()?.as_deref() == Some(root.identity.as_str())
         {
             discard_unrecorded_chat_stages(&directory)?;
-            remove_empty_chats_root(directory, &root.identity, journal)?;
+            drop(directory);
+            match fs::remove_dir(&root.path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                Err(error) => return Err(chat_cleanup_io(error)),
+            }
         }
     }
     Ok(())
@@ -2360,90 +1921,9 @@ fn open_chat_directory(path: &Path) -> Result<Option<Directory>> {
     Directory::open(path).map(Some)
 }
 
-type ChatCleanupJournal<'a> =
-    dyn FnMut(&Directory, &std::ffi::OsStr, Option<&Directory>, Option<&str>) -> Result<()> + 'a;
-
 #[cfg(not(any(windows, target_os = "linux")))]
-fn cleanup_derived_stand_chats(
-    _stand_root: &Path,
-    _journal: &mut ChatCleanupJournal<'_>,
-) -> Result<()> {
+pub fn cleanup_stand_chats(_stand_root: &Path) -> Result<()> {
     Ok(())
-}
-
-#[cfg(windows)]
-fn remove_recorded_stand_chat(
-    root: Directory,
-    name: &std::ffi::OsStr,
-    identity: &str,
-    _journal: &mut ChatCleanupJournal<'_>,
-) -> Result<()> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let path = root.path.join(name);
-    match CleanupTree::open_recorded_chat(std::sync::Arc::new(root), &path, deadline, identity) {
-        Ok(tree) => {
-            tree.remove(|| false)?;
-        }
-        Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::IdentityChanged) => {}
-        Err(error) => return Err(error),
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn remove_recorded_stand_chat(
-    root: Directory,
-    name: &std::ffi::OsStr,
-    identity: &str,
-    journal: &mut ChatCleanupJournal<'_>,
-) -> Result<()> {
-    root.cleanup_staged_directory(
-        name,
-        identity,
-        |parent, name, stage| journal(parent, name, stage, None),
-        |stage, path| {
-            remove_dir_all(stage, path)?;
-            Ok(true)
-        },
-    )
-}
-
-#[cfg(windows)]
-fn remove_empty_chats_root(
-    root: Directory,
-    _identity: &str,
-    _journal: &mut ChatCleanupJournal<'_>,
-) -> Result<()> {
-    match root.try_remove_empty() {
-        Ok(_) => Ok(()),
-        Err(error) if error.code == ErrorCode::IdentityChanged => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn remove_empty_chats_root(
-    root: Directory,
-    identity: &str,
-    journal: &mut ChatCleanupJournal<'_>,
-) -> Result<()> {
-    if root.entries().map_err(chat_cleanup_io)?.next().is_some() {
-        return Ok(());
-    }
-    let Some((parent, name)) = root.path.parent().zip(root.path.file_name()) else {
-        return Ok(());
-    };
-    let parent = Directory::open(parent)?;
-    parent.cleanup_staged_directory(
-        name,
-        identity,
-        |parent, name, stage| journal(parent, name, stage, Some(identity)),
-        |stage, path| match fs::remove_dir(stage.direct_child_path(path)?) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
-            Err(error) => Err(error),
-        },
-    )
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -2458,7 +1938,7 @@ pub async fn cleanup_stand_external_git(
     stand_root: &Path,
     registry: &Path,
     registry_file: &str,
-    registration: &mut StandRegistration,
+    registration: &StandRegistration,
 ) -> Result<StandExternalCleanupReport> {
     cleanup_stand_external_git_with_policy(stand_root, registry, registry_file, registration, false)
         .await
@@ -2468,19 +1948,11 @@ async fn cleanup_stand_external_git_with_policy(
     stand_root: &Path,
     registry: &Path,
     registry_file: &str,
-    registration: &mut StandRegistration,
+    registration: &StandRegistration,
     require_merged: bool,
 ) -> Result<StandExternalCleanupReport> {
-    let (task_workspaces, _) = load_external_workspaces(stand_root)?;
-    require_task_workspace_custody_closed(stand_root, &task_workspaces)?;
-    if let Some(pending) = registration.pending_write_guard.clone() {
-        WorktreeWriteGuard::recover(Path::new(&pending.worktree_path), &pending.journal)?;
-        registration.pending_write_guard = None;
-        write_stand_registration(registry, registry_file, registration)?;
-    }
     let unusable = unusable_worktree_records(registry, registry_file)?;
     let (workspaces, skipped_foreign_workspaces) = load_external_workspaces(stand_root)?;
-    require_task_workspace_custody_closed(stand_root, &workspaces)?;
     let mut report = StandExternalCleanupReport {
         skipped_foreign_workspaces,
         ..StandExternalCleanupReport::default()
@@ -2490,7 +1962,6 @@ async fn cleanup_stand_external_git_with_policy(
         return Ok(report);
     }
     let git = WorkspaceGit::new()?;
-    let probe = GitProbe::new()?;
     let deadline = Instant::now() + STAND_GIT_TIME;
     let mut blocked_branches = BTreeSet::new();
 
@@ -2504,12 +1975,8 @@ async fn cleanup_stand_external_git_with_policy(
         if registration.settled_external_worktrees.contains(&wt_key) {
             continue;
         }
-        match worktree_present_or_registered(&probe, rec, deadline).await {
-            Ok(false) => {
-                registration.settled_external_worktrees.push(wt_key);
-                write_stand_registration(registry, registry_file, registration)?;
-                continue;
-            }
+        match worktree_present_or_registered(&git, rec, deadline).await {
+            Ok(false) => continue,
             Err(error) => {
                 blocked_branches.insert(branch_key);
                 report.worktree(rec, "kept", Some(error.code.as_str()), None);
@@ -2528,83 +1995,11 @@ async fn cleanup_stand_external_git_with_policy(
             continue;
         }
 
-        let mut guard = match WorktreeWriteGuard::prepare(Path::new(&rec.preparation.worktree_path))
-        {
-            Ok(guard) => guard,
-            Err(error) => {
+        match Box::pin(remove_stand_worktree(&git, rec, deadline, require_merged)).await {
+            Ok(()) => report.worktree(rec, "removed", None, None),
+            Err((outcome, code)) => {
                 blocked_branches.insert(branch_key);
-                report.worktree(rec, "kept", Some(error.code.as_str()), None);
-                continue;
-            }
-        };
-        let journal =
-            guard.journal(crate::update_backup::LEGACY_WORKTREE_ACL_READER_BYTES as usize)?;
-        registration.pending_write_guard = Some(StandWriteGuardJournal {
-            worktree_path: rec.preparation.worktree_path.clone(),
-            journal,
-        });
-        write_stand_registration(registry, registry_file, registration)?;
-
-        if let Err(error) = guard.activate() {
-            blocked_branches.insert(branch_key);
-            if guard.restore().is_ok() {
-                registration.pending_write_guard = None;
-                write_stand_registration(registry, registry_file, registration)?;
-                report.worktree(
-                    rec,
-                    error_outcome(&error.code),
-                    Some(error.code.as_str()),
-                    None,
-                );
-            } else {
-                report.worktree(rec, "unknown", Some("workspace_write_guard_readback"), None);
-            }
-            continue;
-        }
-
-        let outcome = Box::pin(remove_guarded_stand_worktree(
-            stand_root,
-            &git,
-            rec,
-            &guard,
-            deadline,
-            require_merged,
-        ))
-        .await;
-        match outcome {
-            GuardedOutcome::Removed => {
-                if guard.restore().is_err() {
-                    blocked_branches.insert(branch_key);
-                    report.worktree(rec, "unknown", Some("workspace_write_guard_readback"), None);
-                    continue;
-                }
-                registration.pending_write_guard = None;
-                registration.settled_external_worktrees.push(wt_key);
-                write_stand_registration(registry, registry_file, registration)?;
-                report.worktree(rec, "removed", None, None);
-            }
-            GuardedOutcome::Kept(code) => {
-                blocked_branches.insert(branch_key);
-                if guard.restore().is_ok() {
-                    registration.pending_write_guard = None;
-                    write_stand_registration(registry, registry_file, registration)?;
-                    report.worktree(rec, "kept", Some(&code), None);
-                } else {
-                    report.worktree(rec, "unknown", Some("workspace_write_guard_readback"), None);
-                }
-            }
-            GuardedOutcome::Unknown {
-                code,
-                leave_guard_active,
-            } => {
-                if leave_guard_active {
-                    guard.leave_active();
-                } else if guard.restore().is_ok() {
-                    registration.pending_write_guard = None;
-                    write_stand_registration(registry, registry_file, registration)?;
-                }
-                blocked_branches.insert(branch_key);
-                report.worktree(rec, "unknown", Some(&code), None);
+                report.worktree(rec, outcome, Some(&code), None);
             }
         }
     }
@@ -2632,22 +2027,6 @@ async fn cleanup_stand_external_git_with_policy(
                 continue;
             }
         };
-        match branch_exists(&probe, &common, &rec.preparation.requested_branch, deadline).await {
-            Ok(false) => {
-                registration.settled_external_branches.push(branch_key);
-                write_stand_registration(registry, registry_file, registration)?;
-                continue;
-            }
-            Err(error) => {
-                report.branch(rec, "kept", Some(error.code.as_str()), None);
-                continue;
-            }
-            Ok(true) => {}
-        }
-        if let Err(error) = check_worktree_record(registry, registry_file, &rec.preparation) {
-            report.branch(rec, "kept", Some(error.code.as_str()), Some(*error.message));
-            continue;
-        }
         let tip = match read_local_branch_state(
             &rec.preparation.repo_path,
             &common,
@@ -2656,12 +2035,17 @@ async fn cleanup_stand_external_git_with_policy(
         )
         .await
         {
+            Ok(state) if state.branch.is_none() => continue,
             Ok(state) => state.branch,
             Err(error) => {
                 report.branch(rec, "kept", Some(error.code.as_str()), Some(*error.message));
                 continue;
             }
         };
+        if let Err(error) = check_worktree_record(registry, registry_file, &rec.preparation) {
+            report.branch(rec, "kept", Some(error.code.as_str()), Some(*error.message));
+            continue;
+        }
         let binding = CleanupGitBinding {
             repo: rec.preparation.repo_path.clone(),
             common: common.to_string_lossy().into_owned(),
@@ -2681,8 +2065,6 @@ async fn cleanup_stand_external_git_with_policy(
         .await
         {
             Ok(_) => {
-                registration.settled_external_branches.push(branch_key);
-                write_stand_registration(registry, registry_file, registration)?;
                 report.branch(rec, "removed", None, None);
             }
             Err(error) => {
@@ -2712,203 +2094,117 @@ async fn cleanup_stand_external_git_with_policy(
     Ok(report)
 }
 
-enum GuardedOutcome {
-    Removed,
-    Kept(String),
-    Unknown {
-        code: String,
-        leave_guard_active: bool,
-    },
-}
-
-async fn remove_guarded_stand_worktree(
-    stand_root: &Path,
+async fn remove_stand_worktree(
     git: &WorkspaceGit,
     rec: &StandWorkspaceRecord,
-    guard: &WorktreeWriteGuard,
     deadline: Instant,
     require_merged: bool,
-) -> GuardedOutcome {
-    #[cfg(not(windows))]
-    let _ = guard;
-    let definition = match task_workspace_definition(rec) {
-        Ok(definition) => definition,
-        Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
-    };
+) -> std::result::Result<(), (&'static str, String)> {
+    let kept = |error: Error| ("kept", error.code.as_str().to_owned());
+    let unknown = |error: Error| ("unknown", error.code.as_str().to_owned());
+    let preparation = &rec.preparation;
+    let definition = task_workspace_definition(rec).map_err(kept)?;
     let task_scratch = [".swarm".to_owned()];
     let scratch = if definition.is_some() {
         &task_scratch[..]
     } else if require_merged {
-        &[][..]
+        &[]
     } else {
         rec.scratch.as_slice()
     };
-    #[cfg(windows)]
-    let scratch_worktree = if scratch.is_empty() {
-        None
+    // WorkspaceGit already checks the exact checkout, index, ignored files
+    // and canonical containment of every candidate under the frozen scratch.
+    let (tip, files) = if Path::new(&preparation.worktree_path)
+        .try_exists()
+        .map_err(|_| ("kept", "unavailable".to_owned()))?
+    {
+        let (tip, files) = timeout_at(
+            deadline,
+            git.removal_candidates(preparation, scratch, None, deadline),
+        )
+        .await
+        .map_err(|_| ("kept", "unavailable".to_owned()))?
+        .map_err(kept)?;
+        (Some(tip), files)
     } else {
-        match Directory::open(Path::new(&rec.preparation.worktree_path)) {
-            Ok(directory) => Some(directory),
-            Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
+        // Stand down may have been interrupted after Git removed the checkout
+        // but before it unregistered the exact worktree.
+        (None, Vec::new())
+    };
+    if require_merged {
+        let tip = tip
+            .as_deref()
+            .ok_or_else(|| ("kept", "unavailable".to_owned()))?;
+        if definition.is_some() && tip != preparation.base_oid {
+            return Err(("kept", "task_workspace_branch_changed".to_owned()));
         }
-    };
-    let (tip, files) = match timeout_at(
-        deadline,
-        Box::pin(git.removal_candidates(&rec.preparation, scratch, None, deadline)),
-    )
-    .await
-    {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(error)) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
-        Err(_) => return GuardedOutcome::Kept("unavailable".to_owned()),
-    };
-    if require_merged && definition.is_some() && tip != rec.preparation.base_oid {
-        return GuardedOutcome::Kept("task_workspace_branch_changed".to_owned());
-    }
-    if require_merged
-        && let Err(error) = git
-            .require_automatic_removal_merge(&rec.preparation, &tip, deadline)
+        git.require_automatic_removal_merge(preparation, tip, deadline)
             .await
-    {
-        return GuardedOutcome::Kept(error.code.as_str().to_owned());
+            .map_err(kept)?;
     }
 
-    // A Task's one-way metadata file is the only unmerged leaf admitted by
-    // stand cleanup. Check every candidate before deleting any one of them so
-    // an unexpected sibling cannot leave a partially cleaned worktree.
-    let mut task_markdown = None;
     if let (Some(definition), Some(custody)) = (definition, &rec.task_custody) {
-        for candidate in &files {
-            if !is_task_metadata_path(&rec.preparation, candidate) {
-                return GuardedOutcome::Kept("task_workspace_scratch_retained".to_owned());
+        if !files.is_empty() {
+            if files.len() != 1 || !is_task_metadata_path(preparation, &files[0]) {
+                return Err(("kept", "task_workspace_scratch_retained".to_owned()));
             }
-            let verified = match checked_stand_scratch_file(
-                stand_root,
-                &rec.preparation,
-                scratch,
-                candidate,
-                #[cfg(windows)]
-                guard,
-            ) {
-                Ok(file) => file,
-                Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
-            };
-            match read_stand_scratch_file(&verified) {
-                Ok(actual)
-                    if crate::work_truth::matches_workspace_card(
-                        custody,
-                        custody.attempt.authorized_rev,
-                        definition,
-                        rec.task_history.as_ref(),
-                        &actual,
-                    )
-                    .unwrap_or(false) =>
-                {
-                    task_markdown = Some(actual);
-                }
-                Ok(_) => return GuardedOutcome::Kept("task_definition_changed".to_owned()),
-                Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
+            let parent = Directory::open(&Path::new(&preparation.worktree_path).join(".swarm"))
+                .map_err(kept)?;
+            let actual =
+                crate::platform::script_file::read(&mut parent.file("task.md").map_err(kept)?)
+                    .map_err(kept)?;
+            if !crate::work_truth::matches_workspace_card(
+                custody,
+                custody.attempt.authorized_rev,
+                definition,
+                rec.task_history.as_ref(),
+                &actual,
+            )
+            .unwrap_or(false)
+            {
+                return Err(("kept", "task_definition_changed".to_owned()));
             }
+            parent.remove_file("task.md", &actual).map_err(|_| {
+                (
+                    "unknown",
+                    "workspace_task_metadata_delete_unknown".to_owned(),
+                )
+            })?;
+        }
+    } else {
+        for file in &files {
+            fs::remove_file(file)
+                .map_err(|_| ("unknown", "workspace_scratch_delete_unknown".to_owned()))?;
         }
     }
 
-    let mut mutated = false;
-    for candidate in files {
-        let verified = match checked_stand_scratch_file(
-            stand_root,
-            &rec.preparation,
-            scratch,
-            &candidate,
-            #[cfg(windows)]
-            guard,
-        ) {
-            Ok(file) => file,
-            Err(error) => {
-                return guarded_scratch_failure(mutated, error.code.as_str());
-            }
-        };
-        if let Some(expected) = task_markdown.as_deref() {
-            let matches_expected = read_stand_scratch_file(&verified)
-                .is_ok_and(|actual| actual.as_slice() == expected);
-            if !is_task_metadata_path(&rec.preparation, &candidate) || !matches_expected {
-                return GuardedOutcome::Kept("task_definition_changed".to_owned());
-            }
-            let Some(parent_path) = candidate.parent() else {
-                return GuardedOutcome::Kept("task_metadata_parent_changed".to_owned());
-            };
-            let parent = match Directory::open(parent_path) {
-                Ok(parent) => parent,
-                Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
-            };
-            mutated = true;
-            if parent.remove_file("task.md", expected).is_err() {
-                return GuardedOutcome::Unknown {
-                    code: "workspace_task_metadata_delete_unknown".to_owned(),
-                    leave_guard_active: false,
-                };
-            }
-            continue;
-        }
-        mutated = true;
-        #[cfg(windows)]
-        let removed = {
-            let StandScratchFile { _parent, file } = verified;
-            remove_guarded_cleanup_file(file).is_ok()
-        };
-        #[cfg(not(windows))]
-        let removed = fs::remove_file(&verified).is_ok();
-        if !removed {
-            return GuardedOutcome::Unknown {
-                code: "workspace_scratch_delete_unknown".to_owned(),
-                leave_guard_active: false,
-            };
-        }
-    }
-
-    #[cfg(windows)]
-    drop(scratch_worktree);
-    // Git owns reciprocal worktree metadata. Use its guarded, non-force
-    // removal command after disposing of admitted scratch files by handle.
-    let command = match timeout_at(
+    let failure = if files.is_empty() { "kept" } else { "unknown" };
+    let command = timeout_at(
         deadline,
-        Box::pin(git.prepare_stand_worktree_remove(&rec.preparation, &tip, deadline)),
+        git.prepare_stand_worktree_remove(preparation, tip.as_deref(), deadline),
     )
     .await
-    {
-        Ok(Ok(command)) => command,
-        Ok(Err(error)) => {
-            return guarded_scratch_failure(mutated, error.code.as_str());
-        }
-        Err(_) => {
-            return guarded_scratch_failure(mutated, "unavailable");
-        }
-    };
-
-    if let Err(error) = Box::pin(run_prepared_stand_command(command, deadline)).await {
-        return GuardedOutcome::Unknown {
-            code: error.code.as_str().to_owned(),
-            leave_guard_active: true,
-        };
-    }
-
+    .map_err(|_| (failure, "unavailable".to_owned()))?
+    .map_err(|error| (failure, error.code.as_str().to_owned()))?;
+    run_prepared_stand_command(command, deadline)
+        .await
+        .map_err(unknown)?;
     match timeout_at(
         deadline,
-        Box::pin(git.inspect_removal(&rec.preparation, RemovalBranch::At(&tip))),
+        git.inspect_removal(
+            preparation,
+            tip.as_deref()
+                .map_or(RemovalBranch::Retained, RemovalBranch::At),
+        ),
     )
     .await
     {
-        Ok(WorkspaceRemovalOutcome::Removed { .. }) => GuardedOutcome::Removed,
+        Ok(WorkspaceRemovalOutcome::Removed { .. }) => Ok(()),
         Ok(
             WorkspaceRemovalOutcome::Unknown { code, .. }
             | WorkspaceRemovalOutcome::Failed { code, .. },
-        ) => GuardedOutcome::Unknown {
-            code,
-            leave_guard_active: false,
-        },
-        Err(_) => GuardedOutcome::Unknown {
-            code: "workspace_removal_unconfirmed".to_owned(),
-            leave_guard_active: false,
-        },
+        ) => Err(("unknown", code)),
+        Err(_) => Err(("unknown", "workspace_removal_unconfirmed".to_owned())),
     }
 }
 
@@ -2942,28 +2238,6 @@ fn is_task_metadata_path(preparation: &WorkspacePreparation, candidate: &Path) -
         .join("task.md");
     workspace_path_key(&expected.to_string_lossy())
         == workspace_path_key(&candidate.to_string_lossy())
-}
-
-fn read_stand_scratch_file(file: &StandScratchFile) -> Result<Vec<u8>> {
-    #[cfg(windows)]
-    {
-        let mut copy = file.file.try_clone().map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                "Task metadata file could not be read back",
-            )
-        })?;
-        crate::platform::script_file::read(&mut copy)
-    }
-    #[cfg(not(windows))]
-    {
-        fs::read(file).map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                "Task metadata file could not be read back",
-            )
-        })
-    }
 }
 
 fn task_workspace_custody_closed(workspace: &StandWorkspaceRecord) -> bool {
@@ -3238,14 +2512,14 @@ fn require_stand_cleanup_custody_closed(stand_root: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn require_empty_stand_scratch(stand_root: &Path) -> Result<Option<Directory>> {
+async fn require_empty_stand_scratch(stand_root: &Path) -> Result<()> {
     if eliot_client::data_dir::read_only_stand_exists(stand_root)? {
-        return Ok(None);
+        return Ok(());
     }
     let scratch = stand_root.join("repo");
     check_directory_chain(&scratch)?;
     reject_links(&scratch.join(".git"))?;
-    let git = Directory::open(&scratch.join(".git"))?;
+    Directory::open(&scratch.join(".git"))?;
     let probe = GitProbe::new()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     for (args, expected) in [
@@ -3272,7 +2546,7 @@ async fn require_empty_stand_scratch(stand_root: &Path) -> Result<Option<Directo
             ));
         }
     }
-    Ok(Some(git))
+    Ok(())
 }
 
 pub(crate) async fn plan_stand_artifact(
@@ -3353,7 +2627,7 @@ pub(crate) async fn apply_stand_artifact(
         ));
     }
     require_stand_cleanup_custody_closed(stand_root)?;
-    let scratch_git = require_empty_stand_scratch(stand_root).await?;
+    require_empty_stand_scratch(stand_root).await?;
     let bytes = stand_tree_bytes(stand_root)?;
     Box::pin(plan_external_git(
         stand_root,
@@ -3366,7 +2640,7 @@ pub(crate) async fn apply_stand_artifact(
         stand_root,
         &registry,
         &reg_name,
-        &mut registration,
+        &registration,
         true,
     ))
     .await?;
@@ -3374,23 +2648,15 @@ pub(crate) async fn apply_stand_artifact(
         let (code, detail) = report.first_blocker_reason();
         return Err(Error::new(code, detail));
     }
-    let pinned = pinned_stand_root(stand_root, &registration)?;
-    if pinned.identity() != expected_identity {
-        return Err(Error::new(
-            ErrorCode::IdentityChanged,
-            "stand directory identity changed",
-        ));
-    }
-    let scratch_identity = scratch_git.as_ref().map(Directory::identity).transpose()?;
-    registration.removing_pid = Some(pid);
-    write_stand_registration(&registry, &reg_name, &registration)?;
-    drop(scratch_git);
+    let stand_root = stand_root.to_owned();
     drop(owned_path);
     tokio::task::spawn_blocking(move || {
         let _transition = transition;
         let _removal = removal;
-        cleanup_stand_chats(&pinned.root, &registry, &reg_name, &mut registration)?;
-        remove_pinned_offline_stand_root(pinned, offline, scratch_identity.as_deref())?;
+        cleanup_stand_chats(&stand_root)?;
+        registration.removing_pid = Some(pid);
+        write_stand_registration(&registry, &reg_name, &registration)?;
+        remove_offline_stand_root(&stand_root, offline)?;
         remove_stand_registration(&registry, &reg_name)
     })
     .await

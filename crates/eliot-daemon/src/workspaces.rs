@@ -7,7 +7,6 @@ use crate::{
     common::now_ms,
     git_monitor::{canonical_root, reject_links},
     monitor::{Monitoring, WorkspaceProcessContext},
-    platform::worktree_guard::WorktreeWriteGuard,
     redaction::SecretSet,
     scripts::process::GitProcess,
     setup,
@@ -2443,7 +2442,7 @@ impl WorkspaceManager {
                         .as_ref()
                         .and_then(|value| value.get("removal_write_guard"))
                     {
-                        if WorktreeWriteGuard::recover(
+                        if crate::platform::worktree_guard::recover(
                             Path::new(&preparation.worktree_path),
                             journal,
                         )

@@ -355,25 +355,8 @@ impl Directory {
 
     #[cfg(windows)]
     pub(crate) fn open_cleanup_file(&self, name: &std::ffi::OsStr) -> Result<Option<File>> {
-        self.open_file_for_cleanup(name, |parent, name| {
-            native::open_cleanup(parent, name, false)
-        })
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn open_guarded_cleanup_file(&self, name: &std::ffi::OsStr) -> Result<Option<File>> {
-        // The worktree write guard retains read handles that share DELETE.
-        self.open_file_for_cleanup(name, native::open_cleanup_alias)
-    }
-
-    #[cfg(windows)]
-    fn open_file_for_cleanup(
-        &self,
-        name: &std::ffi::OsStr,
-        open: impl FnOnce(&File, &std::ffi::OsStr) -> std::io::Result<File>,
-    ) -> Result<Option<File>> {
         plain(name.to_str().ok_or_else(refused)?)?;
-        let file = match open(self.handle(), name) {
+        let file = match native::open_cleanup(self.handle(), name, false) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(cleanup_open_error(error)),
@@ -1325,16 +1308,6 @@ enum CleanupEntry {
 }
 
 #[cfg(windows)]
-struct StandTreeScan<'a> {
-    identity: String,
-    expected_marker: Option<eliot_plugin::FileIdentity>,
-    scratch_git: Option<&'a str>,
-    offline: Option<super::data_dir::DaemonLock>,
-    daemon_lock: Option<File>,
-    marker: Option<File>,
-}
-
-#[cfg(windows)]
 impl CleanupTree {
     pub(crate) fn into_cache_snapshot(mut self) -> Result<CacheTreeSnapshot> {
         self.cache_snapshot.take().ok_or_else(refused)
@@ -1368,28 +1341,8 @@ impl CleanupTree {
             path,
             deadline,
             cargo_links,
-            None,
             false,
             CleanupTreeAccess::Exclusive,
-            None,
-        )
-    }
-
-    pub(crate) fn open_recorded_chat(
-        parent: std::sync::Arc<Directory>,
-        path: &Path,
-        deadline: std::time::Instant,
-        identity: &str,
-    ) -> Result<Self> {
-        Self::open_tree(
-            parent,
-            path,
-            deadline,
-            false,
-            None,
-            false,
-            CleanupTreeAccess::Exclusive,
-            Some(identity),
         )
     }
 
@@ -1403,10 +1356,8 @@ impl CleanupTree {
             path,
             deadline,
             true,
-            None,
             true,
             CleanupTreeAccess::Exclusive,
-            None,
         )
     }
 
@@ -1422,39 +1373,8 @@ impl CleanupTree {
             path,
             deadline,
             false,
-            None,
             true,
             CleanupTreeAccess::TaskCache,
-            None,
-        )
-    }
-
-    pub(crate) fn open_stand(
-        directory: Directory,
-        expected_marker: Option<eliot_plugin::FileIdentity>,
-        scratch_git: Option<&str>,
-        offline: Option<super::data_dir::DaemonLock>,
-        deadline: std::time::Instant,
-    ) -> Result<Self> {
-        let identity = directory.identity()?;
-        let (parent, path) = directory.into_parent()?;
-        let mut stand = StandTreeScan {
-            identity,
-            expected_marker,
-            scratch_git,
-            offline,
-            daemon_lock: None,
-            marker: None,
-        };
-        Self::open_tree(
-            std::sync::Arc::new(parent),
-            &path,
-            deadline,
-            false,
-            Some(&mut stand),
-            false,
-            CleanupTreeAccess::Exclusive,
-            None,
         )
     }
 
@@ -1469,10 +1389,8 @@ impl CleanupTree {
             path,
             deadline,
             true,
-            None,
             true,
             CleanupTreeAccess::Measure,
-            None,
         )?;
         if tree.identity != expected_identity {
             return Err(Error::new(
@@ -1489,58 +1407,26 @@ impl CleanupTree {
         Ok(tree.bytes)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "One private scanner shared by plain, cache, stand and recorded-chat trees."
-    )]
     fn open_tree(
         parent: std::sync::Arc<Directory>,
         path: &Path,
         deadline: std::time::Instant,
         cargo_links: bool,
-        mut stand: Option<&mut StandTreeScan<'_>>,
         cache: bool,
         access: CleanupTreeAccess,
-        chat_identity: Option<&str>,
     ) -> Result<Self> {
-        if stand.is_none()
-            && let Some(name) = path.file_name().and_then(|name| name.to_str())
-        {
+        if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
             cleanup_name(name)?;
         }
         if path.parent() != Some(parent.path.as_path()) {
             return Err(refused());
         }
         let name = path.file_name().ok_or_else(refused)?;
-        let root = open_tree_entry(parent.handle(), name, true, access).map_err(|error| {
-            if stand.is_some() && error.kind() == std::io::ErrorKind::NotFound {
-                return stand_identity_changed();
-            }
-            if chat_identity.is_some()
-                && matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                )
-            {
-                return Error::new(ErrorCode::NotFound, "recorded chat directory is absent");
-            }
-            cleanup_open_error(error)
-        })?;
+        let root =
+            open_tree_entry(parent.handle(), name, true, access).map_err(cleanup_open_error)?;
         let identity = serde_json::to_string(&eliot_plugin::file_identity(&root).map_err(io)?)
             .map_err(|_| refused())?;
-        if chat_identity.is_some_and(|expected| expected != identity) {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "recorded chat directory changed",
-            ));
-        }
         check(&root, true)?;
-        if stand
-            .as_ref()
-            .is_some_and(|stand| stand.identity != identity)
-        {
-            return Err(stand_identity_changed());
-        }
         let cache_tag = if cache {
             let mut tag = if access == CleanupTreeAccess::Measure {
                 native::open_measure_file(&root, std::ffi::OsStr::new(CACHE_TAG_NAME))
@@ -1581,37 +1467,12 @@ impl CleanupTree {
         let mut links = cargo_links
             .then(|| hard_links::Scan::new(&root, path, access == CleanupTreeAccess::Measure))
             .transpose()?;
-        tree.visit(
-            &root,
-            Path::new(""),
-            0,
-            deadline,
-            links.as_mut(),
-            stand.as_deref_mut(),
-        )?;
+        tree.visit(&root, Path::new(""), 0, deadline, links.as_mut())?;
         if let Some(links) = links {
             links.finish()?;
         }
         if let Some(snapshot) = tree.cache_snapshot.as_mut() {
             snapshot.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        }
-        if let Some(stand) = stand {
-            if stand.scratch_git.is_some()
-                || stand.offline.is_some()
-                || (stand.expected_marker.is_some() && stand.marker.is_none())
-            {
-                return Err(stand_identity_changed());
-            }
-            // Keep startup fenced during disposition and leave the recovery
-            // marker until the rest of the contents have been removed.
-            tree.entries.extend(
-                stand
-                    .daemon_lock
-                    .take()
-                    .map(|file| CleanupEntry::Plain(file, 0)),
-            );
-            tree.entries
-                .extend(stand.marker.take().map(|file| CleanupEntry::Plain(file, 0)));
         }
         tree.entries.push(match cache_tag {
             Some((tag_bytes, tag)) => CleanupEntry::CacheRoot {
@@ -1631,7 +1492,6 @@ impl CleanupTree {
         depth: usize,
         deadline: std::time::Instant,
         mut links: Option<&mut hard_links::Scan<'_>>,
-        mut stand: Option<&mut StandTreeScan<'_>>,
     ) -> Result<()> {
         if depth >= 64 {
             return Err(Error::new(ErrorCode::Unavailable, "cleanup depth bound"));
@@ -1643,18 +1503,7 @@ impl CleanupTree {
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case(expected))
         };
-        if stand.is_some()
-            && depth != 0
-            && (has(STAND_MARKER) || (has("owner.token") && has("daemon.lock")))
-        {
-            return Err(Error::new(
-                ErrorCode::NestedDaemonLock,
-                "stand contains another daemon data directory",
-            ));
-        }
-        // A registry-bound stand owns its private configuration and scratch Git
-        // data. Ordinary artifacts cannot remove repository or configuration entries.
-        if stand.is_none() && ["HEAD", "objects", "refs"].into_iter().all(has) {
+        if ["HEAD", "objects", "refs"].into_iter().all(has) {
             return Err(Error::new(
                 ErrorCode::ProtectedContent,
                 "repository root is protected",
@@ -1673,15 +1522,12 @@ impl CleanupTree {
                 continue;
             }
             plain(text)?;
-            if stand.is_none() {
-                cleanup_name(text)?;
-            }
+            cleanup_name(text)?;
             if text.eq_ignore_ascii_case("daemon.lock") || text.eq_ignore_ascii_case(STAND_MARKER) {
                 self.contains_daemon_lock = true;
             }
             let child_relative =
-                (self.cache_snapshot.is_some() || links.is_some() || stand.is_some())
-                    .then(|| relative.join(&name));
+                (self.cache_snapshot.is_some() || links.is_some()).then(|| relative.join(&name));
             if let Some((links, relative)) = links.as_deref_mut().zip(child_relative.as_deref())
                 && links.visited(relative)
             {
@@ -1690,19 +1536,6 @@ impl CleanupTree {
                 }
                 continue;
             }
-            let daemon_lock = depth == 0 && text.eq_ignore_ascii_case("daemon.lock");
-            let lock_identity = if daemon_lock {
-                // Save the identity, then close the offline handle before
-                // reopening the file for exclusive DELETE access. The
-                // start/removal event spans this gap and final disposition.
-                stand
-                    .as_deref_mut()
-                    .and_then(|stand| stand.offline.take())
-                    .map(|lock| lock.file_identity())
-                    .transpose()?
-            } else {
-                None
-            };
             // Pin each screened Task cache name independently. A data-read
             // handle can conflict with DELETE on another Cargo link. The
             // delete-only open denies rename and needs no access to its data.
@@ -1721,36 +1554,6 @@ impl CleanupTree {
                     identity,
                 ));
             }
-            if let Some(stand) = stand.as_deref_mut() {
-                if child_relative.as_deref() == Some(Path::new("repo/.git"))
-                    && let Some(expected) = stand.scratch_git.take()
-                {
-                    let identity =
-                        serde_json::to_string(&eliot_plugin::file_identity(&child).map_err(io)?)
-                            .map_err(|_| refused())?;
-                    if !is_dir || identity != expected {
-                        return Err(stand_identity_changed());
-                    }
-                }
-                let marker = depth == 0 && text.eq_ignore_ascii_case(STAND_MARKER);
-                if daemon_lock || marker {
-                    let len = cleanup_file_size(&child)?;
-                    require_single_cleanup_link(&child)?;
-                    let (slot, expected) = if daemon_lock {
-                        (&mut stand.daemon_lock, lock_identity)
-                    } else {
-                        (&mut stand.marker, stand.expected_marker)
-                    };
-                    if let Some(expected) = expected
-                        && eliot_plugin::file_identity(&child).map_err(io)? != expected
-                    {
-                        return Err(stand_identity_changed());
-                    }
-                    *slot = Some(child);
-                    self.bytes = self.bytes.checked_add(len).ok_or_else(refused)?;
-                    continue;
-                }
-            }
             if is_dir {
                 check(&child, true)?;
                 self.visit(
@@ -1759,7 +1562,6 @@ impl CleanupTree {
                     depth + 1,
                     deadline,
                     links.as_deref_mut(),
-                    stand.as_deref_mut(),
                 )?;
                 self.entries.push(CleanupEntry::Plain(child, 0));
             } else {
@@ -1970,40 +1772,10 @@ fn open_tree_entry(
 }
 
 #[cfg(windows)]
-fn stand_identity_changed() -> Error {
-    Error::new(
-        ErrorCode::IdentityChanged,
-        "stand directory or ownership entry changed",
-    )
-}
-
-#[cfg(windows)]
 pub(crate) fn remove_cleanup_file(file: File) -> Result<()> {
     require_single_cleanup_link(&file)?;
     native::delete_cleanup_entry(&file)
         .map_err(|error| Error::new(ErrorCode::Unknown, format!("remove pinned file: {error}")))
-}
-
-#[cfg(windows)]
-pub(crate) fn remove_guarded_cleanup_file(file: File) -> Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    };
-    require_single_cleanup_link(&file)?;
-    // Unlink this name on close even while the write guard retains its reader.
-    native::delete_with_flags(
-        &file,
-        FILE_DISPOSITION_FLAG_DELETE
-            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
-            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-    )
-    .map_err(|error| {
-        Error::new(
-            ErrorCode::Unknown,
-            format!("remove guarded scratch file: {error}"),
-        )
-    })
 }
 
 #[cfg(windows)]
