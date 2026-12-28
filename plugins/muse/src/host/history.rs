@@ -1,9 +1,9 @@
 use super::*;
 use crate::events::{TurnFacts, turn_native_error};
 use crate::native::types::{
-    NativeItemCompletedNotification, NativeSessionReasoningEffortChangedNotification,
-    NativeTurnCompletedNotification, NativeTurnStartedNotification, NativeTurnTerminal,
-    NativeUnframedViewEvent,
+    NativeItemCompletedNotification, NativeLastTurn,
+    NativeSessionReasoningEffortChangedNotification, NativeTurnCompletedNotification,
+    NativeTurnStartedNotification, NativeTurnTerminal, NativeUnframedViewEvent,
 };
 use eliot_plugin::resume::ResumePreflight;
 
@@ -241,6 +241,7 @@ pub(super) async fn verify_resume_preflight(
     session_id: &str,
     retained_turn: Option<&str>,
     retained_unknown: bool,
+    is_task: bool,
 ) -> Result<()> {
     let readback = read_owned_session(client, session_id).await?;
     if let Some(reason) = readback.history.unavailable_reason() {
@@ -250,13 +251,33 @@ pub(super) async fn verify_resume_preflight(
         ));
     }
     let session = readback.session;
-    // The newest turn lives at the view head, so one backward page proves
-    // it; the retained no-turn case needs no scan because the session turn
-    // counter proves absence exactly.
-    let newest_turn = match retained_turn {
-        Some(retained_turn) => read_resume_turn_status(client, session_id, retained_turn).await?,
-        None => None,
+    // A Task records no retained turn: fail its gate before any paging.
+    // `is_task` is explicit, never inferred from None: a turn-less chat
+    // must never take this arm.
+    if is_task
+        && (!matches!(session.status.as_str(), "idle" | "notLoaded")
+            || session.active_turn_id.is_some())
+    {
+        return Err(Error::new(
+            ErrorCode::NativeReadback,
+            "Muse Task retained session is not proven idle with readable history",
+        ));
+    }
+    // The turn counter proves the no-turn case exactly: no scan. With no
+    // retained turn there is nothing to page for, so the shared decision
+    // refuses unless the counter proves no native turn ran.
+    let newest_turn = if session.turn_count == Some(0) || (retained_turn.is_none() && !is_task) {
+        None
+    } else {
+        let last_turn = readback.last_turn.as_ref();
+        read_newest_resume_turn(client, session_id, retained_turn, last_turn).await?
     };
+    // NOTE: no Store-recorded Task turn exists here to compare against
+    // (TaskAttemptStartParams carries no turn id; widening that contract
+    // is a separate scope). A proven terminal newest turn stays the check.
+    if is_task && newest_turn.as_ref().is_some_and(|(_, terminal)| *terminal) {
+        return Ok(());
+    }
     ResumePreflight {
         vendor: "Muse",
         subject: "session",
@@ -275,77 +296,55 @@ pub(super) async fn verify_resume_preflight(
     Ok(())
 }
 
-/// Latest applicable resume turn. A terminal native turn created only to
-/// consume a visible background-terminal inbox item is not a Swarm work turn;
-/// skip exactly that proved cancelled tail, matching Codex's standalone
-/// compaction treatment. Any additional or ambiguous turn stays the readback.
-async fn read_resume_turn_status(
+/// Newest scoped turn for a resume preflight, paging back to its boundary.
+/// Terminal proof comes only from an exact, complete `turn/completed` event;
+/// the native finished-turn summary covers a known terminal whose completion
+/// the view omits. The first boundary found is the newest one: never skip a
+/// start to an older terminal, and stop on a repeated cursor. Skip exactly
+/// the proved cancelled tail of a background-terminal drain; any additional
+/// or ambiguous turn stays the readback.
+async fn read_newest_resume_turn(
     client: &NativeClient,
     session_id: &str,
-    retained_turn: &str,
+    retained_turn: Option<&str>,
+    last_turn: Option<&NativeLastTurn>,
 ) -> Result<Option<(String, bool)>> {
-    let response = read_backward_page(client, session_id, None).await?;
-    let newest = latest_native_turn_in_events(&response.events, session_id)?;
-    if let Some((newest_id, true)) = newest.as_ref()
-        && newest_id != retained_turn
-        && prove_cancelled_background_wake_tail(
-            &response.events,
-            session_id,
-            retained_turn,
-            newest_id,
-        )
-    {
-        return Ok(Some((retained_turn.to_owned(), true)));
-    }
-    Ok(newest)
-}
-
-pub(super) async fn verify_task_resume_preflight(
-    client: &NativeClient,
-    session_id: &str,
-) -> Result<()> {
-    let retained = read_owned_session(client, session_id).await?;
-    let session = retained.session;
-    if retained.history.unavailable_reason().is_some()
-        || !matches!(session.status.as_str(), "idle" | "notLoaded")
-        || session.active_turn_id.is_some()
-    {
-        return Err(Error::new(
-            ErrorCode::NativeReadback,
-            "Muse Task retained session is not proven idle with readable history",
-        ));
-    }
-    if session.turn_count == Some(0) {
-        return Ok(());
-    }
-    // Muse can omit a cancelled completion and a long turn can fill several
-    // pages. Find the newest boundary, never skip a start to an older terminal.
     let deadline = Instant::now() + RPC_TIMEOUT;
     let mut cursor = None;
     let mut seen = HashSet::new();
     loop {
+        let newest_page = cursor.is_none();
         let page = read_view_page(client, session_id, "backward", cursor, Some(deadline)).await?;
         if let Some((turn_id, terminal)) = latest_native_turn_in_events(&page.events, session_id)? {
-            if terminal
-                || retained.last_turn.as_ref().is_some_and(|last| {
-                    last.turn_id == turn_id && last.terminal != NativeTurnTerminal::Other
-                })
-            {
-                return Ok(());
+            if terminal {
+                if let Some(retained) = retained_turn
+                    && turn_id != retained
+                    && newest_page
+                    && prove_cancelled_background_wake_tail(
+                        &page.events,
+                        session_id,
+                        retained,
+                        &turn_id,
+                    )
+                {
+                    return Ok(Some((retained.to_owned(), true)));
+                }
+                return Ok(Some((turn_id, true)));
             }
-            break;
+            if last_turn.as_ref().is_some_and(|last| {
+                last.turn_id == turn_id && last.terminal != NativeTurnTerminal::Other
+            }) {
+                return Ok(Some((turn_id, true)));
+            }
+            return Ok(Some((turn_id, false)));
         }
         cursor = page
             .next_cursor
             .filter(|next| !next.is_empty() && seen.insert(next.clone()));
         if cursor.is_none() {
-            break;
+            return Ok(None);
         }
     }
-    Err(Error::new(
-        ErrorCode::NativeReadback,
-        "Muse Task retained session has no proven terminal turn",
-    ))
 }
 
 /// Newest scoped turn, with terminal proof only from an exact, complete

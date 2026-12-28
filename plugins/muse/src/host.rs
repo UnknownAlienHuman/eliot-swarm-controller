@@ -40,7 +40,7 @@ use command::check_model_mode;
 pub(crate) use history::{prove_owned_terminal_turn, read_view_gap};
 use history::{
     read_effective_reasoning_effort, read_owned_session, read_owned_session_value, read_owned_turn,
-    read_start_by_command, verify_resume_preflight, verify_task_resume_preflight,
+    read_start_by_command, verify_resume_preflight,
 };
 use launch::native_initialize_params;
 pub(crate) use protocol::{MAX_VIEW_PAGES, VIEW_PAGE_SIZE, muse_scope, new_command_id};

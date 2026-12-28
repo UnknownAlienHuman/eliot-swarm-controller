@@ -457,17 +457,14 @@ impl MusePlugin {
                 );
             }
             session.session_id = Some(subject.native_ref.clone());
-            let preflight = if task.is_some() {
-                verify_task_resume_preflight(&session.native_client, &subject.native_ref).await
-            } else {
-                verify_resume_preflight(
-                    &session.native_client,
-                    &subject.native_ref,
-                    subject.retained_turn.as_deref(),
-                    subject.retained_turn_unknown,
-                )
-                .await
-            };
+            let preflight = verify_resume_preflight(
+                &session.native_client,
+                &subject.native_ref,
+                subject.retained_turn.as_deref(),
+                subject.retained_turn_unknown,
+                task.is_some(),
+            )
+            .await;
             if let Err(error) = preflight {
                 let message = format!(
                     "Muse resume preflight failed before session/resume dispatch: {}",
