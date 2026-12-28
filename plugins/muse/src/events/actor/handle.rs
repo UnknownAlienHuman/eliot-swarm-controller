@@ -184,9 +184,9 @@ impl EventHandle {
         .unwrap_or(false)
     }
 
-    pub(crate) async fn retain_task_event(
+    pub(crate) async fn retain_task_notice(
         &self,
-        kind: &str,
+        scope: Option<&CommandScope>,
         native_id: String,
         data: Value,
     ) -> Result<()> {
@@ -196,7 +196,9 @@ impl EventHandle {
                 "Muse events do not belong to a Task Attempt",
             )
         })?;
-        source.retain(kind, native_id, data).await
+        source
+            .retain_scoped(scope, "turn.notice", native_id, data)
+            .await
     }
 
     pub async fn wait_for_containment(&self) {

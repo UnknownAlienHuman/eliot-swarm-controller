@@ -13,7 +13,7 @@ use eliot_core::{
     AttemptRole, AttemptStatus, CommandScope, Error, ErrorCode, ProcessIdentity, Result,
     RuntimeDeadlines, SecretPolicy, TaskAttemptInitialSendParams, TaskAttemptStartParams,
     TaskNativeSession,
-    api::{TaskDefinition, TaskKind, TaskTurnAction, TaskTurnControlReceipt},
+    api::{TaskDefinition, TaskKind, TaskTurnAction, TaskTurnControlReceipt, TaskTurnControlState},
 };
 use eliot_plugin::sync::LockExt;
 use eliot_store::{TaskDetectorSteer, TaskDispatchState, TaskIntentKind, TaskTurnAdmission};
@@ -245,7 +245,7 @@ impl PluginHost {
         &self,
         admission: &TaskTurnAdmission,
         action: TaskTurnAction,
-    ) -> Result<()> {
+    ) -> Result<TaskTurnControlState> {
         let scope = &admission.receipt.scope;
         let endpoint = self
             .state
@@ -266,8 +266,12 @@ impl PluginHost {
             ErrorCode::Internal,
             "Task turn control could not be encoded",
         )?;
-        endpoint.effect(scope, "task.turn_control", params).await?;
-        Ok(())
+        // For diagnostics only. The journaled notice settles the delivery in Store.
+        let reply = endpoint.effect(scope, "task.turn_control", params).await?;
+        serde_json::from_value(reply["state"].clone()).or_json_error(
+            ErrorCode::NativeReadback,
+            "Task turn control returned no valid state",
+        )
     }
 
     pub(crate) async fn read_task_turn_journal(

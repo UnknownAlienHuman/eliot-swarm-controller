@@ -137,13 +137,23 @@ impl TaskSource {
     }
 
     pub(super) async fn retain(&self, kind: &str, native_id: String, data: Value) -> Result<()> {
-        self.retain_events(vec![NativeEvent {
+        self.retain_scoped(None, kind, native_id, data).await
+    }
+
+    pub(super) async fn retain_scoped(
+        &self,
+        scope: Option<&CommandScope>,
+        kind: &str,
+        native_id: String,
+        data: Value,
+    ) -> Result<()> {
+        let event = NativeEvent {
             kind: kind.to_owned(),
             native_id,
             data,
             ts: None,
-        }])
-        .await
+        };
+        self.retain_events_scoped(vec![event], scope).await
     }
 
     pub(super) async fn retain_turn_correction(
@@ -182,10 +192,6 @@ impl TaskSource {
         };
         self.retain_events_scoped(vec![start, receipt], Some(scope))
             .await
-    }
-
-    async fn retain_events(&self, events: Vec<NativeEvent>) -> Result<()> {
-        self.retain_events_scoped(events, None).await
     }
 
     async fn retain_events_scoped(

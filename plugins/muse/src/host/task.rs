@@ -17,25 +17,14 @@ impl TaskSession {
 
     // A late live start and a view repair advance the same input binding.
     // Keep the original Runtime scope intact across definition edits.
-    fn input_revision(&self, session: &AgentSession) -> i64 {
+    fn input_scope(&self, session: &AgentSession) -> CommandScope {
         session
             .events
             .status()
             .input
             .filter(|input| input.turn_id.is_some())
             .and_then(|input| input.input_scope)
-            .map_or(self.scope.rev, |scope| scope.rev)
-    }
-
-    fn require_attempt(&self, scope: &CommandScope, session: &AgentSession) -> Result<()> {
-        self.require_attempt_identity(scope)?;
-        if scope.rev != self.input_revision(session) {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "Muse Task command differs from its authorized Attempt revision",
-            ));
-        }
-        Ok(())
+            .unwrap_or_else(|| self.scope.clone())
     }
 
     pub(super) fn require_attempt_identity(&self, scope: &CommandScope) -> Result<()> {
@@ -108,7 +97,7 @@ impl MusePlugin {
         let Some(session) = self.session.as_ref() else {
             return Ok(json!({"ready": false}));
         };
-        if scope.rev <= task.input_revision(session) {
+        if scope.rev <= task.input_scope(session).rev {
             return Err(Error::new(
                 ErrorCode::StaleRevision,
                 "Muse Task input readiness requires a newer Attempt revision",
@@ -192,7 +181,7 @@ impl MusePlugin {
                     Error::new(ErrorCode::Unknown, "Muse input outcome remains unresolved")
                 });
         }
-        let revision = task.input_revision(session);
+        let revision = task.input_scope(session).rev;
         if request.scope.rev < revision
             || (request.scope.rev > revision && request.corrections.is_none())
         {
@@ -315,10 +304,43 @@ impl MusePlugin {
                 "Muse Task session is not retained",
             )
         })?;
-        task.require_attempt(&command.scope, session)?;
+        task.require_attempt_identity(&command.scope)?;
+        // After an edit the receipt belongs to the input, not the Runtime start.
+        let input = task.input_scope(session);
+        if command.scope.rev != input.rev {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Muse Task command differs from its authorized Attempt revision",
+            ));
+        }
         let events = session.events.clone();
-        let state = if !matches!(command.action, TaskTurnAction::Interrupt) {
-            TaskTurnControlState::Unsupported
+        let control = |verb, args| AgentCommandParams {
+            agent_id: session.agent_id.clone(),
+            generation: session.generation,
+            command_id: command.scope.op_id.clone(),
+            verb,
+            owner_control: false,
+            args,
+            turn_id: Some(command.turn_id.clone()),
+            request_id: None,
+            context: Vec::new(),
+            model_override: None,
+            effort_override: None,
+            config_revision: None,
+        };
+        let state = if let TaskTurnAction::Steer { text } = command.action {
+            let result = self
+                .steer_command(control(AgentCommandVerb::Steer, json!({"text": text})))
+                .await?;
+            // Only proven non-delivery may release mail for the next input.
+            match result["absorbed"].as_bool() {
+                Some(true) => TaskTurnControlState::Applied,
+                Some(false) if result["native_steer"]["dispatched"] == false => {
+                    TaskTurnControlState::Unsupported
+                }
+                Some(false) => TaskTurnControlState::Refused,
+                None => TaskTurnControlState::Unknown,
+            }
         } else if session.phase != SessionPhase::Ready {
             return Err(Error::new(
                 ErrorCode::NativeReadback,
@@ -352,20 +374,7 @@ impl MusePlugin {
                 ));
             }
             let result = self
-                .interrupt_command(AgentCommandParams {
-                    agent_id: session.agent_id.clone(),
-                    generation: session.generation,
-                    command_id: command.scope.op_id.clone(),
-                    verb: AgentCommandVerb::Interrupt,
-                    owner_control: false,
-                    args: Value::Null,
-                    turn_id: Some(command.turn_id.clone()),
-                    request_id: None,
-                    context: Vec::new(),
-                    model_override: None,
-                    effort_override: None,
-                    config_revision: None,
-                })
+                .interrupt_command(control(AgentCommandVerb::Interrupt, Value::Null))
                 .await?;
             match result["state"].as_str() {
                 // Task Store joins this admission receipt with the exact terminal.
@@ -382,7 +391,7 @@ impl MusePlugin {
         };
         if state != TaskTurnControlState::Unknown {
             events
-                .retain_task_event("turn.notice", receipt.native_id(), receipt.source_data()?)
+                .retain_task_notice(Some(&input), receipt.native_id(), receipt.source_data()?)
                 .await?;
         }
         serde_json::to_value(receipt).map_err(|_| {

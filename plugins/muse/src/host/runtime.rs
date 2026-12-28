@@ -403,8 +403,8 @@ impl MusePlugin {
             // requires a task_shutdown_interrupt notice naming this Stop
             // scope alongside the journaled native interrupt.
             events
-                .retain_task_event(
-                    "turn.notice",
+                .retain_task_notice(
+                    None,
                     scope.op_id.clone(),
                     json!({"code": "task_shutdown_interrupt", "turn_id": turn.clone(), "stop": scope}),
                 )
