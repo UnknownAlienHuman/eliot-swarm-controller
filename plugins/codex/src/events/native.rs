@@ -134,7 +134,7 @@ pub(super) fn native_notice_data(
     let mut data = json!({});
     shared_attach_native_error(&mut data, Some(&error.message), policy);
     let native_error = &data["native_error"];
-    serde_json::to_value(NativeNotice {
+    eliot_plugin::session::encode_notice(NativeNotice {
         turn_id: turn_id.to_owned(),
         kind,
         provider_kind: error
@@ -145,12 +145,6 @@ pub(super) fn native_notice_data(
             .filter(|message| !message.trim().is_empty())
             .map(str::to_owned),
         truncated: native_error["truncated"].as_bool().unwrap_or(false),
-    })
-    .map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "Codex native notice could not be encoded",
-        )
     })
 }
 

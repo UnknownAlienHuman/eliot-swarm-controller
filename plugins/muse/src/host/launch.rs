@@ -109,14 +109,8 @@ impl MusePlugin {
                 "Muse Task start differs from its Runtime binding",
             ));
         }
-        let digest = journal::digest(raw)?;
-        if let Some(original) = self.original_start {
-            if digest != original {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "Muse Task start ID was reused with different input",
-                ));
-            }
+        let digest = journal::start_digest(raw, self.original_start, "Muse Task start")?;
+        if self.original_start.is_some() {
             return self.start_response.clone().ok_or_else(|| {
                 Error::new(
                     ErrorCode::Unknown,
@@ -146,26 +140,14 @@ impl MusePlugin {
             ));
         }
         let task_scope = &params.scope;
-        let mut start =
-            AgentStartParams::new(&task_scope.task, task_scope.r#gen, &task_scope.op_id);
-        start.profile = Some(params.profile.clone());
-        start.workspace = Some(params.workspace.clone());
-        start.target_environment = Some(params.target_environment.clone());
-        start.deadlines = Some(params.deadlines);
+        let start = eliot_plugin::session::task_launch_params(&params, &task_scope.task);
         self.task = Some(task::TaskSession::new(task_scope.clone()));
         self.original_start = Some(digest);
         let peer = peer.clone().following(source.daemon.clone());
         let result = self
             .start_session(start, &peer, None, Some(TaskStartup { params, source }))
             .await?;
-        if result["state"] != "ready" {
-            let reason = result["reason"]
-                .as_str()
-                .unwrap_or("Muse Task start did not prove a ready native session");
-            return Err(Error::new(ErrorCode::NativeReadback, reason));
-        }
-        let native =
-            json!({"native_scope": result["native_scope"], "native_ref": result["native_ref"]});
+        let native = eliot_plugin::session::task_start_receipt(&result, "Muse")?;
         self.start_response = Some(native.clone());
         Ok(native)
     }
@@ -173,17 +155,12 @@ impl MusePlugin {
     pub(super) fn validate_start(&self, raw: &Value) -> Result<Value> {
         let params: AgentStartParams = decode(raw, "Muse agent.start params are invalid")?;
         params.validate()?;
-        validate_identity(
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-            "Muse",
-        )?;
+        eliot_plugin::session::validate_start_identity(&params, "Muse")?;
         let initialized = self
             .initialized
             .as_ref()
             .ok_or_else(|| not_initialized("Muse"))?;
-        start::prepare_profile(&params, initialized, false)?;
+        start::prepare_profile(&params, initialized, None)?;
         Ok(serde_json::json!({"validated": true}))
     }
 
@@ -237,28 +214,15 @@ impl MusePlugin {
     pub(super) async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
         let params: AgentStartParams = decode(raw, "Muse agent.start params are invalid")?;
         if let Some(binding) = &self.binding {
-            let offered = Binding {
-                scope: ExecutionScope::AgentGeneration {
-                    agent_id: params.agent_id.clone(),
-                    generation: params.generation,
-                },
-                start_op_id: params.command_id.clone(),
-                start_rev: None,
-            };
+            let offered = Binding::from(&params);
             if binding != &offered {
                 return Err(Error::new(
                     ErrorCode::ScopeMismatch,
                     "Muse start differs from its Runtime binding",
                 ));
             }
-            let digest = journal::digest(raw)?;
-            if let Some(original) = self.original_start {
-                if original != digest {
-                    return Err(Error::new(
-                        ErrorCode::IdConflict,
-                        "Muse Runtime start ID was reused with different input",
-                    ));
-                }
+            let digest = journal::start_digest(raw, self.original_start, "Muse Runtime start")?;
+            if self.original_start.is_some() {
                 return self.start_response.clone().ok_or_else(|| {
                     Error::new(
                         ErrorCode::Unknown,
@@ -295,12 +259,7 @@ impl MusePlugin {
         // validates the exact Task scope before adapting it to these params.
         if task.is_none() {
             params.validate()?;
-            validate_identity(
-                &params.agent_id,
-                params.generation,
-                &params.command_id,
-                "Muse",
-            )?;
+            eliot_plugin::session::validate_start_identity(&params, "Muse")?;
         }
         let initialized = self
             .initialized
@@ -309,7 +268,7 @@ impl MusePlugin {
         // Profile validation runs before any spawn: zero native I/O exists,
         // so a refusal here is proven-no-effect (failed, never unknown).
         let start::PreparedStart {
-            mut resume_subject,
+            resume_subject,
             requested_model,
             requested_effort,
             requested_approval,
@@ -318,7 +277,11 @@ impl MusePlugin {
             mut launch,
             mut secrets,
             model_hold_settings_path,
-        } = match start::prepare_profile(&params, initialized, task.is_some()) {
+        } = match start::prepare_profile(
+            &params,
+            initialized,
+            task.as_ref().map(|startup| &startup.params),
+        ) {
             Ok(prepared) => prepared,
             Err(error) => {
                 return self.fail_start_preparation(&params, "prepare", error, None);
@@ -346,14 +309,6 @@ impl MusePlugin {
                 .environment
                 .extend(attempt_environment.map(|(key, value)| (key.into(), value.into())));
             secrets.push(task.params.task_credential.clone());
-            resume_subject = task.params.native_session.as_ref().map(|session| {
-                eliot_plugin::session::ResumeSubject {
-                    native_scope: session.native_scope.clone(),
-                    native_ref: session.native_ref.clone(),
-                    retained_turn: None,
-                    retained_turn_unknown: false,
-                }
-            });
             None
         } else {
             match start::skill_pointer(&params) {

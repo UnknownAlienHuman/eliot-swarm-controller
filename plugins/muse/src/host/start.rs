@@ -21,9 +21,9 @@ use eliot_core::{Error, Result};
 use eliot_plugin::{
     AgentStartParams, CommitSink, PeerClient,
     session::{
-        ResumeSubject, TargetEnvironment, agent_resume_subject, ensure_no_start_input,
-        frozen_start_profile, frozen_start_program, frozen_start_workspace, optional_profile_text,
-        target_environment, validate_source_plan,
+        ResumeSubject, TargetEnvironment, ensure_no_start_input, frozen_start_profile,
+        frozen_start_program, frozen_start_workspace, optional_profile_text, stream_start_subject,
+        target_environment, task_resume_subject,
     },
     skill,
 };
@@ -46,24 +46,16 @@ pub(super) struct PreparedStart {
 pub(super) fn prepare_profile(
     params: &AgentStartParams,
     initialized: &Initialized,
-    uses_task_source: bool,
+    task: Option<&eliot_core::TaskAttemptStartParams>,
 ) -> Result<PreparedStart> {
-    ensure_no_start_input(params, "Muse")?;
-    let resume_subject = agent_resume_subject(params, "Muse").map_err(|mut error| {
-        if error.code == ErrorCode::Unknown {
-            error.code = ErrorCode::NativeReadback;
-        }
-        error
-    })?;
-    if !uses_task_source {
-        validate_source_plan(
-            "Muse",
-            &["session", "turn", "message", "tool", "request"],
-            params.source_plan.as_ref(),
-        )?;
-    }
+    let resume_subject = if let Some(task) = task {
+        ensure_no_start_input(params, "Muse")?;
+        task_resume_subject(task)
+    } else {
+        stream_start_subject(params, "Muse")?
+    };
     let profile = frozen_start_profile(params, "Muse", "muse")?;
-    if uses_task_source
+    if task.is_some()
         && profile
             .get("pass_agent_identity_to_shell")
             .and_then(Value::as_bool)

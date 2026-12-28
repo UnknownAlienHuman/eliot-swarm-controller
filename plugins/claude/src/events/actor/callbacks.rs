@@ -5,9 +5,7 @@ use super::{Control, EventProcessor, HookConsumerState, HookPoint, PendingHookCa
 use crate::native::ClaudeClient;
 use crate::native::types::{ControlCancelRequest, HookCallbackBody, HookCallbackResponse};
 use eliot_core::limits::MAX_TOOL_COMMAND_BYTES;
-use eliot_core::{
-    ContextItem, ContextOutcome, Error, ErrorCode, InjectPoint, Result, SecretPolicy,
-};
+use eliot_core::{ContextItem, ContextOutcome, Error, ErrorCode, InjectPoint, Result};
 use eliot_plugin::protocol::HookEvent;
 use eliot_plugin::session::{native_no_write, with_claimed_context};
 use serde_json::{Value, json};
@@ -121,7 +119,6 @@ impl EventProcessor {
         // Bounded progress diagnostics from the native hook input only. The
         // matched invocation id is already proven above; the name, operation
         // and path are optional and stay absent when the hook omits them.
-        let policy = SecretPolicy::new(self.secrets.iter().cloned());
         let shell_cwd = body.input.get("cwd").and_then(Value::as_str).filter(|cwd| {
             body.input["tool_name"].as_str() == Some("Bash")
                 && self
@@ -131,13 +128,13 @@ impl EventProcessor {
                 && cwd.len() <= MAX_TOOL_COMMAND_BYTES
                 && Path::new(cwd).is_absolute()
                 && !cwd.chars().any(char::is_control)
-                && policy.redact_text(cwd) == *cwd
+                && self.secrets.redact_text(cwd) == *cwd
         });
         let tool = hook_tool_facts(
             &body.input,
             &tool_use_id,
             &self.workspace,
-            &policy,
+            &self.secrets,
             matches!(hook, HookPoint::AfterTool { succeeded: true }),
         );
         let event = HookEvent {

@@ -16,18 +16,13 @@ fn request_deadline(received_at: Instant) -> Instant {
 
 enum HostLoopEvent {
     Request(Option<(RpcRequest, PeerClient)>),
-    NativeExit,
+    NativeExit(std::process::ExitStatus),
     ContainRuntime,
     DaemonLost(Result<()>),
 }
 
 pub async fn run_muse() -> Result<()> {
-    let (request_tx, requests) = mpsc::channel(16);
-    let reader = tokio::spawn(Peer::stdio().forward_requests(request_tx));
-    let result = run_attached(None, requests, None).await;
-    reader.abort();
-    let _ = reader.await;
-    result
+    Peer::serve_stdio(|requests| run_attached(None, requests, None)).await
 }
 
 pub(crate) async fn run_attached(
@@ -42,9 +37,6 @@ pub(crate) async fn run_attached(
         deadlines: attachment.as_ref().map(|a| a.deadlines.clone()),
         ..MusePlugin::default()
     };
-    let mut completed_shutdown = false;
-    let mut native_endpoint_retired = false;
-    let mut native_retirement = Ok(());
     let mut pending_request = None;
     loop {
         let mut carried_stop_deadline = None;
@@ -60,9 +52,9 @@ pub(crate) async fn run_attached(
                     carried_stop_deadline = stop_deadline;
                     HostLoopEvent::Request(Some(request))
                 }
-                () = eliot_plugin::native_lifecycle::wait_for_native_exit(
+                status = eliot_plugin::native_lifecycle::wait_for_native_exit(
                     plugin.session.as_mut().map(|session| &mut session.native.transport)
-                ) => HostLoopEvent::NativeExit,
+                ) => HostLoopEvent::NativeExit(status),
                 () = async {
                     if let Some(events) = events {
                         events.wait_for_containment().await;
@@ -77,47 +69,37 @@ pub(crate) async fn run_attached(
             HostLoopEvent::DaemonLost(result) => {
                 if let Some(task) = &plugin.task {
                     let scope = task.scope.clone();
-                    native_retirement = plugin.stop_task_session(&scope).await.map(|_| ());
+                    plugin.stop_task_session(&scope).await?;
                 } else {
-                    native_retirement = plugin.shutdown_paths(false).await.map(|_| ());
+                    plugin.shutdown_paths(false).await?;
                 }
-                native_retirement = native_retirement.and(result).and(Err(Error::new(
+                result?;
+                return Err(Error::new(
                     ErrorCode::TransportClosed,
                     "Muse Runtime daemon-loss deadline elapsed",
-                )));
-                native_endpoint_retired = true;
-                break;
+                ));
             }
-            HostLoopEvent::ContainRuntime => {
-                native_retirement = plugin.shutdown_paths(false).await.map(|_| ());
-                native_endpoint_retired = true;
-                break;
-            }
-            HostLoopEvent::NativeExit => {
-                if let Some(session) = plugin.session.as_mut() {
-                    // Confirmed exit only: an unconfirmed wait error records
-                    // nothing. Capture before the drain borrows the transport
-                    // so the exit rides the event queue ahead of close.
-                    let exit = session.native.transport.wait_for_process_exit().await;
-                    let stderr = session.native.transport.stderr_snapshot();
-                    let native_exit = exit
-                        .ok()
-                        .map(|status| native_exit_text(&status, &stderr, &session.secrets));
-                    native_retirement = eliot_plugin::native_lifecycle::drain_native_exit(
-                        &mut session.native.transport,
-                        async {
-                            session.events.drain_native().await?;
-                            if let Some(text) = native_exit {
-                                session.events.record_native_exit(text).await;
-                            }
-                            session.events.close().await;
-                            Ok(())
-                        },
-                    )
-                    .await;
-                }
-                native_endpoint_retired = true;
-                break;
+            HostLoopEvent::ContainRuntime => return plugin.shutdown_paths(false).await.map(|_| ()),
+            HostLoopEvent::NativeExit(status) => {
+                let session = plugin
+                    .session
+                    .as_mut()
+                    .expect("exit requires an owned child");
+                let text = native_exit_text(
+                    &status,
+                    &session.native.transport.stderr_snapshot(),
+                    &session.secrets,
+                );
+                return eliot_plugin::native_lifecycle::drain_native_exit(
+                    &mut session.native.transport,
+                    async {
+                        session.events.drain_native().await?;
+                        session.events.record_native_exit(text).await;
+                        session.events.close().await;
+                        Ok(())
+                    },
+                )
+                .await;
             }
             HostLoopEvent::Request(None) => break,
             HostLoopEvent::Request(Some((request, client))) => {
@@ -170,7 +152,9 @@ pub(crate) async fn run_attached(
                 let retired = is_shutdown && (result.is_ok() || !detached);
                 let response = client.respond(request.id, result, response_deadline).await;
                 if retired {
-                    completed_shutdown = response.is_ok();
+                    if response.is_ok() {
+                        return Ok(());
+                    }
                     break;
                 }
                 if response.is_err() && !detached {
@@ -180,19 +164,8 @@ pub(crate) async fn run_attached(
         }
     }
 
-    if !completed_shutdown && !native_endpoint_retired {
-        let _ = plugin.shutdown_paths(true).await;
-    }
-    if native_endpoint_retired {
-        native_retirement
-    } else if completed_shutdown {
-        Ok(())
-    } else {
-        Err(Error::new(
-            ErrorCode::TransportClosed,
-            "Muse plugin input closed before shutdown completed",
-        ))
-    }
+    let _ = plugin.shutdown_paths(true).await;
+    Err(eliot_plugin::native_lifecycle::input_closed("Muse"))
 }
 
 impl MusePlugin {
@@ -402,12 +375,9 @@ impl MusePlugin {
             // Retain the shutdown receipt first (like Codex): restore
             // requires a task_shutdown_interrupt notice naming this Stop
             // scope alongside the journaled native interrupt.
+            let notice = eliot_plugin::peer::task_source::shutdown_interrupt(scope, &turn);
             events
-                .retain_task_event(
-                    "turn.notice",
-                    scope.op_id.clone(),
-                    json!({"code": "task_shutdown_interrupt", "turn_id": turn.clone(), "stop": scope}),
-                )
+                .retain_task_event(&notice.kind, notice.native_id, notice.data)
                 .await?;
             if source
                 .journal
@@ -497,10 +467,7 @@ fn native_exit_text(
     let policy = SecretPolicy::new(secrets.iter().cloned());
     let tail = policy.redact_text(stderr.text.trim());
     if !tail.is_empty() {
-        let mut end = tail.len().min(MAX_TAIL_BYTES);
-        while !tail.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = tail.floor_char_boundary(MAX_TAIL_BYTES);
         text.push_str("; stderr tail: ");
         text.push_str(&tail[..end]);
         if tail.len() > MAX_TAIL_BYTES || stderr.truncated {

@@ -25,12 +25,7 @@ impl CodexPlugin {
     pub(super) async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
         let params: AgentStartParams = decode(raw, "Codex agent.start params are invalid")?;
         params.validate()?;
-        validate_identity(
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-            "Codex",
-        )?;
+        eliot_plugin::session::validate_start_identity(&params, "Codex")?;
         ensure_fresh_start(
             self.session.is_some() || self.failed_start.is_some(),
             "Codex",

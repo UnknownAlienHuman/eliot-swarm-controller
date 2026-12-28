@@ -124,12 +124,7 @@ impl TaskSession {
             self.fact_sink
                 .retain(
                     &scope,
-                    eliot_core::NativeEvent {
-                        kind: "turn.notice".to_owned(),
-                        native_id: stop.op_id.clone(),
-                        data: json!({"code":"task_shutdown_interrupt", "turn_id":turn_id, "stop":stop}),
-                        ts: None,
-                    },
+                    eliot_plugin::peer::task_source::shutdown_interrupt(stop, &turn_id),
                 )
                 .await?;
             if self

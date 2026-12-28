@@ -326,17 +326,9 @@ impl EventProcessor {
                 ))
                 .await?,
         );
-        let native_id = format!("muse:{session_id}:session.ready");
-        self.commit_event(
-            "session.ready",
-            native_id,
-            json!({
-                "native_scope": native_scope,
-                "native_ref": session_id,
-                "effective": effective,
-            }),
-        )
-        .await?;
+        let (native_id, data) =
+            eliot_plugin::session::ready_event("muse", native_scope, session_id, effective);
+        self.commit_event("session.ready", native_id, data).await?;
         self.status.ready = true;
         if self.status.failure.is_some() {
             return Err(Error::new(

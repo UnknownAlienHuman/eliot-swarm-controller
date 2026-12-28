@@ -281,32 +281,13 @@ impl CodexPlugin {
         } else {
             TaskTurnControlState::Refused
         };
-        let receipt = TaskTurnControlReceipt {
-            scope: command.scope,
-            turn_id: command.turn_id,
-            state,
-            terminal_outcome: None,
-        };
-        if state != TaskTurnControlState::Unknown {
+        eliot_plugin::peer::task_source::control_receipt(command, state, async |event| {
             session
                 .fact_sink
-                .retain(
-                    &session.authorized_scope,
-                    eliot_core::NativeEvent {
-                        kind: "turn.notice".to_owned(),
-                        native_id: receipt.native_id(),
-                        data: receipt.source_data()?,
-                        ts: None,
-                    },
-                )
-                .await?;
-        }
-        serde_json::to_value(receipt).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Codex Task turn receipt could not be encoded",
-            )
+                .retain(&session.authorized_scope, event)
+                .await
         })
+        .await
     }
 
     pub(super) async fn task_check_effort(&self, raw: &Value) -> Result<Value> {

@@ -3,9 +3,7 @@ use crate::native::types::{
     ResultRecord, attach_mcp_readback, result_session_usage, result_usage, transcript_config_roots,
     transcript_usage_in,
 };
-use eliot_core::{
-    Error, ErrorCode, Result, SecretPolicy, TurnOutcome as TerminalOutcome, TurnUsage,
-};
+use eliot_core::{Error, ErrorCode, Result, TurnOutcome as TerminalOutcome, TurnUsage};
 use eliot_plugin::session::{attach_final_text, attach_native_error};
 use serde_json::{Value, json};
 
@@ -118,13 +116,12 @@ impl EventProcessor {
             self.record_unclassified("claude.result.terminal_reason", &parsed.terminal_reason)
                 .await?;
         }
-        let secrets = SecretPolicy::new(self.secrets.iter().cloned());
         let terminal_reason = if manual_compaction_completed {
             String::new()
         } else if reported == TerminalOutcome::Unknown {
             "other".to_owned()
         } else {
-            secrets.redact_text(&parsed.terminal_reason)
+            self.secrets.redact_text(&parsed.terminal_reason)
         };
         let outcome = eliot_plugin::settle::terminal_outcome_with_manual_compaction(
             reported,
@@ -180,7 +177,7 @@ impl EventProcessor {
             } else if let Some(error) = &error
                 && error.code != ErrorCode::Unknown
             {
-                attach_native_error(&mut data, Some(error.message.as_str()), &secrets);
+                attach_native_error(&mut data, Some(error.message.as_str()), &self.secrets);
                 if let Some(native_error) = data["native_error"].as_object_mut() {
                     native_error.insert("code".to_owned(), json!(error.code));
                 }
@@ -209,7 +206,7 @@ impl EventProcessor {
                 eliot_plugin::session::attach_provider_restriction(
                     &mut data,
                     provider_restriction,
-                    &secrets,
+                    &self.secrets,
                 );
             }
             eliot_plugin::session::attach_failure_origin(
@@ -217,7 +214,7 @@ impl EventProcessor {
                 "claude",
                 failure_origin,
                 failure_evidence,
-                &secrets,
+                &self.secrets,
             );
         }
         // Absent or malformed native usage leaves `data.usage` unset.
@@ -269,7 +266,7 @@ impl EventProcessor {
         if let Some(text) = final_text {
             // Attach the one final native message; the shared boundary
             // accounts for its event payload size.
-            attach_final_text(&mut data, &secrets.redact_text(&text));
+            attach_final_text(&mut data, &self.secrets.redact_text(&text));
         }
         let session_id = self.status.session_id.as_deref().unwrap_or_default();
         let native_id = format!("claude:{session_id}:{turn_id}:turn.completed");

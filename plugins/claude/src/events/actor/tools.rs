@@ -3,7 +3,6 @@ use crate::native::types::{
     assistant_call_input, assistant_model, assistant_text, assistant_tool_use_count,
     assistant_tool_use_ids, assistant_tool_uses, user_tool_results,
 };
-use eliot_core::limits::MAX_TOOL_COMMAND_BYTES;
 use eliot_core::{ContextEditPath, Error, ErrorCode, NativeEvent, Result, SecretPolicy};
 use eliot_plugin::MAX_EVENT_BYTES;
 use eliot_plugin::session::{attach_native_error, is_blank_native_text};
@@ -79,7 +78,7 @@ impl EventProcessor {
             }
             return Ok(());
         }
-        let text = SecretPolicy::new(self.secrets.iter().cloned()).redact_text(&text);
+        let text = self.secrets.redact_text(&text);
         let command_id = self.status.active_command_id.as_deref();
         let mut data = json!({
             "command_id": command_id,
@@ -146,11 +145,10 @@ impl EventProcessor {
                 .entry(tool_use.id.clone())
                 .or_insert_with(|| {
                     let path = tool_use.edit_path.as_deref().and_then(|path| {
-                        let policy = SecretPolicy::new(self.secrets.iter().cloned());
                         match eliot_plugin::edit_path::evidence(
                             &self.workspace.to_string_lossy(),
                             path,
-                            &policy,
+                            &self.secrets,
                         ) {
                             Some(ContextEditPath::Relative { path })
                                 if eliot_core::api::valid_diff_path(&path) =>
@@ -186,11 +184,7 @@ impl EventProcessor {
                     .insert(tool_use.id.clone(), turn_id.clone());
             }
             if let Some(command) = &tool_use.command {
-                let policy = SecretPolicy::new(self.secrets.iter().cloned());
-                let redacted = policy.redact_text(command);
-                data["command_truncated"] = json!(redacted.len() > MAX_TOOL_COMMAND_BYTES);
-                data["command"] =
-                    Value::String(policy.redact_bounded(&redacted, MAX_TOOL_COMMAND_BYTES));
+                eliot_plugin::session::attach_tool_command(&mut data, command, &self.secrets);
             }
             if serde_json::to_vec(&data).map_or(true, |bytes| bytes.len() > MAX_EVENT_BYTES) {
                 self.commit_tool_facts(events).await?;
@@ -289,11 +283,7 @@ impl EventProcessor {
                 data["shell_execution_cwd"] = json!(cwd);
             }
             if result.is_error == Some(true) {
-                attach_native_error(
-                    &mut data,
-                    result.failure_output.as_deref(),
-                    &SecretPolicy::new(self.secrets.iter().cloned()),
-                );
+                attach_native_error(&mut data, result.failure_output.as_deref(), &self.secrets);
             }
             if serde_json::to_vec(&data).map_or(true, |bytes| bytes.len() > MAX_EVENT_BYTES) {
                 self.commit_tool_facts(events).await?;
@@ -480,7 +470,7 @@ fn claude_provider_restriction(kind: &str) -> Option<eliot_core::ProviderRestric
     })
 }
 
-fn claude_api_failure(kind: &str, text: &str, secrets: &[String]) -> Error {
+fn claude_api_failure(kind: &str, text: &str, secrets: &SecretPolicy) -> Error {
     use eliot_core::FailureOrigin;
     if kind == "billing_error" {
         return Error::provider(
@@ -554,7 +544,7 @@ fn claude_api_failure(kind: &str, text: &str, secrets: &[String]) -> Error {
                 FailureOrigin::Unknown,
                 format!("unclassified assistant API kind: {kind}"),
             )
-            .sanitized(&SecretPolicy::new(secrets.iter().cloned()));
+            .sanitized(secrets);
         }
     };
     let message = if is_blank_native_text(text) {

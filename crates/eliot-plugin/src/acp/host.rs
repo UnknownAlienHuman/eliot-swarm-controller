@@ -105,14 +105,7 @@ struct DeferredCompletion {
 /// Serve one ACP harness plugin over stdio.
 pub async fn run(vendor: &'static AcpVendor) -> Result<()> {
     super::vendor::install(vendor)?;
-    let (tx, requests) = mpsc::channel(16);
-    let reader = tokio::spawn(async move {
-        Peer::stdio().forward_requests(tx).await;
-    });
-    let result = run_attached(None, requests, None).await;
-    reader.abort();
-    let _ = reader.await;
-    result
+    Peer::serve_stdio(|requests| run_attached(None, requests, None)).await
 }
 
 /// Serve one ACP harness Runtime attached to the daemon.
@@ -148,9 +141,7 @@ async fn run_loop(
     let (deferred_tx, mut deferred_rx) = mpsc::channel(16);
     let mut deferred_count = 0_usize;
     let mut shutdown_requested = false;
-    let mut shutdown = false;
-    let mut native_endpoint_retired = false;
-    let mut native_retirement = Ok(());
+    let mut retirement = None;
     let mut transport_closed = false;
     let mut pending_request = None;
     while !shutdown_requested || deferred_count > 0 {
@@ -215,10 +206,10 @@ async fn run_loop(
                 ));
             }
             Next::NativeExit => {
-                if let Some(session) = plugin.runtime_session() {
-                    native_retirement = session.retire_native_exit().await;
-                }
-                native_endpoint_retired = true;
+                retirement = Some(match plugin.runtime_session() {
+                    Some(session) => session.retire_native_exit().await,
+                    None => Ok(()),
+                });
                 shutdown_requested = true;
             }
             Next::Request(Some((request, client))) => {
@@ -279,7 +270,7 @@ async fn run_loop(
                         }
                         if stopping {
                             shutdown_requested = true;
-                            shutdown = true;
+                            retirement = Some(Ok(()));
                         }
                     }
                     Ok(DispatchOutcome::Deferred(deferred)) => {
@@ -356,25 +347,14 @@ async fn run_loop(
             }
         }
     }
-    if !native_endpoint_retired
-        && !shutdown
-        && let Some(session) = plugin.runtime_session()
-    {
+    if let Some(result) = retirement {
+        if !transport_closed {
+            return result;
+        }
+    } else if let Some(session) = plugin.runtime_session() {
         let _ = session.terminate(true).await;
     }
-    if native_endpoint_retired && !transport_closed {
-        native_retirement
-    } else if shutdown && !transport_closed {
-        Ok(())
-    } else {
-        Err(Error::new(
-            ErrorCode::TransportClosed,
-            format!(
-                "{} plugin input closed before shutdown completed",
-                super::vendor::label()
-            ),
-        ))
-    }
+    Err(crate::native_lifecycle::input_closed(vendor().label))
 }
 
 impl Plugin {
@@ -765,28 +745,16 @@ impl Plugin {
         let instance_dir = PathBuf::from(&initialized.instance_dir);
         // The daemon sends agent.start exactly once per freshly spawned
         // plugin process: a bound or settled plugin never starts again.
-        if self.session.is_some() || self.start.is_some() {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                format!(
-                    "{} plugin already received agent.start",
-                    super::vendor::label()
-                ),
-            ));
-        }
+        crate::session::ensure_fresh_start(
+            self.session.is_some() || self.start.is_some(),
+            vendor().label,
+        )?;
         let workspace_path = params
             .workspace
             .as_deref()
             .map_or_else(PathBuf::new, PathBuf::from);
         let runtime_binding = if let Some(binding) = &self.binding {
-            let offered = Binding {
-                scope: eliot_core::ExecutionScope::AgentGeneration {
-                    agent_id: params.agent_id.clone(),
-                    generation: params.generation,
-                },
-                start_op_id: params.command_id.clone(),
-                start_rev: None,
-            };
+            let offered = Binding::from(&params);
             if binding != &offered {
                 return Err(Error::new(
                     ErrorCode::ScopeMismatch,
@@ -942,17 +910,12 @@ impl Plugin {
         if let Some(sender) = &self.deadlines {
             sender.send_replace(params.deadlines);
         }
-        let digest = journal::digest(raw)?;
+        let digest = journal::start_digest(
+            raw,
+            self.task.as_ref().map(|task| task.start_digest),
+            &format!("{} Task start", vendor().label),
+        )?;
         if let Some(task) = &self.task {
-            if task.start_digest != digest {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    format!(
-                        "{} Task start ID was reused with different input",
-                        super::vendor::label()
-                    ),
-                ));
-            }
             return task.start_receipt().await;
         }
         if self.session.is_some() || self.start.is_some() {
@@ -993,15 +956,8 @@ impl Plugin {
             }
             None => None,
         };
-        let mut agent_params = AgentStartParams::new(
-            params.scope.attempt_id.clone(),
-            params.scope.r#gen,
-            params.scope.op_id.clone(),
-        );
-        agent_params.deadlines = Some(params.deadlines);
-        agent_params.profile = Some(params.profile.clone());
-        agent_params.workspace = Some(params.workspace.clone());
-        agent_params.target_environment = Some(params.target_environment.clone());
+        let mut agent_params =
+            crate::session::task_launch_params(&params, &params.scope.attempt_id);
         agent_params.mcp_environment = Some(json!({"ELIOT_HOME": params.task_data_root}));
         let plan = (vendor().plan)(PlanInput {
             params: &agent_params,
@@ -1153,12 +1109,7 @@ fn hook_root<'a>(
 fn agent_start_params(raw: &Value) -> Result<AgentStartParams> {
     let params: AgentStartParams =
         decode(raw, &format!("Invalid {} start", super::vendor::label()))?;
-    validate_identity(
-        &params.agent_id,
-        params.generation,
-        &params.command_id,
-        super::vendor::label(),
-    )?;
+    crate::session::validate_start_identity(&params, vendor().label)?;
     Ok(params)
 }
 

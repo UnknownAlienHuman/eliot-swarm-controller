@@ -14,10 +14,7 @@ use eliot_plugin::{
     },
     native_cli::WORKER_SWARM_MCP_SERVER_NAME,
     native_transport::NativeLaunch,
-    session::{
-        agent_mcp_environment, agent_resume_subject, optional_profile_text, target_environment,
-        validate_source_plan,
-    },
+    session::{frozen_start_workspace, optional_profile_text},
 };
 use serde_json::{Value, json};
 
@@ -55,41 +52,7 @@ impl Plan {
     fn build(input: &PlanInput<'_>) -> Result<Self> {
         let params = input.params;
         let task = input.task;
-        if params.initial.is_some() {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Qwen Code starts before input; submit a separate send",
-            ));
-        }
-        if task.is_none() {
-            validate_source_plan(
-                LABEL,
-                eliot_plugin::acp::FAMILIES,
-                params.source_plan.as_ref(),
-            )?;
-        }
-        let profile = params
-            .profile
-            .as_ref()
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "Qwen Code requires a frozen profile",
-                )
-            })?;
-        if profile.get("harness").and_then(Value::as_str) != Some("qwen-code") {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Qwen Code received another harness profile",
-            ));
-        }
-        if profile.get("native_subagents").and_then(Value::as_str) != Some("allow") {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Qwen Code cannot disable native subagents; set native_subagents = \"allow\" explicitly to launch",
-            ));
-        }
+        let profile = input.profile()?;
         let model = optional_profile_text(profile, "model", LABEL)?;
         let effort = optional_profile_text(profile, "effort", LABEL)?;
         if effort
@@ -140,69 +103,23 @@ impl Plan {
                 "Qwen Code cli-entry.js beside the pinned runtime is unavailable",
             )
         })?;
-        let cwd = params
-            .workspace
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|path| path.is_dir())
-            // Node cannot resolve a Windows verbatim (`\\?\`) working directory.
-            .map(|path| eliot_plugin::acp::env::without_verbatim_prefix(&path))
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "Qwen Code requires an existing workspace",
-                )
-            })?;
-        let environment = target_environment(
-            params.target_environment.as_ref(),
-            profile.get("pass_env"),
-            LABEL,
-        )?;
-        #[cfg(windows)]
-        let environment = {
-            let mut environment = environment;
-            eliot_plugin::acp::env::prepend_system32_to_path(&mut environment.variables)?;
-            environment
-        };
-        let mut secrets = environment.secrets;
-        let swarm_mcp = if let Some(task) = task {
-            task.validate()?;
-            secrets.push(task.task_credential.clone());
-            SwarmMcp::for_task(task)?
-        } else {
-            let mcp_environment = agent_mcp_environment(
-                params.mcp_environment.as_ref(),
-                &params.agent_id,
-                params.generation,
-                LABEL,
-            )?;
-            secrets.extend(mcp_environment.secrets.iter().cloned());
-            SwarmMcp::require(
-                &mcp_environment.variables,
-                &params.agent_id,
-                params.generation,
-            )?
-        };
-        secrets.push(input.credential.to_owned());
+        // Node cannot resolve a Windows verbatim working directory.
+        let cwd = eliot_plugin::acp::env::without_verbatim_prefix(&frozen_start_workspace(
+            params, LABEL,
+        )?);
+        let (environment, swarm_mcp) = input.environment(profile.get("pass_env"))?;
         let scope = native_scope(&environment.variables)?;
-        let agent_resume = agent_resume_subject(params, LABEL)?;
-        let resume = task
-            .and_then(|task| task.native_session.as_ref())
-            .map(|retained| (retained.native_scope.clone(), retained.native_ref.clone()))
-            .or_else(|| {
-                agent_resume
-                    .map(|retained| (retained.native_scope.clone(), retained.native_ref.clone()))
-            });
+        let resume = input.resume()?;
         if resume
             .as_ref()
-            .is_some_and(|(native_scope, _)| native_scope != &scope)
+            .is_some_and(|subject| subject.native_scope != scope)
         {
             return Err(Error::new(
                 ErrorCode::ProfileError,
                 "Qwen Code resume scope differs from the selected native home",
             ));
         }
-        let resume = resume.map(|(_, native_ref)| native_ref);
+        let resume = resume.map(|subject| subject.native_ref);
         let args = native_args(&entry, task.is_some(), mcp_policy, &mcp_allow);
         // A retained configure overlay realigns a resumed session; otherwise
         // the frozen profile values apply. Advertised values pass verbatim.
@@ -228,7 +145,7 @@ impl Plan {
                 cwd,
                 environment: environment.variables,
             },
-            policy: SecretPolicy::new(secrets),
+            policy: SecretPolicy::new(environment.secrets),
             model,
             effort,
             effective_base,

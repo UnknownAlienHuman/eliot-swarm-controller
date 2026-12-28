@@ -231,14 +231,7 @@ impl CodexPlugin {
                     "Codex Agent deadline journal root is missing",
                 )
             })?;
-        let binding = eliot_plugin::peer::journal::Binding {
-            scope: eliot_core::ExecutionScope::AgentGeneration {
-                agent_id: params.agent_id.clone(),
-                generation: params.generation,
-            },
-            start_op_id: params.command_id.clone(),
-            start_rev: None,
-        };
+        let binding = Binding::from(params);
         eliot_plugin::peer::journal::Journal::open(binding.path(root)?, binding, false)
             .await?
             .ok_or_else(|| {

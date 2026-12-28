@@ -209,20 +209,8 @@ impl OpenCodePlugin {
     pub(super) async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
         let _timing = crate::native::startup::Step::new("start_total");
         let params: AgentStartParams = decode(raw, "OpenCode agent.start params are invalid")?;
-        validate_identity(
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-            "OpenCode",
-        )?;
-        let binding = Binding {
-            scope: ExecutionScope::AgentGeneration {
-                agent_id: params.agent_id.clone(),
-                generation: params.generation,
-            },
-            start_op_id: params.command_id.clone(),
-            start_rev: None,
-        };
+        eliot_plugin::session::validate_start_identity(&params, "OpenCode")?;
+        let binding = Binding::from(&params);
         if let Some(receipt) = self.retained_start(binding, raw)? {
             return Ok(receipt);
         }
@@ -287,12 +275,7 @@ impl OpenCodePlugin {
 
     pub(super) fn validate_start(&self, raw: &Value) -> Result<Value> {
         let params: AgentStartParams = decode(raw, "OpenCode agent.start params are invalid")?;
-        validate_identity(
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-            "OpenCode",
-        )?;
+        eliot_plugin::session::validate_start_identity(&params, "OpenCode")?;
         self.parse_start_request(&params)?;
         Ok(json!({"validated": true}))
     }

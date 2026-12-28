@@ -2,7 +2,7 @@
 use super::*;
 use eliot_core::{
     CommandScope, TaskAttemptInitialSendParams,
-    api::{TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState},
+    api::{TaskTurnAction, TaskTurnCommand, TaskTurnControlState},
 };
 
 fn reporting_instruction(role: Option<eliot_core::AttemptRole>) -> &'static str {
@@ -188,22 +188,11 @@ impl ClaudePlugin {
                             .await?
                     }
                 };
-                let receipt = TaskTurnControlReceipt {
-                    scope: command.scope,
-                    turn_id: command.turn_id,
-                    state,
-                    terminal_outcome: None,
-                };
-                if state != TaskTurnControlState::Unknown {
-                    task.retain(
-                        "turn.notice",
-                        receipt.native_id(),
-                        receipt.source_data()?,
-                        None,
-                    )
-                    .await?;
-                }
-                Ok(json!(receipt))
+                eliot_plugin::peer::task_source::control_receipt(command, state, async |event| {
+                    task.retain(&event.kind, event.native_id, event.data, None)
+                        .await
+                })
+                .await
             }
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
@@ -273,13 +262,9 @@ impl ClaudePlugin {
                 && let Some(task) = session.task.clone()
                 && let Some(turn) = session.events.status().active_turn_id
             {
-                task.retain(
-                    "turn.notice",
-                    scope.op_id.clone(),
-                    json!({"code":"task_shutdown_interrupt","turn_id":turn,"stop":scope}),
-                    None,
-                )
-                .await?;
+                let notice = eliot_plugin::peer::task_source::shutdown_interrupt(&scope, &turn);
+                task.retain(&notice.kind, notice.native_id, notice.data, None)
+                    .await?;
                 let deadline = Instant::now() + SEND_TIMEOUT;
                 self.task_interrupt(&task, &scope, &turn).await?;
                 if let Some(session) = &self.session

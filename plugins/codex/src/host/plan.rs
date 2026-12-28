@@ -75,18 +75,7 @@ pub(super) fn validate_start_plan(
     params: &AgentStartParams,
     initialized: &Initialized,
 ) -> Result<ValidatedStartPlan> {
-    ensure_no_start_input(params, "Codex")?;
-    let resume_subject = agent_resume_subject(params, "Codex").map_err(|mut error| {
-        if error.code == ErrorCode::Unknown {
-            error.code = ErrorCode::NativeReadback;
-        }
-        error
-    })?;
-    validate_source_plan(
-        "Codex",
-        &["session", "turn", "message", "tool", "request"],
-        params.source_plan.as_ref(),
-    )?;
+    let resume_subject = eliot_plugin::session::stream_start_subject(params, "Codex")?;
     let frozen_profile = params
         .profile
         .as_ref()
@@ -271,12 +260,7 @@ impl CodexPlugin {
     pub(super) fn validate_start(&self, raw: &Value) -> Result<Value> {
         let params: AgentStartParams = decode(raw, "Codex agent.start params are invalid")?;
         params.validate()?;
-        validate_identity(
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-            "Codex",
-        )?;
+        eliot_plugin::session::validate_start_identity(&params, "Codex")?;
         let initialized = self
             .initialized
             .as_ref()

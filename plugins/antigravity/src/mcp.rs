@@ -72,7 +72,7 @@ pub(crate) fn install(plan: &Plan, instance: &Path) -> Result<Option<OwnedConfig
     }
     match fs::create_dir(root) {
         Ok(()) => (),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists && plan.resume().is_some() => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists && plan.resume.is_some() => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             return Err(Error::new(
                 ErrorCode::AlreadyExists,

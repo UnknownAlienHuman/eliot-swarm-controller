@@ -5,13 +5,10 @@ use std::{
 };
 
 use crate::ANTIGRAVITY_MODES;
-use eliot_core::{Error, Result, SecretPolicy, TaskAttemptStartParams};
+use eliot_core::{Error, Result, SecretPolicy};
 use eliot_plugin::{
-    AgentStartParams,
     native_transport::NativeLaunch,
-    session::{
-        agent_resume_subject, optional_profile_text, target_environment, validate_source_plan,
-    },
+    session::{frozen_start_workspace, optional_profile_text},
 };
 use serde_json::{Value, json};
 
@@ -19,7 +16,7 @@ use crate::profile_config::ANTIGRAVITY_EFFORTS;
 use eliot_plugin::acp::env::without_verbatim_prefix;
 use eliot_plugin::acp::{
     InitializeResult, SessionResult,
-    vendor::{AcpPlan, ConfigureTarget, OwnedNativeConfig},
+    vendor::{AcpPlan, ConfigureTarget, OwnedNativeConfig, PlanInput},
 };
 
 pub(crate) const ISOLATED_GEMINI_SCOPE: &str = ":isolated-gemini:";
@@ -47,74 +44,17 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub fn new(
-        params: &AgentStartParams,
-        credential: &str,
-        hook_token: Option<&str>,
-        hook_discovery_dir: &Path,
-    ) -> Result<Self> {
-        Self::build(params, credential, hook_token, hook_discovery_dir, None)
-    }
-
-    pub fn for_task(
-        params: &AgentStartParams,
-        credential: &str,
-        hook_token: &str,
-        hook_discovery_dir: &Path,
-        task: &TaskAttemptStartParams,
-    ) -> Result<Self> {
-        task.validate()?;
-        Self::build(
-            params,
-            credential,
-            Some(hook_token),
-            hook_discovery_dir,
-            Some(task),
-        )
-    }
-
-    fn build(
-        params: &AgentStartParams,
-        credential: &str,
-        hook_token: Option<&str>,
-        hook_discovery_dir: &Path,
-        task: Option<&TaskAttemptStartParams>,
-    ) -> Result<Self> {
-        if params.initial.is_some() {
+    pub(crate) fn build(input: &PlanInput<'_>) -> Result<Self> {
+        let params = input.params;
+        let task = input.task;
+        if task.is_some() && input.hook_token.is_none() {
             return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Antigravity starts before input; submit a separate send",
+                ErrorCode::Internal,
+                "Antigravity Task start has no hook token",
             ));
         }
-        if task.is_none() {
-            validate_source_plan(
-                "Antigravity",
-                eliot_plugin::acp::FAMILIES,
-                params.source_plan.as_ref(),
-            )?;
-        }
-        let profile = params
-            .profile
-            .as_ref()
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "Antigravity requires a frozen profile",
-                )
-            })?;
-        if profile.get("harness").and_then(Value::as_str) != Some("antigravity") {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Antigravity received another harness profile",
-            ));
-        }
-        if profile.get("native_subagents").and_then(Value::as_str) != Some("allow") {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Antigravity cannot disable native subagents; set native_subagents = \"allow\" explicitly to launch",
-            ));
-        }
+        let hook_discovery_dir = without_verbatim_prefix(input.root);
+        let profile = input.profile()?;
         let model = optional_profile_text(profile, "model", "Antigravity")?;
         let effort = optional_profile_text(profile, "effort", "Antigravity")?;
         if effort
@@ -134,17 +74,7 @@ impl Plan {
                 "Antigravity requires an explicit executable",
             )
         })?;
-        let cwd = params
-            .workspace
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|path| path.is_dir())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProfileError,
-                    "Antigravity requires an existing workspace",
-                )
-            })?;
+        let cwd = frozen_start_workspace(params, "Antigravity")?;
         let mode = optional_profile_text(profile, "mode", "Antigravity")?;
         if mode
             .as_deref()
@@ -165,46 +95,8 @@ impl Plan {
                 ));
             }
         };
-        let environment = target_environment(
-            params.target_environment.as_ref(),
-            profile.get("pass_env"),
-            "Antigravity",
-        )?;
-        #[cfg(windows)]
-        let environment = {
-            let mut environment = environment;
-            eliot_plugin::acp::env::prepend_system32_to_path(&mut environment.variables)?;
-            environment
-        };
-        let mut secrets = environment.secrets;
-        let swarm_mcp = if let Some(task) = task {
-            secrets.push(task.task_credential.clone());
-            eliot_plugin::acp::mcp::SwarmMcp::for_task(task)?
-        } else {
-            let mcp_environment = eliot_plugin::session::agent_mcp_environment(
-                params.mcp_environment.as_ref(),
-                &params.agent_id,
-                params.generation,
-                "Antigravity",
-            )?;
-            secrets.extend(mcp_environment.secrets.iter().cloned());
-            eliot_plugin::acp::mcp::SwarmMcp::require(
-                &mcp_environment.variables,
-                &params.agent_id,
-                params.generation,
-            )?
-        };
-        secrets.push(credential.to_owned());
-        secrets.extend(hook_token.map(str::to_owned));
-        let agent_resume = agent_resume_subject(params, "Antigravity")?;
-        let resume = task
-            .and_then(|task| task.native_session.as_ref())
-            .map(|retained| (retained.native_scope.as_str(), retained.native_ref.as_str()))
-            .or_else(|| {
-                agent_resume
-                    .as_ref()
-                    .map(|retained| (retained.native_scope.as_str(), retained.native_ref.as_str()))
-            });
+        let (environment, swarm_mcp) = input.environment(profile.get("pass_env"))?;
+        let resume = input.resume()?;
         let mut scope = config_scope(&environment.variables)?;
         let mcp_root = if mcp_policy == eliot_core::McpPolicy::Minimal {
             if !params
@@ -234,7 +126,7 @@ impl Plan {
                     &params.agent_id,
                     params.generation,
                     &scope,
-                    resume.map(|(native_scope, _)| native_scope),
+                    resume.as_ref().map(|subject| subject.native_scope.as_str()),
                 )?
             };
             Some(root)
@@ -252,20 +144,23 @@ impl Plan {
                 }
             ));
         }
-        if resume.is_some_and(|(native_scope, _)| native_scope != scope) {
+        if resume
+            .as_ref()
+            .is_some_and(|subject| subject.native_scope != scope)
+        {
             return Err(Error::new(
                 ErrorCode::ProfileError,
                 "Antigravity resume scope differs from the selected config namespace",
             ));
         }
-        let resume = resume.map(|(_, native_ref)| native_ref.to_owned());
+        let resume = resume.map(|subject| subject.native_ref);
         if !hook_discovery_dir.is_absolute() || !hook_discovery_dir.is_dir() {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "Antigravity hook discovery directory is unavailable",
             ));
         }
-        let mut args = native_args(skip_permissions, hook_discovery_dir);
+        let mut args = native_args(skip_permissions, &hook_discovery_dir);
         if let Some(root) = &mcp_root {
             args.extend([
                 OsString::from("--gemini-dir"),
@@ -322,14 +217,14 @@ impl Plan {
                 cwd,
                 environment: environment.variables,
             },
-            policy: SecretPolicy::new(secrets),
+            policy: SecretPolicy::new(environment.secrets),
             model,
             requested_effort: effort,
             effective_base,
             effective_level,
             scope,
             resume,
-            hook_discovery: hook_discovery_dir.to_owned(),
+            hook_discovery: hook_discovery_dir,
             swarm_mcp,
             mcp_policy,
             mcp_allow,
@@ -337,6 +232,33 @@ impl Plan {
             mode,
             skip_permissions,
         })
+    }
+
+    fn native_roots(&self) -> Value {
+        json!({"workspace": self.launch.cwd, "hook_discovery": self.hook_discovery})
+    }
+}
+
+impl AcpPlan for Plan {
+    fn launch(&self) -> &NativeLaunch {
+        &self.launch
+    }
+
+    fn policy(&self) -> &SecretPolicy {
+        &self.policy
+    }
+
+    fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    fn hook_discovery(&self) -> Option<&Path> {
+        Some(&self.hook_discovery)
+    }
+
+    fn install_native_config(&self, instance: &Path) -> Result<Option<Box<dyn OwnedNativeConfig>>> {
+        Ok(crate::mcp::install(self, instance)?
+            .map(|config| Box::new(config) as Box<dyn OwnedNativeConfig>))
     }
 
     /// Verify the ACP `initialize` + `session/new|load` facts against the
@@ -347,7 +269,7 @@ impl Plan {
     /// server is spawned in the workspace with the profile environment);
     /// the session object itself echoes neither, so cwd is proven by the
     /// launch, not by a response field.
-    pub fn check_session(&self, init: &InitializeResult, session: &SessionResult) -> Result<Value> {
+    fn check_session(&self, init: &InitializeResult, session: &SessionResult) -> Result<Value> {
         if session.session_id.trim().is_empty()
             || self
                 .resume
@@ -455,7 +377,7 @@ impl Plan {
     /// order: base model first, then thought level when the realignment
     /// target carries one (an explicit effort, a model suffix, or the
     /// inherited overlay level).
-    pub fn config_writes(&self) -> Vec<(String, String)> {
+    fn config_writes(&self) -> Vec<(String, String)> {
         let mut writes = Vec::new();
         if !self.effective_base.is_empty() {
             writes.push(("model".to_owned(), self.effective_base.clone()));
@@ -469,38 +391,31 @@ impl Plan {
     /// The native realignment target: the inherited overlay's effective
     /// base model and thought level on a resume that carries them, else
     /// the frozen profile translation.
-    pub fn effective_target(&self) -> (String, Option<String>) {
+    fn effective_target(&self) -> (String, Option<String>) {
         (self.effective_base.clone(), self.effective_level.clone())
     }
 
-    pub fn resume(&self) -> Option<&str> {
+    fn resume(&self) -> Option<&str> {
         self.resume.as_deref()
     }
 
     /// The exact ACP `McpServer` stdio entry for this generation's
     /// `session/new` / `session/load` call.
-    pub fn mcp_server_entry(&self) -> Result<Value> {
+    fn mcp_server_entry(&self) -> Result<Value> {
         self.swarm_mcp.entry()
     }
 
-    pub fn mode(&self) -> Option<&str> {
+    fn mode(&self) -> Option<&str> {
         self.mode.as_deref()
     }
 
-    pub fn requested(&self) -> Value {
+    fn requested(&self) -> Value {
         json!({"model": self.model, "effort": self.requested_effort,
             "cwd": self.launch.cwd, "mode": self.mode,
             "dangerously_skip_permissions": self.skip_permissions, "transport": "acp",
             "mcp": self.mcp_policy.as_str(), "mcp_allow": self.mcp_allow,
             "mcp_config_root": self.mcp_root,
             "native_roots": self.native_roots()})
-    }
-
-    /// Effective native roots with their purpose: the real workspace (the
-    /// ACP session cwd) versus the hook-discovery root (the only `--add-dir`
-    /// directory, holding nothing but `.agents/hooks.json`).
-    fn native_roots(&self) -> Value {
-        json!({"workspace": self.launch.cwd, "hook_discovery": self.hook_discovery})
     }
 }
 
@@ -558,7 +473,7 @@ fn config_scope(environment: &[(OsString, OsString)]) -> Result<String> {
 }
 
 /// Fresh generations own new roots. Resume selects only an earlier root for
-/// this Agent under the current private parent. Plan::new then verifies the
+/// this Agent under the current private parent. The plan then verifies the
 /// full scope, including the environment and private parent.
 fn isolated_gemini_root(
     parent: &Path,
@@ -609,57 +524,6 @@ fn isolated_gemini_root(
 /// selectors. Pure and natively ignorant: the caller proves the resolved
 /// values against the advertised options, writes them, and verifies the
 /// echo before the Router stores anything.
-impl AcpPlan for Plan {
-    fn launch(&self) -> &NativeLaunch {
-        &self.launch
-    }
-
-    fn policy(&self) -> &SecretPolicy {
-        &self.policy
-    }
-
-    fn scope(&self) -> &str {
-        &self.scope
-    }
-
-    fn resume(&self) -> Option<&str> {
-        Plan::resume(self)
-    }
-
-    fn hook_discovery(&self) -> Option<&Path> {
-        Some(&self.hook_discovery)
-    }
-
-    fn mcp_server_entry(&self) -> Result<Value> {
-        Plan::mcp_server_entry(self)
-    }
-
-    fn check_session(&self, init: &InitializeResult, session: &SessionResult) -> Result<Value> {
-        Plan::check_session(self, init, session)
-    }
-
-    fn config_writes(&self) -> Vec<(String, String)> {
-        Plan::config_writes(self)
-    }
-
-    fn mode(&self) -> Option<&str> {
-        Plan::mode(self)
-    }
-
-    fn requested(&self) -> Value {
-        Plan::requested(self)
-    }
-
-    fn effective_target(&self) -> (String, Option<String>) {
-        Plan::effective_target(self)
-    }
-
-    fn install_native_config(&self, instance: &Path) -> Result<Option<Box<dyn OwnedNativeConfig>>> {
-        Ok(crate::mcp::install(self, instance)?
-            .map(|config| Box::new(config) as Box<dyn OwnedNativeConfig>))
-    }
-}
-
 pub(crate) fn resolve_configure_target(
     args: &Value,
     current_base: &str,

@@ -1,36 +1,7 @@
 use super::*;
 
-#[cfg(not(windows))]
-use std::time::Instant as StdInstant;
-
-#[cfg(windows)]
-pub(crate) type TaskClock = u64;
-#[cfg(not(windows))]
-pub(crate) type TaskClock = StdInstant;
-
-pub(crate) fn task_clock_now() -> Result<TaskClock> {
-    #[cfg(windows)]
-    {
-        eliot_plugin::native_transport::process_birth_boundary()
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(StdInstant::now())
-    }
-}
-
-pub(crate) fn task_active_elapsed_ms(started_at: TaskClock, observed_at: TaskClock) -> Option<u64> {
-    #[cfg(windows)]
-    {
-        observed_at
-            .checked_sub(started_at)
-            .map(|ticks| ticks / 10_000)
-    }
-    #[cfg(not(windows))]
-    {
-        u64::try_from(observed_at.checked_duration_since(started_at)?.as_millis()).ok()
-    }
-}
+use eliot_plugin::peer::task_source::task_active_elapsed_ms;
+pub(crate) use eliot_plugin::peer::task_source::{TaskClock, task_clock_now};
 
 pub(crate) struct TaskFactState {
     started_at: TaskClock,
@@ -256,12 +227,7 @@ pub(crate) fn task_native_fact(
                 message: None,
                 truncated: false,
             };
-            let mut data = serde_json::to_value(notice).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "Codex Task native notice could not be encoded",
-                )
-            })?;
+            let mut data = eliot_plugin::session::encode_notice(notice)?;
             // A final request refusal can precede (or outlive) the turn
             // terminal. Leave terminal accounting and hook evidence to Codex.
             if !state.terminal

@@ -201,28 +201,20 @@ pub async fn wait_for_containment_stop<S>(
     pending::<()>().await;
 }
 
-/// Subscribe to the existing child waiter. A reader fault or an unconfirmed
-/// wait error is not process-death evidence. Cancellation never kills the child.
-///
-/// Production-use note: the Codex, Claude, Muse and Antigravity plugin hosts
-/// call this helper, but only as one arm of a `biased tokio::select!`
-/// against host requests (plus steer, deferred-completion or deadline arms
-/// where applicable) — never awaited bare. When another arm wins, the select
-/// drops this future, so the `pending()` fallthrough below only parks that
-/// select arm while nothing else fires; it cannot hang the host loop by
-/// itself. Every caller routes the exit arm into bounded tail draining via
-/// `drain_native_exit` — Codex and Muse inline on the arm, Claude after the
-/// loop when the native endpoint retired, Antigravity through
-/// `retire_native_exit` — which waits under `EVENT_DEADLINE` and settles
-/// `unknown` (never a fabricated terminal) when the native tail does not
-/// settle in time. Any future bare caller must bound this helper with an
-/// explicit timeout and settle unknown on expiry instead of awaiting it
-/// directly.
-pub async fn wait_for_native_exit(child: Option<&mut NativeChild>) {
+pub fn input_closed(harness: &str) -> Error {
+    Error::new(
+        ErrorCode::TransportClosed,
+        format!("{harness} plugin input closed before shutdown completed"),
+    )
+}
+
+/// Only for a select arm racing host control: no child or an unconfirmed
+/// wait parks this arm. Only confirmed exit authorizes native tail drain.
+pub async fn wait_for_native_exit(child: Option<&mut NativeChild>) -> std::process::ExitStatus {
     if let Some(child) = child
-        && child.wait_for_process_exit().await.is_ok()
+        && let Ok(status) = child.wait_for_process_exit().await
     {
-        return;
+        return status;
     }
     pending().await
 }

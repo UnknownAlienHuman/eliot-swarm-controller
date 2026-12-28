@@ -235,12 +235,7 @@ struct TargetEnvironment {
 }
 
 pub(crate) async fn run() -> Result<()> {
-    let (request_tx, requests) = mpsc::channel(16);
-    let reader = tokio::spawn(Peer::stdio().forward_requests(request_tx));
-    let result = run_attached(requests, None).await;
-    reader.abort();
-    let _ = reader.await;
-    result
+    Peer::serve_stdio(|requests| run_attached(requests, None)).await
 }
 
 pub(crate) async fn run_attached(
@@ -253,14 +248,10 @@ pub(crate) async fn run_attached(
         runtime,
         ..ClaudePlugin::default()
     };
-    let mut completed_shutdown = false;
-    let mut native_endpoint_retired = false;
-    let mut native_retirement = Ok(());
     let mut pending_request = None;
     loop {
         if matches!(plugin.failed_start, Some(FailedStart::Exited)) {
-            native_endpoint_retired = true;
-            break;
+            return Ok(());
         }
         let request = if let Some(request) = pending_request.take() {
             Some(request)
@@ -278,11 +269,17 @@ pub(crate) async fn run_attached(
                     let _ = plugin.shutdown_paths(true).await;
                     return loss.and(Err(Error::new(ErrorCode::TransportClosed, "Claude Runtime daemon-loss deadline elapsed")));
                 }
-                () = eliot_plugin::native_lifecycle::wait_for_native_exit(
+                _ = eliot_plugin::native_lifecycle::wait_for_native_exit(
                     plugin.session.as_mut().map(|session| &mut session.native.transport)
                 ), if !stopped => {
-                    native_endpoint_retired = true;
-                    None
+                    let session = plugin.session.as_mut().expect("exit requires an owned child");
+                    return eliot_plugin::native_lifecycle::drain_native_exit(
+                        &mut session.native.transport,
+                        async {
+                            session.events.drain_native().await?;
+                            session.events.close().await
+                        },
+                    ).await;
                 }
                 request = requests.recv() => request,
             }
@@ -334,35 +331,12 @@ pub(crate) async fn run_attached(
             break;
         }
         if shutdown {
-            completed_shutdown = true;
-            break;
+            return Ok(());
         }
     }
 
-    if native_endpoint_retired {
-        if let Some(session) = plugin.session.as_mut() {
-            native_retirement = eliot_plugin::native_lifecycle::drain_native_exit(
-                &mut session.native.transport,
-                async {
-                    session.events.drain_native().await?;
-                    session.events.close().await
-                },
-            )
-            .await;
-        }
-    } else if !completed_shutdown {
-        let _ = plugin.shutdown_paths(true).await;
-    }
-    if native_endpoint_retired {
-        native_retirement
-    } else if completed_shutdown {
-        Ok(())
-    } else {
-        Err(Error::new(
-            ErrorCode::TransportClosed,
-            "Claude plugin input closed before shutdown completed",
-        ))
-    }
+    let _ = plugin.shutdown_paths(true).await;
+    Err(eliot_plugin::native_lifecycle::input_closed("Claude"))
 }
 
 /// Keep the exact compact waiter live across unrelated requests. Only
@@ -523,14 +497,7 @@ impl ClaudePlugin {
             .ok_or_else(|| not_initialized("Claude"))?;
         ensure_no_start_input(params, "Claude")?;
         let resume_subject = if let Some(task) = task {
-            task.native_session
-                .as_ref()
-                .map(|native| session::ResumeSubject {
-                    native_scope: native.native_scope.clone(),
-                    native_ref: native.native_ref.clone(),
-                    retained_turn: None,
-                    retained_turn_unknown: false,
-                })
+            session::task_resume_subject(task)
         } else {
             validate_source_plan(
                 "Claude",
@@ -930,44 +897,24 @@ impl ClaudePlugin {
             .transpose()?;
         let params = if let Some(task) = &task {
             task.validate()?;
-            let mut start =
-                AgentStartParams::new(&task.scope.task, task.scope.r#gen, &task.scope.op_id);
-            start.workspace = Some(task.workspace.clone());
-            start.profile = Some(task.profile.clone());
-            start.target_environment = Some(task.target_environment.clone());
-            start.deadlines = Some(task.deadlines);
-            start
+            session::task_launch_params(task, &task.scope.task)
         } else {
             self.start_params(raw)?
         };
         let mut peer = peer.clone();
         let mut source = None;
         if let Some((binding, attachment)) = &self.runtime {
-            let offered = task.as_ref().map_or_else(
-                || Binding {
-                    scope: ExecutionScope::AgentGeneration {
-                        agent_id: params.agent_id.clone(),
-                        generation: params.generation,
-                    },
-                    start_op_id: params.command_id.clone(),
-                    start_rev: None,
-                },
-                |task| Binding::from(&task.scope),
-            );
+            let offered = task
+                .as_ref()
+                .map_or_else(|| Binding::from(&params), |task| Binding::from(&task.scope));
             if *binding != offered {
                 return Err(Error::new(
                     ErrorCode::ScopeMismatch,
                     "Claude start differs from its Runtime binding",
                 ));
             }
-            let digest = journal::digest(raw)?;
-            if let Some(original) = self.start_digest {
-                if digest != original {
-                    return Err(Error::new(
-                        ErrorCode::IdConflict,
-                        "Claude start ID was reused with different input",
-                    ));
-                }
+            let digest = journal::start_digest(raw, self.start_digest, "Claude start")?;
+            if self.start_digest.is_some() {
                 return self.start_response.clone().ok_or_else(|| {
                     Error::new(ErrorCode::Unknown, "Original Claude start is unresolved")
                 });
@@ -1057,19 +1004,12 @@ impl ClaudePlugin {
         let result = self
             .start_session(&plan, &params, &peer, sink, task_source)
             .await?;
-        if result["state"] != "ready" {
-            if task.is_some() {
-                let reason = result["reason"]
-                    .as_str()
-                    .unwrap_or("Claude Task start did not prove a ready native session");
-                return Err(Error::new(ErrorCode::NativeReadback, reason));
-            }
-            return Ok(result);
-        }
         let result = if task.is_some() {
-            json!({"native_scope":result["native_scope"],"native_ref":result["native_ref"]})
-        } else {
+            session::task_start_receipt(&result, "Claude")?
+        } else if result["state"] == "ready" {
             result
+        } else {
+            return Ok(result);
         };
         self.start_response = Some(result.clone());
         Ok(result)
@@ -1142,12 +1082,7 @@ impl ClaudePlugin {
     /// process: a bound or settled plugin never starts again.
     fn start_params(&self, raw: &Value) -> Result<AgentStartParams> {
         let params: AgentStartParams = decode(raw, "Claude agent.start params are invalid")?;
-        validate_identity(
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-            "Claude",
-        )?;
+        session::validate_start_identity(&params, "Claude")?;
         Ok(params)
     }
 

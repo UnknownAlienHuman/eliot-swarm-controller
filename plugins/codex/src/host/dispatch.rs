@@ -83,7 +83,7 @@ fn compact_reservation_id(request: &RpcRequest) -> Option<String> {
 }
 
 pub(crate) async fn run_attached(
-    binding: Option<eliot_plugin::peer::journal::Binding>,
+    binding: Option<Binding>,
     mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
     attachment: eliot_plugin::peer::RuntimeAttachment,
     stdio_attachment: Option<PeerClient>,
@@ -93,9 +93,6 @@ pub(crate) async fn run_attached(
         attachment: Some(attachment.clone()),
         ..Default::default()
     };
-    let mut completed_shutdown = false;
-    let mut native_endpoint_retired = false;
-    let mut native_retirement = Ok(());
     let mut pending_request = None;
     let mut original_start = None;
     let initial_start_deadline = detached.then(|| Instant::now() + Duration::from_secs(60));
@@ -127,44 +124,26 @@ pub(crate) async fn run_attached(
             tokio::select! {
                 biased;
                 _ = attachment.wait_for_loss(), if detached && no_monitor => break,
-                () = eliot_plugin::native_lifecycle::wait_for_native_exit(
+                _ = eliot_plugin::native_lifecycle::wait_for_native_exit(
                     agent_transport
                 ) => {
-                    if let Some(session) = plugin.session.as_mut() {
-                        native_retirement = drain_agent_runtime(session).await;
-                    }
-                    native_endpoint_retired = true;
-                    break;
+                    return drain_agent_runtime(plugin.session.as_mut().expect("exit requires an owned child")).await;
                 }
                 result = wait_agent_deadlines(agent_deadlines.flatten()) => {
-                    if let Some(session) = plugin.session.as_mut() {
-                        let stopped = retire_agent_runtime(session).await;
-                        native_retirement = result.and(stopped);
-                    }
-                    native_endpoint_retired = true;
-                    break;
+                    let session = plugin.session.as_mut().expect("deadline requires an owned session");
+                    return result.and(retire_agent_runtime(session).await);
                 }
-                () = eliot_plugin::native_lifecycle::wait_for_native_exit(
+                _ = eliot_plugin::native_lifecycle::wait_for_native_exit(
                     task_transport
                 ) => {
-                    if let Some(mut session) = plugin.task_session.take()
-                        && let Some(actor) = session.event_actor.as_mut()
-                    {
-                        native_retirement = eliot_plugin::native_lifecycle::drain_native_exit(
-                            &mut session.native.transport,
-                            wait_task_events(Some(actor)),
-                        ).await;
-                    }
-                    native_endpoint_retired = true;
-                    break;
+                    let mut session = plugin.task_session.take().expect("exit requires an owned child");
+                    return drain_task_runtime(&mut session).await;
                 }
                 result = wait_task_events(task_events.flatten()) => {
                     if let Some(mut session) = plugin.task_session.take() {
                         let _ = session.native.terminate(true, Instant::now() + RPC_TIMEOUT).await;
                     }
-                    native_retirement = result;
-                    native_endpoint_retired = true;
-                    break;
+                    return result;
                 }
                 request = requests.recv() => request,
                 () = eliot_plugin::retry::wait_until(initial_start_deadline), if detached && original_start.is_none() => {
@@ -186,11 +165,7 @@ pub(crate) async fn run_attached(
         }
         let is_shutdown = request.method == "shutdown";
         let result = if request.method == "runtime.start_readback" {
-            plugin.runtime_start_readback(
-                binding.as_ref(),
-                &request.params,
-                RuntimeStartView::Identity,
-            )
+            plugin.runtime_start_readback(binding.as_ref(), &request.params)
         } else if let Some(command_id) = compact_reservation_id(&request) {
             // Boxed (not stack-pinned) so dropping the task on preemption
             // ends its plugin borrow and the gate cleanup below compiles.
@@ -287,10 +262,10 @@ pub(crate) async fn run_attached(
             .await;
         if is_shutdown {
             if had_task_session {
-                native_retirement = task_shutdown_error.map_or(response, Err);
-                native_endpoint_retired = true;
-            } else {
-                completed_shutdown = response.is_ok();
+                return task_shutdown_error.map_or(response, Err);
+            }
+            if response.is_ok() {
+                return Ok(());
             }
             break;
         }
@@ -299,119 +274,82 @@ pub(crate) async fn run_attached(
         }
     }
 
-    if !completed_shutdown && !native_endpoint_retired {
-        if let Some(client) = stdio_attachment {
-            requests.close();
-            client.retire();
-        }
-        if let Some(mut session) = plugin.task_session.take() {
-            native_retirement = tokio::select! {
-                result = wait_task_events(session.event_actor.as_mut()) => {
-                    let stopped = session.native.terminate(true, Instant::now() + RPC_TIMEOUT).await;
-                    result.and(stopped.map(|_| ()))
-                }
-                () = eliot_plugin::native_lifecycle::wait_for_native_exit(Some(&mut session.native.transport)) => {
-                    if let Some(actor) = session.event_actor.as_mut() {
-                        eliot_plugin::native_lifecycle::drain_native_exit(
-                            &mut session.native.transport,
-                            wait_task_events(Some(actor)),
-                        ).await
-                    } else {
-                        Ok(())
-                    }
-                }
-            };
-            native_endpoint_retired = true;
-        } else if let Some(session) = plugin.session.as_mut()
-            && session.deadlines.is_some()
-        {
-            native_retirement = tokio::select! {
-                () = eliot_plugin::native_lifecycle::wait_for_native_exit(Some(&mut session.native.transport)) => {
-                    drain_agent_runtime(session).await
-                }
-                result = wait_agent_deadlines(session.deadlines.as_mut()) => {
-                    let stopped = retire_agent_runtime(session).await;
-                    result.and(stopped)
-                }
-            };
-            native_endpoint_retired = true;
-        } else {
-            let _ = plugin.shutdown_all(None, true).await;
-        }
+    if let Some(client) = stdio_attachment {
+        requests.close();
+        client.retire();
     }
-    if native_endpoint_retired {
-        native_retirement
-    } else if completed_shutdown {
-        Ok(())
-    } else {
-        Err(Error::new(
-            ErrorCode::TransportClosed,
-            "Codex plugin input closed before shutdown completed",
-        ))
+    if let Some(mut session) = plugin.task_session.take() {
+        return tokio::select! {
+            result = wait_task_events(session.event_actor.as_mut()) => {
+                let stopped = session.native.terminate(true, Instant::now() + RPC_TIMEOUT).await;
+                result.and(stopped.map(|_| ()))
+            }
+            _ = eliot_plugin::native_lifecycle::wait_for_native_exit(Some(&mut session.native.transport)) => {
+                drain_task_runtime(&mut session).await
+            }
+        };
     }
+    if let Some(session) = plugin.session.as_mut()
+        && session.deadlines.is_some()
+    {
+        return tokio::select! {
+            _ = eliot_plugin::native_lifecycle::wait_for_native_exit(Some(&mut session.native.transport)) => {
+                drain_agent_runtime(session).await
+            }
+            result = wait_agent_deadlines(session.deadlines.as_mut()) => {
+                result.and(retire_agent_runtime(session).await)
+            }
+        };
+    }
+    let _ = plugin.shutdown_all(None, true).await;
+    Err(eliot_plugin::native_lifecycle::input_closed("Codex"))
 }
 
-fn validate_runtime_start(
-    binding: Option<&eliot_plugin::peer::journal::Binding>,
-    request: &RpcRequest,
-) -> Result<()> {
-    let Some(binding) = binding else {
+async fn drain_task_runtime(session: &mut TaskSession) -> Result<()> {
+    let Some(actor) = session.event_actor.as_mut() else {
         return Ok(());
     };
-    let offered = match request.method.as_str() {
-        "agent.start" => {
-            let params: AgentStartParams = decode(&request.params, "invalid Runtime Agent start")?;
-            Binding {
-                scope: eliot_core::ExecutionScope::AgentGeneration {
-                    agent_id: params.agent_id,
-                    generation: params.generation,
-                },
-                start_op_id: params.command_id,
-                start_rev: None,
-            }
-        }
-        "task.start" => {
-            let params: TaskAttemptStartParams =
-                decode(&request.params, "invalid Runtime Task start")?;
-            Binding::from(&params.scope)
-        }
-        _ => return Ok(()),
-    };
-    if &offered != binding {
-        return Err(Error::new(
-            ErrorCode::ScopeMismatch,
-            "start is not bound to this Runtime",
-        ));
-    }
-    Ok(())
+    eliot_plugin::native_lifecycle::drain_native_exit(
+        &mut session.native.transport,
+        wait_task_events(Some(actor)),
+    )
+    .await
 }
 
 impl CodexPlugin {
     fn retained_start(
         &self,
-        binding: Option<&eliot_plugin::peer::journal::Binding>,
+        binding: Option<&Binding>,
         request: &RpcRequest,
         original_start: &mut Option<[u8; 32]>,
     ) -> Result<Option<Value>> {
         let Some(binding) = binding else {
             return Ok(None);
         };
-        if !matches!(request.method.as_str(), "agent.start" | "task.start") {
-            return Ok(None);
+        let offered = match request.method.as_str() {
+            "agent.start" => Binding::from(&decode::<AgentStartParams>(
+                &request.params,
+                "invalid Runtime Agent start",
+            )?),
+            "task.start" => Binding::from(
+                &decode::<TaskAttemptStartParams>(&request.params, "invalid Runtime Task start")?
+                    .scope,
+            ),
+            _ => return Ok(None),
+        };
+        if &offered != binding {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "start is not bound to this Runtime",
+            ));
         }
-        validate_runtime_start(Some(binding), request)?;
-        let digest = eliot_plugin::peer::journal::digest(&request.params)?;
-        if let Some(original) = original_start {
-            if *original != digest {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "Runtime start ID was reused with different input",
-                ));
-            }
-            let params = serde_json::to_value(binding)
-                .map_err(|_| Error::new(ErrorCode::Internal, "encode Runtime start binding"))?;
-            let result =
-                self.runtime_start_readback(Some(binding), &params, RuntimeStartView::Replay)?;
+        let digest = eliot_plugin::peer::journal::start_digest(
+            &request.params,
+            *original_start,
+            "Runtime start",
+        )?;
+        if original_start.is_some() {
+            let result = self.start_readback(binding, RuntimeStartView::Replay)?;
             if result.is_null() {
                 return Err(Error::new(
                     ErrorCode::Unknown,
@@ -424,20 +362,18 @@ impl CodexPlugin {
         Ok(None)
     }
 
-    fn runtime_start_readback(
-        &self,
-        binding: Option<&eliot_plugin::peer::journal::Binding>,
-        params: &Value,
-        view: RuntimeStartView,
-    ) -> Result<Value> {
-        let offered: eliot_plugin::peer::journal::Binding =
-            decode(params, "invalid Runtime start readback")?;
+    fn runtime_start_readback(&self, binding: Option<&Binding>, params: &Value) -> Result<Value> {
+        let offered: Binding = decode(params, "invalid Runtime start readback")?;
         if binding != Some(&offered) {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
                 "readback is not bound to this Runtime start",
             ));
         }
+        self.start_readback(&offered, RuntimeStartView::Identity)
+    }
+
+    fn start_readback(&self, offered: &Binding, view: RuntimeStartView) -> Result<Value> {
         let Some(initialized) = &self.initialized else {
             return Ok(Value::Null);
         };
@@ -471,7 +407,7 @@ impl CodexPlugin {
                 json!({"native_scope":session.native_scope, "native_ref":thread, "instance_dir":instance_dir, "manifest":manifest}),
             );
         }
-        if let Some(session) = self.task_start_subject(&offered) {
+        if let Some(session) = self.task_start_subject(offered) {
             // A pinned identity alone cannot acknowledge start or authorize input.
             if session.event_actor.is_none() {
                 return match view {

@@ -634,17 +634,9 @@ impl EventProcessor {
         self.native_scope = native_scope.clone();
         self.status.thread_id = Some(thread_id.clone());
         self.thread_model = effective["model"].as_str().map(str::to_owned);
-        let native_id = format!("codex:{thread_id}:session.ready");
-        self.commit_event(
-            "session.ready",
-            native_id,
-            json!({
-                "native_scope": native_scope,
-                "native_ref": thread_id,
-                "effective": effective,
-            }),
-        )
-        .await?;
+        let (native_id, data) =
+            eliot_plugin::session::ready_event("codex", native_scope, thread_id, effective);
+        self.commit_event("session.ready", native_id, data).await?;
         self.status.ready = true;
         self.flush_buffer().await?;
         if self.status.failure.is_some() {

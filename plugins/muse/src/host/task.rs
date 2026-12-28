@@ -1,9 +1,7 @@
 //! TaskAttempt commands over the existing Muse session and event stream.
 
 use super::*;
-use eliot_core::api::{
-    TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
-};
+use eliot_core::api::{TaskTurnAction, TaskTurnCommand, TaskTurnControlState};
 use eliot_core::{CommandScope, TaskAttemptInitialSendParams};
 
 pub(super) struct TaskSession {
@@ -374,22 +372,11 @@ impl MusePlugin {
                 _ => TaskTurnControlState::Unknown,
             }
         };
-        let receipt = TaskTurnControlReceipt {
-            scope: command.scope,
-            turn_id: command.turn_id,
-            state,
-            terminal_outcome: None,
-        };
-        if state != TaskTurnControlState::Unknown {
+        eliot_plugin::peer::task_source::control_receipt(command, state, async |event| {
             events
-                .retain_task_event("turn.notice", receipt.native_id(), receipt.source_data()?)
-                .await?;
-        }
-        serde_json::to_value(receipt).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Muse Task control receipt encoding failed",
-            )
+                .retain_task_event(&event.kind, event.native_id, event.data)
+                .await
         })
+        .await
     }
 }

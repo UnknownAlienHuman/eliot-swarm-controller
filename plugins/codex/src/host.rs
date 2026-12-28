@@ -36,11 +36,8 @@ use crate::{
     task_hooks::{HookConfig, TaskHooks},
 };
 use eliot_core::ErrorCode;
-use eliot_core::TaskSourceBatch;
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
-use eliot_core::api::{
-    TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
-};
+use eliot_core::api::{TaskTurnAction, TaskTurnCommand, TaskTurnControlState};
 use eliot_core::{
     CommandScope, CompactionFailure, CompactionFailureStage, ContextOutcome, CyberAccessProgram,
     Error, InjectArgs, InjectPoint, McpPolicy, NativeStoreBinding, Result, SecretPolicy,
@@ -60,14 +57,13 @@ use eliot_plugin::{
     resume::ResumePreflight,
     retry::{Readiness, Retry, RetryFact, RetryOperation, settle_readiness},
     session::{
-        ModelSelection, StartEffectiveReadback, StartRequestedPlan, agent_resume_subject,
-        attach_reply_diagnostics, begin_stop, decode, ensure_dedicated_reader, ensure_fresh_start,
-        ensure_no_start_input, ensure_reader_harness, frozen_start_profile, frozen_start_workspace,
-        initialize_fields_valid, is_passed_env, is_secret_name, native_no_write, not_initialized,
-        paths_equal, register_native_process, rejected_control, request_reply_ids,
-        start_effective_readback, start_ready_result, start_requested_plan,
-        target_environment as shared_target_environment, unknown_control, unknown_snapshot,
-        validate_binding, validate_identity, validate_source_plan, with_claimed_context,
+        ModelSelection, StartEffectiveReadback, StartRequestedPlan, attach_reply_diagnostics,
+        begin_stop, decode, ensure_dedicated_reader, ensure_fresh_start, ensure_reader_harness,
+        frozen_start_profile, frozen_start_workspace, initialize_fields_valid, is_passed_env,
+        is_secret_name, native_no_write, not_initialized, paths_equal, register_native_process,
+        rejected_control, request_reply_ids, start_effective_readback, start_ready_result,
+        start_requested_plan, target_environment as shared_target_environment, unknown_control,
+        unknown_snapshot, validate_binding, validate_identity, with_claimed_context,
     },
     skill,
 };

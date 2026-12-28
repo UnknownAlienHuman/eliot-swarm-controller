@@ -345,6 +345,31 @@ pub fn validate_identity(
     Ok(())
 }
 
+/// A Task can retain a native identity only after the shared session is ready.
+pub fn task_start_receipt(result: &Value, harness: &str) -> Result<Value> {
+    if result["state"] != "ready" {
+        return Err(Error::new(
+            ErrorCode::NativeReadback,
+            result["reason"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    format!("{harness} Task start did not prove a ready native session")
+                }),
+        ));
+    }
+    Ok(json!({"native_scope": result["native_scope"], "native_ref": result["native_ref"]}))
+}
+
+pub fn validate_start_identity(params: &AgentStartParams, harness: &str) -> Result<()> {
+    validate_identity(
+        &params.agent_id,
+        params.generation,
+        &params.command_id,
+        harness,
+    )
+}
+
 /// Decode typed plugin params, mapping any shape mismatch to `invalid`.
 pub fn decode<T: serde::de::DeserializeOwned>(raw: &Value, message: &str) -> Result<T> {
     serde_json::from_value(raw.clone()).map_err(|_| Error::new(ErrorCode::Invalid, message))
@@ -583,6 +608,33 @@ pub fn start_requested_plan(spec: StartRequestedPlan) -> Value {
     Value::Object(requested)
 }
 
+/// Stream identity and data stay identical for Agent publication and Task retention.
+pub fn ready_event(
+    prefix: &str,
+    scope: String,
+    subject: String,
+    effective: Value,
+) -> (String, Value) {
+    (
+        format!("{prefix}:{subject}:session.ready"),
+        json!({"native_scope": scope, "native_ref": subject, "effective": effective}),
+    )
+}
+
+pub fn encode_notice(notice: eliot_core::api::NativeNotice) -> Result<Value> {
+    serde_json::to_value(notice)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Native notice could not be encoded"))
+}
+
+/// Measure after masking literal secrets. A mask can expose a new token
+/// boundary, so rescan the complete text before truncating it.
+pub fn attach_tool_command(data: &mut Value, command: &str, policy: &SecretPolicy) {
+    use eliot_core::limits::MAX_TOOL_COMMAND_BYTES;
+    let redacted = policy.redact_text(command);
+    data["command_truncated"] = Value::Bool(redacted.len() > MAX_TOOL_COMMAND_BYTES);
+    data["command"] = Value::String(policy.redact_bounded(&redacted, MAX_TOOL_COMMAND_BYTES));
+}
+
 /// One agent.start ready result: identity, native binding, the frozen plan
 /// and its effective readback. No adapter invents its own envelope.
 pub fn start_ready_result(
@@ -732,6 +784,46 @@ pub struct ResumeSubject {
     pub native_ref: String,
     pub retained_turn: Option<String>,
     pub retained_turn_unknown: bool,
+}
+
+/// Task starts carry their own scope and may use generation zero. Only
+/// project the frozen launch fields used by the native session plan.
+pub fn task_launch_params(task: &eliot_core::TaskAttemptStartParams, id: &str) -> AgentStartParams {
+    let mut params = AgentStartParams::new(id, task.scope.r#gen, &task.scope.op_id);
+    params.profile = Some(task.profile.clone());
+    params.workspace = Some(task.workspace.clone());
+    params.target_environment = Some(task.target_environment.clone());
+    params.deadlines = Some(task.deadlines);
+    params
+}
+
+pub fn task_resume_subject(task: &eliot_core::TaskAttemptStartParams) -> Option<ResumeSubject> {
+    task.native_session.as_ref().map(|native| ResumeSubject {
+        native_scope: native.native_scope.clone(),
+        native_ref: native.native_ref.clone(),
+        retained_turn: None,
+        retained_turn_unknown: false,
+    })
+}
+
+/// Codex and Muse require retained stream readback before launching a resume.
+pub fn stream_start_subject(
+    params: &AgentStartParams,
+    harness: &str,
+) -> Result<Option<ResumeSubject>> {
+    ensure_no_start_input(params, harness)?;
+    let subject = agent_resume_subject(params, harness).map_err(|mut error| {
+        if error.code == ErrorCode::Unknown {
+            error.code = ErrorCode::NativeReadback;
+        }
+        error
+    })?;
+    validate_source_plan(
+        harness,
+        &["session", "turn", "message", "tool", "request"],
+        params.source_plan.as_ref(),
+    )?;
+    Ok(subject)
 }
 
 /// Read the optional retained subject from an Agent start.

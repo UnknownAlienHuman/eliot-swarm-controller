@@ -88,12 +88,7 @@ fn is_preemptible_read(method: &str) -> bool {
 }
 
 pub async fn run_opencode() -> Result<()> {
-    let (request_tx, requests) = mpsc::channel(16);
-    let reader = tokio::spawn(Peer::stdio().forward_requests(request_tx));
-    let result = run_attached(None, requests, None).await;
-    reader.abort();
-    let _ = reader.await;
-    result
+    Peer::serve_stdio(|requests| run_attached(None, requests, None)).await
 }
 
 pub(crate) async fn run_attached(
@@ -107,22 +102,18 @@ pub(crate) async fn run_attached(
         attachment: attachment.clone(),
         ..OpenCodePlugin::default()
     };
-    let mut native_endpoint_retired = false;
-    let mut native_retirement = Ok(());
     let mut pending_request = None;
     loop {
         let request = {
             tokio::select! {
                 biased;
                 result = RuntimeAttachment::wait_if_detached(attachment.as_ref()), if plugin.task.is_none() => {
-                    native_retirement = match result {
+                    return match result {
                         Ok(()) if plugin.binding.as_ref().is_some_and(|b| matches!(b.scope, ExecutionScope::TaskAttempt { .. })) =>
                             Err(Error::new(ErrorCode::TransportClosed, "OpenCode Task daemon-loss deadline elapsed before startup")),
                         Ok(()) => plugin.retire_lost_agent().await,
                         Err(error) => Err(error),
                     };
-                    native_endpoint_retired = true;
-                    break;
                 }
                 Some(request) = std::future::ready(pending_request.take()) => Some(request),
                 result = async {
@@ -135,13 +126,8 @@ pub(crate) async fn run_attached(
                         _ => std::future::pending().await,
                     }
                 } => {
-                    if let Err(error) = result {
-                        // The Runtime process owns the family. Its exit preserves
-                        // pending source frames for the next custody readback.
-                        native_retirement = Err(error);
-                        native_endpoint_retired = true;
-                        break;
-                    }
+                    // A failed worker leaves pending frames for custody readback.
+                    result?;
                     let owned = match (plugin.session.as_mut(), plugin.task.as_mut()) {
                         (Some(session), _) => Some((&session.events, &mut session.server)),
                         (_, Some(session)) => Some((&session.events, &mut session.server)),
@@ -149,15 +135,15 @@ pub(crate) async fn run_attached(
                     };
                     if let Some((events, server)) = owned {
                         let deadline = Instant::now() + RPC_TIMEOUT;
-                        native_retirement = timeout_at(deadline, async {
+                        let retirement = timeout_at(deadline, async {
                             events.drain_native().await?;
                             events.close().await;
                             Ok(())
                         }).await.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unknown, "OpenCode native event tail settlement timed out")));
                         server.finish_diagnostics(deadline).await;
+                        return retirement;
                     }
-                    native_endpoint_retired = true;
-                    break;
+                    return Ok(());
                 }
                 request = requests.recv() => request,
             }
@@ -212,14 +198,8 @@ pub(crate) async fn run_attached(
         }
     }
 
-    if native_endpoint_retired {
-        return native_retirement;
-    }
     let _ = plugin.shutdown_paths(true).await;
-    Err(Error::new(
-        ErrorCode::TransportClosed,
-        "OpenCode plugin input closed before shutdown completed",
-    ))
+    Err(eliot_plugin::native_lifecycle::input_closed("OpenCode"))
 }
 
 impl OpenCodePlugin {
@@ -284,16 +264,10 @@ impl OpenCodePlugin {
                 ));
             }
         }
-        let digest = journal::digest(raw)?;
-        let Some(original) = self.original_start else {
+        let digest = journal::start_digest(raw, self.original_start, "OpenCode Runtime start")?;
+        if self.original_start.is_none() {
             self.original_start = Some(digest);
             return Ok(None);
-        };
-        if digest != original {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "OpenCode Runtime start ID was reused with different input",
-            ));
         }
         if let Some(task) = &self.task {
             return task.start_receipt().map(Some);

@@ -1,4 +1,5 @@
 use super::*;
+use eliot_plugin::peer::task_source;
 
 const TASK_TERMINAL_READBACK_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -563,12 +564,8 @@ impl TaskFactSink {
         turn_id: &str,
     ) -> Result<()> {
         if let Some(input) = corrections {
-            self.retain(scope, eliot_core::NativeEvent {
-                kind: "turn.notice".to_owned(),
-                native_id: input.native_id(),
-                data: json!({"code":"task_correction_receipt", "input":input, "turn_id":turn_id}),
-                ts: None,
-            }).await?;
+            self.retain(scope, task_source::correction_receipt(input, turn_id))
+                .await?;
         }
         Ok(())
     }
@@ -628,27 +625,8 @@ impl TaskFactSink {
         scope: &CommandScope,
         mut event: eliot_core::NativeEvent,
     ) -> Result<()> {
-        self.runtime.secrets.redact_values(&mut event.data);
-        if self.runtime.secrets.contains_native_key(&event.data)
-            || self
-                .runtime
-                .secrets
-                .contains_sensitive_output(&event.native_id)
-        {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "Task native fact has a secret source binding",
-            ));
-        }
-        let batch_id = eliot_core::api::inference::sha256_hex(
-            format!("{}\0{}", scope.op_id, event.native_id).as_bytes(),
-        );
-        let batch = TaskSourceBatch {
-            scope: scope.clone(),
-            batch_id,
-            cursor: Some(event.native_id.clone()),
-            events: vec![event],
-        };
+        task_source::redact(&self.runtime.secrets, &event.native_id, &mut event.data)?;
+        let batch = task_source::batch(scope.clone(), vec![event])?;
         let retained = tokio::time::timeout(
             RPC_TIMEOUT,
             self.sink.retain_task(batch, &self.runtime.journal),

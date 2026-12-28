@@ -471,6 +471,18 @@ where
 }
 
 impl Peer<Stdin> {
+    /// A standalone host owns its stdin reader until dispatch exits.
+    pub async fn serve_stdio<F: Future<Output = Result<()>>>(
+        run: impl FnOnce(mpsc::Receiver<(RpcRequest, PeerClient)>) -> F,
+    ) -> Result<()> {
+        let (tx, requests) = mpsc::channel(16);
+        let reader = tokio::spawn(Self::stdio().forward_requests(tx));
+        let result = run(requests).await;
+        reader.abort();
+        let _ = reader.await;
+        result
+    }
+
     /// Connect the Eliot plugin peer to the process's stdin and stdout.
     pub fn stdio() -> Self {
         Self::from_io(stdin(), stdout())

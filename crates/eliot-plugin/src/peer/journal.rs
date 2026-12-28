@@ -36,6 +36,19 @@ impl Binding {
     }
 }
 
+impl From<&crate::AgentStartParams> for Binding {
+    fn from(params: &crate::AgentStartParams) -> Self {
+        Self {
+            scope: ExecutionScope::AgentGeneration {
+                agent_id: params.agent_id.clone(),
+                generation: params.generation,
+            },
+            start_op_id: params.command_id.clone(),
+            start_rev: None,
+        }
+    }
+}
+
 impl From<&CommandScope> for Binding {
     fn from(scope: &CommandScope) -> Self {
         Self {
@@ -999,6 +1012,23 @@ fn sync_parent(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Compare the original wire input before consulting any retained start receipt.
+/// Each host records the first digest only at its native admission boundary.
+pub fn start_digest(
+    raw: &serde_json::Value,
+    original: Option<[u8; 32]>,
+    operation: &str,
+) -> Result<[u8; 32]> {
+    let supplied = digest(raw)?;
+    if original.is_some_and(|prior| prior != supplied) {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            format!("{operation} ID was reused with different input"),
+        ));
+    }
+    Ok(supplied)
+}
+
 pub fn digest(value: &serde_json::Value) -> Result<[u8; 32]> {
     canonical_json_sha256(value)
         .map_err(|_| integrity("Runtime payload digest could not be computed"))
@@ -1223,7 +1253,7 @@ mod source_qualification_tests {
         };
         let digest = digest(&serde_json::to_value(&batch).unwrap()).unwrap();
         let frame = writer.source(Batch::Task(batch), digest).await.unwrap();
-        let (published, signal) = watch::channel(false);
+        let (published, signal) = watch::channel(());
         drop(published);
         let budget = Duration::from_secs(5);
         let reason = "test source settlement still pending";

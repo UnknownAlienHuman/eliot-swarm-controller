@@ -385,12 +385,7 @@ impl EventProcessor {
                 self.commit_event(
                     "turn.notice",
                     native_id,
-                    serde_json::to_value(notice).map_err(|_| {
-                        Error::new(
-                            ErrorCode::Internal,
-                            "Muse retry notice could not be encoded",
-                        )
-                    })?,
+                    eliot_plugin::session::encode_notice(notice)?,
                 )
                 .await?;
             }

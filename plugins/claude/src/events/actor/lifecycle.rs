@@ -5,7 +5,7 @@ use super::{
 use crate::native::ClaudeClient;
 use crate::native::types::{CommandLifecycle, InitMcpServer, init_mcp_servers};
 use eliot_core::limits::MAX_COMMAND_ID_BYTES;
-use eliot_core::{ContextItem, Error, ErrorCode, Result, SecretPolicy};
+use eliot_core::{ContextItem, Error, ErrorCode, Result};
 use eliot_plugin::session::next_input_outcomes;
 use eliot_plugin::usage::FirstCallUsage;
 use serde_json::{Value, json};
@@ -55,17 +55,9 @@ impl EventProcessor {
         }
         self.native = Some(native);
         self.status.session_id = Some(session_id.clone());
-        let native_id = format!("claude:{session_id}:session.ready");
-        self.commit_event(
-            "session.ready",
-            native_id,
-            json!({
-                "native_scope": native_scope,
-                "native_ref": session_id,
-                "effective": effective,
-            }),
-        )
-        .await?;
+        let (native_id, data) =
+            eliot_plugin::session::ready_event("claude", native_scope, session_id, effective);
+        self.commit_event("session.ready", native_id, data).await?;
         self.status.ready = true;
         if self.status.failure.is_some() {
             return Err(Error::new(
@@ -422,12 +414,11 @@ impl EventProcessor {
         let Some(servers) = init_mcp_servers(record) else {
             return;
         };
-        let policy = SecretPolicy::new(self.secrets.iter().cloned());
         let redacted = servers
             .into_iter()
             .map(|server| InitMcpServer {
-                name: policy.redact_text(&server.name),
-                status: policy.redact_text(&server.status),
+                name: self.secrets.redact_text(&server.name),
+                status: self.secrets.redact_text(&server.status),
             })
             .collect::<Vec<_>>();
         if redacted

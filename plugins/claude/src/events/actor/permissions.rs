@@ -3,7 +3,7 @@ use super::{EventProcessor, NativeControlRequestSubtype, NativeReplyState, Pendi
 use crate::native::ClaudeClient;
 use crate::native::types::{CanUseToolBody, PermissionResult};
 use eliot_core::requests::{ApprovalChoice, ApprovalDecision, ApprovalRequest};
-use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
+use eliot_core::{Error, ErrorCode, Result};
 use eliot_plugin::MAX_EVENT_BYTES;
 use eliot_plugin::session::{
     EVENT_DEADLINE, approval_reply_args, native_no_write, rejected_control, request_event_id,
@@ -241,7 +241,8 @@ impl EventProcessor {
             ));
         }
         if self.task.is_some() {
-            let tool = SecretPolicy::new(&self.secrets)
+            let tool = self
+                .secrets
                 .redact_bounded(&body.tool_name, eliot_core::limits::MAX_TOOL_COMMAND_BYTES);
             let reason = format!(
                 "Claude Task lacks permission for {tool}; interactive approval is unavailable"
@@ -300,7 +301,6 @@ impl EventProcessor {
             }
             return Err(error);
         }
-        let policy = SecretPolicy::new(self.secrets.iter().cloned());
         // The public approval fact carries only a neutral summary (the
         // decision-relevant operation: command/description/cwd and file/path
         // targets from the native ask, composed as plain text, not a native
@@ -308,7 +308,9 @@ impl EventProcessor {
         // private in the retained pending struct below. The composed
         // summary is redacted before commit and bounded; an oversized event
         // takes the existing event-bound gap path via the size check below.
-        let summary = policy.redact_text(&approval_summary(&body.tool_name, body.input.as_ref()));
+        let summary = self
+            .secrets
+            .redact_text(&approval_summary(&body.tool_name, body.input.as_ref()));
         let approval = ApprovalRequest {
             summary,
             choices: vec![

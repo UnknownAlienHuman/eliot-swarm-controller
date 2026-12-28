@@ -23,7 +23,7 @@ use eliot_core::{
     ContextItem, Error, PendingRequest, ProviderRestriction, ProviderRestrictionKind, Result,
     SecretPolicy, SessionUsage, TurnUsage,
     api::{AGENT_NOTICE_MESSAGE_CHARS, NativeNotice, NativeNoticeKind},
-    limits::{MAX_NATIVE_INBOUND_FRAME_BYTES, MAX_TOOL_COMMAND_BYTES},
+    limits::MAX_NATIVE_INBOUND_FRAME_BYTES,
 };
 use eliot_plugin::{
     CommitSink, MAX_EVENT_BYTES, PeerClient,
@@ -401,7 +401,7 @@ struct EventProcessor {
     credential: String,
     agent_id: String,
     generation: i64,
-    secrets: Vec<String>,
+    secrets: SecretPolicy,
     status: EventStatus,
     buffer: EarlyEventBuffer<SseEnvelope>,
     gap_number: u64,
@@ -794,12 +794,9 @@ impl EventHandle {
 impl EventProcessor {
     fn new(http: OpenCodeHttp, host: PeerClient, config: EventConfig) -> Self {
         let mut sink = CommitSink::new(host.clone(), config.credential.clone());
+        let secrets = SecretPolicy::new(config.secrets);
         if let Some((journal, daemon)) = config.runtime_source {
-            sink.bind_agent_journal(
-                journal,
-                daemon,
-                eliot_core::SecretPolicy::new(&config.secrets),
-            );
+            sink.bind_agent_journal(journal, daemon, secrets.clone());
         }
         Self {
             http,
@@ -810,7 +807,7 @@ impl EventProcessor {
             credential: config.credential,
             agent_id: config.agent_id,
             generation: config.generation,
-            secrets: config.secrets,
+            secrets,
             status: EventStatus::default(),
             buffer: EarlyEventBuffer::new(),
             gap_number: 0,
@@ -1253,17 +1250,9 @@ impl EventProcessor {
         }
         self.status.session_id = Some(session_id.clone());
         self.expected_seq = expected_seq;
-        let native_id = format!("opencode:{session_id}:session.ready");
-        self.commit_event(
-            "session.ready",
-            native_id,
-            json!({
-                "native_scope": native_scope,
-                "native_ref": session_id,
-                "effective": effective,
-            }),
-        )
-        .await?;
+        let (native_id, data) =
+            eliot_plugin::session::ready_event("opencode", native_scope, session_id, effective);
+        self.commit_event("session.ready", native_id, data).await?;
         self.status.ready = true;
         if self.status.failure.is_some() {
             return Err(Error::new(
@@ -1820,8 +1809,7 @@ impl EventProcessor {
         if self.status.session_id.as_deref() != Some(retry.session_id.as_str()) {
             return Ok(());
         }
-        let secrets = SecretPolicy::new(self.secrets.iter().cloned());
-        let message = secrets.redact_text(&retry.error.message);
+        let message = self.secrets.redact_text(&retry.error.message);
         let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut chars = message.chars();
         let message: String = chars.by_ref().take(AGENT_NOTICE_MESSAGE_CHARS).collect();
@@ -1842,12 +1830,7 @@ impl EventProcessor {
             &envelope.id,
             "turn.notice",
         )?;
-        let data = serde_json::to_value(notice).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "OpenCode retry notice could not be encoded",
-            )
-        })?;
+        let data = eliot_plugin::session::encode_notice(notice)?;
         self.commit_event("turn.notice", native_id, data).await
     }
 
@@ -2169,7 +2152,7 @@ impl EventProcessor {
                     cwd.len() <= 4096
                         && Path::new(cwd).is_absolute()
                         && !cwd.chars().any(char::is_control)
-                        && !SecretPolicy::new(self.secrets.iter().cloned()).contains_text(cwd)
+                        && !self.secrets.contains_text(cwd)
                 })
                 .map(str::to_owned)
         } else {
@@ -2182,11 +2165,7 @@ impl EventProcessor {
             .and_then(Value::as_str)
             .filter(|command| !command.trim().is_empty())
         {
-            let policy = SecretPolicy::new(self.secrets.iter().cloned());
-            let redacted = policy.redact_text(command);
-            data["command_truncated"] = json!(redacted.len() > MAX_TOOL_COMMAND_BYTES);
-            data["command"] =
-                Value::String(policy.redact_bounded(&redacted, MAX_TOOL_COMMAND_BYTES));
+            eliot_plugin::session::attach_tool_command(&mut data, command, &self.secrets);
         }
         if serde_json::to_vec(&data).map_or(true, |bytes| bytes.len() > MAX_EVENT_BYTES) {
             return self
@@ -2272,7 +2251,6 @@ impl EventProcessor {
         let tool = part.name.clone().unwrap_or_else(|| "tool".to_owned());
         let write_path = part.write_path.take();
         let shell_cwd = part.shell_cwd.take();
-        let secrets = SecretPolicy::new(self.secrets.iter().cloned());
         let mut data = json!({
             "command_id": command_id,
             "turn_id": turn_id,
@@ -2300,7 +2278,7 @@ impl EventProcessor {
                 data["exit_code"] = json!(0);
             }
         }
-        attach_native_error(&mut data, native_error.as_deref(), &secrets);
+        attach_native_error(&mut data, native_error.as_deref(), &self.secrets);
         if output_truncated && let Some(native_error) = data.get_mut("native_error") {
             native_error["truncated"] = json!(true);
         }
@@ -2323,7 +2301,6 @@ impl EventProcessor {
                 &tool,
                 write_path.as_deref(),
                 &envelope.data,
-                &secrets,
             )
             .await?;
         }
@@ -2340,7 +2317,6 @@ impl EventProcessor {
         tool: &str,
         write_path: Option<&str>,
         data: &Value,
-        policy: &SecretPolicy,
     ) -> Result<()> {
         let files = data["metadata"]["files"].as_array();
         let paths: Vec<_> = match (tool, files) {
@@ -2353,7 +2329,7 @@ impl EventProcessor {
         };
         for (index, path) in paths.iter().take(MAX_TOOL_PARTS).enumerate() {
             if let Some(edit_path) =
-                eliot_plugin::edit_path::evidence(self.http.directory(), path, policy)
+                eliot_plugin::edit_path::evidence(self.http.directory(), path, &self.secrets)
             {
                 let id = native_event_id(
                     &terminal.session_id,
@@ -2592,14 +2568,13 @@ impl EventProcessor {
     ) -> Result<()> {
         let command_id = input.command_id.as_str();
         let turn_id = input.turn_id.as_str();
-        let secrets = SecretPolicy::new(self.secrets.iter().cloned());
         if let Some(readback) = readback
             && let Some(text) = readback.final_text.as_deref()
         {
             let data = json!({
                 "command_id": command_id,
                 "turn_id": turn_id,
-                "text": secrets.redact_text(text),
+                "text": self.secrets.redact_text(text),
             });
             let native_id = native_event_id(
                 &terminal.session_id,
@@ -2623,11 +2598,13 @@ impl EventProcessor {
             terminal,
             readback,
             terminal_event_created_ms,
-            &secrets,
+            &self.secrets,
         );
         if let Some(model) = self.active_model.take() {
-            data["effective_model"] =
-                json!(secrets.redact_text(&format!("{}/{}", model.provider_id, model.id)));
+            data["effective_model"] = json!(
+                self.secrets
+                    .redact_text(&format!("{}/{}", model.provider_id, model.id))
+            );
         }
         data["outcome"] = json!(outcome);
         data["native_status"] = json!(event_type);
@@ -2834,11 +2811,12 @@ impl EventProcessor {
                 "OpenCode native request identity is ambiguous",
             ));
         }
-        let secrets = SecretPolicy::new(self.secrets.iter().cloned());
         if let Some(existing) = self.pending_requests.get(&pending.id) {
             if existing.request.turn_id != pending.turn_id
                 || existing.request.kind != pending.kind
-                || !secrets.same_redacted_values(&existing.request.details, &pending.details)
+                || !self
+                    .secrets
+                    .same_redacted_values(&existing.request.details, &pending.details)
             {
                 self.record_gap("OpenCode native request offer changed after opening")
                     .await?;
@@ -2882,7 +2860,7 @@ impl EventProcessor {
                 "OpenCode public request view could not be normalized",
             ));
         };
-        let committed = secrets.redacted_values(public_details);
+        let committed = self.secrets.redacted_values(public_details);
         let guard_commands = (pending.kind == "approval"
             && pending.details["action"].as_str().is_some_and(|action| {
                 action.eq_ignore_ascii_case("shell") || action.eq_ignore_ascii_case("bash")

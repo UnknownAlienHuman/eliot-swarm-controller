@@ -9,9 +9,12 @@ use eliot_core::{
 };
 use eliot_plugin::{
     PeerClient,
-    peer::{journal::Journal, task_source::TaskPublisher},
+    peer::{
+        journal::Journal,
+        task_source::{self, TaskPublisher},
+    },
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::Arc;
 
 pub(crate) type TaskSource = Arc<Source>;
@@ -83,15 +86,7 @@ impl Source {
                 "Claude Task publisher ended",
             ));
         }
-        if self.policy.contains_native_key(&data)
-            || self.policy.contains_sensitive_output(&native_id)
-        {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "Claude Task event contains a credential",
-            ));
-        }
-        self.policy.redact_values(&mut data);
+        task_source::redact(&self.policy, &native_id, &mut data)?;
         let mut events = vec![NativeEvent {
             kind: kind.into(),
             native_id,
@@ -101,11 +96,10 @@ impl Source {
         if kind == "turn.started"
             && let Some(corrections) = input.and_then(|input| input.corrections.as_ref())
         {
-            events.push(NativeEvent {
-                kind: "turn.notice".into(), native_id: corrections.native_id(),
-                data: json!({"code":"task_correction_receipt", "input":corrections, "turn_id":events[0].data["turn_id"]}),
-                ts: None,
-            });
+            events.push(task_source::correction_receipt(
+                corrections,
+                &events[0].data["turn_id"],
+            ));
         }
         let scope = input.map_or(&self.scope, |input| &input.scope);
         self.publisher.retain(scope.clone(), events).await

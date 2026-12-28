@@ -150,23 +150,7 @@ fn owner_rules_session_meta(
 }
 
 fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
-    let root = eliot_plugin::acp::env::without_verbatim_prefix(input.root);
-    let plan = match input.task {
-        Some(task) => crate::profile::Plan::for_task(
-            input.params,
-            input.credential,
-            input.hook_token.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "Antigravity Task start has no hook token",
-                )
-            })?,
-            &root,
-            task,
-        )?,
-        None => crate::profile::Plan::new(input.params, input.credential, input.hook_token, &root)?,
-    };
-    Ok(Box::new(plan))
+    Ok(Box::new(crate::profile::Plan::build(&input)?))
 }
 
 fn resolve_configure_target(

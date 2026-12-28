@@ -4,12 +4,10 @@ use crate::{
     PeerClient,
     peer::{
         journal::{self, Journal},
-        task_source::TaskPublisher,
+        task_source::{self, TaskPublisher},
     },
 };
-use eliot_core::api::{
-    TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
-};
+use eliot_core::api::{TaskTurnAction, TaskTurnCommand, TaskTurnControlState};
 use eliot_core::{
     CommandScope, Error, ErrorCode, NativeEvent, Result, SecretPolicy,
     TaskAttemptInitialSendParams, TaskNativeSession,
@@ -72,23 +70,22 @@ impl TaskSource {
         native_id: String,
         mut data: Value,
     ) -> Result<()> {
-        self.secrets.redact_values(&mut data);
-        if self.secrets.contains_sensitive_output(&native_id)
-            || self.secrets.contains_native_key(&data)
-        {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                format!(
-                    "{} Task source contains a secret binding",
-                    super::vendor::label()
-                ),
-            ));
-        }
+        task_source::redact(&self.secrets, &native_id, &mut data)?;
         let scope = self.event_scope(
             data.get("command_id").and_then(Value::as_str),
             data.get("turn_id").and_then(Value::as_str),
         )?;
-        self.retain_scoped(scope, kind, native_id, data).await
+        self.publisher
+            .retain(
+                scope,
+                vec![NativeEvent {
+                    kind: kind.into(),
+                    native_id,
+                    data,
+                    ts: None,
+                }],
+            )
+            .await
     }
 
     pub(crate) fn event_scope(
@@ -136,26 +133,6 @@ impl TaskSource {
             ));
         }
         Ok(self.scope.clone())
-    }
-
-    async fn retain_scoped(
-        &self,
-        scope: CommandScope,
-        kind: &str,
-        native_id: String,
-        data: Value,
-    ) -> Result<()> {
-        self.publisher
-            .retain(
-                scope,
-                vec![NativeEvent {
-                    kind: kind.to_owned(),
-                    native_id,
-                    data,
-                    ts: None,
-                }],
-            )
-            .await
     }
 
     fn register_input(&self, operation_id: &str, scope: &CommandScope) -> Result<()> {
@@ -247,13 +224,12 @@ impl TaskSource {
                     ),
                 )
             })?;
-        self.retain_scoped(
-            scope,
-            "turn.notice",
-            corrections.native_id(),
-            json!({"code":"task_correction_receipt", "input":corrections, "turn_id":turn_id}),
-        )
-        .await
+        self.publisher
+            .retain(
+                scope,
+                vec![task_source::correction_receipt(corrections, turn_id)],
+            )
+            .await
     }
 
     pub(crate) async fn require_settled(&self) -> Result<()> {
@@ -546,26 +522,12 @@ impl TaskRuntime {
                 }
             }
         };
-        let receipt = TaskTurnControlReceipt {
-            scope: command.scope,
-            turn_id: command.turn_id,
-            state,
-            terminal_outcome: None,
-        };
-        if state != TaskTurnControlState::Unknown {
+        task_source::control_receipt(command, state, async |event| {
             self.source
-                .retain("turn.notice", receipt.native_id(), receipt.source_data()?)
-                .await?;
-        }
-        serde_json::to_value(receipt).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                format!(
-                    "{} Task control receipt could not be encoded",
-                    super::vendor::label()
-                ),
-            )
+                .retain(&event.kind, event.native_id, event.data)
+                .await
         })
+        .await
     }
 
     pub(crate) async fn initial_readback(&self, raw: &Value) -> Result<Value> {

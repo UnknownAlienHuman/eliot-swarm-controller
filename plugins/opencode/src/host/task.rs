@@ -1,31 +1,23 @@
 //! TaskAttempt binding for the same OpenCode server and event reader.
 
 use super::*;
-use eliot_core::api::{
-    TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
-};
+use eliot_core::api::{TaskTurnAction, TaskTurnCommand, TaskTurnControlState};
 use eliot_core::{
     CommandScope, NativeEvent, TaskAttemptInitialSendParams, TaskAttemptStartParams,
-    TaskNativeSession, TaskSourceBatch,
+    TaskNativeSession,
 };
-use eliot_plugin::{
-    CommitSink,
-    peer::task_source::{self, PublicationErrors},
-};
+use eliot_plugin::peer::task_source::{self, TaskClock, TaskPublisher};
 use tokio::task::JoinHandle;
 
 #[derive(Clone)]
 pub(crate) struct TaskSource {
     scope: CommandScope,
-    journal: Journal,
-    sink: std::sync::Arc<CommitSink>,
-    retained: watch::Sender<u64>,
-    published: watch::Receiver<bool>,
+    publisher: TaskPublisher,
     secrets: SecretPolicy,
     peer: PeerClient,
     credential: String,
     progress: std::sync::Arc<eliot_plugin::runtime_progress::RuntimeProgressPulse>,
-    activity: watch::Sender<TaskActivity>,
+    turn_started_at: watch::Sender<Option<TaskClock>>,
     interrupt_guard: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -46,91 +38,40 @@ impl TaskSource {
         scope: &CommandScope,
         kind: &str,
         native_id: String,
-        mut data: Value,
+        data: Value,
     ) -> Result<()> {
-        if kind == "turn.completed"
-            && let Some(started) = self.activity.borrow().turn
-            && let Some(elapsed) = started.elapsed_ms()?
-        {
-            data["active_elapsed_ms"] = json!(elapsed);
-        }
-        self.secrets.redact_values(&mut data);
-        if self.secrets.contains_native_key(&data)
-            || self.secrets.contains_sensitive_output(&native_id)
-        {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "OpenCode Task source contains a secret binding",
-            ));
-        }
-        let batch = TaskSourceBatch {
-            scope: scope.clone(),
-            batch_id: eliot_core::task_revision_digest(
-                format!("{}\0{native_id}", scope.op_id).as_bytes(),
-            ),
-            cursor: Some(native_id.clone()),
-            events: vec![NativeEvent {
-                kind: kind.to_owned(),
+        self.retain_event(
+            scope,
+            NativeEvent {
+                kind: kind.into(),
                 native_id,
                 data,
                 ts: None,
-            }],
-        };
-        self.sink.retain_task(batch, &self.journal).await?;
-        if kind == "turn.completed" {
-            self.activity.send_replace(TaskActivity::default());
+            },
+        )
+        .await
+    }
+
+    async fn retain_event(&self, scope: &CommandScope, mut event: NativeEvent) -> Result<()> {
+        let terminal = event.kind == "turn.completed";
+        if terminal
+            && let Some(started) = *self.turn_started_at.borrow()
+            && let Some(elapsed) =
+                task_source::task_active_elapsed_ms(started, task_source::task_clock_now()?)
+        {
+            event.data["active_elapsed_ms"] = json!(elapsed);
         }
-        self.retained
-            .send_modify(|retained| *retained = retained.wrapping_add(1));
+        task_source::redact(&self.secrets, &event.native_id, &mut event.data)?;
+        self.publisher.retain(scope.clone(), vec![event]).await?;
+        if terminal {
+            self.turn_started_at.send_replace(None);
+        }
         Ok(())
     }
 
     pub(crate) async fn require_settled(&self) -> Result<()> {
-        task_source::require_settled(
-            &self.journal,
-            self.published.clone(),
-            RPC_TIMEOUT,
-            "OpenCode Task source has unacknowledged facts",
-        )
-        .await
+        self.publisher.require_settled("OpenCode").await
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct ActiveInstant {
-    #[cfg(windows)]
-    since: u64,
-    #[cfg(not(windows))]
-    since: std::time::Instant,
-}
-
-impl ActiveInstant {
-    pub(super) fn now() -> Result<Self> {
-        #[cfg(windows)]
-        let since = eliot_plugin::native_transport::process_birth_boundary()?;
-        #[cfg(not(windows))]
-        let since = std::time::Instant::now();
-        Ok(Self { since })
-    }
-
-    pub(super) fn elapsed_ms(self) -> Result<Option<u64>> {
-        let now = Self::now()?;
-        #[cfg(windows)]
-        return Ok(now
-            .since
-            .checked_sub(self.since)
-            .map(|ticks| ticks / 10_000));
-        #[cfg(not(windows))]
-        Ok(now
-            .since
-            .checked_duration_since(self.since)
-            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok()))
-    }
-}
-
-#[derive(Clone, Default)]
-struct TaskActivity {
-    turn: Option<ActiveInstant>,
 }
 
 fn worker_exit(result: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
@@ -176,6 +117,7 @@ async fn watch_runtime(
         && events.check_turn(turn).await?
     {
         source
+            .publisher
             .journal
             .begin(
                 notice,
@@ -317,12 +259,12 @@ impl TaskSession {
                 ));
             };
             if let Some(corrections) = &previous.corrections {
-                self.source.retain_for_scope(
-                    &previous.scope,
-                    "turn.notice",
-                    corrections.native_id(),
-                    json!({"code":"task_correction_receipt", "input":corrections, "turn_id":turn_id}),
-                ).await?;
+                self.source
+                    .retain_event(
+                        &previous.scope,
+                        task_source::correction_receipt(corrections, turn_id),
+                    )
+                    .await?;
             }
             return Ok(json!({"turn_id":turn_id}));
         }
@@ -352,10 +294,9 @@ impl TaskSession {
                 "OpenCode Task input does not follow the exact retained terminal turn",
             ));
         }
-        let started = ActiveInstant::now()?;
         self.source
-            .activity
-            .send_modify(|activity| activity.turn = Some(started));
+            .turn_started_at
+            .send_replace(Some(task_source::task_clock_now()?));
         let scope = params.scope.clone();
         let previous_command = self.turn.take().map(|previous| {
             let id = previous.command_id.clone();
@@ -396,14 +337,19 @@ impl TaskSession {
                 let error = native_effect_error(outcome);
                 if error.code == ErrorCode::NativeNotDispatched {
                     self.turn = previous_command.and_then(|id| self.prior_turns.remove(&id));
-                    self.source.activity.send_replace(TaskActivity::default());
+                    self.source.turn_started_at.send_replace(None);
                 }
                 return Err(error);
             }
         };
         self.turn.as_mut().expect("original input retained").turn_id = Some(turn_id.clone());
         if let Some(corrections) = &params.corrections {
-            self.source.retain_for_scope(&scope, "turn.notice", corrections.native_id(), json!({"code":"task_correction_receipt", "input":corrections, "turn_id":turn_id})).await?;
+            self.source
+                .retain_event(
+                    &scope,
+                    task_source::correction_receipt(corrections, &turn_id),
+                )
+                .await?;
         }
         if scope.rev > self.scope.rev {
             self.scope = scope.clone();
@@ -441,23 +387,10 @@ impl TaskSession {
             }
             TaskTurnAction::Interrupt => TaskTurnControlState::Refused,
         };
-        let receipt = TaskTurnControlReceipt {
-            scope: command.scope,
-            turn_id: command.turn_id,
-            state,
-            terminal_outcome: None,
-        };
-        if state != TaskTurnControlState::Unknown {
-            self.source
-                .retain_for_scope(
-                    &self.scope,
-                    "turn.notice",
-                    receipt.native_id(),
-                    receipt.source_data()?,
-                )
-                .await?;
-        }
-        encode(&receipt)
+        task_source::control_receipt(command, state, async |event| {
+            self.source.retain_event(&self.scope, event).await
+        })
+        .await
     }
 
     pub(super) async fn stop(&mut self, best_effort: bool) -> Result<()> {
@@ -768,39 +701,26 @@ impl OpenCodePlugin {
             native_scope,
             native_ref,
         };
-        let (retained, retained_rx) = watch::channel(0);
-        let (published, published_rx) = watch::channel(false);
-        let (activity, _) = watch::channel(TaskActivity::default());
+        let (source_publisher, publisher) = TaskPublisher::start(
+            journal,
+            initialized.credential.clone(),
+            peer.clone(),
+            daemon.clone(),
+            RPC_TIMEOUT,
+            "OpenCode",
+        );
         let source = TaskSource {
             scope: params.scope.clone(),
-            journal: journal.clone(),
-            sink: std::sync::Arc::new(CommitSink::new(
-                peer.clone(),
-                initialized.credential.clone(),
-            )),
-            retained,
-            published: published_rx,
+            publisher: source_publisher,
             secrets: SecretPolicy::new(&secrets),
             peer: peer.clone().following(daemon.clone()),
             credential: initialized.credential.clone(),
             progress: std::sync::Arc::new(
                 eliot_plugin::runtime_progress::RuntimeProgressPulse::default(),
             ),
-            activity,
+            turn_started_at: watch::Sender::new(None),
             interrupt_guard: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         };
-        let publisher = tokio::spawn(task_source::publish(
-            journal,
-            initialized.credential.clone(),
-            retained_rx,
-            daemon.clone(),
-            published,
-            RPC_TIMEOUT,
-            PublicationErrors {
-                attachment_closed: "OpenCode Runtime attachment closed".into(),
-                non_task_frame: "OpenCode Task source has a non-Task frame".into(),
-            },
-        ));
         let events = crate::events::spawn(
             frames,
             stream,

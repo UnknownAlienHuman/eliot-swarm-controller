@@ -17,6 +17,7 @@ use crate::{
     AgentStartParams,
     native_transport::{NativeLabels, NativeLaunch},
     protocol::NativeDeleteParams,
+    session::{self, TargetEnvironment},
 };
 
 use super::{InitializeResult, SessionResult};
@@ -79,6 +80,65 @@ pub struct PlanInput<'a> {
     /// when only validating a start.
     pub root: &'a Path,
     pub task: Option<&'a TaskAttemptStartParams>,
+}
+
+impl PlanInput<'_> {
+    pub fn profile(&self) -> Result<&serde_json::Map<String, Value>> {
+        session::ensure_no_start_input(self.params, label())?;
+        if self.task.is_none() {
+            session::validate_source_plan(
+                label(),
+                super::FAMILIES,
+                self.params.source_plan.as_ref(),
+            )?;
+        }
+        let profile = session::frozen_start_profile(self.params, label(), vendor().harness)?;
+        if profile.get("native_subagents").and_then(Value::as_str) != Some("allow") {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "{} cannot disable native subagents; set native_subagents = \"allow\" explicitly to launch",
+                    label()
+                ),
+            ));
+        }
+        Ok(profile)
+    }
+
+    pub fn environment(
+        &self,
+        pass_env: Option<&Value>,
+    ) -> Result<(TargetEnvironment, super::mcp::SwarmMcp)> {
+        use super::mcp::SwarmMcp;
+        let params = self.params;
+        let mut env =
+            session::target_environment(params.target_environment.as_ref(), pass_env, label())?;
+        #[cfg(windows)]
+        super::env::prepend_system32_to_path(&mut env.variables)?;
+        let mcp = if let Some(task) = self.task {
+            env.secrets.push(task.task_credential.clone());
+            SwarmMcp::for_task(task)?
+        } else {
+            let agent = session::agent_mcp_environment(
+                params.mcp_environment.as_ref(),
+                &params.agent_id,
+                params.generation,
+                label(),
+            )?;
+            env.secrets.extend(agent.secrets);
+            SwarmMcp::require(&agent.variables, &params.agent_id, params.generation)?
+        };
+        env.secrets.push(self.credential.to_owned());
+        env.secrets.extend(self.hook_token.map(str::to_owned));
+        Ok((env, mcp))
+    }
+
+    pub fn resume(&self) -> Result<Option<session::ResumeSubject>> {
+        match self.task {
+            Some(task) => Ok(session::task_resume_subject(task)),
+            None => session::agent_resume_subject(self.params, label()),
+        }
+    }
 }
 
 /// A resolved `configure` target: the effective native selectors the session
