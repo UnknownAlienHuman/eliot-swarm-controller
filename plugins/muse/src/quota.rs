@@ -172,16 +172,12 @@ fn unavailable(reason: &str) -> Value {
 }
 
 pub(crate) fn quota_evidence(details: &Value, model: Option<&str>) -> Option<QuotaEvidence> {
-    let (windows, paired) = usage_pair_window_set(details)?;
+    let windows = usage_window_set(details)?;
     let complete = windows.len() == 2;
-    let weekly = paired
-        .then(|| details.get("usage").unwrap_or(details).get("weekly"))
-        .flatten();
     let applicable = windows
         .into_iter()
         .filter_map(|raw| {
-            let (mut window, mapping) = quota::projection::mapped_window(raw, &[], &[], model)?;
-            window.weekly |= weekly.is_some_and(|weekly| core::ptr::eq(raw, weekly));
+            let (window, mapping) = quota::projection::mapped_window(raw, &[], &[], model)?;
             Some((window, mapping))
         })
         .collect();
@@ -191,38 +187,15 @@ pub(crate) fn quota_evidence(details: &Value, model: Option<&str>) -> Option<Quo
     })
 }
 
-/// Live and legacy usage pairs expose account usage bounds even without a windows array.
+/// Account usage bounds from the live `windows` array; anything else has none.
 pub(crate) fn quota_usage_windows(details: &Value, now: i64) -> Vec<QuotaWindowBounds> {
-    if details["windows"].as_array().is_some() {
-        return quota::projection::account_usage_windows(details, now);
-    }
-    let usage = details.get("usage").unwrap_or(details);
-    [
-        ("window", "5-hour", None),
-        ("weekly", "Weekly", Some(10_080)),
-    ]
-    .into_iter()
-    .filter_map(|(key, label, duration)| {
-        quota::projection::usage_bound(label, &usage[key], duration, now)
-    })
-    .collect()
+    quota::projection::account_usage_windows(details, now)
 }
 
-/// Accept live usage pairs, legacy top-level pairs and retained window observations.
-fn usage_pair_window_set(details: &Value) -> Option<(Vec<&Value>, bool)> {
-    if let Some(windows) = details["windows"]
+/// Quota windows from the live `windows` array.
+fn usage_window_set(details: &Value) -> Option<Vec<&Value>> {
+    let windows = details["windows"]
         .as_array()
-        .filter(|windows| !windows.is_empty())
-    {
-        return Some((windows.iter().collect(), false));
-    }
-    let usage = details
-        .get("usage")
-        .filter(|value| value.is_object())
-        .unwrap_or(details);
-    let windows: Vec<_> = ["window", "weekly"]
-        .into_iter()
-        .filter_map(|key| usage.get(key).filter(|window| window.is_object()))
-        .collect();
-    (!windows.is_empty()).then_some((windows, true))
+        .filter(|windows| !windows.is_empty())?;
+    Some(windows.iter().collect())
 }

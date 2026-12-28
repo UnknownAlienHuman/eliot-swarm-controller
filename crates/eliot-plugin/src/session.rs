@@ -239,14 +239,11 @@ fn is_mcp_only_scope_name(name: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ELIOT_OWNER_"))
 }
 
-/// Resolve the exact Agent identity for one private MCP server. The normal
-/// path uses the daemon's separate MCP environment. The legacy fallback reads
-/// scoped fields from old target environments; ordinary target mapping still
+/// Resolve the exact Agent identity for one private MCP server from the
+/// daemon's separate MCP environment; ordinary target mapping still
 /// removes data-root and Owner variables before native child launch.
 pub fn agent_mcp_environment(
     mcp_environment: Option<&Value>,
-    target_environment_value: Option<&Value>,
-    pass_agent_identity_to_shell: Option<bool>,
     agent_id: &str,
     generation: i64,
     harness: &str,
@@ -258,32 +255,12 @@ pub fn agent_mcp_environment(
         "ELIOT_AGENT_GENERATION",
         "ELIOT_AGENT_TOKEN",
     ];
-    let value = if let Some(value) = mcp_environment {
-        value.clone()
-    } else if pass_agent_identity_to_shell.unwrap_or(true) {
-        let source = target_environment_value
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    format!("{harness} Agent MCP requires its explicit identity environment"),
-                )
-            })?;
-        let mut filtered = Map::new();
-        for &name in IDENTITY_NAMES {
-            if let Some(value) = source.iter().find_map(|(key, value)| {
-                (key == name || (cfg!(windows) && key.eq_ignore_ascii_case(name))).then_some(value)
-            }) {
-                filtered.insert(name.to_owned(), value.clone());
-            }
-        }
-        Value::Object(filtered)
-    } else {
-        return Err(Error::new(
+    let value = mcp_environment.cloned().ok_or_else(|| {
+        Error::new(
             ErrorCode::NotAllowed,
-            format!("{harness} shell identity is withheld but its MCP identity is missing"),
-        ));
-    };
+            format!("{harness} Agent MCP requires its explicit identity environment"),
+        )
+    })?;
     let object = value.as_object().ok_or_else(|| {
         Error::new(
             ErrorCode::ProfileError,

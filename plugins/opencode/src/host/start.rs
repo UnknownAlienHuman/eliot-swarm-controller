@@ -384,8 +384,6 @@ impl OpenCodePlugin {
         )?;
         let mcp_environment = eliot_plugin::session::agent_mcp_environment(
             params.mcp_environment.as_ref(),
-            params.target_environment.as_ref(),
-            params.pass_agent_identity_to_shell,
             &params.agent_id,
             params.generation,
             "OpenCode",
