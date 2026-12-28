@@ -350,13 +350,7 @@ pub(super) fn hold_publication_tx(
     if step.origin_wait_expired {
         // This is the pre-send origin wait only. No sender ever owned the Step.
         let state = load_task_execution_state_on(tx, task)?;
-        let transition = reduce_task_execution(
-            &state,
-            &TaskExecutionEvent::IntegrationSettled {
-                outcome: IntegrationTaskOutcome::ReconciledStep,
-            },
-        )?;
-        apply_task_execution_state_tx(tx, &transition.state, now)?;
+        apply_publication_outcome_tx(tx, &state, IntegrationTaskOutcome::ReconciledStep, now)?;
     }
     advance(
         tx,
@@ -367,7 +361,7 @@ pub(super) fn hold_publication_tx(
     )?;
     supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
     if reason == "integration_ci_deadline" {
-        settlement::apply_publication_outcome_tx(
+        apply_publication_outcome_tx(
             tx,
             &load_task_execution_state_on(tx, task)?,
             IntegrationTaskOutcome::Blocked,

@@ -229,26 +229,10 @@ pub(crate) fn create_task_definition_tx(
     request.validate()?;
     require_task_definition_project_on(tx, &request.definition)?;
     scope_admission?;
-    let (workflow_rev, workflow) = accepted_task_workflow(tx)?;
+    let workflow = accepted_task_workflow(tx)?;
     check_dependencies(tx, &request.id, &request.definition.depends)?;
-    let mut definition = request.definition.clone();
-    let review = *definition.review.get_or_insert(workflow.review.enabled);
-    let (status, held_reason) = match definition.mode {
-        TaskMode::Direct => (TaskStatus::Ready, None),
-        TaskMode::Aggregate => (TaskStatus::Held, Some("children")),
-    };
-    db!(tx.execute(
-    "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,project_id,
-       budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,usd_left,
-       counters,created_at,updated_at)
-     VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?1,?11,0,0,NULL,?12,?13,?13)",
-    params![request.id, enum_text(status)?, definition.source_request,
-        encode_json(&definition.scope)?, enum_text(definition.kind)?,
-        enum_text(definition.mode)?, review, encode_json(&definition.depends)?,
-        held_reason, definition.project_id, workflow_rev, initial_task_counters()?, now],
-));
-    insert_revision(tx, &request.id, 1, None, &definition)?;
-    sync_task_wait_tx(tx, &request.id, held_reason, now)?;
+    let (status, held_reason) =
+        insert_task_tx(tx, &request.id, None, &request.definition, workflow, now)?;
     Ok(TaskMutationResponse {
         id: request.id.clone(),
         task_id: request.id.clone(),
@@ -455,7 +439,7 @@ pub(crate) fn commit_task_plan_tx(
                 ..
             } => {
                 let child_id = ulid::Ulid::generate().to_string();
-                events.push(insert_task_plan_child_tx(
+                let (event, _) = insert_task_plan_child_tx(
                     tx,
                     parent,
                     &child_id,
@@ -463,7 +447,8 @@ pub(crate) fn commit_task_plan_tx(
                     &request.id,
                     slot,
                     now,
-                )?);
+                )?;
+                events.push(event);
                 members.push(TaskPlanMember {
                     task_id: child_id,
                     rev: 1,
@@ -521,13 +506,33 @@ fn insert_task_plan_child_tx(
     operation: &str,
     slot: usize,
     now: i64,
-) -> Result<Event> {
+) -> Result<(Event, TaskStatus)> {
     if definition.kind == TaskKind::Change {
         require_task_definition_project_on(tx, definition)?;
     }
     check_dependencies(tx, child_id, &definition.depends)?;
+    let (status, _) = insert_task_tx(
+        tx,
+        child_id,
+        Some(&parent.task_id),
+        definition,
+        accepted_task_workflow(tx)?,
+        now,
+    )?;
+    let event =
+        insert_child_created_event(tx, now, &parent.task_id, child_id, operation, slot, status)?;
+    Ok((event, status))
+}
+
+fn insert_task_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    parent: Option<&str>,
+    definition: &TaskDefinition,
+    (workflow_rev, workflow): (i64, WorkflowDefinition),
+    now: i64,
+) -> Result<(TaskStatus, Option<&'static str>)> {
     let mut definition = definition.clone();
-    let (workflow_rev, workflow) = accepted_task_workflow(tx)?;
     let review = *definition.review.get_or_insert(workflow.review.enabled);
     let kind = enum_text(definition.kind)?;
     let mode = enum_text(definition.mode)?;
@@ -541,7 +546,7 @@ fn insert_task_plan_child_tx(
            wall_left_ms,usd_left,counters,created_at,updated_at)
          VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?1,?12,0,0,NULL,?13,?14,?14)",
         params![
-            child_id,
+            id,
             enum_text(status)?,
             definition.source_request,
             encode_json(&definition.scope)?,
@@ -551,15 +556,15 @@ fn insert_task_plan_child_tx(
             encode_json(&definition.depends)?,
             held_reason,
             definition.project_id,
-            parent.task_id,
+            parent,
             workflow_rev,
             initial_task_counters()?,
             now
         ],
     ));
-    insert_revision(tx, child_id, 1, None, &definition)?;
-    sync_task_wait_tx(tx, child_id, held_reason, now)?;
-    insert_child_created_event(tx, now, &parent.task_id, child_id, operation, slot, status)
+    insert_revision(tx, id, 1, None, &definition)?;
+    sync_task_wait_tx(tx, id, held_reason, now)?;
+    Ok((status, held_reason))
 }
 
 pub(crate) fn set_provider_wait_tx(
@@ -1345,7 +1350,7 @@ pub(crate) fn settle_deferred_integration_controls_tx(
         let (request, mut receipt) = deferred_task_edit_on(tx, &edit_id)?;
         let parent = task_summary(tx, task)?;
         let child_id = ulid::Ulid::generate().to_string();
-        insert_task_plan_child_tx(
+        let (_, status) = insert_task_plan_child_tx(
             tx,
             &parent,
             &child_id,
@@ -1355,12 +1360,7 @@ pub(crate) fn settle_deferred_integration_controls_tx(
             now,
         )?;
         if stop {
-            let stage = if request.definition.mode == TaskMode::Aggregate {
-                "held"
-            } else {
-                "ready"
-            };
-            apply_deferred_owner_stop_tx(tx, &child_id, stage, now)?;
+            apply_deferred_owner_stop_tx(tx, &child_id, &enum_text(status)?, now)?;
         }
         receipt.rev = parent.rev;
         receipt.status = TaskStatus::Done;

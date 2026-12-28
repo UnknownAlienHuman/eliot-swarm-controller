@@ -419,7 +419,7 @@ pub(super) fn settle_train_tx(
             step.id.clone()
         };
         let event = integration_event(tx, task, &receipt, event_kind, now)?;
-        let status = settlement::apply_publication_outcome_tx(tx, &state, outcome, now)?;
+        let status = apply_publication_outcome_tx(tx, &state, outcome, now)?.status;
         let ticket = if status == TaskStatus::Queued {
             event.seq
         } else {

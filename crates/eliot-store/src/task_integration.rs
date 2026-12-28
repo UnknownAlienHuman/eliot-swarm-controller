@@ -15,7 +15,7 @@ use crate::projects::{
 use forge::*;
 pub(crate) use queue::queued_publication_blocker_on;
 use queue::*;
-use settlement::{push_evidence, settle_integration_tx};
+use settlement::{apply_publication_outcome_tx, push_evidence, settle_integration_tx};
 use train::*;
 
 pub(crate) use merge_gate::task_gate_on;
@@ -59,6 +59,7 @@ pub(crate) use cleanup::task_cleanup_gate_on;
 pub use cleanup::{TaskCleanupEffect, TaskCleanupStep};
 
 const ORIGIN_RECOVERY_BACKOFF_MS: i64 = 30_000;
+const EXTERNAL_CI_POLL_MS: i64 = 60_000;
 const PR_SENDER_CUSTODY: &str = "integration_lease_v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,7 +293,6 @@ pub struct TaskExternalCiProbe {
     pub requirements: BTreeMap<String, ExternalCiCheck>,
     pub expected_repository_id: Option<u64>,
     scope: ExternalCiScope,
-    recovery_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,8 +437,6 @@ fn requalify_tx(tx: &Transaction<'_>, id: &str, reason: &str, now: i64) -> Resul
     } else {
         IntegrationTaskOutcome::Rebased { review: false }
     };
-    let transition =
-        reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome })?;
     advance(
         tx,
         StepFrom::Unsent,
@@ -447,7 +445,7 @@ fn requalify_tx(tx: &Transaction<'_>, id: &str, reason: &str, now: i64) -> Resul
         params![id, now],
     )?;
     supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
-    apply_task_execution_state_tx(tx, &transition.state, now)?;
+    apply_publication_outcome_tx(tx, &state, outcome, now)?;
     let event = integration_event(
         tx,
         task,
@@ -519,13 +517,7 @@ impl Store {
                 params![id, observed, now],
             )?;
             supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
-            let transition = reduce_task_execution(
-                &state,
-                &TaskExecutionEvent::IntegrationSettled {
-                    outcome: IntegrationTaskOutcome::OriginRestored,
-                },
-            )?;
-            apply_task_execution_state_tx(tx, &transition.state, now)?;
+            apply_publication_outcome_tx(tx, &state, IntegrationTaskOutcome::OriginRestored, now)?;
             let event = integration_event(tx, task, id, "task.integration_origin_restored", now)?;
             set_publication_result_tx(tx, task, event.seq, None, now)?;
             Ok(vec![event])
@@ -938,9 +930,6 @@ impl Store {
             };
             let review = (task_summary(tx, &scope.task)?.review || checked.is_empty()) && carried_review.is_none();
             let state = load_task_execution_state_on(tx, &scope.task)?;
-            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled {
-                outcome: IntegrationTaskOutcome::Rebased { review },
-            })?;
             let admission = RebuildAdmission { rebuild: rebuild.clone(), check_runs: step.rebuild_checks.clone(), carried_review };
             advance(tx, StepFrom::LocalSending, "done", "outcome='rebased',admissions=?2,updated_at=?3", params![id, encode_json(&admission)?, now])?;
             set_integration_task_result_tx(tx, &scope.task, Some(&TaskResult::Change {
@@ -949,7 +938,7 @@ impl Store {
                 check_run_ids: Some(admission.check_runs), check_run_id: None,
                 secret_scan: Some(Box::new(scan.clone())),
             }))?;
-            apply_task_execution_state_tx(tx, &transition.state, now)?;
+            apply_publication_outcome_tx(tx, &state, IntegrationTaskOutcome::Rebased { review }, now)?;
             let event = insert_task_event(tx, now, "task.step_rebased", &scope.task, json!({
                 "task_id":scope.task,"step_id":id,"base":rebuild.base,"tree":rebuild.tree,"commit":rebuild.commit,
                 "review_required":review,"carried_review":admission.carried_review.as_ref().map(|review| &review.receipt),
@@ -1225,13 +1214,12 @@ fn release_train_tx(
     }
     supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
     let state = load_task_execution_state_on(tx, task)?;
-    let transition = reduce_task_execution(
+    apply_publication_outcome_tx(
+        tx,
         &state,
-        &TaskExecutionEvent::IntegrationSettled {
-            outcome: IntegrationTaskOutcome::Rebased { review: false },
-        },
+        IntegrationTaskOutcome::Rebased { review: false },
+        now,
     )?;
-    apply_task_execution_state_tx(tx, &transition.state, now)?;
     Ok(vec![insert_task_event(
         tx,
         now,
@@ -1295,15 +1283,8 @@ fn settle_empty_squash_tx(
         params![step.id, observed, encode_json(admissions)?, now],
     )?;
     let state = load_task_execution_state_on(tx, task)?;
-    let transition = reduce_task_execution(
-        &state,
-        &TaskExecutionEvent::IntegrationSettled {
-            outcome: IntegrationTaskOutcome::Published,
-        },
-    )?;
-    apply_task_execution_state_tx(tx, &transition.state, now)?;
+    apply_publication_outcome_tx(tx, &state, IntegrationTaskOutcome::Published, now)?;
     set_publication_result_tx(tx, task, 0, Some(observed), now)?;
-    sync_task_wait_tx(tx, task, None, now)?;
     let mut events = vec![integration_event(
         tx,
         task,

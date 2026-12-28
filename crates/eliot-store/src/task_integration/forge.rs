@@ -68,7 +68,7 @@ impl Store {
                 &current.scope,
                 &current.requirements,
                 (repository_id, observations),
-                current.recovery_ms,
+                EXTERNAL_CI_POLL_MS,
                 now,
             )?;
             if progress.terminal(now) {
@@ -494,32 +494,8 @@ pub(super) fn verify_forge_predecessor(
         .ok_or_else(|| stale("Main publication has no matching configured forge receipt"))
 }
 
-#[derive(PartialEq, Eq)]
-pub(super) struct FrozenCi {
-    requirements: BTreeMap<String, ExternalCiCheck>,
-    recovery_ms: i64,
-}
-
 /// The candidate owns the checks. The target and its
 /// authority are still read from the live registration at each effect.
-/// External CI waits until it reports; polling uses a fixed interval.
-pub(super) fn frozen_ci_on(
-    conn: &Connection,
-    repository: &str,
-    workflow_rev: i64,
-) -> Result<Option<FrozenCi>> {
-    let mut workflow = crate::definitions::workflow_at_revision(conn, workflow_rev)?
-        .ok_or_else(|| stale("Candidate workflow revision is missing"))?;
-    Ok(workflow
-        .external_ci
-        .remove(repository)
-        .filter(|checks| !checks.is_empty())
-        .map(|requirements| FrozenCi {
-            requirements,
-            recovery_ms: 60_000,
-        }))
-}
-
 pub(super) fn external_ci_policy_on(
     conn: &Connection,
     step: &TaskIntegrationStep,
@@ -528,10 +504,12 @@ pub(super) fn external_ci_policy_on(
         return Err(ci_stale("External CI requires the planned main step"));
     }
     let workflow_rev = step.candidate.workflow_rev;
-    let Some(FrozenCi {
-        requirements,
-        recovery_ms,
-    }) = frozen_ci_on(conn, &step.transport.repository, workflow_rev)?
+    let mut workflow = crate::definitions::workflow_at_revision(conn, workflow_rev)?
+        .ok_or_else(|| stale("Candidate workflow revision is missing"))?;
+    let Some(requirements) = workflow
+        .external_ci
+        .remove(&step.transport.repository)
+        .filter(|checks| !checks.is_empty())
     else {
         return Ok(None);
     };
@@ -580,7 +558,6 @@ pub(super) fn external_ci_policy_on(
         requirements,
         expected_repository_id,
         scope,
-        recovery_ms,
     }))
 }
 
@@ -715,9 +692,8 @@ fn settle_forge(
                 None,
             ));
         }
-        Conflict => Some("integration_forge_readback"),
+        Conflict | Unknown => Some("integration_forge_readback"),
         Unreadable => Some("integration_forge_unreadable"),
-        Unknown => Some("integration_forge_readback"),
         _ => None,
     };
     if let Some(reason) = unknown_reason {
@@ -736,17 +712,7 @@ fn settle_forge(
                 "outcome=?2,updated_at=?3",
                 params![step.id, reason, now],
             )?;
-            apply_task_execution_state_tx(
-                tx,
-                &reduce_task_execution(
-                    &state,
-                    &TaskExecutionEvent::IntegrationSettled {
-                        outcome: IntegrationTaskOutcome::Unknown,
-                    },
-                )?
-                .state,
-                now,
-            )?;
+            apply_publication_outcome_tx(tx, &state, IntegrationTaskOutcome::Unknown, now)?;
             sync_task_wait_tx(tx, task, Some(reason), now)?;
             return Ok((
                 vec![integration_event(
@@ -847,14 +813,8 @@ fn settle_forge(
     }
     let mut state = state;
     if state.status == TaskStatus::Held {
-        state = reduce_task_execution(
-            &state,
-            &TaskExecutionEvent::IntegrationSettled {
-                outcome: IntegrationTaskOutcome::ReconciledStep,
-            },
-        )?
-        .state;
-        apply_task_execution_state_tx(tx, &state, now)?;
+        state =
+            apply_publication_outcome_tx(tx, &state, IntegrationTaskOutcome::ReconciledStep, now)?;
         let ticket = admission
             .as_ref()
             .ok_or_else(|| stale("Reconciled step has no queue ticket"))?
@@ -883,7 +843,7 @@ fn settle_forge(
                 {
                     // Readback has settled this effect. Keep its receipt and
                     // qualify the next publication against the new authority.
-                    settlement::apply_publication_outcome_tx(
+                    apply_publication_outcome_tx(
                         tx,
                         &state,
                         IntegrationTaskOutcome::Rebased { review: false },
@@ -933,7 +893,7 @@ fn settle_forge(
         }
         sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
     } else {
-        settlement::apply_publication_outcome_tx(tx, &state, IntegrationTaskOutcome::Blocked, now)?;
+        apply_publication_outcome_tx(tx, &state, IntegrationTaskOutcome::Blocked, now)?;
     }
     Ok((events, successor))
 }

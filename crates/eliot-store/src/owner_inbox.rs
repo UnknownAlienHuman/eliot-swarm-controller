@@ -1,6 +1,8 @@
 //! Read-only owner decision and liveness projections over existing Store rows.
 
 use crate::context::UNDISPATCHED_SWARM_NOTE_SQL;
+use crate::tasks::enum_text;
+use crate::{TaskDispatchState, TaskIntentKind};
 use eliot_core::api::{
     LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem, OwnerInboxKind, OwnerWait,
     SwarmLiveness, TaskGateState, TaskGateSubject, TaskVerdictSubject,
@@ -2507,31 +2509,11 @@ fn project_holds(
             task_probe,
             task_hold_wait,
         ) = row.map_err(sql_error!())?;
-        let state = match raw_state.as_str() {
-            "held" => eliot_core::ProviderHoldState::Held,
-            "probing" => eliot_core::ProviderHoldState::Probing,
-            _ => {
-                return Err(crate::Error::new(
-                    ErrorCode::Corrupt,
-                    "invalid provider hold state",
-                ));
-            }
-        };
-        let kind = match raw_kind.as_str() {
-            "rate_limit" => eliot_core::ProviderRestrictionKind::RateLimit,
-            "quota" => eliot_core::ProviderRestrictionKind::Quota,
-            "auth" => eliot_core::ProviderRestrictionKind::Auth,
-            "model_removed" => eliot_core::ProviderRestrictionKind::ModelRemoved,
-            "model_mismatch" => eliot_core::ProviderRestrictionKind::ModelMismatch,
-            "breaker" => eliot_core::ProviderRestrictionKind::Breaker,
-            "outage" => eliot_core::ProviderRestrictionKind::Outage,
-            _ => {
-                return Err(crate::Error::new(
-                    ErrorCode::Corrupt,
-                    "invalid provider restriction kind",
-                ));
-            }
-        };
+        let state = serde_json::from_value(Value::String(raw_state))
+            .map_err(|_| crate::Error::new(ErrorCode::Corrupt, "invalid provider hold state"))?;
+        let kind = serde_json::from_value(Value::String(raw_kind)).map_err(|_| {
+            crate::Error::new(ErrorCode::Corrupt, "invalid provider restriction kind")
+        })?;
         let reset_at = next_probe.or(retry);
         let unattributed = eliot_core::is_unattributed_provider_hold(&scope);
         let needs_owner = unattributed
@@ -2628,7 +2610,7 @@ fn project_holds(
             projected.outcome_unknown = unknown;
             apply_owner_wait(db, &mut projected, delivery, wait)?;
             items.push(projected);
-        } else if needs_owner {
+        } else {
             let choices = if state == eliot_core::ProviderHoldState::Held && probe_command.is_none()
             {
                 vec![action(
@@ -2671,18 +2653,6 @@ fn project_holds(
                 ));
             }
             items.push(projected);
-        } else if let Mover::Stuck { reason } = result {
-            let inspect = action("inspect", "provider.holds", json!({}));
-            items.push(item(
-                OwnerInboxKind::Stuck,
-                format!("hold:{scope}"),
-                format!("held:{since}:updated:{updated}:event:{seq}"),
-                now,
-                since,
-                reason,
-                None,
-                vec![inspect],
-            ));
         }
     }
     Ok(())
@@ -3333,11 +3303,8 @@ fn project_launch_intents(
     Ok(())
 }
 
-fn task_wait_label(value: &impl serde::Serialize) -> Option<String> {
-    serde_json::to_value(value)
-        .ok()?
-        .as_str()
-        .map(str::to_owned)
+fn task_outcome_unknown(row: &super::task_attempts::TaskOwnerWaitRow) -> bool {
+    row.dispatch_state == Some(TaskDispatchState::Unknown) || row.cloud_orphan.is_some()
 }
 
 fn project_task_owner_waits(
@@ -3381,14 +3348,13 @@ fn project_task_owner_wait(
     use super::coordination::owner_wait_delivery_on;
     use eliot_core::api::TaskStatus;
 
-    let kind = row.intent_kind.as_ref().and_then(task_wait_label);
-    let state = row.dispatch_state.as_ref().and_then(task_wait_label);
-    let outcome_unknown = state.as_deref() == Some("unknown") || row.cloud_orphan.is_some();
+    let stopping = row.intent_kind == Some(TaskIntentKind::Stop);
+    let outcome_unknown = task_outcome_unknown(row);
     // A parked Start can suspend the whole Attempt. A stopped family missing
     // evidence can also park the exact Stop. Both own the same custody item.
     let mut detail = row.detail.clone();
-    let parked: Option<(OwnerWait, i64)> = if kind.as_deref() == Some("stop")
-        && state.as_deref() == Some("unknown")
+    let parked: Option<(OwnerWait, i64)> = if stopping
+        && row.dispatch_state == Some(TaskDispatchState::Unknown)
         && row.status == TaskStatus::Cancelled
         && row.cloud_orphan.is_none()
         && row.state_wait.is_none()
@@ -3487,47 +3453,44 @@ fn project_task_owner_wait(
             detail = None;
         }
         (wait, None, since)
-    } else if let Some(kind) = kind.as_deref() {
+    } else if let Some(kind) = row.intent_kind {
         let blocked = if outcome_unknown {
             "unknown"
         } else {
             "blocked"
         };
         let wait = OwnerWait {
-            reason: format!("task_{kind}_{blocked}"),
+            reason: format!("task_{}_{blocked}", enum_text(kind)?),
             next_step: row.next_step.clone(),
             next_at_ms: row.retry_at_ms,
             owner_action: None,
         };
         (wait, None, row.changed_at_ms)
     } else {
-        let reason = row
-            .claim_reason
+        let reason = row.claim_reason.ok_or_else(|| {
+            eliot_core::Error::new(
+                ErrorCode::SourceIntegrity,
+                "Invalid Task claim blocker reason",
+            )
+        })?;
+        let owner_action = row
+            .owner_action
             .as_ref()
-            .and_then(task_wait_label)
-            .ok_or_else(|| {
-                eliot_core::Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Invalid Task claim blocker reason",
-                )
-            })?;
-        let delivery = if row.owner_action.is_some() && row.retry_at_ms.is_none() {
+            .filter(|_| row.retry_at_ms.is_none());
+        let delivery = if owner_action.is_some() {
             owner_wait_delivery_on(db, &format!("task-claim:{}", row.task_id))?
         } else {
             None
         };
         let wait = OwnerWait {
-            reason: format!("task_claim_blocked_{reason}"),
+            reason: format!("task_claim_blocked_{}", enum_text(reason)?),
             next_step: if row.next_step.is_empty() {
                 "Swarm will retry admission when the blocker changes.".to_owned()
             } else {
                 row.next_step.clone()
             },
             next_at_ms: row.retry_at_ms,
-            owner_action: row
-                .owner_action
-                .clone()
-                .filter(|_| row.retry_at_ms.is_none()),
+            owner_action: owner_action.cloned(),
         };
         (wait, delivery, row.changed_at_ms)
     };
@@ -3551,7 +3514,7 @@ fn project_task_owner_wait(
             wait.next_step = "The branch lease was rejected again. Swarm will read the branch tip before attempting a new push.".into();
         }
     }
-    if kind.as_deref() == Some("stop") && row.state_wait.is_some() && row.cloud_orphan.is_none() {
+    if stopping && row.state_wait.is_some() && row.cloud_orphan.is_none() {
         wait.next_at_ms = row.retry_at_ms;
         wait.next_step = format!("{} {}", row.next_step, wait.next_step);
     }
@@ -3730,11 +3693,8 @@ fn unreadable_task_owner_wait(
     error: eliot_core::Error,
 ) -> OwnerInboxItem {
     let cause = error.to_string();
-    let kind = row.intent_kind.as_ref().and_then(task_wait_label);
-    let state = row.dispatch_state.as_ref().and_then(task_wait_label);
-    // Keep the unknown-outcome fence the normal projection sets: an
-    // unresolved Stop or dispatch stays visible and cannot be snoozed.
-    let outcome_unknown = state.as_deref() == Some("unknown") || row.cloud_orphan.is_some();
+    let kind = row.intent_kind.and_then(|value| enum_text(value).ok());
+    let state = row.dispatch_state.and_then(|value| enum_text(value).ok());
     let operation = match (kind.as_deref(), state.as_deref()) {
         (Some(kind), Some(state)) => format!("{kind} operation with {state} outcome"),
         (Some(kind), None) => format!("{kind} operation"),
@@ -3792,7 +3752,7 @@ fn unreadable_task_owner_wait(
     });
     projected.wait = Some(wait);
     projected.blocks_work = true;
-    projected.outcome_unknown = outcome_unknown;
+    projected.outcome_unknown = task_outcome_unknown(row);
     projected
 }
 

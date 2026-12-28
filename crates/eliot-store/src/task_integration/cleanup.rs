@@ -307,11 +307,13 @@ impl Store {
             if step.reconciling() || step.effect != effect {
                 return Ok(Change::without_events(false));
             }
+            let scope = &step.workspace.scope;
             if !update_accepted
-                && !released_workspace_on(tx, &step.workspace.scope, step.task_rev)?
-                && !cleanup_task_terminal_on(tx, &step.workspace.scope, step.task_rev)?
+                && !released_workspace_on(tx, scope, step.task_rev)?
+                && !cleanup_task_terminal_on(tx, scope, step.task_rev)?
             {
-                let events = wait_cleanup_tx(tx, &step, "update_acceptance", now, false)?;
+                let events =
+                    record_cleanup_wait_tx(tx, id, scope, false, "update_acceptance", now)?;
                 return Ok(Change {
                     value: false,
                     events,
@@ -359,7 +361,7 @@ impl Store {
                             params![id, encode_json(&step.admission)?],
                         )?;
                     }
-                    events.extend(wait_cleanup_tx(tx, &step, "gate", now, false)?);
+                    events.extend(record_cleanup_wait_tx(tx, id, scope, false, "gate", now)?);
                     return Ok(Change {
                         value: false,
                         events,
@@ -375,7 +377,6 @@ impl Store {
                     .preparation
                     .as_ref()
                     .ok_or_else(cleanup_integrity)?;
-                let scope = &step.workspace.scope;
                 crate::cleanup::reserve_task_ref_tx(tx, id, scope, input, &step.archive_ref, tip)?;
                 if let Some(head) = detached {
                     if !is_git_oid(head)
@@ -459,7 +460,8 @@ impl Store {
                 }
                 advance(tx, StepFrom::CleanupPending, "failed",
                     "outcome='not_sent',sender_armed=0,sender_process=NULL,updated_at=?2", params![id, now])?;
-                return wait_cleanup_tx(tx, &step, "effect_absent", now, true);
+                crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), None, now)?;
+                return cleanup_wait_event(tx, id, scope, "effect_absent", now);
             }
             if authority_invalid && step.effect != TaskCleanupEffect::RemoveBranch {
                 if step.effect == TaskCleanupEffect::Archive {
@@ -559,7 +561,7 @@ impl Store {
             });
             retain_cleanup_admission_tx(tx, params![id, encode_json(&step.admission)?])?;
             let events =
-                record_cleanup_wait_tx(tx, id, scope, false, "workspace_outside_root", now, false)?;
+                record_cleanup_wait_tx(tx, id, scope, false, "workspace_outside_root", now)?;
             Ok(Change {
                 value: true,
                 events,
@@ -656,7 +658,7 @@ impl Store {
             if decode_step::<CommandScope>(&start.ok_or_else(cleanup_integrity)?)? != scope {
                 return Err(cleanup_integrity());
             }
-            record_cleanup_wait_tx(tx, id, &scope, state != "planned", reason, now, false)
+            record_cleanup_wait_tx(tx, id, &scope, state != "planned", reason, now)
         })
     }
 }
@@ -1011,13 +1013,14 @@ fn sync_cleanup_update_wait_tx(
 ) -> Result<()> {
     let key = wait_key(scope);
     if blocked {
+        // Before planning there may be no Step. Update acceptance has no deadline.
         crate::tasks::sync_task_notice_tx(
             tx,
             &key,
             Some(&OwnerWait {
                 reason: "task_cleanup_update_acceptance".to_owned(),
                 next_step: "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.".to_owned(),
-                next_at_ms: Some(now.saturating_add(30000)),
+                next_at_ms: None,
                 owner_action: None,
             }),
             now,
@@ -1032,24 +1035,6 @@ fn sync_cleanup_update_wait_tx(
     Ok(())
 }
 
-fn wait_cleanup_tx(
-    tx: &Transaction<'_>,
-    step: &TaskCleanupStep,
-    reason: &str,
-    now: i64,
-    absent: bool,
-) -> Result<Vec<Event>> {
-    record_cleanup_wait_tx(
-        tx,
-        &step.id,
-        &step.workspace.scope,
-        step.reconciling(),
-        reason,
-        now,
-        absent,
-    )
-}
-
 fn record_cleanup_wait_tx(
     tx: &Transaction<'_>,
     id: &str,
@@ -1057,71 +1042,48 @@ fn record_cleanup_wait_tx(
     reconciling: bool,
     reason: &str,
     now: i64,
-    absent: bool,
 ) -> Result<Vec<Event>> {
     let previous: Option<String> = db!(tx.query_row(
         "SELECT outcome FROM integration_steps WHERE id=?1",
         [id],
         |row| row.get(0),
     ));
-    if !absent {
-        let (from, next) = if reconciling {
-            (StepFrom::CleanupPending, "unknown")
-        } else {
-            (StepFrom::CleanupPlanned, "planned")
-        };
-        advance(
-            tx,
-            from,
-            next,
-            "outcome=?2,updated_at=?3",
-            params![id, reason, now],
-        )?;
-    }
-    let (next_step, owner_action) = match reason {
-        "gate" => (
-            "Swarm will preserve the archive and recheck branch retirement policy.",
-            Some("Approve branch removal or reject it to keep the archived branch."),
-        ),
-        "workspace_outside_root" => (
-            "Swarm is keeping the retained checkout untouched because it belongs outside this daemon's worktree root.",
-            Some(
-                "Use the daemon root that owns this Workspace; do not move or rebind the checkout.",
-            ),
-        ),
-        "dirty_workspace" => (
-            "Swarm will recheck the archived Workspace.",
-            Some("Preserve or remove uncommitted files before cleanup can proceed."),
-        ),
-        "effect_absent" => (
-            "Swarm will plan a fresh cleanup after confirming Workspace custody.",
-            None,
-        ),
-        "update_acceptance" => (
-            "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.",
-            None,
-        ),
-        _ if reconciling => (
-            "Swarm will read the Workspace and refs again before authorizing any further effect.",
-            None,
-        ),
-        _ => (
-            "Swarm will probe Workspace identity and writer custody again.",
-            None,
-        ),
+    let (from, next) = if reconciling {
+        (StepFrom::CleanupPending, "unknown")
+    } else {
+        (StepFrom::CleanupPlanned, "planned")
     };
-    crate::tasks::sync_task_notice_tx(
+    advance(
         tx,
-        &wait_key(scope),
-        Some(&OwnerWait {
-            reason: format!("task_cleanup_{reason}"),
-            next_step: next_step.to_owned(),
-            next_at_ms: owner_action.is_none().then(|| now.saturating_add(30000)),
-            owner_action: owner_action.map(str::to_owned),
-        }),
-        now,
+        from,
+        next,
+        "outcome=?2,updated_at=?3",
+        params![id, reason, now],
     )?;
-    if !absent && previous.as_deref() == Some(reason) {
+    // The cleanup journal owns automatic retries. Only decisions need a scoped wait.
+    let decision = match reason {
+        "gate" => Some((
+            "Swarm will preserve the archive and recheck branch retirement policy.",
+            "Approve branch removal or reject it to keep the archived branch.",
+        )),
+        "workspace_outside_root" => Some((
+            "Swarm is keeping the retained checkout untouched because it belongs outside this daemon's worktree root.",
+            "Use the daemon root that owns this Workspace; do not move or rebind the checkout.",
+        )),
+        "dirty_workspace" => Some((
+            "Swarm will recheck the archived Workspace.",
+            "Preserve or remove uncommitted files before cleanup can proceed.",
+        )),
+        _ => None,
+    };
+    let wait = decision.map(|(next_step, action)| OwnerWait {
+        reason: format!("task_cleanup_{reason}"),
+        next_step: next_step.to_owned(),
+        next_at_ms: None,
+        owner_action: Some(action.to_owned()),
+    });
+    crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), wait.as_ref(), now)?;
+    if previous.as_deref() == Some(reason) {
         return Ok(Vec::new());
     }
     cleanup_wait_event(tx, id, scope, reason, now)

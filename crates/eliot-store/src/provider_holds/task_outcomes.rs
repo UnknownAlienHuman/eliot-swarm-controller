@@ -252,21 +252,23 @@ pub(crate) fn record_task_launch_hold_tx(
         }
         scope = blocking;
     }
-    let refused_starts: i64 = if spawn_refused {
-        tx.query_row(
-            "SELECT COUNT(*) FROM task_runtime_intents
+    // A local spawn failure has no provider endpoint to probe.
+    let retry_after = if spawn_refused {
+        let refused_starts = tx
+            .query_row(
+                "SELECT COUNT(*) FROM task_runtime_intents
              WHERE task_id=?1 AND kind='start' AND state='refused'",
-            [task],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?
+                [task],
+                |row| row.get(0),
+            )
+            .map_err(sql_error!())?;
+        Some(next_automatic_probe_at(now, refused_starts))
     } else {
-        0
+        None
     };
     let restriction = ProviderRestriction {
         kind,
-        // A local spawn failure has no provider endpoint to probe.
-        retry_after: spawn_refused.then(|| next_automatic_probe_at(now, refused_starts)),
+        retry_after,
         code: Some(kind.as_str().to_owned()),
         http_status: None,
     };
@@ -335,15 +337,9 @@ pub(crate) fn apply_task_turn_outcome_tx(
     };
     let route = decode_task_route(&route)?;
     let route_scope = route.scope()?;
-    let trial: Option<String> = tx
-        .query_row(
-            "SELECT scope FROM provider_holds WHERE task_probe_op=?1 AND task_probe_op=?2",
-            params![outcome.runtime_id, outcome.scope.op_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    if let Some(held) = trial {
+    if outcome.runtime_id == scope.op_id
+        && let Some(held) = task_probe_scope_on(tx, &scope.op_id)?
+    {
         return settle_task_provider_probe_tx(tx, &held, outcome, policy, now);
     }
     if !outcome.current || !(current || auxiliary) {

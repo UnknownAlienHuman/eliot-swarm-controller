@@ -1,7 +1,7 @@
 use super::super::{Error, Result, encode_json};
 use eliot_core::ErrorCode;
 use eliot_core::{
-    ProviderHold, ProviderHoldState, ProviderRestrictionKind,
+    ProviderHold, ProviderHoldState,
     api::{ProviderHoldsRequest, ProviderHoldsResponse},
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -215,31 +215,10 @@ fn hold_from_raw(raw: RawHold) -> Result<ProviderHold> {
         probe_outcome_unknown,
         source,
     ) = raw;
-    let kind = match kind.as_str() {
-        "rate_limit" => ProviderRestrictionKind::RateLimit,
-        "quota" => ProviderRestrictionKind::Quota,
-        "auth" => ProviderRestrictionKind::Auth,
-        "model_removed" => ProviderRestrictionKind::ModelRemoved,
-        "model_mismatch" => ProviderRestrictionKind::ModelMismatch,
-        "breaker" => ProviderRestrictionKind::Breaker,
-        "outage" => ProviderRestrictionKind::Outage,
-        _ => {
-            return Err(Error::new(
-                ErrorCode::Internal,
-                "unknown provider hold kind",
-            ));
-        }
-    };
-    let state = match state.as_str() {
-        "held" => ProviderHoldState::Held,
-        "probing" => ProviderHoldState::Probing,
-        _ => {
-            return Err(Error::new(
-                ErrorCode::Internal,
-                "unknown provider hold state",
-            ));
-        }
-    };
+    let kind = serde_json::from_value(serde_json::Value::String(kind))
+        .map_err(|_| Error::new(ErrorCode::Internal, "unknown provider hold kind"))?;
+    let state = serde_json::from_value(serde_json::Value::String(state))
+        .map_err(|_| Error::new(ErrorCode::Internal, "unknown provider hold state"))?;
     let hold = ProviderHold {
         scope,
         kind,

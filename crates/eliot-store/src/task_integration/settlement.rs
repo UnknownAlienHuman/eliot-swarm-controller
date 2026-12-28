@@ -6,7 +6,7 @@ pub(super) fn apply_publication_outcome_tx(
     state: &core::TaskExecutionState,
     outcome: IntegrationTaskOutcome,
     now: i64,
-) -> Result<TaskStatus> {
+) -> Result<core::TaskExecutionState> {
     let transition =
         reduce_task_execution(state, &TaskExecutionEvent::IntegrationSettled { outcome })?;
     if outcome == IntegrationTaskOutcome::Blocked {
@@ -19,7 +19,7 @@ pub(super) fn apply_publication_outcome_tx(
         )?;
     }
     apply_task_execution_state_tx(tx, &transition.state, now)?;
-    Ok(transition.state.status)
+    Ok(transition.state)
 }
 
 pub(super) fn reject_for_rework_tx(
@@ -276,7 +276,7 @@ pub(super) fn settle_integration_tx(
         data["detail"] = json!(detail);
     }
     let event = insert_task_event(tx, now, event_kind, task, data)?;
-    let status = apply_publication_outcome_tx(tx, &state, result, now)?;
+    let status = apply_publication_outcome_tx(tx, &state, result, now)?.status;
     if outcome == AccessUnknown {
         sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
     }
@@ -320,8 +320,7 @@ pub(super) fn push_evidence(
             CiReadback::Fresh { observed_at, now } => Some(
                 observed_at
                     .filter(|observed| {
-                        now >= *observed
-                            && now.saturating_sub(*observed) < ci.recovery_ms.min(60_000)
+                        now >= *observed && now.saturating_sub(*observed) < EXTERNAL_CI_POLL_MS
                     })
                     .ok_or_else(|| {
                         ci_stale("External CI requires a current exact readback")

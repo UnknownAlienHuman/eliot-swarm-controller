@@ -221,7 +221,6 @@ impl Store {
             state.status = TaskStatus::Integrating;
             state.held_reason = None;
             apply_task_execution_state_tx(tx, &state, now)?;
-            sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
         }
         Ok(true)
     }
@@ -498,10 +497,9 @@ pub(super) fn admit_owner_gate_tx(
     }
     state.status = TaskStatus::Held;
     state.held_reason = Some(MERGE_HOLD.to_owned());
-    apply_task_execution_state_tx(tx, &state, now)?;
     write_gate_tx(tx, task, &gate)?;
     postpone_main_gate_probe_tx(tx, &step.id, now)?;
-    sync_task_wait_tx(tx, task, Some(MERGE_HOLD), now)?;
+    apply_task_execution_state_tx(tx, &state, now)?;
     events.push(task_gate_event(tx, &gate.view, "task.gate_opened", now)?);
     Ok(OwnerGateAdmission::Waiting(events))
 }

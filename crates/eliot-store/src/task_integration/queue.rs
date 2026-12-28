@@ -115,8 +115,7 @@ impl Store {
                    CASE WHEN outcome='remote_unreadable' AND state<>'unknown' THEN updated_at+?1
                         WHEN state='planned' AND outcome='lease_lost' THEN updated_at+?2
                         WHEN kind='push_main' AND state='planned' THEN (
-                          SELECT MIN(MAX(json_extract(c.ci_receipt,'$.next_probe_at')),
-                                     MIN(json_extract(c.ci_receipt,'$.deadline_at')))
+                          SELECT MAX(json_extract(c.ci_receipt,'$.next_probe_at'))
                           FROM check_runs c WHERE c.task_id=s.task_id AND c.rev=s.rev AND c.gen=s.gen
                             AND c.status='queued' AND c.ci_receipt IS NOT NULL
                             AND json_extract(c.ci_receipt,'$.subject.step_id')=s.id)

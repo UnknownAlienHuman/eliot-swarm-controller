@@ -224,7 +224,7 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will verify the latest task.done submission before starting checks or review.",
             None,
         ),
-        "queued" => (
+        "queued" | "integration_origin_changed" => (
             "The integrator will prepare this change when its repository is available.",
             None,
         ),
