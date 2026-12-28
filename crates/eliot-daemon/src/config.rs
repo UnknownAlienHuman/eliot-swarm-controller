@@ -3501,6 +3501,44 @@ fn freeze_mcp_policy(
     Ok(())
 }
 
+/// Default the Task Attempt MCP surface. Under `minimal` with an empty
+/// allow list, Task roles keep the owner-blessed servers (codebase memory
+/// and Context7) where the harness maps selective inclusion. An explicit
+/// `inherit` keeps today's behaviour; explicit allow lists are untouched;
+/// harnesses without an allow mapping (Claude, OpenCode) stay Swarm-only
+/// and harnesses without a minimal mapping (Muse) stay inherit. Frozen
+/// snapshots without the key keep their recorded `inherit` meaning and are
+/// never rewritten here. Only the in-memory Task profile changes: chat
+/// Agents, owner files and stored snapshots are untouched, and no new
+/// setting is read.
+pub(crate) fn apply_task_mcp_defaults(harness: &str, profile: &mut Value) {
+    let supports_allow = ProfileCapabilities::of(harness)
+        .named_profile
+        .is_some_and(|mapping| mapping.mcp_allow);
+    if !supports_allow {
+        return;
+    }
+    let Some(snapshot) = profile.as_object_mut() else {
+        return;
+    };
+    let is_minimal_empty = matches!(
+        core::McpPolicy::parse_snapshot(snapshot),
+        Ok(core::McpPolicy::Minimal)
+    ) && matches!(core::parse_snapshot_allow_list(snapshot), Ok(allow) if allow.is_empty());
+    if !is_minimal_empty {
+        return;
+    }
+    snapshot.insert(
+        "mcp_allow".to_owned(),
+        Value::Array(
+            core::default_task_mcp_allow()
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
+}
+
 /// The Muse and Claude plugins own their native child by handle, so a script
 /// wrapper would leave the real host/CLI running on stop; Codex lives in an
 /// Agent Job that ends the tree.

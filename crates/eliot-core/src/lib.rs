@@ -104,10 +104,11 @@ pub use harness_check::{
 pub use ids::{parse_agent_id, parse_mutation_id};
 pub use mcp_policy::{
     MAX_MCP_ALLOW_ENTRIES, MAX_MCP_SERVER_NAME_LEN, MCP_POLICY_INHERIT, MCP_POLICY_MINIMAL,
-    McpPolicy, SWARM_RESERVED_SERVER_NAMES, is_owner_swarm_http, is_owner_swarm_server,
-    is_owner_swarm_stdio, is_swarm_executable_command, is_swarm_reserved_server_name,
-    parse_snapshot_allow_list, parse_snapshot_cloud_hostname, strip_jsonc_comments,
-    strip_jsonc_trailing_commas, url_host_equals, validate_allow_list,
+    McpPolicy, SWARM_RESERVED_SERVER_NAMES, TASK_MCP_ALLOW, default_task_mcp_allow,
+    is_owner_swarm_http, is_owner_swarm_server, is_owner_swarm_stdio, is_swarm_executable_command,
+    is_swarm_reserved_server_name, is_task_default_mcp_server, parse_snapshot_allow_list,
+    parse_snapshot_cloud_hostname, strip_jsonc_comments, strip_jsonc_trailing_commas,
+    url_host_equals, validate_allow_list,
 };
 pub use naming::{
     FALLBACK_SLUG, MAX_PROJECT_SLUG_LEN, MAX_TASK_SLUG_LEN, is_windows_device_slug, project_slug,

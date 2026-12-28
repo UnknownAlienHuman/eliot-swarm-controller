@@ -344,6 +344,7 @@ impl PluginHost {
                     agent.workspace.as_deref().map(Path::new),
                     &target_environment,
                     &instance_dir,
+                    false,
                 ) {
                     Ok(config) => config,
                     Err(error) => {

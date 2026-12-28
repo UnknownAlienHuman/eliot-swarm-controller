@@ -21,6 +21,13 @@ pub const MCP_POLICY_MINIMAL: &str = "minimal";
 pub const MAX_MCP_ALLOW_ENTRIES: usize = 64;
 /// Bound matching the daemon's other per-profile name fields.
 pub const MAX_MCP_SERVER_NAME_LEN: usize = 128;
+/// Native MCP servers a Task Attempt keeps besides Eliot's Agent-scoped
+/// server, when they are configured on the machine. `codebase_memory` is
+/// code search (what the reviewer needs); `context7` is docs lookup. The
+/// same list covers executor, reviewer and analyst: the code has no
+/// per-role reason to differ. Names absent from the owner's native config
+/// stay absent instead of failing the start on the Task path.
+pub const TASK_MCP_ALLOW: &[&str] = &["codebase_memory", "context7"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpPolicy {
@@ -122,6 +129,22 @@ pub fn is_swarm_reserved_server_name(name: &str) -> bool {
         || name == "eliot-swarm"
         || name.starts_with("eliot_swarm_")
         || name.starts_with("eliot-swarm-")
+}
+
+/// Whether `name` is one of the Task default allow entries: the owner-
+/// blessed servers a Task Attempt keeps when they are configured.
+pub fn is_task_default_mcp_server(name: &str) -> bool {
+    TASK_MCP_ALLOW.contains(&name)
+}
+
+/// The default `mcp_allow` for Task roles under `minimal`: the Swarm
+/// server is always present without being listed, so only the native
+/// servers are named here.
+pub fn default_task_mcp_allow() -> Vec<String> {
+    TASK_MCP_ALLOW
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect()
 }
 
 /// Read the frozen `mcp_allow` snapshot field back. Absent means empty.

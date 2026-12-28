@@ -30,6 +30,7 @@ pub(super) fn prepare(
     workspace: Option<&Path>,
     environment: &Value,
     instance: &Path,
+    lenient_task_defaults: bool,
 ) -> Result<Option<PreparedConfig>> {
     let profile = profile_snapshot.as_object().ok_or_else(|| {
         Error::new(
@@ -75,9 +76,19 @@ pub(super) fn prepare(
     if policy == McpPolicy::Inherit {
         return Ok(None);
     }
-    if allow
+    let missing: Vec<&String> = allow
         .iter()
-        .any(|name| !sources.selected.contains_key(name))
+        .filter(|name| !sources.selected.contains_key(name.as_str()))
+        .collect();
+    // Task Attempts default to the owner-blessed servers when they are
+    // configured; a default name that is absent from this machine stays
+    // absent instead of failing the start. Only the Task path passes
+    // `lenient_task_defaults`; explicit chat allow lists still fail closed.
+    if !missing.is_empty()
+        && !(lenient_task_defaults
+            && missing
+                .iter()
+                .all(|name| eliot_core::is_task_default_mcp_server(name)))
     {
         return Err(Error::new(
             ErrorCode::ProfileError,

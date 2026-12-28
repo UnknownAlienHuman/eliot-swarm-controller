@@ -956,6 +956,7 @@ impl PluginHost {
                 Some(&request.workspace),
                 &request.target_environment,
                 &instance_dir,
+                true,
             ) {
                 Ok(config) => config,
                 Err(error) => {

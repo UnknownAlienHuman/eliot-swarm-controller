@@ -1875,6 +1875,10 @@ impl Router {
         binding: &AcceptedRouteBinding,
         mut profile: Value,
     ) -> Result<Value> {
+        // Task roles run with minimal MCP plus the owner-blessed servers
+        // where the harness maps selective inclusion. Chat profiles,
+        // explicit inherit and explicit allow lists are untouched.
+        crate::config::apply_task_mcp_defaults(&binding.harness, &mut profile);
         if profile["model"].as_str() != Some(&binding.model) {
             let selection = eliot_core::api::LaunchCommandArgs {
                 model: Some(binding.model.clone()),
