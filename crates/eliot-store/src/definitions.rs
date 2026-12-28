@@ -1106,7 +1106,8 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
     prior
         .execute_batch(&format!(
             "DROP TABLE integration_steps;{legacy};{}; DROP TABLE project_owner_policy;
-         DELETE FROM schema_migrations WHERE version IN (233,234);",
+         DROP TABLE task_paths;
+         DELETE FROM schema_migrations WHERE version IN (233,234,235);",
             indexes.join(";"),
         ))
         .unwrap();

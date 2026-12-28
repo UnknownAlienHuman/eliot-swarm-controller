@@ -196,7 +196,7 @@ impl Router {
         self.checkpoint_current_workspace(step).await?;
         let git =
             PublicationGit::open_checkpoint(&self.inner.data_root, step, shutdown.clone()).await?;
-        self.checkpoint_write_scope(step, &git).await?;
+        let mut paths = self.checkpoint_write_scope(step, &git).await?;
         let old = git.branch_tip(&step.input.workspace.head_ref).await?;
         if old.as_deref() == Some(&step.tip) {
             return self
@@ -211,21 +211,30 @@ impl Router {
             .await?
         {
             Some((key, SecretScanOutcome::Passed)) => {
-                if self
-                    .inner
-                    .store
-                    .prepare_task_checkpoint_send(id, old.as_deref(), &key)
-                    .await?
+                let policy = self.secret_policy_snapshot();
+                paths.retain(|path| !policy.contains_native_secret(path));
                 {
-                    Ok(CheckpointProgress::Advanced)
-                } else {
-                    self.retain_checkpoint(
-                        step,
-                        None,
-                        TaskCheckpointDisposition::SendAdmissionChanged,
-                    )
-                    .await
+                    let mut store = self.inner.store.admission().await;
+                    if let Some(mail) = store.prepare_task_checkpoint_send(
+                        id,
+                        old.as_deref(),
+                        &key,
+                        &paths,
+                        self.inner.mail.limits(),
+                        now_ms(),
+                    )? {
+                        if !mail.events.is_empty() {
+                            self.publish_locked(&mail.events);
+                            drop(store);
+                            self.signal_progress();
+                            let router = self.clone();
+                            tokio::spawn(async move { router.wake_recipients(&mail.value).await });
+                        }
+                        return Ok(CheckpointProgress::Advanced);
+                    }
                 }
+                self.retain_checkpoint(step, None, TaskCheckpointDisposition::SendAdmissionChanged)
+                    .await
             }
             Some((_, SecretScanOutcome::Finding)) => {
                 self.retain_checkpoint(step, None, TaskCheckpointDisposition::ScanFinding)
@@ -383,7 +392,7 @@ impl Router {
         &self,
         step: &TaskCheckpointStep,
         git: &PublicationGit,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let task = step.input.scope.task.clone();
         let (summary, definition, checks) = self
             .read_snapshot(move |store| {
@@ -425,7 +434,7 @@ impl Router {
                 "Checkpoint history exceeds the Task write scope or changes protected inputs",
             ));
         }
-        Ok(())
+        Ok(paths)
     }
 
     async fn checkpoint_fast_forward(

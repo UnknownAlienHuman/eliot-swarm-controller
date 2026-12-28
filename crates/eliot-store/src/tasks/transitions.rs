@@ -794,6 +794,7 @@ pub(crate) fn apply_task_execution_state_tx(
         ));
     }
     if matches!(state.status, TaskStatus::Done | TaskStatus::Cancelled) {
+        Store::forget_task_paths_tx(tx, &state.task_id)?;
         retire_dependency_gate_tx(tx, &state.task_id, state.status, now)?;
     }
     if state.status != TaskStatus::Ready {
@@ -1390,6 +1391,7 @@ pub(crate) fn settle_deferred_integration_controls_tx(
             "UPDATE tasks SET status='cancelled',held_reason=NULL,held_reason_before=NULL,prev_status=NULL,queue_ticket=0,pending='[]',pending_edit_id=NULL,updated_at=?2 WHERE id=?1",
             params![task, now],
         ));
+        Store::forget_task_paths_tx(tx, task)?;
         sync_task_wait_tx(tx, task, None, now)?;
         return insert_task_event(
             tx,

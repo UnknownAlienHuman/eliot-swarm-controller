@@ -438,7 +438,7 @@ impl Router {
         RpcReply::encode_internal(response, "variable read could not be encoded")
     }
 
-    async fn wake_recipients(&self, response: &MailSendResponse) {
+    pub(super) async fn wake_recipients(&self, response: &MailSendResponse) {
         for delivery in &response.deliveries {
             if let Some(task) = delivery.recipient.strip_prefix("task:") {
                 if let Err(error) = self.offer_task_mail(task, &delivery.delivery_id).await

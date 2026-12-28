@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = TASK_CHECKPOINT_STEP_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = TASK_PATHS_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -129,6 +129,7 @@ const BACKGROUND_WAKE_PRUNE_DEADLINE_VERSION: i64 = 231;
 const TASK_INSTANCE_START_RECEIPT_VERSION: i64 = 232;
 const PROJECT_OWNER_POLICY_VERSION: i64 = 233;
 const TASK_CHECKPOINT_STEP_VERSION: i64 = 234;
+const TASK_PATHS_VERSION: i64 = 235;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -903,6 +904,14 @@ impl Store {
                  PRIMARY KEY(project,decision_id,revision)
              ) WITHOUT ROWID;");
         migrate!(TASK_CHECKPOINT_STEP_VERSION => include_str!("../../migrations/task_checkpoint_step.sql"));
+        migrate!(TASK_PATHS_VERSION =>
+            "CREATE TABLE task_paths (
+                 repository TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 task_id TEXT NOT NULL REFERENCES tasks(id),
+                 peer TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY(repository,path,peer,task_id)
+             ) WITHOUT ROWID;");
         Ok(())
     }
 

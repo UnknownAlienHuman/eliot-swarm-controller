@@ -1237,6 +1237,7 @@ mod store_regression_tests {
         db.execute_batch(
             "BEGIN;
             DROP TABLE project_owner_policy;
+            DROP TABLE task_paths;
             DROP INDEX task_instance_drained;
             ALTER TABLE task_runtime_intents DROP COLUMN instance_drained;
             ALTER TABLE task_runtime_intents DROP COLUMN instance_binding;

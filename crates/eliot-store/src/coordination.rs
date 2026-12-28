@@ -2852,8 +2852,135 @@ impl Store {
         // Schema 209 reserves wake for standalone Agent notices. Task mail
         // may steer an open turn, but never starts one of its own.
         let wake = wake && author.attempt.is_none();
+        Self::queue_mail_tx(
+            tx,
+            recipients.iter().map(|recipient| (&author, recipient)),
+            (text, thread, reply_to_delivery),
+            limits,
+            delivery_prefix,
+            (wake, command_id),
+            now,
+        )
+    }
+
+    pub(crate) fn forget_task_paths_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
+        db!(tx.execute("DELETE FROM task_paths WHERE task_id=?1 OR peer=?1", [task]));
+        Ok(())
+    }
+
+    // Empty peer records ownership. Only undelivered pairs need an extra row,
+    // keyed symmetrically so either Task's next checkpoint can retry them.
+    pub(crate) fn checkpoint_paths_tx(
+        tx: &Transaction<'_>,
+        scope: &eliot_core::CommandScope,
+        repository: &str,
+        project: &str,
+        paths: &[String],
+        limits: MailLimits,
+        now: i64,
+    ) -> Result<Change<MailSendResponse>> {
+        let mut change = Change::without_events(MailSendResponse {
+            deliveries: Vec::new(),
+        });
+        let paths = encode_json(&paths)?;
+        let mut insert = db!(tx.prepare_cached(
+            "INSERT INTO task_paths(repository,path,task_id)
+             SELECT ?1,value,?2 FROM json_each(?3) WHERE true
+             ON CONFLICT DO NOTHING RETURNING path"
+        ));
+        let fresh = db!(
+            insert.query_map(params![repository, scope.task, paths], |r| r
+                .get::<_, String>(0))
+        );
+        let fresh = encode_json(&db!(fresh.collect::<rusqlite::Result<Vec<_>>>()))?;
+        let mut peers = db!(tx.prepare_cached(
+            "WITH overlaps(path,other,retry) AS (
+                 SELECT p.path,p.task_id,0 FROM json_each(?4) j CROSS JOIN task_paths p
+                 WHERE p.repository=?1 AND p.path=j.value AND p.peer='' AND p.task_id<>?2
+                 UNION ALL
+                 SELECT p.path,iif(p.task_id=?2,p.peer,p.task_id),1
+                 FROM json_each(?5) j CROSS JOIN task_paths p
+                 WHERE p.repository=?1 AND p.path=j.value AND p.peer>'' AND ?2 IN (p.task_id,p.peer))
+             SELECT t.id,t.gen,t.rev,a.attempt_id,json_group_array(o.path ORDER BY o.path),max(o.retry)
+             FROM overlaps o CROSS JOIN tasks t ON t.id=o.other
+             LEFT JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
+               AND a.role='executor' AND (a.status='parked' OR
+                   (a.attempt_id=t.current_attempt_id AND a.status IN ('starting','running')))
+             WHERE t.project_id=?3 GROUP BY t.id,a.attempt_id"
+        ));
+        let author = Mailbox {
+            generation: Some(scope.r#gen),
+            attempt: Some(scope.attempt_id.clone()),
+            rev: Some(scope.rev),
+            ..Mailbox::task(format!("task:{}", scope.task))
+        };
+        let mut rows = db!(peers.query(params![repository, scope.task, project, fresh, paths]));
+        while let Some(row) = db!(rows.next()) {
+            let task: String = db!(row.get(0));
+            let other = Mailbox {
+                generation: Some(db!(row.get(1))),
+                rev: Some(db!(row.get(2))),
+                attempt: db!(row.get(3)),
+                ..Mailbox::task(format!("task:{task}"))
+            };
+            let group: String = db!(row.get(4));
+            let pair = params![repository, scope.task, task, group];
+            if other.attempt.is_some() {
+                let shared: Vec<String> = super::decode_typed_json(&group)?;
+                let shown = shared.len().min(20);
+                let mut text = format!(
+                    "Automatic overlap notice: {} and {}. Agree on who edits which parts and how to keep changes compatible. Shared paths: {:?}",
+                    author.address,
+                    other.address,
+                    &shared[..shown]
+                );
+                if shared.len() > shown {
+                    text.push_str(&format!(" +{} more", shared.len() - shown));
+                }
+                text.truncate(text.floor_char_boundary(eliot_core::api::MAX_MAIL_TEXT_BYTES));
+                let id = ulid::Ulid::generate().to_string();
+                match Self::queue_mail_tx(
+                    tx,
+                    [(&author, &other), (&other, &author)].into_iter(),
+                    (&text, Some(&format!("contract:{id}")), None),
+                    limits,
+                    &id,
+                    (false, None),
+                    now,
+                ) {
+                    Ok((mail, events)) => {
+                        change.value.deliveries.extend(mail.deliveries);
+                        change.events.extend(events);
+                        if db!(row.get::<_, bool>(5)) {
+                            db!(tx.execute("DELETE FROM task_paths WHERE repository=?1
+                                AND task_id=min(?2,?3) AND peer=max(?2,?3) AND path IN (SELECT value FROM json_each(?4))",pair));
+                        }
+                        continue;
+                    }
+                    Err(e) if e.code == ErrorCode::MailboxFull => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            db!(tx.execute(
+                "INSERT OR IGNORE INTO task_paths(repository,path,task_id,peer)
+                SELECT ?1,value,min(?2,?3),max(?2,?3) FROM json_each(?4)",
+                pair
+            ));
+        }
+        Ok(change)
+    }
+
+    fn queue_mail_tx<'a>(
+        tx: &Transaction<'_>,
+        routes: impl ExactSizeIterator<Item = (&'a Mailbox, &'a Mailbox)> + Clone,
+        (text, thread, reply_to_delivery): (&str, Option<&str>, Option<&str>),
+        limits: MailLimits,
+        delivery_prefix: &str,
+        (wake, command_id): (bool, Option<&str>),
+        now: i64,
+    ) -> Result<(MailSendResponse, Vec<Event>)> {
         let addition = i64::try_from(text.len()).unwrap_or(i64::MAX);
-        for recipient in &recipients {
+        for (_, recipient) in routes.clone() {
             let (unread, bytes): (i64, i64) = tx.query_row(
                 "SELECT COUNT(*) FILTER (WHERE read_at IS NULL), COALESCE(SUM(LENGTH(CAST(text AS BLOB))),0)
                  FROM messages WHERE recipient=?1 AND recipient_task IS ?2 AND recipient_attempt IS ?3 AND recipient_rev IS ?4
@@ -2870,11 +2997,11 @@ impl Store {
                 ));
             }
         }
-        let sender_name = &author.address;
-        let sender_generation = author.generation;
-        let mut deliveries = Vec::with_capacity(recipients.len());
-        let mut events = Vec::with_capacity(recipients.len());
-        for recipient in recipients {
+        let mut deliveries = Vec::with_capacity(routes.len());
+        let mut events = Vec::with_capacity(routes.len());
+        for (author, recipient) in routes {
+            let sender_name = &author.address;
+            let sender_generation = author.generation;
             let generation = recipient.generation.ok_or_else(stale_mail)?;
             let delivery_id = format!("{delivery_prefix}/{}", recipient.address);
             let content_digest = canonical::digest_serializable(&MailContentDigest {
@@ -2926,7 +3053,7 @@ impl Store {
             events.push(event);
             deliveries.push(MailDeliverySummary {
                 delivery_id,
-                recipient: recipient.address,
+                recipient: recipient.address.clone(),
                 recipient_generation: generation,
             });
         }

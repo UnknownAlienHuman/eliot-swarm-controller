@@ -1925,11 +1925,13 @@ impl Store {
         id: &str,
         expected_old: Option<&str>,
         scan_key: &SecretScanKey,
+        paths: &[String],
+        limits: core::api::MailLimits,
         now: i64,
-    ) -> Result<bool> {
+    ) -> Result<Option<Change<core::api::MailSendResponse>>> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
-            let Some(step) = checkpoint_step_on(tx, id)? else { return Ok(false); };
+            let Some(step) = checkpoint_step_on(tx, id)? else { return Ok(None); };
             if step.phase != TaskCheckpointPhase::Pinned
                 || expected_old.is_some_and(|old| !core::api::is_git_oid(old)
                     || old.len() != step.tip.len() || old == step.tip
@@ -1938,27 +1940,31 @@ impl Store {
                 || !checkpoint_authorized(tx, &step.input, &step.transport)?
                 || crate::check_runs::local_scan_custody_open_on(tx, &step.input.scope)?
             {
-                return Ok(false);
+                return Ok(None);
             }
             if let Some(old) = expected_old
                 && !checkpoint_owns_old_tip(tx, &step.input.scope, &step.transport, &step.input.workspace.head_ref, old)?
             {
-                return Ok(false);
+                return Ok(None);
             }
             let Some(scan_receipt) = clean_secret_scan_receipt_on(tx, scan_key)? else {
-                return Ok(false);
+                return Ok(None);
             };
             let phase = TaskCheckpointPhase::Send {
                 expected_old: expected_old.map(str::to_owned),
                 scan_key: scan_key.clone(),
                 scan_receipt,
             };
-            Ok(db!(tx.execute(
+            if db!(tx.execute(
                 "UPDATE integration_steps SET admissions=?2,sender_started=0,updated_at=?3
                  WHERE id=?1 AND kind='checkpoint_branch' AND state='planned'
                    AND admissions=?4 AND sender_boot IS NULL AND sender_armed=0 AND sender_process IS NULL",
                 params![id,encode_json(&phase)?,now,encode_json(&TaskCheckpointPhase::Pinned)?],
-            )) == 1)
+            )) == 0 {
+                return Ok(None);
+            }
+            Self::checkpoint_paths_tx(tx, &step.input.scope, &step.transport.common_dir,
+                &step.input.workspace.project_id, paths, limits, now).map(Some)
         })
     }
 
