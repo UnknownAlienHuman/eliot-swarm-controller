@@ -246,11 +246,14 @@ impl OwnerProjectionSink<'_, '_> {
 
     /// Name a broken Task route in `swarm status` without another read: a
     /// wait that could not be projected, a wait whose executor route is
-    /// still unverified, or a readable typed route failure
+    /// still unverified, a readable typed route failure
     /// (`blocked:route_missing`, `blocked:route_qualification`) for a
-    /// retained executor whose route is gone. Keyed on the explicit route
-    /// failure, not just a gate reason. Independent of page selection, so
-    /// page=None status reads see the same entries as the paged inbox.
+    /// retained executor whose route is gone, or a ready Task stopped by a
+    /// Definition claim blocker. The blocker detail names the cause, so
+    /// project binding, adoption and workflow-policy blockers show with
+    /// their own detail too. Keyed on the failure reason, not just a gate
+    /// reason. Independent of page selection, so page=None status reads see
+    /// the same entries as the paged inbox.
     fn collect_unreadable_task_wait(&mut self, item: &OwnerInboxItem) {
         if item.kind != OwnerInboxKind::TaskWait {
             return;
@@ -264,7 +267,9 @@ impl OwnerProjectionSink<'_, '_> {
                     .strip_prefix(super::owner_inbox::EXECUTOR_ROUTE_UNVERIFIED_DETAIL)
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('\n'))
             });
-        let route_blocked = eliot_core::TaskRouteWait::from_reason(&wait.reason).is_some();
+        let definition_blocked = wait.reason == "task_claim_blocked_definition";
+        let route_blocked =
+            eliot_core::TaskRouteWait::from_reason(&wait.reason).is_some() || definition_blocked;
         if wait.reason != super::owner_inbox::UNREADABLE_TASK_WAIT_REASON
             && !route_unverified
             && !route_blocked
@@ -282,10 +287,19 @@ impl OwnerProjectionSink<'_, '_> {
         } else {
             wait.reason.clone()
         };
+        // The Definition reason alone does not name the cause; the blocker
+        // detail does. Carry it in front of the next step so status shows
+        // the cause without another read.
+        let next_step = match (definition_blocked, &item.detail) {
+            (true, Some(detail)) if !detail.is_empty() => {
+                format!("{detail} {}", wait.next_step)
+            }
+            _ => wait.next_step.clone(),
+        };
         self.unreadable_task_waits.push(UnreadableTaskWait {
             task_id: task_id.to_owned(),
             reason,
-            next_step: wait.next_step.clone(),
+            next_step,
         });
     }
 }
