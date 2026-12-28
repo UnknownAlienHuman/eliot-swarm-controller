@@ -1872,17 +1872,28 @@ impl Router {
             &registration,
         )
         .await?;
-        let workspace = self
+        // A worktree dirtied after the acceptance returns the submission to
+        // its executor with the reason instead of parking the Task for the
+        // owner: dirt is the only Conflict this inspection produces.
+        let workspace = match self
             .inner
             .workspaces
             .inspect_task_workspace_result(
                 scope,
                 eliot_core::AttemptRole::Executor,
                 &input,
-                submission.request.no_change,
+                true,
                 rework.as_ref(),
             )
-            .await?;
+            .await
+        {
+            Err(error) if error.code == ErrorCode::Conflict => {
+                return Ok(TaskDoneObservation::MissingChange(
+                    self.secret_policy_snapshot().redact_text(&error.message),
+                ));
+            }
+            workspace => workspace?,
+        };
         // Submit-time admission skips this refusal during a transient Git
         // outage (the failure is unknown, not a proved clean tree), so the
         // authoritative observation must repeat it once Git answers again.

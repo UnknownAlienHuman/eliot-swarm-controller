@@ -81,7 +81,7 @@ impl Router {
     ) -> Result<()> {
         use eliot_core::{AttemptRole, api::TaskKind};
 
-        let (input, rework, require_diff) = {
+        let (input, rework, require_diff, require_clean) = {
             let store = self.inner.store.readers().snapshot()?;
             // A replay can outlive its worktree.
             if store
@@ -90,10 +90,14 @@ impl Router {
             {
                 return Ok(());
             }
-            let require_diff = !request.no_change
-                && store.task_definition(&scope.task)?.0.kind == TaskKind::Change;
+            let task_kind = store.task_definition(&scope.task)?.0.kind;
+            let require_diff = !request.no_change && task_kind == TaskKind::Change;
+            // A dirty worktree is refused here, as the answer to task.done,
+            // for change and no_change alike. Only .swarm/task.md, which Swarm
+            // writes itself, does not count.
+            let require_clean = task_kind == TaskKind::Change;
             let (input, rework) = store.task_submission_workspace(scope)?;
-            (input, rework, require_diff)
+            (input, rework, require_diff, require_clean)
         };
         let workspace = self
             .inner
@@ -102,7 +106,7 @@ impl Router {
                 scope,
                 AttemptRole::Executor,
                 &input,
-                false,
+                require_clean,
                 rework.as_ref(),
             )
             .await?;

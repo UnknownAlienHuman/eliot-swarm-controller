@@ -410,11 +410,29 @@ impl WorkspaceManager {
                 "Task Workspace HEAD changed during result observation",
             ));
         }
-        if require_clean && state.changed.iter().any(|path| path != ".swarm/task.md") {
-            return Err(problem(
-                ErrorCode::Conflict,
-                "Task check requires its frozen commit and a clean Workspace",
-            ));
+        if require_clean {
+            let dirty = state
+                .changed
+                .iter()
+                .filter(|path| path.as_str() != ".swarm/task.md")
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            if !dirty.is_empty() {
+                const MAX_LISTED: usize = 10;
+                let mut listed = dirty
+                    .iter()
+                    .take(MAX_LISTED)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if dirty.len() > MAX_LISTED {
+                    listed.push_str(&format!(" and {} more", dirty.len() - MAX_LISTED));
+                }
+                let message = format!(
+                    "Task worktree is dirty: {listed}. Commit or remove these changes and submit task.done again."
+                );
+                return Err(problem(ErrorCode::Conflict, &message));
+            }
         }
         let tree_ref = format!("{commit}^{{tree}}");
         let tree = git

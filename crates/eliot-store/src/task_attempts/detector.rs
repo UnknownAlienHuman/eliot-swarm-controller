@@ -442,19 +442,29 @@ impl Store {
                 return Ok(Change::without_events(None));
             }
             crate::tasks::sync_task_notice_tx(tx, &wait_thread, None, now)?;
+            let mut params = core::TaskAttemptInitialSendParams {
+                scope: steer.scope.clone(),
+                text: text?,
+                next_turn_op_id: Some(steer.op_id.clone()),
+                previous_turn_id: Some(steer.previous_turn_id.clone()),
+                config,
+                corrections: None,
+                correction_texts: Vec::new(),
+            };
+            // A consumed submission leaves only the generic missing-result
+            // prompt. Carry the stored refusal — paths and remedy included —
+            // into the executor's next input. Reads existing events only.
+            if steer.op_id.starts_with(EXECUTOR_REQUEST)
+                && let Some(detail) = latest_task_result_rejection_tx(tx, &steer.scope)?
+            {
+                params.text.push_str("\n\nThe latest Task submission was rejected: ");
+                params.text.push_str(&detail);
+            }
             let input = corrections::freeze_task_corrections_tx(
                 tx,
                 &steer.scope,
                 &steer.op_id,
-                core::TaskAttemptInitialSendParams {
-                    scope: steer.scope.clone(),
-                    text: text?,
-                    next_turn_op_id: Some(steer.op_id.clone()),
-                    previous_turn_id: Some(steer.previous_turn_id.clone()),
-                    config,
-                    corrections: None,
-                    correction_texts: Vec::new(),
-                },
+                params,
                 false,
             )?;
             Ok(Change::without_events(Some(input)))
@@ -1066,6 +1076,34 @@ fn turn_blocker_on(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()))
+}
+
+/// Latest refusal of this Attempt's own submissions, if any. The MissingChange
+/// path stores the reason only in `task.result_rejected`; this reads it back
+/// so the follow-up steer carries it. No new state: one read of stored events.
+fn latest_task_result_rejection_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+) -> Result<Option<String>> {
+    const BOUND: usize = 2048;
+    let detail: Option<String> = db!(tx
+        .query_row(
+            "SELECT COALESCE(json_extract(data,'$.code') || ': ', '') ||
+                    COALESCE(json_extract(data,'$.detail'),json_extract(data,'$.reason'))
+             FROM events
+             WHERE source='daemon' AND kind='task.result_rejected'
+               AND json_extract(data,'$.scope.task')=?1
+               AND json_extract(data,'$.scope.rev')=?2
+               AND json_extract(data,'$.scope.gen')=?3
+               AND json_extract(data,'$.scope.attempt_id')=?4
+             ORDER BY seq DESC LIMIT 1",
+            params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
+            |row| row.get(0),
+        )
+        .optional());
+    Ok(detail
+        .map(|detail| core::api::truncate_bytes(detail.trim(), BOUND).0)
+        .filter(|detail| !detail.is_empty()))
 }
 
 fn plan_steer_tx(
