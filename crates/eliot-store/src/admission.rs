@@ -735,53 +735,53 @@ fn admit_launch_tx(
     let launch = LaunchCommandArgs::read(&request.args)?;
     let chat = launch.chat.unwrap_or(false);
     let provider_probe_scope = launch.provider_probe.as_deref();
-    let provider_probe = provider_probe_scope.is_some();
-    if request.args.get(core::PROVIDER_PROBE_LAUNCH_ARG).is_some() && !provider_probe {
+    if request.args.get(core::PROVIDER_PROBE_LAUNCH_ARG).is_some() && provider_probe_scope.is_none()
+    {
         return Err(Error::new(
             ErrorCode::Invalid,
             "provider probe launch marker must name its frozen provider scope",
         ));
     }
-    let inherited_chat = parent_link.as_ref().is_some_and(|parent| parent.chat);
+    let parent = parent_link.as_ref();
+    let delegated = parent.filter(|parent| parent.launched_by_agent);
     // A switch that continues a projectless source keeps the blank source
     // namespace on B. Only the switch worker sets this flag after
     // preparation; callers cannot forge it through `reject_launch_derived_keys`.
     let switch_blank_scope = launch.switch_blank_scope == Some(true);
-    let scope = match parent_link.as_ref() {
-        Some(parent) => parent.project_scope.clone(),
-        None if principal == "owner" && (chat || switch_blank_scope) => String::new(),
-        None => LaunchCommandArgs::required_text(launch.project.as_deref(), "project")?.to_owned(),
+    let scope = match parent {
+        Some(parent) => parent.project_scope.as_str(),
+        None if principal == "owner" && (chat || switch_blank_scope) => "",
+        None => LaunchCommandArgs::required_text(launch.project.as_deref(), "project")?,
     };
-    let project = match parent_link.as_ref() {
-        Some(parent) => parent.project.clone(),
-        None if chat => scope.clone(),
-        None => LaunchCommandArgs::optional_text(
-            launch.registered_project.as_deref(),
-            &request.args,
-            "registered_project",
-        )?
-        .map(str::to_owned)
-        .unwrap_or_else(|| scope.clone()),
+    // A child inherits the project; only a linked switch can need the
+    // explicit registration later, when checking its prepared workspace.
+    let registered = LaunchCommandArgs::optional_text(
+        launch.registered_project.as_deref(),
+        &request.args,
+        "registered_project",
+    );
+    let project = match parent {
+        Some(parent) => parent.project.as_str(),
+        None if chat => scope,
+        None => registered.clone()?.unwrap_or(scope),
     };
-    let project_scope = (scope != project).then_some(&scope);
+    let project_scope = (scope != project).then_some(scope);
     if !project.is_empty()
         && !linked_switch_launch
         && request.args.get(project_transfer::LAUNCH_ARG).is_none()
     {
-        project_transfer::require_no_intent(tx, &project)?;
+        project_transfer::require_no_intent(tx, project)?;
     }
-    let harness =
-        LaunchCommandArgs::required_text(launch.harness.as_deref(), "harness")?.to_owned();
-    if !eliot_core::api::is_supported_harness(&harness) {
+    let harness = LaunchCommandArgs::required_text(launch.harness.as_deref(), "harness")?;
+    if !eliot_core::api::is_supported_harness(harness) {
         return Err(Error::new(
             ErrorCode::Unsupported,
             format!("unsupported launch harness {harness}"),
         ));
     }
-    let profile =
-        LaunchCommandArgs::required_text(launch.profile.as_deref(), "profile")?.to_owned();
+    let profile = LaunchCommandArgs::required_text(launch.profile.as_deref(), "profile")?;
     let profile_snapshot = match request.args.get("profile_snapshot") {
-        Some(Value::Object(_)) => request.args["profile_snapshot"].clone(),
+        Some(snapshot @ Value::Object(_)) => snapshot,
         Some(_) => {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -796,16 +796,14 @@ fn admit_launch_tx(
         }
     };
     let has_selection = launch.has_selection();
-    if let Some(parent) = parent_link
-        .as_ref()
-        .filter(|parent| parent.launched_by_agent)
-    {
+    let saved_selection = profile_snapshot.get("launch_selection");
+    if let Some(parent) = delegated {
         if profile == parent.profile {
             if (has_selection
-                || profile_snapshot.get("launch_selection").is_some()
+                || saved_selection.is_some()
                 || parent.profile_snapshot.get("launch_selection").is_some())
                 && profile_snapshot
-                    != hierarchy::inherited_launch_snapshot(&parent.profile_snapshot, &launch)?
+                    != &hierarchy::inherited_launch_snapshot(&parent.profile_snapshot, &launch)?
             {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
@@ -818,18 +816,10 @@ fn admit_launch_tx(
             launch.check_delegated_selectors(&saved)?;
         }
     }
-    if (has_selection && profile_snapshot.get("launch_selection").is_some())
-        || launch.profile_model.is_some()
-        || (has_selection
-            && parent_link
-                .as_ref()
-                .is_some_and(|parent| parent.launched_by_agent))
+    if launch.profile_model.is_some()
+        || has_selection && (saved_selection.is_some() || delegated.is_some())
     {
-        if !(principal == "owner" && parent_link.is_none()
-            || parent_link
-                .as_ref()
-                .is_some_and(|parent| parent.launched_by_agent))
-        {
+        if delegated.is_none() && !(principal == "owner" && parent.is_none()) {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
                 "saved launch selection requires a parentless Owner or an authorized Agent",
@@ -849,7 +839,7 @@ fn admit_launch_tx(
             ));
         }
     }
-    let encoded_profile_snapshot = encode_json(&profile_snapshot)?;
+    let encoded_profile_snapshot = encode_json(profile_snapshot)?;
     let workspace = match preparation {
         Some(input) => {
             // The frozen preparation belongs to the launch scope, or to the
@@ -858,26 +848,22 @@ fn admit_launch_tx(
             // callers cannot forge it through `reject_launch_derived_keys`.
             // The workspace record keeps the canonical checkout; the project
             // ID travels separately in `registered_project`.
-            let worktree_parent = parent_link
-                .as_ref()
-                .filter(|parent| parent.launched_by_agent || !linked_switch_launch);
+            let worktree_parent = if linked_switch_launch {
+                delegated
+            } else {
+                parent
+            };
             let registered = match worktree_parent {
-                Some(parent) => Some(parent.project.clone()),
-                None => LaunchCommandArgs::optional_text(
-                    launch.registered_project.as_deref(),
-                    &request.args,
-                    "registered_project",
-                )?
-                .map(str::to_owned),
+                Some(parent) => Some(parent.project.as_str()),
+                None => registered?,
             };
             let registration = registered
-                .as_deref()
                 .filter(|id| !id.is_empty())
                 .map(|id| projects::project_registration_tx(tx, id))
                 .transpose()?
                 .flatten();
             let mut matches = input.project == scope
-                || Some(input.project.as_str()) == registered.as_deref()
+                || Some(input.project.as_str()) == registered
                 || registration.as_ref().is_some_and(|registered| {
                     core::workspace_path_key(&input.project)
                         == core::workspace_path_key(&registered.checkout)
@@ -917,21 +903,19 @@ fn admit_launch_tx(
                     "workspace project differs from launch",
                 ));
             }
-            input.worktree_path.clone()
+            if workspace::load_workspace_by_path(tx, &input.worktree_path)?.is_some() {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "worktree path is already managed",
+                ));
+            }
+            input.worktree_path.as_str()
         }
-        None => {
-            LaunchCommandArgs::required_text(launch.workspace.as_deref(), "workspace")?.to_owned()
-        }
+        None => LaunchCommandArgs::required_text(launch.workspace.as_deref(), "workspace")?,
     };
-    if preparation.is_some() && workspace::load_workspace_by_path(tx, &workspace)?.is_some() {
-        return Err(Error::new(
-            ErrorCode::IdConflict,
-            "worktree path is already managed",
-        ));
-    }
-    workspace::require_managed_path_ready(tx, &workspace)?;
+    workspace::require_managed_path_ready(tx, workspace)?;
     if !linked_switch_launch {
-        switch::require_checkout_owner_tx(tx, Some(&workspace), None)?;
+        switch::require_checkout_owner_tx(tx, Some(workspace), None)?;
     }
     if request.args.get("prompt").is_some() {
         return Err(Error::new(
@@ -944,8 +928,8 @@ fn admit_launch_tx(
         require_nonempty(text, "args.text")?;
         check_input(text)?;
     }
-    let control = hierarchy::control_from_snapshot(&profile_snapshot)?;
-    let (parent_num, depth) = match parent_link.as_ref() {
+    let control = hierarchy::control_from_snapshot(profile_snapshot)?;
+    let (parent_num, depth) = match parent {
         Some(parent) => (Some(parent.num), parent.depth.saturating_add(1)),
         None => (None, 0),
     };
@@ -954,9 +938,8 @@ fn admit_launch_tx(
     // reuses the parent's frozen snapshot verbatim. An Owner launch that
     // resolves the same profile, or a child on an allowed different
     // profile, freezes fresh and is not inherited.
-    let profile_inherited = parent_link.as_ref().is_some_and(|parent| {
-        parent.launched_by_agent && profile_snapshot == parent.profile_snapshot
-    });
+    let profile_inherited =
+        delegated.is_some_and(|parent| profile_snapshot == &parent.profile_snapshot);
     let policy_applied = match request.args.get(core::PROJECT_POLICY_APPLIED_ARG) {
         None => false,
         Some(Value::Bool(true)) => true,
@@ -969,30 +952,30 @@ fn admit_launch_tx(
     };
     let policy_opt_out_reason =
         LaunchCommandArgs::optional_text(launch.no_policy.as_deref(), &request.args, "no_policy")?;
-    if let Some(reason) = policy_opt_out_reason
-        && !core::api::valid_project_policy_opt_out_reason(reason)
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "invalid project policy opt-out reason",
-        ));
-    }
-    if policy_opt_out_reason.is_some() && principal != "owner" {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "only the Owner can grant a project policy opt-out",
-        ));
-    }
-    if policy_applied && policy_opt_out_reason.is_some() {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "a project launch cannot apply policy and opt out",
-        ));
+    if let Some(reason) = policy_opt_out_reason {
+        if !core::api::valid_project_policy_opt_out_reason(reason) {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid project policy opt-out reason",
+            ));
+        }
+        if principal != "owner" {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "only the Owner can grant a project policy opt-out",
+            ));
+        }
+        if policy_applied {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "a project launch cannot apply policy and opt out",
+            ));
+        }
     }
     if (policy_applied || policy_opt_out_reason.is_some())
         && !db!(tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM project_registrations WHERE id = ?1)",
-            [&project],
+            [project],
             |row| row.get::<_, bool>(0),
         ))
     {
@@ -1004,23 +987,23 @@ fn admit_launch_tx(
     db!(create_agent(
         tx,
         CreateAgentArgs {
-            project: &project,
-            harness: &harness,
-            profile: &profile,
+            project,
+            harness,
+            profile,
             profile_snapshot: &encoded_profile_snapshot,
-            workspace: &workspace,
+            workspace,
             parent: parent_num,
             depth,
             control: &control,
             profile_inherited: i64::from(profile_inherited),
             created_at: now,
-            project_scope: project_scope.map(String::as_str),
+            project_scope,
             policy_applied,
             policy_opt_out_reason,
         },
     ));
     let agent_num = tx.last_insert_rowid();
-    if inherited_chat {
+    if parent.is_some_and(|parent| parent.chat) {
         db!(inherit_chat(tx, agent_num));
     }
     if chat {
@@ -1034,7 +1017,7 @@ fn admit_launch_tx(
         // root is specific to each data dir, so the Agent id alone
         // collides. The admitting command id is unique and replays to the
         // same path for the same command.
-        let path = std::path::Path::new(&workspace).join(format!(
+        let path = std::path::Path::new(workspace).join(format!(
             "{}-{}",
             format_agent_id(agent_num),
             request.id.to_ascii_lowercase()
@@ -1046,7 +1029,7 @@ fn admit_launch_tx(
         ));
     }
     if let Some(choice) = &launch.profile_choice {
-        if choice.profile.as_deref() != Some(profile.as_str()) {
+        if choice.profile.as_deref() != Some(profile) {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "routing decision differs from launch profile",
@@ -1054,18 +1037,14 @@ fn admit_launch_tx(
         }
         db!(set_profile_choice(tx, &encode_json(choice)?, agent_num));
     }
-    let root_num = parent_link
-        .as_ref()
-        .map_or(agent_num, |parent| parent.root_num);
+    let root_num = parent.map_or(agent_num, |parent| parent.root_num);
     db!(set_root(tx, root_num, agent_num));
     let agent_id = format_agent_id(agent_num);
     let agent = load_agent_by_num(tx, agent_num)?
         .ok_or_else(|| Error::new(ErrorCode::Internal, "new launch Agent disappeared"))?;
-    let probe_linked_send = if provider_probe {
-        if principal != "owner"
-            || !chat
-            || parent_num.is_some()
-            || preparation.is_some()
+    let probe_linked_send = if let Some(scope) = provider_probe_scope {
+        // Private chat admission above already requires an Owner root without preparation.
+        if !chat
             || text != Some(core::PROVIDER_PROBE_PROMPT)
             || request
                 .args
@@ -1077,9 +1056,7 @@ fn admit_launch_tx(
                 "provider probes require an isolated daemon-owned chat launch",
             ));
         }
-        if let Some(scope) = provider_probe_scope {
-            provider_holds::require_automatic_probe_due_tx(tx, &agent, scope, now)?;
-        }
+        provider_holds::require_automatic_probe_due_tx(tx, &agent, scope, now)?;
         true
     } else {
         provider_holds::launch_probe(tx, &agent, text.as_ref().map(|_| now))?
@@ -1098,7 +1075,7 @@ fn admit_launch_tx(
         // A managed manager launch carries its frozen worktree preparation
         // (or an explicit adoption recorded beside it): the same transaction
         // reserves the assignment, the workspace row and capacity together.
-        project_assignment::reserve_launch(tx, &project, agent_num, &request.id)?;
+        project_assignment::reserve_launch(tx, project, agent_num, &request.id)?;
     }
     let command = CommandInsert::admitted(principal, request, payload_digest, (agent_num, 0), now);
     let cause = ordinary_command_cause(command.id);

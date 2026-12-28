@@ -6,7 +6,6 @@ use eliot_core::ErrorCode;
 use eliot_core::limits::{
     MAX_TOOL_BATCHES_PER_GROUP, MAX_TOOL_EVENTS_PER_BATCH, MAX_TOOL_GROUP_BYTES,
 };
-use std::borrow::Cow;
 
 const NATIVE_FIELD_REFUSED: &str = "source.native_field_refused";
 const UNCONFIRMED_STREAM: &str = "The native event source could not confirm event delivery";
@@ -2089,17 +2088,14 @@ impl Store {
         let observed = native_producer.is_some();
         require_nonempty(&batch.batch_id, "batch_id")?;
         require_nonempty(&batch.source, "source")?;
-        // Stamp the committing batch identity into a warning singleton up
-        // front, so the ordinary insert path persists the merge record with
-        // the first row. The stamp travels with an exact resend, while every
-        // new notice mints a fresh nonce.
-        if batch.source == "stream"
-            && batch.events.len() == 1
-            && batch.events[0].kind == core::NATIVE_WARNING_EVENT
-            && core::NativeWarning::has_stable_id_shape(&batch.events[0].native_id)
-            && warning_batch_id(&batch.events[0].native_id, &batch.batch_id)
-            && let Some(object) = batch.events[0].data.as_object_mut()
-        {
+        // Preparation reserves this prefix for a validated singleton stream batch.
+        // Stamp before hashing so the first insert and exact resends carry the same nonce.
+        let warning_singleton = batch.events.first().is_some_and(|event| {
+            event
+                .native_id
+                .starts_with(core::NATIVE_WARNING_CONTENT_PREFIX)
+        });
+        if warning_singleton && let Some(object) = batch.events[0].data.as_object_mut() {
             object.insert("last_batch_id".to_owned(), json!(batch.batch_id.as_str()));
         }
         validate_source_batch(&batch, &refused)?;
@@ -2114,41 +2110,30 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         let replay_payload = Value::Array(replay_events);
         let batch_digest = canonical::digest(&replay_payload)?;
-        for event in batch
-            .events
-            .iter_mut()
-            .filter(|event| event.kind == "turn.completed")
-        {
-            if let Some(data) = event.data.as_object_mut() {
+        // Replay is frozen above. Only the published event is stripped, bounded or enriched.
+        let agent_num = parse_agent_id(&batch.agent_id)?;
+        for (index, event) in batch.events.iter_mut().enumerate() {
+            if event.kind == "turn.completed"
+                && let Some(data) = event.data.as_object_mut()
+            {
                 data.remove("worktree");
                 data.remove("project_check");
             }
-        }
-        let agent_num = parse_agent_id(&batch.agent_id)?;
-        let mut publication = Vec::with_capacity(batch.events.len());
-        for (index, event) in batch.events.iter().enumerate() {
-            if refused.binary_search(&index).is_ok() {
-                publication.push(Cow::Borrowed(event));
+            if refused.binary_search(&index).is_ok()
+                || encode_json(&event.data)?.len() <= MAX_EVENT_BYTES
+            {
                 continue;
             }
-            let mut published = Cow::Borrowed(event);
-            if encode_json(&event.data)?.len() > MAX_EVENT_BYTES {
-                if event.kind == "turn.completed" && event.data["final_text"].is_string() {
-                    core::limits::bound_terminal_text(
-                        &mut published.to_mut().data,
-                        MAX_EVENT_BYTES,
-                    );
-                }
-                if matches!(published, Cow::Borrowed(_))
-                    || encode_json(&published.data)?.len() > MAX_EVENT_BYTES
-                {
-                    return Err(Error::new(
-                        ErrorCode::FrameTooLarge,
-                        format!("event {} data exceeds 64 KiB", event.native_id),
-                    ));
+            if event.kind == "turn.completed" && event.data["final_text"].is_string() {
+                core::limits::bound_terminal_text(&mut event.data, MAX_EVENT_BYTES);
+                if encode_json(&event.data)?.len() <= MAX_EVENT_BYTES {
+                    continue;
                 }
             }
-            publication.push(published);
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                format!("event {} data exceeds 64 KiB", event.native_id),
+            ));
         }
 
         let mut projection = load_agent_by_num(tx, agent_num)?.ok_or_else(|| {
@@ -2157,6 +2142,14 @@ impl Store {
                 format!("Agent {} was not found", batch.agent_id),
             )
         })?;
+        let admitted_events = || {
+            batch
+                .events
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| refused.binary_search(index).is_err())
+                .map(|(_, event)| event)
+        };
         if let Some((producer, generation)) = native_producer {
             native_children::require_grant(
                 tx,
@@ -2166,12 +2159,8 @@ impl Store {
                 batch.generation,
                 &batch.source,
             )?;
-            let families = batch
-                .events
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| refused.binary_search(index).is_err())
-                .map(|(_, event)| family_for_kind(&event.kind).map(str::to_owned))
+            let families = admitted_events()
+                .map(|event| family_for_kind(&event.kind).map(str::to_owned))
                 .collect::<Result<Vec<_>>>()?;
             native_children::require_families(&families)?;
             for event in &batch.events {
@@ -2187,10 +2176,6 @@ impl Store {
                     ));
                 }
             }
-        } else {
-            observer::require_controlled(&projection)?;
-        }
-        if observed {
             for event in &batch.events {
                 if !event.data.is_object()
                     || ["command_id", "cause", "request_id"]
@@ -2203,6 +2188,8 @@ impl Store {
                     ));
                 }
             }
+        } else {
+            observer::require_controlled(&projection)?;
         }
         if projection.generation != batch.generation {
             return Err(Error::new(
@@ -2218,14 +2205,7 @@ impl Store {
                 Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
             })?;
 
-        if !observed
-            && batch.source == "stream"
-            && batch.events.len() == 1
-            && batch.events[0].kind == core::NATIVE_WARNING_EVENT
-            && core::NativeWarning::has_stable_id_shape(&batch.events[0].native_id)
-            && source.state == "open"
-            && !projection.is_terminal()
-        {
+        if warning_singleton && !observed && source.state == "open" && !projection.is_terminal() {
             let event = &batch.events[0];
             let owner: Option<String> = tx
                 .query_row(
@@ -2242,7 +2222,9 @@ impl Store {
                     "warning source does not own its family",
                 ));
             }
-            core::NativeWarning::validate_data(&event.data, projection.native_ref.as_deref())?;
+            let incoming: core::NativeWarning = serde::Deserialize::deserialize(&event.data)
+                .map_err(|_| Error::new(ErrorCode::Invalid, "native warning schema is invalid"))?;
+            incoming.validate_for_thread(projection.native_ref.as_deref())?;
             let retained: Option<(i64, String)> = tx
                 .query_row(
                     "SELECT seq, data FROM events
@@ -2259,13 +2241,10 @@ impl Store {
             // never does. The identity lives in the retained row itself, so
             // event retention prunes the record with it.
             if let Some((seq, data)) = retained {
-                let retained: core::NativeWarning = serde_json::from_value(decode_json(&data)?)
+                let mut stored = decode_json(&data)?;
+                let retained: core::NativeWarning = serde::Deserialize::deserialize(&stored)
                     .map_err(|_| {
                         Error::new(ErrorCode::SourceIntegrity, "retained warning is invalid")
-                    })?;
-                let incoming: core::NativeWarning = serde_json::from_value(event.data.clone())
-                    .map_err(|_| {
-                        Error::new(ErrorCode::SourceIntegrity, "warning data is invalid")
                     })?;
                 if retained
                     .validate_for_thread(projection.native_ref.as_deref())
@@ -2280,15 +2259,9 @@ impl Store {
                 if retained.last_batch_id.as_deref() == Some(batch.batch_id.as_str()) {
                     return Ok(singleton_replay(seq, refused));
                 }
-                // Each new batch carries one occurrence, so identical warnings
-                // merge into this row by adding the incoming increment to the
-                // retained total. The total lives in the Store, never in
-                // process memory, so it survives producer restarts. The row
-                // is annotated in place, like other retained-row annotations,
-                // and records the incrementing batch identity with it.
+                // Keep the count and nonce together on the retained row.
                 let total = retained.count.saturating_add(incoming.count);
                 if total > retained.count {
-                    let mut stored: Value = decode_json(&data)?;
                     if let Some(object) = stored.as_object_mut() {
                         object.insert("count".to_owned(), json!(total));
                         object.insert("last_batch_id".to_owned(), json!(batch.batch_id.as_str()));
@@ -2322,10 +2295,9 @@ impl Store {
                     source.last_batch_last_seq.unwrap_or_default(),
                 )?;
                 let mut events = Vec::new();
-                if native_wake_cancel.as_ref().is_some_and(|cancel| {
+                if let Some(cancel) = native_wake_cancel.take_if(|cancel| {
                     projection.active_turn.as_deref() != Some(cancel.turn_id.as_str())
-                }) && let Some(cancel) = native_wake_cancel.take()
-                {
+                }) {
                     let already_recorded: bool = tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM events INDEXED BY events_agent
                          WHERE agent = ?1 AND generation = ?2 AND kind = 'turn.native_wake_cancel_dropped'
@@ -2442,10 +2414,7 @@ impl Store {
                      )",
                 )
                 .map_err(sql_error!())?;
-            for (index, event) in batch.events.iter().enumerate() {
-                if refused.binary_search(&index).is_ok() {
-                    continue;
-                }
+            for event in admitted_events() {
                 if event.data.get("native_wake_cancel").is_some() {
                     return Err(Error::new(
                         ErrorCode::Invalid,
@@ -2480,12 +2449,12 @@ impl Store {
             }
         }
 
-        let mut committed_events = Vec::with_capacity(batch.events.len());
+        let event_count = batch.events.len();
+        let mut committed_events = Vec::with_capacity(event_count);
         let mut command_events = Vec::new();
         let mut provider_events = Vec::new();
         let mut dropped_unclassified = 0;
-        for (index, (source_event, published)) in batch.events.iter().zip(&publication).enumerate()
-        {
+        for (index, mut published) in batch.events.into_iter().enumerate() {
             if refused.binary_search(&index).is_ok() {
                 committed_events.push(insert_daemon_event(
                     tx,
@@ -2494,42 +2463,36 @@ impl Store {
                     "source",
                     Some(agent_num),
                     Some(batch.generation),
-                    source_event.data.clone(),
+                    published.data,
                 )?);
                 continue;
             }
-            if source_event.kind == core::UNCLASSIFIED_NATIVE_EVENT {
+            if published.kind == core::UNCLASSIFIED_NATIVE_EVENT {
                 dropped_unclassified += 1;
                 continue;
             }
-            let mut enriched = None;
             if !observed
                 && batch.source == "stream"
-                && source_event.kind == "turn.started"
-                && source_event.data["native_trigger"].is_string()
-                && source_event.data["command_id"].is_null()
-                && let Some(turn_id) = source_event.data["turn_id"].as_str()
+                && published.kind == "turn.started"
+                && published.data["native_trigger"].is_string()
+                && published.data["command_id"].is_null()
+                && let Some(turn_id) = published.data["turn_id"].as_str()
                 && let Some(cancellation) =
                     native_events::native_wake_cancellation(tx, agent_num, &projection, turn_id)?
             {
-                let mut event = published.as_ref().clone();
-                event.data["native_wake_cancel"] = json!(cancellation);
-                enriched = Some(event);
-            }
-            if is_workflow_child(published) {
-                let parent = if let Some((session, turn)) = workflow_child_parent(published) {
+                published.data["native_wake_cancel"] = json!(cancellation);
+            } else if is_workflow_child(&published) {
+                let parent = if let Some((session, turn)) = workflow_child_parent(&published) {
                     projection.native_ref.as_deref() == Some(session.as_str())
                         && load_turn(tx, agent_num, batch.generation, &turn)?.is_some()
                 } else {
                     false
                 };
                 if !parent {
-                    let mut event = published.as_ref().clone();
-                    unclassified_workflow_child(&mut event.data);
-                    enriched = Some(event);
+                    unclassified_workflow_child(&mut published.data);
                 }
             }
-            let native_event = enriched.as_ref().unwrap_or_else(|| published.as_ref());
+            let native_event = &published;
             if native_event.kind == "turn.usage" {
                 let (turn_id, _) = late_turn_usage(native_event)?;
                 let terminal: bool = db!(tx.query_row(
@@ -2606,7 +2569,7 @@ impl Store {
             } else {
                 None
             };
-            let cursor = if index + 1 == batch.events.len() {
+            let cursor = if index + 1 == event_count {
                 batch.cursor.as_deref()
             } else {
                 None
@@ -2686,13 +2649,11 @@ impl Store {
                     now,
                 )?);
             }
-            if let Some(cause) = cause.as_ref() {
-                for mut event in hold_events {
+            for mut event in hold_events {
+                if let Some(cause) = &cause {
                     annotate_new_event_cause_tx(tx, &mut event, cause.clone())?;
-                    provider_events.push(event);
                 }
-            } else {
-                provider_events.extend(hold_events);
+                provider_events.push(event);
             }
             if next.is_terminal() {
                 command_events.extend(terminalize_generation_commands(

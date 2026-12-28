@@ -115,12 +115,19 @@ impl Store {
                 "stored Task definition is invalid",
             )
         })?;
-        let mismatched_adoption_route = if let Some(binding) = input.route_binding.as_ref() {
+        let selected = input.route_binding.as_ref();
+        let mismatched_adoption_route = if let Some(route) = selected {
             Self::pending_adoption_claim_on(tx, &input.task_id)?
-                .filter(|retained| Self::adoption_route_mismatch(retained, binding))
-                .map(|_| &binding.route_id)
+                .filter(|retained| Self::adoption_route_mismatch(retained, route))
+                .map(|_| &route.route_id)
         } else {
             None
+        };
+        let blocker = |reason, id: &str, detail: &str| ClaimBlocker {
+            reason,
+            blocking_ids: vec![id.to_owned()],
+            retry_at_ms: None,
+            detail: Some(detail.to_owned()),
         };
         let mut blockers = Vec::new();
         let launch = super::tasks::task_launch_binding_on(tx, &input.task_id)?;
@@ -130,23 +137,19 @@ impl Store {
                 .as_ref()
                 .is_none_or(|project| !launch.matches_project(project))
             {
-                push_blocker(
-                    &mut blockers,
+                blockers.push(blocker(
                     ClaimBlockerReason::Definition,
-                    vec![definition.project_id.clone()],
+                    &definition.project_id,
                     "The Project checkout differs from the Task launch binding.",
-                    None,
-                );
+                ));
             }
         }
         if let Some(route) = mismatched_adoption_route {
-            push_blocker(
-                &mut blockers,
+            blockers.push(blocker(
                 ClaimBlockerReason::Definition,
-                vec![route.clone()],
+                route,
                 "The adopted session belongs to a different harness or account than the selected route.",
-                None,
-            );
+            ));
         }
         blockers.extend(
             input
@@ -154,9 +157,7 @@ impl Store {
                 .iter()
                 .filter(|blocker| {
                     blocker.reason != ClaimBlockerReason::Definition
-                        || input
-                            .route_binding
-                            .as_ref()
+                        || selected
                             .is_none_or(|route| blocker.blocking_ids.contains(&route.route_id))
                 })
                 .cloned(),
@@ -179,22 +180,18 @@ impl Store {
             )
             .map_err(sql_error!())?;
         if adoption_not_owned {
-            push_blocker(
-                &mut blockers,
+            blockers.push(blocker(
                 ClaimBlockerReason::Definition,
-                vec![input.task_id.clone()],
+                &input.task_id,
                 "The adopted native session has no settled Swarm-owned binding; the Owner must reconcile the original start/readback or cancel this Task",
-                None,
-            );
+            ));
         }
         if definition.mode != TaskMode::Direct {
-            push_blocker(
-                &mut blockers,
+            blockers.push(blocker(
                 ClaimBlockerReason::Definition,
-                vec![input.task_id.clone()],
+                &input.task_id,
                 "Automatic executor claim requires a direct Task",
-                None,
-            );
+            ));
         }
         // Replay already returned above. For a new executor, recheck the
         // current Project in the same transaction that commits the first claim.
@@ -217,33 +214,14 @@ impl Store {
                     "Task Project is unbound or no longer registered",
                 )
             };
-            push_blocker(
-                &mut blockers,
-                ClaimBlockerReason::Definition,
-                vec![id.clone()],
-                detail,
-                None,
-            );
+            blockers.push(blocker(ClaimBlockerReason::Definition, id, detail));
         }
-        if state.current_attempt.as_ref().is_some_and(|attempt| {
-            !matches!(attempt.status, AttemptStatus::Stopped)
-                && !(attempt.status == AttemptStatus::Lost
-                    && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
-                && !(matches!(attempt.status, AttemptStatus::Lost | AttemptStatus::Parked)
-                    && released_prior == Some(attempt.id.as_str()))
-        }) {
-            let attempt_id = state
-                .current_attempt
-                .as_ref()
-                .map(|attempt| attempt.id.clone())
-                .unwrap_or_default();
-            push_blocker(
-                &mut blockers,
+        if let Some(attempt) = state.claim_blocking_attempt(released_prior) {
+            blockers.push(blocker(
                 ClaimBlockerReason::PriorCustody,
-                vec![attempt_id],
+                &attempt.id,
                 "Prior Task Attempt custody is still active or unknown",
-                None,
-            );
+            ));
         }
         for dependency in &definition.depends {
             let status: Option<String> = tx
@@ -255,53 +233,29 @@ impl Store {
                 .optional()
                 .map_err(sql_error!())?;
             if status.as_deref() != Some("done") {
-                push_blocker(
-                    &mut blockers,
+                blockers.push(blocker(
                     ClaimBlockerReason::Dependencies,
-                    vec![dependency.clone()],
+                    dependency,
                     "Task dependency must finish before this Task can start",
-                    None,
-                );
+                ));
             }
         }
-        let route_ok = if let Some(route) = input.route_binding.as_ref() {
-            launch
+        if let Some(route) = selected {
+            let matches_launch = launch
                 .as_ref()
                 .filter(|_| state.r#gen == 0)
-                .map_or(Ok(true), |launch| launch.matches_route(route))?
-                && definitions::route_current(tx, route)?
-        } else {
-            false
-        };
-        if !route_ok && input.route_binding.is_none() {
-            if input.external_blockers.is_empty() {
-                push_blocker(
-                    &mut blockers,
+                .map_or(Ok(true), |launch| launch.matches_route(route))?;
+            if !matches_launch || !definitions::route_current(tx, route)? {
+                let changed = blocker(
                     ClaimBlockerReason::Definition,
-                    vec![definition.project_id.clone()],
-                    "No selected executor route is available for this Task Project",
-                    None,
+                    &route.route_id,
+                    "Selected executor route changed before claim",
                 );
-            }
-        } else if !route_ok {
-            let ids = input
-                .route_binding
-                .as_ref()
-                .map(|binding| vec![binding.route_id.clone()])
-                .unwrap_or_default();
-            blockers.retain(|blocker| {
-                blocker.reason != ClaimBlockerReason::Definition || blocker.blocking_ids != ids
-            });
-            push_blocker(
-                &mut blockers,
-                ClaimBlockerReason::Definition,
-                ids,
-                "Selected executor route changed before claim",
-                None,
-            );
-        }
-        if route_ok && let Some(route) = input.route_binding.as_ref() {
-            if let Some(blocker) = task_account_blocker_on(tx, route, None)? {
+                blockers.retain(|other| {
+                    other.reason != changed.reason || other.blocking_ids != changed.blocking_ids
+                });
+                blockers.push(changed);
+            } else if let Some(blocker) = task_account_blocker_on(tx, route, None)? {
                 blockers.push(blocker);
             } else if !admission_gate::executor_choice_current_on(
                 tx,
@@ -315,6 +269,12 @@ impl Store {
                     "Executor choice changed before claim",
                 ));
             }
+        } else if input.external_blockers.is_empty() {
+            blockers.push(blocker(
+                ClaimBlockerReason::Definition,
+                &definition.project_id,
+                "No selected executor route is available for this Task Project",
+            ));
         }
         blockers.sort_by(|left, right| {
             (left.reason as u8, &left.blocking_ids).cmp(&(right.reason as u8, &right.blocking_ids))
@@ -328,13 +288,11 @@ impl Store {
             Err(error) => return Err(error),
         };
         if workflow.is_none() {
-            push_blocker(
-                &mut blockers,
+            blockers.push(blocker(
                 ClaimBlockerReason::Definition,
-                vec![input.task_id.clone()],
+                &input.task_id,
                 "Accepted workflow policy is unavailable",
-                None,
-            );
+            ));
         }
         let owner_gate = workflow
             .as_ref()
@@ -367,7 +325,6 @@ impl Store {
             }
             return finish_waiting_claim(tx, input, gate_events);
         }
-        let claim_deadline_ms = i64::MAX;
         let facts = ClaimFacts {
             task_id: input.task_id.clone(),
             expected_rev: input.expected_rev,
@@ -375,66 +332,47 @@ impl Store {
             attempt_id: input.attempt_id.clone(),
             op_id: input.op_id.clone(),
             now_ms: now,
-            claim_deadline_ms,
+            claim_deadline_ms: i64::MAX,
             route_binding: input.route_binding.clone(),
             released_prior_attempt_id: released_prior.map(str::to_owned),
             blockers: blockers.clone(),
         };
         let mut transition = reduce_task_execution(&state, &TaskExecutionEvent::Claim(facts))?;
-        if gate.is_some() {
-            if transition.state.status == TaskStatus::Claimed {
+        if transition.state.status == TaskStatus::Claimed {
+            if gate.is_some() {
                 admission_gate::write_claim_gate_tx(tx, &input.task_id, None)?;
-            } else {
-                transition.state = current.clone();
             }
+            if replacement.is_some() {
+                admission_gate::consume_replacement_gate_tx(tx, &input.task_id)?;
+            }
+        } else if gate.is_some() {
+            transition.state = current.clone();
         }
-        if replacement.is_some() && transition.state.status == TaskStatus::Claimed {
-            admission_gate::consume_replacement_gate_tx(tx, &input.task_id)?;
-        }
-        let primary = transition.facts.iter().find_map(|fact| match fact {
-            TaskExecutionFact::ClaimRefused { blockers } => blockers.first().cloned(),
-            _ => None,
-        });
-        let prior = latest_claim_blocker(tx, &transition.state)?;
-        let changed_blocker = primary
-            .as_ref()
-            .is_some_and(|blocker| !same_blocker(prior.as_ref(), blocker));
-        let blocker_transition = if let Some(blocker) = primary.as_ref() {
-            Some(TaskClaimBlockerTransition {
+        let primary = blockers.first();
+        let prior = latest_claim_blocker(tx, &transition.state)?
+            .filter(|previous| primary.is_some_and(|blocker| same_blocker(previous, blocker)));
+        let blocker_transition = primary.map(|blocker| {
+            let (next_step, owner_action) = if mismatched_adoption_route.is_some() {
+                (
+                    "Swarm needs a route that can resume the adopted session before claiming.".into(),
+                    Some("Restore a route for the original harness and account, or cancel the Task and adopt again.".into()),
+                )
+            } else {
+                (blocker_next_step(blocker), blocker_owner_action(blocker.reason))
+            };
+            TaskClaimBlockerTransition {
                 task_id: input.task_id.clone(),
                 project_id: summary.project_id.clone(),
-                transition_key: if changed_blocker {
-                    input.op_id.clone()
-                } else {
-                    prior
-                        .as_ref()
-                        .map(|v| v.transition_key.clone())
-                        .unwrap_or_else(|| input.op_id.clone())
-                },
+                transition_key: prior.as_ref().map_or(&input.op_id, |v| &v.transition_key).clone(),
                 reason: blocker.reason,
                 blocking_ids: blocker.blocking_ids.clone(),
                 detail: blocker.detail.clone(),
                 retry_at_ms: blocker.retry_at_ms,
-                changed_at_ms: if changed_blocker {
-                    now
-                } else {
-                    prior.as_ref().map(|v| v.changed_at_ms).unwrap_or(now)
-                },
-                next_step: if mismatched_adoption_route.is_some() {
-                    "Swarm needs a route that can resume the adopted session before claiming."
-                        .into()
-                } else {
-                    blocker_next_step(blocker)
-                },
-                owner_action: if mismatched_adoption_route.is_some() {
-                    Some("Restore a route for the original harness and account, or cancel the Task and adopt again.".into())
-                } else {
-                    blocker_owner_action(blocker.reason)
-                },
-            })
-        } else {
-            None
-        };
+                changed_at_ms: prior.as_ref().map_or(now, |v| v.changed_at_ms),
+                next_step,
+                owner_action,
+            }
+        });
         let gate_authority = (transition.state.status == TaskStatus::Claimed)
             .then(|| {
                 admission_gate::claim_authority(
@@ -447,29 +385,6 @@ impl Store {
                 )
             })
             .transpose()?;
-        let value = TaskClaimOutcome {
-            task: TaskMutationResponse {
-                id: input.op_id.clone(),
-                task_id: input.task_id.clone(),
-                rev: transition.state.rev,
-                status: transition.state.status,
-                held_reason: transition.state.held_reason.clone(),
-                plan_ready: summary.plan_ready,
-                edit_disposition: None,
-            },
-            attempt: transition.state.current_attempt.clone(),
-            claim_blocker: primary,
-            claim_blockers: blockers,
-            new_blocker_notice: blocker_transition
-                .as_ref()
-                .filter(|wait| {
-                    changed_blocker && wait.owner_action.is_some() && wait.retry_at_ms.is_none()
-                })
-                .cloned(),
-            blocker_transition,
-            facts: transition.facts.clone(),
-            gate_authority,
-        };
         let mut events = if transition.state != current {
             if let Some(workflow_rev) = workflow_rev {
                 super::tasks::pin_task_workflow_tx(tx, &input.task_id, workflow_rev)?;
@@ -502,6 +417,29 @@ impl Store {
                 )?);
             }
         }
+        let value = TaskClaimOutcome {
+            task: TaskMutationResponse {
+                id: input.op_id.clone(),
+                task_id: input.task_id.clone(),
+                rev: transition.state.rev,
+                status: transition.state.status,
+                held_reason: transition.state.held_reason,
+                plan_ready: summary.plan_ready,
+                edit_disposition: None,
+            },
+            attempt: transition.state.current_attempt,
+            claim_blocker: primary.cloned(),
+            claim_blockers: blockers,
+            new_blocker_notice: blocker_transition
+                .as_ref()
+                .filter(|wait| {
+                    prior.is_none() && wait.owner_action.is_some() && wait.retry_at_ms.is_none()
+                })
+                .cloned(),
+            blocker_transition,
+            facts: transition.facts,
+            gate_authority,
+        };
         super::tasks::insert_task_admission_tx(
             tx,
             &input.op_id,
@@ -512,7 +450,7 @@ impl Store {
             &value,
             now,
         )?;
-        if let Some(blocker) = value.claim_blocker.as_ref() {
+        if let Some(transition) = &value.blocker_transition {
             events.clear();
             // The refusal replaces the automatic-claim wait after Gate approval.
             let key = if gate
@@ -523,24 +461,18 @@ impl Store {
             } else {
                 format!("task-claim:{}", input.task_id)
             };
-            if changed_blocker {
+            if prior.is_none() {
                 events.push(insert_task_event(
                     tx,
                     now,
                     "task.claim_blocked",
                     &input.task_id,
-                    json!(blocker),
+                    json!(value.claim_blocker),
                 )?);
                 crate::tasks::sync_task_notice_tx(tx, &key, None, now)?;
             }
-            let transition = value.blocker_transition.as_ref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "Task blocker transition was not persisted",
-                )
-            })?;
             let wait = core::api::OwnerWait {
-                reason: format!("task_claim_blocked_{}", enum_text(blocker.reason)?),
+                reason: format!("task_claim_blocked_{}", enum_text(transition.reason)?),
                 next_step: transition.next_step.clone(),
                 next_at_ms: transition.retry_at_ms,
                 owner_action: transition.owner_action.clone(),

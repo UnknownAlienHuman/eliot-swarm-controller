@@ -103,10 +103,6 @@ impl TaskResultTransition {
             _ => "task_result",
         };
         let attempt = current_attempt_mut(state, scope)?;
-        ATTEMPT_STOP.apply(&mut attempt.status)?;
-        Ok(TaskExecutionIntent::Stop {
-            scope: stop_scope(attempt, park_op_id.to_owned())?,
-            reason: reason.to_owned(),
-        })
+        request_stop(attempt, park_op_id, reason)
     }
 }

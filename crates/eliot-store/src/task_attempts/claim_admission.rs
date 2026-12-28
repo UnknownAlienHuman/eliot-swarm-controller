@@ -534,23 +534,6 @@ pub(super) fn read_task_enum_value<T: serde::de::DeserializeOwned>(
     })
 }
 
-pub(super) fn push_blocker(
-    blockers: &mut Vec<ClaimBlocker>,
-    reason: ClaimBlockerReason,
-    mut blocking_ids: Vec<String>,
-    detail: &str,
-    retry_at_ms: Option<i64>,
-) {
-    blocking_ids.sort();
-    blocking_ids.dedup();
-    blockers.push(ClaimBlocker {
-        reason,
-        blocking_ids,
-        retry_at_ms,
-        detail: Some(detail.to_owned()),
-    });
-}
-
 pub(super) fn latest_claim_blocker(
     conn: &Connection,
     state: &TaskExecutionState,
@@ -647,15 +630,10 @@ pub(super) fn retired_budget<T: serde::de::DeserializeOwned>(value: &Value) -> b
     serde_json::from_value::<T>(probe).is_ok()
 }
 
-pub(super) fn same_blocker(
-    previous: Option<&TaskClaimBlockerTransition>,
-    next: &ClaimBlocker,
-) -> bool {
-    previous.is_some_and(|previous| {
-        previous.reason == next.reason
-            && previous.blocking_ids == next.blocking_ids
-            && (next.reason != ClaimBlockerReason::Definition || previous.detail == next.detail)
-    })
+pub(super) fn same_blocker(previous: &TaskClaimBlockerTransition, next: &ClaimBlocker) -> bool {
+    previous.reason == next.reason
+        && previous.blocking_ids == next.blocking_ids
+        && (next.reason != ClaimBlockerReason::Definition || previous.detail == next.detail)
 }
 
 pub(super) fn blocker_next_step(blocker: &ClaimBlocker) -> String {
