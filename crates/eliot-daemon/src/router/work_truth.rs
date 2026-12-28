@@ -847,41 +847,38 @@ impl Router {
             role: None,
             allowed: None,
         };
-        let mut probe = SubmitCommand::new(String::new(), "launch");
-        let mut selected = self
-            .route_handoff(&mut probe, &candidate.agent, &route)
-            .await;
+        let mut selected = self.route_handoff(&candidate.agent, &route).await;
         if route.withheld_fresh_session
             && selected
                 .as_ref()
                 .is_err_and(|error| error.routing.is_some())
         {
             route.withheld_fresh_session = false;
-            selected = self
-                .route_handoff(&mut probe, &candidate.agent, &route)
-                .await;
+            selected = self.route_handoff(&candidate.agent, &route).await;
         }
-        let target = selected.as_ref().ok().map(|(name, _)| name.clone());
-        if let Err(error) = selected {
-            let Some((message, blocked)) =
-                super::routing::handoff_waiting_message(&error, candidate.reason)
-            else {
-                return Err(error);
-            };
+        let target = match selected {
+            Ok((route, _)) => route.name,
+            Err(error) => {
+                let Some((message, blocked)) =
+                    super::routing::handoff_waiting_message(&error, candidate.reason)
+                else {
+                    return Err(error);
+                };
 
-            let events = self
-                .inner
-                .store
-                .record_handoff_waiting(
-                    candidate,
-                    &message,
-                    blocked,
-                    super::routing::handoff_fallback_empty(&error),
-                )
-                .await?;
-            self.publish_locked(&events);
-            return Ok(());
-        }
+                let events = self
+                    .inner
+                    .store
+                    .record_handoff_waiting(
+                        candidate,
+                        &message,
+                        blocked,
+                        super::routing::handoff_fallback_empty(&error),
+                    )
+                    .await?;
+                self.publish_locked(&events);
+                return Ok(());
+            }
+        };
         let policy = self.secret_policy_snapshot();
         let reserved = {
             let mut store = self.inner.store.admission().await;
@@ -904,7 +901,7 @@ impl Router {
             self.signal_progress();
             self.signal_launch_wake();
             if candidate.reason == HandoffReason::CyberPolicy {
-                self.notify_agent_cyber_policy_reroute(candidate, target.as_deref())
+                self.notify_agent_cyber_policy_reroute(candidate, &target)
                     .await?;
             }
         }
@@ -914,7 +911,7 @@ impl Router {
     async fn notify_agent_cyber_policy_reroute(
         &self,
         candidate: &AutomaticHandoff,
-        target: Option<&str>,
+        target: &str,
     ) -> Result<()> {
         let Some(seq) = candidate.refusal_event_seq else {
             return Ok(());
@@ -934,7 +931,7 @@ impl Router {
             refusal["route_id"].as_str().unwrap_or(&agent.profile),
             refusal["turn_id"].as_str().unwrap_or("unknown"),
             refusal["message"].as_str().unwrap_or("no message"),
-            target.unwrap_or("the first eligible fallback route"),
+            target,
         );
         self.notify_cyber_policy_reroute(
             &json!(["agent", agent.id, agent.generation, seq]),

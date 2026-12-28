@@ -296,7 +296,7 @@ pub(crate) async fn execute(
     {
         return execution(CommandState::Rejected, "native_not_dispatched", Some(view));
     }
-    if let Err(error) = ensure_transport_view(
+    let object_directory = match ensure_transport_view(
         data_root,
         command_id,
         &git,
@@ -306,27 +306,21 @@ pub(crate) async fn execute(
     )
     .await
     {
-        let state = if matches!(error.code.as_str(), "unknown" | "bad_state") {
-            CommandState::Unknown
-        } else {
-            CommandState::Rejected
-        };
-        let cleanup = (state != CommandState::Unknown).then_some(view);
-        return execution(state, "git_fetch_private_view_preparation_failed", cleanup);
-    }
-    if verify_transport_view(data_root, command_id, frozen).is_err() {
-        return execution(CommandState::Rejected, "native_not_dispatched", Some(view));
-    }
-
-    let environment = transport_environment(&view);
-    let object_directory = match shared_object_directory(&repo.common_dir) {
-        Ok(path) => path,
-        Err(_) => return execution(CommandState::Rejected, "native_not_dispatched", Some(view)),
+        Ok(directory) => directory,
+        Err(error) => {
+            let state = if matches!(error.code, ErrorCode::Unknown | ErrorCode::BadState) {
+                CommandState::Unknown
+            } else {
+                CommandState::Rejected
+            };
+            let cleanup = (state != CommandState::Unknown).then_some(view);
+            return execution(state, "git_fetch_private_view_preparation_failed", cleanup);
+        }
     };
     let transport_process = match git_process_context(
         &git,
         &repo,
-        &environment,
+        &transport_environment(&view),
         frozen.credential_helper.as_ref(),
         protocol,
         Some(GitProcessBinding {
@@ -334,24 +328,6 @@ pub(crate) async fn execute(
             common_dir: view.clone(),
             work_tree: None,
             object_directory: Some(object_directory.clone()),
-        }),
-    )
-    .await
-    {
-        Ok(process) => process,
-        Err(_) => return execution(CommandState::Rejected, "native_not_dispatched", Some(view)),
-    };
-    let registered_process = match git_process_context(
-        &git,
-        &repo,
-        &environment,
-        frozen.credential_helper.as_ref(),
-        protocol,
-        Some(GitProcessBinding {
-            git_dir: repo.git_dir.clone(),
-            common_dir: repo.common_dir.clone(),
-            work_tree: Some(repo.root.clone()),
-            object_directory: Some(object_directory),
         }),
     )
     .await
@@ -421,6 +397,16 @@ pub(crate) async fn execute(
     if fetch.exit_code != Some(0) || fetched_oid != frozen.advertised_oid {
         return settle_failed_transfer(&git, &repo, frozen, view).await;
     }
+    // Keep the fetch's toolchain and isolated environment; only the repository changes.
+    let registered_process = GitProcessContext {
+        binding: Some(GitProcessBinding {
+            git_dir: repo.git_dir.clone(),
+            common_dir: repo.common_dir.clone(),
+            work_tree: Some(repo.root.clone()),
+            object_directory: Some(object_directory),
+        }),
+        ..transport_process
+    };
     let object_check = match verify_registered_object_graph(
         &registered_process,
         &repo,
@@ -1593,7 +1579,7 @@ async fn ensure_transport_view(
     repo: &Repository,
     frozen: &FrozenGitFetch,
     cancellation: watch::Receiver<bool>,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let view = private_view_path(data_root, command_id)?;
     // A temporarily absent file origin must not reserve an unverified
     // transport directory that would block the next readback.
@@ -1637,7 +1623,6 @@ async fn ensure_transport_view(
     }
 
     write_private_file_replace(&view, &view.join("config"), config.as_bytes())?;
-    shared_object_directory(&repo.common_dir)?;
     verify_transport_view(data_root, command_id, frozen)
 }
 
@@ -1697,7 +1682,7 @@ fn verify_transport_view(
     data_root: &Path,
     command_id: &str,
     frozen: &FrozenGitFetch,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let view = private_view_path(data_root, command_id)?;
     ensure_no_reparse_tree(&view)?;
     let environment = transport_environment(&view);
@@ -1715,10 +1700,10 @@ fn verify_transport_view(
             "private Git global config is not empty",
         ));
     }
-    shared_object_directory(Path::new(&frozen.common_dir))?;
+    let objects = shared_object_directory(Path::new(&frozen.common_dir))?;
     ensure_empty_directory(&environment.hooks)?;
     ensure_empty_directory(&environment.template)?;
-    Ok(())
+    Ok(objects)
 }
 
 fn ensure_empty_directory(path: &Path) -> Result<()> {

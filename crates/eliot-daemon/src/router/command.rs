@@ -102,28 +102,29 @@ impl Router {
     }
 
     pub(super) async fn process_command_inner(self, id: String, linked_id: Option<String>) {
-        let command = self.load_command_for_dispatch(&id).await.ok().flatten();
-        if let Some(command) = command.as_ref()
-            && command.verb == "switch"
-        {
-            if !self.wait_for_disk_reserve(&id, command).await {
-                return;
-            }
-            self.process_switch(&id).await;
-            return;
-        }
         let mut receiver = self.inner.bus.subscribe();
         let prepare_started = std::time::Instant::now();
-        let Some(prepared) = self.prepare_command_dispatch(&id).await else {
-            return;
+        let command = match self.load_command_for_dispatch(&id).await {
+            Ok(Some(command))
+                if matches!(command.state, CommandState::Accepted | CommandState::Queued) =>
+            {
+                command
+            }
+            Ok(_) => return,
+            Err(error) => {
+                self.abandon_unreadable_command(&id, &error).await;
+                return;
+            }
         };
-        // A switch missed above by a transient snapshot failure still takes
-        // the switch path: the dispatch verbs would reject it as Unsupported.
-        // Prepare already ran the disk reserve for this command.
-        if prepared.command.verb == "switch" {
-            self.process_switch(&id).await;
+        if command.verb == "switch" {
+            if self.wait_for_disk_reserve(&id, &command).await {
+                self.process_switch(&id).await;
+            }
             return;
         }
+        let Some(prepared) = self.prepare_command_dispatch(command).await else {
+            return;
+        };
         crate::logging::record_debug(
             &self.secret_policy_snapshot(),
             "command.prepared",
@@ -156,23 +157,10 @@ impl Router {
         .await;
     }
 
-    /// Run every pre-dispatch gate in order: load, Git registration,
-    /// workspace preparation, then launch
-    /// and resume start inputs. Each gate settles its own rejection; `None`
-    /// means the caller must return without dispatching.
-    async fn prepare_command_dispatch(&self, id: &str) -> Option<PreparedCommand> {
-        let command = match self.load_command_for_dispatch(id).await {
-            Ok(Some(command))
-                if matches!(command.state, CommandState::Accepted | CommandState::Queued) =>
-            {
-                command
-            }
-            Ok(_) => return None,
-            Err(error) => {
-                self.abandon_unreadable_command(id, &error).await;
-                return None;
-            }
-        };
+    /// Run the remaining pre-dispatch gates in order. A settled refusal
+    /// or a deferred command must never reach native dispatch.
+    async fn prepare_command_dispatch(&self, command: Command) -> Option<PreparedCommand> {
+        let id = &command.id;
         if command.verb == "inject" {
             // Queued inject points are durable pending context: only a
             // concrete next_input send or authenticated safe-point callback
@@ -185,17 +173,15 @@ impl Router {
                 return None;
             }
         }
-        let git_fetch_registration = self.load_git_fetch_registration(id, &command).await.ok()?;
-        let assignment = self.check_assignment_snapshot(id).await;
-        if let Err(error) = assignment {
-            // A persistent snapshot failure proves nothing about the
-            // command, so the worker abandons it like an unreadable load;
-            // only an authoritative refusal settles rejected.
-            if is_transient_dispatch_snapshot_error(&error) {
-                self.abandon_unreadable_command(id, &error).await;
-            } else {
+        let git_fetch_registration = match self.load_git_fetch_registration(&command).await {
+            Ok(registration) => registration,
+            Err(error) => {
                 self.reject_undispatched_error(id, &error).await;
+                return None;
             }
+        };
+        if let Err(error) = self.check_assignment_snapshot(id).await {
+            self.handle_dispatch_snapshot_error(id, &error).await;
             return None;
         }
         if !self.wait_for_disk_reserve(id, &command).await {
@@ -263,11 +249,17 @@ impl Router {
         .map_err(|_| Error::new(ErrorCode::Internal, "assignment snapshot reader failed"))?
     }
 
-    /// A Store read failure before any dispatch keeps its typed error and
-    /// never dispatches: the command may still be accepted, so the worker
-    /// records the in-memory unknown cause (no Store write is assumed) and
-    /// signals progress. Recovery re-drives the still-accepted command once
-    /// the Store is readable; nothing here claims an external effect.
+    // A failed snapshot is not evidence of refusal. Only settle authoritative errors.
+    async fn handle_dispatch_snapshot_error(&self, id: &str, error: &Error) {
+        if is_transient_dispatch_snapshot_error(error) {
+            self.abandon_unreadable_command(id, error).await;
+        } else {
+            self.reject_undispatched_error(id, error).await;
+        }
+    }
+
+    /// Leave the command accepted for recovery. A failed read cannot
+    /// establish an external effect or even that the Store is writable.
     async fn abandon_unreadable_command(&self, id: &str, error: &Error) {
         let error = self.sanitized_failure(error, "router.dispatch.load_command");
         crate::logging::record(
@@ -300,29 +292,22 @@ impl Router {
         self.signal_progress();
     }
 
-    /// Validate the frozen `git.fetch` args and load its project
-    /// registration. `Err` means the rejection was settled already.
+    /// Validate the frozen Git intent before dispatch. The caller settles any refusal.
     async fn load_git_fetch_registration(
         &self,
-        id: &str,
         command: &Command,
-    ) -> std::result::Result<Option<ProjectRegistrationView>, ()> {
+    ) -> Result<Option<ProjectRegistrationView>> {
         if command.verb == "git.integrate" {
             let frozen = match serde_json::from_value::<eliot_core::api::FrozenGitIntegrate>(
                 command.args.clone(),
             ) {
                 Ok(frozen) if frozen.validate().is_ok() => frozen,
                 _ => {
-                    self.reject_undispatched_error(
-                        id,
-                        &Error::new(
-                            ErrorCode::Invalid,
-                            "git.integrate args are not a valid frozen intent",
-                        )
-                        .with_where("router.dispatch.git_integrate_gate"),
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "git.integrate args are not a valid frozen intent",
                     )
-                    .await;
-                    return Err(());
+                    .with_where("router.dispatch.git_integrate_gate"));
                 }
             };
             let principal_matches = match (command.principal.as_str(), frozen.caller.as_ref()) {
@@ -333,71 +318,41 @@ impl Router {
                 _ => false,
             };
             if !principal_matches {
-                self.reject_undispatched_error(
-                    id,
-                    &Error::new(
-                        ErrorCode::NotAllowed,
-                        "git.integrate principal differs from frozen authority",
-                    )
-                    .with_where("router.dispatch.git_integrate_gate"),
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "git.integrate principal differs from frozen authority",
                 )
-                .await;
-                return Err(());
+                .with_where("router.dispatch.git_integrate_gate"));
             }
             let registration = self
                 .inner
                 .store
-                .read(|store| store.get_project_registration("owner", &frozen.repository));
-            let registration = match registration {
-                Ok(Some(registration))
-                    if registration.revision == frozen.registration_revision
+                .read(|store| store.get_project_registration("owner", &frozen.repository))?
+                .filter(|registration| {
+                    registration.revision == frozen.registration_revision
                         && registration.id == frozen.repository
                         && registration.checkout == frozen.canonical_checkout
-                        && registration.repo_common_dir == frozen.common_dir =>
-                {
-                    registration
-                }
-                Ok(_) => {
-                    self.reject_undispatched_error(
-                        id,
-                        &Error::new(
-                            ErrorCode::NotAllowed,
-                            "git.integrate project registration is stale",
-                        )
-                        .with_where("router.dispatch.git_integrate_gate"),
+                        && registration.repo_common_dir == frozen.common_dir
+                })
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotAllowed,
+                        "git.integrate project registration is stale",
                     )
-                    .await;
-                    return Err(());
-                }
-                Err(error) => {
-                    self.reject_undispatched_error(id, &error).await;
-                    return Err(());
-                }
-            };
+                    .with_where("router.dispatch.git_integrate_gate")
+                })?;
             if let Some(caller) = &frozen.caller {
                 let agent = self
                     .inner
                     .store
-                    .read(|store| store.get_agent(&caller.agent));
-                let agent = match agent {
-                    Ok(Some(agent)) => agent,
-                    Ok(None) => {
-                        self.reject_undispatched_error(
-                            id,
-                            &Error::new(
-                                ErrorCode::StaleGeneration,
-                                "git.integrate manager disappeared",
-                            )
-                            .with_where("router.dispatch.git_integrate_gate"),
+                    .read(|store| store.get_agent(&caller.agent))?
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::StaleGeneration,
+                            "git.integrate manager disappeared",
                         )
-                        .await;
-                        return Err(());
-                    }
-                    Err(error) => {
-                        self.reject_undispatched_error(id, &error).await;
-                        return Err(());
-                    }
-                };
+                        .with_where("router.dispatch.git_integrate_gate")
+                    })?;
                 if agent.generation != caller.generation
                     || agent.is_terminal()
                     || agent.observe_only
@@ -412,39 +367,20 @@ impl Router {
                         agent.branch.as_deref() != Some(target.branch.as_str())
                     })
                 {
-                    self.reject_undispatched_error(
-                        id,
-                        &Error::new(
-                            ErrorCode::NotAllowed,
-                            "git.integrate manager authority changed",
-                        )
-                        .with_where("router.dispatch.git_integrate_gate"),
+                    return Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "git.integrate manager authority changed",
                     )
-                    .await;
-                    return Err(());
+                    .with_where("router.dispatch.git_integrate_gate"));
                 }
-                let identity = match crate::workspace_git::WorkspaceGit::new() {
-                    Ok(git) => git.repository_identity(&caller.workspace).await,
-                    Err(error) => Err(error),
-                };
-                let identity = match identity {
-                    Ok(identity) => identity,
-                    Err(error) => {
-                        self.reject_undispatched_error(id, &error).await;
-                        return Err(());
-                    }
-                };
+                let identity = crate::workspace_git::WorkspaceGit::new()?
+                    .repository_identity(&caller.workspace)
+                    .await?;
                 if identity.0 != caller.workspace || identity.1 != frozen.common_dir {
-                    self.reject_undispatched_error(
-                        id,
-                        &Error::new(
-                            ErrorCode::NotAllowed,
-                            "git.integrate manager workspace no longer matches its registered repository",
-                        )
-                        .with_where("router.dispatch.git_integrate_gate"),
-                    )
-                    .await;
-                    return Err(());
+                    return Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "git.integrate manager workspace no longer matches its registered repository",
+                    ).with_where("router.dispatch.git_integrate_gate"));
                 }
             }
             // Retry retained cleanup once in the admitted command's worker.
@@ -460,65 +396,44 @@ impl Router {
         let frozen = match serde_json::from_value::<FrozenGitFetch>(command.args.clone()) {
             Ok(frozen) if frozen.validate().is_ok() => frozen,
             _ => {
-                self.reject_undispatched_error(
-                    id,
-                    &Error::new(
-                        ErrorCode::Invalid,
-                        "git.fetch args are not a valid frozen fetch",
-                    )
-                    .with_where("router.dispatch.git_fetch_gate")
-                    .with_origin(
-                        FailureOrigin::Swarm,
-                        "git.fetch admission gate: frozen fetch args failed validation",
-                    ),
-                )
-                .await;
-                return Err(());
-            }
-        };
-        if command.principal != "owner" {
-            self.reject_undispatched_error(
-                id,
-                &Error::new(
-                    ErrorCode::NotAllowed,
-                    "git.fetch principal does not own the repository",
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "git.fetch args are not a valid frozen fetch",
                 )
                 .with_where("router.dispatch.git_fetch_gate")
                 .with_origin(
                     FailureOrigin::Swarm,
-                    "git.fetch admission gate: principal mismatch",
-                ),
+                    "git.fetch admission gate: frozen fetch args failed validation",
+                ));
+            }
+        };
+        if command.principal != "owner" {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "git.fetch principal does not own the repository",
             )
-            .await;
-            return Err(());
+            .with_where("router.dispatch.git_fetch_gate")
+            .with_origin(
+                FailureOrigin::Swarm,
+                "git.fetch admission gate: principal mismatch",
+            ));
         }
         let registration = self
             .inner
             .store
-            .read(|store| store.get_project_registration("owner", &frozen.repository));
-        match registration {
-            Ok(Some(registration)) => Ok(Some(registration)),
-            Ok(None) => {
-                self.reject_undispatched_error(
-                    id,
-                    &Error::new(
-                        ErrorCode::NotAllowed,
-                        "git.fetch project registration is unavailable",
-                    )
-                    .with_where("router.dispatch.git_fetch_gate")
-                    .with_origin(
-                        FailureOrigin::Swarm,
-                        "git.fetch admission gate: project registration missing",
-                    ),
+            .read(|store| store.get_project_registration("owner", &frozen.repository))?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "git.fetch project registration is unavailable",
                 )
-                .await;
-                Err(())
-            }
-            Err(error) => {
-                self.reject_undispatched_error(id, &error).await;
-                Err(())
-            }
-        }
+                .with_where("router.dispatch.git_fetch_gate")
+                .with_origin(
+                    FailureOrigin::Swarm,
+                    "git.fetch admission gate: project registration missing",
+                )
+            })?;
+        Ok(Some(registration))
     }
 
     /// Prepare the managed workspace for a start verb before dispatch.
@@ -1001,11 +916,7 @@ impl Router {
                     Ok(true) => {}
                     Ok(false) => return None,
                     Err(error) => {
-                        if is_transient_dispatch_snapshot_error(&error) {
-                            self.abandon_unreadable_command(id, &error).await;
-                        } else {
-                            self.reject_undispatched_error(id, &error).await;
-                        }
+                        self.handle_dispatch_snapshot_error(id, &error).await;
                         return None;
                     }
                 }
@@ -1013,11 +924,7 @@ impl Router {
                     binding = self.inner.plugin_host.profile_store(agent.profile_snapshot.clone(), workspace) => binding,
                     cancelled = self.wait_for_pending_launch_cancel(id, &agent.id, &mut committed) => {
                         if let Err(error) = cancelled {
-                            if is_transient_dispatch_snapshot_error(&error) {
-                                self.abandon_unreadable_command(id, &error).await;
-                            } else {
-                                self.reject_undispatched_error(id, &error).await;
-                            }
+                            self.handle_dispatch_snapshot_error(id, &error).await;
                         }
                         return None;
                     },

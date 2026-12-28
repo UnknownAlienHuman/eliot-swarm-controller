@@ -365,7 +365,6 @@ pub(crate) async fn fetch_cloud_result_branch(
     // main-only, while the private transport may fetch the exact agent
     // branch with the same repository-scoped read credential.
     let frozen = freeze_origin(registration, expected_oid).await?;
-    frozen.validate()?;
     let git = match PublicationGit::open_transport(root, &id, &frozen, shutdown, false).await {
         Ok(git) => git,
         Err(error) => {
@@ -631,14 +630,14 @@ impl PublicationGit {
         verify_helper_receipt(&git, &repo, frozen.credential_helper.as_ref())
             .await
             .map_err(|error| error.with_where("publication.target.helper"))?;
-        if let Err(error) = verify_transport_view(root, id, frozen) {
-            if existing_only {
-                return Err(error);
+        let object_directory = match verify_transport_view(root, id, frozen) {
+            Ok(directory) => directory,
+            Err(error) if existing_only => return Err(error),
+            Err(_) => {
+                ensure_transport_view(root, id, &git, &repo, frozen, shutdown.clone()).await?
             }
-            ensure_transport_view(root, id, &git, &repo, frozen, shutdown.clone()).await?;
-        }
+        };
         let view = private_view_path(root, id)?;
-        let object_directory = shared_object_directory(&repo.common_dir)?;
         let mut process = git_process_context(
             &git,
             &repo,
@@ -1242,7 +1241,7 @@ impl PublicationGit {
         if new_oid == tip {
             return Ok((tip.to_owned(), true));
         }
-        let observed = self.fetch_ref_tip(full_ref).await?;
+        let observed = self.fetch_ref_tip_with_quiescence(full_ref, None).await.0?;
         let reachable = self.ancestor(new_oid, &observed).await?;
         Ok((observed, reachable))
     }
@@ -1252,11 +1251,6 @@ impl PublicationGit {
             .await
             .0
             .map_err(origin_read_error)
-    }
-
-    async fn fetch_ref_tip(&self, full_ref: &str) -> Result<String> {
-        validate_publication_branch_ref(full_ref)?;
-        self.fetch_ref_tip_with_quiescence(full_ref, None).await.0
     }
 
     async fn fetch_ref_tip_with_quiescence(

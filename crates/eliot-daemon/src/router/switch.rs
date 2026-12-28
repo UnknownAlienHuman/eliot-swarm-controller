@@ -83,24 +83,6 @@ pub(super) fn carry_launch_selection(
     LaunchCommandArgs::read(args)
 }
 
-/// Whether a switch with no workspace override reuses the retained
-/// checkout: a freshly prepared worktree would leave the source's
-/// uncommitted edits behind in the old directory. Only an automatically
-/// minted worktree is dropped; an explicitly requested branch stays
-/// prepared from the retained checkout (its `generated.branch` is set).
-fn reuse_retained_checkout(
-    requested_workspace: Option<&str>,
-    prepared: &Option<WorkspacePreparationInput>,
-) -> bool {
-    requested_workspace.is_none()
-        && prepared.as_ref().is_some_and(|workspace| {
-            workspace
-                .generated
-                .as_ref()
-                .is_some_and(|naming| naming.branch.is_none())
-        })
-}
-
 impl Router {
     async fn reject_switch_input(&self, id: &str, error: &Error) {
         let policy = self.secret_policy_snapshot();
@@ -371,24 +353,15 @@ impl Router {
             self.signal_launch_wake();
             return;
         };
-        let Some(source_stop_command) = source_stop_command else {
-            let error = Error::new(
-                ErrorCode::SourceIntegrity,
-                "switch has no reserved source stop command",
-            );
-            let policy = self.secret_policy_snapshot();
-            let mut store = self.inner.store.admission().await;
-            if let Ok(change) = store.fail_switch_preparation(id, &error, &policy, now_ms()) {
-                self.publish_locked(&change.events);
-            }
-            self.signal_progress();
-            self.signal_launch_wake();
-            return;
-        };
-        // Resolve automatic or manager-routed targets before validation and
-        // the source stop. An unavailable route must leave its source running.
-        let routed = async {
-            let mut launch = SubmitCommand::new(&plan.launch_command, "launch");
+        // Reject preparation once, before dispatching any successor.
+        let admission = async {
+            let source_stop_command = source_stop_command.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "switch has no reserved source stop command",
+                )
+            })?;
+            // Resolve the target before stopping a source that may need to keep running.
             let mut owner_automation = owner_automation;
             let handoff_route = if let Some(value) = continuation {
                 Some(HandoffRoute {
@@ -412,24 +385,14 @@ impl Router {
                 None
             };
             let provider_route = if let Some(route) = &handoff_route {
-                let (name, identity) = self.route_handoff(&mut launch, &source, route).await?;
-                Some((name, launch.args["profile_choice"].take(), identity))
+                Some(self.route_handoff(&source, route).await?)
             } else if let Some(failure) = provider_failure {
-                let authority = failure.require_authority(&source.profile_snapshot)?;
+                failure.require_authority(&source.profile_snapshot)?;
                 owner_automation |= source
                     .profile_choice
                     .as_ref()
                     .is_some_and(|choice| choice.owner_automation);
-                let (name, identity) = self
-                    .route_provider_switch(
-                        &mut launch,
-                        &source,
-                        failure.kind,
-                        authority,
-                        owner_automation,
-                    )
-                    .await?;
-                Some((name, launch.args["profile_choice"].take(), identity))
+                Some(self.route_provider_switch(&source, failure.kind, owner_automation).await?)
             } else {
                 if let Some(authority) = profile_authority {
                     if eliot_core::provider_switch_authority(&source.profile_snapshot)? != authority
@@ -448,40 +411,18 @@ impl Router {
                     self.check_growth_switch_route(&source, candidate).await?;
                 }
                 None
-            };
-            Ok::<_, Error>((provider_route, owner_automation))
-        }
-        .await;
-        let (provider_route, owner_automation) = match routed {
-            Ok(result) => result,
-            Err(error) => {
-                self.reject_switch_input(id, &error).await;
-                return;
             }
-        };
-        let prepared_input = async {
+            .map(|(route, choice)| {
+                (route.name, choice, routing::switch_account_identity(&route.snapshot))
+            });
             let facts = self
                 .prepare_handoff_facts(&source, Some(&request.task_command))
                 .await?;
             let brief = self.inner.store.readers().with_reader(|snapshot| {
                 snapshot.prepare_switch_brief(id, &self.secret_policy_snapshot(), &facts, now_ms())
             })?;
-            Ok::<_, Error>((facts, brief))
-        }
-        .await;
-        let (facts, brief) = match prepared_input {
-            Ok(input) => input,
-            Err(error) => {
-                self.reject_switch_input(id, &error).await;
-                return;
-            }
-        };
-        // Capture the source worktree before stopping it: dirt fails the
-        // switch while the source still runs. A busy source may read dirty
-        // mid-write; idle automatic sources are quiesced, so the probe only
-        // fails closed and the loop retries when idle again.
-        let source_clean = switch_source_clean(&source).await;
-        let prepared = async {
+            // Refuse a dirty cross-checkout move while the source still runs.
+            let mut source_clean = switch_source_clean(&source).await;
             self.check_command_admission_mode("launch")?;
             // Continue-in-project resolves the target checkout before any
             // preparation: an omitted workspace uses the target
@@ -580,7 +521,6 @@ impl Router {
                             && profile_authority.is_none()
                             && request.launch.profile.is_some(),
                         growth_switch: profile_authority.is_some(),
-                        provider_failover: provider_failure.is_some(),
                         ..Default::default()
                     },
                 )
@@ -594,15 +534,7 @@ impl Router {
                         "provider switch account changed during launch preparation",
                     ));
                 }
-                prepared.request.args["profile_choice"] = choice;
-            }
-            if target.is_none()
-                && reuse_retained_checkout(request.launch.workspace.as_deref(), &prepared.workspace)
-            {
-                prepared.workspace = None;
-                if let Some(args) = prepared.request.args.as_object_mut() {
-                    args.remove("workspace_preparation");
-                }
+                prepared.request.args["profile_choice"] = json!(choice);
             }
             let (target_checkout_root, target_checkout_key) = match prepared.workspace.as_ref() {
                 Some(workspace) => {
@@ -701,83 +633,62 @@ impl Router {
             if scope.is_empty() {
                 prepared.request.args[SWITCH_BLANK_SCOPE_ARG] = json!(true);
             }
-            let policy = self.secret_policy_snapshot();
-            if policy.contains_value(&prepared.request.args) {
-                return Err(Error::new(
-                    ErrorCode::SecretInPayload,
-                    "switch launch contains a known secret",
-                ));
-            }
-            Ok::<_, Error>((prepared, target_checkout_root, target_checkout_key))
-        }
-        .await;
-        let (prepared, target_checkout_root, target_checkout_key) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.reject_switch_input(id, &error).await;
-                return;
-            }
-        };
-        let admit_before_stop = continuation.is_some() || provider_failure.is_some();
-        if !admit_before_stop
-            && let Err(error) = self.stop_switch_source(&brief, &source_stop_command).await
-        {
-            self.reject_switch_input(id, &error).await;
-            return;
-        }
-        // Freeze current launch admission while the automatic source still
-        // owns the checkout. A linked launch cannot prepare a worktree or
-        // dispatch until the exact source Stop has drained.
-        let admission = async {
-            let source_clean = if !admit_before_stop
-                && source_checkout_key.as_deref() != Some(&target_checkout_key)
-            {
-                switch_source_clean(&source).await
-            } else {
-                source_clean
+            let checked_policy = || {
+                let policy = self.secret_policy_snapshot();
+                if policy.contains_value(&prepared.request.args) {
+                    return Err(Error::new(
+                        ErrorCode::SecretInPayload,
+                        "switch launch contains a known secret",
+                    ));
+                }
+                Ok(policy)
             };
-            let policy = self.secret_policy_snapshot();
-            if policy.contains_value(&prepared.request.args) {
-                return Err(Error::new(
-                    ErrorCode::SecretInPayload,
-                    "switch launch contains a known secret",
-                ));
+            // Automatic admission reserves the successor before Stop. Otherwise
+            // check before stopping the source and again after that external effect.
+            let admit_before_stop = continuation.is_some() || provider_failure.is_some();
+            if !admit_before_stop {
+                checked_policy()?;
+                self.stop_switch_source(&brief, &source_stop_command).await?;
+                if source_checkout_key.as_deref() != Some(&target_checkout_key) {
+                    source_clean = switch_source_clean(&source).await;
+                }
             }
+            let policy = checked_policy()?;
             let live_checkout_snapshot = self.switch_live_checkout_snapshot().await?;
-            let _settings = self.inner.store.settings.read().await;
-            let mut store = self.inner.store.admission().await;
-            self.check_command_admission_mode("launch")?;
-            let admission = store.admit_switch_launch(
-                &brief,
-                CommandSubmission::from(prepared.request)
-                    .with_launch_inputs(prepared.owner_rules, prepared.disk_available),
-                prepared.workspace,
-                SwitchLaunchCheckout {
-                    root: &target_checkout_root,
-                    key: &target_checkout_key,
-                    live_checkouts: &live_checkout_snapshot,
-                    source_clean,
-                },
-                &policy,
-                now_ms(),
-            )?;
-            self.publish_locked(&admission.events);
-            Ok::<_, Error>(admission)
+            let admission = {
+                let _settings = self.inner.store.settings.read().await;
+                let mut store = self.inner.store.admission().await;
+                self.check_command_admission_mode("launch")?;
+                let admission = store.admit_switch_launch(
+                    &brief,
+                    CommandSubmission::from(prepared.request)
+                        .with_launch_inputs(prepared.owner_rules, prepared.disk_available),
+                    prepared.workspace,
+                    SwitchLaunchCheckout {
+                        root: &target_checkout_root,
+                        key: &target_checkout_key,
+                        live_checkouts: &live_checkout_snapshot,
+                        source_clean,
+                    },
+                    &policy,
+                    now_ms(),
+                )?;
+                self.publish_locked(&admission.events);
+                admission
+            };
+            if admit_before_stop {
+                self.stop_switch_source(&brief, &source_stop_command).await?;
+            }
+            Ok::<_, Error>((admission, brief, facts))
         }
         .await;
-        let admission = match admission {
-            Ok(admission) => admission,
+        let (admission, brief, facts) = match admission {
+            Ok(input) => input,
             Err(error) => {
                 self.reject_switch_input(id, &error).await;
                 return;
             }
         };
-        if admit_before_stop
-            && let Err(error) = self.stop_switch_source(&brief, &source_stop_command).await
-        {
-            self.reject_switch_input(id, &error).await;
-            return;
-        }
         // The same ordinary worker owns native dispatch and settlement. No linked launch
         // prompt is admitted: only H2 can create B's first SEND.
         let mut progress = self.inner.progress.subscribe();

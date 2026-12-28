@@ -17,10 +17,9 @@ pub(super) enum SubmissionScope<'a> {
     DirectRpc,
 }
 
-#[derive(Clone, Copy)]
 enum GitSubmission {
-    Fetch,
-    Integrate,
+    Fetch(GitFetchDefinitionArgs),
+    Integrate(eliot_core::api::GitIntegrateDefinitionArgs),
 }
 
 impl Router {
@@ -141,8 +140,25 @@ impl Router {
             return Ok(json!(change.value));
         }
         let git_submission = match request.verb.as_str() {
-            "git.fetch" => Some(GitSubmission::Fetch),
-            "git.integrate" => Some(GitSubmission::Integrate),
+            "git.fetch" => {
+                request.validate()?;
+                let definition = eliot_core::api::discovery::decode_params_at::<
+                    GitFetchDefinitionArgs,
+                >(request.args.clone(), "params.args")?;
+                definition.validate()?;
+                Some(GitSubmission::Fetch(definition))
+            }
+            "git.integrate" => {
+                request.validate()?;
+                let definition = eliot_core::api::discovery::decode_params_at::<
+                    eliot_core::api::GitIntegrateDefinitionArgs,
+                >(request.args.clone(), "params.args")?;
+                definition.validate()?;
+                authorize_command(principal, &mut request)?;
+                self.authorize_submission_scope(&mut request, principal)
+                    .await?;
+                Some(GitSubmission::Integrate(definition))
+            }
             _ => None,
         };
         if let Some(kind) = git_submission {
@@ -616,18 +632,7 @@ impl Router {
                 }
                 match request.verb.as_str() {
                     "launch" => {
-                        if let Some(retained) = retained_launch_profile(&store, request)? {
-                            if request.args.get("chat") == Some(&Value::Bool(true))
-                                && request.args.get("workspace").is_none()
-                            {
-                                if let Some(workspace) = retained.workspace.clone() {
-                                    request.args["workspace"] = workspace;
-                                }
-                                request.args["project"] = json!("");
-                            }
-                            align_retained_workspace_alias(request, retained.workspace.as_ref());
-                            install_retained_profile(request, retained)?;
-                        }
+                        install_retained_profile(&store, request)?;
                     }
                     "attach" => {
                         normalize_attach(request)?;
@@ -673,48 +678,29 @@ impl Router {
     async fn submit_git_command(
         &self,
         kind: GitSubmission,
-        mut request: CommandSubmitRequest,
+        request: CommandSubmitRequest,
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
-        request.validate()?;
-        match kind {
-            GitSubmission::Fetch => {
-                let definition = eliot_core::api::discovery::decode_params_at::<
-                    GitFetchDefinitionArgs,
-                >(request.args.clone(), "params.args")?;
-                definition.validate()?;
-            }
-            GitSubmission::Integrate => {
-                let definition = eliot_core::api::discovery::decode_params_at::<
-                    eliot_core::api::GitIntegrateDefinitionArgs,
-                >(request.args.clone(), "params.args")?;
-                definition.validate()?;
-
-                authorize_command(principal, &mut request)?;
-                self.authorize_submission_scope(&mut request, principal)
-                    .await?;
-            }
-        };
-        if let Some(response) = self.retained_git_submit(kind, principal, &request).await? {
+        if let Some(response) = self.retained_git_submit(&kind, principal, &request)? {
             return Ok(response);
         }
 
         let prepared_request = request.clone();
-        let prepared = match kind {
-            GitSubmission::Fetch => {
-                self.prepare_git_fetch_submission(prepared_request, principal, None)
+        let prepared = match &kind {
+            GitSubmission::Fetch(definition) => {
+                self.prepare_git_fetch_submission(prepared_request, principal, definition)
                     .await
             }
-            GitSubmission::Integrate => {
-                self.prepare_git_integrate_submission(prepared_request, principal, None)
+            GitSubmission::Integrate(definition) => {
+                self.prepare_git_integrate_submission(prepared_request, principal, definition)
                     .await
             }
         };
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                if let Some(response) = self.retained_git_submit(kind, principal, &request).await? {
+                if let Some(response) = self.retained_git_submit(&kind, principal, &request)? {
                     return Ok(response);
                 }
                 return Err(error);
@@ -730,14 +716,11 @@ impl Router {
         let admission = match admission {
             Ok(admission) => admission,
             Err(error) => {
-                let replay = self.retained_git_submit(kind, principal, &request).await;
+                let replay = self.retained_git_submit(&kind, principal, &request);
                 return settle_admission_reply(error, replay);
             }
         };
-        self.inner.bus.note_unknown_command(&admission.command);
-        if admission.is_new {
-            self.schedule_command(admission.command.id.clone(), None);
-        }
+        self.note_and_schedule_admission(&admission);
         self.signal_progress();
         serde_json::to_value(submit_result(
             &admission.command,
@@ -751,9 +734,9 @@ impl Router {
         })
     }
 
-    async fn retained_git_submit(
+    fn retained_git_submit(
         &self,
-        kind: GitSubmission,
+        kind: &GitSubmission,
         principal: &Principal,
         request: &CommandSubmitRequest,
     ) -> Result<Option<Value>> {
@@ -761,8 +744,8 @@ impl Router {
             let store = self.inner.store.readers().snapshot()?;
             let principal = principal_name(principal);
             match kind {
-                GitSubmission::Fetch => store.replay_git_fetch_submission(&principal, request),
-                GitSubmission::Integrate => {
+                GitSubmission::Fetch(_) => store.replay_git_fetch_submission(&principal, request),
+                GitSubmission::Integrate(_) => {
                     store.replay_git_integrate_submission(&principal, request)
                 }
             }
@@ -790,7 +773,7 @@ impl Router {
         &self,
         mut request: SubmitCommand,
         principal: &Principal,
-        expected_registration: Option<&ProjectRegistrationView>,
+        definition: &eliot_core::api::GitIntegrateDefinitionArgs,
     ) -> Result<PreparedSubmission> {
         if request.verb != "git.integrate"
             || request.selector.is_some()
@@ -801,18 +784,12 @@ impl Router {
                 "git.integrate must be targetless and have no Agent command bindings",
             ));
         }
-        authorize_command(principal, &mut request)?;
         if contains_known_secret(&request.args, &self.inner.secrets) {
             return Err(Error::new(
                 ErrorCode::SecretInPayload,
                 "git.integrate request contains a known credential",
             ));
         }
-        let definition = eliot_core::api::discovery::decode_params_at::<
-            eliot_core::api::GitIntegrateDefinitionArgs,
-        >(request.args.clone(), "params.args")?;
-        definition.validate()?;
-
         let caller = match principal {
             Principal::Owner => None,
             Principal::Agent { id, generation } => {
@@ -838,7 +815,6 @@ impl Router {
                         agent.control,
                         eliot_core::AgentControl::Tree | eliot_core::AgentControl::Project
                     )
-                    || expected_registration.is_some_and(|expected| expected != &registration)
                     || !registration
                         .actions
                         .iter()
@@ -912,19 +888,13 @@ impl Router {
                 })?,
             _ => unreachable!(),
         };
-        if expected_registration.is_some_and(|expected| expected != &registration) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.integrate registration differs from its saved project principal",
-            ));
-        }
         registration.validate()?;
         crate::project_registration::verify_project_registration(
             &self.inner.data_root,
             &registration,
         )
         .await?;
-        let frozen = crate::git_integration::freeze(&registration, &definition, caller).await?;
+        let frozen = crate::git_integration::freeze(&registration, definition, caller).await?;
         request.args = serde_json::to_value(frozen).map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
@@ -990,7 +960,7 @@ impl Router {
         &self,
         mut request: SubmitCommand,
         principal: &Principal,
-        expected_registration: Option<&ProjectRegistrationView>,
+        definition: &GitFetchDefinitionArgs,
     ) -> Result<PreparedSubmission> {
         if request.verb != "git.fetch" || request.has_agent_bindings() {
             return Err(Error::new(
@@ -1005,12 +975,6 @@ impl Router {
                 "git.fetch request contains a known credential",
             ));
         }
-        let definition = eliot_core::api::discovery::decode_params_at::<GitFetchDefinitionArgs>(
-            request.args.clone(),
-            "params.args",
-        )?;
-        definition.validate()?;
-
         self.check_command_admission_mode(&request.verb)?;
 
         let registration = match principal {
@@ -1033,16 +997,10 @@ impl Router {
                 ));
             }
         };
-        if expected_registration.is_some_and(|expected| expected != &registration) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.fetch registration changed before preparation",
-            ));
-        }
         let frozen = crate::git_actions::prepare_fetch(
             &self.inner.data_root,
             &registration,
-            &definition,
+            definition,
             self.operation_cancellation_receiver(),
         )
         .await?;
@@ -1155,7 +1113,7 @@ impl Router {
         let mut owner_rules = None;
         if request.verb == "launch" {
             reject_launch_derived_keys(&request.args)?;
-            if self.hydrate_retained_launch(&mut request).await? {
+            if self.hydrate_retained_launch(&mut request)? {
                 workspace = retained_preparation(&request.args)?;
             } else {
                 let frozen = async {
@@ -1238,7 +1196,7 @@ impl Router {
                     Err(error) => {
                         // Another identical admission can win while config/Git
                         // readback is in flight. Reuse its original frozen input.
-                        if self.hydrate_retained_launch(&mut request).await? {
+                        if self.hydrate_retained_launch(&mut request)? {
                             retained_preparation(&request.args)?
                         } else {
                             return Err(error);
@@ -1390,23 +1348,10 @@ impl Router {
         Ok(())
     }
 
-    async fn hydrate_retained_launch(&self, request: &mut SubmitCommand) -> Result<bool> {
+    fn hydrate_retained_launch(&self, request: &mut SubmitCommand) -> Result<bool> {
         let store = self.inner.store.readers().snapshot()?;
         store.ensure_committed_reads()?;
-        if let Some(retained) = retained_launch_profile(&store, request)? {
-            if request.args.get("chat") == Some(&Value::Bool(true))
-                && request.args.get("workspace").is_none()
-            {
-                if let Some(workspace) = retained.workspace.clone() {
-                    request.args["workspace"] = workspace;
-                }
-                request.args["project"] = json!("");
-            }
-            align_retained_workspace_alias(request, retained.workspace.as_ref());
-            install_retained_profile(request, retained)?;
-            return Ok(true);
-        }
-        Ok(false)
+        install_retained_profile(&store, request)
     }
 
     async fn hydrate_detach_generation(&self, request: &mut SubmitCommand) -> Result<()> {
@@ -1852,7 +1797,7 @@ impl Router {
         request: &mut SubmitCommand,
         routing: routing::LaunchRouting<'_>,
     ) -> Result<bool> {
-        if self.hydrate_retained_launch(request).await? {
+        if self.hydrate_retained_launch(request)? {
             return Ok(true);
         }
 
@@ -1977,9 +1922,17 @@ impl Router {
         }
 
         if request.args.get("profile").is_none() {
-            let (name, harness, mut snapshot) = self
+            let (
+                routing::AvailableRoute {
+                    name,
+                    harness,
+                    mut snapshot,
+                },
+                decision,
+            ) = self
                 .route_launch_profile(principal, request, routing)
                 .await?;
+            request.args["profile_choice"] = json!(decision);
             request.args["profile"] = Value::String(name.clone());
             let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
             self.resolve_launch_default(&harness, &name, &mut snapshot, deadline)
@@ -2096,11 +2049,8 @@ impl Router {
                     crate::adhoc::inherit_profile_command(&mut snapshot, source, &harness)?;
                     let authority_matches = if routing.growth_switch {
                         eliot_core::growth_switch_authority_matches(source, &snapshot)?
-                    } else if routing.provider_failover {
-                        eliot_core::provider_failover_authority_matches(source, &snapshot)?
                     } else {
-                        eliot_core::provider_switch_authority(&snapshot)?
-                            == eliot_core::provider_switch_authority(source)?
+                        eliot_core::provider_failover_authority_matches(source, &snapshot)?
                     };
                     if !authority_matches {
                         return Err(Error::new(
@@ -2782,9 +2732,12 @@ pub(super) fn install_frozen_profile(
 }
 
 fn install_retained_profile(
+    store: &eliot_store::Store,
     request: &mut SubmitCommand,
-    retained: RetainedLaunchProfile,
-) -> Result<()> {
+) -> Result<bool> {
+    let Some(retained) = retained_launch_profile(store, request)? else {
+        return Ok(false);
+    };
     let RetainedLaunchProfile {
         harness,
         snapshot,
@@ -2798,6 +2751,15 @@ fn install_retained_profile(
         preparation,
         agent_child,
     } = retained;
+    if request.args.get("chat") == Some(&Value::Bool(true))
+        && request.args.get("workspace").is_none()
+    {
+        if let Some(workspace) = &workspace {
+            request.args["workspace"] = workspace.clone();
+        }
+        request.args["project"] = json!("");
+    }
+    align_retained_workspace_alias(request, workspace.as_ref());
     let same_workspace = match (
         request.args.get("workspace").and_then(Value::as_str),
         workspace.as_ref().and_then(Value::as_str),
@@ -2857,7 +2819,7 @@ fn install_retained_profile(
             args.remove("registered_project");
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn retained_preparation(args: &Value) -> Result<Option<WorkspacePreparationInput>> {

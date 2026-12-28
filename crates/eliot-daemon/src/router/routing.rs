@@ -23,8 +23,6 @@ pub(super) struct LaunchRouting<'a> {
     pub(super) switch_allows_other_profiles: bool,
     // Applies only while settling a retained growth switch.
     pub(super) growth_switch: bool,
-    // Applies only while settling a listed provider-failover switch.
-    pub(super) provider_failover: bool,
     pub(super) preview: bool,
     pub(super) harness_check_candidate: Option<&'a eliot_core::api::HarnessCandidate>,
 }
@@ -40,10 +38,10 @@ pub(super) struct CandidateQuota {
     pub(super) unmapped: bool,
 }
 
-struct AvailableRoute {
-    name: String,
-    harness: String,
-    snapshot: Value,
+pub(super) struct AvailableRoute {
+    pub(super) name: String,
+    pub(super) harness: String,
+    pub(super) snapshot: Value,
 }
 
 /// Who may succeed a source whose successor no Owner chose by hand.
@@ -131,7 +129,6 @@ struct RoutePreflight {
     automatic: bool,
     provider_switch: bool,
     offer_due_probe: bool,
-    provider_authority: Option<[u8; 32]>,
     provider_source: Option<Agent>,
     handoff_source: Option<Agent>,
     withheld_provider_routes: HashSet<String>,
@@ -142,7 +139,6 @@ struct RoutePreflight {
     capacity_refusal: Option<Error>,
     provider_refusal: Option<Error>,
     profile_command_refusal: Option<Error>,
-    discovery_deadline: Option<std::time::Instant>,
 }
 
 impl RoutePreflight {
@@ -272,7 +268,7 @@ impl Router {
         let decision = match self
             .route_launch_profile(
                 principal,
-                &mut probe,
+                &probe,
                 LaunchRouting {
                     preview: true,
                     ..Default::default()
@@ -280,13 +276,8 @@ impl Router {
             )
             .await
         {
-            Ok(_) => serde_json::from_value(probe.args["profile_choice"].take()).map_err(|_| {
-                Error::new(ErrorCode::Internal, "routing preview decision is malformed")
-            })?,
-            Err(error) if error.routing.is_some() => *error.routing.ok_or_else(|| {
-                Error::new(ErrorCode::Internal, "routing refusal lost its decision")
-            })?,
-            Err(error) => return Err(error),
+            Ok((_, decision)) => decision,
+            Err(mut error) => *error.routing.take().ok_or(error)?,
         };
         let reply = eliot_core::api::RoutingPreviewResponse { decision };
         request.validate_response(&reply)?;
@@ -296,9 +287,9 @@ impl Router {
     pub(super) async fn route_launch_profile(
         &self,
         principal: &Principal,
-        request: &mut SubmitCommand,
+        request: &SubmitCommand,
         mode: LaunchRouting<'_>,
-    ) -> Result<(String, String, Value)> {
+    ) -> Result<(AvailableRoute, RoutingDecision)> {
         let role = request
             .args
             .get("role")
@@ -361,10 +352,8 @@ impl Router {
             ..RoutePreflight::default()
         };
         self.choose_route(
-            principal,
-            request,
             candidates,
-            parent.as_ref(),
+            parent.as_ref().map(|agent| (principal, request, agent)),
             decision,
             preflight,
         )
@@ -395,12 +384,10 @@ impl Router {
 
     pub(super) async fn route_provider_switch(
         &self,
-        request: &mut SubmitCommand,
         source: &Agent,
         kind: eliot_core::ProviderRestrictionKind,
-        authority: [u8; 32],
         owner_automation: bool,
-    ) -> Result<(String, Value)> {
+    ) -> Result<(AvailableRoute, RoutingDecision)> {
         if !self.inner.attention.provider_refusal.enabled {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
@@ -437,7 +424,6 @@ impl Router {
         let preflight = RoutePreflight {
             provider_switch: true,
             automatic: true,
-            provider_authority: Some(authority),
             provider_source: Some(source.clone()),
             withheld_provider_routes: self
                 .inner
@@ -445,17 +431,8 @@ impl Router {
                 .read(|snapshot| snapshot.withheld_provider_routes(source, now_ms()))?,
             ..RoutePreflight::default()
         };
-        let (name, _, snapshot) = self
-            .choose_route(
-                &Principal::Owner,
-                request,
-                candidates,
-                None,
-                decision,
-                preflight,
-            )
-            .await?;
-        Ok((name, switch_account_identity(&snapshot)))
+        self.choose_route(candidates, None, decision, preflight)
+            .await
     }
 
     /// The daemon follows the Owner's continuation list. A manager's explicit
@@ -653,10 +630,9 @@ impl Router {
 
     pub(super) async fn route_handoff(
         &self,
-        request: &mut SubmitCommand,
         source: &Agent,
         route: &HandoffRoute,
-    ) -> Result<(String, Value)> {
+    ) -> Result<(AvailableRoute, RoutingDecision)> {
         let cyber_policy = route.reason == HandoffReason::CyberPolicy;
         let candidates = if cyber_policy {
             self.cyber_policy_handoff_candidates(source)?
@@ -751,99 +727,68 @@ impl Router {
             handoff_no_commit: (!same_staging_access).then(|| source.profile.clone()),
             ..RoutePreflight::default()
         };
-        let (name, _, snapshot) = self
-            .choose_route(
-                &Principal::Owner,
-                request,
-                candidates,
-                None,
-                decision,
-                preflight,
-            )
-            .await?;
-        Ok((name, switch_account_identity(&snapshot)))
+        self.choose_route(candidates, None, decision, preflight)
+            .await
     }
 
     async fn choose_route(
         &self,
-        principal: &Principal,
-        request: &mut SubmitCommand,
         candidates: Vec<String>,
-        parent: Option<&Agent>,
+        child: Option<(&Principal, &SubmitCommand, &Agent)>,
         mut decision: RoutingDecision,
         mut preflight: RoutePreflight,
-    ) -> Result<(String, String, Value)> {
-        preflight.discovery_deadline =
-            Some(std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET);
-        let mut selected: Option<AvailableRoute> = None;
-        let mut candidates = candidates.into_iter();
-        for name in candidates.by_ref() {
-            let evaluated = self
-                .routing_candidate(principal, request, &name, parent, &mut preflight)
-                .await?;
-            match evaluated {
+    ) -> Result<(AvailableRoute, RoutingDecision)> {
+        let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        for name in candidates {
+            match self
+                .routing_candidate(&name, child, &mut preflight, deadline)
+                .await?
+            {
                 Ok(candidate) => {
-                    selected = Some(candidate);
-                    break;
+                    decision.reason = if preflight.provider_switch {
+                        format!("{}. Continuing on {name}", decision.reason)
+                    } else {
+                        "first available candidate".into()
+                    };
+                    if let Some(fallback) = &mut decision.provider_failover {
+                        fallback.retain(|route| route != &name);
+                    }
+                    decision.profile = Some(name);
+                    return Ok((candidate, decision));
                 }
-                Err(reason) => {
-                    decision.skipped.push(RouteSkip {
-                        profile: name,
-                        reason,
-                        legacy_quota_status: (),
-                    });
-                }
+                Err(reason) => decision.skipped.push(RouteSkip {
+                    profile: name,
+                    reason,
+                    legacy_quota_status: (),
+                }),
             }
-        }
-        if let Some(AvailableRoute {
-            name,
-            harness,
-            snapshot,
-        }) = selected
-        {
-            decision.profile = Some(name.clone());
-            decision.reason = if preflight.provider_switch {
-                format!("{}. Continuing on {name}", decision.reason)
-            } else {
-                "first available candidate".into()
-            };
-            if let Some(fallback) = &mut decision.provider_failover {
-                fallback.retain(|route| route != &name);
-            }
-            request.args["profile_choice"] = serde_json::to_value(decision)
-                .map_err(|_| Error::new(ErrorCode::Internal, "routing decision encoding failed"))?;
-            return Ok((name, harness, snapshot));
         }
         let wait = preflight.capacity_refusal.or_else(|| {
             preflight
                 .provider_refusal
-                .as_ref()
-                .is_some_and(|error| {
-                    error.failure_where.as_deref() == Some("provider.model_mismatch")
-                })
-                .then_some(preflight.provider_refusal)
-                .flatten()
+                .filter(|error| error.failure_where.as_deref() == Some("provider.model_mismatch"))
         });
-        let routing_error = Error::new(
-            ErrorCode::RoutingUnavailable,
-            serde_json::to_string(&decision)
-                .map_err(|_| Error::new(ErrorCode::Internal, "routing refusal encoding failed"))?,
-        );
-        let mut error = wait
-            .or(preflight.profile_command_refusal)
-            .unwrap_or(routing_error);
+        let mut error = match wait.or(preflight.profile_command_refusal) {
+            Some(error) => error,
+            None => Error::new(
+                ErrorCode::RoutingUnavailable,
+                serde_json::to_string(&decision).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "routing refusal encoding failed")
+                })?,
+            ),
+        };
         error.routing = Some(Box::new(decision));
         Err(error)
     }
 
     async fn routing_candidate(
         &self,
-        principal: &Principal,
-        request: &SubmitCommand,
         name: &str,
-        parent: Option<&Agent>,
+        child: Option<(&Principal, &SubmitCommand, &Agent)>,
         preflight: &mut RoutePreflight,
+        deadline: std::time::Instant,
     ) -> Result<std::result::Result<AvailableRoute, RouteSkipReason>> {
+        let parent = child.map(|(_, _, parent)| parent);
         if let Some(parent) = parent
             && name != parent.profile
             && !parent
@@ -894,7 +839,7 @@ impl Router {
         {
             return Ok(Err(RouteSkipReason::Unauthorized));
         }
-        if parent.is_some() {
+        if let Some((principal, request, _)) = child {
             let mut candidate = request.clone();
             candidate.args["profile"] = Value::String(name.to_owned());
             install_frozen_profile(&mut candidate, &harness, snapshot.clone(), true)?;
@@ -903,17 +848,13 @@ impl Router {
                 return Ok(Err(RouteSkipReason::Unauthorized));
             }
         }
-        if let Some(authority) = preflight.provider_authority {
-            let matches = match &preflight.provider_source {
-                Some(source) => eliot_core::provider_failover_authority_matches(
-                    &source.profile_snapshot,
-                    &snapshot,
-                )?,
-                None => eliot_core::provider_switch_authority(&snapshot)? == authority,
-            };
-            if !matches {
-                return Ok(Err(RouteSkipReason::Unauthorized));
-            }
+        if let Some(source) = &preflight.provider_source
+            && !eliot_core::provider_failover_authority_matches(
+                &source.profile_snapshot,
+                &snapshot,
+            )?
+        {
+            return Ok(Err(RouteSkipReason::Unauthorized));
         }
         if preflight.withheld_fresh_session {
             if !preflight.handoff_source.as_ref().is_some_and(|source| {
@@ -961,9 +902,6 @@ impl Router {
             });
             return Ok(Err(RouteSkipReason::MissingProfileCommand));
         }
-        let deadline = preflight
-            .discovery_deadline
-            .ok_or_else(|| Error::new(ErrorCode::Internal, "routing has no discovery deadline"))?;
         if command_bound {
             if !native_installed(&harness, &snapshot) {
                 return Ok(Err(RouteSkipReason::NotInstalled));
@@ -1016,8 +954,9 @@ impl Router {
     }
 }
 
-fn account_identity(snapshot: &Value) -> Value {
-    let mut identity = json!({"account":snapshot.get("account"), "native_store":snapshot.get("native_store_binding"),
+pub(super) fn switch_account_identity(snapshot: &Value) -> Value {
+    // Compare selectors, not the native store binding captured only at dispatch.
+    let mut identity = json!({"account":snapshot.get("account"),
         "native_route_identity":snapshot.get("native_route_identity"),
         "integration":snapshot.get("auth_integration"), "route":snapshot.get("route_binding"),
         "pass_env":snapshot.get("pass_env"), "api_key_env":snapshot.get("api_key_env"),
@@ -1027,14 +966,6 @@ fn account_identity(snapshot: &Value) -> Value {
     {
         identity[*key] = snapshot["pass_env_values"][*selector].clone();
     }
-    identity
-}
-
-pub(super) fn switch_account_identity(snapshot: &Value) -> Value {
-    let mut identity = account_identity(snapshot);
-    // Compare the frozen selectors. The effective store binding is captured
-    // at dispatch and exists on the source but not the prospective route.
-    identity.as_object_mut().unwrap().remove("native_store");
     identity
 }
 
