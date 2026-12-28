@@ -3485,7 +3485,7 @@ the retained binding and workspace before opening the adapter. An older
 CLI sending `action: "adapter_probe"` to `daemon.update.health` receives
 [`unsupported`](../../crates/eliot-daemon/src/router/update_health.rs#L130)
 with the new method name. No adapter runs for that request. A newer CLI
-[treats a missing probe method as unknown](../../crates/eliot/src/cli/update/health.rs#L126).
+[treats a missing probe method as unknown](../../crates/eliot/src/cli/update/health.rs#L125).
 It cannot count that subject as previously accepted for rollback and never
 retries the probe through the read method.
 
@@ -3506,7 +3506,7 @@ three-second reply restarts the healthy interval within the original 30-second
 startup budget. The [readiness check](../../crates/eliot/src/cli/update.rs#L808)
 requires three seconds of healthy replies and verifies the image again.
 
-After that check the CLI takes [one boot snapshot](../../crates/eliot/src/cli/update/health.rs#L286)
+After that check the CLI takes [one boot snapshot](../../crates/eliot/src/cli/update/health.rs#L269)
 for diagnostics and rollback. It never waits for `on_restart` to finish.
 Pending or retained custody and unknown Agent starts do not change daemon
 readiness. An unfinished pass keeps `coverage_complete: false` and in-flight

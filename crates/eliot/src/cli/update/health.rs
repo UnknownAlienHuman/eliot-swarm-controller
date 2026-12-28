@@ -38,7 +38,6 @@ pub(super) async fn readiness(path: &Path) -> Result<(String, bool), Failure> {
 pub(super) struct PreviousHealth {
     samples: Vec<UpdateStartSubject>,
     accepted: Vec<UpdateStartSubject>,
-    fallback: Option<BTreeMap<String, i64>>,
 }
 
 #[derive(Serialize)]
@@ -182,14 +181,12 @@ pub(super) async fn capture_previous(
         truncated,
     }) = read(path, &UpdateHealthRequest::Inventory, deadline).await
     else {
-        let at_drain = roster
-            .values()
-            .filter_map(|agent| Some((agent.id.clone(), live_generation(agent)?)))
-            .collect();
+        // The previous daemon does not speak the Inventory API: it predates
+        // the supported previous release, so there is no baseline to compare
+        // the new boot against.
         return PreviousHealth {
             samples: Vec::new(),
             accepted: Vec::new(),
-            fallback: Some(at_drain),
         };
     };
     // A legacy daemon ranked all retained sessions. Only the live inventory
@@ -224,30 +221,16 @@ pub(super) async fn capture_previous(
             .filter(|row| row.state == UpdateStartState::Ready)
             .map(|row| row.subject)
             .collect(),
-        fallback: None,
     }
 }
 
 async fn probe_samples(
     path: &Path,
     samples: Vec<UpdateStartSubject>,
-    fallback: Option<BTreeMap<String, i64>>,
     stopped: &[StoppedAgent],
 ) -> Option<(usize, Vec<UpdateStartEvidence>)> {
     let deadline = Instant::now() + PROBE_FOR;
-    // Use the same subjects the previous daemon selected. When it
-    // lacked the API, collect candidate evidence without a baseline.
-    let samples = if let Some(at_drain) = fallback {
-        let Some(UpdateHealthResponse::Inventory { mut samples, .. }) =
-            read(path, &UpdateHealthRequest::Inventory, deadline).await
-        else {
-            return None;
-        };
-        samples.retain(|sample| at_drain.get(&sample.agent) == Some(&sample.generation));
-        samples
-    } else {
-        samples
-    };
+    // Use the same subjects the previous daemon selected.
     let count = samples.len();
     // The exact generations this update stopped are covered by the
     // separate continuation readback. A probe would race their Resume.
@@ -294,7 +277,7 @@ pub(super) async fn assess_update(
     let mut summary = boot.summary;
     if complete && requested == 0 {
         source = "readiness_probes";
-        let probes = probe_samples(path, previous.samples, previous.fallback, stopped).await;
+        let probes = probe_samples(path, previous.samples, stopped).await;
         complete = probes
             .as_ref()
             .is_some_and(|(count, rows)| *count == rows.len());
