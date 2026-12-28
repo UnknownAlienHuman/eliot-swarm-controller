@@ -14,6 +14,7 @@ use super::{
 };
 use crate::common::OrJsonError;
 use crate::platform::OwnedChild;
+#[cfg(windows)]
 use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{AgentStartParams, AgentState, CommandState, Error, FailureOrigin, Result};

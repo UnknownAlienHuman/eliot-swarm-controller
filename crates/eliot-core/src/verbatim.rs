@@ -78,14 +78,10 @@ fn ordinary_lexical_checkout_key(key: &str) -> bool {
         return false;
     };
     fields.split('/').all(|field| {
-        if field.is_empty() || matches!(field, "." | "..") || field.contains('\0') {
-            return false;
-        }
-        #[cfg(windows)]
-        if field.ends_with(['.', ' ']) || field.contains([':', '~']) {
-            return false;
-        }
-        true
+        !field.is_empty()
+            && !matches!(field, "." | "..")
+            && !field.contains('\0')
+            && !(cfg!(windows) && (field.ends_with(['.', ' ']) || field.contains([':', '~'])))
     })
 }
 

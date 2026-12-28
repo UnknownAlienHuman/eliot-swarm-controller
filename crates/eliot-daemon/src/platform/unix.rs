@@ -280,8 +280,10 @@ async fn wait_member_exit(pid: u32, current: impl FnOnce() -> Result<bool>) -> R
         Err(error) => return Err(io_error("pin process", error)),
     };
     if current()? {
-        let fd = tokio::io::unix::AsyncFd::new(fd)
-            .map_err(|error| io_error("register process exit", error))?;
+        // SAFETY: pidfd_open returned a fresh owned descriptor with no other
+        // owner; it stays valid until the AsyncFd below is dropped.
+        let fd = unsafe { tokio::io::unix::AsyncFd::register(fd) }
+            .map_err(|error| io_error("register process exit", error.into_parts().1))?;
         let _ready = fd
             .readable()
             .await

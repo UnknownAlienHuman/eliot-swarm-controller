@@ -1,9 +1,8 @@
 //! Child environments for ACP launches and bounded read-only native commands.
 
-use std::{
-    ffi::OsString,
-    path::{Path, PathBuf},
-};
+#[cfg(windows)]
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use eliot_core::{Error, ErrorCode, Result};
 use serde_json::Value;

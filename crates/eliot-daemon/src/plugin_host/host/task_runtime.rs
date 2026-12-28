@@ -2151,6 +2151,7 @@ impl PluginHost {
     /// A start with no recorded native session, native reference, turn or
     /// turn state holds no resumable evidence: with the family exit already
     /// proved by the caller, its drain is vacuous.
+    #[cfg(windows)]
     async fn start_holds_no_resumable_evidence(&self, start: &CommandScope) -> bool {
         self.state
             .store
@@ -2175,6 +2176,7 @@ impl PluginHost {
     /// names no start row. Resolve through it to the Attempt's latest start
     /// — the same start PreparedTaskStop.binding.2 names — and decide on
     /// that. A caller that already passes a start scope decides on itself.
+    #[cfg(windows)]
     async fn drained_unattached_start(
         &self,
         scope: &CommandScope,

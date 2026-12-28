@@ -321,10 +321,12 @@ mod writer {
     // clock there, after queueing, so admission timestamps stay authoritative.
     mod statements {
         use super::StoreLock;
+        #[cfg(windows)]
+        use eliot_core::api::auth_login::AuthConsoleIdentity;
         use eliot_core::api::{
             auth_login::{
-                AuthConsoleIdentity, AuthDesktopClaimResponse, AuthDesktopReportRequest,
-                AuthDesktopReportResponse, AuthLoginStatus,
+                AuthDesktopClaimResponse, AuthDesktopReportRequest, AuthDesktopReportResponse,
+                AuthLoginStatus,
             },
             inference::{
                 InferenceCall, InferenceCancelRequest, InferenceCredentialRequest,
@@ -414,10 +416,12 @@ mod writer {
             handoff_predecessor_generation(successor: &str, successor_generation: i64, predecessor: &str) -> Result<Option<i64>>;
             mail_mailbox_high_water(principal: &str, agent: Option<&str>) -> Result<i64>;
             native_children_revision(manager: &str, generation: i64) -> Result<Option<i64>>;
+            #[cfg(windows)]
             task_cache_workspace_quiescent(row: &TaskWorkspaceCustodyRow) -> Result<bool>;
             task_card_has_handoff(agent: &str, generation: i64) -> Result<bool>;
             work_task_command(agent: &str, generation: i64) -> Result<Option<String>>;
             worktree_branch_base(workspace: &str) -> Result<Option<(String, String)>>;
+            #[cfg(windows)]
             agent_cache_workspace_quiescent(preparation: &eliot_core::WorkspacePreparation) -> Result<bool>;
             agent_has_active_stop(agent: &str, generation: i64) -> Result<bool>;
             attention_owner_input_after(agent: &str, generation: i64, turn: &str, after: i64) -> Result<bool>;
@@ -438,6 +442,7 @@ mod writer {
             ensure_committed_reads() -> Result<()>;
             ensure_task_control_durable() -> Result<()>;
             event_bounds() -> Result<eliot_core::api::EventsBoundsResponse>;
+            #[cfg(windows)]
             exited_agent_job_namespace(agent: &str, generation: i64) -> Result<Option<String>>;
             failed_generation_exit_basis(agent: &str, generation: i64) -> Result<Option<String>>;
             first_work_task_send(agent: &str) -> Result<Option<Command>>;
@@ -457,6 +462,7 @@ mod writer {
             goal_get(agent: &str, mode: &str) -> Result<Option<GoalView>>;
             harness_auth_held(harness: &str) -> Result<bool>;
             harness_check_blocks_automatic(harness: &str) -> Result<bool>;
+            #[cfg(windows)]
             has_active_work() -> Result<bool>;
             has_restart_work(lossless: bool, exited: &[(String, i64)]) -> Result<bool>;
             inference_controller_id() -> Result<String>;
@@ -500,7 +506,9 @@ mod writer {
             replay_switch(principal: &str, request: &SwitchRequest) -> Result<Option<SwitchResponse>>;
             require_project_manager_task(principal: &str, task_id: &str) -> Result<()>;
             require_task_workspace_creation(scope: &CommandScope, now: i64) -> Result<()>;
+            #[cfg(windows)]
             reserve_worktree_cache(path: &str, scope: &eliot_core::ExecutionScope, expected_identity: &str) -> Result<Option<Arc<String>>>;
+            #[cfg(windows)]
             reserve_worktree_scratch(workspace: &eliot_core::WorkspacePreparation, expected: &WorktreeScratchBinding) -> Result<Option<Arc<String>>>;
             restart_command_blockers(limit: i64) -> Result<Vec<RestartCommandBlocker>>;
             restart_exited_agents(owned: &[(String, i64)]) -> Result<Vec<(String, i64)>>;
@@ -977,6 +985,7 @@ mod writer {
             record_task_control_notice(message: &str, now: i64) -> Result<()>;
             record_unreplayable_child_gap(producer: (&str, i64), subject: (&str, i64), source: &str, now: i64) -> Result<Vec<Event>>;
             record_write(id: &str, principal: &str, method: &str, semantic_payload: &Value, result: &Value, now: i64) -> Result<WriteAdmission>;
+            #[cfg(windows)]
             recover_harness_logins(now: i64, gone: &[AuthConsoleIdentity]) -> Result<Vec<Event>>;
             record_daemon_restart_failure(incident: ulid::Ulid, wait: &OwnerWait, occurred_at: i64) -> Result<()>;
             recover_writer(now: i64) -> Result<bool>;
@@ -1233,6 +1242,7 @@ mod writer {
             reconcile_no_write_removal(workspace: &WorkspacePreparation, id: &str, proof: RemovalEvidence;) -> Change<bool>;
             reconcile_remote_terminal_controls(scope: &CommandScope;) -> ();
             reconcile_switch_checkout_fences(;) -> Vec<Event>;
+            #[cfg(windows)]
             record_automatic_cache_cleanup(items: &[CleanupWorktreeCache];) -> Event;
             record_cleanup_discovery_slice(issues: Vec<CleanupInventoryIssue>, complete: bool) -> ();
             record_external_ci(id: &str, probe: &TaskExternalCiProbe, repository_id: Option<u64>, observations: &BTreeMap<String, ExternalCiObservation>;) -> (Option<i64>, Vec<Event>);
@@ -1576,6 +1586,7 @@ mod writer {
             }
         }
 
+        #[cfg(windows)]
         #[track_caller]
         pub(crate) fn try_apply<W: prepared::Write>(
             &self,
