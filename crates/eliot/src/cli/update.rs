@@ -81,11 +81,9 @@ fn print_update_value(value: &Value, json_output: bool) {
                 }
             }
         }
-        if value["state"].as_str() == Some("partial")
-            && let Some(error) = value["staged_image_cleanup_error"].as_str()
-        {
+        if let Some(error) = value["staged_image_cleanup_error"].as_str() {
             outln!("Replacement installed and startup health verified.");
-            outln!("Warning: could not remove an old staged image: {error}");
+            outln!("Warning: deferred cleanup of an old staged image: {error}");
         }
         if let Some(backup) = value.get("backup") {
             outln!("Store backup retained: {}", backup.as_str().unwrap_or("no"));
@@ -758,19 +756,17 @@ async fn run_update(
     #[cfg(not(any(windows, target_os = "linux")))]
     let image_cleanup: Option<String> = None;
 
-    // Desktop and staged-image failures still produce a partial update.
-    // Keep its sealed rollback evidence until those steps have succeeded.
-    let other_failure = desktop_failed
-        || image_cleanup.is_some()
-        || resume_failed
-        || health_uncertain
-        || decision_failed;
-    let backup_cleanup = if other_failure {
+    // Desktop, resume, health and decision failures still produce a partial
+    // update. Keep its sealed rollback evidence until those steps have
+    // succeeded. A refused staged-image removal defers that file's cleanup
+    // to a later update; the verified replacement still reports ready.
+    let update_failed = desktop_failed || resume_failed || health_uncertain || decision_failed;
+    let backup_cleanup = if update_failed {
         None
     } else {
         discard_update_backup(&startup_path, backup.id).err()
     };
-    let partial = other_failure || backup_cleanup.is_some();
+    let partial = update_failed || backup_cleanup.is_some();
     let reply = json!({
             "state": if partial { "partial" } else { "ready" },
             "startup_health": startup_health, "restart_id": prepare.id,
