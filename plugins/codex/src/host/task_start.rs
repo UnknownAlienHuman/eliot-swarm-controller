@@ -761,7 +761,7 @@ impl CodexPlugin {
         // separate managed reporting path is usable before sending Task input.
         // Concurrent launches can leave the stdio bridge starting for several
         // seconds. Use the shared inventory settle cap within the RPC budget.
-        settle_readiness(Instant::now() + RPC_TIMEOUT, async |deadline| {
+        let readiness = settle_readiness(Instant::now() + RPC_TIMEOUT, async |deadline| {
             // The final settle observation may land exactly at the cap. Keep
             // the pending evidence instead of dispatching an expired RPC.
             if Instant::now() >= deadline {
@@ -784,14 +784,30 @@ impl CodexPlugin {
             }
         })
         .await
-        .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex omitted the managed reporting inventory"))?
-        .map_err(|error| {
-            let message = format!(
-                "Codex Task reporting is unavailable: {}. Check the managed Swarm MCP configuration for this route",
-                error.message
-            );
-            error.with_message(message)
-        })?;
+        .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex omitted the managed reporting inventory"))
+        .and_then(|result| {
+            result.map_err(|error| {
+                let message = format!(
+                    "Codex Task reporting is unavailable: {}. Check the managed Swarm MCP configuration for this route",
+                    error.message
+                );
+                error.with_message(message)
+            })
+        });
+        if let Err(error) = readiness {
+            if session
+                .terminate_native(true, Instant::now() + RPC_TIMEOUT)
+                .await
+                .is_err()
+            {
+                return Err(unconfirmed_start_cleanup_error(
+                    error,
+                    "Task app-server cleanup is unconfirmed",
+                ));
+            }
+            self.task_session = None;
+            return Err(error);
+        }
         session.event_actor = Some(tokio::spawn(serve_task_facts(
             frames,
             session.native.stream_state(),

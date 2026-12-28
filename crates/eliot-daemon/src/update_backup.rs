@@ -359,7 +359,8 @@ fn no_update_backup_pending(root: &Path) -> Result<bool> {
 /// Restore and journal retirement preserve that evidence until a backup can
 /// account for the start, so an orphaned segment or marker also fences it.
 /// Whether any Runtime journal of this exact start exists. The Runtime writes
-/// it before the first native send, so its absence means no native work began.
+/// it before the first native send, but only a binding-only journal proves
+/// that no native work began; a missing journal stays inconclusive.
 pub(crate) fn task_start_has_journal(
     root: &Path,
     start: &eliot_core::CommandScope,
