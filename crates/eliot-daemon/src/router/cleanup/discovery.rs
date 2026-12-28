@@ -312,6 +312,14 @@ impl Router {
                 if project.is_none_or(|project| root.project == project)
                     && (principal == "owner" || store.cleanup_authorized(principal, &root)?)
                 {
+                    // A removed root directory holds nothing to discover. Skipping it
+                    // keeps one settled absence from relogging every start; the retained
+                    // row verifies again on the next pass if the directory is restored.
+                    if std::fs::symlink_metadata(&root.path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        continue;
+                    }
                     let path = self.verify_discovery_root(store, &root);
                     roots.push((root, path));
                 }

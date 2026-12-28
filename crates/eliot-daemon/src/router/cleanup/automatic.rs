@@ -600,6 +600,7 @@ impl Router {
                 && workspace.phase == WorkspacePhase::Ready
                 && !store.has_open_git_sources_within(&workspace.worktree_path)?
                 && store.worktree_scratch_binding(&workspace)?.is_some()
+                && TerminalScratchObservation::source_present(&workspace)
             {
                 ready.push(workspace);
             } else {
@@ -941,6 +942,16 @@ struct TerminalScratchObservation {
 }
 
 impl TerminalScratchObservation {
+    /// Frozen source checkouts that are already gone can never supply a
+    /// scratch subject. The sweep list skips them before any Git work or
+    /// logging; a restored checkout lists the workspace again on the next
+    /// pass because the workspace row is retained.
+    fn source_present(workspace: &eliot_core::WorkspacePreparation) -> bool {
+        [&workspace.repo_path, &workspace.repo_common_dir]
+            .into_iter()
+            .all(|path| Self::stamp(Path::new(path)) != Err(std::io::ErrorKind::NotFound))
+    }
+
     fn observe(_data_root: &Path, workspace: &eliot_core::WorkspacePreparation) -> Self {
         #[cfg(windows)]
         use crate::platform::windows::DirectoryChange;
