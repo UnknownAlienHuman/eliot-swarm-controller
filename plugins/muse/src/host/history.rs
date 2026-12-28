@@ -315,25 +315,37 @@ pub(super) async fn verify_task_resume_preflight(
             "Muse Task retained session is not proven idle with readable history",
         ));
     }
-    if session.turn_count != Some(0) {
-        let page = read_backward_page(client, session_id, None).await?;
-        let latest = latest_native_turn_in_events(&page.events, session_id)?;
-        let terminal = latest.is_some_and(|(turn_id, terminal)| {
-            terminal
-                // Preserve the exact known summary fallback, also used
-                // when 1.4.25 omits a cancelled completion from the page.
+    if session.turn_count == Some(0) {
+        return Ok(());
+    }
+    // Muse can omit a cancelled completion and a long turn can fill several
+    // pages. Find the newest boundary, never skip a start to an older terminal.
+    let deadline = Instant::now() + RPC_TIMEOUT;
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    loop {
+        let page = read_view_page(client, session_id, "backward", cursor, Some(deadline)).await?;
+        if let Some((turn_id, terminal)) = latest_native_turn_in_events(&page.events, session_id)? {
+            if terminal
                 || retained.last_turn.as_ref().is_some_and(|last| {
                     last.turn_id == turn_id && last.terminal != NativeTurnTerminal::Other
                 })
-        });
-        if !terminal {
-            return Err(Error::new(
-                ErrorCode::NativeReadback,
-                "Muse Task retained session has no proven terminal turn",
-            ));
+            {
+                return Ok(());
+            }
+            break;
+        }
+        cursor = page
+            .next_cursor
+            .filter(|next| !next.is_empty() && seen.insert(next.clone()));
+        if cursor.is_none() {
+            break;
         }
     }
-    Ok(())
+    Err(Error::new(
+        ErrorCode::NativeReadback,
+        "Muse Task retained session has no proven terminal turn",
+    ))
 }
 
 /// Newest scoped turn, with terminal proof only from an exact, complete
