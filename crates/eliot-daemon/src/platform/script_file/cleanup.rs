@@ -117,6 +117,36 @@ pub(crate) fn remove_task_instance(
     remove_exact_directory(parent, &path, instance_identity)
 }
 
+/// Reap one Task native home (`<attempt>-g<gen>-agy`) after its Attempt
+/// generation is closed. The plugin populates this sibling once native work
+/// runs, so its empty-only drop cannot remove it. Only an exact `-agy`
+/// leaf directly under the pinned plugins root is removed, and a daemon
+/// lock inside refuses the removal.
+#[cfg(windows)]
+pub(crate) fn remove_task_native_home(path: &Path) -> Result<()> {
+    use std::time::Instant;
+    if absent(path) {
+        return Ok(());
+    }
+    let leaf = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.ends_with("-agy"))
+        .ok_or_else(refused)?;
+    if leaf.len() <= "-agy".len() {
+        return Err(refused());
+    }
+    let parent = Directory::open(path.parent().ok_or_else(refused)?)?;
+    let path = parent.path.join(leaf);
+    let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+    let tree = super::CleanupTree::open(std::sync::Arc::new(parent), &path, deadline, false)?;
+    if tree.contains_daemon_lock {
+        return Err(refused());
+    }
+    tree.remove(|| Instant::now() >= deadline)?;
+    Ok(())
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn task_instance_cleanup_requires_original_directories() {

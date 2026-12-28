@@ -1069,6 +1069,25 @@ impl Store {
         body.as_deref().map(decode_runtime_json).transpose()
     }
 
+    /// Latest start receipt of one Attempt generation. A Stop names its own
+    /// operation, so the host resolves through it to the start the Stop
+    /// proved exit for. Ordering matches the admitted-turn binding.
+    pub fn latest_task_attempt_start(&self, scope: &CommandScope) -> Result<Option<CommandScope>> {
+        self.ensure_committed_reads()?;
+        let body: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT scope_json FROM task_runtime_intents
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='start'
+                 ORDER BY created_at DESC,rev DESC,op_id DESC LIMIT 1",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error!())?;
+        body.as_deref().map(decode_runtime_json).transpose()
+    }
+
     /// Boot/lag recovery only reads the sparse set of drained receipts.
     /// The normal path reads one Task after its terminal or Stop event.
     pub fn retired_task_instances(

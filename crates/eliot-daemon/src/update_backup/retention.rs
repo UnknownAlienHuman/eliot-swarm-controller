@@ -397,9 +397,18 @@ fn runtime_temp_is_closed(store: &Store, binding: &Binding, name: &str) -> Resul
         return Ok(true);
     };
     use eliot_core::api::TaskStatus;
-    Ok(store
-        .task_runtime_intent(&scope)?
-        .is_some_and(|intent| intent.attempt.status == AttemptStatus::Stopped)
+    let stopped = store.task_runtime_intent(&scope)?.is_some_and(|intent| {
+        intent.attempt.status == AttemptStatus::Stopped
+            // A refused start that never recorded a process will never use
+            // its temp again; a replacement start reserves its own.
+            || (intent.process_identity.is_none()
+                && matches!(
+                    intent.dispatch_state,
+                    eliot_store::TaskDispatchState::Refused
+                        | eliot_store::TaskDispatchState::Superseded
+                ))
+    });
+    Ok(stopped
         || matches!(
             store.task_definition(&scope.task)?.0.status,
             TaskStatus::Done | TaskStatus::Cancelled

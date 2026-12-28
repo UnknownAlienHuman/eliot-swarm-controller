@@ -54,10 +54,82 @@ impl PluginHost {
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Unavailable, "Task instance cleanup stopped"))??;
+        // The Antigravity native home is shared by every start of the
+        // Attempt generation, so one drained receipt cannot authorize it.
+        // Remove it before settling the row: if the removal fails or the
+        // daemon dies between the steps, the row stays and a later pass
+        // retries. Settling first would lose the receipt permanently.
+        self.remove_retired_attempt_home(start).await?;
         self.state
             .store
             .settle_task_instance_removal(start, binding)
             .await?;
+        Ok(())
+    }
+
+    /// Remove the shared Antigravity native home (`<attempt>-g<gen>-agy`)
+    /// only when the whole Attempt generation is closed: the Attempt is
+    /// stopped or parked on a done/cancelled Task so no new Runtime can be
+    /// admitted for it (admission requires a starting or running Attempt,
+    /// and a parked Attempt of a terminal Task cannot resume), no Runtime
+    /// is attached for its scope in this daemon, and no sibling retired
+    /// rows remain for the generation. Task done/cancelled alone is not
+    /// enough: Cancel commits before the family exits and a replacement
+    /// can share the home. The drained receipts that select the rows are
+    /// themselves the per-start exit proofs.
+    #[cfg(windows)]
+    async fn remove_retired_attempt_home(&self, start: &eliot_core::CommandScope) -> Result<()> {
+        if !start
+            .attempt_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Invalid retained Task plugin instance name",
+            ));
+        }
+        let root = self.plugin_instance_root()?;
+        let home = root.join(format!("{}-g{}-agy", start.attempt_id, start.r#gen));
+        let closed = self.state.store.read(|snapshot| {
+            let terminal = matches!(
+                snapshot.task_definition(&start.task)?.0.status,
+                eliot_core::api::TaskStatus::Done | eliot_core::api::TaskStatus::Cancelled
+            );
+            if !terminal {
+                return Ok(false);
+            }
+            let attempt_closed = snapshot.task_runtime_intent(start)?.is_some_and(|intent| {
+                matches!(
+                    intent.attempt.status,
+                    eliot_core::AttemptStatus::Stopped | eliot_core::AttemptStatus::Parked
+                )
+            });
+            if !attempt_closed {
+                return Ok(false);
+            }
+            let siblings = snapshot.retired_task_instances(Some(&start.task))?;
+            Ok(!siblings.iter().any(|(sibling, _)| {
+                sibling.r#gen == start.r#gen
+                    && sibling.attempt_id == start.attempt_id
+                    && sibling.op_id != start.op_id
+            }))
+        })?;
+        if !closed {
+            return Ok(());
+        }
+        if self
+            .state
+            .running
+            .lock_recover()
+            .task(&start.execution_scope())
+            .is_some()
+        {
+            return Ok(());
+        }
+        tokio::task::spawn_blocking(move || script_file::cleanup::remove_task_native_home(&home))
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "Task instance cleanup stopped"))??;
         Ok(())
     }
 

@@ -157,6 +157,16 @@ impl Store {
                 }
                 transitions::clear_refused_process_tx(tx, scope, &absent_proof, &encoded_identity, now)?;
             }
+            if pre_native_exit.is_none()
+                && current_start_absent
+                && intent.process_identity.is_none()
+            {
+                // A refused start that never recorded a process holds no
+                // native evidence to drain. Retire its bound instance with
+                // the Task instead of orphaning the directory. Without a
+                // binding or custody this is a no-op.
+                intents::record_drained_task_instance_tx(tx, scope, scope)?;
+            }
             if current_start_absent
                 && intent.process_identity.is_none()
                 && intent.initial_turn_state.is_none()

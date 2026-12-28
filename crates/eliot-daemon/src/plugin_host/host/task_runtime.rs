@@ -1099,6 +1099,22 @@ impl PluginHost {
         let (instance_dir, credential, retained_instance) = self.create_task_instance_dir(&key)?;
         #[cfg(not(windows))]
         let (instance_dir, credential) = self.create_instance_dir(&key)?;
+        // Bind the instance before the first droppable await: a Stop that
+        // drops this future anywhere below still leaves a Store receipt
+        // that names this exact directory, so the terminal sweep can reap
+        // it. Without a binding the leaf is unrecoverable from the Store.
+        #[cfg(not(windows))]
+        let retained_instance = None;
+        let attempt_credential = match self
+            .issue_task_credential(&request.scope, retained_instance.as_ref())
+            .await
+        {
+            Ok(attempt_credential) => attempt_credential,
+            Err(error) => {
+                super::remove_empty_instance_dir(&instance_dir);
+                return Err(error);
+            }
+        };
         let journal = open_runtime_journal(&self.state.data_root, (&request.scope).into(), true)
             .await?
             .expect("creating a journal returns a writer");
@@ -1120,11 +1136,6 @@ impl PluginHost {
             &request.target_environment,
             &instance_dir,
         )?;
-        #[cfg(not(windows))]
-        let retained_instance = None;
-        let attempt_credential = self
-            .issue_task_credential(&request.scope, retained_instance.as_ref())
-            .await?;
         let stop_secret = self.issue_task_stop_secret(&request.scope)?;
         let startup = self.state.startup_gate.lock().await;
         if self
@@ -2104,14 +2115,104 @@ impl PluginHost {
     ) -> Option<CommandScope> {
         // All callers hold a ProcessExited proof for this exact identity.
         // Reader completion is independent of that custody proof.
-        let running = self.state.running.lock_recover();
-        let (_, binding) = running.task(&scope.execution_scope())?;
-        if &binding.identity != identity
-            || *binding.reader_exit.borrow() != Some(TaskSourceReaderExit::Drained)
+        // Copy the entry out and drop the lock before any await.
+        let entry = {
+            let running = self.state.running.lock_recover();
+            running.task(&scope.execution_scope()).map(|(_, binding)| {
+                (
+                    binding.identity.clone(),
+                    *binding.reader_exit.borrow() == Some(TaskSourceReaderExit::Drained),
+                    binding.bound_start.clone(),
+                )
+            })
+        };
+        let Some((entry_identity, drained, bound)) = entry else {
+            // No live host entry: Stop landed before attach, or the
+            // daemon restarted since. The bound start, its vacancy and
+            // the recorded exit proof are all in the Store, so decide
+            // from there and not from the in-memory entry.
+            return self.drained_unattached_start(scope, identity).await;
+        };
+        if entry_identity != *identity {
+            return None;
+        }
+        if drained {
+            return bound;
+        }
+        // A start killed before it recorded a native session or a turn
+        // holds no resumable evidence: drain is vacuous. The callers
+        // already proved the family exited.
+        let start = bound?;
+        self.start_holds_no_resumable_evidence(&start)
+            .await
+            .then_some(start)
+    }
+
+    /// A start with no recorded native session, native reference, turn or
+    /// turn state holds no resumable evidence: with the family exit already
+    /// proved by the caller, its drain is vacuous.
+    async fn start_holds_no_resumable_evidence(&self, start: &CommandScope) -> bool {
+        self.state
+            .store
+            .read(|snapshot| snapshot.task_runtime_intent(start))
+            .ok()
+            .flatten()
+            .is_some_and(|intent| {
+                intent.native_scope.is_none()
+                    && intent.native_ref.is_none()
+                    && intent.turn_id.is_none()
+                    && intent.initial_turn_state.is_none()
+            })
+    }
+
+    /// Drain receipt for a bound start with no live host entry. The binding
+    /// names the exact instance leaf; the exit proof must cover the recorded
+    /// process of this exact start, and the start must hold no resumable
+    /// evidence. Without a binding the leaf is unrecoverable, so there is
+    /// nothing to retire.
+    ///
+    /// The ordinary Stop path passes the Stop scope, whose own operation
+    /// names no start row. Resolve through it to the Attempt's latest start
+    /// — the same start PreparedTaskStop.binding.2 names — and decide on
+    /// that. A caller that already passes a start scope decides on itself.
+    async fn drained_unattached_start(
+        &self,
+        scope: &CommandScope,
+        identity: &ProcessIdentity,
+    ) -> Option<CommandScope> {
+        let start = self
+            .state
+            .store
+            .read(|snapshot| {
+                if snapshot.task_instance_binding(scope)?.is_some() {
+                    return Ok(Some(scope.clone()));
+                }
+                snapshot.latest_task_attempt_start(scope)
+            })
+            .ok()??;
+        let (binding, intent) = self
+            .state
+            .store
+            .read(|snapshot| {
+                let binding = snapshot.task_instance_binding(&start)?;
+                let intent = snapshot.task_runtime_intent(&start)?;
+                Ok(Some((binding, intent)))
+            })
+            .ok()
+            .flatten()?;
+        binding?;
+        let intent = intent?;
+        if intent.process_identity.as_ref() != Some(identity) {
+            return None;
+        }
+        if intent.native_scope.is_some()
+            || intent.native_ref.is_some()
+            || intent.turn_id.is_some()
+            || intent.initial_turn_state.is_some()
         {
             return None;
         }
-        binding.bound_start.clone()
+        Some(start)
     }
 
     pub(crate) async fn retire_task_plugin(
