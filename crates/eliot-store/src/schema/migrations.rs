@@ -6,7 +6,7 @@ mod after_42;
 mod rebuilds;
 mod through_42;
 
-const CURRENT_SCHEMA_VERSION: i64 = DROP_RETIRED_TABLES_VERSION;
+const CURRENT_SCHEMA_VERSION: i64 = TASK_INTENT_TASK_SCOPE_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -131,6 +131,8 @@ const PROJECT_OWNER_POLICY_VERSION: i64 = 233;
 const TASK_CHECKPOINT_STEP_VERSION: i64 = 234;
 const TASK_PATHS_VERSION: i64 = 235;
 const DROP_RETIRED_TABLES_VERSION: i64 = 236;
+const TASK_BUDGET_CHARGED_SCOPE_VERSION: i64 = 237;
+const TASK_INTENT_TASK_SCOPE_VERSION: i64 = 238;
 
 pub(crate) fn validate_read_only_schema(connection: &Connection) -> Result<i64> {
     let has_versions: bool = connection
@@ -915,6 +917,19 @@ impl Store {
              DROP TABLE IF EXISTS assignment_waits;
              DROP TABLE IF EXISTS git_checkpoint_intents;
              DROP TABLE IF EXISTS agent_result_reads;");
+        // The Attempt usage read charges wall time per Attempt. Scope its
+        // budget receipt lookup to the Attempt instead of scanning every
+        // Task's receipts through the kind index.
+        migrate!(TASK_BUDGET_CHARGED_SCOPE_VERSION =>
+            "CREATE INDEX events_task_budget_charged
+             ON events(json_extract(data,'$.scope.task'),json_extract(data,'$.scope.gen'),
+               json_extract(data,'$.scope.attempt_id'))
+             WHERE kind='task.budget_charged';");
+        // Stop, wait and budget reads address one Task. Seek its intents
+        // instead of scanning every Task's rows through the state index.
+        migrate!(TASK_INTENT_TASK_SCOPE_VERSION =>
+            "CREATE INDEX task_runtime_intents_task_scope
+             ON task_runtime_intents(task_id,gen,attempt_id);");
         Ok(())
     }
 

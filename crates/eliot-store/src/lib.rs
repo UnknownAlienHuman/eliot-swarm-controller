@@ -1247,6 +1247,8 @@ mod store_regression_tests {
             DROP INDEX artifacts_git_publication_registration;
             ALTER TABLE task_detector_steers DROP COLUMN applied_turn_id;
             DROP INDEX task_runtime_intents_first_start;
+            DROP INDEX events_task_budget_charged;
+            DROP INDEX task_runtime_intents_task_scope;
             DELETE FROM schema_migrations WHERE version > 226; COMMIT;",
         )
         .unwrap();

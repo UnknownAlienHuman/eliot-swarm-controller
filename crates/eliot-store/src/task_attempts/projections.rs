@@ -47,15 +47,26 @@ pub(crate) fn owner_inbox_task_waits(
     } else {
         "t.id>COALESCE(?1,'')"
     };
-    // The intent lookup below runs once per Task. Scan the small candidate
-    // side a single time (a held or retrying intent is rare) instead of
-    // scanning every intent row for every Task. The coarse predicate is a
-    // superset of the correlated one, so the same rows match.
+    // The list lookup runs once per Task. Scan the small candidate side a
+    // single time (a held or retrying intent is rare) instead of scanning
+    // every intent row for every Task. The coarse predicate is a superset
+    // of the correlated one, so the same rows match. An exact-Task lookup
+    // seeks only that Task's intents instead of materializing every Task's
+    // open rows.
+    let (cte_index, cte_scope) = if task_id.is_some() {
+        (
+            "INDEXED BY task_runtime_intents_task_scope",
+            "AND task_id=?2",
+        )
+    } else {
+        ("", "")
+    };
     let sql = format!("WITH intent_cands AS MATERIALIZED (
           SELECT task_id,gen,attempt_id,op_id,kind,state,updated_at,reason,rev
-          FROM task_runtime_intents
-          WHERE state IN ('planned','sending','unknown')
-             OR (state='applied' AND kind IN ('start','revision_changed'))
+          FROM task_runtime_intents {cte_index}
+          WHERE (state IN ('planned','sending','unknown')
+             OR (state='applied' AND kind IN ('start','revision_changed')))
+          {cte_scope}
         )
         SELECT t.id,t.project_id,t.rev,t.status,
           CASE WHEN t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
@@ -136,7 +147,11 @@ pub(crate) fn owner_inbox_task_waits(
                (t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
                 AND json_extract(receipt.receipt,'$.task.status')='ready'
                 AND json_extract(receipt.receipt,'$.claim_blocker.reason') IS NOT NULL))
-        ORDER BY t.id LIMIT ?3", crate::tasks::PENDING_TASK_DONE);
+        ORDER BY t.id LIMIT ?3",
+        crate::tasks::PENDING_TASK_DONE,
+        cte_index = cte_index,
+        cte_scope = cte_scope
+    );
     let mut statement = conn.prepare_cached(&sql).map_err(sql_error!())?;
     let rows = statement
         .query_map(params![after, task_id, limit as i64], |row| {
@@ -280,7 +295,8 @@ impl Store {
                 "SELECT i.scope_json,i.state,i.reason,
                         CASE WHEN i.state IN ('confirmed_absent','applied')
                              THEN json_extract(c.stop_proof_json,'$.observed_at_ms') END
-                 FROM tasks t JOIN task_runtime_intents i ON i.task_id=t.id AND i.kind='stop'
+                 FROM tasks t JOIN task_runtime_intents i INDEXED BY task_runtime_intents_task_scope
+                   ON i.task_id=t.id AND i.kind='stop'
                  LEFT JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
                  WHERE t.id=?1 AND (
                    i.attempt_id=t.current_attempt_id

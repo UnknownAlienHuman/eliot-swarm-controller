@@ -227,7 +227,7 @@ impl Store {
             "SELECT a.attempt_id,a.gen,a.route_binding_json,
                     CASE WHEN a.status IN ('starting','running','stopping')
                          AND c.turn_start_state='applied' THEN c.turn_id END,
-                    EXISTS(SELECT 1 FROM task_runtime_intents i
+                    EXISTS(SELECT 1 FROM task_runtime_intents i INDEXED BY task_runtime_intents_task_scope
                       WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
                         AND i.budget_unknown_usd<>0),
                     a.status IN ('starting','running','stopping'),
@@ -235,11 +235,13 @@ impl Store {
                          WHEN json_type(e.data,'$.active_elapsed_ms')='integer'
                              THEN json_extract(e.data,'$.active_elapsed_ms')
                          ELSE NULL END)
-                     FROM events e
+                     FROM events e INDEXED BY events_task_budget_charged
                      WHERE e.kind='task.budget_charged'
-                       AND json_extract(e.data,'$.scope.task')=a.task_id
-                       AND json_extract(e.data,'$.scope.gen')=a.gen
-                       AND json_extract(e.data,'$.scope.attempt_id')=a.attempt_id)
+                       -- Unary plus strips the outer columns' affinity so the
+                       -- affinity-less index expressions stay seekable.
+                       AND json_extract(e.data,'$.scope.task')=+a.task_id
+                       AND json_extract(e.data,'$.scope.gen')=+a.gen
+                       AND json_extract(e.data,'$.scope.attempt_id')=+a.attempt_id)
              FROM task_attempts a
              LEFT JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
              WHERE a.task_id=?1
@@ -686,8 +688,10 @@ fn task_native_child_turns(
         "WITH snapshots AS (
              SELECT data,seq,ROW_NUMBER() OVER (child_turn ORDER BY seq DESC) AS rank,
                MAX(json_type(data,'$.usage_incomplete') IS 'true') OVER child_turn AS incomplete
-             FROM events WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
-               AND source='runtime' AND family='turn' AND kind='turn.native_child_usage'
+             FROM events INDEXED BY events_task_turn_progress
+             WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+               AND family IN ('turn','message','tool','request') AND family='turn'
+               AND source='runtime' AND kind='turn.native_child_usage'
              WINDOW child_turn AS (PARTITION BY
                json_extract(data,'$.child_session_id'),json_extract(data,'$.child_turn_id'))
          )
