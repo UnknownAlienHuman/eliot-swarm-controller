@@ -211,7 +211,13 @@ impl PluginHost {
             let policy = SecretPolicy::new(secrets);
             self.state
                 .acl_notices
-                .report(&self.state.store, &self.state.bus, &policy, foreign_aces)
+                .report(
+                    &self.state.store,
+                    &self.state.bus,
+                    &policy,
+                    &self.state.data_root,
+                    foreign_aces,
+                )
                 .await;
         }
         Ok(path)

@@ -12,27 +12,37 @@ struct ArtifactInputs {
 pub(super) const SWARM_PLUGIN_INSTANCE_PURPOSE: &str = "Swarm plugin instance directory";
 pub(super) const SWARM_ARTIFACT_ROOT_PURPOSE: &str = "Swarm artifact root";
 
+/// Repair the chats root with the same managed-directory ACL rule the
+/// data-root start uses. Removals accumulate in `removed` so the caller can
+/// report them even when a later step fails: a repair without a log line or
+/// notice must not be lost to a subsequent refusal.
 pub(in crate::router) fn prepare_chat_root(
     data_root: &Path,
     path: &Path,
     derived: bool,
+    removed: &mut Vec<eliot_client::ForeignDataDirAce>,
 ) -> Result<(PathBuf, Option<String>)> {
     use eliot_client::data_dir::{path_comparison_key, resolve_existing_prefix};
 
     if !derived || crate::config::stand_store_root(data_root)?.is_none() {
-        return Ok((private_chat_root(path)?, None));
+        let (root, root_removed) = private_chat_root(path)?;
+        removed.extend(root_removed);
+        return Ok((root, None));
     }
     let owner = resolve_existing_prefix(&crate::config::owner_chats_root()?)
         .map_err(|_| Error::new(ErrorCode::Unavailable, "Owner chat root unavailable"))?;
     if path_comparison_key(path) == path_comparison_key(&owner) {
-        return Ok((private_chat_root(path)?, None));
+        let (root, root_removed) = private_chat_root(path)?;
+        removed.extend(root_removed);
+        return Ok((root, None));
     }
     let (parent, name) = path
         .parent()
         .zip(path.file_name().and_then(|name| name.to_str()))
         .ok_or_else(|| Error::new(ErrorCode::Invalid, "stand chat root parent absent"))?;
     if !parent.exists() {
-        private_chat_root(parent)?;
+        // A missing parent has nothing foreign on it; creation only.
+        removed.extend(private_chat_root(parent)?.1);
     }
     let parent = Directory::open(parent)?;
     let stand = resolve_existing_prefix(data_root)
@@ -48,11 +58,8 @@ pub(in crate::router) fn prepare_chat_root(
     let directory =
         match crate::stand_cleanup::prepare_stand_chat_directory(data_root, &parent, name, None)? {
             // A recorded root still passes the same private-directory check.
-            Some(directory) => {
-                private_chat_root(&directory.path)?;
-                directory
-            }
-            None => Directory::open(&private_chat_root(path)?)?,
+            Some(directory) => directory,
+            None => Directory::open(path)?,
         };
     if directory.stand_chat_identity()?.is_none() {
         return Err(Error::new(
@@ -60,6 +67,9 @@ pub(in crate::router) fn prepare_chat_root(
             "stand chat filesystem cannot identify directory incarnations; configure daemon.chats_root explicitly",
         ));
     }
+    // All fallible validation passed; repair now so a later failure cannot
+    // strand a silent repair.
+    removed.extend(private_chat_root(&directory.path)?.1);
     Ok((directory.path.clone(), Some(directory.identity()?)))
 }
 
@@ -87,13 +97,34 @@ fn create_chat_directory(path: &Path) -> Result<bool> {
     ))
 }
 
-fn private_chat_root(path: &Path) -> Result<PathBuf> {
+fn private_chat_root(path: &Path) -> Result<(PathBuf, Vec<eliot_client::ForeignDataDirAce>)> {
     #[cfg(windows)]
-    crate::platform::windows::ensure_private_root(path)?;
-    #[cfg(unix)]
-    crate::platform::unix::ensure_private_root(path)?;
-    std::fs::canonicalize(path)
-        .map_err(|_| Error::new(ErrorCode::Unavailable, "private chat root unavailable"))
+    {
+        // Provenance first, like the data-root start: only an existing
+        // directory that still carries the DACL shape Swarm creates
+        // (protected, with an explicit current-user full-access entry) may
+        // be repaired. Anything else refuses with the existing unsafe
+        // reason and is left unchanged.
+        if matches!(std::fs::symlink_metadata(path), Ok(metadata) if metadata.is_dir())
+            && !eliot_client::platform::windows::swarm_created_acl_shape(path)?
+        {
+            eliot_client::data_dir::validate_private_root(path)?;
+        }
+        // Same repair as the data-root start: remove a foreign entry with
+        // the managed-directory ACL, then validate.
+        let removed = crate::platform::data_dir::repair_existing_managed_dir_acl(path)?;
+        crate::platform::windows::ensure_private_root(path)?;
+        let root = std::fs::canonicalize(path)
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "private chat root unavailable"))?;
+        Ok((root, removed))
+    }
+    #[cfg(not(windows))]
+    {
+        crate::platform::unix::ensure_private_root(path)?;
+        let root = std::fs::canonicalize(path)
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "private chat root unavailable"))?;
+        Ok((root, Vec::new()))
+    }
 }
 
 /// A failure of Swarm's own preparation before any native effect (the chat
@@ -198,13 +229,26 @@ impl Router {
                 Some(expected),
             )?
             .ok_or_else(already_exists)?;
-            private_chat_root(&directory.path)?;
+            let (_, removed) = private_chat_root(&directory.path)?;
+            self.report_acl_repairs(
+                &self.secret_policy_snapshot(),
+                &self.inner.data_root,
+                removed,
+            )
+            .await;
             directory
         } else {
             if !create_chat_directory(path)? {
                 return Err(already_exists());
             }
-            Directory::open(&private_chat_root(path)?)?
+            let (root, removed) = private_chat_root(path)?;
+            self.report_acl_repairs(
+                &self.secret_policy_snapshot(),
+                &self.inner.data_root,
+                removed,
+            )
+            .await;
+            Directory::open(&root)?
         };
         drop(parent);
         let artifact = ArtifactView {

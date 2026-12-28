@@ -1138,11 +1138,24 @@ impl Router {
                             &self.inner.data_root,
                             configured.chats_root.as_deref(),
                         )?;
-                        let (root, stand_parent_identity) = cleanup::prepare_chat_root(
+                        // Same repair rule as the data-root start: the probe
+                        // and the start share one check and one repair.
+                        // Report before propagating: a repair must not be
+                        // lost to a later refusal.
+                        let mut chat_removed = Vec::new();
+                        let prepared = cleanup::prepare_chat_root(
                             &self.inner.data_root,
                             &root,
                             configured.chats_root.is_none(),
-                        )?;
+                            &mut chat_removed,
+                        );
+                        self.report_acl_repairs(
+                            &self.secret_policy_snapshot(),
+                            &self.inner.data_root,
+                            chat_removed,
+                        )
+                        .await;
+                        let (root, stand_parent_identity) = prepared?;
                         let data = std::fs::canonicalize(&self.inner.data_root).map_err(|_| {
                             Error::new(ErrorCode::Unavailable, "data root unavailable")
                         })?;

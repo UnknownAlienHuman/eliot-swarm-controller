@@ -51,6 +51,17 @@ pub fn validate_current_user_acl(path: &Path, directory: bool) -> Result<()> {
     }
 }
 
+/// Whether the directory still carries the DACL shape Swarm creates for a
+/// directory it owns: protected, with an explicit current-user full-access
+/// entry. Extra (foreign or capability) entries do not change the answer;
+/// they are what a repair removes. Anything else is not proven to be
+/// Swarm-created and must be refused, not rewritten.
+pub fn swarm_created_acl_shape(path: &Path) -> Result<bool> {
+    check_no_reparse_components(path)?;
+    let handle = open_security_handle(path, READ_CONTROL, true)?;
+    Ok(inspect_current_user_acl(path, &handle, true, true)?.is_swarm_created())
+}
+
 pub fn validate_store_file_acl(path: &Path) -> Result<()> {
     inspected_acl(path, false, true)?.validate_store(path)
 }
@@ -103,6 +114,13 @@ pub struct PrivateAcl {
 }
 
 impl PrivateAcl {
+    /// The DACL shape Swarm writes when it creates a directory it owns:
+    /// protected, with an explicit current-user full-access entry. Used as
+    /// provenance before repairing a directory that carries no marker file.
+    fn is_swarm_created(&self) -> bool {
+        self.protected && self.has_owner_entry
+    }
+
     fn validate_store(&self, path: &Path) -> Result<()> {
         if let Some(error) = self.problem(path, false)
             && !self.is_unprotected_inherited_owner_only()

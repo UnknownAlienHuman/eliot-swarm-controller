@@ -13,7 +13,7 @@ use super::support::{
     submit_request, wait_for_command,
 };
 use super::waits::WaitClient;
-use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
+use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms, repairable_data_dir_acl};
 use eliot_core::api::discovery::{IdentityRequest, IdentityResponse, MethodHelpRequest};
 use eliot_core::api::{
     AgentGetRequest, AgentGetResponse, CommandGetRequest, DaemonRestartStatusRequest,
@@ -241,7 +241,35 @@ pub(super) async fn run_interrupting(
     .await
 }
 
-fn check_update_root(path: &Path) -> Result<(), Failure> {
+/// Wait up to two seconds for the live daemon's own ACL repair, the same
+/// bound the RPC startup wait uses. While a daemon serves, it remains the
+/// only repairer and the only notice writer; the CLI never repairs under it.
+async fn wait_for_daemon_acl_repair(path: &Path) -> Result<(), Failure> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match eliot_daemon::DataDir::open_existing(path) {
+            Ok(_) => return Ok(()),
+            Err(error) if repairable_data_dir_acl(&error) && Instant::now() < deadline => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "Update waits up to two seconds for the live daemon to repair a checked root, like the RPC startup wait."
+                )]
+                sleep(Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(Failure::for_read(error)),
+        }
+    }
+}
+
+/// Rollback usually runs while no daemon serves, so nothing else can repair
+/// the root it must read: repair locally and diagnose on the console. A
+/// still-running published candidate repairs itself first through the wait
+/// above and files its own notice. No inbox notice here — only the daemon
+/// may write the Store.
+async fn repair_offline_acl_root(path: &Path) -> Result<(), Failure> {
+    if wait_for_daemon_acl_repair(path).await.is_ok() {
+        return Ok(());
+    }
     let removed =
         eliot_daemon::operator::repair_startup_data_root(path).map_err(Failure::for_read)?;
     if !removed.is_empty() {
@@ -261,11 +289,12 @@ async fn run_update(
     json_output: bool,
 ) -> Result<u8, Failure> {
     // The first RPC cannot read daemon.json or owner.token through a bad ACL.
-    // Check local authority before repair, then authenticate as usual.
+    // The live daemon repairs its own root and files the notice itself;
+    // the CLI only waits for that repair here.
     if !eliot_client::client_is_owner(&data_dir).map_err(Failure::for_read)? {
         return Err(Failure::new(3, "daemon update requires the local Owner"));
     }
-    check_update_root(&data_dir)?;
+    wait_for_daemon_acl_repair(&data_dir).await?;
     let (old, _) = require_running(&data_dir).await?;
     let identity: IdentityResponse =
         crate::cli::support::call_typed(&data_dir, "api.identity", &IdentityRequest::default())
@@ -1220,9 +1249,10 @@ async fn drain_prepared(
                         started.elapsed().as_secs_f64()
                     );
                 }
-                // The drain (also used for rollback) may have outlived the
-                // initial ACL check. Refuse before committing the restart.
-                check_update_root(path)?;
+                // The drain may have outlived the initial wait. Refuse
+                // before committing the restart; the live daemon owns
+                // any repair and its notice.
+                wait_for_daemon_acl_repair(path).await?;
                 match call_shutdown(path, commit).await {
                     Ok(()) => return Ok(()),
                     Err(error) if error.code.as_deref() == Some("restart_busy") => error.message,
@@ -1857,7 +1887,7 @@ async fn rollback(
         "continuation": "read the current daemon state and retain the Store backup before resolving this rollback",
     });
     let restored = async {
-        check_update_root(path)?;
+        repair_offline_acl_root(path).await?;
         persist_health_decision(path, backup.restart_id, &mut pending);
         if binary_sha256(previous.binary).map_err(Failure::for_read)? != previous.sha256 {
             return Err(Failure::new(
@@ -1881,7 +1911,7 @@ async fn rollback(
             let check = RollbackReaderCheck::scan(path, &live_store, previous.readers)
                 .map_err(rollback_journal_failure)?;
             retire_failed_candidate(path, current, &check).await?;
-            check_update_root(path)?;
+            repair_offline_acl_root(path).await?;
             Some(check)
         } else {
             None

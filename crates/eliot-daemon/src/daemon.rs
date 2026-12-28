@@ -449,7 +449,7 @@ async fn run_owned(
     let watchdog = watch_writer(data_dir.path(), &runtime)?;
     runtime
         .router
-        .report_acl_repairs(&runtime.policy, removed)
+        .report_acl_repairs(&runtime.policy, data_dir.path(), removed)
         .await;
     let supervision = spawn_workers(data_dir, daemon_lock, runtime, attempt).await?;
     let (outcome, supervision) = supervise(supervision, data_dir.path()).await;
@@ -1413,8 +1413,8 @@ impl AclCheck {
         }
     }
 
-    /// Defer retries for this path and report when the backoff advances.
-    fn defer(&mut self) -> bool {
+    /// Defer retries for this path with exponential backoff.
+    fn defer(&mut self) {
         let now = Instant::now();
         let previous = if now.duration_since(self.last_problem) >= Duration::from_secs(60) {
             Duration::from_secs(1)
@@ -1424,7 +1424,6 @@ impl AclCheck {
         self.delay = (previous * 2).min(Duration::from_secs(30));
         self.due = now + self.delay;
         self.last_problem = now;
-        self.delay != previous
     }
 }
 
@@ -1480,19 +1479,16 @@ async fn supervise(
                     };
                     match repaired {
                         Ok(removed) => {
-                            // A recurring root grant blocks every client. Deduplicate
-                            // its notice, not the next check of the root.
-                            if router.report_acl_repairs(&policy, removed).await
+                            // Notices are deduplicated per grant in
+                            // `AclNotices::report`; repeats still log there.
+                            // Defer only a managed directory check, never the
+                            // root check that blocks every client.
+                            if router
+                                .report_acl_repairs(&policy, data_root, removed)
+                                .await
                                 && !root
-                                && check.defer()
                             {
-                                let operation = format!("Recurring grant. Next ACL check in {} s", check.delay.as_secs());
-                                logging::record(
-                                    &policy,
-                                    "daemon.data_dir_acl_backoff",
-                                    &[("path", &check.path.to_string_lossy()), ("operation", &operation)],
-                                    None,
-                                );
+                                check.defer();
                             }
                         }
                         Err(error) => {

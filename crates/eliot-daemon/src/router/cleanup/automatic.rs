@@ -711,7 +711,8 @@ impl Router {
         #[cfg(windows)]
         {
             let removed = crate::platform::data_dir::repair_live_data_root(&self.inner.data_root)?;
-            self.report_acl_repairs(&policy, removed).await;
+            self.report_acl_repairs(&policy, &self.inner.data_root, removed)
+                .await;
         }
         let mut retention = std::mem::take(
             &mut self

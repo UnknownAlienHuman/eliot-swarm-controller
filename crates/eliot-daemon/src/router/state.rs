@@ -422,11 +422,18 @@ impl Router {
     pub(crate) async fn report_acl_repairs(
         &self,
         policy: &SecretPolicy,
+        data_root: &std::path::Path,
         removed: Vec<crate::platform::ForeignDataDirAce>,
     ) -> bool {
         self.inner
             .acl_notices
-            .report(&self.inner.store, &self.inner.bus, policy, removed)
+            .report(
+                &self.inner.store,
+                &self.inner.bus,
+                policy,
+                data_root,
+                removed,
+            )
             .await
     }
 

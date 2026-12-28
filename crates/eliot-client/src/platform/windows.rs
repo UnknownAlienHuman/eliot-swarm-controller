@@ -16,7 +16,8 @@ pub use update_process::{
 
 pub use data_acl::{
     acl_repair_failed, check_acl_write_access, data_dir_acl_report, inspect_current_user_acl,
-    validate_current_user_acl, validate_store_file_acl, validate_store_file_acl_before_root_repair,
+    swarm_created_acl_shape, validate_current_user_acl, validate_store_file_acl,
+    validate_store_file_acl_before_root_repair,
 };
 
 use super::data_owner;

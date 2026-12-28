@@ -2836,7 +2836,13 @@ impl WorkspaceManager {
         let policy = SecretPolicy::new(secrets);
         self.inner
             .acl_notices
-            .report(&self.inner.store, &self.inner.bus, &policy, foreign_aces)
+            .report(
+                &self.inner.store,
+                &self.inner.bus,
+                &policy,
+                &self.inner.data_root,
+                foreign_aces,
+            )
             .await;
         Ok(())
     }
