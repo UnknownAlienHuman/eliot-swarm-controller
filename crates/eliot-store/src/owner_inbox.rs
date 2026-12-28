@@ -730,7 +730,9 @@ fn project_supervisor_waits(
             continue;
         }
         if task_stall_thread(&subject) {
-            if wait.reason != eliot_core::limits::NATIVE_PROGRESS_STALLED_REASON {
+            if wait.reason != eliot_core::limits::NATIVE_PROGRESS_STALLED_REASON
+                && wait.reason != eliot_core::limits::NATIVE_TERMINAL_UNCONFIRMED_REASON
+            {
                 continue;
             }
             let Some(task_id) = active_task_stall_owner(db, &subject)? else {
