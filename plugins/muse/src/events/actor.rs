@@ -109,6 +109,9 @@ pub(crate) struct EventStatus {
     pub active_turn_id: Option<String>,
     /// Latest MSP association. Only source intake can fill in a started turn.
     pub input: Option<InputBinding>,
+    /// The last started Task input still owns a steer continuation while
+    /// `input` may already describe the next queued SEND.
+    pub task_input_scope: Option<CommandScope>,
     /// A queued or unconfirmed write occupies the single native input slot.
     pub send_queued: bool,
     /// The retained generation's `unknown` turn id, when a resume continues
@@ -401,7 +404,7 @@ struct EventProcessor {
     uncertain_native_starts: HashSet<String>,
     uncertain_native_turns: HashSet<String>,
     active_native_command_id: Option<String>,
-    task_progress_scope: Option<Value>,
+    task_steers: HashSet<String>,
     turn_completion_usage: Option<(String, eliot_core::TurnUsage)>,
     pending_completion_usage: Option<(String, eliot_core::TurnUsage)>,
     gap_number: u64,
@@ -538,7 +541,7 @@ impl EventProcessor {
             uncertain_native_starts: HashSet::new(),
             uncertain_native_turns: HashSet::new(),
             active_native_command_id: None,
-            task_progress_scope: None,
+            task_steers: HashSet::new(),
             turn_completion_usage: None,
             pending_completion_usage: None,
             gap_number: 0,
@@ -674,8 +677,20 @@ impl EventProcessor {
                 let _ = reply.send(result);
                 true
             }
-            Control::CheckTurn { turn_id, reply } => {
-                let _ = reply.send(self.status.active_turn_id.as_deref() == Some(turn_id.as_str()));
+            Control::CheckTurn {
+                turn_id,
+                steer,
+                reply,
+            } => {
+                let live = self.status.active_turn_id.as_ref() == Some(&turn_id);
+                // Fence before the RPC: a native follow-up can beat its ACK.
+                if live
+                    && self.status.task_input_scope.is_some()
+                    && let Some(id) = steer
+                {
+                    self.task_steers.insert(id);
+                }
+                let _ = reply.send(live);
                 true
             }
             Control::AdoptPulled {

@@ -113,10 +113,6 @@ impl TaskSource {
         }))
     }
 
-    pub(super) fn scope(&self) -> &CommandScope {
-        &self.0.scope
-    }
-
     pub(super) async fn input_operation(
         &self,
         scope: &CommandScope,
@@ -136,14 +132,20 @@ impl TaskSource {
         Ok(())
     }
 
-    pub(super) async fn retain(&self, kind: &str, native_id: String, data: Value) -> Result<()> {
-        self.retain_events(vec![NativeEvent {
+    pub(super) async fn retain(
+        &self,
+        scope: Option<&CommandScope>,
+        kind: &str,
+        native_id: String,
+        data: Value,
+    ) -> Result<()> {
+        let event = NativeEvent {
             kind: kind.to_owned(),
             native_id,
             data,
             ts: None,
-        }])
-        .await
+        };
+        self.retain_events_scoped(vec![event], scope).await
     }
 
     pub(super) async fn retain_turn_correction(
@@ -184,10 +186,6 @@ impl TaskSource {
             .await
     }
 
-    async fn retain_events(&self, events: Vec<NativeEvent>) -> Result<()> {
-        self.retain_events_scoped(events, None).await
-    }
-
     async fn retain_events_scoped(
         &self,
         mut events: Vec<NativeEvent>,
@@ -224,7 +222,7 @@ impl TaskSource {
             policy.redact_values(&mut event.data);
         }
         let native_id = events[0].native_id.clone();
-        let scope = exact_scope.unwrap_or_else(|| self.scope());
+        let scope = exact_scope.unwrap_or(&self.0.scope);
         if scope.task != self.0.scope.task
             || scope.r#gen != self.0.scope.r#gen
             || scope.attempt_id != self.0.scope.attempt_id

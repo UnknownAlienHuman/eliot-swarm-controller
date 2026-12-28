@@ -394,7 +394,7 @@ impl MusePlugin {
         // that arrives after the terminal batch sees `stale_turn` instead of
         // sending a second native cancel.
         if !params.owner_control {
-            match session.events.check_turn(turn_id).await {
+            match session.events.check_turn(turn_id, None).await {
                 Ok(true) => {}
                 Ok(false) => {
                     return Ok(rejected_control(

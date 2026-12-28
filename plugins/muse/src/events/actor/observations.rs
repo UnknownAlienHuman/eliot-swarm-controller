@@ -21,7 +21,7 @@ impl EventProcessor {
             item_id,
             "message.completed",
         )?;
-        if let Some(source) = &self.task {
+        if self.task.is_some() {
             // Preserve the same final text and exact item identity used by the
             // ordinary stream, with the Task journal as its source of record.
             if self.messages.acknowledged.contains(&native_id) || text.trim().is_empty() {
@@ -32,8 +32,7 @@ impl EventProcessor {
                     .record_coverage_gap("Muse Task message exceeds the event bound", &["message"])
                     .await;
             }
-            source
-                .retain("message.completed", native_id.clone(), data)
+            self.commit_event("message.completed", native_id.clone(), data)
                 .await?;
             self.messages.acknowledged.insert(native_id);
             self.messages.final_text = Some(text);
@@ -81,7 +80,10 @@ impl EventProcessor {
                 Some(self.host.clone()),
                 signal.turn_id,
                 &self.credential,
-                self.task_progress_scope.clone(),
+                self.status
+                    .task_input_scope
+                    .as_ref()
+                    .map(|scope| json!(scope)),
             );
         }
         let native_id = event_id(

@@ -31,7 +31,9 @@ impl EventProcessor {
                     "Muse Task source coverage is unresolved",
                 ));
             }
-            return source.retain(kind, native_id, data).await;
+            return source
+                .retain(self.status.task_input_scope.as_ref(), kind, native_id, data)
+                .await;
         }
         self.stream_source()
             .commit_event(kind, native_id, data)
@@ -81,6 +83,7 @@ impl EventProcessor {
                 let id = event_id(session, turn, turn, "turn.unknown")?;
                 source
                     .retain(
+                        self.status.task_input_scope.as_ref(),
                         "turn.unknown",
                         id,
                         json!({"turn_id": turn, "reason": reason}),

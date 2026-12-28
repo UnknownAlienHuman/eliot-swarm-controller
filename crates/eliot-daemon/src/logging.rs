@@ -411,6 +411,7 @@ fn encode_record(
                 | "command_id"
                 | "task_id"
                 | "context_id"
+                | "delivery"
                 | "turn_id"
                 | "native_scope"
                 | "native_ref"

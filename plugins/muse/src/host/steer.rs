@@ -288,7 +288,12 @@ impl MusePlugin {
         // The turn itself is gated authoritatively: the event task owns the
         // active turn and answers behind the terminal commit, so a steer
         // that arrives after the terminal batch never writes to a dead turn.
-        let live = match session.events.check_turn(turn_id).await {
+        let native_command_id = new_command_id();
+        let live = match session
+            .events
+            .check_turn(turn_id, Some(&native_command_id))
+            .await
+        {
             Ok(live) => live,
             Err(error) => {
                 return Ok(undispatched_steer_unknown(&error.message, "turn_gate"));
@@ -312,7 +317,6 @@ impl MusePlugin {
         // `expectedTurnId` always carries the exact active turn: input meant
         // for turn A can never leak into turn B, and the ack must confirm the
         // same turn absorbed it.
-        let native_command_id = new_command_id();
         let steer_params = NativeTurnSteerParams {
             command_id: native_command_id.clone(),
             expected_turn_id: turn_id.to_owned(),

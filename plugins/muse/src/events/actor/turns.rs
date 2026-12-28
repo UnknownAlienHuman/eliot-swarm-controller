@@ -258,7 +258,11 @@ impl EventProcessor {
             data["effort"] = json!(effort);
         }
         self.reset_turn_model();
-        self.task_progress_scope = self.task.as_ref().map(|source| json!(source.scope()));
+        if let Some(source) = &self.task {
+            source.start_turn_clock()?;
+            self.task_steers.clear();
+        }
+        self.status.task_input_scope = input_scope;
         if !context.is_empty() {
             data["context_outcomes"] = json!(next_input_outcomes(&context, &command_id));
         }
@@ -269,13 +273,12 @@ impl EventProcessor {
                     "Muse correction has no Task event source",
                 )
             })?;
-            let scope = input_scope.as_ref().ok_or_else(|| {
+            let scope = self.status.task_input_scope.as_ref().ok_or_else(|| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
                     "Muse correction input has no exact Attempt scope",
                 )
             })?;
-            self.task_progress_scope = Some(json!(scope));
             source
                 .retain_turn_correction(scope, native_id, data, &input)
                 .await?;
@@ -317,20 +320,38 @@ impl EventProcessor {
         self.turn_completion_usage = None;
         self.reset_turn_model();
         let native_id = event_id(&session_id, &turn_id, &turn_id, "turn.started")?;
-        if self.task.is_some() {
-            // A native wake has no authorized Task input binding.
-            self.cancel_native_wake(&session_id, &turn_id).await;
-            return self
-                .record_gap("Muse started a native turn without Task input authority")
-                .await;
-        }
-        let cancellation = self
-            .stream_source()
-            .commit_native_wake(native_id, &turn_id, trigger)
+        let cancel = if let Some(source) = &self.task {
+            // Muse may drain a steer only after the target turn ends. Its
+            // turn/started names the steer command, not another Task SEND.
+            // Keep the input receipt and its revision intact for readback.
+            if self.writes_blocked
+                || !self
+                    .active_native_command_id
+                    .as_ref()
+                    .is_some_and(|id| self.task_steers.remove(id))
+            {
+                self.cancel_native_wake(&session_id, &turn_id).await;
+                return self
+                    .record_gap("Muse started a native turn without Task input authority")
+                    .await;
+            }
+            source.start_turn_clock()?;
+            self.commit_event(
+                "turn.started",
+                native_id,
+                json!({"turn_id": turn_id, "native_trigger": trigger}),
+            )
             .await?;
+            false
+        } else {
+            self.stream_source()
+                .commit_native_wake(native_id, &turn_id, trigger)
+                .await?
+                .is_some()
+        };
         self.observed_turn_starts.insert(turn_id.clone());
         self.messages = TurnMessages::default();
-        if cancellation.is_some() {
+        if cancel {
             self.cancel_native_wake(&session_id, &turn_id).await;
             return Ok(());
         }

@@ -66,6 +66,7 @@ pub(super) enum Control {
     },
     CheckTurn {
         turn_id: String,
+        steer: Option<String>,
         reply: oneshot::Sender<bool>,
     },
     AdoptPulled {
@@ -144,18 +145,6 @@ impl EventHandle {
             .await
     }
 
-    pub(crate) fn start_task_turn_clock(&self) -> Result<()> {
-        self.task
-            .as_ref()
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ScopeMismatch,
-                    "Muse events do not belong to a Task Attempt",
-                )
-            })?
-            .start_turn_clock()
-    }
-
     pub(crate) async fn task_input_operation(
         &self,
         scope: &CommandScope,
@@ -184,9 +173,9 @@ impl EventHandle {
         .unwrap_or(false)
     }
 
-    pub(crate) async fn retain_task_event(
+    pub(crate) async fn retain_task_notice(
         &self,
-        kind: &str,
+        scope: Option<&CommandScope>,
         native_id: String,
         data: Value,
     ) -> Result<()> {
@@ -196,7 +185,7 @@ impl EventHandle {
                 "Muse events do not belong to a Task Attempt",
             )
         })?;
-        source.retain(kind, native_id, data).await
+        source.retain(scope, "turn.notice", native_id, data).await
     }
 
     pub async fn wait_for_containment(&self) {
@@ -329,10 +318,11 @@ impl EventHandle {
     /// on the event task, serialized behind the terminal commit, so a
     /// control that arrives after the terminal batch always sees the
     /// finished turn even though the watch snapshot still lags it.
-    pub async fn check_turn(&self, turn_id: &str) -> Result<bool> {
+    pub async fn check_turn(&self, turn_id: &str, steer: Option<&str>) -> Result<bool> {
         self.actor
             .call(|reply| Control::CheckTurn {
                 turn_id: turn_id.to_owned(),
+                steer: steer.map(str::to_owned),
                 reply,
             })
             .await

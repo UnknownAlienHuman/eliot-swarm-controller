@@ -19,8 +19,8 @@ use eliot_core::{
     AgentState, Error, Event, Result,
     api::{
         MailAckRequest, MailAckResponse, MailDelivery, MailInboxRequest, MailInboxResponse,
-        MailReadRequest, MailSendRequest, MailSendResponse, VarGetRequest, VarGetResponse,
-        VarListRequest, VarListResponse, VarSetRequest, VarSetResponse,
+        MailReadRequest, MailSendRequest, MailSendResponse, TaskTurnControlState, VarGetRequest,
+        VarGetResponse, VarListRequest, VarListResponse, VarSetRequest, VarSetResponse,
     },
 };
 use eliot_store::{MailSendOutcome, MailSendResult, OwnerProcess};
@@ -148,7 +148,9 @@ impl Router {
     }
 
     /// After the Store guard is released: signal progress, check the
-    /// response binding and wake the recipients of a fresh mail.
+    /// response binding and wake the recipients of a fresh mail. The sender
+    /// does not wait for native delivery: a Task steer may outlive the RPC
+    /// deadline, and the journaled late notice settles its mail.
     pub(super) async fn mail_send_finish(
         &self,
         request: &MailSendRequest,
@@ -160,7 +162,9 @@ impl Router {
         }
         request.validate_response(&change.value)?;
         if fresh && request.wake {
-            self.wake_recipients(&change.value).await;
+            let router = self.clone();
+            let response = change.value.clone();
+            tokio::spawn(async move { router.wake_recipients(&response).await });
         }
         Ok(change.value)
     }
@@ -441,12 +445,7 @@ impl Router {
     pub(super) async fn wake_recipients(&self, response: &MailSendResponse) {
         for delivery in &response.deliveries {
             if let Some(task) = delivery.recipient.strip_prefix("task:") {
-                if let Err(error) = self.offer_task_mail(task, &delivery.delivery_id).await
-                    && !matches!(
-                        error.code,
-                        ErrorCode::StaleTurn | ErrorCode::StaleGeneration
-                    )
-                {
+                if let Err(error) = self.offer_task_mail(task, &delivery.delivery_id).await {
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
                         "task.mail_unconfirmed",
@@ -467,7 +466,10 @@ impl Router {
             .store
             .read(|reader| reader.live_task_mail_scope(task))?;
         if !host.controls_task_attempt(&scope) {
-            return Ok(());
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "Task Runtime is not attached",
+            ));
         }
         let Some((admission, action)) = self
             .inner
@@ -475,7 +477,10 @@ impl Router {
             .admit_live_task_mail(&scope, delivery)
             .await?
         else {
-            return Ok(());
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Mail is not claimable for this Task Attempt",
+            ));
         };
         {
             let mut store = self.inner.store.admission().await;
@@ -496,7 +501,21 @@ impl Router {
                 .release_unsent_task_mail(&admission)
                 .await?;
         }
-        result
+        match result? {
+            TaskTurnControlState::Applied => Ok(()),
+            TaskTurnControlState::Refused => Err(Error::new(
+                ErrorCode::NativeRejected,
+                "Task turn refused live mail",
+            )),
+            TaskTurnControlState::Unsupported => Err(Error::new(
+                ErrorCode::Unsupported,
+                "Live steer is unavailable for this Task turn",
+            )),
+            _ => Err(Error::new(
+                ErrorCode::Unknown,
+                "Live Task mail delivery is unconfirmed",
+            )),
+        }
     }
 
     /// Offer one bounded notice to a routed recipient through the shared

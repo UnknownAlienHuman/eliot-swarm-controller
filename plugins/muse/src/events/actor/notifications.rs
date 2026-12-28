@@ -70,7 +70,10 @@ impl EventProcessor {
                 Some(self.host.clone()),
                 turn_id,
                 &self.credential,
-                self.task_progress_scope.clone(),
+                self.status
+                    .task_input_scope
+                    .as_ref()
+                    .map(|scope| json!(scope)),
             );
         }
         self.apply_notification(method, params).await?;
