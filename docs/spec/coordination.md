@@ -721,7 +721,10 @@ claimed when real input dispatches. Pending notes do not count as work in the
 sidebar or Owner attention. Background fact-note admission skips archived Agents.
 [Archive and Delete](api.md#agent-and-daemon-read-views) withdraw undispatched
 Swarm notes atomically.
-Resume can queue a fresh task card for its new generation.
+Resume queues no task card when it continues the same native session: the
+session keeps its history, so the Owner's resume text is delivered alone. Only
+a resume that dispatch proved a fresh native start repeats the brief.
+Compaction, switch and handoff keep their card.
 
 ## Mailbox
 

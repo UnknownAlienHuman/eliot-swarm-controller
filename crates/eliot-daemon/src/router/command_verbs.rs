@@ -432,7 +432,14 @@ impl Router {
                     let _ = self
                         .settle(id, CommandState::Applied, Some(json!({"state": "ready"})))
                         .await;
+                    // Only a dispatch-proven fresh native start repeats the brief.
                     if dispatched.verb == "resume"
+                        && dispatched
+                            .outcome
+                            .as_ref()
+                            .and_then(|outcome| outcome.get("restart_fresh_native"))
+                            .and_then(Value::as_bool)
+                            == Some(true)
                         && let Some(generation) = dispatched.generation
                     {
                         self.queue_resume_task_card(&artifact_agent, generation)

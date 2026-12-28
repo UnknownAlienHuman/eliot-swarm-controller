@@ -343,24 +343,15 @@ impl Router {
                 );
             }
         }
-        if matches!(
-            event.kind.as_str(),
-            "session.context.compacted" | "session.ready"
-        ) && event.source == "stream"
+        // Same-native resumes stay silent; only compaction repeats the brief
+        // here, and only a fresh native start uses the resume hook.
+        if event.kind == "session.context.compacted"
+            && event.source == "stream"
             && let (Some(agent), Some(generation)) = (event.agent.as_deref(), event.generation)
         {
-            let queue_task_card = {
-                let store = self.inner.store.readers().snapshot()?;
-                event.kind == "session.context.compacted"
-                    || store
-                        .generation_start_command(agent, generation)?
-                        .is_some_and(|command| command.verb == "resume")
-            };
-            if queue_task_card {
-                let selected_task = self.selected_task_text_for_card(agent, generation).await?;
-                let mut store = self.inner.store.admission().await;
-                self.queue_task_card_locked(&mut store, event, None, selected_task.as_deref())?;
-            }
+            let selected_task = self.selected_task_text_for_card(agent, generation).await?;
+            let mut store = self.inner.store.admission().await;
+            self.queue_task_card_locked(&mut store, event, None, selected_task.as_deref())?;
         }
         let paths = self.outside_worktree_edits(event).await?;
         if paths.is_empty() {
@@ -780,6 +771,7 @@ impl Router {
         }
     }
 
+    /// Repeat the brief only for a dispatch-proven fresh native start.
     pub(super) async fn queue_resume_task_card(&self, agent: &str, generation: i64) {
         let selected_task = match self.selected_task_text_for_card(agent, generation).await {
             Ok(selected) => selected,

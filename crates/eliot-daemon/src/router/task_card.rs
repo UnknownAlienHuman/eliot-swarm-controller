@@ -46,7 +46,7 @@ pub(super) fn read_task_card(
     } else {
         None
     };
-    let (goal, default_objective) = goal_projection(store, &current)?;
+    let (goal, _) = goal_projection(store, &current)?;
     let goal = goal.map(|goal| goal.definition);
     let branch = current
         .workspace
@@ -60,14 +60,13 @@ pub(super) fn read_task_card(
         text.as_deref(),
         branch.as_deref(),
         goal.as_ref(),
-        default_objective.as_deref(),
         policy,
     ))
 }
 
-/// The default Goal projection shared by `agent.get` and task cards. The
-/// first retained launch's linked input is the objective for every admitted
-/// launch, except the internal A10 audit turn. A real Goal always wins.
+/// The Goal projection shared by `agent.get` and task cards. A real
+/// Owner-set Goal always wins. The first-message fallback feeds only the
+/// `agent.get` default objective; cards never render it.
 pub(super) fn goal_projection(
     store: &impl crate::rpc_latency::StoreChecks,
     agent: &eliot_core::Agent,
@@ -109,12 +108,11 @@ fn render_task_card(
     launch_brief: Option<&str>,
     branch: Option<&str>,
     goal: Option<&GoalDefinition>,
-    default_objective: Option<&str>,
     policy: &SecretPolicy,
 ) -> Option<String> {
     let launch_brief = launch_brief.map(without_source_block);
     let launch_brief = launch_brief.filter(|text| !text.trim().is_empty());
-    if launch_brief.is_none() && goal.is_none() && default_objective.is_none() {
+    if launch_brief.is_none() && goal.is_none() {
         return None;
     }
 
@@ -123,7 +121,6 @@ fn render_task_card(
         .unwrap_or_else(|| "not retained".to_owned());
     let goal_text = goal
         .map(|goal| bounded_field(&goal.text, GOAL_BYTES, policy))
-        .or_else(|| default_objective.map(|text| bounded_field(text, GOAL_BYTES, policy)))
         .or_else(|| {
             brief_field(launch_brief, &["goal", "result"])
                 .map(|text| bounded_field(text, GOAL_BYTES, policy))

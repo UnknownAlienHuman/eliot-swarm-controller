@@ -802,11 +802,15 @@ Swarm deduplicates worktree notes by captured Agent, generation, turn and path.
 Up to four edit notes can be admitted for a turn.
 The note worker logs individual fact errors and advances its persisted cursor
 after processing each event. A task card summarizes the retained task brief,
-branch and Task objective in at most 700 bytes. When no Task objective is set,
-it uses the first linked input as the objective. Swarm adds it after native
-compaction (manual or automatic, on every harness that reports one), resume, switch or
-handoff, at most once per turn. On an idle generation it waits for the next real input,
-which can be the first linked input. See [context notes](coordination.md#context-notes)
+branch and Task objective in at most 700 bytes. The card carries the Owner-set
+Goal; the first message of an ordinary chat is history, not a Goal, and the
+native session already holds it. A resumed native session keeps its history,
+so Swarm queues no card when the resume continues the same native session and
+the Owner's resume text is delivered alone; only a resume that dispatch proved
+a fresh native start repeats the brief. Swarm adds the card after native
+compaction (manual or automatic, on every harness that reports one), switch or
+handoff, at most once per turn. On an idle generation it waits for the next real
+input, which can be the first linked input. See [context notes](coordination.md#context-notes)
 for the lifecycle and attention behavior of the deferred note.
 
 For [#881 item 2](https://github.com/UnknownAlienHuman/eliot-swarm-controller/issues/881),
@@ -1521,9 +1525,9 @@ There are no Agent Goal mutation or execution methods.
 
 ### Default Goal objective
 
-When an ordinary Agent has no explicit objective, its task card uses the first
-linked input as the displayed objective. This fallback does not create a Task,
-check, or automatic round.
+The first-message fallback no longer feeds task cards: a card carries only the
+Owner-set Goal or its brief's goal line. The fallback remains as the `agent.get`
+default objective readback. It never created a Task, check, or automatic round.
 
 ## Durable tables
 

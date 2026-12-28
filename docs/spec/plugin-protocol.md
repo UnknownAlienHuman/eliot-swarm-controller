@@ -957,8 +957,8 @@ and optional `turnId`. Muse maps only `outcome=compacted`; a noop, failure or
 cancellation does not queue a task card. Context-usage deltas are not
 compaction proof.
 Every confirmed compaction fact, manual or automatic, active or idle, queues one
-[task card](automation.md#inject-context-at-the-safe-point) carrying the Goal, or
-the first input when no Goal is set: in the active turn when the fact binds one,
+[task card](automation.md#inject-context-at-the-safe-point) carrying the Owner-set
+Goal when one is set: in the active turn when the fact binds one,
 else for the next input. Codex `contextCompaction` item completion, Claude
 `compact_boundary`, OpenCode `session.compaction.ended`, and Muse terminal
 compaction items produce this fact.
