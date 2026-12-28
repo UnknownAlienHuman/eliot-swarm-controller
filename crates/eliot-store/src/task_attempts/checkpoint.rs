@@ -55,6 +55,8 @@ pub enum TaskCheckpointDisposition {
     ScanChanged,
     SendAdmissionChanged,
     LeaseRejected,
+    RemoteRejected,
+    PushNotObserved,
     UnrecognizedRemoteTip,
     AlreadyPresent,
     PinOwnershipUnproven,
@@ -67,6 +69,7 @@ pub struct TaskCheckpointStep {
     pub transport: FrozenGitFetch,
     pub tip: String,
     pub phase: TaskCheckpointPhase,
+    pub lease_rejected: bool,
     pub sender_boot: Option<String>,
     pub sender_armed: bool,
     pub sender_started: bool,
@@ -169,11 +172,13 @@ pub(crate) fn checkpoint_step_on(
         bool,
         Option<String>,
         Option<String>,
+        bool,
     );
     let row: Option<Row> = db!(conn
         .query_row(
             "SELECT input,transport,new_oid,admissions,task_id,rev,gen,common_dir,state,
-                sender_boot,sender_armed,sender_started,sender_process,observed_oid
+                sender_boot,sender_armed,sender_started,sender_process,observed_oid,
+                state='planned' AND outcome IS 'checkpoint_lease_rejected'
          FROM integration_steps WHERE id=?1 AND kind='checkpoint_branch'",
             [id],
             |row| Ok((
@@ -191,6 +196,7 @@ pub(crate) fn checkpoint_step_on(
                 row.get(11)?,
                 row.get(12)?,
                 row.get(13)?,
+                row.get(14)?,
             )),
         )
         .optional());
@@ -209,6 +215,7 @@ pub(crate) fn checkpoint_step_on(
         sender_started,
         sender_process,
         observed_oid,
+        lease_rejected,
     )) = row
     else {
         return Ok(None);
@@ -263,6 +270,7 @@ pub(crate) fn checkpoint_step_on(
         transport,
         tip,
         phase,
+        lease_rejected,
         sender_boot,
         sender_armed,
         sender_started,

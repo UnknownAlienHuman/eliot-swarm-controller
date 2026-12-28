@@ -29,10 +29,16 @@ pub(crate) fn read_task_definition_section(
     }
     let section = request.section.as_str();
     let text = match section {
-        "task.md" | "detail" => redact_record(
-            &render_task_definition(&task.task_id, task.rev, definition, history, policy)?,
-            policy,
-        ),
+        "task.md" | "detail" => {
+            let mut brief =
+                render_task_definition(&task.task_id, task.rev, definition, history, policy)?;
+            if section == "detail"
+                && let Some(Value::String(reason)) = section_value
+            {
+                brief.insert_str(0, &format!("Origin checkpoint: {reason}\n\n"));
+            }
+            redact_record(&brief, policy)
+        }
         "request" => redact_record(&definition.source_request, policy),
         "goal" => redact_record(&definition.goal, policy),
         _ if task_definition_source_index(section).is_some() => {

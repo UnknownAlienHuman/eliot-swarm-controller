@@ -12,6 +12,16 @@ pub(super) enum CheckpointProgress {
     Terminal,
 }
 
+impl CheckpointProgress {
+    fn committed(changed: bool) -> Self {
+        if changed {
+            Self::Advanced
+        } else {
+            Self::Waiting
+        }
+    }
+}
+
 impl Router {
     /// Run one durable checkpoint phase. The owning repository worker must
     /// keep this step in its slot through readback and local pin release.
@@ -100,7 +110,7 @@ impl Router {
                 self.prepare_checkpoint_publication(&step, shutdown).await
             }
             TaskCheckpointPhase::Send { .. } if step.sender_armed => {
-                // Never attempt another native push once this scoped sender has armed.
+                // Without a committed no-effect reply, recovery is read-only.
                 self.read_checkpoint_origin(&step, shutdown).await
             }
             TaskCheckpointPhase::Send {
@@ -194,23 +204,22 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<CheckpointProgress> {
         self.checkpoint_current_workspace(step).await?;
-        let git =
-            PublicationGit::open_checkpoint(&self.inner.data_root, step, shutdown.clone()).await?;
-        let mut paths = self.checkpoint_write_scope(step, &git).await?;
-        let old = git.branch_tip(&step.input.workspace.head_ref).await?;
-        if old.as_deref() == Some(&step.tip) {
-            return self
-                .retain_checkpoint(step, None, TaskCheckpointDisposition::AlreadyPresent)
-                .await;
-        }
-        self.checkpoint_fast_forward(step, &git, old.as_deref())
-            .await?;
         let id = &step.input.scope.op_id;
         match self
-            .scan_pinned_task_checkpoint(id.clone(), shutdown)
+            .scan_pinned_task_checkpoint(id.clone(), shutdown.clone())
             .await?
         {
             Some((key, SecretScanOutcome::Passed)) => {
+                // The executor can push while the scan runs. Observe origin
+                // only when we are ready to freeze the lease.
+                let git =
+                    PublicationGit::open_checkpoint(&self.inner.data_root, step, shutdown).await?;
+                let old = git.branch_tip(&step.input.workspace.head_ref).await?;
+                self.checkpoint_fast_forward(step, &git, old.as_deref())
+                    .await?;
+                let base = &step.input.workspace.comparison_base;
+                let main = git.checkpoint_main(base, old.is_none()).await?;
+                let mut paths = git.checkpoint_history_paths(base, &step.tip, &main).await?;
                 let policy = self.secret_policy_snapshot();
                 paths.retain(|path| !policy.contains_native_secret(path));
                 {
@@ -258,7 +267,25 @@ impl Router {
         self.checkpoint_current_workspace(step).await?;
         let mut git =
             PublicationGit::open_checkpoint(&self.inner.data_root, step, shutdown.clone()).await?;
-        self.checkpoint_write_scope(step, &git).await?;
+        if step.lease_rejected {
+            let observed = git.branch_tip(&step.input.workspace.head_ref).await?;
+            let Some(prefix) = observed.as_deref().filter(|oid| Some(*oid) != expected_old) else {
+                return self
+                    .retain_checkpoint(step, None, TaskCheckpointDisposition::LeaseRejected)
+                    .await;
+            };
+            self.checkpoint_fast_forward(step, &git, Some(prefix))
+                .await?;
+            if prefix == step.tip {
+                return self.checkpoint_tip_saved(step, true).await;
+            }
+            return self
+                .inner
+                .store
+                .refresh_task_checkpoint_lease(step, prefix)
+                .await
+                .map(CheckpointProgress::committed);
+        }
         self.checkpoint_fast_forward(step, &git, expected_old)
             .await?;
         require_exact_pin(step).await?;
@@ -307,12 +334,10 @@ impl Router {
                 )
                 .await;
         }
-        let unsent = match sent {
-            Ok(PushReply::LeaseLost) => Some(TaskCheckpointDisposition::LeaseRejected),
-            Ok(PushReply::AlreadyPresent) => Some(TaskCheckpointDisposition::AlreadyPresent),
-            _ => None,
-        };
-        if let Some(reason) = unsent {
+        if let Ok(
+            reply @ (PushReply::LeaseLost | PushReply::RemoteRejected | PushReply::AlreadyPresent),
+        ) = sent
+        {
             let (Some(boot), Some(process)) = (
                 current.sender_boot.as_deref(),
                 current.sender_process.as_ref(),
@@ -322,19 +347,24 @@ impl Router {
             if !sender_closed(&scope.op_id, boot, true, Some(process))? {
                 return Ok(CheckpointProgress::Waiting);
             }
-            // Persist the definite no-effect reply before any remote fetch.
-            // An equal ref at origin could belong to the competing writer.
-            let events = self
+            if reply == PushReply::AlreadyPresent {
+                return self.checkpoint_tip_saved(&current, true).await;
+            }
+            if reply == PushReply::RemoteRejected {
+                return self
+                    .retain_checkpoint(
+                        &current,
+                        Some(process),
+                        TaskCheckpointDisposition::RemoteRejected,
+                    )
+                    .await;
+            }
+            return self
                 .inner
                 .store
-                .settle_unsent_checkpoint_push(&current, reason)
-                .await?;
-            if !events.is_empty() {
-                self.publish_locked(&events);
-                self.cleanup_publication_view(&scope.op_id);
-                return Ok(CheckpointProgress::Terminal);
-            }
-            return Ok(CheckpointProgress::Waiting);
+                .record_checkpoint_lease_rejection(&current)
+                .await
+                .map(CheckpointProgress::committed);
         }
         self.read_checkpoint_origin(&current, shutdown).await
     }
@@ -344,8 +374,11 @@ impl Router {
         step: &TaskCheckpointStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<CheckpointProgress> {
-        use CheckpointProgress::{Advanced, Waiting};
-        if !matches!(step.phase, TaskCheckpointPhase::Send { .. }) || !step.sender_armed {
+        use CheckpointProgress::Waiting;
+        let TaskCheckpointPhase::Send { expected_old, .. } = &step.phase else {
+            return Ok(Waiting);
+        };
+        if !step.sender_armed {
             return Ok(Waiting);
         }
         let (Some(boot), Some(process)) =
@@ -361,14 +394,32 @@ impl Router {
         let git = PublicationGit::open_checkpoint(&self.inner.data_root, step, shutdown).await?;
         let observed = git.branch_tip(&step.input.workspace.head_ref).await?;
         if observed.as_deref() == Some(step.tip.as_str()) {
-            return self
-                .inner
-                .store
-                .settle_task_checkpoint_send(step, &step.tip)
-                .await
-                .map(|advanced| if advanced { Advanced } else { Waiting });
+            return self.checkpoint_tip_saved(step, false).await;
         }
-        Ok(Waiting)
+        // A successful read settles the closed sender. An unprovable new
+        // prefix is foreign; neither refusal authorizes another push.
+        let reason = match observed.as_deref() {
+            Some(oid)
+                if Some(oid) != expected_old.as_deref()
+                    && !matches!(git.ancestor(oid, &step.tip).await, Ok(true)) =>
+            {
+                TaskCheckpointDisposition::UnrecognizedRemoteTip
+            }
+            _ => TaskCheckpointDisposition::PushNotObserved,
+        };
+        self.retain_checkpoint(step, Some(process), reason).await
+    }
+
+    async fn checkpoint_tip_saved(
+        &self,
+        step: &TaskCheckpointStep,
+        already_present: bool,
+    ) -> Result<CheckpointProgress> {
+        self.inner
+            .store
+            .settle_task_checkpoint_tip(step, &step.tip, already_present)
+            .await
+            .map(CheckpointProgress::committed)
     }
 
     async fn checkpoint_current_workspace(&self, step: &TaskCheckpointStep) -> Result<()> {
@@ -388,55 +439,6 @@ impl Router {
             .await
     }
 
-    async fn checkpoint_write_scope(
-        &self,
-        step: &TaskCheckpointStep,
-        git: &PublicationGit,
-    ) -> Result<Vec<String>> {
-        let task = step.input.scope.task.clone();
-        let (summary, definition, checks) = self
-            .read_snapshot(move |store| {
-                let (summary, definition) = store.task_definition(&task)?;
-                Ok((summary, definition, store.task_launch_check_inputs(&task)?))
-            })
-            .await?;
-        if summary.rev != step.input.scope.rev
-            || summary.r#gen != step.input.scope.r#gen
-            || summary.project_id != step.input.workspace.project_id
-        {
-            return Err(Error::new(
-                ErrorCode::StaleSubject,
-                "Checkpoint Task revision changed",
-            ));
-        }
-        let project = crate::config::load_project_registration_config(&self.inner.data_root)?
-            .into_iter()
-            .find(|project| project.id == summary.project_id)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotFound,
-                    "Checkpoint Project is no longer configured",
-                )
-            })?;
-        let paths = git
-            .checkpoint_history_paths(&step.input.workspace.comparison_base, &step.tip)
-            .await?;
-        if super::super::task_scope::task_result_finding(
-            &paths,
-            &definition.scope,
-            project.policy.as_ref(),
-            checks.as_deref(),
-        )
-        .is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Checkpoint history exceeds the Task write scope or changes protected inputs",
-            ));
-        }
-        Ok(paths)
-    }
-
     async fn checkpoint_fast_forward(
         &self,
         step: &TaskCheckpointStep,
@@ -444,9 +446,7 @@ impl Router {
         old: Option<&str>,
     ) -> Result<()> {
         let base = &step.input.workspace.comparison_base;
-        let main = git.qualify_target().await?;
-        if !git.ancestor(base, &main).await?
-            || !git.ancestor(base, &step.tip).await?
+        if !git.ancestor(base, &step.tip).await?
             || git.commit_tree_oid(&step.tip).await? != step.input.tree
         {
             return Err(Error::new(
@@ -455,7 +455,10 @@ impl Router {
             ));
         }
         if let Some(old) = old
-            && (!git.ancestor(base, old).await? || !git.ancestor(old, &step.tip).await?)
+            && old != step.tip
+            && (!git.has_commit(old).await?
+                || !git.ancestor(base, old).await?
+                || !git.ancestor(old, &step.tip).await?)
         {
             return Err(Error::new(
                 ErrorCode::Conflict,

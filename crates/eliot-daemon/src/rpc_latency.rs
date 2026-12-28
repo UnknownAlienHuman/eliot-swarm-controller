@@ -1119,9 +1119,10 @@ mod writer {
             reset_unspawned_task_checkpoint_release(id: &str, boot: &str;) -> bool;
             #[cfg(any(windows, target_os = "linux"))]
             settle_task_checkpoint_release(id: &str, boot: &str, process: &ProcessIdentity;) -> bool;
-            retain_task_checkpoint(expected: &eliot_store::TaskCheckpointStep, closed_local_sender: Option<&ProcessIdentity>, reason: eliot_store::TaskCheckpointDisposition;) -> Vec<Event>;
-            settle_task_checkpoint_send(expected: &eliot_store::TaskCheckpointStep, observed_tip: &str;) -> bool;
-            settle_unsent_checkpoint_push(expected: &eliot_store::TaskCheckpointStep, reason: eliot_store::TaskCheckpointDisposition;) -> Vec<Event>;
+            retain_task_checkpoint(expected: &eliot_store::TaskCheckpointStep, closed_sender: Option<&ProcessIdentity>, reason: eliot_store::TaskCheckpointDisposition;) -> Vec<Event>;
+            record_checkpoint_lease_rejection(expected: &eliot_store::TaskCheckpointStep;) -> bool;
+            refresh_task_checkpoint_lease(expected: &eliot_store::TaskCheckpointStep, prefix: &str;) -> bool;
+            settle_task_checkpoint_tip(expected: &eliot_store::TaskCheckpointStep, observed_tip: &str, already_present: bool;) -> bool;
             arm_task_checkpoint_send(id: &str, boot: &str, installed_scan_key: &eliot_core::api::SecretScanKey;) -> bool;
             record_task_checkpoint_send_process(id: &str, boot: &str, process: &ProcessIdentity;) -> bool;
             reset_unspawned_task_checkpoint_send(id: &str, boot: &str;) -> bool;

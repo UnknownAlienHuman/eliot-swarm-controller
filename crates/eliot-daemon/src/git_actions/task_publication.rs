@@ -512,6 +512,7 @@ pub(crate) struct PublicationGit {
 #[derive(PartialEq, Eq)]
 pub(crate) enum PushReply {
     LeaseLost,
+    RemoteRejected,
     AlreadyPresent,
     AccessDenied,
     Unsettled,
@@ -538,6 +539,12 @@ fn exact_unsent_push_reply(
                 "[rejected] (stale info)" | "[remote rejected] (incorrect old value provided)",
                 None,
             ) => Some(PushReply::LeaseLost),
+            (Some(1), "!", summary, None)
+                if summary == "[remote rejected]"
+                    || (summary.starts_with("[remote rejected] (") && summary.ends_with(')')) =>
+            {
+                Some(PushReply::RemoteRejected)
+            }
             (Some(0), "=", "[up to date]", None) => Some(PushReply::AlreadyPresent),
             _ => None,
         }
@@ -722,19 +729,30 @@ impl PublicationGit {
         Ok(paths.split('\0').map(str::to_owned).collect())
     }
 
-    /// A checkpoint publishes the objects of every newly reachable commit,
-    /// not just the final tree. Check paths from the complete exact range.
+    /// The private view has no origin/main tracking ref. For a new Attempt
+    /// branch, main must also cover the history preceding the secret scan.
+    pub(crate) async fn checkpoint_main(&self, base: &str, creating: bool) -> Result<String> {
+        let mut main = self.qualify_target().await?;
+        if !self.has_commit(&main).await? {
+            main = self.fetch_tip().await?;
+        }
+        if creating && !self.ancestor(base, &main).await? {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "Checkpoint base is not on origin/main",
+            ));
+        }
+        Ok(main)
+    }
+
+    /// Only Task commits contribute overlap mail, never a merge or its main history.
     pub(crate) async fn checkpoint_history_paths(
         &self,
         base: &str,
         tip: &str,
+        main: &str,
     ) -> Result<Vec<String>> {
-        if !self.ancestor(base, tip).await? {
-            return Err(not_allowed(
-                "Checkpoint tip does not descend from its admitted range",
-            ));
-        }
-        let range = format!("{base}..{tip}");
+        // All three revisions are full OIDs from the pinned step and the approved origin.
         let output = self
             .require_success(&[
                 "log",
@@ -742,13 +760,16 @@ impl PublicationGit {
                 "--no-notes",
                 "--no-show-signature",
                 "--full-history",
-                "--diff-merges=separate",
+                "--no-merges",
                 "--name-only",
                 "-z",
                 "--no-renames",
                 "--no-ext-diff",
                 "--no-textconv",
-                &range,
+                tip,
+                "--not",
+                base,
+                main,
                 "--",
             ])
             .await?;
@@ -768,6 +789,27 @@ impl PublicationGit {
         paths.sort_unstable();
         paths.dedup();
         Ok(paths)
+    }
+
+    /// An origin-only commit cannot be an ancestor of the pinned local chain.
+    /// Distinguish that refusal from a failed ancestry probe (e.g. interrupted Git).
+    pub(crate) async fn has_commit(&self, oid: &str) -> Result<bool> {
+        if !is_git_oid(oid) {
+            return Err(not_allowed("Expected a full commit OID"));
+        }
+        let result = self
+            .run(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{oid}^{{commit}}"),
+            ])
+            .await?;
+        match (result.quiescent, result.interrupted, result.exit_code) {
+            (true, false, Some(0)) => Ok(true),
+            (true, false, Some(1)) => Ok(false),
+            _ => Err(unavailable("Git could not verify the origin commit")),
+        }
     }
 
     pub(crate) async fn prepare_check_checkout(

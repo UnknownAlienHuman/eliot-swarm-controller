@@ -1309,6 +1309,8 @@ impl Router {
                 Some(store.task_plan_receipts(&request.task_id, section)?)
             } else if request.section == "result" {
                 Some(json!(store.task_result(&request.task_id)?))
+            } else if is_detail {
+                store.task_checkpoint_reason(&task)?.map(Value::String)
             } else {
                 None
             };
