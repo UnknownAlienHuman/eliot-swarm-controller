@@ -336,8 +336,17 @@ pub(crate) fn require_workspace_removable(
     workspace: &WorkspacePreparation,
     now: i64,
     fresh_refusal: bool,
+    skip_writer_custody: bool,
 ) -> Result<()> {
-    check_workspace_removal(connection, agent, workspace, now, fresh_refusal, &mut None)
+    check_workspace_removal(
+        connection,
+        agent,
+        workspace,
+        now,
+        fresh_refusal,
+        skip_writer_custody,
+        &mut None,
+    )
 }
 
 fn check_workspace_removal(
@@ -346,6 +355,7 @@ fn check_workspace_removal(
     workspace: &WorkspacePreparation,
     now: i64,
     fresh_refusal: bool,
+    skip_writer_custody: bool,
     next_check: &mut Option<i64>,
 ) -> Result<()> {
     cleanup::require_workspace_unreserved(
@@ -385,7 +395,12 @@ fn check_workspace_removal(
             "cancel the pending start before removing its workspace",
         ));
     }
-    require_no_unsettled_workspace_writer(connection, agent)?;
+    // A missing-directory readback records this refusal on its own receipt
+    // instead of failing admission, so the owner sees one record and the
+    // next wake re-checks it.
+    if !skip_writer_custody {
+        require_no_unsettled_workspace_writer(connection, agent)?;
+    }
     crate::work_truth::require_workspace_agents_idle(
         connection,
         &workspace.worktree_path,
@@ -475,6 +490,7 @@ fn check_workspace_removal(
 }
 
 pub(crate) const WORKSPACE_REMOVAL_QUIET_MS: i64 = 60_000;
+pub(crate) const MISSING_WORKTREE_RESUBMIT_MS: i64 = 300_000;
 
 pub(crate) fn assignment_overlaps_workspace(connection: &Connection, path: &str) -> Result<bool> {
     let mut statement = connection
@@ -564,6 +580,36 @@ fn terminal_agent_ended_at(
 }
 
 impl Store {
+    /// The instant a missing-worktree wait ends on a Store clock, if any:
+    /// the later of the removal quiet-period end and the missing-directory
+    /// resubmission window end. `Ok(None)` means no future Store deadline.
+    /// `Err` with `Busy` means a nonterminal borrower overlaps the path,
+    /// which raises no event for this Agent. Any other error stays an error.
+    pub fn missing_worktree_deadline(&self, agent: &str, now: i64) -> Result<Option<i64>> {
+        self.ensure_committed_reads()?;
+        let id = parse_agent_id(agent)?;
+        let owner: Agent = load_agent_by_num(&self.connection, id)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner disappeared"))?;
+        if !owner.is_terminal() {
+            return Ok(None);
+        }
+        let workspace = load_workspace(&self.connection, id)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace preparation disappeared"))?;
+        let quiet_end = workspace_quiet_until(&self.connection, &owner, &workspace)?;
+        let window_end: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT MAX(created_at) FROM commands WHERE target = ?1 AND generation = ?2
+                 AND verb = 'worktree.remove' AND json_extract(args, '$.observe_missing') = 1",
+                params![id, workspace.target_generation],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(sql_error!())?
+            .map(|attempt| attempt.saturating_add(MISSING_WORKTREE_RESUBMIT_MS));
+        let end = window_end.map_or(quiet_end, |window| quiet_end.max(window));
+        Ok(if end > now { Some(end) } else { None })
+    }
+
     pub fn terminal_agent_end_time(&self, agent: &Agent) -> Result<i64> {
         self.ensure_committed_reads()?;
         terminal_agent_ended_at(
@@ -608,6 +654,7 @@ impl Store {
             &owner,
             &preparation,
             now,
+            false,
             false,
             next_check,
         )?;

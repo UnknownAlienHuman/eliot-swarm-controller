@@ -829,6 +829,12 @@ fn worktree_removal_problem(outcome: Option<&Value>, at: i64) -> Option<Diagnose
             {
                 "Restore the original checkout and Git common directory at their recorded paths before retrying."
             }
+            Some(false) if result["where"] == "daemon.workspace.remove.worktree_parent" => {
+                "The worktree's parent directory cannot be read. Restore the daemon's read access to it."
+            }
+            Some(false) if result["where"] == "daemon.workspace.remove.writer_custody" => {
+                "Settle the process, source or native session that still holds this workspace. If the worktree stays registered after that, run swarm worktree remove for this Agent."
+            }
             Some(true) if result["where"] == "daemon.workspace.remove.archive_ref" => {
                 "A Git write may have run. Inspect the archive ref, branch tip and worktree registration. Do not repeat an unresolved removal."
             }

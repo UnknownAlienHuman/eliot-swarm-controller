@@ -54,5 +54,16 @@ use plan::{
     PREFLIGHT_UNMEASURED, cleanup_plan_refusal, cleanup_plan_request_binding, empty_cleanup_plan,
 };
 use worktrees::EARLY_RECLAIM;
+
+/// What a missing-worktree wait needs next. The wait belongs to one Agent:
+/// a re-read is never scheduled because a neighbour waits.
+pub(crate) enum WorktreeWait {
+    /// Wait for an event; do nothing now.
+    Event,
+    /// Re-read this Agent at this instant (a Store deadline).
+    At(i64),
+    /// Re-observe this parent directory; no event will fire for it.
+    Parent(PathBuf),
+}
 #[cfg(windows)]
 use worktrees::{stopped_worktree_continuation, stopped_worktree_cursor};

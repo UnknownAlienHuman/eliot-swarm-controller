@@ -1,6 +1,7 @@
 //! The controller owns only transient wake and worker state. Store rechecks
 //! each Task, Agent command and managed workspace against committed facts.
 use super::*;
+use crate::router::cleanup::WorktreeWait;
 use std::{
     collections::{BTreeSet, HashMap},
     path::PathBuf,
@@ -296,9 +297,27 @@ impl TaskQueue {
                     wakes.inventory |= family == "workspace";
                     // A refused removal restores Ready. Its own receipt isn't
                     // a change to the checkout and mustn't submit it again.
+                    // A worktree_parent or writer_custody receipt arms its
+                    // own Agent's wait instead.
                     let restored = family == "workspace"
                         && event.data["outcome"]["stage"] == "removal"
-                        && event.data["outcome"]["result"]["state"] == "failed";
+                        && event.data["outcome"]["result"]["state"] == "failed"
+                        && !matches!(
+                            event.data["outcome"]["result"]["where"].as_str(),
+                            Some(
+                                "daemon.workspace.remove.worktree_parent"
+                                    | "daemon.workspace.remove.writer_custody"
+                            )
+                        );
+                    // The last owned process exits and the source closes: the
+                    // changed facts an unsettled-writer wait needs. Neither
+                    // is a checkout change, so they need an explicit
+                    // worktree wake.
+                    if matches!(event.kind.as_str(), "process.exited" | "source.closed")
+                        && let Some(agent) = event.agent.clone()
+                    {
+                        wakes.worktrees.insert(agent);
+                    }
                     if workspace
                         && !restored
                         && let Some(agent) = event.agent
@@ -400,7 +419,7 @@ impl Router {
         let mut dependencies = DependencyWakes::default();
         let mut claims = HashMap::new();
         let mut workers = JoinSet::new();
-        let mut resources = JoinSet::<(String, Result<()>)>::new();
+        let mut resources = JoinSet::<(String, Result<WorktreeWait>)>::new();
         let mut resource_running: HashSet<String> = HashSet::new();
         let mut resource_retry: HashMap<String, Instant> = HashMap::new();
         #[cfg(windows)]
@@ -440,7 +459,8 @@ impl Router {
                             .inner
                             .plugin_host
                             .reconcile_task_instances(task)
-                            .await;
+                            .await
+                            .map(|()| WorktreeWait::Event);
                         (slot, outcome)
                     });
                 }
@@ -588,7 +608,10 @@ impl Router {
                         let router = self.clone();
                         let common = common.clone();
                         resources.spawn(async move {
-                            let outcome = router.reconcile_git_repository(&common).await;
+                            let outcome = router
+                                .reconcile_git_repository(&common)
+                                .await
+                                .map(|()| WorktreeWait::Event);
                             (slot, outcome)
                         });
                     }
@@ -616,36 +639,67 @@ impl Router {
                 Some(result) = resources.join_next(), if !resources.is_empty() => {
                     let (slot, outcome) = result.map_err(|_| Error::new(ErrorCode::WorkerTaskFailed, "Resource reconciliation worker failed"))?;
                     resource_running.remove(&slot);
-                    if let Err(error) = outcome {
-                        // A scoped readback or ledger failure stays with its
-                        // slot and retries there. Only a faulted Store writer
-                        // fails the controller closed like every other path.
-                        if self.inner.store.admission().await.is_write_faulted() {
-                            return Err(error);
+                    match outcome {
+                        Err(error) => {
+                            // A scoped readback or ledger failure stays with its
+                            // slot and retries there. Only a faulted Store writer
+                            // fails the controller closed like every other path.
+                            if self.inner.store.admission().await.is_write_faulted() {
+                                return Err(error);
+                            }
+                            let instance = {
+                                #[cfg(windows)]
+                                { slot.starts_with(RESOURCE_INSTANCE_PREFIX) }
+                                #[cfg(not(windows))]
+                                { false }
+                            };
+                            if !instance {
+                                resource_retry.insert(slot.clone(), Instant::now() + RESOURCE_SCOPED_RETRY);
+                            }
+                            if let Some(agent) = slot.strip_prefix(RESOURCE_WORKTREE_PREFIX) {
+                                queue.worktrees.insert(agent.to_owned());
+                            }
+                            let mut diagnostic = error;
+                            *diagnostic.message =
+                                format!("Resource {slot}: {}", diagnostic.message);
+                            crate::logging::record(
+                                &self.secret_policy_snapshot(),
+                                "resource.reconcile_failed",
+                                &[],
+                                Some(&diagnostic),
+                            );
                         }
-                        let instance = {
-                            #[cfg(windows)]
-                            { slot.starts_with(RESOURCE_INSTANCE_PREFIX) }
-                            #[cfg(not(windows))]
-                            { false }
-                        };
-                        if !instance {
-                            resource_retry.insert(slot.clone(), Instant::now() + RESOURCE_SCOPED_RETRY);
+                        Ok(WorktreeWait::Event) => {
+                            resource_retry.remove(&slot);
                         }
-                        if let Some(agent) = slot.strip_prefix(RESOURCE_WORKTREE_PREFIX) {
-                            queue.worktrees.insert(agent.to_owned());
+                        Ok(WorktreeWait::At(instant)) => {
+                            resource_retry.remove(&slot);
+                            // This Agent's slot waits on the existing per-slot
+                            // map until that instant, then re-reads once.
+                            let wait = instant.saturating_sub(now_ms()).max(0) as u64;
+                            if wait > 0 {
+                                resource_retry.insert(
+                                    slot.clone(),
+                                    Instant::now() + Duration::from_millis(wait),
+                                );
+                            }
+                            if let Some(agent) = slot.strip_prefix(RESOURCE_WORKTREE_PREFIX) {
+                                queue.worktrees.insert(agent.to_owned());
+                            }
                         }
-                        let mut diagnostic = error;
-                        *diagnostic.message =
-                            format!("Resource {slot}: {}", diagnostic.message);
-                        crate::logging::record(
-                            &self.secret_policy_snapshot(),
-                            "resource.reconcile_failed",
-                            &[],
-                            Some(&diagnostic),
-                        );
-                    } else {
-                        resource_retry.remove(&slot);
+                        Ok(WorktreeWait::Parent(parent)) => {
+                            resource_retry.remove(&slot);
+                            // Nobody can watch an unreadable parent, so drop
+                            // that failed registration and re-arm the watch
+                            // registration path instead of resubmitting.
+                            #[cfg(any(windows, target_os = "linux"))]
+                            {
+                                queue.watched.remove(&parent);
+                                queue.watch_retry.get_or_insert(now_ms().saturating_add(60_000));
+                            }
+                            #[cfg(not(any(windows, target_os = "linux")))]
+                            let _ = parent;
+                        }
                     }
                 }
                 (scope, identity) = self.inner.plugin_host.next_task_exit() => {

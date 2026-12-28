@@ -41,7 +41,7 @@ pub(super) use recovery::{
     pending_workspace_for_stop, recover_workspace_cancellations, recover_workspaces,
 };
 pub(super) use removal::{
-    WORKSPACE_REMOVAL_QUIET_MS, assignment_overlaps_workspace, require_workspace_owner_deletable,
-    require_workspace_removable, workspace_has_borrowers, workspace_has_writers,
-    workspace_removal_fence_tx,
+    MISSING_WORKTREE_RESUBMIT_MS, WORKSPACE_REMOVAL_QUIET_MS, assignment_overlaps_workspace,
+    require_workspace_owner_deletable, require_workspace_removable, workspace_has_borrowers,
+    workspace_has_writers, workspace_removal_fence_tx,
 };

@@ -317,20 +317,22 @@ impl Router {
     }
 
     /// Read both bindings together, independently of retention cleanup.
-    pub(crate) async fn reconcile_worktree(&self, agent: &str) -> Result<()> {
+    /// Returns what this Agent's wait needs next: an event, an exact
+    /// instant, or a re-observation of its parent directory.
+    pub(crate) async fn reconcile_worktree(&self, agent: &str) -> Result<WorktreeWait> {
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Ok(());
+            return Ok(WorktreeWait::Event);
         }
         let (artifact, workspace) = {
             let store = self.inner.store.readers().snapshot()?;
             let Some(artifact) = store.worktree_for_observation(agent)? else {
-                return Ok(());
+                return Ok(WorktreeWait::Event);
             };
             let Some(workspace) = store.get_workspace(agent)? else {
-                return Ok(());
+                return Ok(WorktreeWait::Event);
             };
             if check_worktree_binding(&artifact, &workspace).is_err() {
-                return Ok(());
+                return Ok(WorktreeWait::Event);
             }
             // A failed removal with an uncertain Git effect already fences
             // this workspace. The Owner can inspect that exact command.
@@ -338,7 +340,7 @@ impl Router {
                 && artifact.state == "registered"
                 && store.failed_worktree_removal(&workspace)?.is_some()
             {
-                return Ok(());
+                return Ok(WorktreeWait::Event);
             }
             (artifact, workspace)
         };
@@ -366,27 +368,107 @@ impl Router {
             {
                 self.signal_progress();
             }
-            return Ok(());
+            return Ok(WorktreeWait::Event);
         }
+        // An unreadable parent proves nothing, so it settles nothing on its
+        // own. The observed-missing removal below records that failure on
+        // the workspace receipt once; the match after it waits for a changed
+        // fact instead of resubmitting while the parent stays unreadable.
+        let absence =
+            crate::workspace_git::observe_worktree_absence(Path::new(&workspace.worktree_path));
         if artifact.state != "registered"
             || workspace.phase != WorkspacePhase::Ready
-            || crate::workspace_git::observe_worktree_absence(Path::new(&workspace.worktree_path))?
-                .is_none()
+            || matches!(&absence, Ok(None))
         {
-            return Ok(());
+            return Ok(WorktreeWait::Event);
         }
-        if workspace.outcome.as_ref().is_some_and(|marker| {
-            marker["stage"] == "removal"
+        // Read the current receipt once: a failed removal for this start
+        // and generation. One match replaces the per-cause guards.
+        let receipt = workspace.outcome.as_ref().and_then(|marker| {
+            (marker["stage"] == "removal"
                 && marker["start_command_id"].as_str() == Some(workspace.start_command_id.as_str())
                 && marker["generation"].as_i64() == Some(workspace.target_generation)
-                && marker["result"]["state"] == "failed"
-                && marker["result"]["code"]
-                    == crate::workspace_git::WORKTREE_FROZEN_REPOSITORY_ABSENT
+                && marker["result"]["state"] == "failed")
+                .then(|| marker["result"].clone())
+        });
+        let receipt_where = receipt.as_ref().and_then(|result| result["where"].as_str());
+        // Frozen is matched by stored code, then re-verified: a restored
+        // repository must let one removal through.
+        if receipt.as_ref().is_some_and(|result| {
+            result["code"] == crate::workspace_git::WORKTREE_FROZEN_REPOSITORY_ABSENT
         }) && matches!(
             crate::workspace_git::frozen_worktree_repository_absent(&workspace),
             Ok(true)
         ) {
-            return Ok(());
+            return Ok(WorktreeWait::Event);
+        }
+        let parent = Path::new(&workspace.worktree_path)
+            .parent()
+            .map(Path::to_path_buf);
+        match receipt_where {
+            Some("daemon.workspace.remove.worktree_parent") if absence.is_err() => {
+                return Ok(parent.map_or(WorktreeWait::Event, WorktreeWait::Parent));
+            }
+            Some("daemon.workspace.remove.writer_custody") => {
+                match self
+                    .inner
+                    .store
+                    .readers()
+                    .snapshot()?
+                    .workspace_removal_owner(&workspace.agent)
+                {
+                    // Cleared, or a changed custody block: fall through and
+                    // record the new state with one new receipt.
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            ErrorCode::CustodyUnproven | ErrorCode::NativeSessionKept
+                        ) =>
+                    {
+                        let same = receipt.as_ref().is_some_and(|result| {
+                            error.code.as_str() == result["code"].as_str().unwrap_or_default()
+                                && self
+                                    .secret_policy_snapshot()
+                                    .redact_bounded(&error.message, 1024)
+                                    == result["message"].as_str().unwrap_or_default()
+                        });
+                        if same {
+                            return Ok(WorktreeWait::Event);
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            _ => {}
+        }
+        // Only a missing wait with no blocking Store clock submits now: a
+        // future deadline re-reads this Agent once, at that instant.
+        if receipt_where.is_none()
+            || matches!(
+                receipt_where,
+                Some(
+                    "daemon.workspace.remove.worktree_parent"
+                        | "daemon.workspace.remove.writer_custody"
+                )
+            )
+        {
+            match self
+                .inner
+                .store
+                .readers()
+                .snapshot()?
+                .missing_worktree_deadline(&workspace.agent, now_ms())
+            {
+                Ok(Some(instant)) => return Ok(WorktreeWait::At(instant)),
+                Ok(None) => {}
+                // A nonterminal borrower overlaps this path; it raises no
+                // event for this Agent.
+                Err(error) if error.code == ErrorCode::Busy => {
+                    return Ok(WorktreeWait::Event);
+                }
+                Err(error) => return Err(error),
+            }
         }
         let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "worktree.remove");
         request.target = Some(workspace.agent.clone());
@@ -415,14 +497,16 @@ impl Router {
                         "busy" | "bad_state" | "not_found" | "invalid"
                     ) =>
                 {
-                    return Ok(());
+                    // A submitted or refused command waits for its own wake.
+                    return Ok(WorktreeWait::Event);
                 }
                 Err(error) => return Err(error),
             }
         };
         self.schedule_admission(&admission);
         self.signal_progress();
-        Ok(())
+        // A submitted command waits for its settle event.
+        Ok(WorktreeWait::Event)
     }
 
     pub(super) fn cleanup_git_workspace(

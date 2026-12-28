@@ -577,6 +577,12 @@ fn dispatch_worktree_remove_tx(
         &workspace,
         now,
         command.command.args["refused_launch_command"].is_string(),
+        command
+            .command
+            .args
+            .get("observe_missing")
+            .and_then(Value::as_bool)
+            == Some(true),
     )?;
     if command_generation != agent.generation
         || command

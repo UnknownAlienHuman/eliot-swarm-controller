@@ -1501,7 +1501,10 @@ impl WorkspaceManager {
         let _gate = slot.gate.clone().lock_owned().await;
         let outcome = if matches!(&outcome, WorkspaceRemovalOutcome::Failed { .. })
             && (slot.removal_may_have_begun(&command.id, preparation)
-                || self.require_removing(preparation, command).await.is_err())
+                || self
+                    .require_failed_removal(preparation, command)
+                    .await
+                    .is_err())
         {
             removal_unknown("workspace_removal_marker_changed")
         } else {
@@ -1536,8 +1539,33 @@ impl WorkspaceManager {
             return removal_unknown("workspace_removal_may_have_begun");
         }
         let path = Path::new(&preparation.worktree_path);
+        let observe_missing =
+            command.args.get("observe_missing").and_then(Value::as_bool) == Some(true);
+        if observe_missing && let Err(error) = observe_worktree_absence(path) {
+            return removal_preflight_error(&error, "worktree_parent");
+        }
         if let Err(error) = require_managed_cleanup_path(&self.inner.data_root, path) {
             return removal_preflight_error(&error, "path_custody");
+        }
+        if observe_missing {
+            let custody = self
+                .inner
+                .store
+                .readers()
+                .snapshot()
+                .map(|store| store.workspace_removal_owner(&preparation.agent));
+            match custody {
+                Ok(Ok(_)) => {}
+                Ok(Err(error))
+                    if error.code == ErrorCode::CustodyUnproven
+                        || error.code == ErrorCode::NativeSessionKept =>
+                {
+                    return removal_preflight_error(&error, "writer_custody");
+                }
+                Ok(Err(_)) | Err(_) => {
+                    return removal_unknown("workspace_writer_custody_unknown");
+                }
+            }
         }
         if let Err(error) = self
             .wait_git_sources_closed(preparation, command, slot, deadline)
@@ -1553,8 +1581,6 @@ impl WorkspaceManager {
                 message: *error.message,
             };
         }
-        let observe_missing =
-            command.args.get("observe_missing").and_then(Value::as_bool) == Some(true);
         if observe_missing
             && let Ok(Some(parent)) = observe_worktree_absence(path)
             && matches!(frozen_worktree_repository_absent(preparation), Ok(true))
@@ -2146,6 +2172,28 @@ impl WorkspaceManager {
         }
     }
 
+    /// Binding and marker checks for settling a Failed removal, without the
+    /// writer-custody proof: the receipt itself records unsettled writers,
+    /// which would otherwise turn every such Failed into Unknown.
+    async fn require_failed_removal(
+        &self,
+        expected: &WorkspacePreparation,
+        command: &CoreCommand,
+    ) -> Result<Agent> {
+        let store = self.inner.store.readers().snapshot()?;
+        let current = store
+            .get_workspace(&expected.agent)?
+            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
+        let retained = store
+            .get_command(&command.id)?
+            .ok_or_else(|| problem(ErrorCode::NotFound, "removal command disappeared"))?;
+        let owner = store
+            .get_agent(&expected.agent)?
+            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace owner disappeared"))?;
+        Self::check_removal_marker(expected, command, &current, &retained, &owner)?;
+        Ok(owner)
+    }
+
     async fn require_removing(
         &self,
         expected: &WorkspacePreparation,
@@ -2159,13 +2207,26 @@ impl WorkspaceManager {
             .get_command(&command.id)?
             .ok_or_else(|| problem(ErrorCode::NotFound, "removal command disappeared"))?;
         let owner = store.workspace_removal_owner(&expected.agent)?;
-        if current != *expected
+        Self::check_removal_marker(expected, command, &current, &retained, &owner)?;
+        Ok(owner)
+    }
+
+    /// Binding and outcome-marker checks shared by the custody-proving and
+    /// the receipt-settling removal wrappers.
+    fn check_removal_marker(
+        expected: &WorkspacePreparation,
+        command: &CoreCommand,
+        current: &WorkspacePreparation,
+        retained: &CoreCommand,
+        owner: &Agent,
+    ) -> Result<()> {
+        if *current != *expected
             || current.phase != WorkspacePhase::Removing
             || current
                 .outcome
                 .as_ref()
                 .is_some_and(|value| value.get("removal_write_guard").is_some())
-            || cancelled(&current)
+            || cancelled(current)
             || retained.verb != "worktree.remove"
             || retained.state != CommandState::Dispatched
             || retained.target.as_deref() != Some(expected.agent.as_str())
@@ -2190,7 +2251,7 @@ impl WorkspaceManager {
                 "workspace removal marker or authority changed",
             ));
         }
-        Ok(owner)
+        Ok(())
     }
 
     fn checked_scratch_file(

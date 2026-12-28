@@ -1333,8 +1333,12 @@ fn admit_worktree_remove_tx(
                 "SELECT EXISTS(SELECT 1 FROM commands
                  WHERE target = ?1 AND generation = ?2 AND verb = 'worktree.remove'
                    AND (state IN ('accepted', 'queued', 'dispatched', 'unknown')
-                        OR (created_at >= ?3 AND json_extract(args, '$.observe_missing') = 1)))",
-                params![agent_num, agent.generation, now.saturating_sub(300_000)],
+                        OR (created_at > ?3 AND json_extract(args, '$.observe_missing') = 1)))",
+                params![
+                    agent_num,
+                    agent.generation,
+                    now.saturating_sub(workspace::MISSING_WORKTREE_RESUBMIT_MS)
+                ],
                 |row| row.get::<_, bool>(0),
             )
             .map_err(sql_error!())?
@@ -1352,7 +1356,14 @@ fn admit_worktree_remove_tx(
             ),
         ));
     }
-    workspace::require_workspace_removable(tx, &agent, &workspace, now, refused_launch.is_some())?;
+    workspace::require_workspace_removable(
+        tx,
+        &agent,
+        &workspace,
+        now,
+        refused_launch.is_some(),
+        observe_missing.is_some(),
+    )?;
     let mut args = json!({"target_generation": workspace.target_generation});
     if let Some(tip) = expected_tip {
         args["expected_tip"] = tip.clone();
