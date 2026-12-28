@@ -13,9 +13,6 @@ use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-mod legacy_restore;
-use legacy_restore::project_legacy_restores;
-
 pub(super) trait OwnerInboxItemSink {
     fn push(&mut self, item: OwnerInboxItem);
 
@@ -172,7 +169,6 @@ pub(super) fn project_into(
     project_cyber_policy_refusals(connection, now, items, &mut liveness, &[])?;
     project_switch_fences(connection, now, items, &mut liveness, &[])?;
     project_work_not_in_git(connection, now, items, &mut liveness, &[])?;
-    project_legacy_restores(connection, now, items, None)?;
     project_probe_recovery_artifacts(connection, now, items, &mut liveness, &[])?;
     if let Some(item) = cleanup_worktrees_item(connection, now)? {
         items.push(item);
@@ -189,13 +185,6 @@ pub(crate) fn project_item(
     subject: &str,
     now: i64,
 ) -> eliot_core::Result<Option<OwnerInboxItem>> {
-    if kind == OwnerInboxKind::WorkNotInGit
-        && let Some(id) = subject.strip_prefix("checkpoint.restore:")
-    {
-        let mut items = Vec::new();
-        project_legacy_restores(db, now, &mut items, Some(id))?;
-        return Ok(items.pop());
-    }
     if kind == OwnerInboxKind::Stuck
         && (subject.starts_with("runtime-journal:")
             || subject.starts_with("scratch:")
@@ -1275,9 +1264,6 @@ fn project_unknown_commands(
         let removal_no_write = removal_outcome
             .as_ref()
             .is_some_and(|outcome| crate::Store::is_no_write_unknown_removal(outcome, &id));
-        let legacy_absence = removal_outcome
-            .as_ref()
-            .is_some_and(|outcome| crate::Store::is_legacy_missing_branch_removal(outcome, &id));
         let mut recommended = None;
         if method == "command.submit" && stop_turn.is_none() {
             let stop_applied_proven = match (verb.as_str(), target, generation) {
@@ -1297,7 +1283,7 @@ fn project_unknown_commands(
                 );
                 recommended = Some(applied.clone());
                 choices.push(applied);
-            } else if !start_command && (verb != "worktree.remove" || legacy_absence) {
+            } else if !start_command && verb != "worktree.remove" {
                 let negative_resolution = if pre_delivery_resolution {
                     "rejected"
                 } else {
@@ -1359,10 +1345,6 @@ fn project_unknown_commands(
             );
         } else if method == "command.submit" {
             let check = match verb.as_str() {
-                "worktree.remove" if legacy_absence => Some((
-                    "Check the exact path, Git registration and branch in the source repository. The guarded completion action requires all three to be absent. Assert failure only if the checkout and registration both remain.",
-                    true,
-                )),
                 "worktree.remove" if removal_no_write => Some((
                     "The retained marker proves Git never ran. Check the exact checkout and its registration with `git worktree list --porcelain` in the source repository. If both remain, the removal failed. If both are absent, check the recorded branch and let the guarded absence readback complete it.",
                     false,
@@ -1959,9 +1941,6 @@ fn project_cyber_policy_refusals(
         "SELECT e.seq, e.ts, e.agent, e.generation, a.generation,
                 json_extract(e.data,'$.turn_id'), json_extract(e.data,'$.message'),
                 json_extract(wait.data,'$.message'), sw.state, json_extract(sw.outcome,'$.error_reason'),
-                EXISTS(SELECT 1 FROM goal_markers g WHERE g.agent = e.agent
-                       AND (g.state = 'running' OR (g.state = 'unknown'
-                            AND a.state NOT IN ('stopped','failed','lost')))),
                 later.seq IS NOT NULL, later_send.id,
                 (SELECT c.id FROM commands c INDEXED BY commands_target
                  WHERE c.target = e.agent AND c.generation = e.generation
@@ -2021,10 +2000,9 @@ fn project_cyber_policy_refusals(
         let wait_message: Option<String> = row.get(7).map_err(sql_error!())?;
         let switch_state: Option<String> = row.get(8).map_err(sql_error!())?;
         let switch_error: Option<String> = row.get(9).map_err(sql_error!())?;
-        let goal_round_open: bool = row.get(10).map_err(sql_error!())?;
-        let later_turn: bool = row.get(11).map_err(sql_error!())?;
-        let later_command: Option<String> = row.get(12).map_err(sql_error!())?;
-        let pending_send: Option<String> = row.get(13).map_err(sql_error!())?;
+        let later_turn: bool = row.get(10).map_err(sql_error!())?;
+        let later_command: Option<String> = row.get(11).map_err(sql_error!())?;
+        let pending_send: Option<String> = row.get(12).map_err(sql_error!())?;
         let (reason, blocks_work) = match switch_state.as_deref() {
             Some("accepted" | "queued" | "dispatched") => {
                 ("Automatic handoff is in progress", false)
@@ -2034,7 +2012,6 @@ fn project_cyber_policy_refusals(
             _ if generation != current_generation => {
                 ("The source Agent moved to another generation", true)
             }
-            _ if goal_round_open => ("The source Agent has an unresolved legacy Goal round", true),
             _ => match wait_message.as_deref().or(switch_error.as_deref()) {
                 Some(message) => (message, true),
                 None if pending_send.is_some() => (
@@ -2624,9 +2601,7 @@ fn project_holds(
             } else {
                 vec![action("inspect", "provider.holds", json!({}))]
             };
-            let reason = if unattributed {
-                "legacy_account_hold_needs_owner_clear_harness_unattributed"
-            } else if unknown {
+            let reason = if unknown {
                 "provider_probe_outcome_unknown"
             } else {
                 "provider_hold_needs_owner_release"

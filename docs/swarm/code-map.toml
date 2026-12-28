@@ -5617,11 +5617,9 @@ take = "Keep paged reads of retained Agent work bindings."
 
 [[entry]]
 path = "crates/eliot-store/src/owner_inbox/legacy_restore.rs"
-fate = "keep"
+fate = "delete"
 stage = 12
-target = "operations.md"
-take = "Project inherited checkpoint obligations from their original receipts."
-why = "The Owner needs to distinguish scoped reservations from unbound Unknown outcomes."
+why = "No checkpoint restore receipts remain; the live uncommitted-work projections still show what is not in Git."
 src = "checked"
 
 [[entry]]
