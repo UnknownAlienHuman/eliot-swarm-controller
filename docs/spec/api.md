@@ -3780,8 +3780,7 @@ For one compatibility release, the former pagination flags remain aliases:
 `events --since`, `discover --cursor`, `history --cursor`,
 `project overview --cursor`, and `cleanup plan --continuation`.
 The legacy `--agent` options for `usage`, `heavy`, mail show/ack, and
-claim set/list/release remain accepted. Command resolution accepts legacy
-`--as applied|failed` alongside the canonical `--status` form.
+claim set/list/release remain accepted.
 The default presentation is concise human-readable output for status, Agent,
 command, project and timer details, rule/timer lists, daemon update, Store
 compaction and stop settlement. `--json` keeps each command's existing response

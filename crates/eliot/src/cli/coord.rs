@@ -212,23 +212,16 @@ pub(crate) async fn run_cmd(
         CmdCommand::Resolve(CmdResolveArgs {
             command_id,
             status,
-            legacy_as,
             reason,
         }) => {
-            let resolution = match (status.as_deref(), legacy_as.as_deref()) {
-                (Some(_), Some(_)) => {
-                    return Err(Failure::new(2, "--status and --as cannot be used together"));
-                }
-                (Some("completed"), None) | (None, Some("applied")) => CommandResolution::Applied,
-                (Some("failed"), None) | (None, Some("failed")) => CommandResolution::Failed,
-                (Some("rejected"), None) => CommandResolution::Rejected,
-                (None, None) => {
-                    return Err(Failure::new(2, "--status or legacy --as is required"));
-                }
+            let resolution = match status.as_deref() {
+                Some("completed") => CommandResolution::Applied,
+                Some("failed") => CommandResolution::Failed,
+                Some("rejected") => CommandResolution::Rejected,
                 _ => {
                     return Err(Failure::new(
                         2,
-                        "--status must be completed, failed, or rejected; --as must be applied or failed",
+                        "--status must be completed, failed, or rejected",
                     ));
                 }
             };

@@ -1954,19 +1954,9 @@ pub(crate) struct CmdResolveArgs {
     #[arg(
         long,
         value_name = "STATUS",
-        value_parser = ["completed", "failed", "rejected"],
-        required_unless_present = "legacy_as",
-        conflicts_with = "legacy_as"
+        value_parser = ["completed", "failed", "rejected"]
     )]
     pub(crate) status: Option<String>,
-    #[arg(
-        long = "as",
-        hide = true,
-        value_name = "STATUS",
-        value_parser = ["applied", "failed"],
-        conflicts_with = "status"
-    )]
-    pub(crate) legacy_as: Option<String>,
     #[arg(long, value_name = "TEXT")]
     pub(crate) reason: String,
 }
