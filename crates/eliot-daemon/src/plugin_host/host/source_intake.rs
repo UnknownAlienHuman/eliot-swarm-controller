@@ -949,7 +949,21 @@ async fn put_task_events(
     } else {
         None
     };
-    let prepared = PreparedTaskSourceBatch::from_frame(runtime, batch, exact_secrets, frame)?;
+    let batch_id = batch.batch_id.clone();
+    let prepared = match PreparedTaskSourceBatch::from_frame(runtime, batch, exact_secrets, frame) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            log_task_batch_refusal_once(
+                &source.state,
+                runtime,
+                frame,
+                &batch_id,
+                &error,
+                &source.source_credentials,
+            );
+            return Err(error);
+        }
+    };
     let change = match timeout_at(
         until,
         commit_task_source(&source.store, prepared, turn_capture),
@@ -968,7 +982,26 @@ async fn put_task_events(
         } else {
             error
         }
-    })?;
+    });
+    let change = match change {
+        Ok(change) => change,
+        Err(error) => {
+            if !matches!(
+                error.code,
+                ErrorCode::Unknown | ErrorCode::Busy | ErrorCode::Unavailable
+            ) {
+                log_task_batch_refusal_once(
+                    &source.state,
+                    runtime,
+                    frame,
+                    &batch_id,
+                    &error,
+                    &source.source_credentials,
+                );
+            }
+            return Err(error);
+        }
+    };
     source.bus.publish(&change.events);
     batch_ack(change.value, digest)
 }
@@ -982,6 +1015,38 @@ pub(super) async fn commit_task_source(
         return store.read(|reader| reader.task_progress_ack(&prepared));
     }
     store.apply((prepared, capture)).await
+}
+
+/// One daemon log line per refused Task frame, with the error and the Attempt.
+/// Retries of the same journal frame stay silent after the first refusal.
+fn log_task_batch_refusal_once(
+    state: &Weak<HostState>,
+    runtime: &CommandScope,
+    frame: u64,
+    batch_id: &str,
+    error: &Error,
+    credentials: &Arc<[String]>,
+) {
+    let fresh = state.upgrade().is_none_or(|host| {
+        host.task_refused_frames
+            .lock_recover()
+            .insert((runtime.op_id.clone(), frame))
+    });
+    if !fresh {
+        return;
+    }
+    let frame_text = frame.to_string();
+    crate::logging::record(
+        &SecretPolicy::new(credentials.iter()),
+        "task.events_put_refused",
+        &[
+            ("task_id", runtime.task.as_str()),
+            ("attempt", runtime.attempt_id.as_str()),
+            ("frame", frame_text.as_str()),
+            ("batch_id", batch_id),
+        ],
+        Some(error),
+    );
 }
 
 /// Capture only for the exact admitted turn. Missing or late evidence remains incomplete.

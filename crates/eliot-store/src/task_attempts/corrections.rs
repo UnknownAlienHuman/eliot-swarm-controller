@@ -28,7 +28,6 @@ struct InputFence {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct InputReceipt {
     code: String,
     input: TaskInputCorrections,
