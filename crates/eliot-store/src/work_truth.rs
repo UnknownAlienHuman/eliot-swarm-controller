@@ -315,8 +315,10 @@ impl Store {
         Ok(None)
     }
 
-    /// Recover the preceding task when an older daemon recorded its generated
-    /// restart note as a SEND task. The choice comes from the retained binding.
+    /// Select the handoff task: the requested SEND, or the generation's selected
+    /// binding. A requested restart continuation is not a task, so the handoff
+    /// keeps the selected binding; the original is missing only when no usable
+    /// binding is retained.
     pub fn handoff_task_command(
         &self,
         agent: &str,
@@ -324,37 +326,19 @@ impl Store {
         requested: Option<&str>,
     ) -> Result<HandoffTaskBinding> {
         let selected = self.work_task_command(agent, generation)?;
-        let command = requested
-            .filter(|id| !id.is_empty())
-            .or(selected.as_deref());
-        let Some(id) = command else {
-            return Ok(HandoffTaskBinding::Keep);
-        };
-        if !result_page::is_restart_continuation_send(&self.connection, id)? {
-            return Ok(requested
-                .map(|id| HandoffTaskBinding::Select(id.to_owned()))
-                .unwrap_or(HandoffTaskBinding::Keep));
+        let requested = requested.filter(|id| !id.is_empty());
+        if let Some(id) = requested
+            && !result_page::is_restart_continuation_send(&self.connection, id)?
+        {
+            return Ok(HandoffTaskBinding::Select(id.to_owned()));
         }
-        let previous = self
-            .connection
-            .query_row(
-                "SELECT t.task_command FROM git_work_tasks t
-                 LEFT JOIN commands c ON c.id=t.task_command
-                 LEFT JOIN commands p ON p.id=c.parent_command
-                 LEFT JOIN restart_resume_intents r ON r.command_id=c.parent_command
-                 WHERE t.agent=?1 AND t.generation=?2 AND t.task_command<>?3
-                   AND COALESCE(r.continuation_brief,0)=0
-                   AND json_type(p.args,'$.continue_from_stop') IS NOT 'text'
-                 ORDER BY t.updated_at DESC,t.rowid DESC LIMIT 1",
-                params![parse_agent_id(agent)?, generation, id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        Ok(previous.map_or(
-            HandoffTaskBinding::MissingOriginal,
-            HandoffTaskBinding::Select,
-        ))
+        match selected {
+            Some(id) if !result_page::is_restart_continuation_send(&self.connection, &id)? => {
+                Ok(HandoffTaskBinding::Keep)
+            }
+            None if requested.is_none() => Ok(HandoffTaskBinding::Keep),
+            _ => Ok(HandoffTaskBinding::MissingOriginal),
+        }
     }
 
     /// Capture bounded Owner corrections in Store admission order.
