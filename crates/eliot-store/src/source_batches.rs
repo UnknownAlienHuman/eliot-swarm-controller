@@ -1314,6 +1314,40 @@ impl Store {
                     now,
                 )?);
             }
+            if stored.kind == "turn.unknown"
+                && stored.source == TASK_RUNTIME_SOURCE
+                && stored.data["reason"].as_str()
+                    == Some(eliot_core::limits::NATIVE_TERMINAL_UNCONFIRMED_REASON)
+                && let Some(turn_id) = stored.data["turn_id"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                && accepted
+            {
+                // An ACP error or stream loss with no proven process exit
+                // leaves the turn outcome unknown while the Attempt keeps
+                // running. Surface the existing unknown as an Owner wait on
+                // the established stall thread so the reviewer is visible;
+                // exit reconciliation clears it like any stall wait.
+                let subject = turn_recovery::task_stall_subject(&runtime.op_id, turn_id);
+                let open: bool = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages
+                     WHERE recipient=0 AND thread=?1 AND owner_wait_closed_at IS NULL)",
+                    [&subject],
+                    |row| row.get(0),
+                ));
+                if !open {
+                    let wait = eliot_core::api::OwnerWait {
+                        reason: eliot_core::limits::NATIVE_TERMINAL_UNCONFIRMED_REASON.to_owned(),
+                        next_step: format!(
+                            "Task {} turn {turn_id} has no proven native terminal after an ACP error (event {}). Swarm will accept a terminal for the same turn or reconcile its exit.",
+                            runtime.task, stored.seq,
+                        ),
+                        next_at_ms: None,
+                        owner_action: None,
+                    };
+                    coordination::sync_owner_wait_tx(tx, &subject, Some(&wait), now)?;
+                }
+            }
             committed.push(stored);
         }
         if diagnostics != 0 {
