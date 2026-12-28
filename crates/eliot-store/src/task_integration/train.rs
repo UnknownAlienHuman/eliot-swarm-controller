@@ -18,12 +18,22 @@ pub(super) struct Member {
 }
 
 impl TaskPublicationCandidate {
-    pub fn train_len(&self) -> Option<usize> {
-        self.train.as_ref().map(|train| train.members.len())
+    pub(super) fn source_checks(
+        &self,
+        conn: &Connection,
+        review_required: bool,
+    ) -> Result<Vec<(String, core::api::ProjectPolicyCheck)>> {
+        crate::check_runs::initial_checks(
+            conn,
+            &self.author.task,
+            self.workflow_rev,
+            review_required,
+            Some(&self.check_runs),
+        )
     }
 
-    pub fn has_checks(&self) -> bool {
-        !self.check_runs.is_empty()
+    pub fn train_len(&self) -> Option<usize> {
+        self.train.as_ref().map(|train| train.members.len())
     }
 
     pub fn train_members(&self) -> impl Iterator<Item = (&Self, &IntegrationRebuildInput)> {
@@ -109,9 +119,6 @@ impl Store {
 
 impl Train {
     pub(super) fn current(&self, conn: &Connection) -> Result<bool> {
-        if workflow_asks_owner(conn)?.1 {
-            return Ok(false);
-        }
         let Some(head) = self.members.first() else {
             return Ok(false);
         };
@@ -207,10 +214,7 @@ impl Train {
                 || ![&squash.base, &squash.tree, &squash.commit]
                     .into_iter()
                     .all(|oid| core::api::is_git_oid(oid))
-                || (source.base != squash.base
-                    && (squash.original_patch.is_none()
-                        || squash.original_patch != squash.rebuilt_patch
-                        || source.check_runs.is_empty()))
+                || (source.base != squash.base && (!squash.same_patch() || checks.is_empty()))
                 || (source.base == squash.base && source.tree != squash.tree)
                 || required_result_checks(conn, &source.author.task, source.workflow_rev)? != checks
             {
@@ -218,7 +222,9 @@ impl Train {
                     "Stack does not preserve the reviewed changes and required checks",
                 ));
             }
-            evidence.push(verify_admission(conn, source, transport)?);
+            // The Gate and Verdict authorize this source, not the stack.
+            // Patch equivalence above and the checked tip below cover its squash.
+            evidence.push(verify_source_admission(conn, source, transport)?);
             parent = &squash.commit;
         }
         let mut admission = evidence[0].clone();
@@ -229,6 +235,14 @@ impl Train {
                 || stack.tree != last.squash.tree
                 || stack.commit != *parent
                 || transport.advertised_oid != stack.base
+                || !db!(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM integration_steps
+                     WHERE id=?1 AND kind='merge_test' AND state='done' AND outcome='train_checked'
+                       AND observed_oid=?2 AND new_oid=?3 AND json_extract(admissions,'$.rebuild.tree')=?4
+                       AND json_extract(admissions,'$.check_runs')=json(?5))",
+                    params![self.merge_test, stack.base, stack.commit, stack.tree, encode_json(ids)?],
+                    |row| row.get::<_, bool>(0)
+                ))
             {
                 return Err(stale("Checked train differs from the outgoing range"));
             }
@@ -253,13 +267,11 @@ impl Store {
     pub fn integration_train(
         &self,
         step: &TaskIntegrationStep,
+        base: &str,
     ) -> Result<(TaskPublicationMode, Vec<(i64, TaskPublicationCandidate)>)> {
         self.ensure_committed_reads()?;
         let conn = &self.connection;
         let mode = publication_policy(conn, step)?.task_publication;
-        if workflow_asks_owner(conn)?.1 {
-            return Ok((mode, Vec::new()));
-        }
         let head = &step.candidate;
         let ticket = ticket_on(conn, &head.author.task)?;
         let end: Option<i64> = db!(conn.query_row(
@@ -281,6 +293,9 @@ impl Store {
         ));
         let mut rows = db!(statement.query(params![step.transport.common_dir, ticket, end]));
         let checks = required_result_checks(conn, &head.author.task, head.workflow_rev)?;
+        if checks.is_empty() {
+            return Ok((mode, Vec::new()));
+        }
         while let Some(row) = db!(rows.next()) {
             let task: String = db!(row.get(0));
             if db!(row.get::<_, String>(2)) != step.transport.repository {
@@ -308,7 +323,11 @@ impl Store {
             }
             members.push((db!(row.get(1)), candidate));
         }
-        if members.len() == 1 {
+        if members.len() == 1
+            && head.base == base
+            && head.check_runs.len() == checks.len()
+            && end.is_none()
+        {
             members.clear();
         }
         Ok((mode, members))
@@ -323,7 +342,6 @@ impl Store {
             IntegrationPhase::MergeTestSending | IntegrationPhase::PushPlanned
         ) || step.new_oid.is_none()
             || step.origin_wait_expired
-            || workflow_asks_owner(&self.connection)?.1
         {
             return Ok(None);
         }

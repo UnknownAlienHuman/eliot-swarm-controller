@@ -165,8 +165,11 @@ impl Router {
         // Selection is speculative. Pin a committed snapshot without taking
         // the writer while scanning tickets and checking each source receipt.
         let id = step.id.clone();
+        let main = base.to_owned();
         let (mode, prefix) = self
-            .read_snapshot(move |store| store.integration_train(&store.integration_step(&id)?))
+            .read_snapshot(move |store| {
+                store.integration_train(&store.integration_step(&id)?, &main)
+            })
             .await?;
         // Leave room for the operation marker under GitHub's 65,536 character
         // limit. Keep whole Tasks in FIFO order instead of cutting a PR body.
@@ -215,8 +218,7 @@ impl Router {
             };
             if candidate.base != parent
                 && (rebuilt.original_patch.is_none()
-                    || rebuilt.original_patch != rebuilt.rebuilt_patch
-                    || !candidate.has_checks())
+                    || rebuilt.original_patch != rebuilt.rebuilt_patch)
             {
                 break;
             }
@@ -226,11 +228,11 @@ impl Router {
                     Ok((candidate, prose))
                 })
                 .await?;
-            if self
-                .member_scope_finding(git, &candidate, &rebuilt)
-                .await?
-                .is_some()
-            {
+            if let Some(finding) = self.member_scope_finding(git, &candidate, &rebuilt).await? {
+                if members.is_empty() {
+                    return Err(Error::new(ErrorCode::NotAllowed, finding)
+                        .with_where("publication.admission.scope"));
+                }
                 break;
             }
             let (commit, message_bytes) = git
@@ -251,10 +253,6 @@ impl Router {
             rebuilt.commit = commit;
             parent.clone_from(&rebuilt.commit);
             members.push((ticket, candidate, rebuilt));
-        }
-        // The Git-compatible prefix can be shorter than the Store snapshot.
-        if members.len() == 1 && step.candidate.base == base {
-            members.clear();
         }
         Ok(members)
     }
@@ -331,9 +329,16 @@ impl Router {
         } else {
             git.fetch_tip().await?
         };
-        let members = self
+        let members = match self
             .stack_ready_prefix(step, &mut git, &base, &shutdown)
-            .await?;
+            .await
+        {
+            Err(error) if error.failure_where.as_deref() == Some("publication.admission.scope") => {
+                self.reject_scope(step, Some(&base), &error.message).await?;
+                return Ok(PublicationProgress::Idle);
+            }
+            result => result?,
+        };
         if publication_stopping(&shutdown) {
             return Ok(PublicationProgress::Idle);
         }

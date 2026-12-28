@@ -90,7 +90,26 @@ impl Router {
             let key = eliot_core::api::inference::sha256_hex(
                 eliot_core::workspace_path_key(input.common_dir).as_bytes(),
             );
-            let target = self.lock_check_cargo_target(key).await?;
+            // The target mutex is FIFO. Initial waiters already ahead of a
+            // rebuild yield the permit before arming, then join behind it.
+            // Recovery still goes straight to the target to drain its writer.
+            let priority = self
+                .inner
+                .workspaces
+                .check_lock(&format!(".integration-cargo/{key}"));
+            let rebuild = match phase {
+                CheckPhase::Rebuild(_) => Some(priority.lock().await),
+                CheckPhase::Initial(_) => None,
+            };
+            let target = loop {
+                let target = self.lock_check_cargo_target(key.clone()).await?;
+                if rebuild.is_some() || priority.try_lock().is_ok() {
+                    break target;
+                }
+                drop(target);
+                drop(priority.lock().await);
+            };
+            drop(rebuild);
             let mut store = self.inner.store.admission().await;
             if store.cargo_check_target_has_writer(&target.key)? {
                 store.set_check_custody_wait(&run.id, true, now_ms())?;

@@ -117,6 +117,7 @@ impl Store {
                 Ok(TaskAdmissionOutcome {
                     task_id: response.task_id.clone(),
                     receipt: admission_response(&response)?,
+                    requeue: response.status == TaskStatus::Queued,
                     response,
                     event_kind: match (cleanup, request.reject.is_some()) {
                         (true, true) => "task.workspace_cleanup_rejected",
@@ -125,7 +126,6 @@ impl Store {
                         (false, false) => "task.gate_approved",
                     },
                     events,
-                    requeue: false,
                 })
             })
         })

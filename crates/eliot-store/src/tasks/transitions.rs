@@ -774,6 +774,8 @@ pub(crate) fn apply_task_execution_state_tx(
         .map(|attempt| attempt.id.as_str());
     let changed = db!(tx.execute(
         "UPDATE tasks SET status=?2,gen=?3,
+             gate_wait=CASE WHEN ?2 IN ('done','cancelled','ready','running','review','checking')
+                 AND json_extract(gate_wait,'$.subject.kind')='merge' THEN NULL ELSE gate_wait END,
              queue_ticket=CASE WHEN ?4 OR ?2 IN ('held','done','cancelled','running','ready') THEN 0 ELSE queue_ticket END,
              counters=CASE WHEN gen<>?3 THEN json_set(counters,
                  '$.no_progress_turns',0,'$.no_progress',0,'$.review_rejects',0)
@@ -1135,7 +1137,7 @@ pub(crate) fn set_task_merge_gate_tx(
     task: &str,
     gate: Option<&str>,
 ) -> Result<()> {
-    set_task_gate_wait_tx(tx, task, "merge", gate, gate.map(|_| "integrating"))
+    set_task_gate_wait_tx(tx, task, "merge", gate, gate.map(|_| "queued"))
 }
 
 pub(crate) fn set_task_gate_wait_tx(
@@ -1147,7 +1149,8 @@ pub(crate) fn set_task_gate_wait_tx(
 ) -> Result<()> {
     let updated = db!(tx.execute(
         "UPDATE tasks SET gate_wait=?2,prev_status=CASE WHEN json_extract(?2,'$.state')='open' THEN ?4 ELSE NULL END
-         WHERE id=?1 AND (gate_wait IS NULL OR json_extract(gate_wait,'$.subject.kind')=?3)",
+         WHERE id=?1 AND (gate_wait IS NULL OR CASE WHEN json_valid(gate_wait)
+             THEN json_extract(gate_wait,'$.subject.kind')=?3 ELSE ?2 IS NULL AND ?3='merge' END)",
         params![task, gate, kind, wait_from],
     ));
     if updated == 0 && gate.is_some() {
@@ -1185,7 +1188,8 @@ pub(crate) fn record_publication_inputs_tx(
                 FROM project_registrations WHERE id=tasks.project_id)
          WHERE id=?1 RETURNING verdict_workflow_rev,
             (SELECT revision FROM project_registrations WHERE id=tasks.project_id),
-            json_extract(result,'$.workflow_rev'),verdict_publication_rev",
+            CASE WHEN json_type(result,'$.workflow_rev')='integer'
+                 THEN json_extract(result,'$.workflow_rev') END,verdict_publication_rev",
         [task], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
     )))
 }

@@ -52,15 +52,7 @@ impl Store {
                 Err(error) if error.code == ErrorCode::SourceIntegrity => error,
                 Err(error) => return Err(error),
             };
-            let mut events: Vec<_> = supersede_gate_tx(tx, &task, now)?.into_iter().collect();
-            advance(tx, StepFrom::Unsent, "failed", "outcome='integration_preflight',observed_oid=NULL,updated_at=?2", params![id, now])?;
-            crate::check_runs::close_external_ci_tx(tx, &task, id, now, false)?;
-            if integration_control_pending(tx, &task)? {
-                events.extend(settle_deferred_integration_controls_tx(tx, &task, false, now)?);
-            } else {
-                events.push(block_task_tx(tx, &task, Some(id), "integration_preflight", &decode_error, now)?);
-            }
-            Ok(events)
+            block_unreadable_tx(tx, &task, Some(id), &decode_error, now)
         })
     }
 
@@ -99,6 +91,15 @@ impl Store {
                     {
                         let event = recheck_workflow_tx(tx, &current, revision, &workflow, now)?;
                         return Ok(Some(vec![event]));
+                    }
+                    if reason == "integration_workflow_changed" {
+                        return merge_gate::refresh_gate_tx(
+                            tx,
+                            &current,
+                            workflow.gate.merge == "owner",
+                            now,
+                        )
+                        .map(Some);
                     }
                     if crate::projects::publication_revision(
                         tx,
@@ -170,6 +171,7 @@ fn can_recheck_source(tx: &Transaction<'_>, source: &TaskPublicationCandidate) -
         &source.author,
         source.workflow_rev,
         &source.check_runs,
+        source.source_checks(tx, task_summary(tx, &source.author.task)?.review)?,
     )?
     .is_some())
 }
@@ -243,6 +245,41 @@ fn recheck_workflow_tx(
     )
 }
 
+/// The caller has proved from journal columns that no sender owns the Step.
+pub(super) fn block_unreadable_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    step: Option<&str>,
+    error: &Error,
+    now: i64,
+) -> Result<Vec<Event>> {
+    if let Some(id) = step {
+        advance(
+            tx,
+            StepFrom::Unsent,
+            "failed",
+            "outcome='integration_preflight',observed_oid=NULL,updated_at=?2",
+            params![id, now],
+        )?;
+        crate::check_runs::close_external_ci_tx(tx, task, id, now, false)?;
+        if integration_control_pending(tx, task)? {
+            return Ok(
+                settle_deferred_integration_controls_tx(tx, task, false, now)?
+                    .into_iter()
+                    .collect(),
+            );
+        }
+    }
+    Ok(vec![block_task_tx(
+        tx,
+        task,
+        step,
+        "integration_preflight",
+        error,
+        now,
+    )?])
+}
+
 pub(super) fn block_task_tx(
     tx: &Transaction<'_>,
     task: &str,
@@ -313,7 +350,10 @@ pub(super) fn hold_publication_tx(
         sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
         return Ok(Vec::new());
     }
-    // A changed FIFO prefix also invalidates a train with the same workflow.
+    // Withdrawal changes the prefix, not the remaining Tasks' approvals.
+    if let Some(events) = discard_changed_train_tx(tx, step, now)? {
+        return Ok(events);
+    }
     if reason == "integration_workflow_changed"
         || step.candidate.workflow_rev < accepted_task_workflow(tx)?.0
         || crate::projects::publication_revision(tx, &summary.project_id)?
@@ -326,9 +366,6 @@ pub(super) fn hold_publication_tx(
     if error.failure_where.as_deref() == Some("publication.admission.checks")
         && !step.origin_wait_expired
     {
-        if let Some(events) = discard_changed_train_tx(tx, step, now)? {
-            return Ok(events);
-        }
         let sources = step
             .candidate
             .train_members()
@@ -346,7 +383,6 @@ pub(super) fn hold_publication_tx(
             }
         }
     }
-    let mut events: Vec<_> = supersede_gate_tx(tx, task, now)?.into_iter().collect();
     if step.origin_wait_expired {
         // This is the pre-send origin wait only. No sender ever owned the Step.
         let state = load_task_execution_state_on(tx, task)?;
@@ -360,22 +396,22 @@ pub(super) fn hold_publication_tx(
         params![step.id, reason, now],
     )?;
     supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
-    if reason == "integration_ci_deadline" {
+    let event = if reason == "integration_ci_deadline" {
         apply_publication_outcome_tx(
             tx,
             &load_task_execution_state_on(tx, task)?,
             IntegrationTaskOutcome::Blocked,
             now,
         )?;
-        events.push(insert_task_event(
+        insert_task_event(
             tx,
             now,
             "task.integration_ci_deadline",
             task,
             json!({"task_id":task,"step_id":step.id,"error_code":error.code,"error_message":error.message}),
-        )?);
+        )?
     } else {
-        events.push(block_task_tx(tx, task, Some(&step.id), reason, error, now)?);
-    }
-    Ok(events)
+        block_task_tx(tx, task, Some(&step.id), reason, error, now)?
+    };
+    Ok(vec![event])
 }

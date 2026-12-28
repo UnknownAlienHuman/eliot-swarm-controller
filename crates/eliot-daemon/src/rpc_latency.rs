@@ -923,7 +923,6 @@ mod writer {
             observe_processes(agent: &str, generation: i64, records: &[ProcessRecord], now: i64) -> Result<Vec<Event>>;
             observe_workspace_processes(agent: &str, target_generation: i64, snapshot: &ProcessSnapshot, now: i64) -> Result<Vec<Event>>;
             pause_unresolved_launch_probes(now: i64) -> Result<Vec<eliot_core::Event>>;
-            activate_approved_merge_gate(repository: &str) -> Result<Option<TaskPublicationWork>>;
             begin_integration_preparation(id: &str, now: i64) -> Result<()>;
             cancel_unpublished_integration(id: &str, now: i64) -> Result<Option<(Vec<Event>, bool)>>;
             finish_integration_rebuild(id: &str, scan: &SecretScanKey, now: i64) -> Result<(Vec<Event>, Option<String>)>;
@@ -934,7 +933,7 @@ mod writer {
             record_integration_current_base(id: &str, next: &str, observed: &str, now: i64) -> Result<(Vec<Event>, Option<String>)>;
             record_integration_squash(id: &str, push_id: &str, new_oid: &str, now: i64) -> Result<(Vec<Event>, Option<String>)>;
             release_expired_integration_review_reservation(task: &str, now: i64) -> Result<Option<Event>>;
-            requalify_invalidated_merge_gate(id: &str, now: i64) -> Result<Vec<Event>>;
+            refresh_merge_gates(now: i64) -> Result<Vec<Event>>;
             plan_task_start_readback(start: &CommandScope, readback_op_id: &str, now: i64) -> Result<TaskRuntimeIntent>;
             prepare_provider_hold_recovery(plan: &ProviderHoldRecovery, now: i64) -> Result<Vec<eliot_core::Event>>;
             edit_project_owner_decision(principal: &str, request: &eliot_core::api::ProjectOwnerDecisionEdit, policy: &eliot_core::SecretPolicy, now: i64) -> Result<eliot_core::api::ProjectOwnerDecisionRevision>;
@@ -1261,7 +1260,6 @@ mod writer {
             record_work_task(agent: &str, generation: i64, task_ref: &str, command: &Command, select: bool;) -> ();
             recover_on_restart(runtime_readbacks: &[AgentRuntimeReadback];) -> Vec<Event>;
             refresh_cleanup_branch_tip(expected: &ArtifactView, tip: &str) -> ();
-            refresh_task_publication_gate(step: &TaskIntegrationStep;) -> Vec<Event>;
             reject_conflicting_follower(head_id: &str, ticket: i64, candidate: &TaskPublicationCandidate, main: &str, detail: &str;) -> Vec<Event>;
             release_project_manager(principal: &str, request: &ProjectAssignmentReleaseRequest;) -> Change<ProjectAssignmentResult>;
             release_unsent_task_mail(admission: &TaskTurnAdmission) -> ();

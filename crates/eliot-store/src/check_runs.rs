@@ -370,7 +370,7 @@ impl Store {
             let required = if let Some(finding) = verification_rejection {
                 Err(Error::new(ErrorCode::SourceIntegrity, finding))
             } else {
-                required_result_checks(tx, &scope.task, workflow_rev)
+                initial_checks(tx, &scope.task, workflow_rev, task.review, None)
             };
             let checks = match required {
                 Ok(checks) => checks,
@@ -962,7 +962,7 @@ impl Store {
                         rejected = true;
                         (None, Some(finding))
                     } else {
-                        match required_result_checks(tx, &scope.task, workflow_rev) {
+                        match initial_checks(tx, &scope.task, workflow_rev, task.review && explanation.is_none(), None) {
                             Ok(checks) => {
                                 let mut ids = Vec::with_capacity(checks.len());
                                 for (check_id, command) in checks {
@@ -1489,7 +1489,6 @@ impl Store {
                 // Publication has no local Task retry transition. Keep the
                 // unsent Step fenced and surface its original writer by ID.
                 if matches!(state.status, TaskStatus::Queued | TaskStatus::Integrating)
-                    || state.held_reason.as_deref() == Some("gate:merge")
                 {
                     sync_check_custody_wait_tx(tx, &id, true, now)?;
                 }
@@ -1999,11 +1998,44 @@ pub(super) fn required_result_checks(
     Ok(current)
 }
 
+// Only reviewed changes have a later mandatory integration check. No-change
+// and unreviewed submissions still need their full original evidence.
+pub(super) fn initial_checks(
+    conn: &Connection,
+    task: &str,
+    revision: i64,
+    reviewed_change: bool,
+    frozen: Option<&[String]>,
+) -> Result<Vec<(String, ProjectPolicyCheck)>> {
+    let mut checks = required_result_checks(conn, task, revision)?;
+    // Retain the full set for pre-upgrade submissions and completed rebases.
+    if reviewed_change && frozen.is_none_or(|ids| ids.len() != checks.len()) {
+        let workflow = workflow_at_revision(conn, revision)?
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Missing frozen workflow"))?;
+        checks.retain(|(name, _)| workflow.checks[name].gate == "accept_review");
+    }
+    Ok(checks)
+}
+
 pub(crate) fn publication_check_receipts_on(
     conn: &Connection,
     scope: &CommandScope,
     workflow_rev: i64,
     ids: &[String],
+) -> Result<Vec<(String, String)>> {
+    check_receipts_on(
+        conn,
+        scope,
+        ids,
+        required_result_checks(conn, &scope.task, workflow_rev)?,
+    )
+}
+
+pub(super) fn check_receipts_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    ids: &[String],
+    required: Vec<(String, ProjectPolicyCheck)>,
 ) -> Result<Vec<(String, String)>> {
     let refuse = || {
         Error::new(
@@ -2012,7 +2044,6 @@ pub(crate) fn publication_check_receipts_on(
         )
         .with_where("publication.admission.checks")
     };
-    let required = required_result_checks(conn, &scope.task, workflow_rev)?;
     if required.len() != ids.len() {
         return Err(refuse());
     }
@@ -2042,12 +2073,13 @@ pub(super) fn stale_frozen_check_on(
     scope: &CommandScope,
     revision: i64,
     ids: &[String],
+    required: Vec<(String, ProjectPolicyCheck)>,
 ) -> Result<Option<(String, ProjectPolicyCheck)>> {
     // Admission may have refused a different member of this train. Recheck
     // the exact frozen IDs here, never the latest pass for a check name.
     let retry = publication_retry_id(scope, revision)?;
     let mut stale = None;
-    for (check, command) in required_result_checks(conn, &scope.task, revision)? {
+    for (check, command) in required {
         if passed_result_check_on(conn, scope, ids, &check, &command)?.is_some() {
             continue;
         }
@@ -2206,7 +2238,7 @@ pub(super) fn recheck_change_tx(
             "Expected a queued change",
         ));
     };
-    let required = required_result_checks(tx, task, revision)?;
+    let required = initial_checks(tx, task, revision, task_summary(tx, task)?.review, None)?;
     let same_workflow = *workflow_rev == revision;
     *workflow_rev = revision;
     let subject = change_check_subject(scope, base, tree, commit, revision);
@@ -2275,6 +2307,8 @@ pub(super) fn retry_task_checks_tx(
         )
     })?;
     let subject = check_result_subject(&result);
+    let reviewed_change =
+        matches!(result, TaskResult::Change { .. }) && task_summary(tx, task)?.review;
     let (scope, ids, workflow_rev) = match &mut result {
         TaskResult::Change {
             scope,
@@ -2300,7 +2334,8 @@ pub(super) fn retry_task_checks_tx(
         op_id: format!("{}-infra-{operation}", scope.op_id),
         ..scope.clone()
     };
-    for (check, command) in required_result_checks(tx, task, workflow_rev)? {
+    for (check, command) in initial_checks(tx, task, workflow_rev, reviewed_change, ids.as_deref())?
+    {
         let old = ids
             .iter()
             .flatten()
@@ -2436,7 +2471,8 @@ pub(super) fn retry_frozen_check_tx(
     let Some((index, check, raw, detector)) = original else {
         // A pre-upgrade pass may refer to a retired command. Rebuild the
         // same tree with the required command, preserving the other receipts.
-        if let Some((check, command)) = stale_frozen_check_on(tx, scope, revision, ids)?
+        let required = required_result_checks(tx, &scope.task, revision)?;
+        if let Some((check, command)) = stale_frozen_check_on(tx, scope, revision, ids, required)?
             && let Some(index) = ids
                 .iter()
                 .position(|id| result_check_id_matches(id, scope, &check))

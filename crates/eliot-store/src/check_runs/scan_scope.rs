@@ -39,42 +39,7 @@ pub(super) fn scan_scope_is_ready_on(
     {
         return Ok(true);
     }
-    if state.status != TaskStatus::Held
-        || state.held_reason.as_deref() != Some("gate:merge")
-        || !state.current_attempt.as_ref().is_some_and(|attempt| {
-            matches!(
-                attempt.status,
-                AttemptStatus::Parked | AttemptStatus::Stopped
-            )
-        })
-    {
-        return Ok(false);
-    }
-    // The current Attempt was fenced above and can be the parked Reviewer.
-    // The held Gate binds the scan to the frozen Candidate and outgoing Step.
-    Ok(db!(conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM integration_steps s JOIN tasks t ON t.id=s.task_id
-             WHERE s.id=?1 AND s.task_id=?2 AND s.rev=?3 AND s.gen=?4
-               AND s.kind='push_main' AND s.state='planned'
-               AND json_extract(t.gate_wait,'$.subject.kind')='merge'
-               AND json_extract(t.gate_wait,'$.subject.step_id')=s.id
-               AND json_extract(t.gate_wait,'$.subject.candidate')=json_extract(s.input,'$.commit')
-               AND json_extract(t.gate_wait,'$.subject.outgoing')=s.new_oid
-               AND json_extract(s.input,'$.base')=?5 AND json_extract(s.input,'$.tree')=?6
-               AND s.new_oid=?7
-        )",
-        params![
-            scope.op_id,
-            scope.task,
-            scope.rev,
-            scope.r#gen,
-            key.base,
-            key.tree,
-            key.tip
-        ],
-        |row| row.get(0),
-    )))
+    Ok(false)
 }
 
 pub(super) fn scan_scope_is_ready(state: &core::TaskExecutionState) -> bool {
