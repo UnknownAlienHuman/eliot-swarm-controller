@@ -116,10 +116,10 @@ pub fn process_profile_revision(
     // `capacity_scopes`). Never issue a legacy digest on a fresh revision or
     // trust it after drift.
     let mut identity = snapshot.clone();
-    if let Some(fields) = identity.as_object_mut() {
-        fields.remove("capacity_scopes");
-    }
-    if previous == profile_metadata_digest(&identity)? {
+    if let Some(fields) = identity.as_object_mut()
+        && fields.remove("capacity_scopes").is_some()
+        && previous == profile_metadata_digest(&identity)?
+    {
         return Ok(previous.to_owned());
     }
     if previous == profile_metadata_digest(snapshot)? {
@@ -396,10 +396,17 @@ impl RoutesDefinition {
             require_id(id, "account id")?;
             account.validate()?;
         }
-        let mut ids = BTreeSet::new();
+        let fallback = self
+            .route
+            .iter()
+            .map(|route| (route.id.as_str(), route.fallback.as_slice()))
+            .collect::<BTreeMap<_, _>>();
+        if fallback.len() != self.route.len() {
+            return Err(Error::new(ErrorCode::Invalid, "route ids must be unique"));
+        }
         let mut legacy_profiles = BTreeSet::new();
         for route in &self.route {
-            route.validate(&self.account, &mut ids)?;
+            route.validate(&self.account)?;
             if let Some(profile) = &route.legacy_profile
                 && !legacy_profiles.insert((&route.harness, profile, &route.account))
             {
@@ -408,10 +415,8 @@ impl RoutesDefinition {
                     "duplicate legacy profile route",
                 ));
             }
-            for fallback in &route.fallback {
-                if !ids.contains(fallback)
-                    && !self.route.iter().any(|candidate| candidate.id == *fallback)
-                {
+            for target in &route.fallback {
+                if !fallback.contains_key(target.as_str()) {
                     return Err(Error::new(
                         ErrorCode::Invalid,
                         "fallback references an unknown route",
@@ -419,11 +424,9 @@ impl RoutesDefinition {
                 }
             }
         }
-        for mapping in &self.legacy_account {
-            mapping.validate(&self.account)?;
-        }
         let mut mappings = BTreeSet::new();
         for mapping in &self.legacy_account {
+            mapping.validate(&self.account)?;
             if !mappings.insert((&mapping.harness, &mapping.legacy_account)) {
                 return Err(Error::new(
                     ErrorCode::Invalid,
@@ -431,23 +434,9 @@ impl RoutesDefinition {
                 ));
             }
         }
-        let fallback = self
-            .route
-            .iter()
-            .map(|route| {
-                (
-                    route.id.as_str(),
-                    route
-                        .fallback
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
         fn visit<'a>(
             node: &'a str,
-            graph: &BTreeMap<&'a str, Vec<&'a str>>,
+            graph: &BTreeMap<&'a str, &'a [String]>,
             active: &mut BTreeSet<&'a str>,
             done: &mut BTreeSet<&'a str>,
         ) -> bool {
@@ -458,9 +447,9 @@ impl RoutesDefinition {
                 return false;
             }
             active.insert(node);
-            let cycle = graph
-                .get(node)
-                .is_some_and(|edges| edges.iter().any(|next| visit(next, graph, active, done)));
+            let cycle = graph[node]
+                .iter()
+                .any(|next| visit(next, graph, active, done));
             active.remove(node);
             cycle
         }
@@ -560,15 +549,8 @@ impl RouteDefinition {
             && !is_scoped_profile_route_id(&self.id)
     }
 
-    fn validate(
-        &self,
-        accounts: &BTreeMap<String, AccountDefinition>,
-        ids: &mut BTreeSet<String>,
-    ) -> Result<()> {
+    fn validate(&self, accounts: &BTreeMap<String, AccountDefinition>) -> Result<()> {
         require_id(&self.id, "route id")?;
-        if !ids.insert(self.id.clone()) {
-            return Err(Error::new(ErrorCode::Invalid, "route ids must be unique"));
-        }
         require_text(&self.harness, "route harness")?;
         if !super::is_supported_harness(&self.harness) {
             return Err(Error::new(

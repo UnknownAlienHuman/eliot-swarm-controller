@@ -371,11 +371,7 @@ fn insert_definition(
 ) -> Result<()> {
     let encoded = serde_json::to_string(definition)
         .map_err(|_| Error::new(ErrorCode::Invalid, "definition could not be serialized"))?;
-    // Codec-1 rows decode straight into definition structs: a stored string
-    // or other scalar would fence the kind, so fail the write, not later
-    // reads. Codec-0 rows keep their legacy encodings for decode_accepted.
-    // The insert trigger is the backstop for out-of-band writes; this names
-    // the writer-side fault.
+    // Reject non-objects at the writer; the insert trigger guards out-of-band writes.
     if !is_json_object(&encoded) {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -511,10 +507,20 @@ pub fn is_definition_decode_failure(error: &Error) -> bool {
 
 fn decode_accepted<T: DeserializeOwned>(kind: &str, rev: i64, codec: i64, raw: &str) -> Result<T> {
     let decoded = match codec {
-        DEFINITION_CODEC if kind != TRIGGERS => serde_json::from_str(raw).ok(),
-        0 | DEFINITION_CODEC => serde_json::from_str(raw)
-            .ok()
-            .or_else(|| serde_json::from_value(legacy_definition(kind, raw)?).ok()),
+        0 | DEFINITION_CODEC => serde_json::from_str(raw).ok().or_else(|| {
+            if kind != TRIGGERS {
+                return None;
+            }
+            // A firing can still pin a folder definition predating removal
+            // of max_busy. Keep new edits and all other fields strict.
+            let mut value: Value = serde_json::from_str(raw).ok()?;
+            for trigger in value.get_mut("trigger")?.as_array_mut()? {
+                if let Some(folder) = trigger.get_mut("folder") {
+                    folder.as_object_mut()?.remove("max_busy");
+                }
+            }
+            serde_json::from_value(value).ok()
+        }),
         _ => None,
     };
     decoded.ok_or_else(|| {
@@ -524,45 +530,6 @@ fn decode_accepted<T: DeserializeOwned>(kind: &str, rev: i64, codec: i64, raw: &
         )
         .with_where(DEFINITION_DECODE_LOCATION)
     })
-}
-
-fn unwrap_legacy_json(value: &mut Value) -> Option<()> {
-    if let Value::String(text) = value {
-        *value = serde_json::from_str(text).ok()?;
-    }
-    Some(())
-}
-
-// Historical storage encoded route objects and, in some releases, whole
-// definitions as JSON strings. Only known retired fields are removed. Unknown
-// policy fields must never be silently ignored by a release that cannot apply them.
-fn legacy_definition(kind: &str, raw: &str) -> Option<Value> {
-    let mut value = serde_json::from_str(raw).ok()?;
-    unwrap_legacy_json(&mut value)?;
-    let object = value.as_object_mut()?;
-    if kind == TRIGGERS {
-        // Accepted revisions can still be pinned by a firing. Keep new edits strict.
-        for trigger in object.get_mut("trigger")?.as_array_mut()? {
-            if let Some(folder) = trigger.get_mut("folder") {
-                folder.as_object_mut()?.remove("max_busy");
-            }
-        }
-    } else if kind == ROUTES
-        && let Some(routes) = object.get_mut("route")
-    {
-        unwrap_legacy_json(routes)?;
-        for route in routes.as_array_mut()? {
-            unwrap_legacy_json(route)?;
-            route.as_object_mut()?.remove("turn_max_min");
-        }
-    } else if kind == WORKFLOW
-        && let Some(limits) = object.get_mut("limits")
-    {
-        let limits = limits.as_object_mut()?;
-        limits.remove("turn_max_min");
-        limits.remove("tool_max_min");
-    }
-    Some(value)
 }
 
 fn parse_definition<T: DeserializeOwned>(encoded: &str) -> Result<T> {
@@ -630,9 +597,7 @@ pub(super) fn current_agent_route_alias(
     }
     match resolve_route(conn, accepted.routes_rev, &routes, agent) {
         Ok(current) => Ok(Some(current)),
-        Err(error) if matches!(error.code, ErrorCode::ProfileError | ErrorCode::Conflict) => {
-            Ok(None)
-        }
+        Err(error) if error.code == ErrorCode::ProfileError => Ok(None),
         Err(error) => Err(error),
     }
 }

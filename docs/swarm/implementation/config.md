@@ -212,9 +212,9 @@ unreachable_polls = 3          # N неудачных опросов подря�
 
 ## Проверка и смена конфигурации
 
-Accepted Store rows carry a definition codec version independently of their revision. The legacy decoder handles stringified JSON and retired timer fields. A head with an unsupported codec or unreadable policy is unavailable at its recorded revision. The daemon still starts and serves Owner RPC. It keeps the accepted revision and skips bootstrap replacement or export for that definition. Unknown policy fields require a compatible release.
+Accepted Store rows carry a definition codec version independently of their revision. A head with an unsupported codec or unreadable policy is unavailable at its recorded revision. The daemon still starts and serves Owner RPC. It keeps the accepted revision and skips bootstrap replacement or export for that definition. Unknown policy fields require a compatible release.
 
-The Store upgrade repairs route arrays encoded as JSON text by the original migration 185. It preserves revision IDs and route order. Rows with other unreadable route shapes still use the Owner repair path.
+Migration 185 removes retired turn and tool timers. Migration 192 repairs route arrays encoded as JSON text by the original migration 185. Verify that the upgrade preserves revision IDs and route order. Both codecs 0 and 1 then read definition objects directly. Pinned folder triggers may still carry the retired `max_busy` field; new edits reject it.
 
 The applicable `routes.get`, `workflow.get`, `triggers.get` or `config.get` error names the blocked revision. The Owner can submit a compatible full definition through the corresponding `*.edit` with that revision as `expected_rev`. Existing Tasks retain their pinned revisions. Reading an incompatible pinned definition requires a release that supports its codec.
 

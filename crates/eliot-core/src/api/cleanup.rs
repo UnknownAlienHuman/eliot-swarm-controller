@@ -405,7 +405,7 @@ impl PlanContinuation {
         Ok(token)
     }
     pub fn decode(text: &str) -> Result<Self> {
-        let parsed = if let Some(encoded) = text
+        if let Some(encoded) = text
             .strip_prefix("c1_")
             .or_else(|| text.strip_prefix("c2_"))
         {
@@ -434,18 +434,10 @@ impl PlanContinuation {
                     "cleanup continuation is invalid",
                 ));
             }
-            parsed
-        } else {
-            // Older releases emitted the continuation state as JSON text.
-            // Some shells copied the JSON string quotes from the enclosing
-            // response as well, so accept that representation too.
-            serde_json::from_str::<PlanContinuation>(text)
-                .or_else(|_| {
-                    serde_json::from_str::<String>(text)
-                        .and_then(|unquoted| serde_json::from_str::<PlanContinuation>(&unquoted))
-                })
-                .map_err(|_| Error::new(ErrorCode::Invalid, "cleanup continuation is invalid"))?
-        };
+            return Ok(parsed);
+        }
+        let parsed: Self = serde_json::from_str(text)
+            .map_err(|_| Error::new(ErrorCode::Invalid, "cleanup continuation is invalid"))?;
         parsed.validate_fields()?;
         Ok(parsed)
     }

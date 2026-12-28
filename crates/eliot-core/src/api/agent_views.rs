@@ -2637,7 +2637,6 @@ pub struct DaemonHealthSummary {
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonSidebarResponse {
-    #[serde(deserialize_with = "kind_counts")]
     pub owner_inbox: BTreeMap<super::OwnerInboxKind, usize>,
     pub profile_command_issues: Vec<super::ProfileCommandIssue>,
     /// Same fleet-wide count as daemon.status, absent on older daemons.
@@ -2652,8 +2651,8 @@ pub struct DaemonStatusResponse {
     pub boot_recovery: Option<super::UpdateBootHealth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc_latency: Option<super::RpcLatencyReport>,
-    #[serde(default, deserialize_with = "kind_counts")]
-    pub owner_inbox: std::collections::BTreeMap<super::OwnerInboxKind, usize>,
+    #[serde(default)]
+    pub owner_inbox: BTreeMap<super::OwnerInboxKind, usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub harness_checks: Vec<super::HarnessCheckStatus>,
     #[serde(default)]
@@ -3171,36 +3170,6 @@ pub(super) fn required_text<'de, D: serde::Deserializer<'de>>(
     let value = String::deserialize(deserializer)?;
     text(&value).map_err(serde::de::Error::custom)?;
     Ok(value)
-}
-
-/// Decode an inbox-kind count map from a peer that may still know retired
-/// kinds. Older daemons seed every kind at zero, so a retired kind arrives
-/// as an unknown key with a zero count and is dropped; a nonzero count
-/// under an unknown key fails instead of being silently lost. This
-/// tolerance applies only to count maps: decision inputs stay strict and
-/// keep rejecting unknown kinds.
-fn kind_counts<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<BTreeMap<super::OwnerInboxKind, usize>, D::Error> {
-    let raw = BTreeMap::<String, usize>::deserialize(deserializer)?;
-    let mut counts = BTreeMap::new();
-    for (name, count) in raw {
-        match super::OwnerInboxKind::ALL
-            .iter()
-            .find(|kind| kind.as_str() == name)
-        {
-            Some(kind) => {
-                counts.insert(*kind, count);
-            }
-            None if count == 0 => {}
-            None => {
-                return Err(serde::de::Error::custom(format!(
-                    "unknown owner inbox kind {name} with nonzero count {count}"
-                )));
-            }
-        }
-    }
-    Ok(counts)
 }
 
 // The same small object-map adapter used by the existing result-read DTOs.

@@ -101,14 +101,6 @@ pub struct ProjectPolicyCheck {
     pub at_turn_end: Option<bool>,
 }
 
-impl ProjectPolicyCheck {
-    /// No wall-clock deadline: checks run until exit, cancellation or
-    /// lost authority. Kept for old receipt comparisons only.
-    pub fn fixed_deadline_ms(&self) -> i64 {
-        i64::MAX
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectPolicyBudget {
@@ -131,12 +123,6 @@ impl Default for ProjectPolicyBudget {
             max_audits: default_max_audits(),
             max_cost: None,
         }
-    }
-}
-
-impl ProjectPolicyBudget {
-    pub const fn effective_max_audits(&self) -> i64 {
-        self.max_audits
     }
 }
 
@@ -167,30 +153,23 @@ pub fn normalize_project_policy(
         return Ok(None);
     }
 
-    let policy = policy.unwrap_or_default();
-    let legacy_check_used = policy.check.is_none() && !legacy_check.is_empty();
-    let mut check = match policy.check {
-        Some(mut check) => {
-            if check.at_turn_end.is_none() && legacy_at_turn_end {
-                check.at_turn_end = Some(true);
-            }
-            Some(check)
-        }
-        None if !legacy_check.is_empty() => Some(ProjectPolicyCheck {
+    let mut policy = policy.unwrap_or_default();
+    let field = if policy.check.is_none() && !legacy_check.is_empty() {
+        policy.check = Some(ProjectPolicyCheck {
             argv: legacy_check.to_vec(),
             deadline_ms: None,
             check_timeout_retry_safe: false,
-            at_turn_end: legacy_at_turn_end.then_some(true),
-        }),
-        None => None,
+            at_turn_end: None,
+        });
+        "check"
+    } else {
+        "policy.check.argv"
     };
 
-    if let Some(configured) = &mut check {
-        let field = if legacy_check_used {
-            "check"
-        } else {
-            "policy.check.argv"
-        };
+    if let Some(configured) = &mut policy.check {
+        configured.at_turn_end = configured
+            .at_turn_end
+            .or(legacy_at_turn_end.then_some(true));
         if configured.argv.is_empty() {
             return Err(config_error_at(
                 source,
@@ -207,13 +186,15 @@ pub fn normalize_project_policy(
         configured.check_timeout_retry_safe = false;
     }
 
-    let legacy_rounds_used = policy.budget.max_rounds.is_none() && legacy_max_rounds.is_some();
-    let max_rounds = policy.budget.max_rounds.or(legacy_max_rounds);
-    if check.is_none() {
-        let check_required_by = if legacy_rounds_used {
-            Some("max_rounds")
-        } else if policy.budget.max_rounds.is_some() {
-            Some("policy.budget.max_rounds")
+    let rounds_field = if policy.budget.max_rounds.is_some() {
+        "policy.budget.max_rounds"
+    } else {
+        policy.budget.max_rounds = legacy_max_rounds;
+        "max_rounds"
+    };
+    if policy.check.is_none() {
+        let check_required_by = if policy.budget.max_rounds.is_some() {
+            Some(rounds_field)
         } else if policy.budget.max_cost.is_some() {
             Some("policy.budget.max_cost")
         } else if !policy.scope.is_empty() {
@@ -233,23 +214,21 @@ pub fn normalize_project_policy(
             ));
         }
     }
-    if max_rounds.is_some_and(|rounds| !(1..=MAX_PROJECT_CHECK_ROUNDS).contains(&rounds)) {
-        let field = if legacy_rounds_used {
-            "max_rounds"
-        } else {
-            "policy.budget.max_rounds"
-        };
+    if policy
+        .budget
+        .max_rounds
+        .is_some_and(|rounds| !(1..=MAX_PROJECT_CHECK_ROUNDS).contains(&rounds))
+    {
         return Err(config_error_at(
             source,
             offset,
-            &format!("projects.{id}.{field}"),
+            &format!("projects.{id}.{rounds_field}"),
             "must be between 1 and 16",
             ErrorCode::ProfileError,
         ));
     }
 
-    let max_audits = policy.budget.effective_max_audits();
-    if !(0..=8).contains(&max_audits) {
+    if !(0..=8).contains(&policy.budget.max_audits) {
         return Err(config_error_at(
             source,
             offset,
@@ -290,16 +269,7 @@ pub fn normalize_project_policy(
         }
     }
 
-    Ok(Some(ProjectPolicyConfig {
-        check,
-        budget: ProjectPolicyBudget {
-            max_rounds,
-            max_audits,
-            max_cost: policy.budget.max_cost,
-        },
-        scope: policy.scope,
-        check_inputs: policy.check_inputs,
-    }))
+    Ok(Some(policy))
 }
 
 /// Convert a projects settings value to its one canonical policy shape.
