@@ -95,19 +95,44 @@ fn warning_batch_id(native_id: &str, batch_id: &str) -> bool {
         })
 }
 
+fn receipt_seq(seq: Option<i64>, missing: &'static str) -> Result<i64> {
+    seq.ok_or_else(|| {
+        Error::new(ErrorCode::Unknown, missing).with_where("store.source_batch.receipt")
+    })
+}
+
+fn batch_ack(
+    first_seq: i64,
+    last_seq: i64,
+    cursor: Option<String>,
+    refused: Vec<usize>,
+) -> BatchAck {
+    BatchAck {
+        first_seq,
+        last_seq,
+        cursor,
+        dropped_unclassified: 0,
+        refused_native_fields: refused,
+        permission_refusal: None,
+        native_wake_cancel: None,
+    }
+}
+
+// Only native input receipts span the ACK, not derived command or observation events.
+fn committed_ack(events: &[Event], cursor: Option<String>, refused: Vec<usize>) -> BatchAck {
+    batch_ack(
+        events.first().map_or(0, |event| event.seq),
+        events.last().map_or(0, |event| event.seq),
+        cursor,
+        refused,
+    )
+}
+
 /// An exact retained singleton is acknowledged by its original sequence
 /// without a second event or a new source checkpoint.
 fn singleton_replay(seq: i64, refused: Vec<usize>) -> BatchCommit {
     BatchCommit {
-        ack: BatchAck {
-            first_seq: seq,
-            last_seq: seq,
-            cursor: None,
-            dropped_unclassified: 0,
-            refused_native_fields: refused,
-            permission_refusal: None,
-            native_wake_cancel: None,
-        },
+        ack: batch_ack(seq, seq, None, refused),
         events: Vec::new(),
         replayed: true,
     }
@@ -732,7 +757,13 @@ fn retained_task_ack_replays_only_the_same_native_fact() {
     );
 }
 
-fn validate_source_batch(batch: &SourceBatch, refused: &[usize]) -> Result<()> {
+// Freeze the sanitized events, including refused positions, before publication
+// changes their data. Task receipts additionally bind the frozen command scope.
+fn source_replay_payload(
+    batch: &SourceBatch,
+    refused: &[usize],
+    scope: Option<&core::CommandScope>,
+) -> Result<(Value, Vec<Vec<u8>>)> {
     if batch.events.is_empty() {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -764,7 +795,27 @@ fn validate_source_batch(batch: &SourceBatch, refused: &[usize]) -> Result<()> {
             ));
         }
     }
-    Ok(())
+    let mut scoped = scope.map(|scope| json!({"scope": scope}));
+    let mut events = Vec::with_capacity(batch.events.len());
+    let mut digests = Vec::with_capacity(batch.events.len());
+    for event in &batch.events {
+        let value = event.semantic_value();
+        if let Some(payload) = &mut scoped {
+            payload["event"] = value;
+            digests.push(canonical::digest(payload)?);
+            events.push(payload["event"].take());
+        } else {
+            digests.push(canonical::digest(&value)?);
+            events.push(value);
+        }
+    }
+    let mut payload = Value::Array(events);
+    if let Some(scope) = scope {
+        let mut bound = json!({"scope": scope});
+        bound["events"] = payload;
+        payload = bound;
+    }
+    Ok((payload, digests))
 }
 
 /// Bind sanitized facts and their replay digests to the authenticated runtime.
@@ -834,30 +885,22 @@ impl<'a> PreparedTaskSourceBatch<'a> {
                     "Task batch id was reused with different content or cursor",
                 ));
             }
-            let seq = |i: usize| -> Result<i64> {
-                db!(row.get::<_, Option<i64>>(i)).ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        "Task source batch receipt is missing a sequence",
-                    )
-                    .with_where("store.source_batch.receipt")
-                })
-            };
-            return Ok(Some(self.ack(seq(4)?, seq(5)?)));
+            let missing = "Task source batch receipt is missing a sequence";
+            return Ok(Some(self.ack(
+                receipt_seq(db!(row.get(4)), missing)?,
+                receipt_seq(db!(row.get(5)), missing)?,
+            )));
         }
         replay_task_batch(conn, self, restoring)
     }
 
     fn ack(&self, first_seq: i64, last_seq: i64) -> BatchAck {
-        BatchAck {
+        batch_ack(
             first_seq,
             last_seq,
-            cursor: self.batch.cursor.clone(),
-            dropped_unclassified: 0,
-            refused_native_fields: self.refused.clone(),
-            permission_refusal: None,
-            native_wake_cancel: None,
-        }
+            self.batch.cursor.clone(),
+            self.refused.clone(),
+        )
     }
 
     pub fn new(
@@ -897,20 +940,9 @@ impl<'a> PreparedTaskSourceBatch<'a> {
             },
             exact_secrets,
         )?;
-        validate_source_batch(&batch, &refused)?;
+        let (batch_payload, event_payload_digests) =
+            source_replay_payload(&batch, &refused, Some(&scope))?;
         let events = &batch.events;
-        // Move each semantic value from the per-event digest input into the
-        // ordered batch input, including refused positions in both digests.
-        let mut event_payload = json!({"scope": scope});
-        let mut event_payload_digests = Vec::with_capacity(events.len());
-        let mut semantic = Vec::with_capacity(events.len());
-        for event in events {
-            event_payload["event"] = event.semantic_value();
-            event_payload_digests.push(canonical::digest(&event_payload)?);
-            semantic.push(event_payload["event"].take());
-        }
-        let mut batch_payload = json!({"scope": scope});
-        batch_payload["events"] = Value::Array(semantic);
         let parents = events.iter().map(task_event_parent).collect();
         let mut encoded = Vec::with_capacity(events.len());
         for event in &mut batch.events {
@@ -974,13 +1006,13 @@ impl Store {
                 return Ok(None);
             }
             return Ok(Some(BatchAck {
-                first_seq,
-                last_seq,
-                cursor: batch.cursor.clone(),
                 dropped_unclassified: source.last_batch_dropped,
-                refused_native_fields: prepared.refused.clone(),
-                permission_refusal: None,
-                native_wake_cancel: None,
+                ..batch_ack(
+                    first_seq,
+                    last_seq,
+                    batch.cursor.clone(),
+                    prepared.refused.clone(),
+                )
             }));
         }
         let mut first = None;
@@ -1021,13 +1053,8 @@ impl Store {
             last = Some(seq);
         }
         Ok(first.zip(last).map(|(first_seq, last_seq)| BatchAck {
-            first_seq,
-            last_seq,
-            cursor: batch.cursor.clone(),
             dropped_unclassified: dropped,
-            refused_native_fields: Vec::new(),
-            permission_refusal: None,
-            native_wake_cancel: None,
+            ..batch_ack(first_seq, last_seq, batch.cursor.clone(), Vec::new())
         }))
     }
 
@@ -1107,32 +1134,26 @@ impl Store {
         if prepared.progress_only() {
             return self.task_progress_ack(&prepared);
         }
-        self.ensure_writer_healthy()?;
-        let result = self
-            .put_task_batch_inner(prepared, now, turn_capture.as_ref())
-            .map_err(source_batch_error);
-        self.fault_on_persistence_error(&result);
-        result
+        let mut change = self.commit_source_batch(|tx| {
+            Self::put_task_batch_tx(tx, prepared, now, turn_capture.as_ref())
+        })?;
+        change.events.sort_by_key(|event| event.seq);
+        Ok(change)
     }
 
-    fn put_task_batch_inner(
-        &mut self,
+    fn put_task_batch_tx(
+        tx: &Transaction<'_>,
         prepared: PreparedTaskSourceBatch<'_>,
         now: i64,
         turn_capture: Option<&task_attempts::TaskTurnCapture>,
     ) -> Result<Change<BatchAck>> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        if let Some(ack) = prepared.replay(&tx)? {
-            commit_transaction(tx, &self.write_faulted)?;
+        if let Some(ack) = prepared.replay(tx)? {
             return Ok(Change::without_events(ack));
         }
         let PreparedTaskSourceBatch {
             runtime,
             scope,
-            batch,
+            mut batch,
             refused,
             batch_digest,
             event_payload_digests,
@@ -1140,10 +1161,8 @@ impl Store {
             runtime_json,
             encoded,
         } = prepared;
-        let current = match super::task_attempts::require_current_task_scope_on(&tx, &scope) {
-            Ok(()) => {
-                super::task_attempts::task_source_runtime_on(&tx, &scope)?.as_ref() == Some(runtime)
-            }
+        let current = match task_attempts::require_current_task_scope_on(tx, &scope) {
+            Ok(()) => task_attempts::task_source_runtime_on(tx, &scope)?.as_ref() == Some(runtime),
             Err(error)
                 if matches!(
                     error.code,
@@ -1163,7 +1182,8 @@ impl Store {
         let mut diagnostics = 0_i64;
         let mut committed = Vec::with_capacity(batch.events.len());
         let mut observation_events = Vec::new();
-        for (index, (mut event, parent)) in batch.events.into_iter().zip(parents).enumerate() {
+        let events = std::mem::take(&mut batch.events);
+        for (index, (mut event, parent)) in events.into_iter().zip(parents).enumerate() {
             if core::TaskSourceBatch::is_progress_kind(&event.kind) {
                 continue;
             }
@@ -1177,7 +1197,7 @@ impl Store {
             }
             if event.kind == "turn.notice" && event.data["code"] == "task_turn_control_receipt" {
                 task_attempts::validate_turn_control_fact(
-                    &tx,
+                    tx,
                     runtime,
                     &scope,
                     &event,
@@ -1190,7 +1210,7 @@ impl Store {
                 && accepted
             {
                 observation_events.extend(task_attempts::settle_task_input_corrections(
-                    &tx, runtime, &scope, &event, now,
+                    tx, runtime, &scope, &event, now,
                 )?);
             }
             let parent = parent?;
@@ -1231,7 +1251,7 @@ impl Store {
             let family = if !accepted {
                 "source"
             } else if event.kind == "turn.native_child_usage" {
-                if update_child_usage(&tx, runtime, &event.data, &encoded[index])? {
+                if update_child_usage(tx, runtime, &event.data, &encoded[index])? {
                     continue;
                 }
                 "turn"
@@ -1247,25 +1267,21 @@ impl Store {
             {
                 fields.remove("task_hook_diagnostics");
             }
+            let data = event.data.take();
             let stored = insert_bound_task_event(
-                &tx,
-                EventInsert {
-                    ts: event.ts.unwrap_or(now),
-                    kind: &event.kind,
-                    family: Some(family),
-                    agent: None,
-                    generation: Some(runtime.r#gen),
-                    source: TASK_RUNTIME_SOURCE,
-                    native_id: Some(&event.native_id),
+                tx,
+                EventInsert::native(
+                    &batch,
+                    &event,
+                    data,
+                    family,
                     cursor,
-                    payload_digest: Some(&event_payload_digests[index]),
-                    subject: None,
-                    cause: None,
-                    data: event.data,
-                },
+                    &event_payload_digests[index],
+                    now,
+                ),
                 &scope,
                 &runtime.op_id,
-                !stale,
+                current,
                 payload,
             )?;
             if event.kind == "turn.completed" {
@@ -1279,18 +1295,18 @@ impl Store {
                         && accepted
                     {
                         observation_events.extend(native_operation::settle_first_terminal(
-                            &tx, runtime, turn_id, now,
+                            tx, runtime, turn_id, now,
                         )?);
                     }
                     coordination::sync_owner_wait_tx(
-                        &tx,
+                        tx,
                         &turn_recovery::task_stall_subject(&runtime.op_id, turn_id),
                         None,
                         now,
                     )?;
                 }
-                observation_events.extend(super::task_attempts::record_task_turn_observation_tx(
-                    &tx,
+                observation_events.extend(task_attempts::record_task_turn_observation_tx(
+                    tx,
                     runtime,
                     &scope,
                     &stored,
@@ -1310,33 +1326,21 @@ impl Store {
                 params![runtime.attempt_id,diagnostics]
             ));
         }
-        let first_seq = committed.first().map_or(0, |event| event.seq);
-        let last_seq = committed.last().map_or(0, |event| event.seq);
+        let ack = committed_ack(&committed, batch.cursor, refused);
         for event in &committed {
             observation_events.extend(task_attempts::settle_task_budget_receipt_tx(
-                &tx, &scope, event, now,
+                tx, &scope, event, now,
             )?);
         }
-        let ack = BatchAck {
-            first_seq,
-            last_seq,
-            cursor: batch.cursor,
-            dropped_unclassified: 0,
-            refused_native_fields: refused,
-            permission_refusal: None,
-            native_wake_cancel: None,
-        };
-        super::task_attempts::record_task_source_cursor_tx(
-            &tx,
+        task_attempts::record_task_source_cursor_tx(
+            tx,
             &runtime.op_id,
             &runtime_json,
             &ack,
             &batch.batch_id,
             &batch_digest,
         )?;
-        commit_transaction(tx, &self.write_faulted)?;
         committed.extend(observation_events);
-        committed.sort_by_key(|event| event.seq);
         Ok(Change {
             value: ack,
             events: committed,
@@ -1970,10 +1974,7 @@ impl Store {
     /// Commit one complete native batch, its reducer projections, derived
     /// command/turn facts, source cursor, and last-batch acknowledgement.
     pub fn put_batch(&mut self, batch: PreparedSourceBatch, now: i64) -> Result<BatchCommit> {
-        self.ensure_writer_healthy()?;
-        let result = self.put_batch_inner(batch, None, now);
-        self.fault_on_persistence_error(&result);
-        result
+        self.commit_source_batch(|tx| Self::put_batch_tx(tx, batch, None, now))
     }
 
     /// Commit ready tool observations in one FULL-WAL transaction. Each
@@ -2030,7 +2031,7 @@ impl Store {
                     .map_err(sql_error!(@ "RELEASE ready_tool_batch"))?;
                 outcomes.push(outcome);
             }
-            commit_source_batch(tx, &self.write_faulted)?;
+            commit_transaction(tx, &self.write_faulted)?;
             Ok(outcomes)
         })()
         .map_err(source_batch_error);
@@ -2048,30 +2049,27 @@ impl Store {
         batch: PreparedSourceBatch,
         now: i64,
     ) -> Result<BatchCommit> {
-        self.ensure_writer_healthy()?;
-        let result = self.put_batch_inner(batch, Some((producer, producer_generation)), now);
-        self.fault_on_persistence_error(&result);
-        result
+        let owner = (producer, producer_generation);
+        self.commit_source_batch(|tx| Self::put_batch_tx(tx, batch, Some(owner), now))
     }
 
-    fn put_batch_inner(
+    fn commit_source_batch<T>(
         &mut self,
-        batch: PreparedSourceBatch,
-        native_producer: Option<(&str, i64)>,
-        now: i64,
-    ) -> Result<BatchCommit> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| source_batch_error(sql_error!(error, "BEGIN IMMEDIATE")))?;
-        let result = Self::put_batch_tx(&tx, batch, native_producer, now);
-        match result {
-            Ok(commit) => {
-                commit_source_batch(tx, &self.write_faulted)?;
-                Ok(commit)
-            }
-            Err(error) => Err(source_batch_error(error)),
-        }
+        write: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error!(@ "BEGIN IMMEDIATE"))?;
+            let receipt = write(&tx)?;
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(receipt)
+        })()
+        .map_err(source_batch_error);
+        self.fault_on_persistence_error(&result);
+        result
     }
 
     fn put_batch_tx(
@@ -2098,17 +2096,8 @@ impl Store {
         if warning_singleton && let Some(object) = batch.events[0].data.as_object_mut() {
             object.insert("last_batch_id".to_owned(), json!(batch.batch_id.as_str()));
         }
-        validate_source_batch(&batch, &refused)?;
-        let replay_events: Vec<_> = batch
-            .events
-            .iter()
-            .map(core::NativeEvent::semantic_value)
-            .collect();
-        let event_payload_digests = replay_events
-            .iter()
-            .map(canonical::digest)
-            .collect::<Result<Vec<_>>>()?;
-        let replay_payload = Value::Array(replay_events);
+        let (replay_payload, event_payload_digests) =
+            source_replay_payload(&batch, &refused, None)?;
         let batch_digest = canonical::digest(&replay_payload)?;
         // Replay is frozen above. Only the published event is stripped, bounded or enriched.
         let agent_num = parse_agent_id(&batch.agent_id)?;
@@ -2318,27 +2307,20 @@ impl Store {
                         )?);
                     }
                 }
-                let ack = BatchAck {
-                    first_seq: source.last_batch_first_seq.ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::Unknown,
-                            "source batch ack is missing its first sequence",
-                        )
-                        .with_where("store.source_batch.receipt")
-                    })?,
-                    last_seq: source.last_batch_last_seq.ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::Unknown,
-                            "source batch ack is missing its last sequence",
-                        )
-                        .with_where("store.source_batch.receipt")
-                    })?,
-                    cursor: source.cursor,
-                    dropped_unclassified: source.last_batch_dropped,
-                    refused_native_fields: refused,
-                    permission_refusal: None,
-                    native_wake_cancel,
-                };
+                let mut ack = batch_ack(
+                    receipt_seq(
+                        source.last_batch_first_seq,
+                        "source batch ack is missing its first sequence",
+                    )?,
+                    receipt_seq(
+                        source.last_batch_last_seq,
+                        "source batch ack is missing its last sequence",
+                    )?,
+                    source.cursor,
+                    refused,
+                );
+                ack.dropped_unclassified = source.last_batch_dropped;
+                ack.native_wake_cancel = native_wake_cancel;
                 return Ok(BatchCommit {
                     ack,
                     events,
@@ -2454,7 +2436,8 @@ impl Store {
         let mut command_events = Vec::new();
         let mut provider_events = Vec::new();
         let mut dropped_unclassified = 0;
-        for (index, mut published) in batch.events.into_iter().enumerate() {
+        let events = std::mem::take(&mut batch.events);
+        for (index, mut published) in events.into_iter().enumerate() {
             if refused.binary_search(&index).is_ok() {
                 committed_events.push(insert_daemon_event(
                     tx,
@@ -2574,19 +2557,21 @@ impl Store {
             } else {
                 None
             };
-            let stored = insert_native_event(
+            let stored = insert_event(
                 tx,
-                NativeEventInsert {
-                    ts: native_event.ts.unwrap_or(now),
-                    native_event,
-                    family,
-                    agent: agent_num,
-                    generation: batch.generation,
-                    source: &batch.source,
-                    cursor,
-                    payload_digest: event_digest,
+                EventInsert {
+                    agent: Some(agent_num),
                     subject: Some(EventSubject::from(&next)),
                     cause: cause.clone(),
+                    ..EventInsert::native(
+                        &batch,
+                        native_event,
+                        native_event.data.clone(),
+                        family,
+                        cursor,
+                        event_digest,
+                        now,
+                    )
                 },
             )?;
             if !observed
@@ -2693,10 +2678,8 @@ impl Store {
                 params![projection.harness, scope, reference, dropped_unclassified]
             ));
         }
-        let first_seq = committed_events.first().map_or(0, |event| event.seq);
-        let last_seq = committed_events.last().map_or(0, |event| event.seq);
-        // The ACK spans one receipt per admitted input position, including
-        // refused native fields. Derived command rows follow that range.
+        let mut ack = committed_ack(&committed_events, batch.cursor, refused);
+        ack.dropped_unclassified = dropped_unclassified;
         for command_event in command_events {
             committed_events.push(command_event.commit(tx, agent_num, batch.generation, now)?);
         }
@@ -2719,35 +2702,32 @@ impl Store {
             source_state::commit_batch_receipt(
                 tx,
                 source_state::BatchReceiptWrite {
-                    cursor: batch.cursor.as_deref(),
-                    last_store_seq: last_seq,
+                    cursor: ack.cursor.as_deref(),
+                    last_store_seq: ack.last_seq,
                     batch_id: &batch.batch_id,
                     batch_digest: batch_digest.as_slice(),
-                    first_seq,
-                    last_seq,
+                    first_seq: ack.first_seq,
+                    last_seq: ack.last_seq,
                     state: source_state,
                     updated_at: now,
                     agent: agent_num,
                     generation: batch.generation,
                     source: &batch.source,
-                    dropped: dropped_unclassified,
+                    dropped: ack.dropped_unclassified,
                     replay: &encode_json(&replay_payload)?,
                 }
             ),
             "UPDATE source_state batch receipt"
         );
-        let native_wake_cancel =
-            read_native_wake_cancellation(tx, agent_num, batch.generation, first_seq, last_seq)?;
+        ack.native_wake_cancel = read_native_wake_cancellation(
+            tx,
+            agent_num,
+            batch.generation,
+            ack.first_seq,
+            ack.last_seq,
+        )?;
         Ok(BatchCommit {
-            ack: BatchAck {
-                first_seq,
-                last_seq,
-                cursor: batch.cursor,
-                dropped_unclassified,
-                refused_native_fields: refused,
-                permission_refusal: None,
-                native_wake_cancel,
-            },
+            ack,
             events: committed_events,
             replayed: false,
         })
@@ -2850,10 +2830,4 @@ fn source_batch_error(error: Error) -> Error {
     } else {
         error
     }
-}
-
-// If COMMIT fails, an explicit rollback proves no write. Otherwise preserve
-// the SQLite detail and let the source recover by its original batch id.
-fn commit_source_batch(tx: Transaction<'_>, write_faulted: &WriterFault) -> Result<()> {
-    commit_transaction(tx, write_faulted).map_err(source_batch_error)
 }

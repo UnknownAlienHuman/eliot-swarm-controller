@@ -77,19 +77,6 @@ impl<'a> DaemonEventInput<'a> {
     }
 }
 
-pub(crate) struct NativeEventInsert<'a> {
-    pub(crate) ts: i64,
-    pub(crate) native_event: &'a NativeEvent,
-    pub(crate) family: &'a str,
-    pub(crate) agent: i64,
-    pub(crate) generation: i64,
-    pub(crate) source: &'a str,
-    pub(crate) cursor: Option<&'a str>,
-    pub(crate) payload_digest: &'a [u8],
-    pub(crate) subject: Option<EventSubject>,
-    pub(crate) cause: Option<core::EventCause>,
-}
-
 /// Common direct/rule/script admission event boundary. The caller first binds
 /// the new command row; every returned event associated with that command uses
 /// this same compare-and-swap, including events without data.command_id.
@@ -429,27 +416,31 @@ pub(crate) fn event_subject_for_generation(
     Ok(Some(EventSubject::from(&agent)))
 }
 
-pub(crate) fn insert_native_event(
-    tx: &Transaction<'_>,
-    event: NativeEventInsert<'_>,
-) -> Result<Event> {
-    insert_event(
-        tx,
-        EventInsert {
-            ts: event.ts,
-            kind: &event.native_event.kind,
-            family: Some(event.family),
-            agent: Some(event.agent),
-            generation: Some(event.generation),
-            source: event.source,
-            native_id: Some(&event.native_event.native_id),
-            cursor: event.cursor,
-            payload_digest: Some(event.payload_digest),
-            subject: event.subject,
-            cause: event.cause,
-            data: event.native_event.data.clone(),
-        },
-    )
+impl<'a> EventInsert<'a> {
+    pub(crate) fn native(
+        batch: &'a SourceBatch,
+        event: &'a NativeEvent,
+        data: Value,
+        family: &'a str,
+        cursor: Option<&'a str>,
+        digest: &'a [u8],
+        now: i64,
+    ) -> Self {
+        Self {
+            ts: event.ts.unwrap_or(now),
+            kind: &event.kind,
+            family: Some(family),
+            agent: None,
+            generation: Some(batch.generation),
+            source: &batch.source,
+            native_id: Some(&event.native_id),
+            cursor,
+            payload_digest: Some(digest),
+            subject: None,
+            cause: None,
+            data,
+        }
+    }
 }
 
 pub(crate) fn insert_task_native_event(
