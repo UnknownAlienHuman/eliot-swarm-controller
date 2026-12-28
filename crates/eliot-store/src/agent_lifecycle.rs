@@ -996,8 +996,10 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
     for num in members {
         delete_db!(tx.execute("INSERT INTO deleted_agents VALUES (?1)", [num]));
     }
+    // Drive lookups from the selected IDs. On a fresh preflight connection
+    // SQLite otherwise scans Agent and command history for each tree.
     let retained_root: bool = delete_db!(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM deleted_agents d JOIN agents a ON a.root=d.id
+        "SELECT EXISTS(SELECT 1 FROM deleted_agents d CROSS JOIN agents a ON a.root=d.id
                        WHERE a.observe_only=1 AND a.id NOT IN (SELECT id FROM deleted_agents))",
         [],
         |row| row.get(0),
@@ -1030,7 +1032,7 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
                      OR (c.link_kind='handoff' AND p.method='swarm.handoff'))
              )
              INSERT INTO deleted_commands
-             SELECT s.id FROM selected s JOIN commands p ON p.id=s.id
+             SELECT s.id FROM selected s CROSS JOIN commands p ON p.id=s.id
              WHERE p.target IS NULL LIMIT ?2",
             params![
                 hierarchy::SELECTOR_LINK_KIND,
@@ -1046,7 +1048,7 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
     }
     command_count -= delete_db!(tx.execute(
         "WITH RECURSIVE shared(id) AS (
-             SELECT p.id FROM deleted_commands d JOIN commands p ON p.id=d.id
+             SELECT p.id FROM deleted_commands d CROSS JOIN commands p ON p.id=d.id
              WHERE p.target IS NULL AND EXISTS (
                  SELECT 1 FROM commands c WHERE c.parent_command=p.id
                    AND c.id NOT IN (SELECT id FROM deleted_commands))
@@ -1059,13 +1061,13 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
     ));
     let crossing: Option<String> = delete_db!(
         tx.query_row(
-            "SELECT p.id FROM deleted_commands d JOIN commands p ON p.id=d.id
+            "SELECT p.id FROM deleted_commands d CROSS JOIN commands p ON p.id=d.id
          WHERE EXISTS (SELECT 1 FROM commands c WHERE c.parent_command=p.id
                        AND c.id NOT IN (SELECT id FROM deleted_commands))
             OR EXISTS (SELECT 1 FROM switch_checkout_owners f
                        WHERE f.switch_command IN (p.id,p.parent_command))
          UNION ALL
-         SELECT p.id FROM deleted_commands d JOIN commands c ON c.id=d.id
+         SELECT p.id FROM deleted_commands d CROSS JOIN commands c ON c.id=d.id
          JOIN commands p ON p.id=c.parent_command
          WHERE p.id NOT IN (SELECT id FROM deleted_commands)
            AND (p.state NOT IN ('applied','failed','rejected','cancelled')
@@ -1089,7 +1091,7 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
     let ids: Vec<String> = tx
         .prepare(
             "WITH RECURSIVE tree(id,depth) AS (
-                 SELECT c.id,0 FROM deleted_commands d JOIN commands c ON c.id=d.id
+                 SELECT c.id,0 FROM deleted_commands d CROSS JOIN commands c ON c.id=d.id
                  WHERE c.parent_command IS NULL
                     OR c.parent_command NOT IN (SELECT id FROM deleted_commands)
                  UNION ALL
