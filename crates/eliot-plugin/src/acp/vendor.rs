@@ -40,6 +40,14 @@ pub trait OwnedNativeConfig: Send + Sync {
 
 /// The frozen launch plan of one generation, built by the vendor.
 pub trait AcpPlan: Send + Sync {
+    /// Perform native store checks only on real starts, never in validate_start.
+    fn prepare(&mut self, _until: tokio::time::Instant) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// A provider fragment can restrict model switches more narrowly than ACP.
+    fn model_scope(&self) -> Option<Vec<String>> {
+        None
+    }
     fn launch(&self) -> &NativeLaunch;
     fn policy(&self) -> &SecretPolicy;
     fn scope(&self) -> &str;
@@ -50,6 +58,10 @@ pub trait AcpPlan: Send + Sync {
     }
     /// The exact ACP `McpServer` stdio entry for session setup.
     fn mcp_server_entry(&self) -> Result<Value>;
+    /// A required bridge can finish connecting after the native session reply.
+    fn verify_mcp(&self, _until: tokio::time::Instant) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Verify `initialize` and the opened session against the frozen plan.
     /// The result is the readiness `effective` object; it carries `model`
     /// and, when known, `thought_level` (the effort selector's value).
@@ -79,6 +91,7 @@ pub struct PlanInput<'a> {
     /// The staged hook-discovery root, or the private instance directory
     /// when only validating a start.
     pub root: &'a Path,
+    pub store_root: Option<&'a Path>,
     pub task: Option<&'a TaskAttemptStartParams>,
 }
 
@@ -223,11 +236,35 @@ pub struct AcpVendor {
     pub hooks: Option<HookVendor>,
 }
 
-static VENDOR: OnceLock<&'static AcpVendor> = OnceLock::new();
+/// Additional methods exposed by an ACP implementation beyond the base driver.
+pub struct Extensions {
+    pub verbs: &'static [&'static str],
+    pub reader:
+        for<'a> fn(&'a crate::InitializeParams, &'a str, &'a Value) -> BoxFuture<'a, Result<Value>>,
+    pub catalogue: fn(&[super::ConfigOption]) -> Vec<eliot_core::api::HarnessModelEntry>,
+    pub child_update: fn(&Value) -> bool,
+    /// Manual compaction only: opaque message ID and lifecycle status.
+    pub manual_compaction: fn(&Value) -> Option<(&str, &str)>,
+    pub notice: fn(&Value, &str, &SecretPolicy) -> Option<Value>,
+    pub prompt_failure: fn(&Value, &SecretPolicy) -> Option<Value>,
+    pub steer: &'static str,
+}
+static VENDOR: OnceLock<(&'static AcpVendor, Option<&'static Extensions>)> = OnceLock::new();
+
+pub(crate) fn extensions() -> Option<&'static Extensions> {
+    VENDOR.get().and_then(|(_, extensions)| *extensions)
+}
 
 /// Install the plugin process's vendor. A second, different vendor is refused.
 pub fn install(vendor: &'static AcpVendor) -> Result<()> {
-    let installed = VENDOR.get_or_init(|| vendor);
+    install_with(vendor, None)
+}
+
+pub fn install_with(
+    vendor: &'static AcpVendor,
+    extensions: Option<&'static Extensions>,
+) -> Result<()> {
+    let (installed, _) = VENDOR.get_or_init(|| (vendor, extensions));
     if std::ptr::eq(*installed, vendor) {
         Ok(())
     } else {
@@ -245,7 +282,7 @@ pub fn install(vendor: &'static AcpVendor) -> Result<()> {
 pub fn vendor() -> &'static AcpVendor {
     VENDOR
         .get()
-        .copied()
+        .map(|(vendor, _)| *vendor)
         .expect("ACP vendor is installed at the plugin entry")
 }
 

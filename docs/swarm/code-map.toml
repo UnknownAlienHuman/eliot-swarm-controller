@@ -6491,10 +6491,9 @@ path = "plugins/opencode/src/"
 fate = "keep"
 stage = 0
 target = "plugins/opencode.md"
-take = "HTTP-клиент одного agent-сервера, prompt_with_delivery, interrupt, типизированный HttpOutcome, SSE-насос с backpressure"
-why = "reuse-map: переписать хост, оставить клиент; файлы без явного решения сохраняются по умолчанию"
+take = "OpenCode ACP vendor plan, scoped MCP proof, catalogue and retained-store readers"
+why = "3.6: OpenCode-specific behavior beside the shared ACP driver."
 src = "checked"
-edits = [{ stage = 12, what = "P6: declare NextInput, retire only verified legacy files after exact resume or adopted Task exit.", refs = ["plugins/opencode/src/host/start.rs:1132", "plugins/opencode/src/capabilities.rs:123", "crates/eliot-store/src/restart_queue.rs:21", "crates/eliot-daemon/src/plugin_host/host/startup.rs:600", "crates/eliot-daemon/src/plugin_host/host/instance_dir.rs:134", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:1782", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:2146"] }]
 
 [[entry]]
 path = "plugins/opencode/src/context_hooks.rs"
@@ -6505,57 +6504,35 @@ src = "checked"
 
 [[entry]]
 path = "plugins/opencode/src/events.rs"
-fate = "keep"
+fate = "delete"
 stage = 6
-target = "plugins/opencode.md"
-take = "Keep the OpenCode failure classifier and exact history evidence through the shared Runtime settlement cutover."
-why = "reuse-map: классификатор взять; сопутствующая логика по host переписывается (этап 6)"
+why = "3.6: the shared ACP driver owns the session, ordered stream and prompt fences."
 src = "checked"
-edits = [
-  { stage = 6, what = "Keep provider-specific failure classification and exact native history evidence as inputs to shared Runtime settlement.", refs = ["plugins/opencode/src/events.rs:30", "plugins/opencode/src/events.rs:3767-3793", "plugins/opencode/src/events.rs:3852", "plugins/opencode/src/events.rs:3852-3867", "plugins/opencode/src/events.rs:3854", "plugins/opencode/src/events.rs:3855", "plugins/opencode/src/events.rs:3856", "plugins/opencode/src/events.rs:3857", "plugins/opencode/src/events.rs:3867"] },
-  { stage = 12, what = "Preserve OpenCode turn usage accumulation during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["plugins/opencode/src/events.rs:3964"], symbols = ["HashMap::entry"] },
-]
 
 [[entry]]
 path = "plugins/opencode/src/host.rs"
-fate = "rewrite"
-stage = 6
+fate = "keep"
+stage = 0
 target = "plugins/opencode.md"
-take = "Keep the OpenCode entry points and Task binding under the host module."
-why = "The host wires the same stage 6 implementation in its private submodules."
+take = "OpenCode ACP vendor plan, scoped MCP proof, catalogue and retained-store readers"
+why = "3.6: OpenCode-specific behavior beside the shared ACP driver."
 src = "checked"
 
 [[entry]]
 path = "plugins/opencode/src/host/"
-fate = "rewrite"
-stage = 6
+fate = "keep"
+stage = 0
 target = "plugins/opencode.md"
-take = "Preserve prompt and interrupt behavior and the exact retained-session proofs required before safe resume."
-why = "Replace legacy host orchestration once detached Runtime carries its session and operation fences. Retire steer_input_removed only after equivalent uncertainty handling is wired."
+take = "OpenCode ACP vendor plan, scoped MCP proof, catalogue and retained-store readers"
+why = "3.6: OpenCode-specific behavior beside the shared ACP driver."
 src = "checked"
-edits = [
-  { stage = 6, what = "Reuse prompt_with_delivery and interrupt; move session/readiness evidence into the shared resume flow and keep approval, MCP and retained-session checks until equivalent evidence is wired.", refs = ["plugins/opencode/src/host/start.rs:657", "plugins/opencode/src/host/start.rs:827", "plugins/opencode/src/host/start.rs:1069", "plugins/opencode/src/host/start/resume.rs:18", "plugins/opencode/src/host/start/resume.rs:86", "plugins/opencode/src/host/start/resume.rs:140", "plugins/opencode/src/host/commands.rs:402", "plugins/opencode/src/host/commands.rs:544", "plugins/opencode/src/host/commands.rs:674", "plugins/opencode/src/native/client.rs:590", "plugins/opencode/src/native/client.rs:647"] },
-  { stage = 10, what = "Move the isolated model reader and ordinary Agent start/resume onto the same qualified credential selection. Preserve selector validation and the separate local-provider path before deleting native/auth.rs.", refs = ["plugins/opencode/src/host/models.rs:115-123", "plugins/opencode/src/host/start.rs:318", "plugins/opencode/src/host/start.rs:496-517", "plugins/opencode/src/host/start/resume.rs:18", "plugins/opencode/src/host/models.rs:292"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration", "start_auth_selector", "launch_start_session"] },
-  { stage = 12, what = "P1b: proven Agent daemon-loss expiry attempts bounded exit of the exact owned serve leader through the existing server cleanup. It does not confirm source drain or whole-family closure. Temporary loss, reattachment at the cutoff and watch failure do not dispatch this cleanup.", refs = ["plugins/opencode/src/host/runtime.rs:108-127", "plugins/opencode/src/host/runtime.rs:231-318", "plugins/opencode/src/host/runtime.rs:791", "plugins/opencode/src/host/runtime.rs:804"] },
-  { stage = 12, what = "P8b: Agent and Task share start replay, HTTP prompt to SSE association, retained session proof and SDK shutdown. Keep separate operation receipts and background reader handles. AgentSession reads HTTP and scope from OwnedServer. Local MCP config references the token supplied to owned serve.", refs = ["plugins/opencode/src/host/runtime.rs:65-78", "plugins/opencode/src/host/runtime.rs:344-421", "plugins/opencode/src/host/start.rs:226", "plugins/opencode/src/host/start.rs:562-581", "plugins/opencode/src/host/task.rs:556", "plugins/opencode/src/host/commands.rs:33-76", "plugins/opencode/src/host/commands.rs:377", "plugins/opencode/src/host/task.rs:409", "plugins/opencode/src/host/runtime.rs:805-849", "plugins/opencode/src/native/server.rs:169-201", "plugins/opencode/src/native/server.rs:639", "plugins/opencode/src/host/mcp.rs:337", "plugins/opencode/src/native/server.rs:985-991"], symbols = ["retained_start", "prompt_turn", "verify_retention", "AgentSession", "OwnedServer::http", "OwnedServer::native_scope", "render_managed_mcp_environment"] },
-  { stage = 12, what = "P8b1: ordinary inherit start/resume use the shared config proof without MCP inventory polling. Preserve Agent/Owner transport checks and strict Minimal/Goal/Task inventory paths; do not add a polling owner.", refs = ["plugins/opencode/src/host/start.rs:827", "plugins/opencode/src/host/start/resume.rs:86", "plugins/opencode/src/host/mcp.rs:7-80", "plugins/opencode/src/host/mcp.rs:238", "plugins/opencode/src/host/mcp.rs:262", "plugins/opencode/src/host/mcp.rs:362"], symbols = ["prove_agent_mcp", "gate_inherited_mcp_config", "gate_mcp_inventory", "verify_managed_mcp_transport"] },
-  { stage = 12, what = "P8g: propagate the frozen native-subagent policy on ordinary start/resume; retain deny readback/repair only for explicit deny, without a new child registry.", refs = ["plugins/opencode/src/host/start.rs:1001", "plugins/opencode/src/host/start/resume.rs:445-469"], symbols = ["session_subagent_deny_verified"] },
-  { stage = 12, what = "Check exact retained store identity, reader closure and per-artifact quiescence for paged session readback.", refs = ["plugins/opencode/src/host/archive.rs:33", "plugins/opencode/src/host/archive.rs:197", "plugins/opencode/src/native/login.rs:105", "plugins/opencode/src/native/server.rs:819", "plugins/opencode/src/native/server.rs:869", "plugins/codex/src/host/readers.rs:215", "crates/eliot-daemon/src/router/cleanup/reconciliation.rs:47", "crates/eliot-store/src/cleanup/reconciliation.rs:118"] },
-  { stage = 12, what = "P9e early Agent subtree cleanup: replace the childless refusal with the original persisted effect subject, exact same-store readback and affected outcomes. Preserve Agent quiescence and existing foreign bindings. P8g can enable delegation first; Task retained sessions do not call this Agent archive.", refs = ["plugins/opencode/src/host/archive.rs:88-232", "plugins/opencode/src/host/archive.rs:242-345", "plugins/opencode/src/host/archive.rs:356-420"] },
-]
 
 [[entry]]
 path = "plugins/opencode/src/host/task.rs"
-fate = "keep"
+fate = "delete"
 stage = 6
-target = "plugins/opencode.md"
-take = "Use the Task Attempt binding and retain exact native source and control receipts."
-why = "Binds the bounded OpenCode native transport and journal to one Task Attempt."
+why = "3.6: the shared ACP driver owns the session, ordered stream and prompt fences."
 src = "checked"
-edits = [
-  { stage = 10, what = "Move Task start and retained-session recovery to the selected credential replacement before removing the transfer. Keep the exact Attempt, native session and server custody binding.", refs = ["plugins/opencode/src/host/task.rs:781-786", "plugins/opencode/src/host/task.rs:838-864"], symbols = ["task_start", "AuthSetup", "start_auth_selector"] },
-  { stage = 12, what = "P8g: remove the Task-only allow refusal and hardcoded deny; use the frozen native-subagent policy and run denial readback only for explicit deny. Preserve native session, Attempt transport and existing park/check boundary.", refs = ["plugins/opencode/src/host/task.rs:615-623", "plugins/opencode/src/host/task.rs:710", "plugins/opencode/src/host/task.rs:767-808"], symbols = ["task_start", "subagent_deny_permissions"] },
-]
 
 [[entry]]
 path = "plugins/opencode/src/native/auth.rs"
@@ -6576,35 +6553,24 @@ src = "checked"
 
 [[entry]]
 path = "plugins/opencode/src/native/client.rs"
-fate = "keep"
+fate = "delete"
 stage = 6
-target = "plugins/opencode.md"
-take = "HttpOutcome, prompt_with_delivery, interrupt"
-why = "reuse-map: оставить клиент OpenCode"
+why = "3.6: the shared ACP driver owns the session, ordered stream and prompt fences."
 src = "checked"
-edits = [{ stage = 6, what = "Keep bounded HTTP prompt-with-delivery and interrupt outcomes under the shared Runtime effect contract.", refs = ["plugins/opencode/src/native/client.rs:590", "plugins/opencode/src/native/client.rs:647", "plugins/opencode/src/host/commands.rs:544", "plugins/opencode/src/host/commands.rs:674"] },
-  { stage = 12, what = "P9e early Agent subtree cleanup: expose exact descendants/relations from current complete retained-store inventory, not only has_children. Reconcile every frozen affected ID after the non-atomic root DELETE. Same API may act only on confirmed remaining owned subtree roots.", refs = ["plugins/opencode/src/native/client.rs:92-96", "plugins/opencode/src/native/client.rs:462-560"] },
-]
 
 [[entry]]
 path = "plugins/opencode/src/native/sse.rs"
-fate = "keep"
+fate = "delete"
 stage = 6
-target = "plugins/opencode.md"
-take = "Keep the bounded SSE pump, backpressure and oversized-frame classification."
-why = "The Runtime needs the existing bounded stream and gap evidence for OpenCode."
+why = "3.6: the shared ACP driver owns the session, ordered stream and prompt fences."
 src = "checked"
-edits = [{ stage = 6, what = "Reuse bounded SSE parsing, backpressure and structured gap diagnostics during Runtime replay.", refs = ["plugins/opencode/src/native/sse.rs:53", "plugins/opencode/src/native/sse.rs:149", "plugins/opencode/src/native/sse.rs:257"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/startup.rs"
-fate = "keep"
+fate = "delete"
 stage = 6
-target = "plugins/opencode.md"
-take = "метаданные таймингов старта через канал отладки"
-why = "The adapter uses phase timing as bounded startup diagnostics."
+why = "3.6: the shared ACP driver owns the session, ordered stream and prompt fences."
 src = "checked"
-edits = [{ stage = 6, what = "Keep startup phase timing as adapter diagnostics across the Runtime move. Treat the timings as diagnostic metadata only.", refs = ["plugins/opencode/src/native/startup.rs:5", "plugins/opencode/src/native/startup.rs:12", "plugins/opencode/src/native/startup.rs:25", "plugins/opencode/src/host/start.rs:210"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/usage.rs"
@@ -6918,22 +6884,18 @@ path = "plugins/opencode/src/native/mod.rs"
 fate = "keep"
 stage = 0
 target = "plugins/opencode.md"
-take = "HTTP-клиент одного agent-сервера, prompt_with_delivery, interrupt, типизированный HttpOutcome, SSE-насос с backpressure"
-why = "reuse-map: переписать хост, оставить клиент; файлы без явного решения сохраняются по умолчанию"
+take = "OpenCode private config, provider validation and store selection"
+why = "3.6: OpenCode-specific behavior beside the shared ACP driver."
 src = "checked"
-edits = [{ stage = 10, what = "Remove the auth module declaration and transfer re-exports after model discovery and both Runtime scopes use the replacement.", refs = ["plugins/opencode/src/native/mod.rs:1", "plugins/opencode/src/native/mod.rs:11-13"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/server.rs"
 fate = "keep"
 stage = 0
 target = "plugins/opencode.md"
-take = "HTTP-клиент одного agent-сервера, prompt_with_delivery, interrupt, типизированный HttpOutcome, SSE-насос с backpressure"
-why = "reuse-map: переписать хост, оставить клиент; файлы без явного решения сохраняются по умолчанию"
+take = "OpenCode private config, provider validation and store selection"
+why = "3.6: OpenCode-specific behavior beside the shared ACP driver."
 src = "checked"
-edits = [{ stage = 10, what = "Replace the pre-serve credential transfer for both Agent and Task callers. Preserve typed refusal and unknown outcomes, isolated roots, readiness and the separate local-provider path.", refs = ["plugins/opencode/src/native/server.rs:52-56", "plugins/opencode/src/native/server.rs:327", "plugins/opencode/src/native/server.rs:557-617", "plugins/opencode/src/native/server.rs:690-703"], symbols = ["AuthSetup", "AuthTransfer", "transfer_selected_integration"] },
-  { stage = 12, what = "P1b: account for owned serve spawned with stdin null and kill_on_drop(false) when retiring its Runtime. Existing explicit termination and platform custody remain the owners; dropping the handle or returning from a timer is not a native exit receipt.", refs = ["plugins/opencode/src/native/server.rs:624-656", "plugins/opencode/src/native/server.rs:981-1015"] },
-]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/settings_ui.rs"
@@ -7340,20 +7302,16 @@ src = "checked"
 
 [[entry]]
 path = "plugins/opencode/src/native/requests.rs"
-fate = "keep"
-stage = 0
-target = "plugins/opencode.md"
-take = "session/turn-bound offers; staged one-shot HTTP replies; validate permission/forms/answers against offered fields"
-why = "source-reviewed per-file native behavior is part of the qualified provider adapter and must not be hidden behind a blanket directory fate"
+fate = "delete"
+stage = 6
+why = "3.6: the shared ACP driver owns the session, ordered stream and prompt fences."
 src = "checked"
 
 [[entry]]
 path = "plugins/opencode/src/native/types.rs"
-fate = "keep"
-stage = 0
-target = "plugins/opencode.md"
-take = "native HTTP/SSE/provider/MCP/context-hook DTOs; header digests not plaintext; status and unknown context-limit semantics"
-why = "source-reviewed per-file native behavior is part of the qualified provider adapter and must not be hidden behind a blanket directory fate"
+fate = "delete"
+stage = 6
+why = "3.6: the shared ACP driver owns the session, ordered stream and prompt fences."
 src = "checked"
 
 [[entry]]

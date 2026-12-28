@@ -23,7 +23,7 @@ allowed_violations = []
 "plugins/codex/src" = 5
 "plugins/copilot/src" = 0
 "plugins/muse/src" = 5
-"plugins/opencode/src" = 2
+"plugins/opencode/src" = 0
 "plugins/qwen-code/src" = 0
 
 [store_owners]
@@ -49,5 +49,5 @@ spec = "docs/swarm/implementation/automata.md"
 "plugins/codex/src" = [["capabilities","discovery","events","history","host"]]
 "plugins/copilot/src" = []
 "plugins/muse/src" = [["capabilities","events","host","native","quota"]]
-"plugins/opencode/src" = [["events","host"],["local_provider","native"]]
+"plugins/opencode/src" = []
 "plugins/qwen-code/src" = []

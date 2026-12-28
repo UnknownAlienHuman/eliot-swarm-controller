@@ -1,15 +1,7 @@
-pub(crate) mod client;
 pub(crate) mod login;
 pub(crate) mod models;
-pub(crate) mod requests;
 pub(crate) mod server;
-pub(crate) mod sse;
-pub(crate) mod startup;
-pub(crate) mod types;
 pub(crate) mod usage;
-
-pub(crate) use client::{HttpOutcome, OpenCodeHttp};
-pub(crate) use server::{OwnedServer, SWARM_MCP_SERVER_NAME, ServerLaunch};
 
 #[expect(
     clippy::disallowed_types,
@@ -36,7 +28,7 @@ fn apply_store_roots(
     }
 }
 
-/// Use the same isolated config discovery for serve and both model readers.
+/// Use the same isolated config discovery for ACP and both model readers.
 #[expect(
     clippy::disallowed_types,
     reason = "This shared environment helper configures an OpenCode native child command."

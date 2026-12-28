@@ -83,9 +83,7 @@ pub(crate) fn model_list_argv() -> [&'static str; 3] {
 /// misbehaving child.
 pub(crate) const MAX_MODEL_LIST_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum variant ids kept per model; the installed inventory peaks at
-/// seven, so anything larger is a corrupt read, never a wider wardrobe.
-pub(crate) const MAX_VARIANTS_PER_MODEL: usize = 64;
+use crate::local_provider::MAX_VARIANTS_PER_MODEL;
 
 /// One catalogue model's presentation label and selectable variant ids.
 #[derive(Debug, Clone, PartialEq, Eq)]

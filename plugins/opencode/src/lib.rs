@@ -2,7 +2,6 @@
 
 pub mod capabilities;
 pub(crate) mod catalog_presentation;
-mod events;
 mod host;
 pub mod install;
 mod instructions;
@@ -12,7 +11,9 @@ mod profile_config;
 mod project_mcp;
 mod quota;
 
-pub use host::run_opencode;
+pub async fn run_opencode() -> eliot_core::Result<()> {
+    eliot_plugin::acp::host::run(host::vendor()?).await
+}
 
 #[cfg(any(windows, target_os = "linux"))]
 pub async fn run_attached_opencode(
@@ -20,5 +21,6 @@ pub async fn run_attached_opencode(
     requests: tokio::sync::mpsc::Receiver<(eliot_plugin::RpcRequest, eliot_plugin::PeerClient)>,
     attachment: eliot_plugin::peer::RuntimeAttachment,
 ) -> eliot_core::Result<()> {
-    host::run_attached(Some(binding), requests, Some(attachment)).await
+    eliot_plugin::acp::host::run_attached_runtime(host::vendor()?, binding, requests, attachment)
+        .await
 }

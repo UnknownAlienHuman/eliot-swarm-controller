@@ -115,7 +115,6 @@ pub fn declaration() -> HarnessCapabilities {
                 "5c8006f6cc425ea2ceca125f55562813c561de9c94a5673fb487996a99e85e7f",
             ],
         }),
-        turn_history_readback: Some(eliot_core::api::harness::TurnHistoryReadback::OwnedSnapshot),
         resume_config: true,
         manifest_extra_verbs: &["models"],
         compact: true,

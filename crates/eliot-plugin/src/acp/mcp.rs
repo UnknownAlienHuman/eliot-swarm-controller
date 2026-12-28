@@ -109,6 +109,12 @@ impl SwarmMcp {
         })
     }
 
+    /// A harness which also supports scoped CLI calls must give the shell
+    /// the same Attempt identity, never a fallback to the local Owner.
+    pub fn environment(&self) -> &[(OsString, OsString)] {
+        &self.environment
+    }
+
     /// The exact ACP `McpServer` stdio entry for `session/new` / `session/load`.
     pub fn entry(&self) -> Result<Value> {
         let command = self.command.to_str().ok_or_else(|| {
@@ -136,4 +142,11 @@ impl SwarmMcp {
             })).collect::<Vec<_>>(),
         }))
     }
+}
+
+/// Binds a one-use ACP bootstrap challenge to the credential actually used
+/// by the stdio bridge. No credential travels in the acknowledgement.
+pub fn bridge_receipt(nonce: &str, credential: &str) -> Result<[u8; 32]> {
+    eliot_core::canonical_json_sha256(&json!([nonce, credential]))
+        .map_err(|_| Error::new(ErrorCode::Internal, "MCP proof encoding failed"))
 }

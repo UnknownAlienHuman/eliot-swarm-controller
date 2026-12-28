@@ -123,6 +123,19 @@ pub async fn run_stdio(
             .map_err(|error| format!("{}: {}", error.code, error.message))?["principal"]
             == "owner"
     };
+    // Only an explicitly challenged ACP stdio bridge must prove live
+    // authentication here. Other transports can start before revision ACK.
+    let challenge = std::env::var("ELIOT_MCP_CHALLENGE")
+        .ok()
+        .filter(|_| require_attempt || require_agent);
+    if challenge.is_some() {
+        let identity = eliot_client::client_call(&data_dir, "api.identity", json!({}))
+            .await
+            .map_err(|_| "MCP bridge authentication failed")?;
+        if identity["principal"] != if require_attempt { "attempt" } else { "agent" } {
+            return Err("MCP bridge principal mismatch".into());
+        }
+    }
     let handler = EliotMcpHandler {
         data_dir,
         remote_http: false,
@@ -141,6 +154,23 @@ pub async fn run_stdio(
     let service = rmcp::service::serve_server(handler, transport)
         .await
         .map_err(|_| "mcp stdio initialization failed".to_owned())?;
+    if let Some(challenge) = challenge {
+        let (port, nonce) = challenge.split_once(':').ok_or("invalid MCP challenge")?;
+        let port = port.parse::<u16>().map_err(|_| "invalid MCP port")?;
+        let credential = std::env::var(if require_attempt {
+            "ELIOT_TASK_CREDENTIAL"
+        } else {
+            "ELIOT_AGENT_TOKEN"
+        })
+        .map_err(|_| "MCP credential unavailable")?;
+        let receipt = eliot_plugin::acp::mcp::bridge_receipt(nonce, &credential)
+            .map_err(|_| "MCP proof failed")?;
+        let socket =
+            std::net::UdpSocket::bind(("127.0.0.1", 0)).map_err(|_| "MCP proof socket failed")?;
+        socket
+            .send_to(&receipt, ("127.0.0.1", port))
+            .map_err(|_| "MCP proof failed")?;
+    }
     let _reason = service
         .waiting()
         .await

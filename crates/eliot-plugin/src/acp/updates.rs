@@ -9,13 +9,162 @@
 //! uninterrupted process and the exact Eliot turn prepared before dispatch,
 //! never across a resumed generation.
 //!
-//! Hooks, steer and inject are NOT ACP methods (the pinned schema has no
-//! such `x-method`); the later hook-callback increment will add its own
-//! binding. This module stays strictly inside the pinned ACP surface.
+//! Extensions such as a vendor's steering request are negotiated separately.
 
-use eliot_core::{SessionCost, SessionUsage, TurnUsage};
+use eliot_core::{
+    SessionCost, SessionUsage, TurnUsage,
+    requests::{Question, QuestionKind, QuestionOption, QuestionRequest},
+};
 use serde::Deserialize;
 use serde_json::Value;
+
+/// A form elicitation converted to the shared question contract. The schema
+/// is retained only in memory for exact reply validation and native encoding.
+#[derive(Clone, Debug)]
+pub(crate) struct ElicitationAsk {
+    pub tool_call_id: Option<String>,
+    pub message: String,
+    pub request: QuestionRequest,
+    pub schema: Value,
+}
+
+/// Convert the intentionally small JSON Schema subset emitted by OpenCode's
+/// ACP form questions. Unknown schemas are refused rather than flattened into
+/// answers that would not satisfy the native request.
+pub(crate) fn parse_elicitation(params: &Value) -> Option<ElicitationAsk> {
+    let body = params.as_object()?;
+    if body.get("mode").and_then(Value::as_str) != Some("form") {
+        return None;
+    }
+    let schema = body.get("requestedSchema")?.as_object()?;
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return None;
+    }
+    let properties = schema.get("properties")?.as_object()?;
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
+    let mut questions = Vec::with_capacity(properties.len());
+    for (id, property) in properties {
+        let property = property.as_object()?;
+        let (kind, options, free_entry, min_selections, max_selections) =
+            if let Some(variants) = property.get("oneOf").and_then(Value::as_array) {
+                let options = variants
+                    .iter()
+                    .map(schema_option)
+                    .collect::<Option<Vec<_>>>()?;
+                if options.is_empty() {
+                    return None;
+                }
+                (QuestionKind::Single, options, false, None, None)
+            } else if property.get("type").and_then(Value::as_str) == Some("string")
+                && let Some(variants) = property.get("enum").and_then(Value::as_array)
+            {
+                let options = variants
+                    .iter()
+                    .map(enum_option)
+                    .collect::<Option<Vec<_>>>()?;
+                (QuestionKind::Single, options, false, None, None)
+            } else if property.get("type").and_then(Value::as_str) == Some("array") {
+                let items = property.get("items")?;
+                let options = if let Some(values) = items.get("anyOf").and_then(Value::as_array) {
+                    values
+                        .iter()
+                        .map(schema_option)
+                        .collect::<Option<Vec<_>>>()?
+                } else {
+                    items
+                        .get("enum")?
+                        .as_array()?
+                        .iter()
+                        .map(enum_option)
+                        .collect::<Option<Vec<_>>>()?
+                };
+                if options.is_empty() {
+                    return None;
+                }
+                let minimum = property.get("minItems").and_then(Value::as_u64);
+                let maximum = property.get("maxItems").and_then(Value::as_u64);
+                (QuestionKind::Multiple, options, false, minimum, maximum)
+            } else {
+                let kind = match property.get("type").and_then(Value::as_str)? {
+                    "string" => QuestionKind::Text,
+                    "number" | "integer" => QuestionKind::Number,
+                    "boolean" => QuestionKind::Boolean,
+                    _ => return None,
+                };
+                (kind, Vec::new(), kind == QuestionKind::Text, None, None)
+            };
+        let title = property
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let description = property
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let is_required = required.contains(&id.as_str());
+        let prompt = match (is_required, description) {
+            (true, Some(description)) => Some(format!("Required. {description}")),
+            (true, None) => Some("Required".to_owned()),
+            (false, description) => description,
+        };
+        questions.push(Question {
+            id: id.clone(),
+            kind,
+            title,
+            prompt,
+            options,
+            free_entry,
+            is_secret: false,
+            min_selections,
+            max_selections,
+        });
+    }
+    if questions.is_empty() {
+        return None;
+    }
+    Some(ElicitationAsk {
+        tool_call_id: body
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned),
+        message: body.get("message").and_then(Value::as_str)?.to_owned(),
+        request: QuestionRequest { questions },
+        schema: Value::Object(schema.clone()),
+    })
+}
+
+fn enum_option(value: &Value) -> Option<QuestionOption> {
+    let id = value.as_str()?;
+    Some(QuestionOption {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        description: None,
+    })
+}
+
+fn schema_option(value: &Value) -> Option<QuestionOption> {
+    let entry = value.as_object()?;
+    let id = entry.get("const")?.as_str()?;
+    Some(QuestionOption {
+        id: id.to_owned(),
+        label: entry
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .to_owned(),
+        description: entry
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
+}
 
 use crate::acp::ConfigOption;
 

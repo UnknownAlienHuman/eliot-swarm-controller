@@ -86,12 +86,11 @@ fn admit_cancel(state: &events::State, turn_id: &str, owner_control: bool) -> Re
 }
 
 async fn wait_for_association(
-    association: oneshot::Receiver<Result<()>>,
+    association: oneshot::Receiver<Result<Value>>,
     deadline: Instant,
-    turn: &str,
 ) -> Result<Value> {
     match timeout_at(deadline, association).await {
-        Ok(Ok(Ok(()))) => Ok(json!({"state": "applied", "turn_id": turn})),
+        Ok(Ok(Ok(receipt))) => Ok(receipt),
         Ok(Ok(Err(error))) if error.code == ErrorCode::NativeRejected => Ok(json!({
             "state": "rejected",
             "code": error.code,
@@ -115,15 +114,17 @@ fn send_preparation_error(error: Error) -> Error {
         .with_where(super::vendor::site("send.prepare"))
 }
 
-pub(crate) struct DeferredSteer {
+pub(crate) struct DeferredControl {
     pub generation: i64,
+    pub verb: AgentCommandVerb,
     pub command_id: String,
     pub turn_id: String,
     pub receiver: oneshot::Receiver<Result<Value>>,
 }
 
-pub(crate) enum SteerStart {
-    Deferred(DeferredSteer),
+pub(crate) enum DispatchOutcome {
+    Immediate(Value),
+    Deferred(DeferredControl),
 }
 
 /// Advertised values for one config option id from a session open
@@ -155,8 +156,8 @@ enum Readiness {
     Unavailable,
     Ready,
     Stopped,
-    /// The original start was acknowledged, but a later Configure is unresolved.
-    ConfigureUnknown,
+    /// The original start was acknowledged, but a later control write is unresolved.
+    ControlUnknown,
 }
 
 pub(crate) struct Session {
@@ -181,6 +182,8 @@ pub(crate) struct Session {
     /// Required writes must name one of these; anything else rejects
     /// before any native write.
     advertised_models: Vec<String>,
+    model_scope: Option<Vec<String>>,
+    steering: bool,
     /// Advertised `thought_level` option values, refreshed like the models.
     advertised_levels: Vec<String>,
     /// Tracked native selectors: the base model id and thought level this
@@ -210,7 +213,24 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn refresh_advertised_options(&mut self, options: &[ConfigOption]) {
+    pub async fn catalogue(&self) -> Result<Vec<eliot_core::api::HarnessModelEntry>> {
+        if !self.ready_for_dispatch() || *self.stream.borrow() != StreamState::Open {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "ACP session catalogue is unavailable",
+            ));
+        }
+        let mut models = self.state.lock().await.catalogue.clone();
+        if let Some(scope) = &self.model_scope {
+            models.retain(|m| scope.contains(&m.id));
+        }
+        Ok(models)
+    }
+
+    async fn refresh_advertised_options(&mut self, options: &[ConfigOption]) {
+        if let Some(ext) = super::vendor::extensions() {
+            self.state.lock().await.catalogue = (ext.catalogue)(options);
+        }
         self.advertised_models = advertised_option_values(Some(options), "model");
         self.advertised_levels = advertised_option_values(Some(options), vendor().effort_option);
     }
@@ -234,10 +254,8 @@ impl Session {
     }
 
     pub(crate) fn runtime_agent_start_identity(&self, start: &str) -> Option<(&str, &str)> {
-        if !matches!(
-            self.readiness,
-            Readiness::Ready | Readiness::ConfigureUnknown
-        ) || self.native.transport.process_exit_observed()
+        if !matches!(self.readiness, Readiness::Ready | Readiness::ControlUnknown)
+            || self.native.transport.process_exit_observed()
             || self.scope.is_empty()
             || self.conversation.is_empty()
         {
@@ -331,8 +349,10 @@ impl Session {
             mcp_config,
             readiness: Readiness::Unavailable,
             steer_inflight: None,
+            steering: false,
             stop: None,
             advertised_models: Vec::new(),
+            model_scope: plan.model_scope(),
             advertised_levels: Vec::new(),
             current_base: effective_base,
             current_level: effective_level,
@@ -345,6 +365,7 @@ impl Session {
         peer: &PeerClient,
         credential: &str,
         owner_rules: Option<&str>,
+        start_deadline: Instant,
     ) -> Result<Value> {
         let task = self.state.lock().await.is_task();
         if !task {
@@ -357,7 +378,7 @@ impl Session {
                 super::vendor::label(),
                 "ACP",
                 "conversation",
-                TIMEOUT,
+                TIMEOUT.min(start_deadline.saturating_duration_since(Instant::now())),
             )
             .await?;
         }
@@ -375,18 +396,22 @@ impl Session {
             self.client.clone(),
             hooks,
         )));
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = (Instant::now() + TIMEOUT).min(start_deadline);
+        let mut capabilities = json!({
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+            "auth": {"terminal": false},
+        });
+        if super::vendor::extensions().is_some() {
+            capabilities["elicitation"] = json!({"form":{}});
+        }
         let init_value = self
             .client
             .call(
                 "initialize",
                 json!(AcpInitialize {
                     protocol_version: 1,
-                    client_capabilities: json!({
-                        "fs": {"readTextFile": false, "writeTextFile": false},
-                        "terminal": false,
-                        "auth": {"terminal": false},
-                    }),
+                    client_capabilities: capabilities,
                     client_info: ClientInfo {
                         name: vendor().client_name,
                         version: env!("CARGO_PKG_VERSION")
@@ -395,6 +420,7 @@ impl Session {
                 deadline,
             )
             .await?;
+        self.steering = init_value.pointer("/_meta/steering/supported") == Some(&Value::Bool(true));
         let init: InitializeResult = serde_json::from_value(init_value).map_err(|_| {
             Error::new(
                 ErrorCode::Unknown,
@@ -420,13 +446,16 @@ impl Session {
                 ),
             ));
         }
+        let mcp_servers = match plan.mcp_server_entry()? {
+            Value::Null => Vec::new(),
+            entry => vec![entry],
+        };
         let session = if let Some(resume) = plan.resume() {
             // The load reply is fenced in wire order behind the history
             // replay it precedes: the event task discards validated
             // matching-session history until that reply is consumed, and
             // only then publishes the outcome here. Never gate on the
             // bare RPC return, which can overtake queued history.
-            let mcp_server = plan.mcp_server_entry()?;
             let resume_method = if init.supports_resume() {
                 "session/resume"
             } else {
@@ -435,14 +464,14 @@ impl Session {
             let resume_params = if init.supports_resume() {
                 json!(SessionResumeParams {
                     cwd: json!(plan.launch().cwd),
-                    mcp_servers: vec![mcp_server],
+                    mcp_servers,
                     session_id: resume.to_owned(),
                     meta: owner_rules_meta.clone(),
                 })
             } else {
                 json!(SessionLoadParams {
                     cwd: json!(plan.launch().cwd),
-                    mcp_servers: vec![mcp_server],
+                    mcp_servers,
                     session_id: resume.to_owned(),
                     meta: owner_rules_meta.clone(),
                 })
@@ -555,7 +584,7 @@ impl Session {
                     "session/new",
                     json!(SessionNewParams {
                         cwd: json!(plan.launch().cwd),
-                        mcp_servers: vec![plan.mcp_server_entry()?],
+                        mcp_servers,
                         meta: owner_rules_meta,
                     }),
                     deadline,
@@ -571,6 +600,8 @@ impl Session {
                 )
             })?
         };
+        plan.verify_mcp(start_deadline).await?;
+        let deadline = (Instant::now() + TIMEOUT).min(start_deadline);
         let mut effective = plan.check_session(&init, &session)?;
         self.current_base = effective
             .get("model")
@@ -592,13 +623,12 @@ impl Session {
             .map(str::to_owned);
         let effort_option = vendor().effort_option;
         // Keep the advertised values as metadata for the observed selectors.
-        self.refresh_advertised_options(session.config_options.as_deref().unwrap_or_default());
+        self.refresh_advertised_options(session.config_options.as_deref().unwrap_or_default())
+            .await;
         let config_writes = plan.config_writes();
-        let catalogue_omits_model = !config_writes.is_empty()
-            && !self
-                .advertised_models
-                .iter()
-                .any(|id| id == &self.current_base);
+        let catalogue_omits_model = config_writes
+            .iter()
+            .any(|(key, value)| key == "model" && !self.advertised_models.contains(value));
         self.conversation = session.session_id.clone();
         {
             let mut state = self.state.lock().await;
@@ -629,7 +659,7 @@ impl Session {
             let options = self
                 .write_config_option(&config_id, &value, deadline)
                 .await?;
-            self.refresh_advertised_options(&options);
+            self.refresh_advertised_options(&options).await;
             if config_id == "model" {
                 self.current_base = current_option_value(&options, "model").ok_or_else(|| {
                     Error::new(
@@ -637,7 +667,8 @@ impl Session {
                         format!("{} model was not read back", super::vendor::label()),
                     )
                 })?;
-            } else if config_id == effort_option {
+            }
+            if config_id == effort_option || config_id == "model" {
                 self.current_level = current_option_value(&options, effort_option);
             }
             if let Some(current) = current_option_value(&options, "model") {
@@ -689,11 +720,17 @@ impl Session {
             }
         }
         effective["model_verified"] = Value::Bool(true);
-        let effective = with_model_catalogue_diagnostic(effective, catalogue_omits_model);
-        let effective = with_context_points(
-            effective,
-            &[InjectPoint::NextInput, InjectPoint::TurnSafePoint],
-        );
+        let mut effective = with_model_catalogue_diagnostic(effective, catalogue_omits_model);
+        if super::vendor::extensions().is_some() {
+            effective["effort"] = json!(self.current_level);
+            effective["effort_verified"] = json!(true);
+        }
+        if effective.get("context_points").is_none() {
+            effective = with_context_points(
+                effective,
+                &[InjectPoint::NextInput, InjectPoint::TurnSafePoint],
+            );
+        }
         if *self.stream.borrow() != StreamState::Open {
             return Err(Error::new(
                 ErrorCode::Unknown,
@@ -796,27 +833,46 @@ impl Session {
         self.stop_operation(op_id.to_owned()).await
     }
 
-    pub async fn command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        match &params.verb {
+    pub async fn command(&mut self, params: AgentCommandParams) -> Result<DispatchOutcome> {
+        let result = match &params.verb {
             AgentCommandVerb::Send => self.send(params).await,
             AgentCommandVerb::Configure => self.configure(params).await,
-            AgentCommandVerb::Steer => Err(Error::new(
-                ErrorCode::Internal,
-                format!(
-                    "{} steer must use the deferred host response path",
-                    super::vendor::label()
-                ),
-            )),
+            AgentCommandVerb::Steer => return self.begin_steer(params).await,
             AgentCommandVerb::Interrupt => self.interrupt(params).await,
-            AgentCommandVerb::Approve | AgentCommandVerb::Deny => self.reply_request(params).await,
+            AgentCommandVerb::Approve | AgentCommandVerb::Deny | AgentCommandVerb::Answer => {
+                self.reply_request(params).await
+            }
+            AgentCommandVerb::Compact
+                if super::vendor::extensions().is_some()
+                    && params.turn_id.is_none()
+                    && params.request_id.is_none() =>
+            {
+                let command = vendor()
+                    .compact_command
+                    .ok_or_else(|| Error::new(ErrorCode::Unsupported, "No ACP compact command"))?;
+                let (turn_id, receiver) = self
+                    .dispatch_text(
+                        &params.command_id,
+                        command,
+                        &[],
+                        true,
+                        Instant::now() + SEND_TIMEOUT,
+                    )
+                    .await?;
+                return Ok(DispatchOutcome::Deferred(DeferredControl {
+                    generation: self.generation,
+                    verb: params.verb,
+                    command_id: params.command_id,
+                    turn_id,
+                    receiver,
+                }));
+            }
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
-                format!(
-                    "{} supports send, configure, steer, interrupt, approve and deny; inject and answer are unsupported",
-                    super::vendor::label()
-                ),
+                format!("{} does not support this command", super::vendor::label()),
             )),
-        }
+        };
+        result.map(DispatchOutcome::Immediate)
     }
 
     /// Answer one open native permission ask with the explicit
@@ -937,7 +993,7 @@ impl Session {
         let Ok(mut options) = self.write_config_option("model", model, deadline).await else {
             return false;
         };
-        self.refresh_advertised_options(&options);
+        self.refresh_advertised_options(&options).await;
         let effort_option = vendor().effort_option;
         if let Some(effort) = effort
             && current_option_value(&options, effort_option).as_deref() != Some(effort)
@@ -954,7 +1010,7 @@ impl Session {
                 return false;
             };
             options = echoed;
-            self.refresh_advertised_options(&options);
+            self.refresh_advertised_options(&options).await;
         }
         let restored = current_option_value(&options, "model").as_deref() == Some(model)
             && current_option_value(&options, effort_option).as_deref() == effort;
@@ -1017,6 +1073,15 @@ impl Session {
             }
             Err(error) => return Err(error),
         };
+        if self
+            .model_scope
+            .as_ref()
+            .is_some_and(|scope| !scope.contains(&target.base))
+        {
+            return Ok(
+                json!({"state":"rejected","reason":"Model is outside the frozen provider catalogue"}),
+            );
+        }
         let old_base = self.current_base.clone();
         let old_level = self.current_level.clone();
         let catalogue_omits_model = !self.advertised_models.iter().any(|id| id == &target.base);
@@ -1063,7 +1128,7 @@ impl Session {
                 }));
             }
             Err(_) => {
-                self.readiness = Readiness::ConfigureUnknown;
+                self.readiness = Readiness::ControlUnknown;
                 return Err(Error::new(
                     ErrorCode::Unknown,
                     format!(
@@ -1073,7 +1138,7 @@ impl Session {
                 ));
             }
         };
-        self.refresh_advertised_options(&model_options);
+        self.refresh_advertised_options(&model_options).await;
         if current_option_value(&model_options, "model").as_deref() != Some(target.base.as_str()) {
             if self
                 .restore_config_cohort(&old_base, old_level.as_deref())
@@ -1086,7 +1151,7 @@ impl Session {
                     "effort_verified": false,
                 }));
             }
-            self.readiness = Readiness::ConfigureUnknown;
+            self.readiness = Readiness::ControlUnknown;
             return Err(Error::new(
                 ErrorCode::Unknown,
                 format!(
@@ -1114,7 +1179,7 @@ impl Session {
                     catalogue_omits_model,
                 ));
             }
-            self.readiness = Readiness::ConfigureUnknown;
+            self.readiness = Readiness::ControlUnknown;
             return Err(Error::new(
                 ErrorCode::Unknown,
                 format!(
@@ -1151,7 +1216,7 @@ impl Session {
                     ));
                 }
                 Err(_) => {
-                    self.readiness = Readiness::ConfigureUnknown;
+                    self.readiness = Readiness::ControlUnknown;
                     return Err(Error::new(
                         ErrorCode::Unknown,
                         format!(
@@ -1161,7 +1226,7 @@ impl Session {
                     ));
                 }
             };
-            self.refresh_advertised_options(&options);
+            self.refresh_advertised_options(&options).await;
             if current_option_value(&options, "model").as_deref() != Some(target.base.as_str())
                 || current_option_value(&options, effort_option).as_deref() != Some(level)
             {
@@ -1179,7 +1244,7 @@ impl Session {
                         catalogue_omits_model,
                     ));
                 }
-                self.readiness = Readiness::ConfigureUnknown;
+                self.readiness = Readiness::ControlUnknown;
                 return Err(Error::new(
                     ErrorCode::Unknown,
                     format!(
@@ -1250,6 +1315,21 @@ impl Session {
         text: &str,
         context: &[eliot_core::ContextItem],
     ) -> Result<Value> {
+        let deadline = Instant::now() + SEND_TIMEOUT;
+        let (_, association) = self
+            .dispatch_text(op_id, text, context, false, deadline)
+            .await?;
+        wait_for_association(association, deadline).await
+    }
+
+    async fn dispatch_text(
+        &mut self,
+        op_id: &str,
+        text: &str,
+        context: &[eliot_core::ContextItem],
+        wait_for_compaction: bool,
+        deadline: Instant,
+    ) -> Result<(String, oneshot::Receiver<Result<Value>>)> {
         if text.len() > MAX_TEXT_BYTES {
             return Err(Error::new(
                 ErrorCode::FrameTooLarge,
@@ -1294,7 +1374,6 @@ impl Session {
             super::vendor::vendor().id_prefix,
             ulid::Ulid::generate()
         );
-        let deadline = Instant::now() + SEND_TIMEOUT;
         let prepared = self
             .client
             .prepare_fenced(
@@ -1327,6 +1406,7 @@ impl Session {
                 op_id.to_owned(),
                 turn.clone(),
                 manual_compaction_requested,
+                wait_for_compaction,
                 opened_at,
             )?;
             state.attach_context(op_id, context.to_vec())?;
@@ -1346,7 +1426,7 @@ impl Session {
         // owner acknowledges after committing correlated native evidence.
         let dispatched = self.client.dispatch_fenced_write(write, deadline).await;
         match dispatched {
-            Ok(_) => wait_for_association(association, deadline, &turn).await,
+            Ok(_) => Ok((turn, association)),
             Err(error) if native_no_write(error.code.as_str()) => {
                 match timeout_at(deadline, self.state.lock()).await {
                     Ok(mut state) => match state.withdraw_unwritten(op_id) {
@@ -1362,8 +1442,8 @@ impl Session {
         }
     }
 
-    pub async fn begin_steer(&mut self, params: AgentCommandParams) -> Result<SteerStart> {
-        if vendor().hooks.is_none() {
+    async fn begin_steer(&mut self, params: AgentCommandParams) -> Result<DispatchOutcome> {
+        if vendor().hooks.is_none() && !(self.steering && super::vendor::extensions().is_some()) {
             return Err(Error::new(
                 ErrorCode::Unsupported,
                 format!("{} does not support steer", vendor().label),
@@ -1416,18 +1496,6 @@ impl Session {
                 ),
             ));
         }
-        let output = HookOutput::with_system_message(text.to_owned());
-        if serde_json::to_vec(&output).map_or(true, |bytes| {
-            bytes.len().saturating_add(1) > MAX_FRAME_BYTES
-        }) {
-            return Err(Error::new(
-                ErrorCode::FrameTooLarge,
-                format!(
-                    "{} steer does not fit one PreInvocation response",
-                    super::vendor::label()
-                ),
-            ));
-        }
         if params.command_id == self.start_command || self.stop.as_ref() == Some(&params.command_id)
         {
             return Err(Error::new(
@@ -1457,35 +1525,96 @@ impl Session {
             ));
         }
 
+        if let Some(ext) = super::vendor::extensions() {
+            {
+                let state = self.state.lock().await;
+                if state.source_unknown
+                    || state.batch_unknown
+                    || state.active_turn() != Some(turn_id)
+                {
+                    return Err(Error::new(
+                        ErrorCode::NativeNotDispatched,
+                        "Steer requires the exact active turn",
+                    ));
+                }
+            }
+            let (reply, rx) = oneshot::channel();
+            let deadline = Instant::now() + TIMEOUT;
+            let request = self.client.prepare_fenced(
+                ext.steer,
+                prompt_params(&self.conversation, text),
+                FencedKind::Steer(turn_id.into(), reply),
+            )?;
+            let outcome = match self.client.dispatch_fenced(request, deadline).await {
+                Ok((_, _guard)) => timeout_at(deadline, rx)
+                    .await
+                    .ok()
+                    .and_then(|received| received.ok())
+                    .flatten(),
+                Err(e) if native_no_write(e.code.as_str()) => return Err(e),
+                Err(_) => None,
+            };
+            let state = match outcome {
+                Some(true) => "applied",
+                Some(false) => "rejected",
+                None => {
+                    // OpenCode can leave an input queued if the turn ended during
+                    // admission. Never send another prompt into this process.
+                    self.readiness = Readiness::ControlUnknown;
+                    return Ok(DispatchOutcome::Immediate(json!({
+                        "state":"unknown","turn_id":turn_id,"command_id":params.command_id,
+                        "mechanism":ext.steer,"reason":"ACP steer delivery unconfirmed"
+                    })));
+                }
+            };
+            return Ok(DispatchOutcome::Immediate(
+                json!({"state":state,"command_id":params.command_id,"turn_id":turn_id}),
+            ));
+        }
+        let output = HookOutput::with_system_message(text.to_owned());
+        if serde_json::to_vec(&output).map_or(true, |bytes| {
+            bytes.len().saturating_add(1) > MAX_FRAME_BYTES
+        }) {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                format!(
+                    "{} steer does not fit one PreInvocation response",
+                    super::vendor::label()
+                ),
+            ));
+        }
         let receiver = self.state.lock().await.arm_steer(
             params.command_id.clone(),
             turn_id.to_owned(),
             text.to_owned(),
         )?;
         self.steer_inflight = Some(0);
-        Ok(SteerStart::Deferred(DeferredSteer {
+        Ok(DispatchOutcome::Deferred(DeferredControl {
             generation: self.generation,
+            verb: params.verb,
             command_id: params.command_id,
             turn_id: turn_id.to_owned(),
             receiver,
         }))
     }
 
-    pub fn settle_steer(
+    pub fn settle_control(
         &mut self,
         generation: i64,
-        _command_id: &str,
-        _turn_id: &str,
+        verb: AgentCommandVerb,
         outcome: Result<Value>,
     ) -> Result<Value> {
         if generation != self.generation {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 format!(
-                    "{} deferred steer receipt crossed generations",
+                    "{} deferred control receipt crossed generations",
                     super::vendor::label()
                 ),
             ));
+        }
+        if verb == AgentCommandVerb::Compact {
+            return outcome;
         }
         if self.steer_inflight.is_none() {
             return Err(Error::new(
@@ -1859,7 +1988,7 @@ impl Session {
         if self.readiness == Readiness::Stopped {
             return Ok(());
         }
-        if self.readiness == Readiness::ConfigureUnknown {
+        if self.readiness == Readiness::ControlUnknown {
             self.readiness = Readiness::Unavailable;
         }
         let ready = self.ready_for_dispatch();
@@ -2120,8 +2249,10 @@ mod retained_start_identity_tests {
             mcp_config: None,
             readiness: Readiness::Unavailable,
             steer_inflight: None,
+            steering: false,
             stop: None,
             advertised_models: vec![],
+            model_scope: None,
             advertised_levels: vec![],
             current_base: "fixture-model".into(),
             current_level: None,
@@ -2131,7 +2262,7 @@ mod retained_start_identity_tests {
         assert_eq!(session.runtime_agent_start_identity("fixture-start"), None);
         session.readiness = Readiness::Ready;
         assert_eq!(session.runtime_start_identity("fixture-start"), exact);
-        session.readiness = Readiness::ConfigureUnknown;
+        session.readiness = Readiness::ControlUnknown;
         assert_eq!(session.runtime_agent_start_identity("fixture-start"), exact);
         assert_eq!(session.runtime_agent_start_identity("other-start"), None);
         assert_eq!(session.runtime_start_identity("fixture-start"), None);

@@ -63,11 +63,7 @@ impl Router {
     /// exact Agent generation so a later profile edit cannot share its cache
     /// entry. Observed Agents have no Eliot launch route. OpenCode uses the
     /// captured generation to read the live session catalogue.
-    async fn agent_catalog_snapshot(
-        &self,
-        agent: &str,
-        harness: &str,
-    ) -> Result<(Value, String, (String, i64))> {
+    fn agent_catalog_snapshot(&self, agent: &str, harness: &str) -> Result<eliot_core::Agent> {
         let agent = self
             .inner
             .store
@@ -85,8 +81,7 @@ impl Router {
                 "harness does not match the selected Agent",
             ));
         }
-        let label = format!("{}@{}g{}", agent.profile, agent.id, agent.generation);
-        Ok((agent.profile_snapshot, label, (agent.id, agent.generation)))
+        Ok(agent)
     }
 
     /// Read-only native model catalogue for a harness: no model turn, no
@@ -135,9 +130,14 @@ impl Router {
         let profile = request.profile.as_deref().map(str::trim);
         let (snapshot, label, discovered, live_identity) = match request.agent.as_deref() {
             Some(agent) => {
-                let (snapshot, label, identity) =
-                    self.agent_catalog_snapshot(agent, &harness).await?;
-                (Some(snapshot), label, None, Some(identity))
+                let agent = self.agent_catalog_snapshot(agent, &harness)?;
+                let label = format!("{}@{}g{}", agent.profile, agent.id, agent.generation);
+                (
+                    Some(agent.profile_snapshot),
+                    label,
+                    None,
+                    Some((agent.id, agent.generation, agent.workspace)),
+                )
             }
             None => {
                 let (snapshot, label, discovered) = self
@@ -146,18 +146,46 @@ impl Router {
                 (snapshot, label, discovered, None)
             }
         };
-        let response = if let Some((agent, generation)) = live_identity.as_ref().filter(|_| {
-            HarnessCapabilities::of(&harness)
-                .manifest_extra_verbs
-                .contains(&"models")
-        }) {
+        let response = if let Some((agent, generation, workspace)) =
+            live_identity.as_ref().filter(|_| {
+                HarnessCapabilities::of(&harness)
+                    .manifest_extra_verbs
+                    .contains(&"models")
+            }) {
             let (scope, credential) =
                 catalog::describe_snapshot(&label, &harness, snapshot.as_ref());
-            let raw = live_catalogue_until(
+            let mut raw = live_catalogue_until(
                 deadline,
                 self.inner.plugin_host.agent_models(agent, *generation),
             )
             .await?;
+            // ACP advertises efforts for the selected model only. Join the
+            // other rows by exact ID without widening live model membership.
+            if raw.models.iter().any(|m| !m.default && m.efforts.is_none()) {
+                let catalogue = self
+                    .models_for_snapshot(
+                        &harness,
+                        snapshot,
+                        &label,
+                        None,
+                        ModelReadOptions {
+                            workspace: workspace.clone(),
+                            deadline,
+                            mode: ModelReadMode::Exact,
+                        },
+                    )
+                    .await?;
+                let mut variants: HashMap<_, _> = catalogue
+                    .models
+                    .into_iter()
+                    .map(|m| (m.id, m.efforts))
+                    .collect();
+                for model in &mut raw.models {
+                    if !model.default && model.efforts.is_none() {
+                        model.efforts = variants.remove(&model.id).flatten();
+                    }
+                }
+            }
             native_models_response(&harness, "", scope, credential, raw)?
         } else {
             self.models_for_snapshot(
@@ -173,7 +201,7 @@ impl Router {
             )
             .await?
         };
-        if let Some((agent, generation)) = live_identity
+        if let Some((agent, generation, _)) = live_identity
             && !self
                 .inner
                 .store

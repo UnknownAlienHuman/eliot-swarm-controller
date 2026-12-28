@@ -7,7 +7,9 @@ pub(crate) fn model_catalogue_presentation(
     _default: Option<&str>,
 ) -> (&'static str, Option<String>) {
     let note = match provenance {
-        "session" => "Advisory OpenCode catalogue from the live session GET /api/model",
+        "session" => {
+            "Live ACP models and selected effort choices; other efforts from the OpenCode catalogue"
+        }
         "preview" => {
             "OpenCode launch preview using the profile's provider settings and auth; workspace and live provider state can change availability"
         }

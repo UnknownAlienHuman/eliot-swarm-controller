@@ -227,24 +227,23 @@ impl Router {
         if self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN {
             return Ok(true);
         }
-        let reader =
-            eliot_core::api::HarnessCapabilities::of(&turn.agent.harness).turn_history_readback;
+        let capabilities = eliot_core::api::HarnessCapabilities::of(&turn.agent.harness);
         let (status, finished) = if let Some((_, status)) = turn.retained_terminal {
             (Some(status), true)
-        } else if reader == Some(TurnHistoryReadback::HistoryFile) {
+        } else if capabilities.turn_history_readback == Some(TurnHistoryReadback::HistoryFile) {
             let result = self.inner.plugin_host.historical_turn_evidence(turn).await;
             match self.historical_readback(turn, "native.turn_evidence", result) {
                 Ok(outcome) => (outcome.flatten(), true),
                 Err(_) => (None, false),
             }
-        } else if reader == Some(TurnHistoryReadback::OwnedSnapshot)
+        } else if capabilities.detached_runtime
             && turn.agent.generation == turn.generation
             && turn.agent.native_scope.as_deref() == Some(turn.native_scope.as_str())
             && turn.agent.native_ref.as_deref() == Some(turn.native_ref.as_str())
             && let Some(command) = turn.command_id.as_deref()
         {
-            // The owned reader binds the exact inbox input through the
-            // adapter's shared turn readback. A retired reader proves nothing.
+            // The Runtime retains the fenced prompt reply before publishing
+            // the terminal. Replayed messages alone have no stop reason.
             let result = self
                 .inner
                 .plugin_host
@@ -256,6 +255,8 @@ impl Router {
                         .filter(|snapshot| {
                             snapshot["command_id"].as_str() == Some(command)
                                 && snapshot["last_turn"]["command_id"].as_str() == Some(command)
+                                && snapshot["native_scope"].as_str()
+                                    == Some(turn.native_scope.as_str())
                                 && snapshot["native_ref"].as_str() == Some(turn.native_ref.as_str())
                                 && turn_inactive_proof(
                                     snapshot,

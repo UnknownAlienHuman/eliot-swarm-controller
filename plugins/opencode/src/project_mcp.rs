@@ -1,7 +1,6 @@
 //! Workspace project MCP layer scan for the owner Swarm identity.
 //!
-//! The owned `serve` runs under isolated per-Agent `XDG_CONFIG_HOME` /
-//! `XDG_DATA_HOME`, so the owner's global config never merges; the
+//! The ACP process has its own configuration directory. The
 //! workspace-inherited layers still merge natively (installed 2.2.7): each
 //! ancestor directory's direct `opencode.json` / `opencode.jsonc` files
 //! plus its `.opencode/` project directory, each read as a native document
@@ -12,7 +11,7 @@
 //! A match fails the start with the entry and layer named, in
 //! every policy and regardless of entry name. Managed, system and global
 //! layers are not files here; the effective configuration proves their
-//! absence after the session exists (see `host.rs`). No project or user
+//! absence before ACP session setup. No project or user
 //! file is ever edited.
 
 use eliot_core::ErrorCode;
@@ -52,6 +51,8 @@ pub struct ProjectMcpEntry {
     pub args: Option<Vec<String>>,
     pub url: Option<String>,
     pub file: String,
+    /// Native `disabled: true` keeps a configured server from connecting.
+    pub(crate) disabled: bool,
 }
 
 /// Scan the workspace and every inherited ancestor layer for MCP server
@@ -168,7 +169,7 @@ pub fn find_owner_entries<'a>(
 /// candidate the scan could not evaluate. Enabled-only legacy values
 /// (`{enabled: bool}` without `type`) are omitted exactly like the native
 /// normalization omits them.
-fn project_entries(document: &Value, file: String) -> Result<Vec<ProjectMcpEntry>> {
+pub(crate) fn project_entries(document: &Value, file: String) -> Result<Vec<ProjectMcpEntry>> {
     let label = format!("OpenCode project MCP layer in {file}");
     let mcp = document.get("mcp");
     let mut entries = Vec::new();
@@ -222,6 +223,7 @@ fn project_entries(document: &Value, file: String) -> Result<Vec<ProjectMcpEntry
             args,
             url: table.get("url").and_then(Value::as_str).map(str::to_owned),
             file: file.clone(),
+            disabled: table.get("disabled") == Some(&Value::Bool(true)),
         });
     }
     Ok(entries)
@@ -268,6 +270,7 @@ fn legacy_entry(
         args,
         url: table.get("url").and_then(Value::as_str).map(str::to_owned),
         file: file.to_owned(),
+        disabled: table.get("enabled") == Some(&Value::Bool(false)),
     }))
 }
 

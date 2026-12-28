@@ -26,15 +26,19 @@ use tokio::{
 use super::{
     events::FAMILIES,
     hooks::HookServer,
-    session::{DeferredSteer, Session, SteerStart, unknown_steer},
+    session::{DispatchOutcome, Session, unknown_steer},
     task,
     vendor::{AcpVendor, OwnedNativeConfig, PlanInput, vendor},
 };
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
+// Preparation, native setup and admission share one start envelope.
+const START_ENVELOPE: Duration = Duration::from_secs(75);
 
 fn manifest(protocol: PluginProtocolVersion) -> PluginManifest {
-    let verbs: &[&str] = if vendor().hooks.is_some() {
+    let verbs: &[&str] = if let Some(ext) = super::vendor::extensions() {
+        ext.verbs
+    } else if vendor().hooks.is_some() {
         &[
             "launch",
             "resume",
@@ -88,17 +92,11 @@ struct Plugin {
     start: Option<()>,
 }
 
-enum DispatchOutcome {
-    Immediate(Value),
-    Deferred(DeferredSteer),
-}
-
 struct DeferredCompletion {
     peer: PeerClient,
     request_id: Value,
     generation: i64,
-    command_id: String,
-    turn_id: String,
+    verb: AgentCommandVerb,
     outcome: Result<Value>,
 }
 
@@ -275,17 +273,20 @@ async fn run_loop(
                     }
                     Ok(DispatchOutcome::Deferred(deferred)) => {
                         let request_id = request.id;
-                        let generation = deferred.generation;
-                        let command_id = deferred.command_id.clone();
-                        let turn_id = deferred.turn_id.clone();
                         let sender = deferred_tx.clone();
                         deferred_count += 1;
                         tokio::spawn(async move {
                             let outcome = match deferred.receiver.await {
                                 Ok(outcome) => outcome,
+                                Err(_) if deferred.verb == AgentCommandVerb::Compact => {
+                                    Err(Error::new(
+                                        ErrorCode::Unknown,
+                                        "ACP compaction terminal was lost",
+                                    ))
+                                }
                                 Err(_) => Ok(unknown_steer(
-                                    &command_id,
-                                    &turn_id,
+                                    &deferred.command_id,
+                                    &deferred.turn_id,
                                     "PreInvocation response outcome is unknown",
                                 )),
                             };
@@ -293,9 +294,8 @@ async fn run_loop(
                                 .send(DeferredCompletion {
                                     peer: client.clone(),
                                     request_id,
-                                    generation,
-                                    command_id,
-                                    turn_id,
+                                    generation: deferred.generation,
+                                    verb: deferred.verb,
                                     outcome,
                                 })
                                 .await;
@@ -322,10 +322,9 @@ async fn run_loop(
             Next::Request(None) => break,
             Next::Deferred(Some(completion)) => {
                 deferred_count = deferred_count.saturating_sub(1);
-                let outcome = plugin.settle_steer(
+                let outcome = plugin.settle_control(
                     completion.generation,
-                    &completion.command_id,
-                    &completion.turn_id,
+                    completion.verb,
                     completion.outcome,
                 );
                 if completion
@@ -413,10 +412,39 @@ impl Plugin {
                     super::vendor::label()
                 ),
             )),
-            "model.list" => self
-                .model_list(&request.params)
-                .await
-                .map(DispatchOutcome::Immediate),
+            method @ ("native.archive" | "native.session_presence" | "model.list") => {
+                let value = if let Some(ext) = super::vendor::extensions() {
+                    ensure_dedicated_reader(
+                        self.session.is_some() || self.start.is_some() || self.task.is_some(),
+                        vendor().label,
+                        method,
+                    )?;
+                    let init = self
+                        .initialized
+                        .as_ref()
+                        .ok_or_else(|| not_initialized(vendor().label))?;
+                    (ext.reader)(init, method, &request.params).await?
+                } else if method == "model.list" {
+                    self.model_list(&request.params).await?
+                } else {
+                    return Err(Error::new(ErrorCode::Unsupported, "No ACP archive reader"));
+                };
+                Ok(DispatchOutcome::Immediate(value))
+            }
+            "agent.models" if super::vendor::extensions().is_some() => {
+                let params: crate::protocol::AgentModelsParams =
+                    decode(&request.params, "Invalid session catalogue binding")?;
+                let models = self
+                    .bound(&params.agent_id, params.generation)?
+                    .catalogue()
+                    .await?;
+                Ok(DispatchOutcome::Immediate(json!(
+                    crate::protocol::AgentModelCatalogue {
+                        binding: params,
+                        models
+                    }
+                )))
+            }
             "native.delete" => self
                 .native_delete(&request.params)
                 .await
@@ -450,17 +478,9 @@ impl Plugin {
                     &params.command_id,
                     super::vendor::label(),
                 )?;
-                let session = self.bound(&params.agent_id, params.generation)?;
-                if params.verb == AgentCommandVerb::Steer {
-                    match session.begin_steer(params).await? {
-                        SteerStart::Deferred(waiter) => Ok(DispatchOutcome::Deferred(waiter)),
-                    }
-                } else {
-                    session
-                        .command(params)
-                        .await
-                        .map(DispatchOutcome::Immediate)
-                }
+                self.bound(&params.agent_id, params.generation)?
+                    .command(params)
+                    .await
             }
             "agent.snapshot" => {
                 let params: AgentSnapshotParams = decode(
@@ -531,11 +551,10 @@ impl Plugin {
         }
     }
 
-    fn settle_steer(
+    fn settle_control(
         &mut self,
         generation: i64,
-        command_id: &str,
-        turn_id: &str,
+        verb: AgentCommandVerb,
         outcome: Result<Value>,
     ) -> Result<Value> {
         self.session
@@ -546,7 +565,7 @@ impl Plugin {
                     format!("{} session is no longer retained", super::vendor::label()),
                 )
             })?
-            .settle_steer(generation, command_id, turn_id, outcome)
+            .settle_control(generation, verb, outcome)
     }
 
     /// Read-only native model catalogue for `harness.models`, read by a
@@ -636,6 +655,7 @@ impl Plugin {
         if let Some(existing) = &self.initialized {
             if existing.select_protocol()? != protocol
                 || existing.instance_dir != params.instance_dir
+                || existing.store_root != params.store_root
                 || existing.credential != params.credential
             {
                 return Err(Error::new(
@@ -708,6 +728,7 @@ impl Plugin {
             .ok_or_else(|| not_initialized(vendor().label))?;
         // A dry plan over the instance directory: nothing is staged.
         let plan = (vendor().plan)(PlanInput {
+            store_root: initialized.store_root.as_deref().map(Path::new),
             params: &params,
             credential: &initialized.credential,
             hook_token: None,
@@ -736,6 +757,7 @@ impl Plugin {
     }
 
     async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
+        let deadline = Instant::now() + START_ENVELOPE;
         let params = agent_start_params(raw)?;
         let initialized = self
             .initialized
@@ -824,13 +846,17 @@ impl Plugin {
             }
             None => None,
         };
-        let plan = (vendor().plan)(PlanInput {
+        let mut plan = (vendor().plan)(PlanInput {
+            store_root: initialized.store_root.as_deref().map(Path::new),
             params: &params,
             credential: &credential,
             hook_token: hooks.as_ref().map(|(_, server)| server.token()),
             root: hook_root(hooks.as_ref(), &instance_dir),
             task: None,
         })?;
+        plan.prepare(deadline)
+            .await
+            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
         let mcp_config = plan
             .install_native_config(&instance_dir)
             .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
@@ -855,6 +881,7 @@ impl Plugin {
                         peer,
                         &credential,
                         params.owner_rules.as_deref(),
+                        deadline,
                     )
                     .await;
                 match result {
@@ -892,6 +919,7 @@ impl Plugin {
     }
 
     async fn task_start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
+        let deadline = Instant::now() + START_ENVELOPE;
         let params: TaskAttemptStartParams = decode(
             raw,
             &format!("invalid {} Task start", super::vendor::label()),
@@ -959,13 +987,17 @@ impl Plugin {
         let mut agent_params =
             crate::session::task_launch_params(&params, &params.scope.attempt_id);
         agent_params.mcp_environment = Some(json!({"ELIOT_HOME": params.task_data_root}));
-        let plan = (vendor().plan)(PlanInput {
+        let mut plan = (vendor().plan)(PlanInput {
+            store_root: initialized.store_root.as_deref().map(Path::new),
             params: &agent_params,
             credential: &initialized.credential,
             hook_token: hooks.as_ref().map(|(_, server)| server.token()),
             root: hook_root(hooks.as_ref(), &instance_dir),
             task: Some(&params),
         })?;
+        plan.prepare(deadline)
+            .await
+            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
         let mcp_config = plan
             .install_native_config(&instance_dir)
             .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
@@ -1024,6 +1056,7 @@ impl Plugin {
                 peer,
                 &params.task_credential,
                 agent_params.owner_rules.as_deref(),
+                deadline,
             )
             .await?;
         let native_scope = result

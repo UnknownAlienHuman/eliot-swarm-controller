@@ -65,11 +65,10 @@ pub enum NativeArchiveBinding {
     Workspace,
 }
 
-/// A readback capable of proving one exact native turn's terminal outcome.
+/// A history reader independent of the owning Runtime's exact-turn snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnHistoryReadback {
     HistoryFile,
-    OwnedSnapshot,
 }
 
 /// Inclusive native access bounds from a frozen profile. Levels are read-only

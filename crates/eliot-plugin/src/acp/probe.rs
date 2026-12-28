@@ -121,3 +121,49 @@ pub async fn exchange(
     kill_and_reap_probe(&mut child).await;
     outcome
 }
+
+/// One dedicated ACP reader. It does not attach to a conversation or send prompts.
+pub struct Reader(super::native::AcpProcess);
+
+pub async fn connect(
+    launch: crate::native_transport::NativeLaunch,
+    policy: core::SecretPolicy,
+    until: tokio::time::Instant,
+) -> core::Result<Reader> {
+    let mut process = super::native::AcpProcess::spawn(launch, policy).await?;
+    let mut frames = process.take_frames()?;
+    tokio::spawn(async move { while frames.recv().await.is_some() {} });
+    let reader = Reader(process);
+    let init = reader
+        .call(
+            "initialize",
+            serde_json::json!({"protocolVersion":1,"clientCapabilities":{}}),
+            until,
+        )
+        .await?;
+    if init["protocolVersion"] != 1
+        || !init
+            .pointer("/agentCapabilities/sessionCapabilities/list")
+            .is_some_and(serde_json::Value::is_object)
+    {
+        return Err(core::Error::new(
+            ErrorCode::Unsupported,
+            "ACP session inventory unavailable",
+        ));
+    }
+    Ok(reader)
+}
+impl Reader {
+    pub async fn call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        deadline: tokio::time::Instant,
+    ) -> core::Result<serde_json::Value> {
+        self.0.client().call(method, params, deadline).await
+    }
+    pub async fn close(&mut self, deadline: tokio::time::Instant) -> core::Result<()> {
+        self.0.close_gracefully(deadline).await?;
+        self.0.drain_output(deadline).await
+    }
+}

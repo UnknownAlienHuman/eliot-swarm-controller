@@ -1,1113 +1,559 @@
-use super::*;
+use super::{mcp, models};
+use crate::native::{
+    login::SessionStore,
+    models::ReaderContext,
+    server::{provider_config, stable_store_dir, validate_local_provider_environment},
+};
+use eliot_core::{Error, ErrorCode, InjectPoint, McpPolicy, Result, SecretPolicy};
+use eliot_plugin::{
+    acp::{
+        InitializeResult, SessionResult,
+        env::without_verbatim_prefix,
+        mcp::SwarmMcp,
+        vendor::{AcpPlan, BoxFuture, PlanInput},
+    },
+    native_transport::NativeLaunch,
+    session::{
+        agent_mcp_environment, agent_resume_subject, ensure_no_start_input, frozen_start_profile,
+        frozen_start_program, frozen_start_workspace, optional_profile_text, split_provider_model,
+        target_environment, validate_source_plan,
+    },
+    skill,
+};
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf};
+use tokio::time::Instant;
 
-mod resume;
-
-/// OpenCode can answer config readback before its provider inventory is
-/// available. Its native catalogue fetch allows 10 seconds; leave time for
-/// the provider reload while keeping the start cleanup reserve intact.
-pub(super) const START_CATALOGUE_READY_BUDGET: std::time::Duration =
-    std::time::Duration::from_secs(12);
-
-/// Total bound for one agent.start dispatch, from admission to the ready,
-/// failed, or unknown response. The daemon allows 90 s for the agent.start
-/// round trip, with a reserve for daemon-owned process retirement.
-pub(super) const START_ENVELOPE: std::time::Duration = std::time::Duration::from_secs(75);
-
-/// Time left for bounded native identity readback on a lost create reply.
-const START_IDENTITY_RESERVE: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Time reserved after the envelope for the daemon's Job retirement and
-/// settlement: the plugin envelope always ends this far before
-/// the daemon 90 s agent.start budget, so a refusal at the edge of the
-/// budget settles failed and leaves `starting` instead of racing the daemon
-/// deadline (which would drop the reply, record unknown, and pin the Agent).
-const START_SETTLE_RESERVE: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Daemon agent.start round-trip budget, mirrored from
-/// crates/eliot-daemon/src/plugin_host/host.rs (`START_TIMEOUT`): the start
-/// envelope plus the settlement reserve must fit inside it.
-const DAEMON_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
-
-/// Clamp one start-phase budget to the dispatch envelope: the phase gets its
-/// full budget when the envelope has room, otherwise whatever is left. A
-/// spent envelope fails the phase fast instead of stacking another 30 s.
-pub(super) fn phase_deadline(envelope: Instant, budget: std::time::Duration) -> Instant {
-    (Instant::now() + budget).min(envelope)
+struct Plan {
+    launch: NativeLaunch,
+    policy: SecretPolicy,
+    model: Option<String>,
+    effort: Option<String>,
+    agent: Option<String>,
+    store: SessionStore,
+    scope: String,
+    resume: Option<String>,
+    config_root: PathBuf,
+    data_dir: PathBuf,
+    database: Option<PathBuf>,
+    config: Value,
+    rules: Option<String>,
+    swarm_root: PathBuf,
+    mcp: Value,
+    proof: Option<mcp::Proof>,
+    mcp_policy: McpPolicy,
+    task: bool,
+    // None preserves native delegation. A deny must cover the modes ACP offers.
+    guarded_modes: Option<Vec<String>>,
+    cloud_hostname: Option<String>,
+    audit: bool,
 }
 
-/// Duration form of the same clamp for callees that take a timeout instead
-/// of a deadline. A spent envelope yields zero, so the phase fails fast.
-fn phase_budget(envelope: Instant, budget: std::time::Duration) -> std::time::Duration {
-    phase_deadline(envelope, budget).saturating_duration_since(Instant::now())
+const LABEL: &str = "OpenCode";
+fn invalid(message: &str) -> Error {
+    Error::new(ErrorCode::ProfileError, message.to_owned())
 }
 
-/// Cutoff for the create request and response and all checks before readiness.
-fn create_cutoff(envelope: Instant) -> Instant {
-    envelope
-        .checked_sub(START_IDENTITY_RESERVE)
-        .unwrap_or_else(Instant::now)
-}
-
-fn create_deadline(cutoff: Instant) -> Instant {
-    phase_deadline(cutoff, RPC_TIMEOUT)
-}
-
-/// Where a start failure happened relative to the first native session or
-/// prompt write. Everything up to (but excluding) an admitted session/create
-/// proves no native session or prompt could exist yet: the owned server may
-/// not even be up, and the only writes so far are credential preparation
-/// under isolated roots. At or after the create write the effect is real or
-/// uncertain, so those failures keep the historical error settlement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StartPhase {
-    Admission,
-    /// Selected login readback, serve spawn, or serve readiness, before
-    /// native session creation.
-    Spawn,
-    /// Event subscription: read-only, before session create.
-    Subscribe,
-    /// Daemon-side native-process registration, before session create.
-    Register,
-    /// Native catalogue verification, before session create: the isolated
-    /// server answers for the expected provider/model without creating state.
-    Verify,
-    /// Session/create refused or provably never dispatched.
-    CreateRefused,
-    /// Resume refused before the retained session was touched (wrong scope
-    /// or proven absent): this generation created nothing and the retained
-    /// session, if any, is untouched.
-    ResumeRefused,
-}
-
-/// Describe where the failure occurred before any session effect.
-fn start_point_for_phase(phase: StartPhase) -> StartPoint {
-    match phase {
-        StartPhase::Admission => StartPoint::BeforeSpawn,
-        StartPhase::Spawn => StartPoint::SpawnRefused,
-        StartPhase::Subscribe | StartPhase::Register | StartPhase::Verify => {
-            StartPoint::BeforeSession
-        }
-        StartPhase::CreateRefused | StartPhase::ResumeRefused => {
-            StartPoint::NativeRefusalBeforeDispatch
-        }
+pub(super) fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
+    let params = input.params;
+    ensure_no_start_input(params, LABEL)?;
+    let task = input.task.is_some();
+    if !task {
+        validate_source_plan(
+            LABEL,
+            eliot_plugin::acp::FAMILIES,
+            params.source_plan.as_ref(),
+        )?;
     }
-}
-
-/// Failure facts from launch before the event stream is bound.
-struct PhaseFailure {
-    phase: StartPhase,
-    point: StartPoint,
-    error: Box<Error>,
-    native_pid: Option<u32>,
-}
-
-/// Typed reason for one proven-no-effect failed start. Static per phase plus
-/// the triggering error code (a fixed literal, never a payload): enough to
-/// tell a slow cold start from a refused selector without risking secrets,
-/// endpoints, or native text in the persisted outcome.
-impl StartPhase {
-    /// Stable pre-session location for failed-start outcome values:
-    /// `plugin.opencode.start.<phase>`. Login readback shares the
-    /// `spawn` phase but reports its own `auth_list` step in the reason.
-    fn as_str(self) -> &'static str {
-        match self {
-            StartPhase::Admission => "admission",
-            StartPhase::Spawn => "spawn",
-            StartPhase::Subscribe => "subscribe",
-            StartPhase::Register => "register",
-            StartPhase::Verify => "verify",
-            StartPhase::CreateRefused => "create_refused",
-            StartPhase::ResumeRefused => "resume_refused",
-        }
-    }
-}
-
-fn presession_reason(phase: StartPhase, code: &str) -> String {
-    let what = match phase {
-        StartPhase::Admission => "OpenCode frozen profile was refused",
-        StartPhase::Spawn => "OpenCode serve failed to start",
-        StartPhase::Verify => "OpenCode native catalogue verification failed",
-        StartPhase::Subscribe => "OpenCode event subscription failed",
-        StartPhase::Register => "OpenCode native-process registration failed",
-        StartPhase::CreateRefused => "OpenCode session/create was not admitted",
-        StartPhase::ResumeRefused => "OpenCode resume did not start",
+    let profile = frozen_start_profile(params, LABEL, "opencode")?;
+    let program = frozen_start_program(profile, LABEL)?;
+    let cwd = without_verbatim_prefix(&frozen_start_workspace(params, LABEL)?);
+    let mcp_policy = mcp::policy_from_snapshot(profile)?;
+    let deny = profile.get("native_subagents").and_then(Value::as_str) != Some("allow");
+    let audit = match profile.get("goal_audit_read_only") {
+        Some(Value::Bool(flag)) => *flag,
+        None => false,
+        _ => return Err(invalid("OpenCode read-only policy must be boolean")),
     };
-    eliot_plugin::start_classification::format_start_reason(
-        what,
-        code,
-        "no native session or prompt was dispatched by this generation",
-    )
-}
-
-/// A start request that passed admission: decoded params plus the validated
-/// frozen profile, workspace, child environment, optional local provider,
-/// and redaction secrets.
-pub(super) struct ParsedStart {
-    /// Frozen per-launch native permission policy for a Goal auditor.
-    pub(super) goal_audit_read_only: bool,
-    params: AgentStartParams,
-    /// Frozen native-subagent switch (`allow` or `deny`): `deny` stores a
-    /// per-session `subagent` deny ruleset on the session (verified by
-    /// readback on create and resume) and keeps the `task` deny in the
-    /// isolated per-Agent config as a second layer.
-    native_subagents: Option<String>,
-    /// Requested `provider/model`, or `None` when the profile omitted it and
-    /// the configured native default applies. Requested stays absent
-    /// separately from the effective readback.
-    requested_model: Option<String>,
-    /// Split model ref, present exactly when a model was requested.
-    model_ref: Option<ModelRef>,
-    /// Inherited-overlay realignment target for a resume: the retained
-    /// effective model the session already runs. `None` on launch and on
-    /// resumes without an overlay; the daemon resolves it from the resume
-    /// command's retained revision.
-    override_model: Option<String>,
-    /// Split override ref, present exactly when an override was carried.
-    override_model_ref: Option<ModelRef>,
-    /// Frozen profile effort (`Model.Ref.variant`), or `None` for the
-    /// configured native default.
-    requested_effort: Option<String>,
-    /// Inherited-overlay effort for a resume, resolved like
-    /// `override_model`.
-    override_effort: Option<String>,
-    requested_agent: Option<String>,
-    /// Frozen worker MCP policy. The owned serve never sees the owner's
-    /// global config (isolated per-Agent `XDG_CONFIG_HOME`/`XDG_DATA_HOME`),
-    /// so both policies serve the Agent-scoped server; the policy is still
-    /// read and reported so the record stays truthful.
-    pub(super) requested_mcp_policy: McpPolicy,
-    /// Frozen configured cloud MCP hostname for the owner-identity HTTP
-    /// arm. `None` when the daemon configures no cloud endpoint (or the
-    /// snapshot predates it): the HTTP arm stays inert.
-    pub(super) mcp_cloud_hostname: Option<String>,
-    workspace: PathBuf,
-    program: OsString,
-    pub(super) environment: Vec<(OsString, OsString)>,
-    local_provider: Option<LocalProvider>,
-    secrets: Vec<String>,
-    credential: String,
-    instance_dir: String,
-    store_root: String,
-    resume: Option<ResumeSubject>,
-    pub(super) swarm_executable: PathBuf,
-    pub(super) swarm_data_dir: PathBuf,
-    pub(super) swarm_mcp_environment: Vec<(OsString, OsString)>,
-    pub(super) remote_mcp: Option<RemoteAgentMcp>,
-}
-
-/// Outcome of start phase 4: either a created session ready for the
-/// readiness publish, or a failure result. The failure can carry a definite
-/// pre-effect refusal or post-effect facts for unknown settlement, including
-/// the exact native session when known. The session is boxed to keep the
-/// variant sizes comparable.
-enum CreateOutcome {
-    Created(Box<AgentSession>, SessionInfo, Value),
-    Failed(Value),
-}
-
-impl OpenCodePlugin {
-    pub(super) async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
-        let _timing = crate::native::startup::Step::new("start_total");
-        let params: AgentStartParams = decode(raw, "OpenCode agent.start params are invalid")?;
-        eliot_plugin::session::validate_start_identity(&params, "OpenCode")?;
-        let binding = Binding::from(&params);
-        if let Some(receipt) = self.retained_start(binding, raw)? {
-            return Ok(receipt);
-        }
-        let parsed = match self.parse_start_request(&params) {
-            Ok(parsed) => parsed,
-            Err(error) if error.code == ErrorCode::BadState => return Err(error),
-            Err(error) => {
-                self.failed_start = Some(FailedStart);
-                return start_failure(
-                    &params,
-                    "opencode",
-                    StartPhase::Admission.as_str(),
-                    StartPoint::BeforeSpawn,
-                    error,
-                    None,
-                    None,
-                );
-            }
-        };
-        if let Some((attachment, limits)) = self.attachment.as_ref().zip(params.deadlines) {
-            attachment.deadlines.send_replace(limits);
-        }
-        // One envelope for the whole dispatch: every pre-session phase
-        // shares it, so a loaded cold start gets room without outliving the
-        // daemon agent.start budget (which would settle the launch unknown
-        // while this plugin is still working).
-        let envelope = Instant::now() + START_ENVELOPE;
-        debug_assert!(START_ENVELOPE + START_SETTLE_RESERVE <= DAEMON_START_TIMEOUT);
-        let session = match self.launch_start_session(peer, &parsed, envelope).await {
-            Ok(session) => session,
-            Err(failure) => {
-                self.failed_start = Some(FailedStart);
-                let reason = presession_reason(failure.phase, failure.error.code.as_str());
-                return start_failure(
-                    &params,
-                    "opencode",
-                    failure.phase.as_str(),
-                    failure.point,
-                    (*failure.error).with_message(reason),
-                    None,
-                    failure.native_pid,
-                );
-            }
-        };
-        if let Err(error) = Self::register_start_session(peer, &parsed, &session, envelope).await {
-            return self.fail_unstarted(&parsed.params, session, StartPhase::Register, error);
-        }
-        if parsed.resume.is_some() {
-            return self.resume_start_session(*parsed, session, envelope).await;
-        }
-        match self
-            .create_start_session(&parsed, session, envelope)
-            .await?
-        {
-            CreateOutcome::Created(session, created, effective) => {
-                self.ready_start_session(*parsed, *session, created, effective)
-                    .await
-            }
-            CreateOutcome::Failed(value) => Ok(value),
-        }
-    }
-
-    pub(super) fn validate_start(&self, raw: &Value) -> Result<Value> {
-        let params: AgentStartParams = decode(raw, "OpenCode agent.start params are invalid")?;
-        eliot_plugin::session::validate_start_identity(&params, "OpenCode")?;
-        self.parse_start_request(&params)?;
-        Ok(json!({"validated": true}))
-    }
-
-    /// Start phase 1, admission: the once-only guard, decode and
-    /// frozen-profile validation. Failures here retain nothing: a corrected
-    /// start may retry.
-    fn parse_start_request(&self, params: &AgentStartParams) -> Result<Box<ParsedStart>> {
-        let _timing = crate::native::startup::Step::new("frozen_admission");
-        params.validate()?;
-        ensure_fresh_start(
-            self.session.is_some() || self.failed_start.is_some(),
-            "OpenCode",
-        )?;
-        let (initialized, profile) = self.start_prereqs(params)?;
-        let requested_mcp_policy = policy_from_snapshot(profile)?;
-        let goal_audit_read_only = match profile.get("goal_audit_read_only") {
-            None => false,
-            Some(Value::Bool(value)) => *value,
-            Some(_) => {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    "OpenCode goal_audit_read_only must be a boolean",
-                ));
-            }
-        };
-        let native_subagents = profile
-            .get("native_subagents")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if goal_audit_read_only
-            && (profile.get("mcp") != Some(&Value::String("minimal".to_owned()))
-                || profile.get("mcp_allow") != Some(&Value::Array(Vec::new()))
-                || requested_mcp_policy.as_str() != "minimal"
-                || native_subagents.as_deref() != Some("deny"))
-        {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "OpenCode Goal audit requires mcp=minimal, an empty mcp_allow, and native_subagents=deny",
-            ));
-        }
-        if goal_audit_read_only
-            && profile
+    if audit
+        && (task
+            || params.resume_from.is_some()
+            || profile.get("native_subagents").and_then(Value::as_str) != Some("deny")
+            || mcp_policy != McpPolicy::Minimal
+            || profile
                 .get("setup")
-                .is_some_and(|setup| !setup.as_array().is_some_and(Vec::is_empty))
+                .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty)))
+    {
+        return Err(invalid(
+            "OpenCode read-only audit needs a fresh Agent, no setup, minimal MCP and no delegation",
+        ));
+    }
+    let model = params
+        .model_override
+        .clone()
+        .or(optional_profile_text(profile, "model", LABEL)?);
+    let effort = if params.model_override.is_some() || params.effort_override.is_some() {
+        params.effort_override.clone()
+    } else {
+        optional_profile_text(profile, "effort", LABEL)?
+    };
+    if model
+        .as_deref()
+        .is_some_and(|m| split_provider_model(m).is_none())
+        || (task || effort.is_some()) && model.is_none()
+    {
+        return Err(invalid(
+            "OpenCode requires an exact provider/model for Task or effort",
+        ));
+    }
+    let provider = models::start_local_provider(profile)?;
+    let pass = profile.get("pass_env");
+    if eliot_plugin::session::is_passed_env("OPENCODE_CONFIG_CONTENT", pass) {
+        return Err(invalid(
+            "OpenCode pass_env cannot include OPENCODE_CONFIG_CONTENT; Swarm owns the isolated configuration",
+        ));
+    }
+    let mut env = target_environment(params.target_environment.as_ref(), pass, LABEL)?;
+    if let Some(local) = &provider {
+        validate_local_provider_environment(local, pass, &env.variables)?;
+        if !model
+            .as_deref()
+            .and_then(split_provider_model)
+            .is_some_and(|(id, m)| {
+                local.contains_model(id, m)
+                    && effort
+                        .as_ref()
+                        .is_none_or(|level| local.declares_effort(id, m, level))
+            })
         {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "OpenCode Goal audit does not permit launch setup",
+            return Err(invalid(
+                "OpenCode model or effort is outside the local provider",
             ));
         }
-        if goal_audit_read_only && params.resume_from.is_some() {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "OpenCode Goal audit must start a fresh native session",
-            ));
+    }
+    let store_root = input
+        .store_root
+        .ok_or_else(|| invalid("OpenCode requires its private store root"))?;
+    let swarm_root = store_root
+        .parent()
+        .ok_or_else(|| invalid("OpenCode store root has no data directory"))?
+        .to_owned();
+    let data_dir = stable_store_dir(store_root, &params.agent_id)?;
+    let config_root = input.root.join("config");
+    let retained = agent_resume_subject(params, LABEL)?;
+    if retained.as_ref().is_some_and(|r| r.retained_turn_unknown) {
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "OpenCode retained turn has no terminal receipt; reconcile its original Runtime before resume",
+        ));
+    }
+    let (scope, resume) = input
+        .task
+        .and_then(|t| t.native_session.as_ref())
+        .map(|s| (s.native_scope.clone(), Some(s.native_ref.clone())))
+        .or_else(|| retained.map(|s| (s.native_scope, Some(s.native_ref))))
+        .unwrap_or_default();
+    let store = if resume.is_some() {
+        SessionStore::retained(&scope, &data_dir)?
+    } else if provider.is_some() {
+        SessionStore::Isolated
+    } else {
+        SessionStore::fresh(pass)
+    };
+    if provider.is_some() && store != SessionStore::Isolated {
+        return Err(invalid(
+            "OpenCode local provider requires its isolated store",
+        ));
+    }
+    let database = store.legacy_database(store_root)?;
+    let executable =
+        std::env::current_exe().map_err(|_| invalid("Swarm executable unavailable"))?;
+    mcp::refuse_owner_project_mcp(
+        &cwd,
+        &executable,
+        eliot_core::parse_snapshot_cloud_hostname(profile).as_deref(),
+    )?;
+    env.secrets.push(input.credential.into());
+    let mcp = if let Some(t) = input.task {
+        if PathBuf::from(&t.task_data_root).join("plugins") != store_root {
+            return Err(invalid("OpenCode Attempt data root mismatch"));
         }
-        let mcp_cloud_hostname = eliot_core::parse_snapshot_cloud_hostname(profile);
-        let resume = agent_resume_subject(params, "OpenCode")?;
-        let (requested_model, model_ref, requested_effort) = start_model_ref(profile)?;
-        // A resume that inherited a `configure` overlay carries its
-        // effective model and effort as the native realignment target
-        // (the effort selects the documented `Model.Ref.variant`).
-        let (override_model, override_model_ref, override_effort) = start_config_override(params)?;
-        let requested_agent = optional_profile_text(profile, "agent", "OpenCode")?;
-        // A fragment profile always carries an explicit model: a fragment
-        // without a model fails closed instead of falling back to the native
-        // default.
-        let local_provider = start_local_provider(profile)?;
-        verify_local_effort(
-            local_provider.as_ref(),
-            model_ref.as_ref(),
-            requested_effort.as_deref(),
-        )?;
-        verify_local_effort(
-            local_provider.as_ref(),
-            override_model_ref.as_ref().or(model_ref.as_ref()),
-            override_effort.as_deref(),
-        )?;
-        let workspace = frozen_start_workspace(params, "OpenCode")?;
-        let program = frozen_start_program(profile, "OpenCode")?;
-        let TargetEnvironment {
-            variables: environment,
-            mut secrets,
-        } = target_environment(
-            params.target_environment.as_ref(),
-            profile.get("pass_env"),
-            "OpenCode",
-        )?;
-        let mcp_environment = eliot_plugin::session::agent_mcp_environment(
+        env.secrets.push(t.task_credential.clone());
+        let bridge = SwarmMcp::for_task(t)?;
+        env.variables.retain(|(key, _)| {
+            !key.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("ELIOT_")
+        });
+        env.variables.extend_from_slice(bridge.environment());
+        env.variables
+            .push(("ELIOT_HOME".into(), t.task_data_root.clone().into()));
+        bridge.entry()?
+    } else if audit {
+        Value::Null
+    } else {
+        let bridge = agent_mcp_environment(
             params.mcp_environment.as_ref(),
             &params.agent_id,
             params.generation,
-            "OpenCode",
+            LABEL,
         )?;
-        secrets.extend(mcp_environment.secrets.iter().cloned());
-        secrets.push(initialized.credential.clone());
-        // The native target environment carries no data root. The private
-        // managed MCP config always receives its scoped root and identity.
-        let swarm_data_dir = eliot_plugin::native_cli::unique_environment_value(
-            &mcp_environment.variables,
-            "ELIOT_HOME",
+        env.secrets.extend(bridge.secrets);
+        SwarmMcp::require(&bridge.variables, &params.agent_id, params.generation)?.entry()?
+    };
+    let config = provider_config(model.as_deref(), provider.as_ref());
+    env.variables.retain(|(k, _)| {
+        let key = k.to_string_lossy().to_ascii_uppercase();
+        !(key == "XDG_CONFIG_HOME"
+            || (store != SessionStore::Native
+                && matches!(key.as_str(), "XDG_DATA_HOME" | "OPENCODE_DB"))
+            || matches!(
+                key.as_str(),
+                "OPENCODE_CONFIG"
+                    | "OPENCODE_CONFIG_DIR"
+                    | "OPENCODE_CONFIG_CONTENT"
+                    | "OPENCODE_CONFIG_PROJECT_DISABLE"
+            ))
+    });
+    env.variables
+        .push(("XDG_CONFIG_HOME".into(), config_root.clone().into()));
+    if let Some(home) = store.data_home(&data_dir) {
+        env.variables.push(("XDG_DATA_HOME".into(), home.into()));
+    }
+    if let Some(db) = &database {
+        env.variables.push(("OPENCODE_DB".into(), db.into()));
+        env.variables
+            .push(("XDG_STATE_HOME".into(), db.with_extension("state").into()));
+    }
+    if provider.is_some() || audit {
+        env.variables
+            .push(("OPENCODE_CONFIG_PROJECT_DISABLE".into(), "1".into()));
+    }
+    if deny {
+        // Inline permissions follow the project layer.
+        let mut guard =
+            json!({"permissions":[{"action":"subagent","resource":"*","effect":"deny"}]});
+        if audit {
+            guard["permissions"] = json!([{"action":"*","resource":"*","effect":"deny"},{"action":"read","resource":".","effect":"allow"}]);
+        }
+        env.variables
+            .push(("OPENCODE_CONFIG_CONTENT".into(), guard.to_string().into()));
+    }
+    let launch = NativeLaunch {
+        program,
+        args: vec!["acp".into()],
+        cwd,
+        environment: env.variables,
+    };
+    Ok(Box::new(Plan {
+        launch,
+        policy: SecretPolicy::new(env.secrets),
+        model,
+        effort,
+        agent: optional_profile_text(profile, "agent", LABEL)?,
+        store,
+        scope,
+        resume,
+        config_root,
+        data_dir,
+        database,
+        config,
+        rules: params.owner_rules.clone(),
+        swarm_root,
+        mcp,
+        proof: None,
+        mcp_policy,
+        task,
+        guarded_modes: deny.then(Vec::new),
+        cloud_hostname: eliot_core::parse_snapshot_cloud_hostname(profile),
+        audit,
+    }))
+}
+
+impl AcpPlan for Plan {
+    fn model_scope(&self) -> Option<Vec<String>> {
+        let providers = self.config["providers"].as_object()?;
+        let (id, provider) = providers.iter().next()?;
+        Some(
+            provider["models"]
+                .as_object()?
+                .keys()
+                .map(|m| format!("{id}/{m}"))
+                .collect(),
         )
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_dir())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "OpenCode Agent MCP requires an absolute owned Eliot data directory",
-            )
-        })?;
-        let swarm_executable = std::env::current_exe().map_err(|_| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                "active Swarm executable could not be resolved for the OpenCode Agent MCP",
-            )
-        })?;
-        let swarm_mcp_environment = mcp_environment.variables;
-        let remote_mcp = eliot_plugin::native_cli::shared_agent_mcp_url(
-            params
-                .agent_mcp_url
-                .as_deref()
-                .filter(|_| params.pass_agent_identity_to_shell.unwrap_or(true)),
-            &environment,
-        )?
-        .map(|url| RemoteAgentMcp {
-            url: url.to_owned(),
-            agent_id: params.agent_id.clone(),
-            generation: params.generation,
-        });
-        Ok(Box::new(ParsedStart {
-            params: params.clone(),
-            goal_audit_read_only,
-            native_subagents,
-            requested_model,
-            model_ref,
-            override_model,
-            override_model_ref,
-            requested_effort,
-            override_effort,
-            requested_agent,
-            requested_mcp_policy,
-            mcp_cloud_hostname,
-            workspace,
-            program,
-            environment,
-            local_provider,
-            secrets,
-            credential: initialized.credential.clone(),
-            instance_dir: initialized.instance_dir.clone(),
-            store_root: initialized.store_root.clone(),
-            resume,
-            swarm_executable,
-            swarm_data_dir,
-            swarm_mcp_environment,
-            remote_mcp,
-        }))
     }
-
-    /// Start prerequisites: the plugin is initialized, the start carries no
-    /// input, the source plan is the installed stream plan, and the frozen
-    /// profile names this harness.
-    fn start_prereqs<'a, 'b>(
-        &'a self,
-        params: &'b AgentStartParams,
-    ) -> Result<(&'a Initialized, &'b serde_json::Map<String, Value>)> {
-        let initialized = self
-            .initialized
-            .as_ref()
-            .ok_or_else(|| not_initialized("OpenCode"))?;
-        ensure_no_start_input(params, "OpenCode")?;
-        validate_source_plan(
-            "OpenCode",
-            &["session", "turn", "message", "tool", "request"],
-            params.source_plan.as_ref(),
-        )?;
-        Ok((
-            initialized,
-            frozen_start_profile(params, "OpenCode", "opencode")?,
-        ))
-    }
-
-    /// Start phase 2, launch: spawn the owned server, subscribe the event
-    /// stream, and assemble the session. The caller retains typed readiness
-    /// refusals and reconciles uncertain native effects through the start receipt.
-    async fn launch_start_session(
-        &self,
-        peer: &PeerClient,
-        parsed: &ParsedStart,
-        envelope: Instant,
-    ) -> std::result::Result<AgentSession, PhaseFailure> {
-        let runtime_source = self
-            .runtime_source(Path::new(&parsed.store_root))
-            .await
-            .map_err(|error| PhaseFailure {
-                phase: StartPhase::Admission,
-                point: StartPoint::BeforeSpawn,
-                error: Box::new(error),
-                native_pid: None,
-            })?;
-        let event_peer = match &self.attachment {
-            Some(attachment) => peer.clone().following(attachment.peer.clone()),
-            None => peer.clone(),
-        };
-        let mut native_pid = None;
-        let server = match OwnedServer::spawn(
-            ServerLaunch {
-                program: parsed.program.clone(),
-                workspace: parsed.workspace.clone(),
-                instance_dir: PathBuf::from(&parsed.instance_dir),
-                store_root: PathBuf::from(&parsed.store_root),
-                agent_id: parsed.params.agent_id.clone(),
-                retained_scope: parsed
-                    .resume
-                    .as_ref()
-                    .map(|resume| resume.native_scope.clone()),
-                environment: parsed.environment.clone(),
-                model: parsed.requested_model.clone(),
-                local_provider: parsed.local_provider.clone(),
-                owner_rules: if parsed.goal_audit_read_only {
-                    None
-                } else {
-                    parsed.params.owner_rules.clone()
-                },
-                frozen_pass_env: parsed
-                    .params
-                    .profile
-                    .as_ref()
-                    .and_then(|profile| profile.get("pass_env"))
-                    .cloned(),
-                swarm_executable: parsed.swarm_executable.clone(),
-                swarm_data_dir: parsed.swarm_data_dir.clone(),
-                swarm_environment: parsed.swarm_mcp_environment.clone(),
-                remote_mcp: parsed.remote_mcp.clone(),
-                native_subagents: parsed.native_subagents.clone(),
-                goal_audit_read_only: parsed.goal_audit_read_only,
-                task_scope: false,
-            },
-            &parsed.secrets,
-            envelope,
-            &mut native_pid,
-        )
-        .await
-        {
-            Ok(server) => server,
-            Err(error) => {
-                let point = StartPoint::SpawnRefused.with_transport(&error);
-                return Err(PhaseFailure {
-                    phase: StartPhase::Spawn,
-                    point,
-                    error: Box::new(error),
-                    native_pid,
-                });
-            }
-        };
-        let http = server.http();
-        // Subscribe before session create/input: the stream must observe the
-        // session's whole durable sequence starting at `session.created`.
-        let subscribe_timing = crate::native::startup::Step::new("subscribe");
-        let (frames, stream) = match http.subscribe(phase_deadline(envelope, RPC_TIMEOUT)).await {
-            Ok(subscribed) => subscribed,
-            Err(error) => {
-                return Err(PhaseFailure {
-                    phase: StartPhase::Subscribe,
-                    point: start_point_for_phase(StartPhase::Subscribe).with_transport(&error),
-                    error: Box::new(server.diagnostic_error(error)),
-                    native_pid,
-                });
-            }
-        };
-        drop(subscribe_timing);
-        let events = crate::events::spawn(
-            frames,
-            stream,
-            http.clone(),
-            event_peer,
-            EventConfig {
-                credential: parsed.credential.clone(),
-                agent_id: parsed.params.agent_id.clone(),
-                generation: parsed.params.generation,
-                secrets: parsed.secrets.clone(),
-                runtime_source: runtime_source
-                    .map(|(journal, attachment)| (journal, attachment.peer)),
-                task_source: None,
-            },
-        );
-        let session = AgentSession {
-            agent_id: parsed.params.agent_id.clone(),
-            generation: parsed.params.generation,
-            start_command_id: parsed.params.command_id.clone(),
-            phase: SessionPhase::Unknown,
-            session_id: None,
-            server,
-            events,
-            stop_command_id: None,
-            resources_proved_closed: false,
-            stop_end_ack_proved: false,
-            local_provider: parsed.local_provider.clone(),
-            secret_policy: SecretPolicy::new(&parsed.secrets),
-        };
-
-        Ok(session)
-    }
-
-    /// Start phase 3, confirm the owned process belongs to this generation.
-    async fn register_start_session(
-        peer: &PeerClient,
-        parsed: &ParsedStart,
-        session: &AgentSession,
-        envelope: Instant,
-    ) -> Result<()> {
-        let _timing = crate::native::startup::Step::new("process_registration");
-        register_native_process(
-            peer,
-            &parsed.credential,
-            &session.agent_id,
-            session.generation,
-            session.server.pid(),
-            "OpenCode",
-            "server",
-            "session",
-            phase_budget(envelope, RPC_TIMEOUT),
-        )
-        .await
-    }
-
-    /// Start phase 4, create: open the native session and verify its
-    /// effective model and directory against the frozen profile. A readback
-    /// failure settles only after proving deletion of the created session;
-    /// otherwise the exact session and server remain available as unknown.
-    ///
-    /// The catalogue contributes model limits and effort variants before
-    /// native session creation. The session readback proves the selected
-    /// identity. Inference can still report a native refusal on the turn.
-    async fn create_start_session(
-        &mut self,
-        parsed: &ParsedStart,
-        mut session: AgentSession,
-        envelope: Instant,
-    ) -> Result<CreateOutcome> {
-        let _timing = crate::native::startup::Step::new("session_create_verify");
-        let mut model_catalogue = ModelCatalogueReadback::default();
-        if let Some(requested) = parsed.requested_model.as_deref() {
-            let requested_variant = parsed
-                .model_ref
-                .as_ref()
-                .and_then(|model_ref| model_ref.variant.as_deref());
-            let _timing = crate::native::startup::Step::new("model_catalogue");
-            let deadline = phase_deadline(create_cutoff(envelope), START_CATALOGUE_READY_BUDGET);
-            model_catalogue = match verify_start_catalogue(
-                session.server.http(),
-                requested,
-                requested_variant,
-                deadline,
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(failure) => {
-                    return self
-                        .fail_unstarted(&parsed.params, session, StartPhase::Verify, failure)
-                        .map(CreateOutcome::Failed);
-                }
-            };
-        }
-        // Workspace-inherited project MCP layers: the owned serve already
-        // merged them, so an owner-identity entry there must refuse the start
-        // before the native session exists. Every policy, whatever the entry
-        // is named.
-        if parsed.local_provider.is_none()
-            && let Err(error) = refuse_owner_project_mcp(
-                &parsed.workspace,
-                &parsed.swarm_executable,
-                parsed.mcp_cloud_hostname.as_deref(),
-            )
-        {
-            return self
-                .fail_unstarted(&parsed.params, session, StartPhase::CreateRefused, error)
-                .map(CreateOutcome::Failed);
-        }
-        let title = format!(
-            "eliot-{}-g{}",
-            parsed.params.agent_id, parsed.params.generation
-        );
-        let directory = parsed.workspace.to_string_lossy().into_owned();
-        // `deny` profiles establish the subagent denial as the session's own
-        // ruleset, where it outranks every agent/project rule; `allow`
-        // profiles create the session unchanged.
-        let deny_native_subagents = parsed.native_subagents.as_deref() != Some("allow");
-        let deny_permissions = if parsed.goal_audit_read_only {
-            Some(Self::audit_read_only_permissions())
-        } else if deny_native_subagents {
-            Some(Self::subagent_deny_permissions())
-        } else {
-            None
-        };
-        let cutoff = create_cutoff(envelope);
-        // The location default is only a preview. Look it up before create,
-        // and only when there is spare time ahead of the create request's
-        // full RPC budget. Do not spend verification or cleanup time on it.
-        let mut native_default_model = None;
-        if parsed.requested_model.is_none()
-            && let Some(preview_cutoff) = cutoff.checked_sub(RPC_TIMEOUT)
-            && Instant::now() < preview_cutoff
-            && let Ok(Some(default)) = session
-                .server
-                .http()
-                .default_model(phase_deadline(
-                    preview_cutoff,
-                    std::time::Duration::from_secs(5),
-                ))
-                .await
-            && let (Some(provider), Some(id)) = (default.provider_id, default.id)
-        {
-            let label = format!("{provider}/{id}");
-            if split_catalogue_model(&label) == Some((provider.as_str(), id.as_str())) {
-                native_default_model = Some(label);
-            }
-        }
-        let create_timing = crate::native::startup::Step::new("session_create");
-        let created = session
-            .server
-            .http()
-            .create_session(
-                &title,
-                parsed.model_ref.as_ref(),
-                &directory,
-                deny_permissions.as_deref(),
-                create_deadline(cutoff),
-                &mut session.session_id,
-            )
-            .await;
-        drop(create_timing);
-        let created = match created {
-            Ok(created) => created,
-            Err(failure) => {
-                let (point, error) = match failure {
-                    HttpOutcome::Rejected { reason, .. } => (
-                        StartPoint::NativeRefusalBeforeDispatch,
-                        Error::new(ErrorCode::Rejected, reason).with_origin(
-                            FailureOrigin::Harness,
-                            "native session/create refused without upstream evidence",
-                        ),
-                    ),
-                    HttpOutcome::NotDispatched { reason } => (
-                        StartPoint::NativeRefusalBeforeDispatch,
-                        Error::new(ErrorCode::NativeNotDispatched, reason),
-                    ),
-                    HttpOutcome::Unknown { reason } => (
-                        StartPoint::TransportLost,
-                        Error::new(ErrorCode::NativeCreate, reason),
-                    ),
-                };
-                if point == StartPoint::NativeRefusalBeforeDispatch {
-                    return self
-                        .fail_unstarted(&parsed.params, session, StartPhase::CreateRefused, error)
-                        .map(CreateOutcome::Failed);
-                }
-                if session.session_id.is_none() {
-                    // The owned server was subscribed before its sole create.
-                    session.session_id = session
-                        .events
-                        .created_session_id(phase_deadline(
-                            envelope,
-                            std::time::Duration::from_secs(1),
-                        ))
-                        .await;
-                }
-                return self
-                    .report_start_failure(&parsed.params, &session, "create", point, error)
-                    .map(CreateOutcome::Failed);
-            }
-        };
-        // Effective readback before readiness: the create response states the
-        // exact model and location; a mismatch prevents `session.ready`.
-        let effective_model = created
-            .model
-            .as_ref()
-            .map(|model| format!("{}/{}", model.provider_id, model.id));
-        // An omitted request accepts the configured native default as
-        // effective; an explicit request must match exactly. A requested
-        // effort must echo as the native variant.
-        let (model_verified, effort_verified) =
-            launch_model_readback(parsed.model_ref.as_ref(), created.model.as_ref());
-        let model_source = if parsed.requested_model.is_some() {
-            "requested"
-        } else {
-            "native_default"
-        };
-        let effective_variant = created
-            .model
-            .as_ref()
-            .and_then(|model| model.variant.clone());
-        let location_ok = launch_location_matches(&created, &parsed.workspace);
-        let (context_limit, output_limit, catalogue_omits_model) = model_catalogue.parts();
-        let (mcp_servers, mcp_servers_verified) =
-            match Self::prove_agent_mcp(parsed, &session, cutoff).await {
-                Ok(proof) => proof,
-                Err(error) => {
-                    return self.fail_created_start(
-                        &parsed.params,
-                        session,
-                        Error::new(ErrorCode::ProfileError, *error.message),
-                    );
-                }
-            };
-        // A project `subagent` allow would beat the isolated global config
-        // under last-match-wins evaluation, so `deny` profiles prove the
-        // stored session carries the wildcard deny as the last rule of its
-        // entire ruleset with a fresh readback on this exact session (the
-        // installed evaluator matches actions with wildcard patterns). Audit
-        // profiles prove the entire exact read-only ruleset instead. A failed
-        // readback reports the native subject before hooks bind so the host
-        // can settle custody through the ordinary startup failure path.
-        let permission_deadline = phase_deadline(cutoff, RPC_TIMEOUT);
-        let (readback, missing_ruleset) = if parsed.goal_audit_read_only {
-            (
-                Self::readback_audit_read_only(
-                    session.server.http(),
-                    &created.id,
-                    permission_deadline,
-                )
-                .await,
-                "OpenCode audit permission ruleset is missing or widened",
-            )
-        } else if deny_native_subagents {
-            (
-                Self::readback_subagent_deny(
-                    session.server.http(),
-                    &created.id,
-                    permission_deadline,
-                )
-                .await,
-                "OpenCode session deny ruleset is missing",
-            )
-        } else {
-            (Ok(true), "")
-        };
-        let policy_verified = match readback {
-            Ok(true) => true,
-            Ok(false) => {
-                return self.fail_created_start(
-                    &parsed.params,
-                    session,
-                    Error::new(ErrorCode::ProfileError, missing_ruleset),
-                );
-            }
-            Err(error) => {
-                return self.fail_created_start(
-                    &parsed.params,
-                    session,
-                    Error::new(ErrorCode::NativeReadback, *error.message),
-                );
-            }
-        };
-        let mut extra = vec![
-            ("model_source".to_owned(), json!(model_source)),
-            ("model_variant".to_owned(), json!(effective_variant.clone())),
-            ("context_limit".to_owned(), json!(context_limit)),
-            ("output_limit".to_owned(), json!(output_limit)),
-            (
-                "native_subagents".to_owned(),
-                json!(if deny_native_subagents {
-                    "deny"
-                } else {
-                    "allow"
-                }),
-            ),
-            (
-                "native_subagents_verified".to_owned(),
-                json!(policy_verified),
-            ),
-            (
-                "goal_audit_read_only".to_owned(),
-                json!(parsed.goal_audit_read_only),
-            ),
-            (
-                "goal_audit_read_only_verified".to_owned(),
-                json!(!parsed.goal_audit_read_only || policy_verified),
-            ),
-        ];
-        if created.model.is_none()
-            && let Some(default) = native_default_model
-        {
-            extra.push(("native_default_model".to_owned(), json!(default)));
-        }
-        let effective = start_effective_readback(StartEffectiveReadback {
-            model: effective_model,
-            model_verified: Some(model_verified),
-            effort: effective_variant,
-            effort_verified,
-            cwd: Some(
-                created
-                    .location
-                    .as_ref()
-                    .map(|location| location.directory.clone()),
-            ),
-            mcp_servers: Some((mcp_servers, mcp_servers_verified)),
-            mcp_policy: Some(parsed.requested_mcp_policy.as_str().to_owned()),
-            catalogue_omits_model,
-            context_points: if parsed.goal_audit_read_only {
-                vec![]
-            } else {
-                vec![InjectPoint::NextInput]
-            },
-            extra,
-            ..Default::default()
-        });
-        if (parsed.requested_model.is_some() && !model_verified) || !effort_verified || !location_ok
-        {
-            return self.fail_created_start(
-                &parsed.params,
-                session,
+    fn prepare(&mut self, deadline: Instant) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let config = self.config_root.join("opencode");
+            let io = |_| {
                 Error::new(
-                    ErrorCode::ProfileError,
-                    "OpenCode effective model, effort or session directory did not match the frozen profile",
-                ),
-            );
+                    ErrorCode::NativeSpawn,
+                    "OpenCode private configuration could not be prepared",
+                )
+            };
+            fs::create_dir_all(&config).map_err(io)?;
+            fs::create_dir_all(&self.data_dir).map_err(io)?;
+            fs::write(config.join("opencode.jsonc"), self.config.to_string()).map_err(io)?;
+            if !self.audit {
+                if let Some(rules) = &self.rules {
+                    fs::write(config.join("AGENTS.md"), rules).map_err(io)?;
+                }
+                let target = config.join("skills").join(skill::SKILL_NAME);
+                fs::create_dir_all(&target).map_err(io)?;
+                for file in [skill::SKILL_FILE, skill::SKILL_REFERENCE_FILE] {
+                    let text =
+                        skill::read_skill_file(&skill::skill_dir(&self.swarm_root).join(file))
+                            .map_err(|_| invalid("OpenCode coordination skill unavailable"))?;
+                    fs::write(target.join(file), text).map_err(io)?;
+                }
+                if self.task || self.mcp_policy == McpPolicy::Minimal {
+                    self.proof = Some(mcp::Proof::issue(&mut self.mcp)?);
+                }
+            }
+            let context = ReaderContext {
+                workspace: &self.launch.cwd,
+                environment: &self.launch.environment,
+                config_home: Some(&self.config_root),
+                data_home: self.store.data_home(&self.data_dir),
+                database: self.database.as_deref(),
+                local_provider: false,
+            };
+            self.scope = self
+                .store
+                .bind_scope(
+                    &self.launch.program,
+                    &context,
+                    &self.data_dir,
+                    self.resume.as_ref().map(|_| self.scope.as_str()),
+                    deadline,
+                )
+                .await?;
+            self.verify_configuration(&context, deadline).await?;
+            if let Some(modes) = &mut self.guarded_modes {
+                let agents =
+                    read_policy(&context, &self.launch.program, "debug", "agents", deadline)
+                        .await?;
+                for agent in agents {
+                    if agent["mode"] == "subagent" || agent["hidden"] == true {
+                        continue;
+                    }
+                    let id = agent["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| invalid("OpenCode agent has no identity"))?;
+                    if !agent["permissions"]
+                        .as_array()
+                        .is_some_and(|rules| guarded(rules, self.audit))
+                    {
+                        return Err(invalid(
+                            "OpenCode resolved agent permissions override the frozen deny",
+                        ));
+                    }
+                    modes.push(id.to_owned());
+                }
+                if modes.is_empty() {
+                    return Err(invalid("OpenCode returned no selectable agents to verify"));
+                }
+            }
+            Ok(())
+        })
+    }
+    fn launch(&self) -> &NativeLaunch {
+        &self.launch
+    }
+    fn policy(&self) -> &SecretPolicy {
+        &self.policy
+    }
+    fn scope(&self) -> &str {
+        &self.scope
+    }
+    fn resume(&self) -> Option<&str> {
+        self.resume.as_deref()
+    }
+    fn mcp_server_entry(&self) -> Result<Value> {
+        Ok(self.mcp.clone())
+    }
+    fn verify_mcp(&self, until: Instant) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if let Some(proof) = &self.proof {
+                // This is a local admission refusal, not a lost ACP reply. No
+                // prompt has been sent and no Task session has been published.
+                proof.verify(until).await.map_err(|error| {
+                    if self.task {
+                        error.with_code(ErrorCode::ProfileError)
+                    } else {
+                        error
+                    }
+                })?;
+            }
+            Ok(())
+        })
+    }
+    fn check_session(&self, _: &InitializeResult, session: &SessionResult) -> Result<Value> {
+        if session.session_id.trim().is_empty() {
+            return Err(invalid("OpenCode omitted the session id"));
         }
-        Ok(CreateOutcome::Created(
-            Box::new(session),
-            created,
-            effective,
-        ))
+        let options = session.config_options.as_deref().unwrap_or_default();
+        let current = |id: &str| {
+            options
+                .iter()
+                .find(|o| o.id == id)
+                .and_then(|o| o.current_value_str())
+        };
+        let model =
+            current("model").ok_or_else(|| invalid("OpenCode omitted the model selector"))?;
+        let deny_verified = if let Some(verified) = &self.guarded_modes {
+            let mode = options
+                .iter()
+                .find(|option| option.id == "mode")
+                .ok_or_else(|| invalid("OpenCode omitted the agent selector"))?;
+            let offered = mode.option_values();
+            if offered.is_empty()
+                || offered.iter().any(|(id, _)| !verified.contains(id))
+                || mode
+                    .current_value_str()
+                    .is_none_or(|id| !verified.iter().any(|v| v == id))
+                || self.agent.as_ref().is_some_and(|id| !verified.contains(id))
+            {
+                return Err(invalid(
+                    "OpenCode agent selection differs from the verified permissions",
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        let points = if self.audit {
+            vec![]
+        } else {
+            vec![InjectPoint::NextInput]
+        };
+        Ok(
+            json!({"model":model,"thought_level":current("effort"),"cwd":self.launch.cwd,
+            "context_points":points,"native_subagents":if deny_verified{"deny"}else{"allow"},
+            "goal_audit_read_only":self.audit,"goal_audit_read_only_verified":self.audit && deny_verified,
+            "native_subagents_verified":deny_verified,"mcp_policy":self.mcp_policy.as_str(),
+            "mcp_servers_verified":self.proof.is_some(),
+            "mcp_servers":self.proof.as_ref().map(|_|json!([{"name":eliot_plugin::native_cli::WORKER_SWARM_MCP_SERVER_NAME,"status":"connected"}]))}),
+        )
     }
-
-    /// The frozen `deny` switch as a per-session ruleset: one wildcard
-    /// `subagent` deny as the last rule of the entire ruleset. The
-    /// installed server merges session rules after every agent/project rule
-    /// with wildcard action matching and last-match-wins evaluation, so this
-    /// survives a project `subagent` allow that would beat the isolated
-    /// global config under the same ordering. Denies are checked before
-    /// saved allow rules, so a user-saved allow cannot lift it either.
-    pub(super) fn subagent_deny_permissions() -> Vec<PermissionRule> {
-        vec![PermissionRule {
-            action: "subagent".to_owned(),
-            resource: "*".to_owned(),
-            effect: "deny".to_owned(),
-        }]
-    }
-
-    /// Deny every native action. OpenCode v2.4.1 evaluates `read` against a
-    /// location-relative resource, while `glob` and `grep` evaluate their
-    /// pattern (not their search path); its path checks are lexical and file
-    /// reads follow symlinks. The sole safe exception is reading `.` itself:
-    /// the server's current directory and session location are both the
-    /// canonical worktree root, so this can expose only the root listing.
-    /// Directory reads use action `read`; v2.4.1 has no separate `list` tool
-    /// action. Keep the subagent deny last as a safety pin.
-    fn audit_read_only_permissions() -> Vec<PermissionRule> {
-        vec![
-            PermissionRule {
-                action: "*".to_owned(),
-                resource: "*".to_owned(),
-                effect: "deny".to_owned(),
-            },
-            PermissionRule {
-                action: "read".to_owned(),
-                resource: ".".to_owned(),
-                effect: "allow".to_owned(),
-            },
-            PermissionRule {
-                action: "subagent".to_owned(),
-                resource: "*".to_owned(),
-                effect: "deny".to_owned(),
-            },
+    fn config_writes(&self) -> Vec<(String, String)> {
+        [
+            ("model", &self.model),
+            ("effort", &self.effort),
+            ("mode", &self.agent),
         ]
+        .into_iter()
+        .filter_map(|(k, v)| v.clone().map(|x| (k.to_owned(), x)))
+        .collect()
     }
-
-    async fn readback_audit_read_only(
-        http: &OpenCodeHttp,
-        session_id: &str,
-        deadline: Instant,
-    ) -> Result<bool> {
-        let info = http
-            .get_session(session_id, deadline)
-            .await
-            .map_err(|error| {
-                Error::new(
-                    ErrorCode::NativeReadback,
-                    format!(
-                        "OpenCode audit permission readback failed ({})",
-                        error.message
-                    ),
-                )
-            })?;
-        let expected = Self::audit_read_only_permissions();
-        Ok(info.permissions.as_deref() == Some(expected.as_slice()))
+    fn mode(&self) -> Option<&str> {
+        None
     }
-
-    /// Prove the stored session carries the deny ruleset with a fresh
-    /// `session.get`. A lost readback is `native_readback`, never unknown:
-    /// the read itself proves nothing was written.
-    async fn readback_subagent_deny(
-        http: &OpenCodeHttp,
-        session_id: &str,
-        deadline: Instant,
-    ) -> Result<bool> {
-        let info = http
-            .get_session(session_id, deadline)
-            .await
-            .map_err(|error| {
-                Error::new(
-                    ErrorCode::NativeReadback,
-                    format!(
-                        "OpenCode subagent denial readback failed ({})",
-                        error.message
-                    ),
-                )
-            })?;
-        Ok(OpenCodeHttp::session_subagent_deny_verified(&info))
+    fn requested(&self) -> Value {
+        json!({"model":self.model,"effort":self.effort,"cwd":self.launch.cwd})
     }
-
-    fn fail_unstarted(
-        &mut self,
-        params: &AgentStartParams,
-        session: AgentSession,
-        phase: StartPhase,
-        error: Error,
-    ) -> Result<Value> {
-        self.report_start_failure(
-            params,
-            &session,
-            phase.as_str(),
-            start_point_for_phase(phase).with_transport(&error),
-            error,
-        )
+    fn effective_target(&self) -> (String, Option<String>) {
+        (self.model.clone().unwrap_or_default(), self.effort.clone())
     }
+}
 
-    fn report_start_failure(
-        &mut self,
-        params: &AgentStartParams,
-        session: &AgentSession,
-        phase: &str,
-        point: StartPoint,
-        error: Error,
-    ) -> Result<Value> {
-        self.failed_start = Some(FailedStart);
-        start_failure(
-            params,
-            "opencode",
-            phase,
-            point,
-            session.server.diagnostic_error(error),
-            session
-                .session_id
-                .as_deref()
-                .filter(|_| !is_proven_no_effect(point))
-                .map(|reference| (session.server.native_scope(), reference)),
-            session.server.pid(),
-        )
-    }
-
-    fn fail_created_start(
-        &mut self,
-        params: &AgentStartParams,
-        session: AgentSession,
-        error: Error,
-    ) -> Result<CreateOutcome> {
-        self.report_start_failure(
-            params,
-            &session,
-            "create_verify",
-            StartPoint::AfterDispatch,
-            error,
-        )
-        .map(CreateOutcome::Failed)
-    }
-
-    /// Start phase 5, readiness: publish `session.ready` and return the
-    /// result. A lost acknowledgement reports the exact native subject.
-    async fn ready_start_session(
-        &mut self,
-        parsed: ParsedStart,
-        mut session: AgentSession,
-        created: SessionInfo,
-        effective: Value,
-    ) -> Result<Value> {
-        let _timing = crate::native::startup::Step::new("ready_ack");
-        let readiness = session
-            .events
-            .ready_with_dispatch(
-                session.server.native_scope().to_owned(),
-                created.id.clone(),
-                effective.clone(),
-            )
-            .await;
-        let failure = match readiness {
-            Ok(Ok(())) => None,
-            Err(error)
-                if error.code == ErrorCode::Unknown
-                    && self.binding.is_some()
-                    && session.session_id.as_deref() == Some(created.id.as_str())
-                    && !created.id.trim().is_empty()
-                    && !session.server.native_scope().trim().is_empty() =>
-            {
-                // The ready control was admitted, but its reply is unknown.
-                // Preserve custody for the exact Stop without opening input.
-                session.phase = SessionPhase::Unknown;
-                self.session = Some(session);
-                return Err(error.with_message("OpenCode session.ready outcome is unknown"));
+impl Plan {
+    // ACP accepts extra servers but has no inventory of the layers already
+    // loaded by OpenCode. Check the same CLI and frozen paths before attaching.
+    async fn verify_configuration(
+        &self,
+        context: &ReaderContext<'_>,
+        until: Instant,
+    ) -> Result<()> {
+        let docs = read_policy(context, &self.launch.program, "api", "config.get", until).await?;
+        let executable =
+            std::env::current_exe().map_err(|_| invalid("Swarm executable unavailable"))?;
+        let mut own_config = false;
+        for doc in &docs {
+            if doc["type"] != "document" {
+                continue;
             }
-            Ok(Err(error)) | Err(error) => Some(error),
-        };
-        if let Some(error) = failure {
-            let message = format!(
-                "OpenCode session.ready was not acknowledged: {}",
-                error.message
-            );
-            return self.report_start_failure(
-                &parsed.params,
-                &session,
-                "ready",
-                StartPoint::AfterDispatch,
-                error.with_message(message),
-            );
+            own_config |= doc["path"].as_str().is_some_and(|path| {
+                eliot_plugin::session::paths_equal(
+                    std::path::Path::new(path),
+                    &self.config_root.join("opencode/opencode.jsonc"),
+                )
+            });
+            let info = &doc["info"];
+            let entries =
+                crate::project_mcp::project_entries(info, "effective configuration".into())?;
+            // Owner identities stay refused even when disabled; foreign
+            // servers are refused only when enabled, for minimal and Task.
+            if !crate::project_mcp::find_owner_entries(
+                &entries,
+                executable.to_str(),
+                self.cloud_hostname.as_deref(),
+            )
+            .is_empty()
+                || entries.iter().any(|entry| {
+                    !entry.disabled
+                        && (self.task
+                            || self.mcp_policy == McpPolicy::Minimal
+                            || eliot_core::is_swarm_reserved_server_name(&entry.name))
+                })
+            {
+                return Err(invalid(
+                    "OpenCode effective configuration contains an unapproved MCP server",
+                ));
+            }
         }
-        session.phase = SessionPhase::Ready;
-        let requested = start_requested_plan(StartRequestedPlan {
-            model: parsed.requested_model.clone(),
-            effort: parsed.requested_effort.clone(),
-            cwd: parsed.workspace.to_string_lossy().into_owned(),
-            ..Default::default()
-        });
-        let result = start_ready_result(
-            &parsed.params,
-            session.server.native_scope(),
-            &created.id,
-            requested,
-            effective,
-        );
-        self.session = Some(session);
-        Ok(result)
+        if !own_config {
+            return Err(invalid("OpenCode did not load its private configuration"));
+        }
+        Ok(())
     }
+}
+
+// OpenCode 2.5.1 appends agent permissions after the root layer. A later
+// narrow grant or ask can reopen a single child; a narrow deny cannot.
+fn guarded(rules: &[Value], audit: bool) -> bool {
+    for rule in rules.iter().rev() {
+        let Some(action) = rule["action"].as_str() else {
+            return false;
+        };
+        if rule["effect"] == "deny" {
+            if rule["resource"] == "*" && (action == "*" || !audit && action == "subagent") {
+                return true;
+            }
+        } else if audit {
+            if action != "read" || rule["resource"] != "." || rule["effect"] != "allow" {
+                return false;
+            }
+        } else if action.eq_ignore_ascii_case("subagent") || action.contains(['*', '?']) {
+            // Do not guess whether a vendor wildcard excludes subagent.
+            return false;
+        }
+    }
+    false
+}
+
+async fn read_policy(
+    context: &ReaderContext<'_>,
+    program: &std::ffi::OsStr,
+    group: &str,
+    operation: &str,
+    until: Instant,
+) -> Result<Vec<Value>> {
+    use eliot_plugin::native_cli::{BoundedReadLabels, run_bounded_utf8};
+    let mut command = context.command(program);
+    command.args([group, operation, "--standalone"]);
+    let raw = run_bounded_utf8(
+        command,
+        crate::project_mcp::MAX_PROJECT_CONFIG_BYTES,
+        until,
+        &BoundedReadLabels {
+            start: "OpenCode configuration reader could not start",
+            deadline: "OpenCode configuration read did not finish",
+            unreadable: "OpenCode configuration unreadable",
+            status: "OpenCode configuration refused",
+        },
+    )
+    .await?;
+    serde_json::from_str(&raw).map_err(|_| invalid("OpenCode configuration readback is invalid"))
 }

@@ -75,8 +75,10 @@ fn refused_initial_model_workspace(
                   AND e.kind = 'turn.completed' AND e.source = 'stream' AND e.native_id IS NOT NULL
                   AND json_extract(e.data, '$.turn_id') = ?2
                   AND json_extract(e.data, '$.command_id') = send.id
-                  AND json_extract(e.data, '$.native_status') = 'session.execution.failed'
                   AND json_extract(e.data, '$.model_unavailable') = 1
+                  AND (json_extract(e.data, '$.native_status') = 'session.execution.failed'
+                    OR (json_extract(e.data, '$.native_status') = 'refusal'
+                      AND json_extract(e.data, '$.native_error.code') = 'provider.no-route'))
               )
               AND NOT EXISTS (SELECT 1 FROM turns other
                 WHERE other.agent = ?1 AND other.generation = 1 AND other.turn_id <> ?2)

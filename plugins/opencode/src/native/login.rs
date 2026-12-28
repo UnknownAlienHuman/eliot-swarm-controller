@@ -71,7 +71,7 @@ impl SessionStore {
         if !data_dir.is_dir() {
             return Err(scope_unverified());
         }
-        // The native path is verified with the actual child environment before serve starts.
+        // The native path is verified with the actual child environment before ACP starts.
         if scope.starts_with(NATIVE_SCOPE) {
             return Ok(Self::Native);
         }
@@ -101,7 +101,7 @@ impl SessionStore {
     }
 
     /// A presence query cannot use a newly created database as negative
-    /// evidence. Pin serve to this verified path for every retained store kind.
+    /// evidence. Pin ACP to this verified path for every retained store kind.
     pub(crate) async fn presence_database(
         self,
         program: &OsStr,

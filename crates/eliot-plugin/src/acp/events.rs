@@ -22,7 +22,10 @@ use crate::{
 use eliot_core::{
     ContextItem, ContextOutcome, Error, InjectPoint, Result, SecretPolicy, SessionUsage,
     SourceHealthUpdate, TurnOutcome,
-    requests::{ApprovalArgs, ApprovalChoice, ApprovalDecision, ApprovalRequest},
+    requests::{
+        AnswerArgs, ApprovalArgs, ApprovalChoice, ApprovalDecision, ApprovalRequest, QuestionKind,
+        QuestionRequest,
+    },
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -39,8 +42,8 @@ use super::{
     native::{
         AcpChannel, AcpFrame, AcpUpdate, FencedGuard, FencedKind, PermissionAsk, PermissionOption,
         PermissionOptionKind, PromptResult, PromptTerminalStatus, ToolDiffPaths, classify_update,
-        default_permission_option, parse_permission_request, permission_option_grants,
-        prompt_turn_usage, session_usage_from_update,
+        default_permission_option, parse_elicitation, parse_permission_request,
+        permission_option_grants, prompt_turn_usage, session_usage_from_update,
     },
     task::TaskSource,
 };
@@ -79,10 +82,10 @@ fn stop_outcome(reason: &str, has_error: bool) -> TurnOutcome {
 
 /// The steer mechanism named in steer and context receipts.
 pub(crate) fn steer_mechanism() -> &'static str {
-    super::vendor::vendor()
-        .hooks
-        .as_ref()
-        .map_or("", |hooks| hooks.steer_mechanism)
+    super::vendor::vendor().hooks.as_ref().map_or_else(
+        || super::vendor::extensions().map_or("", |ext| ext.steer),
+        |hooks| hooks.steer_mechanism,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,17 +146,25 @@ pub(crate) struct TurnFacts {
     pub terminal: bool,
 }
 
+enum ManualCompaction {
+    Requested,
+    Started(String),
+    Completed,
+    Failed,
+}
+
 struct Pending {
     /// Absent for a self-started Antigravity run.
     command: Option<String>,
     turn: String,
     opened_at: u64,
     context: Vec<ContextItem>,
-    manual_compaction_requested: bool,
+    compaction: Option<ManualCompaction>,
+    wait_for_compaction: bool,
     associated: bool,
     unknown_reported: bool,
     tool_gap_reported: bool,
-    reply: Option<oneshot::Sender<Result<()>>>,
+    reply: Option<oneshot::Sender<Result<Value>>>,
 }
 
 struct NativeStop {
@@ -195,10 +206,15 @@ enum NativeReplyState {
 struct PendingNativeRequest {
     turn_id: String,
     native_id: Value,
-    tool_call_id: String,
-    options: Vec<PermissionOption>,
+    tool_call_id: Option<String>,
+    offer: Offer,
     reply_command_id: Option<String>,
     reply_state: NativeReplyState,
+}
+
+enum Offer {
+    Approval(Vec<PermissionOption>),
+    Form(QuestionRequest, Value),
 }
 
 impl PendingNativeRequest {
@@ -229,6 +245,115 @@ fn reply_unavailable(
     reason.or_else(|| {
         (status == "completed" && is_blank_native_text(text)).then_some("empty_native_response")
     })
+}
+
+fn elicitation_content(
+    request: &QuestionRequest,
+    schema: &Value,
+    answers: &eliot_core::requests::Answers,
+) -> Option<Value> {
+    let properties = schema.get("properties")?.as_object()?;
+    if answers.keys().any(|key| !properties.contains_key(key)) {
+        return None;
+    }
+    let required = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    if required.into_iter().any(|key| !answers.contains_key(key)) {
+        return None;
+    }
+    let mut content = serde_json::Map::new();
+    for question in &request.questions {
+        let Some(answer) = answers.get(&question.id) else {
+            continue;
+        };
+        if answer.answers.is_empty()
+            || question
+                .min_selections
+                .is_some_and(|minimum| answer.answers.len() < minimum as usize)
+            || question
+                .max_selections
+                .is_some_and(|maximum| answer.answers.len() > maximum as usize)
+        {
+            return None;
+        }
+        let allowed = |value: &str| {
+            question.options.is_empty() || question.options.iter().any(|option| option.id == value)
+        };
+        let value = match question.kind {
+            QuestionKind::Text => {
+                if answer.answers.len() != 1 || !question.free_entry && !question.options.is_empty()
+                {
+                    return None;
+                }
+                let field = properties.get(&question.id)?;
+                let length = answer.answers[0].chars().count() as u64;
+                if field["minLength"].as_u64().is_some_and(|n| length < n)
+                    || field["maxLength"].as_u64().is_some_and(|n| length > n)
+                {
+                    return None;
+                }
+                Value::String(answer.answers[0].clone())
+            }
+            QuestionKind::Single => {
+                if answer.answers.len() != 1 || !allowed(&answer.answers[0]) {
+                    return None;
+                }
+                Value::String(answer.answers[0].clone())
+            }
+            QuestionKind::Multiple => {
+                if answer.answers.iter().any(|value| !allowed(value)) {
+                    return None;
+                }
+                Value::Array(answer.answers.iter().cloned().map(Value::String).collect())
+            }
+            QuestionKind::Number => {
+                if answer.answers.len() != 1 {
+                    return None;
+                }
+                let raw = &answer.answers[0];
+                let number = raw
+                    .parse::<i64>()
+                    .map(serde_json::Number::from)
+                    .or_else(|_| raw.parse::<u64>().map(serde_json::Number::from))
+                    .or_else(|_| {
+                        raw.parse::<f64>()
+                            .map_err(|_| ())
+                            .and_then(|value| serde_json::Number::from_f64(value).ok_or(()))
+                    })
+                    .ok()?;
+                if properties
+                    .get(&question.id)
+                    .and_then(|property| property.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("integer")
+                    && raw.parse::<f64>().ok()?.fract() != 0.0
+                {
+                    return None;
+                }
+                let field = properties.get(&question.id)?;
+                let n = number.as_f64()?;
+                if field["minimum"].as_f64().is_some_and(|min| n < min)
+                    || field["maximum"].as_f64().is_some_and(|max| n > max)
+                {
+                    return None;
+                }
+                Value::Number(number)
+            }
+            QuestionKind::Boolean => {
+                if answer.answers.len() != 1 {
+                    return None;
+                }
+                Value::Bool(answer.answers[0].parse().ok()?)
+            }
+            QuestionKind::Resource => return None,
+        };
+        content.insert(question.id.clone(), value);
+    }
+    Some(Value::Object(content))
 }
 
 /// The ACP `cancelled` permission outcome: the prompt turn ended before
@@ -347,6 +472,7 @@ pub(crate) struct State {
     settlement: watch::Sender<Option<(String, bool)>>,
     /// Latest merged session-scoped snapshot from `usage_update`: context
     /// occupancy/capacity and cumulative session cost. Never turn expenditure.
+    pub(super) catalogue: Vec<eliot_core::api::HarnessModelEntry>,
     session_usage: Option<SessionUsage>,
     /// Exact pending turn that supplied the latest sample, if any.
     session_usage_turn: Option<String>,
@@ -467,6 +593,7 @@ impl State {
             stopped: false,
             last_turn: None,
             settlement,
+            catalogue: Vec::new(),
             session_usage: None,
             session_usage_turn: None,
         }
@@ -612,6 +739,10 @@ impl State {
 
     pub fn active_turn(&self) -> Option<&str> {
         self.pending.as_ref().map(|p| p.turn.as_str())
+    }
+
+    fn compacting(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.wait_for_compaction)
     }
 
     pub fn native_run_is(&self, turn_id: &str) -> bool {
@@ -800,7 +931,8 @@ impl State {
             turn: turn.clone(),
             opened_at: origin.start_time,
             context: Vec::new(),
-            manual_compaction_requested: false,
+            compaction: None,
+            wait_for_compaction: false,
             associated: true,
             unknown_reported: false,
             tool_gap_reported: false,
@@ -1047,6 +1179,11 @@ impl State {
             "outcome": outcome,
             "native_status": stop.native_status.clone(),
         });
+        if super::vendor::extensions().is_some()
+            && let Some(model) = self.quota_model.as_deref()
+        {
+            data["effective_model"] = json!(model);
+        }
         if status == "completed" && !self.background_tools.is_empty() {
             data["native_followup_pending"] = json!(true);
         }
@@ -1207,8 +1344,9 @@ impl State {
         command: String,
         turn: String,
         manual_compaction_requested: bool,
+        wait_for_compaction: bool,
         opened_at: u64,
-    ) -> Result<oneshot::Receiver<Result<()>>> {
+    ) -> Result<oneshot::Receiver<Result<Value>>> {
         let refusal = if self.source_unknown || self.failure.is_some() {
             Some("stream is unresolved")
         } else if self.native_stop.is_observed() || self.unknown_native_turn.is_some() {
@@ -1233,7 +1371,8 @@ impl State {
             turn,
             opened_at,
             context: Vec::new(),
-            manual_compaction_requested,
+            compaction: manual_compaction_requested.then_some(ManualCompaction::Requested),
+            wait_for_compaction,
             associated: false,
             unknown_reported: false,
             tool_gap_reported: false,
@@ -1322,7 +1461,7 @@ impl State {
                 format!("{} output has no outstanding input", super::vendor::label()),
             )
         })?;
-        if pending.associated {
+        if pending.associated || pending.wait_for_compaction {
             return Ok(());
         }
         let turn = pending.turn.clone();
@@ -1346,7 +1485,11 @@ impl State {
         if let Some(pending) = self.pending.as_mut() {
             pending.associated = result.is_ok();
             if let Some(reply) = pending.reply.take() {
-                let _ = reply.send(result.clone());
+                let _ = reply.send(
+                    result
+                        .clone()
+                        .map(|()| json!({"state": "applied", "turn_id": pending.turn})),
+                );
             }
         }
         result
@@ -1432,7 +1575,7 @@ impl State {
                 json!({"turn_id": turn_id, "code": "permission_unavailable", "message": format!("{} Task could not request interactive approval", super::vendor::label())}),
             ).await?;
             return client
-                .respond_permission(
+                .respond(
                     native_id,
                     fallback_permission_outcome(&ask),
                     Instant::now() + EVENT_DEADLINE,
@@ -1444,7 +1587,10 @@ impl State {
             .values()
             .find(|entry| entry.native_id == native_id)
         {
-            return if entry.turn_id == turn_id && entry.tool_call_id == ask.tool_call_id {
+            return if entry.turn_id == turn_id
+                && entry.tool_call_id.as_ref() == Some(&ask.tool_call_id)
+                && matches!(entry.offer, Offer::Approval(_))
+            {
                 Ok(())
             } else {
                 Err(Error::new(
@@ -1542,14 +1688,14 @@ impl State {
             data[eliot_core::COMMAND_GUARD_CONTEXT_FIELD] = json!({"commands": [command]});
         }
         let publication = self
-            .publish_permission_request(
+            .publish_request(
                 client,
                 data,
                 PendingNativeRequest {
                     turn_id: turn_id.clone(),
                     native_id: native_id.clone(),
-                    tool_call_id: ask.tool_call_id.clone(),
-                    options: ask.options.clone(),
+                    tool_call_id: Some(ask.tool_call_id.clone()),
+                    offer: Offer::Approval(ask.options.clone()),
                     reply_command_id: None,
                     reply_state: NativeReplyState::Available,
                 },
@@ -1592,13 +1738,100 @@ impl State {
         Ok(())
     }
 
-    async fn publish_permission_request(
+    async fn open_elicitation(
+        &mut self,
+        client: &AcpChannel,
+        native_id: Value,
+        params: &Value,
+    ) -> Result<()> {
+        let cancel = || {
+            client.respond(
+                native_id.clone(),
+                json!({"action":"cancel"}),
+                Instant::now() + EVENT_DEADLINE,
+            )
+        };
+        let Some(pending) = self.pending.as_ref() else {
+            return cancel().await;
+        };
+        let turn = pending.turn.clone();
+        if params["sessionId"] != self.conversation
+            || self.stopping
+            || self.stopped
+            || self.cancellation_for_pending().is_some()
+            || self.pending_requests.len() >= MAX_PENDING_REQUESTS
+            || self.policy.contains_native_secret(&params.to_string())
+        {
+            return cancel().await;
+        }
+        let Some(mut ask) = parse_elicitation(params) else {
+            return cancel().await;
+        };
+        if let Some(entry) = self
+            .pending_requests
+            .values()
+            .find(|entry| entry.native_id == native_id)
+        {
+            if let Offer::Form(_, schema) = &entry.offer
+                && entry.turn_id == turn
+                && entry.tool_call_id == ask.tool_call_id
+                && schema == &ask.schema
+            {
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "ACP question changed binding",
+            ));
+        }
+        if self.is_task() {
+            self.associate().await?;
+            self.commit(
+                "turn.notice",&turn,&format!("question-{}",Ulid::generate()),
+                json!({"turn_id":turn,"code":"question_unavailable","message":"Task cannot request an interactive answer"}),
+            ).await?;
+            return cancel().await;
+        }
+        let mut data = json!({"turn_id":turn,"kind":"question"});
+        if let Some(command) = &pending.command {
+            data["command_id"] = json!(command);
+        }
+        for q in &mut ask.request.questions {
+            let detail = q.prompt.take().unwrap_or_default();
+            q.prompt = Some(
+                self.policy
+                    .redact_bounded(&format!("{} {detail}", ask.message), MAX_TOOL_TITLE_BYTES),
+            );
+        }
+        data["details"] = json!(ask.request);
+        if self.policy.contains_sensitive_output(&data.to_string()) {
+            return cancel().await;
+        }
+        let entry = PendingNativeRequest {
+            turn_id: turn,
+            native_id: native_id.clone(),
+            tool_call_id: ask.tool_call_id,
+            offer: Offer::Form(ask.request, ask.schema),
+            reply_state: NativeReplyState::Available,
+            reply_command_id: None,
+        };
+        match self.publish_request(client, data, entry).await {
+            Err(e) if e.code == ErrorCode::FrameTooLarge => cancel().await,
+            result => result,
+        }
+    }
+
+    async fn publish_request(
         &mut self,
         client: &AcpChannel,
         mut data: Value,
         entry: PendingNativeRequest,
     ) -> Result<()> {
-        if !self.valid_tool_id(&entry.tool_call_id, &entry.turn_id) {
+        if entry
+            .tool_call_id
+            .as_deref()
+            .is_some_and(|id| !self.valid_tool_id(id, &entry.turn_id))
+        {
             return Err(Error::new(
                 ErrorCode::NativeProtocol,
                 format!(
@@ -1660,7 +1893,10 @@ impl State {
             ));
         }
         let outcome = refusal.map(|_| {
-            entry.options.iter()
+            let Offer::Approval(options) = &entry.offer else {
+                return json!({"action":"cancel"});
+            };
+            options.iter()
                 .find(|option| option.kind == PermissionOptionKind::RejectOnce)
                 .map_or_else(cancelled_permission_outcome, |option| {
                     json!({"outcome": {"outcome": "selected", "optionId": option.option_id}})
@@ -1737,7 +1973,7 @@ impl State {
         let _ = self.record_coverage_gap(reason, FAMILIES).await;
         let outcome = ask.map(fallback_permission_outcome);
         client
-            .respond_permission(
+            .respond(
                 native_id,
                 outcome.unwrap_or_else(cancelled_permission_outcome),
                 Instant::now() + EVENT_DEADLINE,
@@ -1755,7 +1991,7 @@ impl State {
     ) -> Result<()> {
         let _ = self.record_coverage_gap(reason, FAMILIES).await;
         client
-            .respond_permission(
+            .respond(
                 native_id,
                 cancelled_permission_outcome(),
                 Instant::now() + EVENT_DEADLINE,
@@ -1787,12 +2023,8 @@ impl State {
                 ),
             ));
         }
-        let (turn, native_id, options) = match self.pending_requests.get(request_id) {
-            Some(entry) => (
-                entry.turn_id.clone(),
-                entry.native_id.clone(),
-                entry.options.clone(),
-            ),
+        let (turn, native_id, offer) = match self.pending_requests.get(request_id) {
+            Some(entry) => (entry.turn_id.clone(), entry.native_id.clone(), &entry.offer),
             None => {
                 return Ok(rejected_control(&format!(
                     "{} request is no longer pending",
@@ -1847,55 +2079,86 @@ impl State {
                 super::vendor::label()
             )));
         }
-        if !matches!(verb, "approve" | "deny") {
-            return Ok(rejected_control(&format!(
-                "{} request reply verb is not implemented",
-                super::vendor::label()
-            )));
-        }
-        let parsed = match ApprovalArgs::parse(args) {
-            Ok(parsed) => parsed,
-            Err(_) => {
-                return Ok(rejected_control(&format!(
-                    "{} approval reply args are invalid",
-                    super::vendor::label()
-                )));
+        let result = match offer {
+            Offer::Form(request, schema) => match verb {
+                "answer" => {
+                    let Some(content) = AnswerArgs::parse(args)
+                        .ok()
+                        .and_then(|parsed| elicitation_content(request, schema, &parsed.answers))
+                    else {
+                        return Ok(rejected_control("Answer does not match the ACP form"));
+                    };
+                    if self.policy.contains_native_secret(&content.to_string()) {
+                        return Ok(rejected_control("Answer contains a credential"));
+                    }
+                    json!({"action":"accept","content":content})
+                }
+                "deny" => json!({"action":"decline"}),
+                _ => return Ok(rejected_control("Use answer or deny for an ACP question")),
+            },
+            Offer::Approval(options) => {
+                if !matches!(verb, "approve" | "deny") {
+                    return Ok(rejected_control(&format!(
+                        "{} request reply verb is not implemented",
+                        super::vendor::label()
+                    )));
+                }
+                let parsed = match ApprovalArgs::parse(args) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        return Ok(rejected_control(&format!(
+                            "{} approval reply args are invalid",
+                            super::vendor::label()
+                        )));
+                    }
+                };
+                if parsed.feedback.is_some() {
+                    return Ok(rejected_control(&format!(
+                        "{} approvals do not accept feedback",
+                        super::vendor::label()
+                    )));
+                }
+                let approve = verb == "approve";
+                if approve && parsed.choice_id.is_none() && super::vendor::extensions().is_some() {
+                    return Ok(rejected_control(
+                        "Choose an offered permission scope explicitly",
+                    ));
+                }
+                let selected = match parsed.choice_id.as_deref() {
+                    Some(choice) => {
+                        match options.iter().find(|option| option.option_id == choice) {
+                            Some(found)
+                                if permission_option_grants(&found.kind) == Some(approve) =>
+                            {
+                                found
+                            }
+                            _ => {
+                                return Ok(rejected_control(&format!(
+                                    "{} approval choice does not match the reply verb",
+                                    super::vendor::label()
+                                )));
+                            }
+                        }
+                    }
+                    None => match default_permission_option(options, approve) {
+                        Some(found) => found,
+                        None => {
+                            return Ok(rejected_control(&format!(
+                                "{} approval has no offered option for the reply verb",
+                                super::vendor::label()
+                            )));
+                        }
+                    },
+                };
+                json!({"outcome": {"outcome": "selected", "optionId": selected.option_id}})
             }
         };
-        if parsed.feedback.is_some() {
-            return Ok(rejected_control(&format!(
-                "{} approvals do not accept feedback",
-                super::vendor::label()
-            )));
-        }
-        let approve = verb == "approve";
-        let selected = match parsed.choice_id.as_deref() {
-            Some(choice) => match options.iter().find(|option| option.option_id == choice) {
-                Some(found) if permission_option_grants(&found.kind) == Some(approve) => found,
-                _ => {
-                    return Ok(rejected_control(&format!(
-                        "{} approval choice does not match the reply verb",
-                        super::vendor::label()
-                    )));
-                }
-            },
-            None => match default_permission_option(&options, approve) {
-                Some(found) => found,
-                None => {
-                    return Ok(rejected_control(&format!(
-                        "{} approval has no offered option for the reply verb",
-                        super::vendor::label()
-                    )));
-                }
-            },
-        };
-        let result = json!({"outcome": {"outcome": "selected", "optionId": selected.option_id}});
         if let Some(entry) = self.pending_requests.get_mut(request_id) {
             entry.reply_state = NativeReplyState::Writing;
             entry.reply_command_id = Some(command_id.to_owned());
         }
         if let Err(error) = client
-            .respond_permission(native_id, result, Instant::now() + EVENT_DEADLINE)
+            .respond(native_id, result, Instant::now() + EVENT_DEADLINE)
             .await
         {
             if matches!(
@@ -2015,12 +2278,17 @@ impl State {
         let Some(entry) = self.pending_requests.get_mut(request_id) else {
             return Ok(());
         };
+        let outcome = if matches!(entry.offer, Offer::Form(..)) {
+            json!({"action":"cancel"})
+        } else {
+            outcome
+        };
         let Some(native_id) = entry.begin_refusal(command_id) else {
             return Ok(());
         };
         let data = json!({"request_id": request_id, "turn_id": entry.turn_id});
         let result = match client
-            .respond_permission(native_id, outcome, Instant::now() + EVENT_DEADLINE)
+            .respond(native_id, outcome, Instant::now() + EVENT_DEADLINE)
             .await
         {
             Ok(()) => {
@@ -2158,10 +2426,27 @@ impl State {
             // The fenced terminal reply, consumed in wire order behind
             // every preceding update: it settles the prepared turn only
             // after those updates have been applied.
-            AcpFrame::PromptResponse(result) => match result {
+            AcpFrame::SteerResponse(turn, reply, result) => {
+                // Consume in order with the terminal fence. A plain RPC reply
+                // can overtake the terminal on the event queue.
+                let applied = match result.as_ref().ok().and_then(|v| v["outcome"].as_str()) {
+                    Some("injected")
+                        if self.active_turn() == Some(&turn)
+                            && !self.source_unknown
+                            && !self.batch_unknown =>
+                    {
+                        Some(true)
+                    }
+                    Some("promptRequired") => Some(false),
+                    _ => None,
+                };
+                let _ = reply.send(applied);
+                Ok(())
+            }
+            AcpFrame::PromptResponse(result, raw_error) => match result {
                 Ok(value) => match serde_json::from_value::<PromptResult>(value) {
                     Ok(prompt) => {
-                        self.complete_prompt(&prompt).await;
+                        self.complete_prompt(&prompt, None).await;
                         Ok(())
                     }
                     Err(_) => {
@@ -2177,21 +2462,31 @@ impl State {
                     }
                 },
                 Err(error) => {
-                    self.fail_prompt(error).await;
+                    let failure = super::vendor::extensions()
+                        .and_then(|ext| (ext.prompt_failure)(raw_error.as_ref()?, &self.policy));
+                    if let Some(failure) = failure {
+                        self.complete_prompt(
+                            &PromptResult {
+                                stop_reason: "refusal".into(),
+                                usage: None,
+                            },
+                            Some(failure),
+                        )
+                        .await;
+                    } else {
+                        self.fail_prompt(error).await;
+                    }
                     Ok(())
                 }
             },
             AcpFrame::ServerRequest { id, method, params } => {
-                // `session/request_permission` bridges to an explicit
-                // owner/manager decision; every other agent request
-                // (`fs/*`, `terminal/*`, `elicitation/create` and anything
-                // unknown) is an explicit unsupported rejection, never an
-                // auto-approval. A failed reply means the stream itself is
-                // broken and the turn outcome is unknown.
+                // Permissions and negotiated forms share one exact request
+                // lifecycle. Never auto-approve unknown client requests.
+                let refuse = self.failure.is_some() || self.compacting();
                 if method == "session/request_permission" {
-                    if self.failure.is_some() {
+                    if refuse {
                         client
-                            .respond_permission(
+                            .respond(
                                 id,
                                 cancelled_permission_outcome(),
                                 Instant::now() + EVENT_DEADLINE,
@@ -2199,6 +2494,18 @@ impl State {
                             .await
                     } else {
                         self.open_permission_request(client, id, &params).await
+                    }
+                } else if method == "elicitation/create" && super::vendor::extensions().is_some() {
+                    if refuse {
+                        client
+                            .respond(
+                                id,
+                                json!({"action": "cancel"}),
+                                Instant::now() + EVENT_DEADLINE,
+                            )
+                            .await
+                    } else {
+                        self.open_elicitation(client, id, &params).await
                     }
                 } else {
                     client
@@ -2228,6 +2535,58 @@ impl State {
     }
 
     async fn update(&mut self, params: &Value) -> Result<()> {
+        if let Some(ext) = super::vendor::extensions()
+            && self.load_request_id.is_none()
+            && params["sessionId"] == self.conversation
+        {
+            let update = &params["update"];
+            if (ext.child_update)(update)
+                && !matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                )
+            {
+                // Child tools have vendor-prefixed IDs; never attribute child
+                // text, model or session counters to the parent.
+                return Ok(());
+            }
+            if let Some((id, status)) = (ext.manual_compaction)(update)
+                && let Some(phase) = self.pending.as_mut().and_then(|p| p.compaction.as_mut())
+            {
+                use ManualCompaction::*;
+                *phase = match (&*phase, status) {
+                    (Requested, "started") => Started(id.to_owned()),
+                    (Started(start), "completed") if start == id => Completed,
+                    (Started(start), "failed") if start == id => Failed,
+                    _ => {
+                        return Err(Error::new(
+                            ErrorCode::Unknown,
+                            "ACP compaction marker does not match its start",
+                        ));
+                    }
+                };
+                return self.associate().await;
+            }
+            if update["sessionUpdate"] == "config_option_update"
+                && let Ok(options) = serde_json::from_value::<Vec<super::ConfigOption>>(
+                    update["configOptions"].clone(),
+                )
+            {
+                self.catalogue = (ext.catalogue)(&options);
+            }
+            // A compact is not a SEND. No turn exists for messages, tools
+            // or notices; cumulative session usage is still meaningful.
+            if self.compacting() && update["sessionUpdate"] != "usage_update" {
+                return Ok(());
+            }
+            if let Some(turn) = self.active_turn().map(str::to_owned)
+                && let Some(notice) = (ext.notice)(update, &turn, &self.policy)
+            {
+                self.associate().await?;
+                self.commit("turn.notice", &turn, &Ulid::generate().to_string(), notice)
+                    .await?;
+            }
+        }
         let Some((session_id, update)) = classify_update(params) else {
             return Err(Error::new(
                 ErrorCode::NativeProtocol,
@@ -2528,14 +2887,12 @@ impl State {
             .cloned()
             .collect();
         for tool_call_id in open_tool_ids {
-            if !completed {
+            if !completed || !super::vendor::vendor().background_open_tools {
                 self.tool_event(&tool_call_id, "tool.completed", "unknown")
                     .await?;
                 continue;
             }
-            if super::vendor::vendor().background_open_tools
-                && self.background_tools.len() < MAX_BACKGROUND_TOOLS
-            {
+            if self.background_tools.len() < MAX_BACKGROUND_TOOLS {
                 self.tools.remove(&tool_call_id);
                 self.background_tools.insert(tool_call_id, turn.clone());
             } else {
@@ -2554,7 +2911,11 @@ impl State {
     }
 
     async fn sample_session_usage(&mut self, usage: SessionUsage) {
-        let turn = self.pending.as_ref().map(|pending| pending.turn.clone());
+        let turn = self
+            .pending
+            .as_ref()
+            .filter(|p| !p.wait_for_compaction)
+            .map(|pending| pending.turn.clone());
         if self.session_usage.as_ref() == Some(&usage) && self.session_usage_turn == turn {
             return;
         }
@@ -2566,7 +2927,7 @@ impl State {
         if self
             .pending
             .as_ref()
-            .is_some_and(|pending| !pending.associated)
+            .is_some_and(|pending| !pending.associated && !pending.wait_for_compaction)
         {
             // Partial counters cannot acknowledge input. Keep them for this
             // turn's eventual terminal sample.
@@ -2880,17 +3241,17 @@ impl State {
     /// Settle the prepared turn from the terminal `session/prompt`
     /// response. Only the actual stop reason settles the turn: `cancelled`
     /// is the interrupt settlement and is never inferred from silence.
-    pub async fn complete_prompt(&mut self, prompt: &PromptResult) {
+    async fn complete_prompt(&mut self, prompt: &PromptResult, failure: Option<Value>) {
         if self.failure.is_some() {
             return;
         }
-        match self.settle_prompt(prompt).await {
+        match self.settle_prompt(prompt, failure).await {
             Ok(()) => {}
             Err(error) => self.lose_observation(&error).await,
         }
     }
 
-    async fn settle_prompt(&mut self, result: &PromptResult) -> Result<()> {
+    async fn settle_prompt(&mut self, result: &PromptResult, failure: Option<Value>) -> Result<()> {
         let (mut status, native_status) = match result.terminal_status() {
             PromptTerminalStatus::Completed => {
                 ("completed", self.policy.redact_text(&result.stop_reason))
@@ -2907,6 +3268,40 @@ impl State {
                 ("unknown", "other".to_owned())
             }
         };
+        if self.compacting() {
+            // Store binds turn.started only to SEND. The command owns a
+            // session boundary, not a chat turn or any claimed NextInput.
+            let pending = self.pending.as_ref().expect("pending compact");
+            let turn = pending.turn.clone();
+            let command = pending.command.clone();
+            let completed = native_status == "end_turn"
+                && matches!(pending.compaction, Some(ManualCompaction::Completed));
+            let state = if completed {
+                self.commit(
+                    "session.context.compacted",
+                    &turn,
+                    "manual-compact",
+                    json!({"command_id": command, "trigger": "manual"}),
+                )
+                .await?;
+                "applied"
+            } else if matches!(pending.compaction, Some(ManualCompaction::Failed))
+                || matches!(status, "failed" | "cancelled")
+            {
+                "failed"
+            } else {
+                "unknown"
+            };
+            self.clear_fenced();
+            self.record_settlement(turn.clone(), status == "cancelled");
+            if let Some(reply) = self.pending.take().and_then(|p| p.reply) {
+                let _ = reply.send(Ok(json!({
+                    "state": state, "command_id": command, "turn_id": turn,
+                    "compaction": {"completed": completed, "receipt_id": completed.then_some(&turn)}
+                })));
+            }
+            return Ok(());
+        }
         self.finish_assistant_text();
         let provider_hint = (self.text_unavailable.is_none()
             && !self.text_truncated
@@ -2918,7 +3313,9 @@ impl State {
         })
         .flatten();
         let quota_warning = provider_hint.is_some();
-        let native_error = quota_warning.then(quota_warning_error);
+        let native_error = quota_warning
+            .then(quota_warning_error)
+            .or_else(|| failure.as_ref()?.get("native_error").cloned());
         if quota_warning {
             status = "failed";
         }
@@ -2954,11 +3351,11 @@ impl State {
         })?;
         let turn = pending.turn.clone();
         let command = pending.command.clone();
-        let manual_compaction_requested = pending.manual_compaction_requested;
-        if status == "completed" && native_status == "end_turn" && manual_compaction_requested {
-            // The slash command and its fenced terminal identify this exact
-            // prompt/turn. Session-scoped ACP summaries cannot establish
-            // turn-bound compaction.
+        let compacted = status == "completed"
+            && native_status == "end_turn"
+            && (matches!(pending.compaction, Some(ManualCompaction::Completed))
+                || (pending.compaction.is_some() && super::vendor::extensions().is_none()));
+        if compacted {
             let mut data = json!({"turn_id": turn, "trigger": "manual"});
             if let Some(command_id) = command.as_deref() {
                 data["command_id"] = json!(command_id);
@@ -3001,6 +3398,10 @@ impl State {
         if let Some(hint) = provider_hint {
             data["native_error"] = quota_warning_error();
             self.attach_quota_evidence(&mut data, hint).await;
+        } else if let Some(Value::Object(fields)) = failure {
+            if let Some(data) = data.as_object_mut() {
+                data.extend(fields);
+            }
         } else if failed {
             crate::session::attach_failure_origin(
                 &mut data,
@@ -3024,6 +3425,14 @@ impl State {
         // Installed agy 1.5.9 reports the turn's model usage on the
         // terminal response (older servers send none): attach it when
         // usable, never block completion on it.
+        // The Task journal omits standalone session.usage progress. Keep
+        // the cumulative sample with its boundary, never price it as a turn.
+        if self.is_task()
+            && super::vendor::extensions().is_some()
+            && self.session_usage_turn.as_ref() == Some(&turn)
+        {
+            data["session_usage"] = json!(self.session_usage);
+        }
         if let Some(usage) = prompt_turn_usage(result) {
             data["usage"] = json!(usage);
         }
@@ -3140,6 +3549,16 @@ impl State {
     }
 
     async fn commit(&mut self, kind: &str, turn: &str, item: &str, mut data: Value) -> Result<()> {
+        // The initial-send receipt may still be crossing the host when the
+        // first native ask or retry arrives. Bind it to the frozen input.
+        if self.is_task()
+            && kind == "turn.notice"
+            && data.get("command_id").is_none()
+            && let Some(pending) = self.pending.as_ref().filter(|p| p.turn == turn)
+            && let Some(command) = &pending.command
+        {
+            data["command_id"] = json!(command);
+        }
         self.policy.redact_values(&mut data);
         self.commit_redacted(kind, turn, item, data).await
     }

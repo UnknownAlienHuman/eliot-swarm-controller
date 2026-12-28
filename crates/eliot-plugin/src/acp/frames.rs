@@ -41,9 +41,9 @@ pub(crate) use crate::native_transport::StreamState;
 
 /// Which ordered fence a fenced reply belongs to. Load and resume share the
 /// session-restore fence; neither can be mistaken for a prompt terminal.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FencedKind {
     Prompt,
+    Steer(String, tokio::sync::oneshot::Sender<Option<bool>>),
     Load,
     StopBarrier,
 }
@@ -62,7 +62,12 @@ pub(crate) enum AcpFrame {
         params: Option<Value>,
     },
     /// The terminal reply of a fenced `session/prompt` call.
-    PromptResponse(Result<Value>),
+    PromptResponse(Result<Value>, Option<Value>),
+    SteerResponse(
+        String,
+        tokio::sync::oneshot::Sender<Option<bool>>,
+        Result<Value>,
+    ),
     /// The reply of a fenced `session/load` or `session/resume` call.
     /// Updates before it are consumed by the session-restore event fence.
     LoadResponse {
@@ -345,16 +350,11 @@ impl AcpChannel {
     }
 
     /// Answer one agent-to-client request with a success result. Used only
-    /// for `session/request_permission` outcomes decided by an explicit
+    /// for permission and elicitation outcomes decided by an explicit
     /// owner/manager reply or a cancelling interrupt/stop — never
     /// auto-answered. The id is written verbatim: JSON-RPC ids are not
     /// necessarily strings.
-    pub async fn respond_permission(
-        &self,
-        id: Value,
-        result: Value,
-        deadline: Instant,
-    ) -> Result<()> {
+    pub async fn respond(&self, id: Value, result: Value, deadline: Instant) -> Result<()> {
         self.acp.respond(id, result, deadline).await
     }
 
@@ -470,7 +470,8 @@ fn classify_frame(
             .remove(&key);
         if let Some(kind) = kind {
             return PumpAction::Emit(match kind {
-                FencedKind::Prompt => AcpFrame::PromptResponse(result),
+                FencedKind::Prompt => AcpFrame::PromptResponse(result, value.get("error").cloned()),
+                FencedKind::Steer(turn, reply) => AcpFrame::SteerResponse(turn, reply, result),
                 FencedKind::Load => AcpFrame::LoadResponse {
                     request_id: key,
                     result,

@@ -1,7 +1,9 @@
 //! OpenCode local provider configuration checks shared by settings and native startup.
 
 use eliot_core::api::{HarnessCapabilities, harness::LocalProviderProfile};
-use reqwest::Url;
+use url::Url;
+
+pub(crate) const MAX_VARIANTS_PER_MODEL: usize = 64;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -155,7 +157,7 @@ pub(crate) fn validate(provider: &LocalProvider, pass_env: &[String]) -> Result<
             let mut seen = HashSet::new();
             // The catalogue reader treats more variants per model as a corrupt read.
             if efforts.is_empty()
-                || efforts.len() > crate::native::models::MAX_VARIANTS_PER_MODEL
+                || efforts.len() > MAX_VARIANTS_PER_MODEL
                 || efforts.iter().any(|effort| {
                     effort.is_empty()
                         || effort.len() > 128
