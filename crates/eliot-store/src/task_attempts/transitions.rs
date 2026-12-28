@@ -563,6 +563,28 @@ impl TaskRuntimeIntent {
     }
 }
 
+pub(super) fn record_start_native_work_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    native_work: NativeWorkEvidence,
+    now: i64,
+) -> Result<Option<Event>> {
+    let before = capacity::attempt_account_tx(tx, &scope.attempt_id)?;
+    db!(tx.execute(
+        "UPDATE task_attempts SET native_work=CASE
+             WHEN native_work='observed' THEN native_work ELSE ?4 END,updated_at=?5
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+        params![
+            scope.task,
+            scope.r#gen,
+            scope.attempt_id,
+            runtime_enum_text(native_work)?,
+            now
+        ],
+    ));
+    capacity::released_attempt_tx(tx, &scope.attempt_id, before, now)
+}
+
 impl Store {
     pub fn mark_task_start_unknown(
         &mut self,
@@ -585,20 +607,6 @@ impl Store {
             CommandState::Unknown,
             now,
         )? {
-            let before = capacity::attempt_account_tx(tx, &scope.attempt_id)?;
-            tx.execute(
-                "UPDATE task_attempts SET native_work=CASE
-                         WHEN native_work='observed' THEN native_work ELSE ?4 END,updated_at=?5
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                params![
-                    scope.task,
-                    scope.r#gen,
-                    scope.attempt_id,
-                    runtime_enum_text(native_work)?,
-                    now
-                ],
-            )
-            .map_err(sql_error!())?;
             let event = super::super::insert_task_event(
                 tx,
                 now,
@@ -613,12 +621,7 @@ impl Store {
                 }),
             )?;
             let mut events = vec![event];
-            events.extend(capacity::released_attempt_tx(
-                tx,
-                &scope.attempt_id,
-                before,
-                now,
-            )?);
+            events.extend(record_start_native_work_tx(tx, scope, native_work, now)?);
             return Ok(Change {
                 value: true,
                 events,

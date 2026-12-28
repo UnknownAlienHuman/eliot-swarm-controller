@@ -158,37 +158,13 @@ impl Store {
                     "Task stop proof cannot settle custody while a start is unresolved",
                 ));
             }
-        } else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) {
-            // An unspawned replacement has no turn to settle. Recovery
-            // already proved the retained turn and drained its source
-            // when it committed the preceding stop.
-            let absent: bool = tx.query_row(
-                    "SELECT i.state IN ('planned','superseded','refused')
-                       AND c.process_identity_json IS NULL AND c.workspace_state IN ('not_reserved','ready','removed')
-                       AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
-                         WHERE pending.task_id=i.task_id AND pending.gen=i.gen AND pending.attempt_id=i.attempt_id
-                           AND pending.kind='start' AND pending.state IN ('sending','unknown'))
-                       AND ((a.native_work IN ('not_observed','confirmed_absent')
-                             AND c.native_scope IS NULL AND c.native_ref IS NULL AND c.turn_start_op_id IS NULL)
-                            OR (c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND EXISTS (
-                              SELECT 1 FROM task_runtime_intents s
-                              WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
-                                AND s.kind='stop' AND s.state='confirmed_absent' AND s.updated_at<=i.created_at)))
-                     FROM task_runtime_intents i JOIN task_attempts a
-                       ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
-                     JOIN task_custody_with_workspace c
-                       ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
-                     WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.kind='start'
-                     ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
-                    params![scope.task, scope.r#gen, scope.attempt_id],
-                    |row| row.get(0),
-                ).map_err(sql_error!())?;
-            if !absent {
-                return Err(Error::new(
-                    ErrorCode::ProcessCustodyUnproven,
-                    "Task Attempt absence is not proven by its exact dispatch and Workspace custody",
-                ));
-            }
+        } else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. })
+            && !start_absent_on(tx, scope, stop.binding.2.as_deref())?
+        {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Task Attempt absence is not proven by its exact dispatch and Workspace custody",
+            ));
         }
         if existing.is_none() {
             transitions::record_stop_proof_tx(tx, scope, &stop.encoded, now)?;
@@ -409,6 +385,42 @@ impl Store {
                 Ok(vec![insert_task_event(tx, now, event, &scope.task, json!({"task_id":scope.task,"attempt_id":scope.attempt_id,"operation_id":scope.op_id}))?])
             })
     }
+}
+
+pub(super) fn start_absent_on(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    start_id: Option<&str>,
+) -> Result<bool> {
+    // An unspawned replacement has no turn to settle. Recovery
+    // already proved the retained turn and drained its source
+    // when it committed the preceding stop.
+    tx.query_row(
+        "SELECT i.op_id IS ?4 AND c.stop_proof_json IS NULL
+           AND i.state IN ('planned','superseded','refused')
+           AND c.process_identity_json IS NULL AND c.workspace_state IN ('not_reserved','ready','removed')
+           AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
+             WHERE pending.task_id=i.task_id AND pending.gen=i.gen AND pending.attempt_id=i.attempt_id
+               AND pending.kind='start' AND pending.state IN ('sending','unknown'))
+           AND ((c.native_scope IS NULL AND c.native_ref IS NULL AND c.turn_start_op_id IS NULL
+                 AND (a.native_work IN ('not_observed','confirmed_absent')
+                      -- Spawn requires a credential for this start, even when
+                      -- the platform cannot retain an instance binding.
+                      OR (a.native_work='unknown' AND i.state='refused'
+                          AND i.credential_digest IS NULL AND i.instance_binding IS NULL)))
+                OR (c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM task_runtime_intents s
+                  WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id
+                    AND s.kind='stop' AND s.state='confirmed_absent' AND s.updated_at<=i.created_at)))
+         FROM task_runtime_intents i JOIN task_attempts a
+           ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
+         JOIN task_custody_with_workspace c
+           ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+         WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.kind='start'
+         ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1",
+        params![scope.task, scope.r#gen, scope.attempt_id, start_id],
+        |row| row.get(0),
+    ).map_err(sql_error!())
 }
 
 pub(super) fn begin_task_stop_on(
