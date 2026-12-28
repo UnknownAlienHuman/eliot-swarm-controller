@@ -256,12 +256,11 @@ fn legacy_entry(
     if table.get("type").is_none() && table.get("enabled").and_then(Value::as_bool).is_some() {
         return Ok(None);
     }
-    // Legacy `type: local` carries `command` as an array; older documents
-    // may split `command` (string) and `args` (array) into two keys.
+    // Only an array `command` is a live local transport; anything else projects as unknown while `url` keeps remote entries working.
     let (command, args) = if matches!(table.get("command"), Some(Value::Array(_))) {
         project_command(table.get("command"))
     } else {
-        shared_scan::project_string_command_args(table.get("command"), table.get("args"))
+        (None, None)
     };
     Ok(Some(ProjectMcpEntry {
         name: name.to_owned(),
