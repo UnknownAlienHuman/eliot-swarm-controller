@@ -29,9 +29,7 @@ pub(crate) use process_exit::forget_revoked_agent_token;
 pub(crate) use source_intake::task_turn_capture;
 pub(crate) use startup::StartError;
 pub(crate) use state::{AgentCredentials, PluginHost, PluginHostOptions};
-pub(crate) use task_runtime::{
-    TaskAttemptRuntime, TaskRuntimeError, TaskRuntimeReceipt, TaskRuntimeState,
-};
+pub(crate) use task_runtime::{TaskAttemptRuntime, TaskRuntimeState};
 
 use actor::run_agent_inner;
 use dispatch::*;

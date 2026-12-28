@@ -10,6 +10,8 @@
 
 **Метки в документах.** «измерено», «доказано в песочнице», «доказано в прототипе» — запуском; «проверено по коду», «вывод по коду» — чтением исходников, запуском нет; «только документация», «по CHANGELOG» — официальные страницы; «гипотеза» — не проверено, указан план замера или этап; «отложено», «убрано» — не в первой волне. Пороги детектора и сроки — стартовые значения.
 
+**Наблюдалось 28.12.2026, Stage `5a630664`, Task `01MAZET4QCFPFM4AJQPHBYCXC0`.** После Stop в 18:12:19.447 EST отправитель сообщил неизвестный исход (.456), а сверка установила отказ запуска (.490). Выданный до запуска credential помешал принять этот отказ: при пустых process/session/turn и готовом Workspace остались неизвестный Stop и живой scratch. Выдача credential не доказывает вызов spawn.
+
 ### Agent restart with Task reconstruction stalled, 2026-12-15 UTC (#2519 addendum)
 
 **Measured on Windows at `eab1f5b2a`** with a temporary Rust probe. Reopened a private Store with one accepted Resume and 1,000 unrelated Unknown Stops. The controller handed off only that Resume and stalled immediately before the first Task recovery snapshot. The command stayed Accepted while its custody probe was pending. With Task recovery still stalled and a second Agent’s probe pending, releasing only `a1` generation 1 advanced the original ID to Dispatched in generation 2 in 56.9283 ms, with zero evidence writer pages. Reopening confirmed one `command.dispatched` and all 1,000 Stops unchanged. A separate inventory check preserved creation order, rowid ties and the targetless dispatched user event exception. The probe stopped before native handoff.

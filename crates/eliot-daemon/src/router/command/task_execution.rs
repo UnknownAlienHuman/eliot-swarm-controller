@@ -1,8 +1,6 @@
 //! Reconciles Task wakes against Store and dispatches committed Attempt intents.
 
-use crate::router::plugin_host::{
-    TaskAttemptRuntime, TaskRuntimeError, TaskRuntimeReceipt, TaskRuntimeState,
-};
+use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
 use crate::router::{Principal, Router, patch_digest::task_review_input};
 use crate::rpc_latency::StoreChecks as _;
 use crate::workspaces::WorkspaceManager;
@@ -1246,30 +1244,8 @@ impl Router {
             }
             Err(error) => return Err(error),
         }
-        // A committed Stop must interrupt a hung native start instead of
-        // waiting behind it: the worker holds the task's runtime slot.
-        let mut start = std::pin::pin!(self.inner.plugin_host.start_task(request));
-        let start = tokio::select! {
-            result = &mut start => result,
-            _ = self.wait_for_task_send_end(&scope, &mut events, &mut stops) => {
-                Err(Box::new(TaskRuntimeError {
-                    error: Error::new(
-                        ErrorCode::Cancelled,
-                        "Task Stop committed during start; start outcome unconfirmed",
-                    ),
-                    receipt: TaskRuntimeReceipt {
-                        scope: scope.clone(),
-                        process: None,
-                        pre_native_exit: None,
-                        exit_code: None,
-                        native_session: None,
-                        first_turn_id: None,
-                        state: TaskRuntimeState::Unknown,
-                    },
-                }))
-            }
-        };
-        match start {
+        let cancelled = self.wait_for_task_send_end(&scope, &mut events, &mut stops);
+        match self.inner.plugin_host.start_task(request, cancelled).await {
             Ok(receipt) if receipt.scope == scope && receipt.state == TaskRuntimeState::Ready => {
                 Ok(())
             }

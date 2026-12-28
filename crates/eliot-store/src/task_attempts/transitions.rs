@@ -563,7 +563,7 @@ impl TaskRuntimeIntent {
     }
 }
 
-pub(super) fn record_start_native_work_tx(
+fn record_start_native_work_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
     native_work: NativeWorkEvidence,

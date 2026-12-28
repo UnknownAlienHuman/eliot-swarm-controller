@@ -920,6 +920,7 @@ impl PluginHost {
     pub(crate) async fn start_task(
         &self,
         mut request: TaskAttemptRuntime,
+        cancelled: impl Future<Output = Result<()>>,
     ) -> std::result::Result<TaskRuntimeReceipt, Box<TaskRuntimeError>> {
         crate::platform::assert_turn_power();
         let mut receipt = TaskRuntimeReceipt {
@@ -978,7 +979,7 @@ impl PluginHost {
                 runtime_temp.as_deref(),
             );
             request.target_environment = Value::Object(environment);
-            self.start_task_process(&request, &mut receipt, runtime_temp.as_deref())
+            self.start_task_process(&request, &mut receipt, runtime_temp.as_deref(), cancelled)
                 .await
         }
         .await;
@@ -1039,6 +1040,7 @@ impl PluginHost {
                             let drained = false;
                             // The Router settles this exact exit before removing the host entry.
                             receipt.process = None;
+                            receipt.state = TaskRuntimeState::Refused;
                             receipt.pre_native_exit = Some((identity, observed_at_ms, drained));
                             receipt.exit_code = exit_code;
                         }
@@ -1052,18 +1054,6 @@ impl PluginHost {
                         }
                     }
                 }
-                let custody_or_effect_uncertain = matches!(
-                    error.code,
-                    ErrorCode::Unknown
-                        | ErrorCode::ProcessIdentity
-                        | ErrorCode::ProcessCustodyUnknown
-                        | ErrorCode::ProcessCustodyUnproven
-                );
-                receipt.state = if receipt.process.is_some() || custody_or_effect_uncertain {
-                    TaskRuntimeState::Unknown
-                } else {
-                    TaskRuntimeState::Refused
-                };
                 Err(Box::new(TaskRuntimeError { error, receipt }))
             }
         }
@@ -1074,6 +1064,7 @@ impl PluginHost {
         request: &TaskAttemptRuntime,
         receipt: &mut TaskRuntimeReceipt,
         runtime_temp: Option<&str>,
+        cancelled: impl Future<Output = Result<()>>,
     ) -> Result<()> {
         let intent = self.task_start_intent(&request.scope)?;
         let scope_key = task_scope_key(&request.scope);
@@ -1086,6 +1077,7 @@ impl PluginHost {
             ));
         }
         if self.task_plugin(&request.scope).is_some() {
+            receipt.state = TaskRuntimeState::Unknown;
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Task Attempt already has an owned plugin",
@@ -1099,10 +1091,8 @@ impl PluginHost {
         let (instance_dir, credential, retained_instance) = self.create_task_instance_dir(&key)?;
         #[cfg(not(windows))]
         let (instance_dir, credential) = self.create_instance_dir(&key)?;
-        // Bind the instance before the first droppable await: a Stop that
-        // drops this future anywhere below still leaves a Store receipt
-        // that names this exact directory, so the terminal sweep can reap
-        // it. Without a binding the leaf is unrecoverable from the Store.
+        // Finish binding before Stop can interrupt the sender. Otherwise
+        // neither the host nor the terminal sweep would own this directory.
         #[cfg(not(windows))]
         let retained_instance = None;
         let attempt_credential = match self
@@ -1120,24 +1110,27 @@ impl PluginHost {
             .expect("creating a journal returns a writer");
         let harness = request.harness.as_str();
         let command = self.plugin_command(harness, &request.workspace, true, runtime_temp)?;
-        let refuse_start = |message: &'static str| {
-            super::remove_empty_instance_dir(&instance_dir);
-            Error::new(ErrorCode::NativeNotDispatched, message)
-        };
-        if !self.authorize_task_start(&request.scope).await? {
-            return Err(refuse_start(
-                "Task start was superseded before plugin spawn",
-            ));
-        }
-        let _prepared_mcp = mcp_sources::prepare(
+        let prepared_mcp = mcp_sources::prepare(
             harness,
             &request.profile,
             Some(&request.workspace),
             &request.target_environment,
             &instance_dir,
         )?;
+        let refuse_start = |message: &'static str| {
+            drop(prepared_mcp);
+            super::remove_empty_instance_dir(&instance_dir);
+            Error::new(ErrorCode::NativeNotDispatched, message)
+        };
         let stop_secret = self.issue_task_stop_secret(&request.scope)?;
-        let startup = self.state.startup_gate.lock().await;
+        tokio::pin!(cancelled);
+        let startup = tokio::select! {
+            result = &mut cancelled => {
+                result?;
+                return Err(refuse_start("Task stopped before plugin spawn"));
+            }
+            startup = self.state.startup_gate.lock() => startup,
+        };
         if self
             .state
             .startup_closed
@@ -1145,6 +1138,14 @@ impl PluginHost {
         {
             return Err(refuse_start("Task Runtime startup is closed"));
         }
+        if !self.authorize_task_start(&request.scope).await? {
+            return Err(refuse_start(
+                "Task start was superseded before plugin spawn",
+            ));
+        }
+        // Do not drop a spawn or its identity write on Stop. From here
+        // only a definite spawn refusal can exclude a child without readback.
+        receipt.state = TaskRuntimeState::Unknown;
         let mut starting = self
             .start_plugin_process(
                 command,
@@ -1158,6 +1159,7 @@ impl PluginHost {
             .map_err(|spawn_error| match spawn_error {
                 crate::platform::custody::AgentSpawnError::ProgramUnrunnable(error)
                 | crate::platform::custody::AgentSpawnError::NotSpawned(error) => {
+                    receipt.state = TaskRuntimeState::Refused;
                     error.with_code(ErrorCode::NativeSpawnRefused)
                 }
                 crate::platform::custody::AgentSpawnError::Uncertain(error) => {
@@ -1194,10 +1196,15 @@ impl PluginHost {
                 identity.pid
             ),
         );
-        let (command, connection) = match starting
-            .attach(&self.state.agent_custodies, &scope_key, &crash_nonce)
-            .await
-        {
+        let attached = tokio::select! {
+            biased;
+            result = &mut cancelled => {
+                result?;
+                return Err(Error::new(ErrorCode::Cancelled, "Task stopped during plugin attachment"));
+            }
+            result = starting.attach(&self.state.agent_custodies, &scope_key, &crash_nonce) => result,
+        };
+        let (command, connection) = match attached {
             Ok(attached) => attached,
             Err(error) => {
                 let view = capture.view();
@@ -1233,30 +1240,12 @@ impl PluginHost {
                 credential: credential.clone(),
             },
         )?;
-        let manifest = task_call(
-            &work,
-            &request.scope,
-            &request.scope.op_id,
-            "initialize",
-            super::initialize_params(
-                &credential,
-                &instance_dir.to_string_lossy(),
-                &self.state.data_root.join("plugins"),
-                serde_json::json!({}),
-            ),
-        )
-        .await?;
-        let manifest = super::compatible_manifest(manifest, harness)?;
-        if let Some(binding) = self
-            .state
-            .running
-            .lock_recover()
-            .0
-            .get_mut(&request.scope.execution_scope())
-            .and_then(|entry| entry.task.as_mut())
-        {
-            binding.live_edits = manifest.features.task_live_edits;
-        }
+        let initialize = super::initialize_params(
+            &credential,
+            &instance_dir.to_string_lossy(),
+            &self.state.data_root.join("plugins"),
+            serde_json::json!({}),
+        );
         let start_params = TaskAttemptStartParams {
             scope: request.scope.clone(),
             role: Some(request.role),
@@ -1272,6 +1261,47 @@ impl PluginHost {
             external_adoption: request.external_adoption,
             retained_adopted_workspace: request.retained_adopted_workspace,
         };
+        // Native RPCs can hang. Yield the Runtime slot to Stop with the
+        // original process receipt intact, never a synthetic empty receipt.
+        tokio::select! {
+            biased;
+            result = cancelled => {
+                result?;
+                Err(Error::new(ErrorCode::Cancelled, "Task stopped during native start"))
+            }
+            result = self.start_task_session(request, receipt, &intent, work, initialize, start_params) => result,
+        }
+    }
+
+    async fn start_task_session(
+        &self,
+        request: &TaskAttemptRuntime,
+        receipt: &mut TaskRuntimeReceipt,
+        intent: &eliot_store::TaskRuntimeIntent,
+        work: mpsc::Sender<RuntimeMessage>,
+        initialize: Value,
+        start_params: TaskAttemptStartParams,
+    ) -> Result<()> {
+        let harness = request.harness.as_str();
+        let manifest = task_call(
+            &work,
+            &request.scope,
+            &request.scope.op_id,
+            "initialize",
+            initialize,
+        )
+        .await?;
+        let manifest = super::compatible_manifest(manifest, harness)?;
+        if let Some(binding) = self
+            .state
+            .running
+            .lock_recover()
+            .0
+            .get_mut(&request.scope.execution_scope())
+            .and_then(|entry| entry.task.as_mut())
+        {
+            binding.live_edits = manifest.features.task_live_edits;
+        }
         let endpoint = self.retained_task_plugin(&request.scope)?;
         let native = task_call(
             &work,

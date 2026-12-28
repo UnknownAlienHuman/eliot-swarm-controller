@@ -387,7 +387,7 @@ impl Store {
     }
 }
 
-pub(super) fn start_absent_on(
+fn start_absent_on(
     tx: &Transaction<'_>,
     scope: &CommandScope,
     start_id: Option<&str>,
@@ -404,10 +404,9 @@ pub(super) fn start_absent_on(
                AND pending.kind='start' AND pending.state IN ('sending','unknown'))
            AND ((c.native_scope IS NULL AND c.native_ref IS NULL AND c.turn_start_op_id IS NULL
                  AND (a.native_work IN ('not_observed','confirmed_absent')
-                      -- Spawn requires a credential for this start, even when
-                      -- the platform cannot retain an instance binding.
-                      OR (a.native_work='unknown' AND i.state='refused'
-                          AND i.credential_digest IS NULL AND i.instance_binding IS NULL)))
+                      -- Older senders left the Attempt unknown even after
+                      -- the exact start had been reconciled as refused.
+                      OR (a.native_work='unknown' AND i.state='refused')))
                 OR (c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND EXISTS (
                   SELECT 1 FROM task_runtime_intents s
                   WHERE s.task_id=i.task_id AND s.gen=i.gen AND s.attempt_id=i.attempt_id

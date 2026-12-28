@@ -235,7 +235,7 @@ impl Store {
                 _ => None,
             };
             let adoption_wait = initial_local_route.filter(|_| intent.external_adoption.is_some());
-            let mut events = if current_start_absent && edited_start {
+            let events = if current_start_absent && edited_start {
                 if matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
                     && intent.attempt.status == AttemptStatus::Starting
                     && state.current_attempt.as_ref().is_some_and(|attempt| attempt.id == scope.attempt_id)
@@ -366,15 +366,6 @@ impl Store {
             if NativeOperation::task(tx, scope, TaskIntentKind::Start)?
                 .transition(tx, CommandState::Rejected, now)? && current_start_absent {
                 intents::clear_refused_budget_tx(tx, scope)?;
-                // Stop owns its proof and timestamp. Resolve only the sender's
-                // Unknown evidence when Stop bypassed the LaunchRefused reducer.
-                if matches!(intent.attempt.status, AttemptStatus::Stopping | AttemptStatus::Lost)
-                    && intent.attempt.native_work == NativeWorkEvidence::Unknown
-                    && native_work == NativeWorkEvidence::ConfirmedAbsent
-                    && stop::start_absent_on(tx, scope, Some(&scope.op_id))?
-                {
-                    events.extend(transitions::record_start_native_work_tx(tx, scope, native_work, now)?);
-                }
             }
             if current_start_absent && intent.external_adoption.is_some() && adoption_wait.is_none() {
                 adoption::refuse_adoption_tx(tx, scope, now)?;
