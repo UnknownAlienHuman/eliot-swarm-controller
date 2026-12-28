@@ -46,6 +46,7 @@ impl AgentKey {
 
 pub(super) struct RuntimeEntry {
     pub(super) work: mpsc::Sender<RuntimeMessage>,
+    pub(super) snapshot: Arc<Semaphore>,
     pub(super) control: mpsc::Sender<RuntimeControl>,
     pub(super) start_command_id: String,
     pub(super) verbs: HashSet<String>,
@@ -186,18 +187,8 @@ pub(super) struct PluginCommandCompletion {
     pub(super) result: Result<Value>,
 }
 
-pub(super) struct PluginSnapshotCompletion {
-    pub(super) agent_id: String,
-    pub(super) generation: i64,
-    pub(super) command_id: String,
-    pub(super) reply: oneshot::Sender<Result<Value>>,
-    pub(super) result: Result<Value>,
-}
-
 pub(super) type PendingCommandFuture =
     Pin<Box<dyn Future<Output = PluginCommandCompletion> + Send>>;
-pub(super) type PendingSnapshotFuture =
-    Pin<Box<dyn Future<Output = PluginSnapshotCompletion> + Send>>;
 
 pub(super) struct EventSource {
     pub(super) store: StoreHandle,

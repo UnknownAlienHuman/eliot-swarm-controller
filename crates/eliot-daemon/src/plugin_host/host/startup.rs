@@ -184,16 +184,17 @@ impl PluginHost {
             id: agent.id.clone(),
             generation: agent.generation,
         };
-        {
-            let running = self.state.running.lock_recover();
-            if running.contains_key(&key) {
+        let mut reject_running = || {
+            if self.state.running.lock_recover().contains_key(&key) {
                 *may_have_spawned = true;
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "an owned plugin already exists for this Agent generation",
                 ));
             }
-        }
+            Ok(())
+        };
+        reject_running()?;
 
         // Validate the committed credential and frozen environment before
         // creating anything on disk; both are pure reads of admitted state.
@@ -282,13 +283,7 @@ impl PluginHost {
             ));
         }
         // Another startup may have registered while this one waited for the gate.
-        if self.state.running.lock_recover().contains_key(&key) {
-            *may_have_spawned = true;
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "an owned plugin already exists for this Agent generation",
-            ));
-        }
+        reject_running()?;
         if let Some(root) = artifact_root
             && !agent.is_automatic_provider_probe()
             && !agent.is_harness_check()
@@ -431,29 +426,18 @@ impl PluginHost {
         let (child, connection) = starting
             .attach(&self.state.agent_custodies, &agent.id, &crash_nonce)
             .await?;
-        let observer = match child.observer() {
-            Ok(observer) => observer,
-            Err(error) => {
-                return Err(self
-                    .cleanup_startup_setup_failure(
-                        child,
-                        &agent,
-                        &key,
-                        error,
-                        "swarm.start.process_observer",
-                    )
-                    .await);
-            }
+        let observation = match child.observer() {
+            Ok(observer) => self
+                .state
+                .monitoring
+                .attach(&agent, observer)
+                .await
+                .map_err(|error| (error, "swarm.start.monitor_attach")),
+            Err(error) => Err((error, "swarm.start.process_observer")),
         };
-        if let Err(error) = self.state.monitoring.attach(&agent, observer).await {
+        if let Err((error, location)) = observation {
             return Err(self
-                .cleanup_startup_setup_failure(
-                    child,
-                    &agent,
-                    &key,
-                    error,
-                    "swarm.start.monitor_attach",
-                )
+                .cleanup_startup_setup_failure(child, &agent, &key, error, location)
                 .await);
         }
         self.state.secrets.lock_recover().insert(credential.clone());
@@ -554,14 +538,12 @@ impl PluginHost {
         drop(startup);
         let registered_at = Instant::now();
 
-        let result = match started_rx.await {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(Error::new(
+        let result = started_rx.await.unwrap_or_else(|_| {
+            Err(Error::new(
                 ErrorCode::Unknown,
                 "Agent plugin ended before start readiness was established",
-            )),
-        };
+            ))
+        });
         #[cfg(any(windows, target_os = "linux"))]
         if command.verb == "resume"
             && !restart_fresh_native
@@ -690,6 +672,7 @@ impl PluginHost {
             source_intake::IntakeSource::Task(source) => source.runtime.execution_scope(),
         };
         let (work, messages) = mpsc::channel(16);
+        let snapshot = Arc::new(Semaphore::new(0));
         let (control, controls) = mpsc::channel(16);
         let mut running = self.state.running.lock_recover();
         let std::collections::hash_map::Entry::Vacant(slot) = running.0.entry(scope) else {
@@ -718,6 +701,7 @@ impl PluginHost {
         });
         slot.insert(RuntimeEntry {
             work,
+            snapshot: Arc::clone(&snapshot),
             control,
             start_command_id,
             verbs,
@@ -728,6 +712,7 @@ impl PluginHost {
         Ok((
             RuntimeInbox {
                 work: messages,
+                snapshot,
                 control: controls,
             },
             reader,

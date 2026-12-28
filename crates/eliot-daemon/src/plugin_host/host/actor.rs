@@ -3,16 +3,14 @@
 use super::super::connection::{MAX_PENDING_CALLS, PLUGIN_TRANSPORT_WHERE};
 use super::task_runtime::TaskContext;
 use super::{
-    AgentActorConfig, MAX_PENDING_SNAPSHOT_READS, PendingCommandFuture, PendingFailure,
-    PendingSnapshotFuture, PluginClient, PluginCommandCompletion, PluginSnapshotCompletion,
+    AgentActorConfig, PendingCommandFuture, PendingFailure, PluginClient, PluginCommandCompletion,
     RPC_GRACE, RuntimeControl, RuntimeEffect, RuntimeInbox, RuntimeMessage, STOP_GRACE,
-    SnapshotWait, agent_command_params, cleanup_actor, cleanup_startup, complete_plugin_command,
-    custody_label, fence_command_routing, fence_runtime_generation, initialize_agent,
-    is_failed_start_result, mark_lost_state, mark_lost_state_with_exit, record_plugin_error,
-    redact_native_error, resolve_commit_roots, resolve_resume_config, resolve_send_config,
-    retire_failed_start, settle_drained_source_exit, settle_owned_source_exit,
-    shutdown_and_wait_child, snapshot_future, validate_applied, validate_start_result, wait_child,
-    wait_for_stop_exit_proof, wait_stop_child,
+    agent_command_params, cleanup_actor, cleanup_startup, complete_plugin_command, custody_label,
+    fence_command_routing, fence_runtime_generation, initialize_agent, is_failed_start_result,
+    mark_lost_state, mark_lost_state_with_exit, redact_native_error, resolve_commit_roots,
+    resolve_resume_config, resolve_send_config, retire_failed_start, settle_drained_source_exit,
+    settle_owned_source_exit, shutdown_and_wait_child, validate_applied, validate_start_result,
+    wait_child, wait_for_stop_exit_proof, wait_stop_child,
 };
 use crate::common::OrJsonError;
 use crate::platform::OwnedChild;
@@ -135,7 +133,10 @@ async fn settle_observed_root_exit(
             let (reason, drained) = match completed_reader {
                 Some(Ok(())) => ("stream_eof_without_session_terminal", true),
                 Some(Err(_)) => ("stream_task_failed", true),
-                None => ("owned_exit_source_timeout", abort_reader(event_task).await),
+                None => (
+                    "plugin_owner_closed_without_session_terminal",
+                    abort_reader(event_task).await,
+                ),
             };
             if settle_unplanned_source_exit(state, key, drained, exited, reason)
                 .await
@@ -312,60 +313,6 @@ pub(super) struct ReadyAgentActor {
     pub stderr: super::StderrView,
 }
 
-/// Unwind a hung startup after Stop/daemon-force: reap
-/// the starting child exactly like a failed start, fail readiness as
-/// cancelled, and answer the control message. Always returns false: the
-/// actor ends. The cancelled RPC may have dispatched, so the launch
-/// settles Unknown-with-cause and the Stop reconciles from exit proofs.
-async fn cancel_agent_startup(
-    actor: &AgentActorConfig,
-    child: &mut Option<OwnedChild>,
-    event_task: &mut tokio::task::JoinHandle<()>,
-    started: oneshot::Sender<Result<Value>>,
-    stderr_capture: &mut Option<StderrCapture>,
-    pending_failure: &mut Option<PendingFailure>,
-    message: RuntimeControl,
-) -> bool {
-    let exit_proved = cleanup_startup(
-        actor,
-        child
-            .take()
-            .expect("actor owns the starting child until cleanup"),
-        event_task,
-        stderr_capture,
-        pending_failure,
-        false,
-        None,
-    )
-    .await;
-    let _ = started.send(Err(Error::new(
-        ErrorCode::Cancelled,
-        "Agent start was cancelled before readiness was established",
-    )));
-    match message {
-        RuntimeControl::Stop { reply, .. } => {
-            let _ = reply.send(Err(Error::new(
-                ErrorCode::Cancelled,
-                "Agent start was cancelled before readiness was established",
-            )));
-        }
-        RuntimeControl::DaemonForce { reply, .. } => {
-            let _ = reply.send(if exit_proved {
-                Ok(())
-            } else {
-                Err(Error::new(
-                    ErrorCode::Unknown,
-                    "daemon force could not confirm startup custody termination",
-                ))
-            });
-        }
-        RuntimeControl::TaskStop { .. } | RuntimeControl::LaunchError(_) => {
-            unreachable!("Agent startup route")
-        }
-    }
-    false
-}
-
 /// Work stays in its bounded mailbox until native readiness. Stop also
 /// preempts configuration lookup and the start journal sync.
 #[allow(
@@ -382,6 +329,21 @@ async fn run_agent_startup(
     pending_failure: &mut Option<PendingFailure>,
     control: &mut mpsc::Receiver<RuntimeControl>,
 ) -> bool {
+    let mut cleanup = async |unsent, origin| {
+        cleanup_startup(
+            actor,
+            child
+                .take()
+                .expect("actor owns the starting child until cleanup"),
+            event_task,
+            stderr_capture,
+            pending_failure,
+            unsent,
+            origin,
+        )
+        .await
+    };
+    let mut dispatched = false;
     let handshake = async {
         let initialize_started = Instant::now();
         let source_plan = initialize_agent(actor, client).await.map_err(|error| {
@@ -435,7 +397,7 @@ async fn run_agent_startup(
             ErrorCode::Internal,
             "agent.start params could not be encoded",
         ) {
-            Ok(params) => start_with_archive_recovery(actor, client, params).await,
+            Ok(params) => start_with_archive_recovery(actor, client, params, &mut dispatched).await,
             Err(error) => Err(error),
         };
         crate::logging::record_debug(
@@ -472,21 +434,34 @@ async fn run_agent_startup(
     };
     let start = tokio::select! {
         biased;
-        Some(message) = control.recv() => return cancel_agent_startup(
-            actor, child, event_task, started, stderr_capture, pending_failure, message,
-        ).await,
+        Some(message) = control.recv() => {
+            control.close();
+            let exited = cleanup(!dispatched, None).await;
+            let cancelled = Error::new(ErrorCode::Cancelled,
+                "Agent start was cancelled before readiness was established");
+            let _ = started.send(Err(if dispatched {
+                cancelled.clone()
+            } else {
+                cancelled.clone().with_code(ErrorCode::NativeNotDispatched)
+            }));
+            match message {
+                RuntimeControl::Stop { reply, .. } => { let _ = reply.send(Err(cancelled)); }
+                RuntimeControl::DaemonForce { reply, .. } => {
+                    let _ = reply.send(if exited {
+                        Ok(())
+                    } else {
+                        Err(Error::new(ErrorCode::Unknown,
+                            "daemon force could not confirm startup custody termination"))
+                    });
+                }
+                _ => unreachable!("Agent startup route"),
+            }
+            return false;
+        }
         result = handshake => match result {
             Ok(start) => start,
             Err((error, unsent)) => {
-                cleanup_startup(
-                    actor,
-                    child.take().expect("actor owns the starting child until cleanup"),
-                    event_task,
-                    stderr_capture,
-                    pending_failure,
-                    unsent,
-                    startup_loss_origin(&error),
-                ).await;
+                cleanup(unsent, startup_loss_origin(&error)).await;
                 let _ = started.send(Err(error));
                 return false;
             }
@@ -508,18 +483,7 @@ async fn run_agent_startup(
                 if let Some(state) = actor.state.upgrade() {
                     fence_command_routing(&state, &actor.key);
                 }
-                let exit_proved = cleanup_startup(
-                    actor,
-                    child
-                        .take()
-                        .expect("actor owns the starting child until cleanup"),
-                    event_task,
-                    stderr_capture,
-                    pending_failure,
-                    no_effect,
-                    None,
-                )
-                .await;
+                let exit_proved = cleanup(no_effect, None).await;
                 let response = evidence.map(|_| {
                     value["state"] = json!(if no_effect && exit_proved {
                         "failed"
@@ -584,18 +548,7 @@ async fn run_agent_startup(
             let origin = startup_loss_origin(&error);
             let _ = started.send(Err(error));
             if !uncertain || native_endpoint_exited {
-                cleanup_startup(
-                    actor,
-                    child
-                        .take()
-                        .expect("actor owns the starting child until cleanup"),
-                    &mut *event_task,
-                    stderr_capture,
-                    pending_failure,
-                    proven_no_dispatch,
-                    origin,
-                )
-                .await;
+                cleanup(proven_no_dispatch, origin).await;
                 return false;
             }
         }
@@ -685,6 +638,7 @@ async fn start_with_archive_recovery(
     actor: &AgentActorConfig,
     client: &PluginClient,
     params: Value,
+    dispatched: &mut bool,
 ) -> Result<Value> {
     let start = RuntimeEffect::prepare(
         &actor.journal,
@@ -693,9 +647,9 @@ async fn start_with_archive_recovery(
         "agent.start",
         params,
     )
-    .await?
-    .dispatch(client)
     .await?;
+    *dispatched = true;
+    let start = start.dispatch(client).await?;
     if start["state"] != "native_session_archived" {
         return Ok(start);
     }
@@ -831,6 +785,91 @@ pub(super) enum RuntimeOwner {
     Task(Box<TaskContext>, StderrCapture),
 }
 
+/// A second graceful request cannot issue another native shutdown. Keep
+/// consuming control while the first waits on its journal, RPC or child.
+async fn escalation(
+    control: &mut mpsc::Receiver<RuntimeControl>,
+    launch_error: &mut Option<Error>,
+) -> Option<RuntimeControl> {
+    while let Some(message) = control.recv().await {
+        match message {
+            RuntimeControl::LaunchError(error) => *launch_error = Some(*error),
+            RuntimeControl::Stop {
+                force,
+                deadlines,
+                reply,
+                ..
+            } if !force || Instant::now() >= deadlines.queued_until => {
+                let _ = reply.send(Err(Error::new(
+                    ErrorCode::NativeNotDispatched,
+                    "Runtime is already stopping",
+                )));
+            }
+            RuntimeControl::TaskStop {
+                shutdown: Some(_),
+                reply,
+            } => {
+                let _ = reply.send(Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task Runtime is already stopping",
+                )));
+            }
+            _ => return Some(message),
+        }
+    }
+    None
+}
+
+async fn graceful_stop(
+    actor: &ReadyAgentActor,
+    client: &PluginClient,
+    child: &mut OwnedChild,
+    command_id: &str,
+    deadlines: super::StopDeadlines,
+    dispatched: &mut bool,
+) -> Result<(Result<Option<Value>>, bool, bool)> {
+    let ReadyAgentActor {
+        agent,
+        monitoring,
+        journal,
+        source_credentials,
+        ..
+    } = actor;
+    let params = json!({
+        "agent_id": agent.id,
+        "generation": agent.generation,
+        "command_id": command_id,
+    });
+    let stop = RuntimeEffect::prepare(journal, command_id, None, "agent.stop", params).await?;
+    if Instant::now() >= deadlines.queued_until {
+        return Err(Error::new(
+            ErrorCode::NativeNotDispatched,
+            "stop queue deadline elapsed before native dispatch",
+        ));
+    }
+    *dispatched = true;
+    let native = stop
+        .dispatch(client)
+        .await
+        .map_err(|error| redact_native_error(error, source_credentials))
+        .and_then(validate_applied)
+        .map(Some);
+    match native {
+        Ok(_) => {
+            let (graceful, exited) =
+                shutdown_and_wait_child(client, child, monitoring, agent, deadlines).await;
+            Ok((native, graceful, exited))
+        }
+        Err(ref error) if error.code == ErrorCode::Unknown || client.reader_closed() => {
+            // Uncertain effect: retire custody without a second plugin call.
+            let _ = child.terminate();
+            let exited = wait_stop_child(child, monitoring, agent, deadlines.custody_until).await;
+            Ok((native, false, exited))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Start and adoption converge here. The child never leaves this task.
 /// Task exit remains queryable until its controller commits Workspace proof.
 pub(super) async fn run_runtime(
@@ -857,6 +896,9 @@ pub(super) async fn run_runtime(
         let mut closed = false;
         let mut observed = false;
         let mut notify = false;
+        if actor.is_some() {
+            messages.snapshot.add_permits(1);
+        }
         let mut work = Some(Box::pin(drive_dispatch(
             actor,
             task,
@@ -879,6 +921,7 @@ pub(super) async fn run_runtime(
                         spontaneous_root_wait(child).await;
                     }
                 }, if !observed && !closed => {
+                    work.take();
                     if let Some(actor) = actor {
                         settle_observed_root_exit(actor, child, event_task, true, None).await;
                         break;
@@ -903,7 +946,7 @@ pub(super) async fn run_runtime(
                 () = async { work.as_mut().unwrap().await }, if work.is_some() => None,
             };
             if let Some(task) = task {
-                let (shutdown, reply) = match message {
+                let (shutdown, mut reply) = match message {
                     Some(RuntimeControl::LaunchError(error)) => {
                         launch_error = Some(*error);
                         continue;
@@ -918,19 +961,38 @@ pub(super) async fn run_runtime(
                 // EOF alone is not a custody proof. Only an explicit Stop
                 // can signal the family, and detached Linux uses its supervisor.
                 let mut termination = Ok(());
+                let mut force = shutdown.is_none() && reply.is_some();
                 if !closed {
+                    let mut waited = None;
                     if let Some(scope) = shutdown.as_deref() {
-                        if !client.reader_closed() {
-                            shutdown_requested = true;
-                            task.shutdown(scope).await;
+                        tokio::select! {
+                            biased;
+                            Some(RuntimeControl::TaskStop { reply: urgent, .. }) =
+                                escalation(&mut messages.control, &mut launch_error) => {
+                                // The shutdown caller still needs independent exit proof.
+                                if let Some(first) = reply.replace(urgent) {
+                                    let _ = first.send(Ok(exit_code));
+                                }
+                                force = true;
+                            }
+                            result = async {
+                                if !client.reader_closed() {
+                                    shutdown_requested = true;
+                                    task.shutdown(scope).await;
+                                }
+                                super::wait_owned_plugin_exit(child, STOP_GRACE, STOP_GRACE, None).await
+                            } => waited = Some(result),
                         }
-                    } else if reply.is_some()
-                        && !(cfg!(target_os = "linux") && child.is_detached_runtime())
-                    {
+                    }
+                    if force && !(cfg!(target_os = "linux") && child.is_detached_runtime()) {
                         termination = child.terminate();
                     }
-                    let (exited, status) =
-                        super::wait_owned_plugin_exit(child, STOP_GRACE, STOP_GRACE, None).await;
+                    let (exited, status) = match waited {
+                        Some(result) => result,
+                        None => {
+                            super::wait_owned_plugin_exit(child, STOP_GRACE, STOP_GRACE, None).await
+                        }
+                    };
                     exit_code = status
                         .and_then(|exit| exit.exit_code)
                         .and_then(|code| i32::try_from(code).ok())
@@ -942,7 +1004,7 @@ pub(super) async fn run_runtime(
                     }
                 }
                 if let Some(reply) = reply {
-                    let result = if closed || shutdown.is_some() {
+                    let result = if closed || !force {
                         Ok(exit_code)
                     } else {
                         Err(termination.err().unwrap_or_else(|| {
@@ -962,6 +1024,7 @@ pub(super) async fn run_runtime(
             }
             let actor = actor.expect("Agent control route");
             let Some(message) = message else {
+                work.take();
                 settle_observed_root_exit(actor, child, event_task, false, reader_result).await;
                 break;
             };
@@ -970,96 +1033,75 @@ pub(super) async fn run_runtime(
                 monitoring,
                 key,
                 agent,
-                journal,
-                source_credentials,
                 ..
             } = actor;
+            let (message, stopped) = match message {
+                RuntimeControl::Stop {
+                    force: true,
+                    deadlines,
+                    reply,
+                    ..
+                } if Instant::now() >= deadlines.queued_until => {
+                    let _ = reply.send(Err(Error::new(
+                        ErrorCode::NativeNotDispatched,
+                        "stop queue deadline elapsed before custody termination",
+                    )));
+                    continue;
+                }
+                RuntimeControl::Stop {
+                    force: false,
+                    ref command_id,
+                    deadlines,
+                    ..
+                } => {
+                    let mut dispatched = false;
+                    tokio::select! {
+                        biased;
+                        Some(urgent) = escalation(&mut messages.control, &mut launch_error) => {
+                            // Reconcile the first caller from the same custody and source proof.
+                            if let RuntimeControl::Stop { reply, .. } = message {
+                                let code = if dispatched { ErrorCode::Unknown } else { ErrorCode::NativeNotDispatched };
+                                let _ = reply.send(Err(Error::new(code, "graceful stop superseded by force")));
+                            }
+                            (urgent, None)
+                        }
+                        result = graceful_stop(actor, client, child, command_id, deadlines, &mut dispatched) => (message, Some(result)),
+                    }
+                }
+                _ => (message, None),
+            };
             match message {
                 RuntimeControl::TaskStop { .. } | RuntimeControl::LaunchError(_) => continue,
                 RuntimeControl::Stop {
-                    command_id,
                     force,
                     deadlines,
                     reply,
+                    ..
                 } => {
                     let guarantee = child.guarantee();
-                    let (native, graceful, exited) = if force {
-                        // Windows force goes directly to the named Job. The
-                        // actor provides the equivalent weaker Unix custody.
-                        if Instant::now() >= deadlines.queued_until {
-                            let _ = reply.send(Err(Error::new(
-                                ErrorCode::NativeNotDispatched,
-                                "stop queue deadline elapsed before custody termination",
-                            )));
+                    let (native, graceful, exited) = match stopped {
+                        Some(Ok(outcome)) => outcome,
+                        Some(Err(error)) => {
+                            let _ = reply.send(Err(error));
                             continue;
                         }
-                        let exited = child.terminate().is_ok()
-                            && wait_stop_child(child, monitoring, agent, deadlines.custody_until)
-                                .await;
-                        (Ok(None), false, exited)
-                    } else {
-                        let params = json!({
-                            "agent_id": agent.id,
-                            "generation": agent.generation,
-                            "command_id": command_id,
-                        });
-                        let stop = match RuntimeEffect::prepare(
-                            journal,
-                            &command_id,
-                            None,
-                            "agent.stop",
-                            params,
-                        )
-                        .await
-                        {
-                            Ok(effect) => effect,
-                            Err(error) => {
-                                let _ = reply.send(Err(error));
-                                continue;
-                            }
-                        };
-                        if Instant::now() >= deadlines.queued_until {
-                            let _ = reply.send(Err(Error::new(
-                                ErrorCode::NativeNotDispatched,
-                                "stop queue deadline elapsed before native dispatch",
-                            )));
-                            continue;
-                        }
-                        let native = stop
-                            .dispatch(client)
-                            .await
-                            .map_err(|error| redact_native_error(error, source_credentials))
-                            .and_then(validate_applied)
-                            .map(Some);
-                        match native {
-                            Ok(_) => {
-                                let (graceful, exited) = shutdown_and_wait_child(
-                                    client, child, monitoring, agent, deadlines,
-                                )
-                                .await;
-                                (native, graceful, exited)
-                            }
-                            Err(ref error)
-                                if error.code == ErrorCode::Unknown || client.reader_closed() =>
-                            {
-                                // The effect is uncertain. Retire owned custody
-                                // without calling the plugin again.
-                                let _ = child.terminate();
-                                let exited = wait_stop_child(
+                        None => {
+                            work.take();
+                            let exited = child.terminate().is_ok()
+                                && wait_stop_child(
                                     child,
                                     monitoring,
                                     agent,
                                     deadlines.custody_until,
                                 )
                                 .await;
-                                (native, false, exited)
-                            }
-                            Err(error) => {
-                                let _ = reply.send(Err(error));
-                                continue;
-                            }
+                            (Ok(None), false, exited)
                         }
                     };
+                    work.take();
+                    // Custody is now settled or being relinquished. Later Stops
+                    // must read back proof, not queue behind the source drain.
+                    drop(messages.control);
                     if !exited {
                         drop(child_slot.take());
                     }
@@ -1129,6 +1171,8 @@ pub(super) async fn run_runtime(
                     break;
                 }
                 RuntimeControl::DaemonForce { restart, reply } => {
+                    work.take();
+                    drop(messages.control);
                     if restart && child.is_detached_runtime() {
                         let _ = reply.send(Ok(()));
                         event_task.abort();
@@ -1207,27 +1251,11 @@ async fn drive_dispatch(
 ) {
     let chat = || actor.expect("Agent message requires an Agent binding");
     let mut calls = FuturesUnordered::new();
-    let mut pending_snapshots: FuturesUnordered<PendingSnapshotFuture> = FuturesUnordered::new();
     let mut command_pending = false;
     loop {
         let message = tokio::select! {
             biased;
             _ = calls.next(), if !calls.is_empty() => continue,
-            completion = pending_snapshots.next(), if !pending_snapshots.is_empty() => {
-                if let Some(completion) = completion {
-                    if let Err(error) = &completion.result {
-                        record_plugin_error(
-                            error,
-                            &completion.agent_id,
-                            completion.generation,
-                            &completion.command_id,
-                            &chat().source_credentials,
-                        );
-                    }
-                    let _ = completion.reply.send(completion.result);
-                }
-                continue;
-            }
             completion = pending_commands.next(), if !pending_commands.is_empty() => {
                 if let Some(completion) = completion {
                     if completion.command.verb != "steer" {
@@ -1257,10 +1285,23 @@ async fn drive_dispatch(
             }) => {
                 let task = task.expect("Task message requires an Attempt binding");
                 calls.push(async move {
+                    let prepared = tokio::select! {
+                        biased;
+                        () = reply.closed() => return,
+                        result = task.prepare(&scope, &op_id, method, params) => result,
+                    };
+                    let mut reply = reply.into_sender();
+                    let effect = match prepared {
+                        Ok(effect) => effect,
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            return;
+                        }
+                    };
                     tokio::select! {
                         biased;
                         () = reply.closed() => {}
-                        result = task.dispatch(&scope, &op_id, method, params) => {let _ = reply.send(result);}
+                        result = task.endpoint.dispatch(effect) => {let _ = reply.send(result);}
                     }
                 });
             }
@@ -1280,7 +1321,7 @@ async fn drive_dispatch(
                 } = chat();
                 let command = *command;
                 if interrupt_deadline.is_some_and(|until| Instant::now() >= until) {
-                    let _ = reply.send(Err(Error::new(
+                    let _ = reply.into_sender().send(Err(Error::new(
                         ErrorCode::NativeNotDispatched,
                         "Owner interrupt reached the plugin queue after its deadline",
                     )));
@@ -1293,54 +1334,45 @@ async fn drive_dispatch(
                         .await
                 }
                 .await;
+                let reply = reply.into_sender();
+                let steer = command.verb == "steer";
+                let complete = move |result| PluginCommandCompletion {
+                    command,
+                    reply,
+                    result,
+                };
                 let error = match effect {
                     Err(error) => error,
-                    Ok(effect) if command.verb == "steer" => {
-                        // Leave a transport slot free when admitting a steer.
-                        if pending_commands.len() + pending_snapshots.len() + 1 >= MAX_PENDING_CALLS
-                        {
-                            Error::new(
-                                ErrorCode::NativeNotDispatched,
-                                "plugin has reached its bounded in-flight request limit",
-                            )
-                        } else {
-                            let (method, params) = effect.into_request();
-                            match client.begin_call(method, params).await {
-                                Ok(call) => {
-                                    pending_commands.push(Box::pin(async move {
-                                        let result = call.finish().await;
-                                        PluginCommandCompletion {
-                                            command,
-                                            reply,
-                                            result,
-                                        }
-                                    }));
-                                    continue;
-                                }
-                                Err(error) => error,
+                    // Leave transport slots for the read-only snapshot and control.
+                    Ok(_) if steer && pending_commands.len() + 2 >= MAX_PENDING_CALLS => {
+                        Error::new(
+                            ErrorCode::NativeNotDispatched,
+                            "plugin has reached its bounded in-flight request limit",
+                        )
+                    }
+                    Ok(effect) if steer => {
+                        // Admit frames in order, but a steer need not wait for its ACK.
+                        let (method, params) = effect.into_request();
+                        match client.begin_call(method, params).await {
+                            Ok(call) => {
+                                pending_commands
+                                    .push(Box::pin(async move { complete(call.finish().await) }));
+                                continue;
                             }
+                            Err(error) => error,
                         }
                     }
                     Ok(effect) => {
                         command_pending = true;
                         let client = client.clone();
                         pending_commands.push(Box::pin(async move {
-                            let result = effect.dispatch(&client).await;
-                            PluginCommandCompletion {
-                                command,
-                                reply,
-                                result,
-                            }
+                            complete(effect.dispatch(&client).await)
                         }));
                         continue;
                     }
                 };
                 complete_plugin_command(
-                    PluginCommandCompletion {
-                        command,
-                        reply,
-                        result: Err(error),
-                    },
+                    complete(Err(error)),
                     agent,
                     stderr,
                     source_credentials,
@@ -1348,50 +1380,11 @@ async fn drive_dispatch(
                     client.reader_closed(),
                 );
             }
-            Some(RuntimeMessage::Snapshot {
-                agent_id,
-                generation,
-                command_id,
-                turn_id,
-                wait,
-                reply,
-            }) => {
-                let ReadyAgentActor {
-                    stderr,
-                    source_credentials,
-                    ..
-                } = chat();
-                if wait.expired() || reply.is_closed() {
-                    let _ = reply.send(Err(SnapshotWait::busy()));
-                } else if pending_snapshots.len() >= MAX_PENDING_SNAPSHOT_READS {
-                    let _ = reply.send(Err(Error::new(
-                        ErrorCode::Busy,
-                        "Agent status snapshot is already in flight",
-                    )));
-                } else {
-                    pending_snapshots.push(snapshot_future(
-                        client.clone(),
-                        turn_id,
-                        wait,
-                        stderr.clone(),
-                        Arc::clone(source_credentials),
-                        PluginSnapshotCompletion {
-                            agent_id,
-                            generation,
-                            command_id,
-                            reply,
-                            // Identity pre-built by the caller; the future
-                            // fills the diagnosed result before resolving.
-                            result: Err(Error::new(ErrorCode::Internal, "snapshot result unset")),
-                        },
-                    ));
-                }
-            }
         }
     }
 }
 
-/// The work future and its snapshot reads are already dropped. Drain
+/// The work future and its mailbox are already dropped. Drain
 /// retained command replies only after process and source settlement.
 async fn settle_agent_actor(
     actor: &ReadyAgentActor,

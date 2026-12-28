@@ -117,7 +117,7 @@ async fn task_call(
         op_id: op_id.to_owned(),
         method,
         params,
-        reply,
+        reply: super::QueuedReply::new(reply),
     })
     .await
     .map_err(|_| {
@@ -135,16 +135,13 @@ async fn task_call(
 }
 
 impl TaskContext {
-    pub(super) async fn dispatch(
+    pub(super) async fn prepare(
         &self,
         scope: &CommandScope,
         op_id: &str,
         method: &'static str,
         params: Value,
-    ) -> Result<Value> {
-        if method == "initialize" {
-            return self.endpoint.client.runtime_call(method, params).await;
-        }
+    ) -> Result<RuntimeEffect> {
         let effect = RuntimeEffect::prepare(
             &self.endpoint.journal,
             op_id,
@@ -162,7 +159,7 @@ impl TaskContext {
             let store = state.store.admission().await;
             current_task_input_context(&store, scope, &self.identity, false)?;
         }
-        self.endpoint.dispatch(effect).await
+        Ok(effect)
     }
 
     pub(super) async fn wait_for_family(&self, child: &super::OwnedChild) {
@@ -201,7 +198,11 @@ impl TaskContext {
         let result = tokio::time::timeout(super::RPC_DEADLINE * 2 + super::STOP_GRACE, async {
             let params = serde_json::to_value(scope)
                 .or_json_error(ErrorCode::Internal, "Task Stop scope could not be encoded")?;
-            self.dispatch(scope, &scope.op_id, "task.stop", params)
+            let stop = self
+                .prepare(scope, &scope.op_id, "task.stop", params)
+                .await?;
+            self.endpoint
+                .dispatch(stop)
                 .await
                 .and_then(super::validate_shutdown)
         })
@@ -264,7 +265,7 @@ impl PluginEndpoint {
             .map_err(|error| diagnose_error(error, &self.stderr, &self.source_credentials))
     }
 
-    async fn dispatch(&self, effect: RuntimeEffect) -> Result<Value> {
+    pub(super) async fn dispatch(&self, effect: RuntimeEffect) -> Result<Value> {
         effect
             .dispatch(&self.client)
             .await
@@ -901,6 +902,13 @@ impl PluginHost {
         store.authorize_task_runtime_dispatch(scope, now_ms())
     }
 
+    fn task_start_intent(&self, scope: &CommandScope) -> Result<eliot_store::TaskRuntimeIntent> {
+        let store = self.state.store.readers().snapshot()?;
+        store
+            .task_runtime_intent(scope)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task start intent was not found"))
+    }
+
     /// Start API implemented by the TaskAttempt actor path. The operation
     /// returns structured progress on every refusal or uncertain effect.
     pub(crate) async fn start_task(
@@ -1001,13 +1009,7 @@ impl PluginHost {
                     && let Some(identity) = receipt.process.clone()
                 {
                     let plugin_exit = async {
-                        let intent = {
-                            let store = self.state.store.readers().snapshot()?;
-                            store.task_runtime_intent(&request.scope)?
-                        }
-                        .ok_or_else(|| {
-                            Error::new(ErrorCode::NotFound, "Task start intent was not found")
-                        })?;
+                        let intent = self.task_start_intent(&request.scope)?;
                         let exit_code = self
                             .recover_task_exit(
                                 &intent,
@@ -1067,11 +1069,7 @@ impl PluginHost {
         receipt: &mut TaskRuntimeReceipt,
         runtime_temp: Option<&str>,
     ) -> Result<()> {
-        let intent = {
-            let store = self.state.store.readers().snapshot()?;
-            store.task_runtime_intent(&request.scope)?
-        }
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task start intent was not found"))?;
+        let intent = self.task_start_intent(&request.scope)?;
         let scope_key = task_scope_key(&request.scope);
         let generation = request.scope.r#gen;
         let namespace = intent.custody_namespace.clone();
@@ -1100,10 +1098,12 @@ impl PluginHost {
             .expect("creating a journal returns a writer");
         let harness = request.harness.as_str();
         let command = self.plugin_command(harness, &request.workspace, true, runtime_temp)?;
-        if !self.authorize_task_start(&request.scope).await? {
+        let refuse_start = |message: &'static str| {
             super::remove_empty_instance_dir(&instance_dir);
-            return Err(Error::new(
-                ErrorCode::NativeNotDispatched,
+            Error::new(ErrorCode::NativeNotDispatched, message)
+        };
+        if !self.authorize_task_start(&request.scope).await? {
+            return Err(refuse_start(
                 "Task start was superseded before plugin spawn",
             ));
         }
@@ -1126,11 +1126,7 @@ impl PluginHost {
             .startup_closed
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            super::remove_empty_instance_dir(&instance_dir);
-            return Err(Error::new(
-                ErrorCode::NativeNotDispatched,
-                "Task Runtime startup is closed",
-            ));
+            return Err(refuse_start("Task Runtime startup is closed"));
         }
         let mut starting = self
             .start_plugin_process(
@@ -1284,33 +1280,30 @@ impl PluginHost {
                             .or_json_error(ErrorCode::Internal, "encode Task start scope")?,
                     )
                     .await;
+                // Only a definite adapter refusal with no bound session
+                // can use the pre-input path. Lost replies stay unknown.
+                let before_session = error.received_rpc_code().is_some()
+                    && match &session {
+                        Ok(Value::Null) => matches!(
+                            error.code,
+                            ErrorCode::NativeSpawn
+                                | ErrorCode::NativeNotDispatched
+                                | ErrorCode::ProfileError
+                                | ErrorCode::Unsupported
+                        ),
+                        Err(readback) => {
+                            error.code == ErrorCode::Unsupported
+                                && readback.code == ErrorCode::Unsupported
+                                && readback.received_rpc_code().is_some()
+                        }
+                        Ok(_) => false,
+                    };
+                if before_session {
+                    return Err(error
+                        .with_code(ErrorCode::NativeNotDispatched)
+                        .with_where("task.start.before_session"));
+                }
                 match session {
-                    // Only a definite adapter refusal with no bound session
-                    // can use the pre-input path. Lost replies stay unknown.
-                    Ok(Value::Null)
-                        if error.received_rpc_code().is_some()
-                            && matches!(
-                                error.code,
-                                ErrorCode::NativeSpawn
-                                    | ErrorCode::NativeNotDispatched
-                                    | ErrorCode::ProfileError
-                                    | ErrorCode::Unsupported
-                            ) =>
-                    {
-                        return Err(error
-                            .with_code(ErrorCode::NativeNotDispatched)
-                            .with_where("task.start.before_session"));
-                    }
-                    Err(readback)
-                        if error.code == ErrorCode::Unsupported
-                            && readback.code == ErrorCode::Unsupported
-                            && error.received_rpc_code().is_some()
-                            && readback.received_rpc_code().is_some() =>
-                    {
-                        return Err(error
-                            .with_code(ErrorCode::NativeNotDispatched)
-                            .with_where("task.start.before_session"));
-                    }
                     Ok(value) => (
                         decode_task_session(&value)
                             .map_err(|_| error.clone().with_code(ErrorCode::Unknown))?,

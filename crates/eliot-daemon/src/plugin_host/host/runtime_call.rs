@@ -17,6 +17,10 @@ impl RuntimeEffect {
         method: &'static str,
         params: Value,
     ) -> Result<Self> {
+        // The manifest handshake is a read, not a journaled native effect.
+        if method == "initialize" {
+            return Ok(Self { method, params });
+        }
         let mut retained;
         let digest_input = if method == "task.start" {
             retained = params.clone();
