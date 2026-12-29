@@ -33,18 +33,9 @@ const CONTROL_HEAD: &str = "control.head";
 const STORE_REPLACEMENT: &str = "store-replacement";
 const DIRECT_CONVERSION: &str = "store-conversion";
 pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
-/// Control compatibility version. Version 1 adds adoption frames, version 2
-/// adds bound launch frames, version 3 supports transferred Workspaces, and
-/// version 4 retains the bound launch's check policy on replay. Version 5
-/// finishes restart-clean Workspace release, version 6 verifies detached
-/// Workspace custody, and version 7 supports both capabilities. The two
-/// single-capability readers are deliberately not interchangeable. Reader 8
-/// extends reader 6 with v2 Task field-edit evidence, not reader 7's features.
-/// Reader 12 accepts class in stored and journaled Task definitions.
-/// Reader 13 replays Owner moves and understands their replacement authority.
-/// Reader 14 can read the outcome of an outstanding detached CheckRun.
+/// Every release that can open Store 238 supports control reader 14,
+/// including bound launches, Task moves and detached CheckRun receipts.
 pub const CONTROL_READER_VERSION: u8 = 14;
-pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
 
 const RUNTIME_RESTORE: &str = "runtime-restore";
@@ -2221,9 +2212,10 @@ fn copy_database(root: &Path, id: &str, store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// Control methods a reader-version-0 release replays, frozen at 06efd273a.
-/// Any other method fails its boot with "unsupported owner control".
-const READER_ZERO_METHODS: &[&str] = &[
+/// Reader 14 replays these v1 methods, including retired budget controls.
+const CONTROL_V1_METHODS: &[&str] = &[
+    "task.adopt",
+    eliot_store::BOUND_LAUNCH_TASK_CREATE_METHOD,
     "task.budget.approve",
     "task.cancel",
     "task.create",
@@ -2232,48 +2224,20 @@ const READER_ZERO_METHODS: &[&str] = &[
     "task.gate.decide",
     "task.infra_fixed",
     "task.interrupt",
+    "task.move",
     "task.resume",
     "task.steer",
     "task.stop",
 ];
 
-/// Control frame shape a reader-version-0 release decodes, frozen at
-/// 06efd273a (`deny_unknown_fields`, no `adoption_claim`).
+/// Frozen rollback shape. Store validates nested evidence and identity.
 #[allow(
     dead_code,
-    reason = "frozen old frame shape: only the decode path is exercised"
+    reason = "frozen frame shape: only the decode path is exercised"
 )]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReaderZeroControlRecord {
-    version: u8,
-    seq: i64,
-    previous: String,
-    id: String,
-    principal: String,
-    method: String,
-    digest: Vec<u8>,
-    payload: serde_json::Value,
-    at: i64,
-    before: i64,
-    after: i64,
-    context: String,
-    outcome: String,
-    #[serde(default)]
-    dependency_gate: bool,
-    #[serde(default)]
-    submission: Option<FrozenControlSubmission>,
-}
-
-/// Control frame shape a reader-version-1 release decodes: the reader-0
-/// shape plus `adoption_claim`. Nested evidence stays opaque, as in reader 0.
-#[allow(
-    dead_code,
-    reason = "frozen old frame shape: only the decode path is exercised"
-)]
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReaderOneControlRecord {
+struct FrozenControlRecord {
     version: u8,
     seq: i64,
     previous: String,
@@ -2295,10 +2259,9 @@ struct ReaderOneControlRecord {
     adoption_claim: Option<serde_json::Value>,
 }
 
-/// Submission shape readers 0 and 1 decode.
 #[allow(
     dead_code,
-    reason = "frozen old frame shape: only the decode path is exercised"
+    reason = "frozen submission shape: only the decode path is exercised"
 )]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2307,53 +2270,16 @@ struct FrozenControlSubmission {
     data: serde_json::Value,
 }
 
-/// True when a release speaking control reader `reader` decodes `raw` under
-/// its frozen shape and replays its method. A reader without a frozen shape
-/// cannot be verified against any frame.
 fn control_reader_reads(reader: u8, raw: &str) -> bool {
-    // Older readers decode the frame but reject the nested TaskDefinition
-    // on replay, including deferred edits that have no exported revision yet.
-    if reader < 12
-        && raw.contains("\"class\"")
-        && serde_json::from_str::<serde_json::Value>(raw)
-            .is_ok_and(|frame| frame.pointer("/payload/definition/class").is_some())
-    {
-        return false;
-    }
-    // Scanner receipts change the Store reader, not the journal frame grammar.
-    let moves = (13..=14).contains(&reader);
-    let reader = if matches!(reader, 10..=14) { 9 } else { reader };
-    let reads_v1 = match reader {
-        0 => serde_json::from_str::<ReaderZeroControlRecord>(raw).is_ok_and(|record| {
-            record.version == 1
-                && record
-                    .payload
-                    .get("check_binding")
-                    .is_none_or(serde_json::Value::is_null)
-                && READER_ZERO_METHODS.contains(&record.method.as_str())
-        }),
-        1..=9 => serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
-            record.version == 1
-                && (reader >= 4
-                    || record
-                        .payload
-                        .get("check_binding")
-                        .is_none_or(serde_json::Value::is_null))
-                && (record.method == "task.adopt"
-                    || (moves && record.method == "task.move")
-                    || (reader >= 2
-                        && record.method == eliot_store::BOUND_LAUNCH_TASK_CREATE_METHOD)
-                    || READER_ZERO_METHODS.contains(&record.method.as_str()))
-        }),
-        _ => false,
-    };
-    reads_v1
-        || (matches!(reader, 8 | 9) && field_edit_control_v2(raw))
-        || (reader == 9
-            && serde_json::from_str::<ReaderOneControlRecord>(raw).is_ok_and(|record| {
-                record.version == 3
-                    && matches!(record.method.as_str(), "task.resume" | "task.infra_fixed")
-            }))
+    reader == CONTROL_READER_VERSION
+        && match serde_json::from_str::<FrozenControlRecord>(raw) {
+            Ok(record) => match record.version {
+                1 => CONTROL_V1_METHODS.contains(&record.method.as_str()),
+                3 => matches!(record.method.as_str(), "task.resume" | "task.infra_fixed"),
+                _ => false,
+            },
+            Err(_) => field_edit_control_v2(raw),
+        }
 }
 
 fn field_edit_control_v2(raw: &str) -> bool {
@@ -2370,7 +2296,7 @@ fn field_edit_control_v2(raw: &str) -> bool {
     {
         return false;
     }
-    serde_json::from_value::<ReaderOneControlRecord>(serde_json::Value::Object(frame)).is_ok()
+    serde_json::from_value::<FrozenControlRecord>(serde_json::Value::Object(frame)).is_ok()
 }
 
 fn unreadable_control(reader: u8, raw: &str) -> Error {
@@ -2449,10 +2375,7 @@ impl RollbackReaderCheck {
         let (head, mut file) = open_rollback_control_journal(root)?;
         // While the daemon is live, acknowledgment can advance past the head
         // we opened. Only the settled checks compare a simultaneous boundary.
-        let watermark = read_task_control_store(store, |store| {
-            verify_rollback_store_reader(&store, readers.control)?;
-            store.watermark()
-        })?;
+        let watermark = read_task_control_store(store, |store| store.watermark())?;
         let mut cursor = ControlCursor::default();
         if let Some(file) = &mut file {
             let mut journal = BufReader::new(file);
@@ -2488,7 +2411,6 @@ impl RollbackReaderCheck {
             }
         }
         read_task_control_store(store, |store| {
-            verify_rollback_store_reader(&store, self.readers.control)?;
             validate_control_journal(
                 file.as_mut(),
                 &head,
@@ -2499,32 +2421,6 @@ impl RollbackReaderCheck {
             .map(|_| ())
         })
     }
-}
-
-fn verify_rollback_store_reader(store: &TaskControlReader<'_>, reader: u8) -> Result<()> {
-    if reader < 14
-        && let Some(task) = store.pending_detached_check_task()?
-    {
-        return Err(Error::new(
-            ErrorCode::RollbackHeld,
-            format!(
-                "Task {task} has a detached CheckRun that rollback target control reader {reader} cannot recover"
-            ),
-        ));
-    }
-    if reader < 13 && store.has_executor_move()? {
-        return Err(Error::new(
-            ErrorCode::RollbackHeld,
-            "Stored executor moves require control reader 13",
-        ));
-    }
-    if reader < 12 && store.has_task_class()? {
-        return Err(Error::new(
-            ErrorCode::RollbackHeld,
-            "Stored Task definitions with a class require control reader 12",
-        ));
-    }
-    Ok(())
 }
 
 /// Validate a settled journal against the Store the previous release will open.

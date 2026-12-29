@@ -783,25 +783,7 @@ impl Store {
         // Read Workspace and native custody together. A private stand may
         // be removed only after the Attempt is stopped, its native
         // work has a settled readback, and no Task runtime intent remains in
-        // flight. Older Stores without Task execution tables have no such rows.
-        let task_tables: i64 = self
-            .connection
-            .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE type='table'
-               AND name IN ('task_attempts','task_attempt_custody','task_runtime_intents')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if task_tables == 0 {
-            return Ok(false);
-        }
-        if task_tables != 3 {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Task Attempt custody schema is incomplete",
-            ));
-        }
+        // flight.
         self.connection
             .query_row(
                 "SELECT EXISTS(
@@ -875,18 +857,8 @@ pub(super) fn cleanup_terminal(state: AgentState) -> bool {
 
 /// True when an open Task Attempt holds workspace custody on `path`. Task
 /// attempts never reference Swarm agent rows, so ended-tree cleanup checks
-/// the custody registry by path instead of by agent. Stores without Task
-/// execution tables hold no such attempt.
+/// the custody registry by path instead of by agent.
 fn open_task_attempt_holds_path(connection: &Connection, path: &str) -> Result<bool> {
-    let present: bool = db!(connection.query_row(
-        "SELECT count(*)=2
-         FROM sqlite_schema WHERE type='table' AND name IN ('task_attempts','task_attempt_custody')",
-        [],
-        |row| row.get(0),
-    ));
-    if !present {
-        return Ok(false);
-    }
     // Scan only the live path index. Probing every custody row or
     // materializing the Workspace JSON view per artifact dominates the
     // writer hold.

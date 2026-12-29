@@ -100,16 +100,13 @@ switch into a different Project with an unsupported check mapping returns
 `unsupported` before dispatching the source Stop. Create a Task in the
 destination Project for checked work.
 
-Control journal compatibility version 2 accepts bound launch controls. A managed
-launch can bind the registered checkout, Git common directory, resolved base
+A managed launch can bind the registered checkout, Git common directory, resolved base
 commit, requested branch and an explicit executor pin. The command must
 uniquely match one required workflow check. The
 bound launch receipt freezes the check's input globs and Owner-approved
 timeout retry flag. A CheckRun key includes those globs and the complete frozen
 commit tree, so a changed input cannot reuse passing evidence. After a timeout or interruption, automatic recovery requires
 proof of process-family exit and check cleanup; uncertain custody remains held.
-Control compatibility level 4 replays this frozen check policy; rollback
-preflight returns RollbackHeld for a level-3 release after such a launch is witnessed.
 Claim and Start enforce
 these bindings after restart and after an edit replaces an unsent Start.
 The desktop submits the [Task class](routing.md) under the Goal. A managed
@@ -135,7 +132,7 @@ During the first deployment of v3 Workspace writes, nonterminal
 `restart_clean` cleanup waits before planning or sending an effect until the
 candidate's exact update has completed: a ready health assessment names its
 backup, and that attempt's rollback backup has been discarded. Unrelated
-retained backups do not hold an accepted compatibility-version-5 image. A
+retained backups do not hold an accepted image. A
 retained attempt marker binds that decision to the candidate executable across
 restarts. A later candidate saves its accepted predecessor's marker before replacing its
 own; both matching ready decisions survive health-record pruning, so rollback
@@ -145,16 +142,7 @@ The wait appears in the Owner Inbox; terminal Task cleanup remains available.
 After a later update rolls back to this accepted image, cleanup resumes once
 the newer attempt's rollback backup is gone.
 
-Bound launch writes require control journal compatibility version 2. Versions 0
-and 1 reject bound controls during rollback preflight. A transferred Workspace
-requires compatibility version 3. Production release `4cb6e303` advertises
-compatibility 4 and its rollback target `24a719a4` advertises compatibility 3;
-both decode version-3 control frames.
-
-Compatibility version 5 also advertises the ability to finish an active
-`restart_clean` Workspace release. Versions 3 and 4 can decode its custody but
-cannot complete its nonterminal cleanup. A published rollback first requires
-the previous release to open a copy of the current Store.
+A published rollback first requires the previous release to open a copy of the current Store.
 
 A local secret scan retry arms its existing CheckRun receipt before starting
 the result-producing scanner. Stop or a changed Task scope revokes that

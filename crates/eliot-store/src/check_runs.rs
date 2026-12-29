@@ -252,23 +252,6 @@ pub enum SecretScanWork {
     Interrupted(String),
 }
 
-impl super::tasks::TaskControlReader<'_> {
-    pub fn pending_detached_check_task(&self) -> Result<Option<String>> {
-        self.0
-            .query_row(
-                "SELECT task_id FROM check_runs WHERE status IN ('running','superseded')
-               AND json_extract(local_receipt,'$.detached_worker')=1
-               AND json_extract(local_receipt,'$.armed')=1
-               AND json_extract(local_receipt,'$.completed') IS NULL
-             LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())
-    }
-}
-
 impl Store {
     /// Resolve the same required check set used by Task result admission.
     pub fn required_task_checks_for_workflow(

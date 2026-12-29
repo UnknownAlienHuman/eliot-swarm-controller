@@ -23,13 +23,12 @@ use eliot_core::{
     Agent, AgentState, Command, CommandState, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
 };
 use eliot_daemon::operator::{
-    ACL_ROLLBACK_UNREADABLE, LEGACY_WORKTREE_ACL_READER_BYTES, RollbackReaderCheck,
-    RollbackReaders, STORE_REPLACEMENT_PROTOCOL, UpdatePlan, archive_verified_update_backup,
-    binary_sha256, check_rollback_readers, continue_after_restart,
-    copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
-    lock_offline, lock_update_transition, record_update_health_decision, replacement_data_dir,
-    restore_update_backup, running_binary, update_backup_path, verify_update_backup,
-    verify_update_unpublished,
+    ACL_ROLLBACK_UNREADABLE, CONTROL_READER_VERSION, RollbackReaderCheck, RollbackReaders,
+    STORE_REPLACEMENT_PROTOCOL, UpdatePlan, archive_verified_update_backup, binary_sha256,
+    check_rollback_readers, continue_after_restart, copy_rollback_store_for_update_check,
+    copy_store_for_update_check, discard_update_backup, lock_offline, lock_update_transition,
+    record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
+    update_backup_path, verify_update_backup, verify_update_unpublished,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -329,6 +328,15 @@ async fn run_update(
     let plan = UpdatePlan::upgrade(&startup_path, previous.store_schema, candidate.store_schema)
         .await
         .map_err(|error| Failure::new(2, format!("Store update refused: {}", error.message)))?;
+    let (CONTROL_READER_VERSION, Some(worktree_acl_bytes)) = (
+        previous.control_reader_version,
+        previous.worktree_acl_journal_bytes,
+    ) else {
+        return Err(rollback_preflight_failure(
+            ErrorCode::Unsupported,
+            "The previous release must advertise a supported control reader and worktree ACL journal limit.",
+        ));
+    };
     if plan.needs_backup() {
         if !previous.backup_update || !candidate.backup_update {
             return Err(Failure::new(
@@ -440,11 +448,8 @@ async fn run_update(
         daemon: &old,
         plan,
         readers: RollbackReaders {
-            // Every supported Store release can read the first adoption frames.
-            control: previous.control_reader_version.max(1),
-            worktree_acl_bytes: previous
-                .worktree_acl_journal_bytes
-                .unwrap_or(LEGACY_WORKTREE_ACL_READER_BYTES),
+            control: previous.control_reader_version,
+            worktree_acl_bytes,
         },
         #[cfg(target_os = "linux")]
         container,
@@ -2387,7 +2392,6 @@ struct ReleaseInfo {
     store_replacement_protocol: u8,
     #[serde(default)]
     control_reader_version: u8,
-    #[serde(default)]
     worktree_acl_journal_bytes: Option<u32>,
     #[serde(default)]
     update_readiness_v1: bool,
