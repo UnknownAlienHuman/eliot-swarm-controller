@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAGIC: &[u8; 8] = b"SWARMRT\x01";
 const HEADER_BYTES: usize = 24;
@@ -18,6 +18,14 @@ const PENDING_LIMIT: u64 = MAX_BYTES - 2 * MAX_FRAME as u64;
 const ROLLOVER: &[u8] = br#"{"kind":"rollover"}"#;
 pub const CAPACITY_LOCATION: &str = "runtime.journal.outstanding";
 pub const CAPACITY_REPORT: &str = "runtime.journal_full";
+pub const DAMAGED_FRAME: &str = "runtime.journal.frame";
+
+type TailDiagnostic = fn(&str, u64, u64);
+static TAIL_DIAGNOSTIC: OnceLock<TailDiagnostic> = OnceLock::new();
+
+pub fn observe_incomplete_tail(observer: TailDiagnostic) {
+    let _ = TAIL_DIAGNOSTIC.set(observer);
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Binding {
@@ -722,11 +730,18 @@ impl State {
         while self.end < length {
             let seq = self.seq + 1;
             let start = self.end;
-            let Some((record, frame_end)) = read_frame(self.active(), length, start, seq)? else {
+            let frame = read_frame(self.active(), length, start, seq).map_err(|error| {
+                if restore.is_none() && error.code == ErrorCode::SourceIntegrity {
+                    error.with_where(DAMAGED_FRAME)
+                } else {
+                    error
+                }
+            })?;
+            let Some((record, frame_end)) = frame else {
                 if restore.is_some() {
                     return Err(integrity("Runtime restore journal has an incomplete frame"));
                 }
-                return self.cut_incomplete_tail();
+                return self.cut_incomplete_tail(length);
             };
             let rollover = matches!(record, Record::Rollover);
             if (rollover && frame_end != length) || (!rollover && frame_end > MAX_BYTES) {
@@ -739,12 +754,24 @@ impl State {
         Ok(())
     }
 
-    fn cut_incomplete_tail(&mut self) -> Result<()> {
+    fn cut_incomplete_tail(&mut self, length: u64) -> Result<()> {
         let offset = self.end;
         let file = self.active();
         file.set_len(offset)
             .and_then(|()| file.sync_all())
-            .map_err(|_| journal_io())
+            .map_err(|_| journal_io())?;
+        // Still under the chain lock: later readers see the shorter file.
+        let frame = self.seq + 1;
+        let bytes = length - offset;
+        if let Some(report) = TAIL_DIAGNOSTIC.get() {
+            report(&self.binding.start_op_id, frame, bytes);
+        } else {
+            let _ = writeln!(
+                std::io::stderr(),
+                "runtime.journal_tail_cut frame={frame} bytes={bytes}"
+            );
+        }
+        Ok(())
     }
 
     fn append(&mut self, record: Record) -> Result<u64> {

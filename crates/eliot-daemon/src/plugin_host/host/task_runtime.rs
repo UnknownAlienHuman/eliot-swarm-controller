@@ -59,6 +59,8 @@ pub(crate) enum TaskRuntimeState {
     CustodyRetained,
     /// The process family exited, but its original source cannot be drained.
     MissingJournalAfterExit,
+    /// Store settled family exit without asserting source drain.
+    JournalDamageRecorded,
 }
 
 #[derive(Clone, Debug)]
@@ -1566,7 +1568,11 @@ impl PluginHost {
         match result {
             Ok(proof) => Ok((receipt, proof)),
             Err(error) => {
-                if receipt.state != TaskRuntimeState::MissingJournalAfterExit {
+                if !matches!(
+                    receipt.state,
+                    TaskRuntimeState::MissingJournalAfterExit
+                        | TaskRuntimeState::JournalDamageRecorded
+                ) {
                     receipt.state = if error.code == ErrorCode::NativeNotDispatched {
                         TaskRuntimeState::Refused
                     } else {
@@ -1869,6 +1875,9 @@ impl PluginHost {
         let recovered = self
             .recover_task_exit(intent, Some(original_start), identity, &mut receipt.state)
             .await;
+        if receipt.state == TaskRuntimeState::JournalDamageRecorded {
+            return Ok(receipt);
+        }
         #[cfg(windows)]
         let detached = self.detached_runtime_enabled(&intent.attempt.route_binding.harness);
         #[cfg(target_os = "linux")]
@@ -1926,11 +1935,40 @@ impl PluginHost {
             return Ok(exit_code);
         };
         let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
-        let Some(journal) =
-            open_runtime_journal(&self.state.data_root, runtime.into(), false).await?
-        else {
-            *state = TaskRuntimeState::MissingJournalAfterExit;
-            return Err(missing_journal());
+        let journal = match open_runtime_journal(&self.state.data_root, runtime.into(), false).await
+        {
+            Ok(Some(journal)) => journal,
+            Ok(None) => {
+                *state = TaskRuntimeState::MissingJournalAfterExit;
+                return Err(missing_journal());
+            }
+            Err(error) => {
+                if error.failure_where.as_deref()
+                    == Some(eliot_plugin::peer::journal::DAMAGED_FRAME)
+                {
+                    let change = {
+                        let mut store = self.state.store.admission().await;
+                        store.ensure_task_control_durable()?;
+                        let start = store.task_runtime_intent(runtime)?.ok_or_else(|| {
+                            Error::new(ErrorCode::NotFound, "Task Runtime start disappeared")
+                        })?;
+                        store.settle_task_start_recovery(
+                            &start,
+                            eliot_store::TaskStartRecovery::DamagedJournal {
+                                identity: exited,
+                                exit_code,
+                                loss: &error.message,
+                            },
+                            &Ulid::generate().to_string(),
+                            now_ms(),
+                        )?
+                    };
+                    self.state.bus.publish(&change.events);
+                    self.retire_task_plugin(runtime, exited).await;
+                    *state = TaskRuntimeState::JournalDamageRecorded;
+                }
+                return Err(error);
+            }
         };
         // Family exit is already proven. A retained correction receipt can
         // settle the send and identify the exact turn for terminal proof.

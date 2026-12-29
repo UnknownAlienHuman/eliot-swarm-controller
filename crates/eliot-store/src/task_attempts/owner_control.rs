@@ -367,7 +367,7 @@ fn stop_tx(
         return outcome(state, &request.id, "task.pause_pending", true, Vec::new());
     }
 
-    let (prev_status, held_reason_before) = previous_hold(tx, task)?;
+    let (prev_status, held_reason_before) = retain_paused_stage_tx(tx, &state)?;
     let source_stop_id = if state.status == TaskStatus::Held {
         match &state.current_attempt {
             Some(attempt) => db!(tx.query_row(
@@ -399,18 +399,26 @@ fn stop_tx(
     if let Some(attempt) = &state.current_attempt {
         supersede_paused_task_commands_tx(tx, attempt, now)?;
     }
-    let prior_stage = if state.status == TaskStatus::Held {
-        prev_status
-    } else {
-        Some(state.status)
-    };
-    write_previous_hold_tx(tx, task, prior_stage, state.held_reason.as_deref())?;
     if state.status == TaskStatus::Checking {
         supersede_stale_task_checks_tx(tx, task, now)?;
     }
     let mut applied = outcome(transition.state, &request.id, "task.paused", false, events)?;
     applied.receipt = json!({"response":applied.response,"pause":evidence});
     Ok(applied)
+}
+
+pub(super) fn retain_paused_stage_tx(
+    tx: &Transaction<'_>,
+    state: &TaskExecutionState,
+) -> Result<(Option<TaskStatus>, Option<String>)> {
+    let previous = previous_hold(tx, &state.task_id)?;
+    let stage = if state.status == TaskStatus::Held {
+        previous.0
+    } else {
+        Some(state.status)
+    };
+    write_previous_hold_tx(tx, &state.task_id, stage, state.held_reason.as_deref())?;
+    Ok(previous)
 }
 
 fn resume_tx(

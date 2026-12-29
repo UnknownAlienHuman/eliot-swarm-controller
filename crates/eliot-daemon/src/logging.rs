@@ -97,6 +97,16 @@ pub(crate) fn init(data: &DataDir, lock: &DaemonLock) -> Result<DaemonLog> {
     *current = Some(LogFile::open(data, lock)?);
     eliot_store::observe_context_digest_warnings(record_context_digest_warning);
     eliot_store::observe_sqlite_errors(record_sqlite_error);
+    eliot_plugin::peer::journal::observe_incomplete_tail(|start, frame, bytes| {
+        write_record(
+            &SecretPolicy::default(),
+            "runtime.journal_tail_cut",
+            &[("operation_id", start)],
+            None,
+            Some(debug_detail(&[("frame", frame), ("bytes", bytes)])),
+            None,
+        );
+    });
     Ok(DaemonLog { _owner: () })
 }
 

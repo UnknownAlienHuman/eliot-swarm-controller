@@ -325,9 +325,8 @@ impl Store {
                     }
                     (stop.proof.clone(), stop.wip.clone())
                 }
-                TaskStartRecovery::HostRebooted { .. } => {
-                    // The platform proved this exact Start predates the boot.
-                    // A different Start may have reused the Attempt meanwhile.
+                TaskStartRecovery::HostRebooted { .. } | TaskStartRecovery::DamagedJournal { .. } => {
+                    // A different Start may have reused the Attempt since the exit observation.
                     let (latest, wip) = wip_start_on(tx, start)?;
                     if &intent != observed || latest != *start || intent.is_unbound_restored_adoption_start()
                         || !db!(tx.query_row(
@@ -342,17 +341,29 @@ impl Store {
                     }
                     NativeOperation::task(tx,start,TaskIntentKind::Start)?
                         .require(&[CommandState::Dispatched,CommandState::Unknown,CommandState::Applied])?;
+                    let mut exit_code = None;
+                    if let TaskStartRecovery::DamagedJournal { identity, exit_code: code, .. } = &evidence {
+                        if intent.process_identity.as_ref() != Some(*identity)
+                            || task_source_runtime_on(tx, start)?.as_ref() != Some(start) {
+                            return Err(Error::new(ErrorCode::ScopeMismatch, "Damaged journal does not match the exited Task Runtime"));
+                        }
+                        exit_code = *code;
+                    }
                     if let Some(id) = &intent.initial_turn_op_id {
                         NativeOperation::TaskInput(&intent,id).transition(tx, CommandState::Unknown, now)?;
                     }
                     let proof = match &intent.process_identity {
-                        Some(identity) => TaskStopProof::ProcessExited { identity: identity.clone(), exit_code: None, observed_at_ms: now },
+                        Some(identity) => TaskStopProof::ProcessExited { identity: identity.clone(), exit_code, observed_at_ms: now },
                         None => TaskStopProof::ConfirmedAbsent { observed_at_ms: now },
                     };
                     (proof, wip.as_ref().map(encode_runtime_json).transpose()?)
                 }
             };
-            let rebooted = matches!(evidence, TaskStartRecovery::HostRebooted { .. });
+            let loss = match &evidence {
+                TaskStartRecovery::HostRebooted { loss } => Some(("host_rebooted", loss)),
+                TaskStartRecovery::DamagedJournal { loss, .. } => Some(("journal_damaged", loss)),
+                _ => None,
+            };
             let state = load_task_execution_state_on(tx, &start.task)?;
             let (mut stopping, stop_scope, stop_reason, mut events) = if matches!(intent.attempt.status, AttemptStatus::Stopping | AttemptStatus::Lost) {
                 let (raw, reason): (String, Option<String>) = tx.query_row(
@@ -363,7 +374,7 @@ impl Store {
                 let scope = decode_runtime_json(&raw)?;
                 // Apply the committed report decision even when recovery proved exit.
                 let reason = TaskIntentReason::read(reason)?;
-                if rebooted && let Some(retained) = reason.recovery_exit {
+                if loss.is_some() && let Some(retained) = reason.recovery_exit {
                     if !matches!(&retained, TaskStopProof::ProcessExited { identity, .. } if Some(identity) == intent.process_identity.as_ref()) {
                         return Err(Error::new(ErrorCode::Conflict, "Retained exit belongs to another Task process"));
                     }
@@ -381,7 +392,7 @@ impl Store {
                 }
                 (state, scope, reason.reason, Vec::new())
             } else {
-                let event = if !rebooted && state.status == TaskStatus::Running && state.rev == start.rev
+                let event = if loss.is_none() && state.status == TaskStatus::Running && state.rev == start.rev
                     && intent.attempt.role == AttemptRole::Executor
                     && intent.attempt.status == AttemptStatus::Starting
                     && intent.attempt.native_work == NativeWorkEvidence::Observed
@@ -419,7 +430,8 @@ impl Store {
                 NativeWorkEvidence::Unknown
             };
             let trial_hold = provider_holds::task_probe_scope_on(tx, &start.op_id)?;
-            if let Some(hold) = trial_hold.as_deref() && stopping.status == TaskStatus::Running {
+            let damaged = matches!(evidence, TaskStartRecovery::DamagedJournal { .. });
+            if !damaged && let Some(hold) = trial_hold.as_deref() && stopping.status == TaskStatus::Running {
                 let held = reduce_task_execution(&stopping, &TaskExecutionEvent::ProviderHold {
                     scope: CommandScope { rev: stopping.rev, ..stop_scope.clone() },
                     stop_op_id: stop_scope.op_id.clone(),
@@ -459,8 +471,17 @@ impl Store {
                 native_work,
                 retry_start_op_id: resume.map(str::to_owned),
             })?;
-            if rebooted {
+            if loss.is_some() {
                 settled.state.hold_unresolved_executor()?;
+            }
+            // Do not let a stopped auxiliary Attempt trigger reassignment.
+            // Preserve a committed verdict, plan or Owner disposition instead.
+            if damaged && !matches!(stop_reason.as_deref(), Some("review_verdict" | "analysis_verdict" | "manager_plan"))
+                && matches!((settled.state.status, settled.state.held_reason.as_deref()),
+                    (TaskStatus::Review, _) | (TaskStatus::Held, Some("analysis" | "children" | "provider" | "infra")))
+            {
+                owner_control::retain_paused_stage_tx(tx, &settled.state)?;
+                settled.state.pause_for_owner()?;
             }
             if let Some(turn) = interrupted_turn {
                 let [TaskExecutionIntent::Start { scope }] = settled.intents.as_slice() else {
@@ -489,6 +510,17 @@ impl Store {
             }
             settle_task_stop_on(tx, &stop_scope, retained_wip, now)?;
             crate::tasks::sync_task_notice_tx(tx, &task_custody_wait_thread(start), None, now)?;
+            if let TaskStartRecovery::DamagedJournal { identity, loss, .. } = &evidence
+                && settled.state.status == TaskStatus::Held
+                && matches!(settled.state.held_reason.as_deref(), Some("blocked:input" | "blocked:owner_stop"))
+            {
+                crate::tasks::sync_task_notice_tx(tx, &format!("task:{}", start.task), Some(&core::api::OwnerWait {
+                    reason: "task_journal_damaged".into(),
+                    next_step: format!("{loss}. Runtime family exited (PID {}). Stored receipts stand; unread effects are unknown. The journal is retained.", identity.pid),
+                    next_at_ms: None,
+                    owner_action: Some("Check the Workspace and external effects, then resume or cancel the Task.".into()),
+                }), now)?;
+            }
             if intent.attempt.role == AttemptRole::Analyst && stop_reason.as_deref() == Some("analysis_verdict") {
                 events.extend(super::analysis::resolve_analysis_stop_tx(tx, &stop_scope, now)?);
             }
@@ -502,8 +534,8 @@ impl Store {
             // The replacement start carries and acknowledges the current card.
             intents::supersede_recovered_revisions_tx(tx, start, now)?;
             let mut result = json!({"start":start,"stop":stop_scope,"proof":proof});
-            if let TaskStartRecovery::HostRebooted { loss } = evidence {
-                result["evidence"] = json!("host_rebooted");
+            if let Some((cause, loss)) = loss {
+                result["evidence"] = json!(cause);
                 result["native_effect"] = json!("unknown");
                 result["detail"] = json!(loss);
             }

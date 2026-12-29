@@ -516,13 +516,22 @@ pub struct TaskExecutionState {
 }
 
 impl TaskExecutionState {
-    /// Losing the source after a reboot cannot authorize another prompt.
+    /// Proven exit without source drain cannot authorize another prompt.
     /// Preserve any disposition already committed by cancellation or a Gate.
     pub fn hold_unresolved_executor(&mut self) -> Result<()> {
         if matches!(self.status, TaskStatus::Claimed | TaskStatus::Running) {
             REBOOT_UNKNOWN.apply_task(self)?;
         }
         Ok(())
+    }
+
+    /// Pause the stage, independently of requesting Stop from a live writer.
+    pub fn pause_for_owner(&mut self) -> Result<()> {
+        if self.status == TaskStatus::Held {
+            OWNER_STOP_HELD.apply_task(self)
+        } else {
+            OWNER_STOP_ACTIVE.apply_task(self)
+        }
     }
 
     /// A replacement may release only the named lost or parked predecessor.
@@ -2230,12 +2239,7 @@ pub fn reduce_task_execution(
                 return Err(invalid_transition("Task revision changed before pause"));
             }
             if state.held_reason.as_deref() != Some("blocked:owner_stop") {
-                let rule = if state.status == TaskStatus::Held {
-                    OWNER_STOP_HELD
-                } else {
-                    OWNER_STOP_ACTIVE
-                };
-                rule.apply_task(&mut state)?;
+                state.pause_for_owner()?;
                 if let Some(attempt) = state.current_attempt.as_mut().filter(|attempt| {
                     matches!(
                         attempt.status,

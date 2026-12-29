@@ -577,6 +577,12 @@ impl Router {
                 {
                     Ok(receipt)
                         if receipt.scope == readback.scope
+                            && receipt.state == TaskRuntimeState::JournalDamageRecorded =>
+                    {
+                        return Ok(());
+                    }
+                    Ok(receipt)
+                        if receipt.scope == readback.scope
                             && receipt.state == TaskRuntimeState::Stopped =>
                     {
                         let identity = receipt.process.ok_or_else(|| {
@@ -979,6 +985,9 @@ impl Router {
                                 "Task stop failure did not match its scope",
                             ));
                         }
+                        if failure.receipt.state == TaskRuntimeState::JournalDamageRecorded {
+                            return Ok(());
+                        }
                         if matches!(
                             failure.receipt.state,
                             TaskRuntimeState::CustodyRetained
@@ -1212,6 +1221,9 @@ impl Router {
                 ErrorCode::SourceIntegrity,
                 "Task start receipt did not match its scope",
             )),
+            Err(failure) if failure.receipt.state == TaskRuntimeState::JournalDamageRecorded => {
+                Ok(())
+            }
             Err(failure) if failure.receipt.state == TaskRuntimeState::Refused => {
                 self.refuse_task_start(
                     &scope,
