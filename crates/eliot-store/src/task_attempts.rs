@@ -28,7 +28,6 @@ mod owner_control;
 mod projections;
 mod providers;
 mod recovery;
-mod remote;
 mod restart_cleanup;
 mod rework;
 pub(super) mod runtime;
@@ -76,16 +75,13 @@ pub use intents::{
     TaskStopProof, TaskWip,
 };
 use intents::{
-    TaskIntentReason, insert_task_intent_tx, retain_remote_control_intents_tx,
-    settle_remote_control_intents_tx, settle_remote_start_intent_tx, settle_task_stop_on,
+    TaskIntentReason, insert_task_intent_tx, settle_task_stop_on,
     supersede_cancelled_task_dispatches_tx, supersede_paused_task_commands_tx,
     task_intent_reason_on, write_task_intent_reason_tx,
 };
 pub(crate) use intents::{record_task_source_cursor_tx, write_runtime_receipt};
 pub(crate) use projections::{TaskOwnerWaitRow, owner_inbox_task_waits};
 pub(crate) use providers::task_account_blocker_on;
-pub(crate) use remote::load_remote_runtime_on;
-pub use remote::{RemoteProviderStateClass, TaskRemoteImportBinding, TaskRemoteRuntime};
 pub(crate) use restart_cleanup::{
     CUSTODY_BLOCKED_CLEANUP, RELEASED_TASK_WORKSPACE, TASK_WORKSPACE_CLEANUP_FOR_START,
     TASK_WORKSPACE_CLEANUPS, TaskRestartCleanReleaseAuthorization,
@@ -99,7 +95,6 @@ use runtime::{
     reconcile_edited_start_on, require_bound_executor_start_on, require_native_key,
     runtime_enum_text, scope_matches_attempt, task_start_route_current, validate_process_identity,
 };
-pub(crate) use scheduling::REMOTE_IMPORT_WORK;
 use scheduling::{
     TASK_MANAGER_AUTO_DUE, TASK_MANAGER_CLAIM_OWNER, TASK_MANAGER_CONTROLLER, TASK_MANAGER_ELIGIBLE,
 };
@@ -113,10 +108,7 @@ pub(crate) use source::{
     require_task_source_scope_on, task_source_runtime_on, task_terminal_readback_for_turn_on,
 };
 use stop::{begin_task_stop_on, close_pending_on};
-use transitions::{
-    authorize_edited_attempt_tx, retain_task_session, settle_noncurrent_remote_attempt_tx,
-    settle_task_detector_turn_tx,
-};
+use transitions::{authorize_edited_attempt_tx, retain_task_session, settle_task_detector_turn_tx};
 pub(crate) use transitions::{
     load_task_attempt_on, load_task_execution_state_on, persist_task_execution_transition_tx,
     persist_task_result_transition_tx, require_current_task_scope_on, task_check_continuation_on,

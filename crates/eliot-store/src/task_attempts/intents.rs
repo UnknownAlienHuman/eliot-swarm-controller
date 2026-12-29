@@ -49,7 +49,6 @@ pub enum TaskDispatchState {
 use TaskDispatchState::*;
 
 const IN_FLIGHT: &[TaskDispatchState] = &[Sending, Unknown];
-const OPEN: &[TaskDispatchState] = &[Planned, Sending, Unknown];
 const RECOVERABLE: &[TaskDispatchState] = &[Planned, Sending, Unknown, Applied];
 
 impl TaskDispatchState {
@@ -63,8 +62,8 @@ impl TaskDispatchState {
                 next,
                 Planned | Unknown | Applied | Refused | ConfirmedAbsent | Superseded
             ),
-            // Remote polling can revise a start receipt. Recovery can retire
-            // an acknowledged revision when its original runtime is replaced.
+            // Recovery can retire an acknowledged revision when its original
+            // runtime is replaced.
             Applied => matches!(next, Applied | Unknown | Refused | Superseded),
             Refused | ConfirmedAbsent | Superseded => false,
         }
@@ -282,61 +281,6 @@ fn cancelled_exit_wait_on(
         params![scope.task, scope.r#gen, scope.attempt_id, encode_runtime_json(process)?,scope.op_id,kind],
         |r| r.get(0)
     )))
-}
-pub(super) fn settle_remote_start_intent_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    state: &str,
-    reason: Option<&str>,
-    now: i64,
-) -> Result<()> {
-    advance(
-        tx,
-        &[Sending, Unknown, Applied],
-        read_runtime_enum(state)?,
-        "reason=COALESCE(?1,reason),updated_at=?2",
-        "op_id=?3 AND scope_json=?4 AND kind='start'",
-        params![reason, now, scope.op_id, encode_json(scope)?],
-    )?;
-    Ok(())
-}
-
-pub(super) fn retain_remote_control_intents_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    now: i64,
-) -> Result<()> {
-    advance(
-        tx,
-        OPEN,
-        Unknown,
-        "reason=COALESCE(reason,'remote_orphaned'),updated_at=?1",
-        "task_id=?2 AND gen=?3 AND attempt_id=?4 AND kind IN ('stop','revision_changed')",
-        params![now, scope.task, scope.r#gen, scope.attempt_id],
-    )?;
-    Ok(())
-}
-
-pub(super) fn settle_remote_control_intents_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    stop_proven: bool,
-    now: i64,
-) -> Result<()> {
-    for (kind, next) in [("revision_changed", Superseded), ("stop", ConfirmedAbsent)] {
-        if kind == "stop" && !stop_proven {
-            continue;
-        }
-        advance(
-            tx,
-            OPEN,
-            next,
-            "updated_at=?1",
-            "task_id=?2 AND gen=?3 AND attempt_id=?4 AND kind=?5",
-            params![now, scope.task, scope.r#gen, scope.attempt_id, kind],
-        )?;
-    }
-    Ok(())
 }
 
 // Cancellation revokes sends that have not started, including on replay of a

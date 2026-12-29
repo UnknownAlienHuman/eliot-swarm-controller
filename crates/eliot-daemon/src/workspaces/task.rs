@@ -156,141 +156,6 @@ impl WorkspaceManager {
         Ok(checkout)
     }
 
-    /// Read the dedicated cloud Task pin. The presence of the object alone is
-    /// not evidence that this generation pinned it.
-    pub(crate) async fn cloud_task_result_is_pinned(
-        &self,
-        scope: &CommandScope,
-        input: &WorkspacePreparationInput,
-        oid: &str,
-    ) -> Result<bool> {
-        if !eliot_core::api::is_git_oid(oid) {
-            return Err(problem(
-                ErrorCode::SourceIntegrity,
-                "Cloud result has an invalid pinned OID",
-            ));
-        }
-        scope.validate()?;
-        let reference = cloud_task_result_ref(scope);
-        let root = Path::new(&input.repo_path);
-        let git = GitProbe::new()?;
-        let existing = read_task_result_ref(&git, root, &reference).await?;
-        match existing {
-            None => Ok(false),
-            Some(existing) if existing == oid => Ok(true),
-            Some(_) => Err(problem(
-                ErrorCode::Conflict,
-                "Cloud result ref is already pinned to a different OID",
-            )),
-        }
-    }
-
-    /// Pin an authenticated cloud result into the registered Project's shared
-    /// object database without checking it out into an executor Workspace.
-    pub(crate) async fn pin_cloud_task_result(
-        &self,
-        scope: &CommandScope,
-        input: &WorkspacePreparationInput,
-        oid: &str,
-    ) -> Result<TaskWorkspaceResult> {
-        if !eliot_core::api::is_git_oid(oid) || input.base_oid.is_empty() {
-            return Err(problem(
-                ErrorCode::SourceIntegrity,
-                "Cloud result has an invalid pinned OID",
-            ));
-        }
-        scope.validate()?;
-        let reference = cloud_task_result_ref(scope);
-        let root = Path::new(&input.repo_path);
-        let git = GitProbe::new()?;
-        let deadline = Instant::now() + CLEANUP_TIME;
-        let resolved = git
-            .workspace_command(
-                root,
-                &["rev-parse", "--verify", &format!("{oid}^{{commit}}")],
-                deadline,
-            )
-            .await?;
-        if resolved.code != 0 || String::from_utf8_lossy(&resolved.stdout).trim() != oid {
-            return Err(problem(
-                ErrorCode::SourceIntegrity,
-                "Pinned cloud result commit is unavailable in the registered Project",
-            ));
-        }
-        let existing = read_task_result_ref(&git, root, &reference).await?;
-        if let Some(existing) = existing {
-            if existing != oid {
-                return Err(problem(
-                    ErrorCode::Conflict,
-                    "Cloud result ref is already pinned to a different OID",
-                ));
-            }
-        } else {
-            self.inner
-                .store
-                .reserve_cloud_pin(scope, input, &reference, oid)
-                .await?;
-            let created = git
-                .workspace_command(
-                    root,
-                    &["update-ref", "--no-deref", &reference, oid, ""],
-                    deadline,
-                )
-                .await;
-            let pinned = read_task_result_ref(&git, root, &reference).await?;
-            if pinned.as_deref() != Some(oid) {
-                created?;
-                return Err(problem(
-                    ErrorCode::Conflict,
-                    "Cloud result ref did not read back at the requested OID",
-                ));
-            }
-        }
-        self.inner.store.confirm_cloud_pin(scope, oid).await?;
-        let tree_ref = format!("{oid}^{{tree}}");
-        let tree_output = git
-            .workspace_command(root, &["rev-parse", "--verify", &tree_ref], deadline)
-            .await?;
-        let tree = String::from_utf8_lossy(&tree_output.stdout)
-            .trim()
-            .to_owned();
-        if tree_output.code != 0 || !eliot_core::api::is_git_oid(&tree) {
-            return Err(problem(
-                ErrorCode::SourceIntegrity,
-                "Cloud result tree could not be resolved",
-            ));
-        }
-        let ancestry = git
-            .workspace_command(
-                root,
-                &["merge-base", "--is-ancestor", &input.base_oid, oid],
-                deadline,
-            )
-            .await?;
-        let rework_complete = match ancestry.code {
-            0 => true,
-            1 => false,
-            _ => {
-                return Err(problem(
-                    ErrorCode::Unavailable,
-                    "Git could not verify the cloud result base",
-                ));
-            }
-        };
-        let paths = if rework_complete {
-            git.scope_committed(root, &input.base_oid, oid).await?
-        } else {
-            Vec::new()
-        };
-        Ok(TaskWorkspaceResult {
-            commit: oid.to_owned(),
-            tree,
-            paths,
-            tracked_dirty: false, // A pinned cloud OID has no Attempt worktree.
-            rework_complete,
-        })
-    }
-
     pub(crate) const MISSING_WIP_SOURCE: &str = "task.wip.frozen_source_absent";
 
     /// Marks a failed publication-base fetch. Both start paths defer the
@@ -513,8 +378,7 @@ impl WorkspaceManager {
 
     /// An ordinary Task result must not carry commits from main after its frozen base.
     /// Integration rework has a separate, explicitly recorded publication base.
-    /// Local submission inspects the executor worktree; cloud import inspects
-    /// the Project repository holding the pinned commit.
+    /// Local submission inspects the executor worktree holding the result commit.
     pub(crate) async fn task_result_newer_main_commits(
         &self,
         root: &Path,
@@ -1123,42 +987,6 @@ fn parse_checkpoint_ref(reference: &str, stdout: &[u8]) -> Result<Option<(String
         _ => Err(invalid()),
     }
 }
-
-fn cloud_task_result_ref(scope: &CommandScope) -> String {
-    format!("refs/swarm/cloud/{}-g{}", scope.task, scope.r#gen)
-}
-
-async fn read_task_result_ref(
-    git: &GitProbe,
-    root: &Path,
-    reference: &str,
-) -> Result<Option<String>> {
-    let pin = git
-        .workspace_command(
-            root,
-            &["rev-parse", "--verify", "--quiet", reference],
-            Instant::now() + CLEANUP_TIME,
-        )
-        .await?;
-    if pin.code == 1 {
-        return Ok(None);
-    }
-    if pin.code != 0 {
-        return Err(problem(
-            ErrorCode::Unavailable,
-            "Task result ref could not be read",
-        ));
-    }
-    let oid = String::from_utf8_lossy(&pin.stdout).trim().to_owned();
-    if !eliot_core::api::is_git_oid(&oid) {
-        return Err(problem(
-            ErrorCode::SourceIntegrity,
-            "Task result ref does not resolve to an object",
-        ));
-    }
-    Ok(Some(oid))
-}
-
 fn wip_identity_changed() -> Error {
     problem(
         ErrorCode::IdentityChanged,

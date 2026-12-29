@@ -956,54 +956,17 @@ pub(crate) fn reserve_task_ref_tx(
     oid: &str,
 ) -> Result<()> {
     let id = ref_id(op, reference);
-    let kind = if reference.starts_with("refs/swarm/cloud/") {
-        "cloud_ref"
-    } else {
-        "archive_ref"
-    };
     record_git_tx(
         tx,
         &id,
         &id,
-        json!({"kind":kind,"state":"planned","op_id":op,
+        json!({"kind":"archive_ref","state":"planned","op_id":op,
         "task":scope.task,"gen":scope.r#gen,"attempt":scope.attempt_id,
         "repo":input.repo_path,"common":input.repo_common_dir,"reference":reference,"oid":oid}),
     )
 }
 
 impl Store {
-    pub fn reserve_cloud_pin(
-        &mut self,
-        scope: &core::CommandScope,
-        input: &core::WorkspacePreparationInput,
-        reference: &str,
-        oid: &str,
-    ) -> Result<()> {
-        self.task_write(|tx| {
-            if !is_git_oid(oid) || reference != format!("refs/swarm/cloud/{}-g{}",scope.task,scope.r#gen)
-                || !db!(tx.query_row("SELECT EXISTS(SELECT 1 FROM task_attempts a JOIN tasks t ON t.id=a.task_id
-                   WHERE a.task_id=?1 AND a.gen=?2 AND a.attempt_id=?3 AND t.project_id=?4 AND t.gen=a.gen
-                     AND t.status NOT IN ('done','cancelled'))",
-                   params![scope.task,scope.r#gen,scope.attempt_id,input.project],|r| r.get::<_,bool>(0))) {
-                return Err(Error::new(ErrorCode::IdentityChanged,"Cloud pin authority changed"));
-            }
-            reserve_task_ref_tx(tx,&scope.op_id,scope,input,reference,oid)
-        })
-    }
-
-    pub fn confirm_cloud_pin(&mut self, scope: &core::CommandScope, oid: &str) -> Result<()> {
-        self.task_write(|tx| {
-            db!(tx.execute(
-                "UPDATE artifacts SET body=json_set(body,'$.state','live')
-                 WHERE agent IS NULL AND json_valid(body) AND json_extract(body,'$.kind')='cloud_ref'
-                   AND json_extract(body,'$.attempt')=?1 AND json_extract(body,'$.oid')=?2
-                   AND cleanup_state='planned'",
-                params![scope.attempt_id, oid]
-            ));
-            Ok(())
-        })
-    }
-
     pub fn reserve_branch_retirement(
         &mut self,
         op: &str,

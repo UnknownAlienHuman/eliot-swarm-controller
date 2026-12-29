@@ -16,8 +16,7 @@ use eliot_core::api::{
 };
 use eliot_store::{
     LocalSecretScanRetry, SecretScanOutcome, SecretScanWork, Store, TaskCheckOutcome,
-    TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission, TaskRemoteImportBinding,
-    TaskTurnAdmission,
+    TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission, TaskTurnAdmission,
 };
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
@@ -942,7 +941,7 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskTurnControlReceipt>> {
         let request = params.decode()?;
-        self.refuse_unsupported_remote_turn_control(principal, &request.scope())
+        self.require_local_manager_turn_control(principal, &request.scope())
             .await?;
         let action = TaskTurnAction::Steer {
             text: request.text.clone(),
@@ -957,7 +956,7 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskTurnControlReceipt>> {
         let request = params.decode()?;
-        self.refuse_unsupported_remote_turn_control(principal, &request.scope())
+        self.require_local_manager_turn_control(principal, &request.scope())
             .await?;
         self.submit_task_turn_control(
             principal,
@@ -967,20 +966,13 @@ impl Router {
         .await
     }
 
-    async fn refuse_unsupported_remote_turn_control(
+    async fn require_local_manager_turn_control(
         &self,
         principal: &Principal,
         scope: &eliot_core::CommandScope,
     ) -> Result<()> {
         let store = self.inner.store.readers().snapshot()?;
         require_local_manager_task_on(&store, principal, &scope.task)?;
-        let remote = store.task_remote_runtime(scope)?;
-        if remote.is_some_and(|runtime| runtime.vendor == "github-copilot-agent-tasks") {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "GitHub Copilot cloud tasks do not support steer or interrupt; use Task stop or cancel, which will report provider cancellation as unsupported if the provider refuses it.",
-            ));
-        }
         Ok(())
     }
 
@@ -1602,13 +1594,12 @@ impl Router {
         task_id: &str,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<bool> {
-        let (scan_writer, remote, superseded, submission, work, retry) = {
+        let (scan_writer, superseded, submission, work, retry) = {
             let mut store = self.inner.store.admission().await;
             store.ensure_task_control_durable()?;
             store.supersede_stale_task_checks(task_id, now_ms())?;
             (
                 store.retained_local_scan_writer(task_id)?,
-                store.pending_remote_task_import(task_id, now_ms())?,
                 store.superseded_check_writer(task_id)?,
                 store.next_task_done_submission(task_id, now_ms())?,
                 store.task_check_work(task_id)?,
@@ -1646,21 +1637,6 @@ impl Router {
                 .inner
                 .store
                 .settle_interrupted_local_scan(&writer)
-                .await?;
-            self.publish_locked(&events);
-        } else if let Some(binding) = remote {
-            let outcome = self.import_remote_task_result(&binding, shutdown).await;
-            let error = match outcome {
-                Ok(Some(SecretScanOutcome::Finding(..))) => None,
-                Ok(Some(SecretScanOutcome::Unavailable)) => Some(ErrorCode::Unavailable),
-                Err(error) => Some(error.code),
-                Ok(_) => return Ok(true),
-            };
-
-            let events = self
-                .inner
-                .store
-                .defer_remote_task_import(&binding, error)
                 .await?;
             self.publish_locked(&events);
         } else if let Some(run) = superseded {
@@ -1838,171 +1814,9 @@ impl Router {
         Ok(())
     }
 
-    async fn import_remote_task_result(
-        &self,
-        binding: &TaskRemoteImportBinding,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Option<SecretScanOutcome>> {
-        let runtime = &binding.runtime;
-        let scope = &runtime.scope;
-        let (intent, definition, input, registration, frozen_check_inputs) = {
-            let store = self.inner.store.readers().snapshot()?;
-            let intent = store.task_runtime_intent(scope)?.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ScopeMismatch,
-                    "Remote result Attempt intent is unavailable",
-                )
-            })?;
-            let (_, definition) = store.task_definition(&scope.task)?;
-            if definition.kind != TaskKind::Change {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Cloud Agent result requires a change Task",
-                ));
-            }
-            let (input, _) = store.task_submission_workspace(scope)?;
-            let frozen_check_inputs = store.task_launch_check_inputs(&scope.task)?;
-            let registration = store
-                .get_project_registration("owner", &intent.project_id)?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unavailable,
-                        "Cloud result Project registration is unavailable",
-                    )
-                })?;
-            (intent, definition, input, registration, frozen_check_inputs)
-        };
-        if intent.intent_kind != eliot_store::TaskIntentKind::Start
-            || input.project != registration.id
-            || eliot_core::workspace_path_key(&input.repo_path)
-                != eliot_core::workspace_path_key(&registration.checkout)
-            || eliot_core::workspace_path_key(&input.repo_common_dir)
-                != eliot_core::workspace_path_key(&registration.repo_common_dir)
-        {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Remote result no longer matches its registered Project",
-            ));
-        }
-        let cli = registration
-            .git
-            .as_ref()
-            .and_then(|git| git.publication.as_ref())
-            .and_then(|publication| publication.github_cli.as_ref())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "Cloud result requires an approved GitHub repository binding",
-                )
-            })?;
-        let repository_id = registration
-            .git
-            .as_ref()
-            .and_then(|git| git.publication.as_ref())
-            .and_then(|publication| publication.hardened.as_ref())
-            .map(|policy| policy.repository_id);
-        let expected_repository =
-            format!("{}/{}", runtime.repository_owner, runtime.repository_name);
-        if cli.repository != expected_repository || repository_id != Some(runtime.repository_id) {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Provider repository differs from the registered Project",
-            ));
-        }
-        crate::project_registration::verify_project_registration(
-            &self.inner.data_root,
-            &registration,
-        )
-        .await?;
-        if !self
-            .inner
-            .workspaces
-            .cloud_task_result_is_pinned(scope, &input, &binding.oid)
-            .await?
-        {
-            crate::git_actions::task_publication::fetch_cloud_result_branch(
-                &self.inner.data_root,
-                &registration,
-                &binding.branch,
-                &binding.oid,
-                shutdown.clone(),
-            )
-            .await?;
-        }
-        let pinned = self
-            .inner
-            .workspaces
-            .pin_cloud_task_result(scope, &input, &binding.oid)
-            .await?;
-        let mut verification_rejection = None;
-        if !pinned.rework_complete {
-            verification_rejection =
-                Some("Cloud result does not include the required publication base.".to_owned());
-        } else if pinned.paths.is_empty() {
-            verification_rejection = Some("Cloud result contains no committed changes.".to_owned());
-        }
-        let project = crate::config::load_project_registration_config(&self.inner.data_root)?
-            .into_iter()
-            .find(|project| project.id == registration.id)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "The Task project is no longer configured",
-                )
-            })?;
-        if verification_rejection.is_none() {
-            verification_rejection = self
-                .newer_main_result_rejection(
-                    std::path::Path::new(&input.repo_path),
-                    &input.base_oid,
-                    &pinned.commit,
-                )
-                .await?;
-        }
-        if verification_rejection.is_none() {
-            verification_rejection = super::task_scope::task_result_finding(
-                &pinned.paths,
-                &definition.scope,
-                project.policy.as_ref(),
-                frozen_check_inputs.as_deref(),
-            )
-            .map(|finding| self.secret_policy_snapshot().redact_text(&finding));
-        }
-        let scan_key = match self
-            .read_task_secret_scan(
-                scope,
-                &input,
-                &pinned.tree,
-                &pinned.commit,
-                shutdown.clone(),
-            )
-            .await?
-        {
-            Some(TaskSecretScan::Passed(key)) => key,
-            Some(TaskSecretScan::Refused(outcome, _)) => return Ok(Some(outcome)),
-            None => return Ok(None),
-        };
-        let change = self
-            .inner
-            .store
-            .record_remote_task_result(
-                binding,
-                &input.base_oid,
-                &pinned.tree,
-                &pinned.commit,
-                &crate::git_monitor::clean_task_turn_fingerprint(&pinned.tree),
-                verification_rejection.as_deref(),
-                &scan_key,
-            )
-            .await?;
-        self.publish_locked(&change.events);
-        Ok(None)
-    }
-
     /// Shared frozen-base admission rule for Task results: an ordinary result
     /// must not carry main commits newer than its frozen base. Local
-    /// submission inspects the executor worktree; cloud import inspects the
-    /// Project repository holding the pinned commit.
+    /// submission inspects the executor worktree holding the result commit.
     async fn newer_main_result_rejection(
         &self,
         root: &std::path::Path,

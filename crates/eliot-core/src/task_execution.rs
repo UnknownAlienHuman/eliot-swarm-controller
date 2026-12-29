@@ -11,8 +11,6 @@ use serde::{Deserialize, Serialize};
 mod result;
 pub use result::{TaskBlocker, TaskResultTransition};
 
-pub const TASK_REMOTE_INPUT_WAIT: &str = "blocked:owner";
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutionScope {
@@ -557,18 +555,6 @@ impl TaskExecutionState {
         )
     }
 
-    pub fn accepts_remote_result(&self) -> bool {
-        (self.status == TaskStatus::Running
-            || self.status == TaskStatus::Held
-                && self.held_reason.as_deref() == Some("infra:cloud_import"))
-            && !self.pending_cancel
-            && self.current_attempt.as_ref().is_some_and(|attempt| {
-                attempt.role == AttemptRole::Executor
-                    && attempt.status == AttemptStatus::Stopped
-                    && attempt.native_work == NativeWorkEvidence::Observed
-            })
-    }
-
     pub fn executor_blocked(&self) -> bool {
         self.status == TaskStatus::Held
             && self
@@ -662,29 +648,6 @@ pub enum TaskExecutionEvent {
         scope: CommandScope,
         result: TaskResultTransition,
         park_op_id: String,
-    },
-    RemoteInputWait {
-        scope: CommandScope,
-        waiting: bool,
-    },
-    /// A remote provider has reached a terminal state and its spent Attempt is closed.
-    RemoteTerminal {
-        scope: CommandScope,
-    },
-    RemoteTerminalFailure {
-        scope: CommandScope,
-    },
-    RemoteOrphaned {
-        scope: CommandScope,
-        native_work: NativeWorkEvidence,
-    },
-    /// Admit a pinned change from a settled remote executor without reopening its Attempt.
-    RemoteResultSubmitted {
-        scope: CommandScope,
-    },
-    RemoteResultUnavailable {
-        scope: CommandScope,
-        secret_found: bool,
     },
     ResultParked {
         scope: CommandScope,
@@ -1060,7 +1023,6 @@ lifecycle_rules! {
         EDIT_HELD_AGGREGATE: [Held] "edit" ["held_aggregate"] => None;
         EDIT_HELD_RESUME: [Held] "edit" ["held_resume"] => Some(TaskStatus::Running);
         EDIT_HELD_READY: [Held] "edit" ["held_ready"] => Some(TaskStatus::Ready);
-        EDIT_HELD_REMOTE_INPUT: [Held] "edit" ["replace_remote_input"] => Some(TaskStatus::Ready);
         EDIT_HELD_CLAIM_GATE: [Held] "edit" ["held_claim_gate"] => Some(TaskStatus::Ready);
         EDIT_HELD_GATE_RESUME: [Held] "edit" ["held_gate_resume"] => Some(TaskStatus::Running);
         EDIT_HELD_GATE_READY: [Held] "edit" ["held_gate_ready"] => Some(TaskStatus::Ready);
@@ -1087,12 +1049,6 @@ lifecycle_rules! {
         RESULT_BLOCKED: [Running] "blocked" ["executor_blocked"] => Some(TaskStatus::Held);
         RESULT_CANT_ANALYSIS: [Running] "blocked" ["repeated_cant"] => Some(TaskStatus::Held), "analysis";
         RESULT_CHANGE: [Running] "result_change" ["committed_diff"] => Some(TaskStatus::Checking);
-        REMOTE_INPUT_WAIT: [Running] "cloud_input" ["waiting_for_owner"] => Some(TaskStatus::Held), TASK_REMOTE_INPUT_WAIT;
-        REMOTE_INPUT_RELEASED: [Held] "cloud_input" ["exact_readback"] => Some(TaskStatus::Running);
-        REMOTE_RESULT_CHANGE: [Running, Held] "cloud_import" ["import_ready"] => Some(TaskStatus::Checking);
-        REMOTE_IMPORT_UNAVAILABLE: [Running, Held] "cloud_import" ["import_unavailable"] => Some(TaskStatus::Held), "infra:cloud_import";
-        REMOTE_IMPORT_SECRET_FOUND: [Running, Held] "cloud_import" ["import_secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
-        REMOTE_TERMINAL_FAILURE_ANALYSIS: [Running] "cloud_terminal_failed" ["terminal_fail_or_cancel_analysis"] => Some(TaskStatus::Held), "analysis";
         RESULT_MISSING: [Running] "result_report" ["missing_report"] => None;
         RESULT_MISSING_ANALYSIS: [Running] "result_report" ["repeated_missing_report"] => Some(TaskStatus::Held), "analysis";
         RESULT_REPORT_REVIEW: [Running] "result_report" ["review_required"] => Some(TaskStatus::Review);
@@ -1148,8 +1104,6 @@ lifecycle_rules! {
         ATTEMPT_RESUME_UNCERTAIN: [Starting] "resume_failed" ["native_work_not_proven_absent"] => Some(AttemptStatus::Stopping);
         ATTEMPT_STOP: [Starting,Running,Parked,Lost] "stop_requested" ["unconditional"] => Some(AttemptStatus::Stopping);
         ATTEMPT_EXIT: [Stopping] "stop_confirmed" ["no_retry"] => Some(AttemptStatus::Stopped);
-        ATTEMPT_REMOTE_TERMINAL: [Starting,Running,Stopping,Lost] "provider_terminal_result" ["provider_terminal"] => Some(AttemptStatus::Stopped);
-        ATTEMPT_REMOTE_ORPHAN: [Starting,Running,Stopping] "remote_orphaned" ["provider_custody_unknown"] => Some(AttemptStatus::Lost);
         ATTEMPT_RETRY: [Stopping,Lost] "stop_confirmed" ["same_attempt_retry"] => Some(AttemptStatus::Starting);
         ATTEMPT_PROVIDER_PARK: [Stopping,Lost] "park_confirmed" ["provider_and_spent"] => Some(AttemptStatus::Parked);
         ATTEMPT_OWNER_PARK: [Stopping,Lost] "park_confirmed" ["owner_pause_and_spent"] => Some(AttemptStatus::Parked);
@@ -1412,108 +1366,6 @@ pub fn reduce_task_execution(
         } => {
             intents.push(result.apply(&mut state, scope, park_op_id)?);
         }
-        TaskExecutionEvent::RemoteInputWait { scope, waiting } => {
-            let attempt = validate_current_attempt(&state, scope)?;
-            if scope.rev != state.rev
-                || state.pending_cancel
-                || attempt.role != AttemptRole::Executor
-                || attempt.status != AttemptStatus::Running
-                || attempt.native_work != NativeWorkEvidence::Observed
-            {
-                return Err(invalid_transition(
-                    "remote input requires the current live executor",
-                ));
-            }
-            if *waiting {
-                REMOTE_INPUT_WAIT.apply_task(&mut state)?;
-            } else if state.held_reason.as_deref() == Some(TASK_REMOTE_INPUT_WAIT) {
-                REMOTE_INPUT_RELEASED.apply_task(&mut state)?;
-                state.held_reason = None;
-            } else {
-                return Err(invalid_transition("Task has no remote input wait"));
-            }
-        }
-        TaskExecutionEvent::RemoteTerminal { scope } => {
-            let attempt = current_attempt_mut(&mut state, scope)?;
-            let releases_input = scope.rev == current.rev && hold == Some(TASK_REMOTE_INPUT_WAIT);
-            let already_stopped = releases_input
-                && attempt.status == AttemptStatus::Stopped
-                && attempt.native_work == NativeWorkEvidence::Observed;
-            if attempt.role != AttemptRole::Executor
-                || !already_stopped && !ATTEMPT_REMOTE_TERMINAL.applies(attempt.status)
-            {
-                return Err(invalid_transition(
-                    "remote terminal requires active executor custody",
-                ));
-            }
-            if !already_stopped {
-                attempt.native_work = NativeWorkEvidence::Observed;
-                ATTEMPT_REMOTE_TERMINAL.apply(&mut attempt.status)?;
-                facts.push(TaskExecutionFact::StopConfirmed {
-                    scope: scope.clone(),
-                });
-            }
-            if releases_input {
-                REMOTE_INPUT_RELEASED.apply_task(&mut state)?;
-                state.held_reason = None;
-            }
-        }
-        TaskExecutionEvent::RemoteOrphaned { scope, native_work } => {
-            let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.role != AttemptRole::Executor
-                || !ATTEMPT_REMOTE_ORPHAN.applies(attempt.status)
-                || !matches!(
-                    native_work,
-                    NativeWorkEvidence::Unknown | NativeWorkEvidence::Observed
-                )
-            {
-                return Err(invalid_transition(
-                    "remote orphan requires uncertain executor custody",
-                ));
-            }
-            attempt.native_work = *native_work;
-            ATTEMPT_REMOTE_ORPHAN.apply(&mut attempt.status)?;
-        }
-        TaskExecutionEvent::RemoteResultSubmitted { scope } => {
-            validate_current_attempt(&state, scope)?;
-            if !state.accepts_remote_result() {
-                return Err(invalid_transition(
-                    "remote result requires the current stopped executor Attempt",
-                ));
-            }
-            REMOTE_RESULT_CHANGE.apply_task(&mut state)?;
-            state.held_reason = None;
-        }
-        TaskExecutionEvent::RemoteResultUnavailable {
-            scope,
-            secret_found,
-        } => {
-            validate_current_attempt(&state, scope)?;
-            if !state.accepts_remote_result() {
-                return Err(invalid_transition(
-                    "remote import failure requires the current stopped executor Attempt",
-                ));
-            }
-            let rule = if *secret_found {
-                REMOTE_IMPORT_SECRET_FOUND
-            } else {
-                REMOTE_IMPORT_UNAVAILABLE
-            };
-            rule.apply_task(&mut state)?;
-        }
-        TaskExecutionEvent::RemoteTerminalFailure { scope } => {
-            let attempt = validate_current_attempt(&state, scope)?;
-            if state.status != TaskStatus::Running
-                || attempt.role != AttemptRole::Executor
-                || attempt.status != AttemptStatus::Stopped
-                || attempt.native_work != NativeWorkEvidence::Observed
-            {
-                return Err(invalid_transition(
-                    "remote terminal failure requires its stopped executor Attempt",
-                ));
-            }
-            REMOTE_TERMINAL_FAILURE_ANALYSIS.apply_task(&mut state)?;
-        }
         TaskExecutionEvent::ResultParked { scope } => {
             let attempt = current_attempt_mut(&mut state, scope)?;
             ATTEMPT_RESULT_PARK.apply(&mut attempt.status)?;
@@ -1760,7 +1612,6 @@ pub fn reduce_task_execution(
                                 EDIT_HELD_READY
                             }
                         }
-                        (false, Some(TASK_REMOTE_INPUT_WAIT), false) => EDIT_HELD_REMOTE_INPUT,
                         (false, Some("gate:claim"), _) => EDIT_HELD_CLAIM_GATE,
                         (false, _, true) if can_resume => EDIT_HELD_GATE_RESUME,
                         (false, _, false) if can_resume => EDIT_HELD_GATE_READY,

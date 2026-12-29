@@ -230,7 +230,7 @@ pub(crate) fn task_owner_wait_on(
     }
     if (matches!(
         reason,
-        "blocked:secret_scan" | "infra:secret_scan" | "infra:cloud_import" | "gate:merge"
+        "blocked:secret_scan" | "infra:secret_scan" | "gate:merge"
     ) || reason.starts_with("integration_"))
         && let Some(id) = unresolved_scanner_on(conn, task)?
     {
@@ -330,19 +330,7 @@ pub(crate) fn task_owner_wait_on(
         );
         return Ok(wait);
     }
-    if reason == "infra:cloud_import" {
-        wait.next_at_ms = db!(conn
-            .query_row(
-                "SELECT rr.next_poll_at_ms FROM tasks t JOIN task_remote_runtimes rr
-             ON rr.swarm_task_id=t.id AND rr.rev=t.rev AND rr.gen=t.gen
-             AND rr.attempt_id=t.current_attempt_id
-             WHERE t.id=?1 AND rr.state_class='terminal_ok' AND rr.terminal_id IS NOT NULL
-               AND rr.result_oid IS NOT NULL AND rr.orphan=0",
-                [task],
-                |row| row.get(0),
-            )
-            .optional());
-    } else if matches!(reason, "infra" | "children" | "analysis") {
+    if matches!(reason, "infra" | "children" | "analysis") {
         if reason == "infra" {
             let rev = db!(
                 conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row

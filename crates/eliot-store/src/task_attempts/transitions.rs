@@ -346,20 +346,6 @@ pub(crate) fn require_current_task_scope_on(conn: &Connection, scope: &CommandSc
     }
     Ok(())
 }
-pub(super) fn settle_noncurrent_remote_attempt_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    now: i64,
-) -> Result<Option<Event>> {
-    let before = capacity::attempt_account_tx(tx, &scope.attempt_id)?;
-    db!(tx.execute(
-        "UPDATE task_attempts SET status='stopped',native_work='observed',
-            budget_charge=CASE WHEN budget_charge='reserved' THEN 'spent' ELSE budget_charge END,updated_at=?4
-         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND status IN ('starting','running','stopping','lost')",
-        params![scope.task,scope.r#gen,scope.attempt_id,now],
-    ));
-    capacity::released_attempt_tx(tx, &scope.attempt_id, before, now)
-}
 
 pub(super) fn settle_task_detector_turn_tx(
     tx: &Transaction<'_>,

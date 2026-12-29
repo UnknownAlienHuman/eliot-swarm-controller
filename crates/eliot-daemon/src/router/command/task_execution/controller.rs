@@ -892,9 +892,7 @@ impl Router {
             Ok(None) => match result {
                 Ok(progress) => match dispatch {
                     TaskDispatch::Analysis(_) => wakes.check_intents.push(task),
-                    TaskDispatch::Runtime(..) | TaskDispatch::CloudPoll(..) => {
-                        wakes.check_results.push(task)
-                    }
+                    TaskDispatch::Runtime(..) => wakes.check_results.push(task),
                     TaskDispatch::InfraProbe(_) => {}
                     TaskDispatch::Cleanup(..) if !progress => {
                         queue.deferred.insert(task);
@@ -1129,9 +1127,6 @@ impl Router {
                 } else {
                     None
                 };
-                if wakes.rebuild {
-                    keys.extend(store.due_remote_task_keys(now)?);
-                }
                 if rebuild || wakes.disk_reclaimed {
                     keys.extend(store.task_replacement_disk_wait_keys()?);
                 }
@@ -1304,10 +1299,6 @@ impl Router {
         match work {
             TaskDispatch::Runtime(scope, ..) => self
                 .dispatch_task_intent(&scope, shutdown)
-                .await
-                .map(|_| true),
-            TaskDispatch::CloudPoll(scope, ..) => self
-                .poll_cloud_runtime(&scope, shutdown)
                 .await
                 .map(|_| true),
             TaskDispatch::Result(..) => self.drive_task_result(task, shutdown).await,

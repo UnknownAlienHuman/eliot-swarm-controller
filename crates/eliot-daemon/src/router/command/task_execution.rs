@@ -28,7 +28,6 @@ use std::sync::atomic::Ordering;
 use tokio::sync::{broadcast, watch};
 use ulid::Ulid;
 
-mod cloud;
 mod controller;
 
 const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in this workspace. Keep the task file outside your changes.";
@@ -58,7 +57,6 @@ type DispatchKey = (&'static str, String);
 #[derive(Clone, PartialEq, Eq)]
 enum TaskDispatch {
     Runtime(CommandScope, bool, TaskIntentKind, TaskDispatchState),
-    CloudPoll(CommandScope, eliot_store::RemoteProviderStateClass, i64),
     Result(String, String),
     Analysis(String),
     Cleanup(CommandScope, String, Option<String>),
@@ -68,10 +66,7 @@ enum TaskDispatch {
 
 impl TaskDispatch {
     fn control(&self) -> bool {
-        matches!(
-            self,
-            Self::Runtime(_, true, ..) | Self::CloudPoll(..) | Self::Steer(_)
-        )
+        matches!(self, Self::Runtime(_, true, ..) | Self::Steer(_))
     }
 
     fn owns_runtime(&self) -> bool {
@@ -82,7 +77,6 @@ impl TaskDispatch {
     fn key(&self) -> DispatchKey {
         let (kind, id) = match self {
             Self::Runtime(scope, ..) => ("runtime", &scope.op_id),
-            Self::CloudPoll(scope, ..) => ("cloud_poll", &scope.op_id),
             Self::Result(id, _) => ("result", id),
             Self::Analysis(id) => ("analysis", id),
             Self::Cleanup(_, id, _) => ("cleanup", id),
@@ -116,16 +110,6 @@ impl TaskDispatch {
             if intent.as_ref().is_some_and(Self::control) {
                 return Ok(intent);
             }
-        }
-        if wants("cloud_poll")
-            && let Some(runtime) =
-                store.next_remote_task_runtime(task, now, |id| accept("cloud_poll", id))?
-        {
-            return Ok(Some(Self::CloudPoll(
-                runtime.scope,
-                runtime.state_class,
-                runtime.poll_cursor,
-            )));
         }
         if admit {
             if wants("cleanup")
@@ -515,9 +499,6 @@ impl Router {
     }
 
     async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent, adopt: bool) -> Result<()> {
-        if intent.attempt.route_binding.harness == cloud::HARNESS {
-            return Ok(());
-        }
         if intent.is_unbound_restored_adoption_start() {
             if crate::update_backup::task_start_has_journal(&self.inner.data_root, &intent.scope)? {
                 return Err(Error::new(
@@ -770,7 +751,6 @@ impl Router {
                 intent.dispatch_state,
                 TaskDispatchState::Applied | TaskDispatchState::Unknown
             )
-            || intent.attempt.route_binding.harness == cloud::HARNESS
             || intent.adopted_attempt
             || intent.external_adoption.is_some()
             || intent.custody_namespace.trim().is_empty()
@@ -885,15 +865,6 @@ impl Router {
                 Err(error) => return Err(error),
             }
         };
-        if intent.attempt.route_binding.harness == cloud::HARNESS {
-            return match intent.intent_kind {
-                TaskIntentKind::Start => self.dispatch_cloud_start(intent, shutdown).await,
-                TaskIntentKind::Stop | TaskIntentKind::RevisionChanged => {
-                    self.stop_cloud_runtime(&intent, shutdown).await
-                }
-                TaskIntentKind::Readback => self.recover_task_start(scope, true, None).await,
-            };
-        }
         if intent.intent_kind == TaskIntentKind::Stop
             && let Some(proof) = &intent.recovery_exit
         {
@@ -2548,21 +2519,6 @@ impl Router {
         route: &RouteDefinition,
         previous: Option<&str>,
     ) -> Result<(String, Option<Value>)> {
-        if route.harness == cloud::HARNESS {
-            if route.model != "copilot-default" {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    "Copilot Task routes require the copilot-default model selector",
-                ));
-            }
-            let revision = eliot_core::api::profile_metadata_digest(&json!([
-                "github-copilot-agent-tasks",
-                "2026-03-10",
-                route.model,
-                route.account,
-            ]))?;
-            return Ok((revision, None));
-        }
         let snapshot = self.route_profile_snapshot(&route.harness, route.process_profile_id())?;
         if snapshot["harness"].as_str() != Some(route.harness.as_str()) {
             return Err(Error::new(

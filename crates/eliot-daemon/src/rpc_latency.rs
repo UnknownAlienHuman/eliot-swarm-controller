@@ -183,15 +183,6 @@ mod writer {
             }
         }
 
-        pub(crate) struct CloudStop(pub PreparedTaskStop);
-
-        impl Write for CloudStop {
-            type Output = Change<bool>;
-            fn commit(self, store: &mut Store, now: i64) -> Result<Self::Output> {
-                store.settle_unstarted_cloud_stop(self.0, now)
-            }
-        }
-
         impl Write for (PreparedTaskSourceBatch<'_>, Option<TaskTurnCapture>) {
             type Output = Change<BatchAck>;
             fn commit(self, store: &mut Store, now: i64) -> Result<Self::Output> {
@@ -312,8 +303,8 @@ mod writer {
         }
     }
     pub(crate) use prepared::{
-        CloudStop, CreatedArtifact, PlanScratch, ProbeWrite, RemovedInstance, RetentionWait,
-        StallSubject, StallWrite,
+        CreatedArtifact, PlanScratch, ProbeWrite, RemovedInstance, RetentionWait, StallSubject,
+        StallWrite,
     };
 
     // A declaration exposes exactly one Store operation. Callers supply only
@@ -488,7 +479,6 @@ mod writer {
             owned_exit_proof(agent: &str, generation: i64) -> Result<OwnedExitProof>;
             owner_task_action_receipt(id: &str, action: &OwnerAction) -> Result<Option<Value>>;
             owns_native_session(artifact: &ArtifactView) -> Result<bool>;
-            pending_remote_task_import(task: &str, now: i64) -> Result<Option<TaskRemoteImportBinding>>;
             pending_task_control(id: Option<&str>) -> Result<Option<i64>>;
             pending_var_write_tail(through: Option<i64>) -> Result<Option<i64>>;
             preflight_workspace_launch_resolution(principal: &str, request: &CommandResolveRequest, preparation: &WorkspacePreparation, now: i64) -> Result<Option<CommandResolveResponse>>;
@@ -528,7 +518,6 @@ mod writer {
             task_request_history(task: &str, rev: i64) -> Result<Option<eliot_store::TaskRequestHistory>>;
             task_execution_projection(task_id: &str) -> Result<(Option<TaskAttempt>, Option<ClaimBlocker>)>;
             task_input_uses_current_source(scope: &CommandScope) -> Result<bool>;
-            task_remote_runtime(scope: &CommandScope) -> Result<Option<TaskRemoteRuntime>>;
             task_runtime_intent(scope: &CommandScope) -> Result<Option<TaskRuntimeIntent>>;
             task_source_runtime(scope: &CommandScope) -> Result<Option<CommandScope>>;
             task_launch_binding(task: &str) -> Result<Option<TaskLaunchBinding>>;
@@ -865,7 +854,6 @@ mod writer {
             reconcile_cleanup_receipt(principal: &str, request: &CleanupApplyRequest) -> Result<Option<(CleanupPlan, CleanupApplyResponse)>>;
             begin_integration_check(id: &str, run: &TaskCheckRun, environment_digest: &str, diagnostic_digest: &str, receipt: &mut TaskCheckReceipt, now: i64) -> Result<Option<String>>;
             begin_integration_push(id: &str, qualified: TaskPushTarget<'_>, scan: &SecretScanKey, sender_boot: &str, ci_observed_at: Option<i64>, now: i64) -> Result<TaskPushAdmission>;
-            begin_remote_task_start(scope: &CommandScope, vendor: &str, repository_owner: &str, repository_name: &str, repository_id: u64, forge_binding: &str, launch_marker: &str, now: i64) -> Result<bool>;
             #[cfg(any(windows, target_os = "linux"))]
             arm_detached_task_check(run: &TaskCheckRun, process: &ProcessIdentity) -> Result<()>;
             arm_local_secret_scan(launch: &ScanLaunch, key: &SecretScanKey, publication: Option<&TaskCheckReceipt>) -> Result<()>;
@@ -920,7 +908,6 @@ mod writer {
             maintain_task_provider_holds(now: i64, after: Option<String>) -> Result<Change<Option<String>>>;
             mark_lost_with_exit(agent: &str, generation: i64, now: i64, reason: &str, evidence: &AgentLossEvidence) -> Result<Vec<Event>>;
             mark_native_children_unavailable(producer: &str, producer_generation: i64, reason: &str, reader_closed: bool, now: i64) -> Result<Vec<Event>>;
-            mark_remote_task_orphan(scope: &CommandScope, detail: &str, next_poll_at_ms: i64, now: i64) -> Result<Change<()>>;
             mark_task_custody_unknown(scope: &CommandScope, kind: TaskIntentKind, now: i64) -> Result<Vec<Event>>;
             mark_task_infra_fixed(principal: &str, request: &TaskInfraFixedRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             mark_task_start_unknown(scope: &CommandScope, native_work: NativeWorkEvidence, now: i64) -> Result<Change<bool>>;
@@ -953,7 +940,6 @@ mod writer {
             queue_fact_note(event: &Event, kind: &str, text: &str, id: Option<&str>, now: i64) -> Result<Change<Option<String>>>;
             recognize_registered_cargo_target(existing: &ArtifactView, discovered: &ArtifactView) -> Result<()>;
             reconcile_cleanup_artifact(observed: &ArtifactView, request: &ArtifactReconcileRequest, absent: bool, now: i64) -> Result<ArtifactView>;
-            reconcile_remote_input_terminal(scope: &CommandScope, now: i64) -> Result<Change<bool>>;
             reconcile_command_evidence(ids: &[String], now: i64) -> Result<Vec<Event>>;
             reconcile_task_replacement(input: &TaskClaimInput, now: i64) -> Result<Vec<Event>>;
             record_automatic_cleanup(data: Value, now: i64) -> Result<Event>;
@@ -975,7 +961,6 @@ mod writer {
             record_owner_submission(method: &str, mutation_id: Option<&str>, process: &OwnerProcess, now: i64) -> Result<Event>;
             record_owner_submission_group(submissions: &[(String, Option<String>, OwnerProcess)], now: i64) -> Vec<Result<Event>>;
             record_rejected_batch_gap(gap: SourceGap, producer: (&str, i64), now: i64) -> Result<Change<SourceGapAck>>;
-            record_remote_task_observation(scope: &CommandScope, task_id: Option<&str>, session_id: Option<&str>, poll_cursor: i64, last_observation: Option<&str>, provider_state: Option<&str>, state_class: RemoteProviderStateClass, next_poll_at_ms: i64, now: i64) -> Result<Change<bool>>;
             record_restart_and_seal(id: &str, principal: &str, semantic_payload: &Value, result: &Value, now: i64, sources: RestartSources<'_>) -> Result<(WriteAdmission, Vec<Event>)>;
             record_restart_capacity_retained(agent: &str, generation: i64, missing: &str, now: i64) -> Result<Vec<Event>>;
             record_source_gap(gap: SourceGap, now: i64) -> Result<Change<SourceGapAck>>;
@@ -989,7 +974,6 @@ mod writer {
             recover_harness_logins(now: i64, gone: &[AuthConsoleIdentity]) -> Result<Vec<Event>>;
             record_daemon_restart_failure(incident: ulid::Ulid, wait: &OwnerWait, occurred_at: i64) -> Result<()>;
             recover_writer(now: i64) -> Result<bool>;
-            refuse_remote_task_start(scope: &CommandScope, reason: &str, now: i64) -> Result<Change<()>>;
             register_artifact(principal: &str, request: &ArtifactRegisterRequest, path: &str, identity: &str, now: i64) -> Result<ArtifactView>;
             register_native_child(producer: &str, producer_generation: i64, request: ChildRegistration, now: i64) -> Result<Change<ChildRegistrationAck>>;
             reject_workspace_resume(command_id: &str, error_outcome: &Value, now: i64) -> Result<Change<Command>>;
@@ -1026,7 +1010,6 @@ mod writer {
             settle_missing_generation_directory(observed: &ArtifactView, now: i64) -> Result<ArtifactView>;
             settle_observe_detach(command_id: &str, result: Value, now: i64) -> Result<Change<Command>>;
             settle_recovered_turn(captured: &Agent, binding: &ActiveTurnRecovery, outcome: RecoveredTurn, now: i64) -> Result<Vec<Event>>;
-            settle_remote_task_terminal(scope: &CommandScope, task_id: &str, session_id: &str, terminal_id: &str, state_class: RemoteProviderStateClass, branch: Option<&str>, oid: Option<&str>, now: i64) -> Result<Change<()>>;
             settle_secret_scan(scope: &CommandScope, key: &SecretScanKey, id: &str, outcome: SecretScanOutcome, now: i64) -> Result<(bool, Vec<Event>)>;
             settle_stop_after_proven_exit(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
             settle_stopped(request: &SettleStoppedRequest, now: i64) -> Result<Change<SettleStoppedResponse>>;
@@ -1188,14 +1171,12 @@ mod writer {
             confirm_revoked_task_workspace(stop: &CommandScope, workspace_process: Option<&ProcessIdentity>, present: bool;) -> ();
             confirm_task_workspace(scope: &CommandScope, worktree_identity: Option<&str>;) -> ();
             confirm_branch_retirement(row: &GitResource, artifact: &ArtifactView) -> ();
-            confirm_cloud_pin(scope: &CommandScope, oid: &str) -> ();
             continue_task_retained_route(refused: &CommandScope;) -> Vec<Event>;
             decide_task_stop_callback(callback: &TaskStopCallback, live_until: Instant, capture: Option<&TaskTurnCapture>) -> Change<TaskStopDecision>;
             decide_task_stop_without_capture(callback: &TaskStopCallback, live_until: Instant) -> Option<Change<TaskStopDecision>>;
             defer_git_resource(id: &str, wait: &OwnerWait;) -> ();
             defer_harness_check_profile(harness: &str, reason: &str, now: i64) -> ();
             defer_provider_probe(expected: &ProviderHold; reason: &str) -> Vec<eliot_core::Event>;
-            defer_remote_task_import(binding: &TaskRemoteImportBinding, error: Option<ErrorCode>;) -> Vec<Event>;
             defer_task_cleanup(id: &str, reason: &str;) -> Vec<Event>;
             defer_task_done(task: &str, seq: i64, detail: &str;) -> ();
             defer_task_runtime_intent(scope: &CommandScope, work: TaskIntentWork, detail: &str;) -> Vec<Event>;
@@ -1240,7 +1221,6 @@ mod writer {
             queue_worktree_edit_note(event: &Event, paths: &[ContextEditPath];) -> Change<Option<String>>;
             rearm_task_planned_claims_on_boot(;) -> usize;
             reconcile_no_write_removal(workspace: &WorkspacePreparation, id: &str, proof: RemovalEvidence;) -> Change<bool>;
-            reconcile_remote_terminal_controls(scope: &CommandScope;) -> ();
             reconcile_switch_checkout_fences(;) -> Vec<Event>;
             #[cfg(windows)]
             record_automatic_cache_cleanup(items: &[CleanupWorktreeCache];) -> Event;
@@ -1253,8 +1233,6 @@ mod writer {
             #[allow(clippy::too_many_arguments, reason = "Stall evidence is a flat Owner-visible fact row.")]
             record_task_check_stall(id: &str, check_id: &str, quiet_ms: u64, cpu_time_ns: u64, read_bytes: u64, written_bytes: u64, output_bytes: u64;) -> ();
             record_publication_failure(id: &str, reason: Option<&str>, error: &Error;) -> Vec<Event>;
-            #[expect(clippy::too_many_arguments, reason = "One SQL operation binds all seven frozen remote result inputs")]
-            record_remote_task_result(binding: &TaskRemoteImportBinding, base: &str, tree: &str, commit: &str, detector_fingerprint: &str, verification_rejection: Option<&str>, scan_key: &SecretScanKey;) -> Change<bool>;
             record_retired_native_store(artifact: ArtifactView, expected: &Agent) -> ();
             record_retirement_refs(workspace: &WorkspacePreparation, op: &str, refs: Vec<(String, String)>) -> ();
             record_startup_native_session(command_id: &str, artifact: ArtifactView) -> ();
@@ -1289,7 +1267,6 @@ mod writer {
             bind_scratch(row: &ScratchArtifact, identity: &str) -> ScratchArtifact;
             settle_scratch(row: &ScratchArtifact, outcome: ScratchOutcome<'_>;) -> ();
             reserve_branch_retirement(op: &str, artifact: &ArtifactView, creating: bool, remote: Option<(&str, &str)>;) -> ();
-            reserve_cloud_pin(scope: &CommandScope, input: &WorkspacePreparationInput, reference: &str, oid: &str) -> ();
             retain_cleanup_plan(principal: &str, plan: &CleanupPlan) -> ();
             retain_cleanup_plan_page(principal: &str, plan: &CleanupPlan, listing: Option<&str>) -> ();
             retain_launch_source_snapshot(id: &str, candidate: &serde_json::Value) -> serde_json::Value;
@@ -1888,9 +1865,9 @@ mod writer {
     }
 }
 pub(crate) use writer::{
-    AdmissionCaller, CloudStop, CreatedArtifact, ManagerStart, PlanScratch, PreparedInput,
-    ProbeWrite, RemovedInstance, RetentionWait, StallSubject, StallWrite, StoreAdmission,
-    StoreChecks, StoreLock,
+    AdmissionCaller, CreatedArtifact, ManagerStart, PlanScratch, PreparedInput, ProbeWrite,
+    RemovedInstance, RetentionWait, StallSubject, StallWrite, StoreAdmission, StoreChecks,
+    StoreLock,
 };
 pub(crate) mod command_submissions;
 

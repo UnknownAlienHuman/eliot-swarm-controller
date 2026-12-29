@@ -88,9 +88,7 @@ impl Store {
                 handoff.tip,
                 handoff.comparison_base,
             ));
-            if intent.attempt.route_binding.harness != "copilot" {
-                text.push_str(" Inspect the retained Workspace and continue the remaining work using the current task card.");
-            }
+            text.push_str(" Inspect the retained Workspace and continue the remaining work using the current task card.");
         }
         if let Some(work) = rework_instructions_on(conn, scope)? {
             text.push_str("\n\n");

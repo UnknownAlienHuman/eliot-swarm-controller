@@ -2100,10 +2100,9 @@ Preparing a new Task workspace calls `fetch_task_base` when there is no
 handoff/rework seed or explicit base. It uses the accepted Project publication
 endpoint named `origin`; with that endpoint, the fetch also applies to report
 Tasks. In the local Task dispatcher, an unavailable origin defers preparation
-after the Attempt and capacity are reserved. The Copilot cloud dispatcher
-records a start refusal for workspace errors other than transient admission
-changes. Without the accepted origin endpoint, this path refuses change Tasks
-and uses the local base for other Task kinds.
+after the Attempt and capacity are reserved. Without the accepted origin
+endpoint, this path refuses change Tasks and uses the local base for other
+Task kinds.
 This is a current dependency to remove under the remote-failure boundary in
 [the target architecture](../swarm/ARCHITECTURE.md), not an offline-start guarantee.
 Source: `workspaces/task.rs::prepare_task_workspace` and `fetch_task_base` on

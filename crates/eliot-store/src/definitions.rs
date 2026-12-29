@@ -543,6 +543,18 @@ fn parse_definition<T: DeserializeOwned>(encoded: &str) -> Result<T> {
 
 pub(super) fn routes(conn: &Connection) -> Result<RoutesGetResponse> {
     let (routes_rev, definition) = head(conn, ROUTES)?;
+    let mut definition: Option<RoutesDefinition> = definition;
+    if let Some(routes) = definition.as_mut() {
+        // Routes of a removed harness are not read, and their ids disappear
+        // from kept fallbacks so the head still validates.
+        routes
+            .route
+            .retain(|route| core::api::is_supported_harness(&route.harness));
+        let kept: Vec<String> = routes.route.iter().map(|route| route.id.clone()).collect();
+        for route in &mut routes.route {
+            route.fallback.retain(|id| kept.contains(id));
+        }
+    }
     Ok(RoutesGetResponse {
         routes_rev,
         definition,

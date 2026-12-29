@@ -113,7 +113,6 @@ fn write_task_wait_tx(
     let path = match kind {
         "task" => "$.wait".to_owned(),
         "task-manager" => "$.manager_wait".to_owned(),
-        "task-cloud" => "$.cloud_wait".to_owned(),
         _ => format!("$.waits.\"{thread}\""),
     };
     let mut wait = wait.cloned();
@@ -169,9 +168,8 @@ pub(crate) fn migrate_task_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()
                 continue;
             }
             Some(
-                "task" | "task-cleanup" | "task-manager" | "task-claim" | "task-cloud"
-                | "task-dependency" | "task-dispatch" | "task-custody" | "task-check"
-                | "task-steer",
+                "task" | "task-cleanup" | "task-manager" | "task-claim" | "task-dependency"
+                | "task-dispatch" | "task-custody" | "task-check" | "task-steer",
             ) => {}
             _ => continue,
         }

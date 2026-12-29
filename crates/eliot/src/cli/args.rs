@@ -2414,9 +2414,6 @@ pub(crate) enum PluginCommand {
     /// Internal Antigravity plugin entry point (hidden).
     #[command(hide = true)]
     Antigravity,
-    /// Internal GitHub Copilot qualification plugin entry point (hidden).
-    #[command(hide = true)]
-    Copilot,
     /// Internal Qwen Code plugin entry point (hidden).
     #[command(name = "qwen-code", hide = true)]
     QwenCode,

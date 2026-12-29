@@ -2,14 +2,14 @@
 
 use super::definitions::workflow_at_revision;
 use super::task_attempts::{
-    REMOTE_IMPORT_WORK, TaskIntegrationRework, TaskRemoteImportBinding, enter_task_analysis_tx,
-    load_remote_runtime_on, load_task_execution_state_on, persist_task_execution_transition_tx,
-    persist_task_result_transition_tx, task_check_continuation_on, task_integration_rework_on,
+    TaskIntegrationRework, enter_task_analysis_tx, load_task_execution_state_on,
+    persist_task_execution_transition_tx, persist_task_result_transition_tx,
+    task_check_continuation_on, task_integration_rework_on,
 };
 use super::tasks::{
     PENDING_TASK_DONE, SUPERSEDED_CHECK_WRITER, TASK_DONE_DISPATCHABLE, TASK_DONE_DUE,
     bind_task_secret_scan_tx, record_report_gate_tx, record_task_queue_ticket_tx,
-    replace_task_check_result_tx, settle_task_submission_tx, task_summary,
+    settle_task_submission_tx, task_summary,
 };
 use super::*;
 use eliot_core::api::{
@@ -283,153 +283,6 @@ impl super::tasks::TaskControlReader<'_> {
 }
 
 impl Store {
-    /// Admit a verified provider commit as the current Attempt's Candidate.
-    /// The provider terminal receipt and the already-passed scan are both
-    /// rechecked before the result and required checks enter the ordinary lane.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Candidate admission verifies the observed base, tree and commit against the scan receipt."
-    )]
-    pub fn record_remote_task_result(
-        &mut self,
-        binding: &TaskRemoteImportBinding,
-        base: &str,
-        tree: &str,
-        commit: &str,
-        detector_fingerprint: &str,
-        verification_rejection: Option<&str>,
-        scan_key: &SecretScanKey,
-        now: i64,
-    ) -> Result<Change<bool>> {
-        let scope = &binding.runtime.scope;
-        let runtime = &binding.runtime;
-        let (Some(task_id), Some(session_id), Some(terminal_id)) = (
-            runtime.task_id.as_deref(),
-            runtime.session_id.as_deref(),
-            runtime.terminal_id.as_deref(),
-        ) else {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Cloud Candidate provider receipt is incomplete",
-            ));
-        };
-        let vendor = runtime.vendor.as_str();
-        let repository_id = runtime.repository_id;
-        let branch = binding.branch.as_str();
-        let oid = binding.oid.as_str();
-        scope.validate()?;
-        if !core::api::is_git_oid(oid)
-            || oid != commit
-            || !core::api::is_git_oid(base)
-            || !core::api::is_git_oid(tree)
-            || scan_key.base != base
-            || scan_key.tree != tree
-            || scan_key.tip != commit
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Cloud Candidate is not bound to its pinned commit and scan",
-            ));
-        }
-        self.ensure_task_control_durable()?;
-        self.task_write(|tx| {
-            let Some(provider_binding) = load_remote_runtime_on(tx, scope)? else {
-                return Ok(Change { value: false, events: Vec::new() });
-            };
-            if provider_binding.vendor != vendor
-                || provider_binding.repository_id != repository_id
-                || provider_binding.task_id.as_deref() != Some(task_id)
-                || provider_binding.session_id.as_deref() != Some(session_id)
-                || provider_binding.terminal_id.as_deref() != Some(terminal_id)
-                || provider_binding.result_branch.as_deref() != Some(branch)
-                || provider_binding.result_oid.as_deref() != Some(oid)
-                || provider_binding.state_class != crate::RemoteProviderStateClass::TerminalOk
-                || provider_binding.orphan
-            {
-                return Ok(Change { value: false, events: Vec::new() });
-            }
-            let state = load_task_execution_state_on(tx, &scope.task)?;
-            if !scope_is_current(&state, scope) || !state.accepts_remote_result() {
-                return Ok(Change { value: false, events: Vec::new() });
-            }
-            let receipt = clean_secret_scan_receipt_on(tx, scan_key)?;
-            if receipt.is_none() {
-                return Err(Error::new(ErrorCode::NotAllowed, "Cloud Candidate requires a passed secret scan receipt"));
-            }
-            let task = task_summary(tx, &scope.task)?;
-            if task.kind != TaskKind::Change {
-                return Err(Error::new(ErrorCode::SourceIntegrity, "Cloud result is not a change Task"));
-            }
-            let verification_rejection = if let Some(rework) = task_integration_rework_on(tx, scope)?
-                && (base != rework.required_base || commit == rework.rejected_commit)
-            {
-                Some("Cloud Candidate does not satisfy the rejected integration base")
-            } else {
-                verification_rejection
-            };
-            let workflow_rev = db!(tx.query_row(
-                "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1",
-                [&scope.task], |row| row.get::<_, i64>(0),
-            ));
-            let subject = json!({
-                "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
-                "kind":"change","base":base,"tree":tree,"commit":commit,
-                "workflow_rev":workflow_rev,
-            });
-            let required = if let Some(finding) = verification_rejection {
-                Err(Error::new(ErrorCode::SourceIntegrity, finding))
-            } else {
-                initial_checks(tx, &scope.task, workflow_rev, task.review, None)
-            };
-            let checks = match required {
-                Ok(checks) => checks,
-                Err(error) if matches!(error.code, ErrorCode::Unsupported | ErrorCode::SourceIntegrity) => {
-                    let result_transition = reduce_task_execution(&state, &TaskExecutionEvent::RemoteResultSubmitted { scope: scope.clone() })?;
-                    let repeated = repeated_result_issue(tx, scope, "task.remote_result_rejected", &error.message)?;
-                    let outcome = if repeated { TaskCheckTransition::RepeatedRed } else { TaskCheckTransition::Red };
-                    let check_transition = reduce_task_execution(&result_transition.state, &TaskExecutionEvent::ChecksSettled {
-                        scope: scope.clone(), outcome, continuation: None,
-                    })?;
-                    let mut events = persist_task_result_transition_tx(tx, &result_transition, now)?;
-                    let event = insert_task_event(tx, now, "task.remote_result_rejected", &scope.task, json!({
-                        "scope":scope,"provider":vendor,"repository_id":repository_id,"task_id":task_id,
-                        "session_id":session_id,"terminal_id":terminal_id,"branch":branch,"oid":oid,
-                        "base":base,"tree":tree,"detail":error.message,
-                    }))?;
-                    events.extend(persist_task_result_transition_tx(tx, &check_transition, now)?);
-                    if repeated {
-                        events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
-                    }
-                    events.push(event);
-                    events.sort_unstable_by_key(|event| event.seq);
-                    return Ok(Change { value: false, events });
-                }
-                Err(error) => return Err(error),
-            };
-            let mut check_run_ids = Vec::with_capacity(checks.len());
-            for (check_id, command) in checks {
-                check_run_ids.push(insert_check_run(tx, scope, &subject, &check_id, &command, detector_fingerprint)?);
-            }
-            let result = TaskResult::Change {
-                scope: scope.clone(), base: base.to_owned(), tree: tree.to_owned(), commit: commit.to_owned(),
-                workflow_rev, check_run_ids: Some(check_run_ids), check_run_id: None, secret_scan: Some(Box::new(scan_key.clone())),
-            };
-            let transition = reduce_task_execution(&state, &TaskExecutionEvent::RemoteResultSubmitted { scope: scope.clone() })?;
-            if transition.state.status != TaskStatus::Checking {
-                return Err(Error::new(ErrorCode::SourceIntegrity, "Remote Candidate did not enter ordinary checking"));
-            }
-            replace_task_check_result_tx(tx, &scope.task, &result)?;
-            let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
-            events.push(insert_task_event(tx, now, "task.result_change", &scope.task, json!({
-                "scope":scope,"source":vendor,"vendor":vendor,"repository_id":repository_id,
-                "provider_task_id":task_id,"provider_session_id":session_id,"terminal_id":terminal_id,
-                "branch":branch,"base":base,"tree":tree,"oid":oid,
-            }))?);
-            events.sort_unstable_by_key(|event| event.seq);
-            Ok(Change { value: true, events })
-        })
-    }
-
     /// Resolve the same required check set used by Task result admission.
     pub fn required_task_checks_for_workflow(
         &self,
@@ -441,13 +294,11 @@ impl Store {
 
     pub fn task_result_work_keys(&self, now: i64) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
-        let remote_import_work = format!("{REMOTE_IMPORT_WORK} AND rr.next_poll_at_ms<=?1");
         let sql = format!(
             "SELECT t.id {READY_CHECK}
              UNION SELECT t.id {STALE_CHECK}
              UNION SELECT r.task_id {SUPERSEDED_CHECK_WRITER}
              UNION SELECT r.task_id {LOCAL_SCAN_WRITER}
-             UNION SELECT t.id {remote_import_work}
              UNION SELECT r.task_id {LOCAL_SCAN_RETRY} AND r.status='queued'"
         );
         let mut statement = db!(self.connection.prepare_cached(&sql));
@@ -462,14 +313,12 @@ impl Store {
 
     pub fn has_task_result_work(&self, task: &str, now: i64) -> Result<bool> {
         self.ensure_committed_reads()?;
-        let remote_import_work = format!("{REMOTE_IMPORT_WORK} AND rr.next_poll_at_ms<=?2");
         let sql = format!(
             "SELECT EXISTS(SELECT 1 {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1 AND {TASK_DONE_DUE}<=?2
              UNION ALL SELECT 1 {READY_CHECK} AND t.id=?1
              UNION ALL SELECT 1 {STALE_CHECK} AND t.id=?1
              UNION ALL SELECT 1 {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1
-             UNION ALL SELECT 1 {LOCAL_SCAN_WRITER} AND r.task_id=?1
-             UNION ALL SELECT 1 {remote_import_work} AND t.id=?1)"
+             UNION ALL SELECT 1 {LOCAL_SCAN_WRITER} AND r.task_id=?1)"
         );
         let pending: bool = db!(self
             .connection
@@ -483,13 +332,11 @@ impl Store {
     /// dispatch that left the same durable state in place.
     pub fn task_result_dispatch(&self, task: &str, now: i64) -> Result<Option<(String, String)>> {
         self.ensure_committed_reads()?;
-        let remote = format!("{REMOTE_IMPORT_WORK} AND rr.next_poll_at_ms<=?2");
         let sql = format!(
             "SELECT op_id,phase FROM (
                SELECT r.id AS op_id,'stale_check:'||r.check_id||':'||r.status AS phase,0 AS priority,r.started_at AS sort
                  {STALE_CHECK} AND t.id=?1
                UNION ALL SELECT r.id,'local_scan_writer',1,r.started_at {LOCAL_SCAN_WRITER} AND r.task_id=?1
-               UNION ALL SELECT rr.op_id,'remote_import:'||rr.state_class,2,rr.next_poll_at_ms {remote} AND t.id=?1
                UNION ALL SELECT r.id,'superseded_check_writer:'||r.check_id,3,r.started_at {SUPERSEDED_CHECK_WRITER} AND r.task_id=?1
                UNION ALL SELECT json_extract(e.data,'$.scope.op_id'),'done_submission:'||e.seq,4,-e.seq
                  {PENDING_TASK_DONE} {TASK_DONE_DISPATCHABLE} AND t.id=?1 AND {TASK_DONE_DUE}<=?2
@@ -806,43 +653,6 @@ impl Store {
             )?);
             Ok(events)
         })
-    }
-
-    /// Return an authorized, immutable provider result awaiting Candidate
-    /// admission for this task. Existing Candidates are excluded so ordinary
-    /// checks and review retain priority after import.
-    pub fn pending_remote_task_import(
-        &self,
-        task: &str,
-        now: i64,
-    ) -> Result<Option<TaskRemoteImportBinding>> {
-        let Some(runtime) = self.next_task_remote_import(task, now)? else {
-            return Ok(None);
-        };
-        let scope = &runtime.scope;
-        let (Some(task_id), Some(session_id), Some(terminal_id), Some(branch), Some(oid)) = (
-            runtime.task_id.as_deref(),
-            runtime.session_id.as_deref(),
-            runtime.terminal_id.as_deref(),
-            runtime.result_branch.as_deref(),
-            runtime.result_oid.as_deref(),
-        ) else {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Pending Remote result receipt is incomplete",
-            ));
-        };
-        let binding = self.authorize_task_remote_import(
-            scope,
-            &runtime.vendor,
-            runtime.repository_id,
-            task_id,
-            session_id,
-            terminal_id,
-            branch,
-            oid,
-        )?;
-        Ok(Some(binding))
     }
 
     pub fn superseded_check_writer(&self, task: &str) -> Result<Option<TaskCheckRun>> {
@@ -1508,25 +1318,20 @@ impl Store {
                 return Ok(Some(SecretScanWork::Settled(SecretScanOutcome::Passed)));
             }
             let subject_key = secret_scan_subject_key(key)?;
-            let previous: Option<(String, bool, Option<String>)> = db!(tx.query_row(
-                "SELECT status,reason IS 'scanner_exit_without_result',findings FROM check_runs
+            let previous: Option<(String, Option<String>)> = db!(tx.query_row(
+                "SELECT status,findings FROM check_runs
                  WHERE check_id='secret_scan' AND task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4
                    AND subject_key=?5 AND command=?6 AND status IN ('failed','error')
                  ORDER BY attempt_n DESC LIMIT 1",
                 params![scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject_key,encode_json(key)?],
-                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+                |row| Ok((row.get(0)?,row.get(1)?)),
             ).optional());
-            if let Some((status, interrupted, detail)) = previous {
-                let cloud_retry = !interrupted && status == "error"
-                    && state.status == TaskStatus::Held
-                    && state.held_reason.as_deref() == Some("infra:cloud_import");
-                if !cloud_retry {
-                    return Ok(Some(SecretScanWork::Settled(if status == "failed" {
-                        SecretScanOutcome::Finding(detail.unwrap_or_else(|| "Remove the secret from the frozen range before resubmitting.".into()))
-                    } else {
-                        SecretScanOutcome::Unavailable
-                    })));
-                }
+            if let Some((status, detail)) = previous {
+                return Ok(Some(SecretScanWork::Settled(if status == "failed" {
+                    SecretScanOutcome::Finding(detail.unwrap_or_else(|| "Remove the secret from the frozen range before resubmitting.".into()))
+                } else {
+                    SecretScanOutcome::Unavailable
+                })));
             }
             validate_ulid(&receipt.job_id)?;
             let id = first_scan_id(scope, receipt);

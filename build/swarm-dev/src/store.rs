@@ -47,9 +47,10 @@ fn migration_helper(path: &str, function: &str) -> bool {
 
 fn without_writer(table: &str) -> Option<&'static str> {
     match table {
-        "goal_check_history" | "route_qualifications" | "schema_migrations" => {
-            Some("src/schema.rs")
-        }
+        "goal_check_history"
+        | "route_qualifications"
+        | "schema_migrations"
+        | "task_remote_runtimes" => Some("src/schema.rs"),
         "assignment_legacy_floors" => Some("src/assignment.rs"),
         "store_identity" => Some("src/capacity.rs"),
         "git_work_task_revisions" => Some("src/work_truth/task_records.rs"),

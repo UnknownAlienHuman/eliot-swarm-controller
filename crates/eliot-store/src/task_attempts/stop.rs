@@ -83,35 +83,6 @@ impl Store {
         self.task_write(|tx| Self::record_task_stop_proof_on(tx, stop, now))
     }
 
-    /// The absence check, dispatch receipt and proof share a transaction.
-    /// A newly observed provider identity invalidates the snapshot.
-    pub fn settle_unstarted_cloud_stop(
-        &mut self,
-        stop: PreparedTaskStop,
-        now: i64,
-    ) -> Result<Change<bool>> {
-        self.task_write(|tx| {
-            let scope = &stop.scope;
-            let started: bool = db!(tx.query_row(
-                "SELECT COALESCE((SELECT terminal_id IS NULL OR task_id IS NOT NULL
-                 FROM task_remote_runtimes WHERE swarm_task_id=?1 AND gen=?2 AND attempt_id=?3
-                 ORDER BY rev DESC LIMIT 1),0)",
-                params![scope.task, scope.r#gen, scope.attempt_id],
-                |row| row.get(0),
-            ));
-            if started || !matches!(stop.proof, TaskStopProof::ConfirmedAbsent { .. }) {
-                return Err(Error::new(
-                    ErrorCode::Conflict,
-                    "Remote Task start changed during Stop",
-                ));
-            }
-            if begin_task_stop_on(tx, scope, now)?.is_none() {
-                return Ok(Change::without_events(false));
-            }
-            Self::record_task_stop_proof_on(tx, stop, now)
-        })
-    }
-
     pub(super) fn record_task_stop_proof_on(
         tx: &Transaction<'_>,
         mut stop: PreparedTaskStop,

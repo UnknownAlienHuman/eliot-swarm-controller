@@ -28,8 +28,6 @@ pub(crate) struct TaskOwnerWaitRow {
     pub intent_kind: Option<TaskIntentKind>,
     pub dispatch_state: Option<TaskDispatchState>,
     pub state_wait: Option<TaskStateWait>,
-    pub cloud_orphan: Option<String>,
-    pub cloud_orphan_admitted_at_ms: Option<i64>,
 }
 
 /// Read one committed wait per Task, keyset ordered by Task id.
@@ -65,8 +63,7 @@ pub(crate) fn owner_inbox_task_waits(
           COALESCE(pending.ts,CASE WHEN manager.value IS NOT NULL THEN json_extract(t.counters,'$.manager_wait.since') END,
                    json_extract(t.counters,'$.wait.since'),t.updated_at),
           COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL,
-          CASE WHEN cloud_orphan.op_id IS NOT NULL THEN json_extract(t.counters,'$.cloud_wait.value') END,
-          json_extract(t.counters,'$.cloud_wait.since'),manager.value IS NOT NULL
+          manager.value IS NOT NULL
         FROM tasks t
         LEFT JOIN json_each(t.counters,'$.manager_wait') manager ON manager.key='value'
           AND t.status='held' AND t.held_reason='children' AND t.plan_ready=0
@@ -80,12 +77,6 @@ pub(crate) fn owner_inbox_task_waits(
         LEFT JOIN events pending ON pending.seq=CASE WHEN t.status='running' THEN (
           SELECT e.seq {} AND t.id=attempt.task_id ORDER BY e.seq DESC LIMIT 1
         ) END
-        LEFT JOIN task_remote_runtimes cloud_orphan ON cloud_orphan.op_id=(
-          SELECT rr.op_id FROM task_remote_runtimes rr
-          WHERE rr.swarm_task_id=t.id AND rr.gen=t.gen AND rr.attempt_id=attempt.attempt_id
-            AND rr.orphan=1 AND rr.terminal_id IS NULL
-            AND json_extract(t.counters,'$.cloud_wait.value.reason')='cloud_orphaned'
-          ORDER BY rr.rev DESC LIMIT 1)
         LEFT JOIN task_runtime_intents i ON i.op_id=(
           -- Both page and detail seek the current Attempt on task_runtime_intents_task_scope.
           -- Materializing candidates first includes all historical applied starts on a page.
@@ -122,7 +113,7 @@ pub(crate) fn owner_inbox_task_waits(
                 IS NULL)
           ORDER BY ri.kind='stop' DESC,ri.updated_at DESC,ri.op_id LIMIT 1)
         WHERE {filter}
-          AND (i.op_id IS NOT NULL OR cloud_orphan.op_id IS NOT NULL OR t.status='held'
+          AND (i.op_id IS NOT NULL OR t.status='held'
                OR pending.seq IS NOT NULL OR (t.status='running' AND h.task_probe_op IS NOT NULL)
                OR t.status='queued'
                OR (t.status IN ('review','integrating','checking') AND json_extract(t.counters,'$.wait') IS NOT NULL) OR
@@ -153,15 +144,13 @@ pub(crate) fn owner_inbox_task_waits(
                         Ok::<_, rusqlite::Error>(TaskStateWait {
                             reason,
                             saved: row.get(13)?,
-                            manager: row.get(19)?,
+                            manager: row.get(17)?,
                             since_ms: row.get(14)?,
                             hold_due_ms: row.get(15)?,
                             hold_probe_active: row.get(16)?,
                         })
                     })
                     .transpose()?,
-                row.get::<_, Option<String>>(17)?,
-                row.get::<_, Option<i64>>(18)?,
             ))
         })
         .map_err(sql_error!())?;
@@ -184,8 +173,6 @@ pub(crate) fn owner_inbox_task_waits(
                 changed_at_ms,
                 intent_reason,
                 state_wait,
-                cloud_orphan,
-                cloud_orphan_admitted_at_ms,
             )| {
                 let outcome = receipt
                     .as_deref()
@@ -259,8 +246,6 @@ pub(crate) fn owner_inbox_task_waits(
                         .transpose()
                         .map_err(sql_error!())?,
                     state_wait,
-                    cloud_orphan,
-                    cloud_orphan_admitted_at_ms,
                 })
             },
         )

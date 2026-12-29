@@ -182,7 +182,6 @@ impl Router {
         let mut candidates = Vec::new();
         for route in routes.route.into_iter().filter(|route| {
             route.has_task_model()
-                && route.harness != "copilot"
                 && (project_profiles.is_empty()
                     || project_profiles
                         .iter()

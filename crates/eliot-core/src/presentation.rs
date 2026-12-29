@@ -297,7 +297,6 @@ pub fn reason_words(code: &str) -> String {
         // Task holds (`blocked:*`) and scheduler claim blockers
         // (`task_claim_blocked_*`, one per `ClaimBlockerReason`).
         "blocked:owner_stop" => "Paused by you",
-        "blocked:owner" => "Waiting for you",
         "blocked:route_missing" => "No route is set for this Task",
         "blocked:unclear" => "The Task needs clarification",
         "blocked:secret_scan" => "A secret was found in the result",

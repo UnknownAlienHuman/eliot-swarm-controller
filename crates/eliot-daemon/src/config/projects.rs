@@ -342,10 +342,7 @@ pub(super) fn project_registrations_in(
             offset,
             id,
             "profiles",
-            |profile| {
-                core::api::cloud_route_selector(profile).is_some()
-                    || (global_profiles.contains(profile) && validate_profile_name(profile).is_ok())
-            },
+            |profile| global_profiles.contains(profile) && validate_profile_name(profile).is_ok(),
         )?;
         let actions =
             normalize_project_allowlist(&entry.actions, source, offset, id, "actions", |action| {
@@ -462,7 +459,7 @@ fn normalize_project_allowlist(
                 if field == "actions" {
                     "only implemented command and project assignment actions may be approved"
                 } else {
-                    "must name an existing global profile or use cloud:<route-id>"
+                    "must name an existing global profile"
                 },
                 ErrorCode::ProfileError,
             ));

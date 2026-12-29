@@ -637,7 +637,6 @@ impl DesktopApp {
             .find(|registered| registered.id == project)
             .into_iter()
             .flat_map(|registered| &registered.profiles)
-            .filter(|profile| eliot_core::api::cloud_route_selector(profile).is_none())
     }
 
     fn assignment_choice_stamp(&self) -> ChoiceStamp {

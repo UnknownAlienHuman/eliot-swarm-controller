@@ -285,7 +285,7 @@ impl Store {
             if !accounts.contains(&route.account) && holds.is_empty() {
                 continue;
             }
-            if route.has_task_model() && route.harness != "copilot" {
+            if route.has_task_model() {
                 independent.insert((route.process_profile_id().to_owned(), route.model.clone()));
             }
             changed.insert(route.id.clone());
@@ -516,9 +516,6 @@ impl Store {
                        AND (task_id,json_extract(scope_json,'$.op_id')) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='infra_probe')
                     UNION ALL SELECT task_id,deadline FROM ({})
                        WHERE task_id NOT IN (SELECT key FROM json_each(?2))
-                    UNION ALL SELECT t.id,rr.next_poll_at_ms {REMOTE_IMPORT_WORK}
-                       AND t.id NOT IN (SELECT key FROM json_each(?2))
-                       AND (t.id,rr.op_id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='result')
                     UNION ALL SELECT task_id,deadline FROM ({}) WHERE task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
                        AND (task_id,op_id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='steer')
                     UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS})

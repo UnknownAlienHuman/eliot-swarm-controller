@@ -719,7 +719,6 @@ fn provider_fallback_routes_on(
         for route in source.fallback_routes(&routes.route) {
             if route.id == source.id
                 || !eligible_executor_route(route, &project.profiles)
-                || (role == "manager" && route.harness == "copilot")
                 || task_route_on_hold(conn, route)?
                 || fallback
                     .candidates
@@ -740,11 +739,9 @@ fn provider_fallback_routes_on(
 pub(super) fn eligible_executor_route(route: &RouteDefinition, profiles: &[String]) -> bool {
     route.has_task_model()
         && (profiles.is_empty()
-            || profiles.iter().any(|profile| {
-                profile == route.process_profile_id()
-                    || (route.harness == "copilot"
-                        && core::api::cloud_route_selector(profile) == Some(route.id.as_str()))
-            }))
+            || profiles
+                .iter()
+                .any(|profile| profile == route.process_profile_id()))
 }
 
 /// Resolve the same current role list for scheduling, claim, Gate and Start.
@@ -936,9 +933,7 @@ pub(super) fn initial_manager_routes_on(
     let mut eligible = routes
         .route
         .into_iter()
-        .filter(|route| {
-            route.harness != "copilot" && eligible_executor_route(route, &project.profiles)
-        })
+        .filter(|route| eligible_executor_route(route, &project.profiles))
         .collect::<Vec<_>>();
     eligible.sort_by_key(|route| std::cmp::Reverse(route.priority));
     if eligible.len() > 1 && eligible[0].priority == eligible[1].priority {

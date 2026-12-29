@@ -3281,7 +3281,7 @@ fn project_launch_intents(
 }
 
 fn task_outcome_unknown(row: &super::task_attempts::TaskOwnerWaitRow) -> bool {
-    row.dispatch_state == Some(TaskDispatchState::Unknown) || row.cloud_orphan.is_some()
+    row.dispatch_state == Some(TaskDispatchState::Unknown)
 }
 
 fn project_task_owner_waits(
@@ -3333,7 +3333,6 @@ fn project_task_owner_wait(
     let parked: Option<(OwnerWait, i64)> = if stopping
         && row.dispatch_state == Some(TaskDispatchState::Unknown)
         && row.status == TaskStatus::Cancelled
-        && row.cloud_orphan.is_none()
         && row.state_wait.is_none()
         && let (Some(attempt), Some(generation)) = (row.attempt_id.as_deref(), row.r#gen)
     {
@@ -3364,13 +3363,7 @@ fn project_task_owner_wait(
     } else {
         None
     };
-    let (mut wait, delivery, since) = if let Some(raw) = &row.cloud_orphan {
-        (
-            super::tasks::decode(raw)?,
-            None,
-            row.cloud_orphan_admitted_at_ms.unwrap_or(row.changed_at_ms),
-        )
-    } else if let Some(ref current) = row.state_wait {
+    let (mut wait, delivery, since) = if let Some(ref current) = row.state_wait {
         let saved = current
             .saved
             .as_deref()
@@ -3491,7 +3484,7 @@ fn project_task_owner_wait(
             wait.next_step = "The branch lease was rejected again. Swarm will read the branch tip before attempting a new push.".into();
         }
     }
-    if stopping && row.state_wait.is_some() && row.cloud_orphan.is_none() {
+    if stopping && row.state_wait.is_some() {
         wait.next_at_ms = row.retry_at_ms;
         wait.next_step = format!("{} {}", row.next_step, wait.next_step);
     }

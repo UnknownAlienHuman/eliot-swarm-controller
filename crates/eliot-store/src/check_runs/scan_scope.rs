@@ -29,16 +29,6 @@ pub(super) fn scan_scope_is_ready_on(
     if scan_scope_is_ready(state) {
         return Ok(true);
     }
-    if state.status == TaskStatus::Held
-        && state.held_reason.as_deref() == Some("infra:cloud_import")
-        && state.current_attempt.as_ref().is_some_and(|attempt| {
-            attempt.role == eliot_core::AttemptRole::Executor
-                && attempt.status == AttemptStatus::Stopped
-                && attempt.native_work == core::NativeWorkEvidence::Observed
-        })
-    {
-        return Ok(true);
-    }
     Ok(false)
 }
 

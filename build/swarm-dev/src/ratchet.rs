@@ -226,6 +226,9 @@ pub(crate) fn run() -> Result<()> {
             Some(new) if new > old => problems.push(format!(
                 "ratchet.toml ослабляет max_cycle для {src}: {new} > база {old}"
             )),
+            None if !expected.contains(src.as_str()) && !ws.root.join(src).exists() => better.push(
+                format!("исходный корень {src} удалён вместе с крейтом (база {old})"),
+            ),
             None => problems.push(format!("max_cycle порог {src:?} удалён или неверен")),
             _ => (),
         }

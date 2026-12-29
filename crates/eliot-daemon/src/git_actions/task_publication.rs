@@ -23,7 +23,7 @@ use crate::scripts::process::{
 };
 use eliot_core::{
     SecretPolicy,
-    api::{ProjectGitHubCliView, TaskDefinition, TaskPublicationMode, inference::sha256_hex},
+    api::{ProjectGitHubCliView, TaskDefinition, inference::sha256_hex},
 };
 use eliot_store::{
     IntegrationPhase, IntegrationRebuildInput, TaskIntegrationStep, TaskPublicationCandidate,
@@ -331,124 +331,6 @@ async fn freeze_origin(
         }
     })?;
     Ok(transport)
-}
-
-pub(crate) fn origin_endpoint(registration: &ProjectRegistrationView) -> Option<&String> {
-    registration.approved_publication_origin()
-}
-
-/// Fetch one immutable provider result branch through the registered Project
-/// transport. The provider's branch name is treated as data and the fetched
-/// tip must equal the independently read provider OID before this returns.
-pub(crate) async fn fetch_cloud_result_branch(
-    root: &Path,
-    registration: &ProjectRegistrationView,
-    branch: &str,
-    expected_oid: &str,
-    shutdown: watch::Receiver<bool>,
-) -> Result<String> {
-    if !is_git_oid(expected_oid) || branch.is_empty() || branch.len() > 240 {
-        return Err(not_allowed("Cloud result branch or OID is invalid"));
-    }
-    let full_ref = format!("refs/heads/{branch}");
-    let validator = GitProbe::new()?;
-    let valid_ref = validator
-        .workspace_command(root, &["check-ref-format", &full_ref], None)
-        .await?;
-    if valid_ref.code != 0 {
-        return Err(not_allowed("Cloud result branch or OID is invalid"));
-    }
-    // Each observation owns its private view, so an earlier attempt cannot
-    // satisfy or interfere with this fetch.
-    let id = Ulid::generate().to_string();
-    // Keep the frozen policy binding on main. Hardened repository policy is
-    // main-only, while the private transport may fetch the exact agent
-    // branch with the same repository-scoped read credential.
-    let frozen = freeze_origin(registration, expected_oid).await?;
-    let git = match PublicationGit::open_transport(root, &id, &frozen, shutdown).await {
-        Ok(git) => git,
-        Err(error) => {
-            if error.code != ErrorCode::Unknown {
-                cleanup(root, &id);
-            }
-            return Err(error);
-        }
-    };
-    let (tip, quiescent) = git.fetch_ref_tip_with_quiescence(&full_ref, None).await;
-    if quiescent {
-        cleanup(root, &id);
-    }
-    let tip = tip?;
-    if tip != expected_oid {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "Provider result branch moved from its pinned OID",
-        ));
-    }
-    Ok(tip)
-}
-
-/// Resolve the approved local GitHub user and repository for a Copilot Attempt.
-pub(crate) fn cloud_forge_binding(
-    registration: &ProjectRegistrationView,
-) -> Result<(eliot_core::api::HardenedGitHubBinding, TaskPublicationMode)> {
-    let publication = registration
-        .git
-        .as_ref()
-        .and_then(|git| git.publication.as_ref())
-        .ok_or_else(missing_target)?;
-    let hardened = publication.hardened.as_ref().ok_or_else(|| {
-        hardened::refuse(
-            "policy",
-            "Cloud execution requires an approved hardened repository policy",
-        )
-    })?;
-    let cli = publication.github_cli.as_ref().ok_or_else(missing_target)?;
-    verify_github_integration(
-        cli,
-        origin_endpoint(registration).ok_or_else(missing_target)?,
-    )?;
-    if !publication.supports_hardened_task_publication() || cli.base_ref != "main" {
-        return Err(hardened::refuse(
-            "target",
-            "Cloud execution requires approved main or pull-request publication targeting main",
-        ));
-    }
-    if hardened.app.is_some() {
-        return Err(hardened::refuse(
-            "actor",
-            "Copilot requires the approved GitHub CLI user login",
-        ));
-    }
-    let binding = eliot_core::api::HardenedGitHubBinding {
-        policy: hardened.clone(),
-        cli: cli.clone(),
-    };
-    binding.validate()?;
-    Ok((binding, publication.task_publication))
-}
-
-/// Read the configured repository policy before authorizing a cloud create.
-pub(crate) async fn qualify_cloud_policy(
-    binding: &eliot_core::api::HardenedGitHubBinding,
-    publication: TaskPublicationMode,
-    root: &Path,
-    policy: Arc<SecretPolicy>,
-    shutdown: watch::Receiver<bool>,
-) -> Result<()> {
-    let effect = match publication {
-        TaskPublicationMode::PullRequest => hardened::Effect::PullRequest,
-        TaskPublicationMode::Main => hardened::Effect::Main,
-        TaskPublicationMode::Branch => {
-            return Err(hardened::refuse(
-                "forge_steps",
-                "Hardened cloud execution does not support branch-only publication",
-            ));
-        }
-    };
-    hardened::qualify(binding, effect, root, policy, shutdown)
-        .await
-        .map(|_| ())
 }
 
 /// The configured publication base: the Owner-selected GitHub CLI `base_ref`

@@ -375,10 +375,6 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
                 "Install Betterleaks v2 on the daemon's PATH if missing, or repair the installation and frozen base configuration.",
             ),
         ),
-        "infra:cloud_import" => (
-            "Swarm will retry the same terminal result before admitting a Candidate.",
-            None,
-        ),
         "blocked:secret_scan" => (
             "The affected range is held before review, analysis, or publication.",
             Some(
@@ -469,10 +465,6 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         "blocked:unclear" => (
             "Wait for an updated Task definition.",
             Some("Edit the Task to clarify the request or its constraints."),
-        ),
-        core::TASK_REMOTE_INPUT_WAIT => (
-            "Swarm will keep this Attempt reserved and poll the same Copilot session.",
-            Some("Respond in the bound Copilot task, or cancel this Swarm Task."),
         ),
         "blocked:owner_stop" => (
             "The Task waits for the Owner to lift the stop.",
