@@ -399,6 +399,15 @@ impl PluginHost {
         admission: &TaskTurnAdmission,
         action: TaskTurnAction,
     ) -> Result<()> {
+        // A harness without a live turn-control mechanism reports Unsupported
+        // as a receipt, not a dispatch error — as does a finished turn or a
+        // failed session/read probe on a supporting harness. Surface it so
+        // the caller logs one line with the reason; the mail stays queued
+        // for the inbox and the correction path.
+        let what = match &action {
+            TaskTurnAction::Steer { .. } => "Task live steer was not admitted; mail stays unread",
+            TaskTurnAction::Interrupt => "Task interrupt was not admitted by the harness",
+        };
         let scope = &admission.receipt.scope;
         let work = self
             .state
@@ -420,16 +429,21 @@ impl PluginHost {
             "Task turn control could not be encoded",
         )?;
         let value = task_call(&work, scope, &scope.op_id, "task.turn_control", params).await?;
-        // A harness without live steer (Muse) reports Unsupported as a receipt,
-        // not a dispatch error. Surface it so the caller logs one line with
-        // the reason; the mail stays queued for the inbox and the correction path.
-        if serde_json::from_value::<TaskTurnControlReceipt>(value).is_ok_and(|receipt| {
-            receipt.state == eliot_core::api::TaskTurnControlState::Unsupported
-        }) {
+        let receipt: TaskTurnControlReceipt = serde_json::from_value(value).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task turn control answer did not name its receipt",
+            )
+        })?;
+        if receipt.scope != admission.receipt.scope || receipt.turn_id != admission.receipt.turn_id
+        {
             return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Task harness does not support live steer; mail stays unread",
+                ErrorCode::SourceIntegrity,
+                "Task turn control answer names another operation",
             ));
+        }
+        if receipt.state == eliot_core::api::TaskTurnControlState::Unsupported {
+            return Err(Error::new(ErrorCode::Unsupported, what));
         }
         Ok(())
     }

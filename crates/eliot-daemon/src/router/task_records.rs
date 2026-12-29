@@ -1030,6 +1030,17 @@ impl Router {
         if admission.receipt.state == TaskTurnControlState::Queued {
             return task_reply(admission.receipt);
         }
+        // A live steer settles against its exact turn within this call, so
+        // answer the admitted operation from the existing receipt path
+        // instead of the admission snapshot; a lost answer stays a readback
+        // through task.turn_control.get, never a second send. An interrupt
+        // keeps the spawned dispatch: its outcome joins the turn's terminal
+        // evidence later.
+        if matches!(request, TurnControl::Steer(_)) {
+            return self
+                .submit_task_steer_dispatch(admission, action, &policy)
+                .await;
+        }
         let receipt = admission.receipt.clone();
         let router = self.clone();
         tokio::spawn(async move {
@@ -1060,6 +1071,41 @@ impl Router {
             }
         });
         task_reply(receipt)
+    }
+
+    async fn submit_task_steer_dispatch(
+        &self,
+        admission: TaskTurnAdmission,
+        action: TaskTurnAction,
+        policy: &eliot_core::SecretPolicy,
+    ) -> Result<RpcReply<TaskTurnControlReceipt>> {
+        let dispatch = async {
+            self.inner
+                .store
+                .admission()
+                .await
+                .check_task_turn_dispatch(&admission)?;
+            self.inner
+                .plugin_host
+                .dispatch_task_turn_control(&admission, action)
+                .await
+        }
+        .await;
+        if let Err(error) = dispatch {
+            crate::logging::record(
+                policy,
+                "task.turn_control_unconfirmed",
+                &[
+                    ("context_id", &admission.receipt.scope.task),
+                    ("operation", &admission.receipt.scope.op_id),
+                ],
+                Some(&error),
+            );
+        }
+        self.read_task_turn_control(move |_| Ok(admission))
+            .await
+            .and_then(task_reply)
+            .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown))
     }
 
     /// Best-effort daemon interrupt after a refused stale `task.done`.
@@ -1246,8 +1292,43 @@ impl Router {
             .await?;
         // Intake can move the receipt to Store while reading the journal.
         // Resolve authority and the exact operation again in the new snapshot.
-        self.read_snapshot(move |store| store.task_turn_control_receipt(&resolve(store)?, pending))
-            .await
+        // An Unsupported notice is an input to the Store decision, not the
+        // outcome: intake queues the Owner correction when the scope is still
+        // current. Apply the same currency rule here so a pre-intake notice
+        // never poses as final; a re-steer with a new ID would otherwise
+        // deliver the text twice.
+        self.read_snapshot(move |store| {
+            let admission = resolve(store)?;
+            let mut pending = pending;
+            if pending.as_ref().is_some_and(|receipt| {
+                receipt.state == TaskTurnControlState::Unsupported
+                    && admission
+                        .interrupt_turn(&admission.runtime, admission.receipt.scope.rev)
+                        .is_none()
+            }) {
+                match store.check_task_turn_dispatch(&admission) {
+                    Ok(()) => {
+                        if let Some(receipt) = pending.as_mut() {
+                            receipt.state = TaskTurnControlState::Queued;
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            ErrorCode::StaleRevision
+                                | ErrorCode::StaleGeneration
+                                | ErrorCode::StaleTurn
+                        ) =>
+                    {
+                        // The scope is no longer current, so intake will not
+                        // queue the correction either: leave Unsupported.
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            store.task_turn_control_receipt(&admission, pending)
+        })
+        .await
     }
 
     pub(super) async fn task_infra_fixed(

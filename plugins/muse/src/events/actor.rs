@@ -17,8 +17,8 @@ pub(crate) use turns::turn_native_error;
 use eliot_core::ErrorCode;
 use eliot_core::api::{NativeNotice, NativeNoticeKind};
 use eliot_core::{
-    CommandScope, ContextItem, Error, PendingRequest, ProviderRestriction, Result, SecretPolicy,
-    SessionUsage, SourceHealthUpdate,
+    CommandScope, ContextItem, Error, NativeEvent, PendingRequest, ProviderRestriction, Result,
+    SecretPolicy, SessionUsage, SourceHealthUpdate,
 };
 use eliot_plugin::{
     CommitSink, MAX_EVENT_BYTES, PeerClient,

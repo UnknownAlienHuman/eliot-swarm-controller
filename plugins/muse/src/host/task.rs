@@ -15,19 +15,22 @@ impl TaskSession {
 
     // A late live start and a view repair advance the same input binding.
     // Keep the original Runtime scope intact across definition edits.
-    fn input_revision(&self, session: &AgentSession) -> i64 {
+    // The scope that authorizes a turn control is the scope that retains
+    // its receipt: the live input's recorded scope once its turn started,
+    // else the original Runtime scope.
+    fn live_input_scope(&self, session: &AgentSession) -> CommandScope {
         session
             .events
             .status()
             .input
             .filter(|input| input.turn_id.is_some())
             .and_then(|input| input.input_scope)
-            .map_or(self.scope.rev, |scope| scope.rev)
+            .unwrap_or_else(|| self.scope.clone())
     }
 
     fn require_attempt(&self, scope: &CommandScope, session: &AgentSession) -> Result<()> {
         self.require_attempt_identity(scope)?;
-        if scope.rev != self.input_revision(session) {
+        if scope.rev != self.live_input_scope(session).rev {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
                 "Muse Task command differs from its authorized Attempt revision",
@@ -106,7 +109,7 @@ impl MusePlugin {
         let Some(session) = self.session.as_ref() else {
             return Ok(json!({"ready": false}));
         };
-        if scope.rev <= task.input_revision(session) {
+        if scope.rev <= task.live_input_scope(session).rev {
             return Err(Error::new(
                 ErrorCode::StaleRevision,
                 "Muse Task input readiness requires a newer Attempt revision",
@@ -190,7 +193,7 @@ impl MusePlugin {
                     Error::new(ErrorCode::Unknown, "Muse input outcome remains unresolved")
                 });
         }
-        let revision = task.input_revision(session);
+        let revision = task.live_input_scope(session).rev;
         if request.scope.rev < revision
             || (request.scope.rev > revision && request.corrections.is_none())
         {
@@ -314,10 +317,61 @@ impl MusePlugin {
             )
         })?;
         task.require_attempt(&command.scope, session)?;
+        // The scope that authorizes this control retains its receipt: clone
+        // it, with the other session facts the native commands need, before
+        // those commands borrow the plugin mutably.
+        let live_scope = task.live_input_scope(session);
         let events = session.events.clone();
-        let state = if !matches!(command.action, TaskTurnAction::Interrupt) {
-            TaskTurnControlState::Unsupported
-        } else if session.phase != SessionPhase::Ready {
+        let agent_id = session.agent_id.clone();
+        let generation = session.generation;
+        let phase = session.phase;
+        let session_id = session.session_id.clone();
+        // A Task steer runs the same native turn/steer as a chat steer:
+        // the exact expected turn is sent once. Every proven non-admission
+        // settles Unsupported, like a Codex inactive turn, so the Store
+        // keeps the Owner text for the next eligible input instead of
+        // dropping it; only an unproven outcome stays Unknown.
+        let state = if let TaskTurnAction::Steer { text } = &command.action {
+            match self
+                .steer_command(AgentCommandParams {
+                    agent_id,
+                    generation,
+                    command_id: command.scope.op_id.clone(),
+                    verb: AgentCommandVerb::Steer,
+                    owner_control: false,
+                    args: json!({"text": text}),
+                    turn_id: Some(command.turn_id.clone()),
+                    request_id: None,
+                    context: Vec::new(),
+                    model_override: None,
+                    effort_override: None,
+                    config_revision: None,
+                })
+                .await
+            {
+                Ok(result) => match result["state"].as_str() {
+                    // Task Store joins this admission receipt with the exact terminal.
+                    Some("applied") => TaskTurnControlState::Applied,
+                    Some("rejected") => TaskTurnControlState::Unsupported,
+                    // Proven unsent before any native write (turn-gate or
+                    // encode failure): undispatched answers carry
+                    // absorbed=false, while every post-send unknown leaves
+                    // it null. Queueing is safe either way the turn went,
+                    // since the native side never received the text.
+                    _ if result["absorbed"].as_bool() == Some(false) => {
+                        TaskTurnControlState::Unsupported
+                    }
+                    _ => TaskTurnControlState::Unknown,
+                },
+                // Proven before any native write, like the Codex Task path:
+                // nothing was sent. A credential stays refused so the text
+                // is not queued for the next input.
+                Err(error) if error.code == ErrorCode::SecretInPayload => {
+                    TaskTurnControlState::Refused
+                }
+                Err(error) => return Err(error),
+            }
+        } else if phase != SessionPhase::Ready {
             return Err(Error::new(
                 ErrorCode::NativeReadback,
                 "Muse Task session is not ready",
@@ -325,7 +379,7 @@ impl MusePlugin {
         } else if !events.check_turn(&command.turn_id).await? {
             TaskTurnControlState::Refused
         } else {
-            let session_id = session.session_id.as_deref().ok_or_else(|| {
+            let session_id = session_id.as_deref().ok_or_else(|| {
                 Error::new(
                     ErrorCode::NativeReadback,
                     "Muse Task native session ID is unresolved",
@@ -351,8 +405,8 @@ impl MusePlugin {
             }
             let result = self
                 .interrupt_command(AgentCommandParams {
-                    agent_id: session.agent_id.clone(),
-                    generation: session.generation,
+                    agent_id,
+                    generation,
                     command_id: command.scope.op_id.clone(),
                     verb: AgentCommandVerb::Interrupt,
                     owner_control: false,
@@ -374,7 +428,7 @@ impl MusePlugin {
         };
         eliot_plugin::peer::task_source::control_receipt(command, state, async |event| {
             events
-                .retain_task_event(&event.kind, event.native_id, event.data)
+                .retain_task_event(&live_scope, &event.kind, event.native_id, event.data)
                 .await
         })
         .await

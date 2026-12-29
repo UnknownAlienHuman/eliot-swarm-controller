@@ -186,6 +186,7 @@ impl EventHandle {
 
     pub(crate) async fn retain_task_event(
         &self,
+        scope: &CommandScope,
         kind: &str,
         native_id: String,
         data: Value,
@@ -196,7 +197,13 @@ impl EventHandle {
                 "Muse events do not belong to a Task Attempt",
             )
         })?;
-        source.retain(kind, native_id, data).await
+        let event = NativeEvent {
+            kind: kind.into(),
+            native_id,
+            data,
+            ts: None,
+        };
+        source.retain_events(scope, vec![event]).await
     }
 
     pub async fn wait_for_containment(&self) {

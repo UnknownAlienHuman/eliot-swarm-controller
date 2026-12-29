@@ -125,7 +125,7 @@ impl TaskSource {
         self.retain_events(scope, vec![start, receipt]).await
     }
 
-    async fn retain_events(
+    pub(super) async fn retain_events(
         &self,
         scope: &CommandScope,
         mut events: Vec<NativeEvent>,

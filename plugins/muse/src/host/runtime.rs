@@ -369,6 +369,16 @@ impl MusePlugin {
                     "Muse Task Stop has no exact native session",
                 )
             })?;
+            // The shutdown receipt stays on the original Runtime scope, like
+            // every other TaskSource fact; only turn_control receipts follow
+            // the live input scope (see task.rs).
+            let start_scope = self.task.as_ref().map(|task| task.scope.clone());
+            let Some(start_scope) = start_scope else {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "Muse Task has no retained native session",
+                ));
+            };
             // Shared runtime journal schema ({threadId, turnId}); see task.rs.
             let offered = json!({"threadId": session_id, "turnId": turn});
             let events = session.events.clone();
@@ -377,7 +387,7 @@ impl MusePlugin {
             // scope alongside the journaled native interrupt.
             let notice = eliot_plugin::peer::task_source::shutdown_interrupt(scope, &turn);
             events
-                .retain_task_event(&notice.kind, notice.native_id, notice.data)
+                .retain_task_event(&start_scope, &notice.kind, notice.native_id, notice.data)
                 .await?;
             if source
                 .journal
