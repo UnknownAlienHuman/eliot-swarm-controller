@@ -93,6 +93,7 @@ async fn register(
 
     let retired_previous = read_value(&key, &wide(&retired))?;
     let mut retired_removed = false;
+    let mut selection_changed = false;
     let state = if dry_run {
         "dry_run"
     } else {
@@ -116,7 +117,7 @@ async fn register(
             retired_removed = true;
         }
         if install {
-            super::select_installed_image(&root)?;
+            selection_changed = super::select_installed_image(&root)?;
             let data = eliot_daemon::DataDir::open_existing(&root).map_err(Failure::for_read)?;
             // schtasks /End can return before the old supervisor releases its lock.
             let deadline = Instant::now() + STARTUP_RPC_TIMEOUT;
@@ -162,6 +163,10 @@ async fn register(
         }
     };
     let operation = if install { "install" } else { "uninstall" };
+    // Probe after the supervisor is (re)started so the note names the
+    // release that will actually run.
+    let release_note =
+        (install && !dry_run).then(|| super::selection_effect_note(&root, selection_changed));
     // An uninstall preview names the entry that is actually registered, so
     // a machine holding only the retired value shows that exact name and
     // command instead of an absent short one.
@@ -180,11 +185,18 @@ async fn register(
             response["retired_name"] = json!(&retired);
             response["retired_value"] = json!(&retired_previous);
         }
+        response["selection_changed"] = json!(selection_changed);
+        if let Some(note) = &release_note {
+            response["release_note"] = json!(note);
+        }
         print_value(&response, true);
     } else {
         outln!(r"{state}: {operation} HKCU\{RUN}\{shown_name}");
         if let Some(line) = shown_line {
             outln!("{line}");
+        }
+        if let Some(note) = &release_note {
+            outln!("{note}");
         }
         if retired_previous.is_some() && shown_name != &retired {
             if dry_run {

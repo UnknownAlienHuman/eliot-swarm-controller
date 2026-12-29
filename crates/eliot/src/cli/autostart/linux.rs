@@ -74,18 +74,24 @@ pub(crate) async fn install(
     }
     run_systemctl(&["--user", "daemon-reload"]).await?;
     run_systemctl(&["--user", "enable", plan.unit.as_str()]).await?;
-    super::select_installed_image(&plan.data_dir)?;
+    let selection_changed = super::select_installed_image(&plan.data_dir)?;
     run_systemctl(&["--user", "start", plan.unit.as_str()]).await?;
-    report_result(
-        &json!({
-            "state": state,
-            "platform": "systemd_user",
-            "unit": plan.unit,
-            "unit_file": plan.unit_file,
-            "trigger": "user_default_target",
-        }),
-        json_output,
-    );
+    // Probe after the unit is (re)started so the note names the release
+    // that will actually run.
+    let release_note = super::selection_effect_note(&plan.data_dir, selection_changed);
+    let result = json!({
+        "state": state,
+        "platform": "systemd_user",
+        "unit": plan.unit,
+        "unit_file": plan.unit_file,
+        "trigger": "user_default_target",
+        "selection_changed": selection_changed,
+        "release_note": release_note,
+    });
+    report_result(&result, json_output);
+    if !json_output {
+        outln!("{release_note}");
+    }
     Ok(0)
 }
 

@@ -66,6 +66,11 @@ pub struct SupervisorImage {
     pub binary: PathBuf,
     pub sha256: String,
     pub attempt: Option<String>,
+    /// In-memory only, never serialized: true while the file marks an open
+    /// handoff the transition holder wrote (a candidate attempt, or a
+    /// rollback_held decision). Resolved on every read.
+    #[serde(skip)]
+    pub handoff: bool,
 }
 
 impl DataDir {
@@ -84,6 +89,7 @@ impl DataDir {
             binary: binary.into(),
             sha256: sha256.into(),
             attempt: upgrade.map(|(_, attempt)| attempt.into()),
+            handoff: upgrade.is_some(),
         };
         let bytes = serde_json::to_vec(&image)
             .map_err(|_| restore_gap("cannot encode the approved supervisor image"))?;
@@ -135,8 +141,11 @@ impl DataDir {
                     ));
                 }
                 image.attempt = None;
+                image.handoff = decision["state"].as_str() == Some("rollback_held");
             } else if !existing_store_file(&backup)? {
                 return Err(restore_gap("missing supervisor approval and sealed backup"));
+            } else {
+                image.handoff = true;
             }
         }
         Ok(image)

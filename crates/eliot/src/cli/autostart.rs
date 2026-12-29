@@ -39,12 +39,66 @@ pub(crate) async fn install(root: &Path, json: bool, dry_run: bool) -> Result<u8
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn select_installed_image(root: &Path) -> Result<(), Failure> {
+fn running_image_hash(root: &Path) -> Option<(u32, String)> {
+    let info = eliot_client::data_dir::daemon_info(root).ok()??;
+    if !eliot_client::daemon_alive(&info).unwrap_or(false) {
+        return None;
+    }
+    let binary = eliot_daemon::operator::running_binary(&info).ok()?;
+    let sha = binary_sha256(&binary).ok()?;
+    Some((info.pid, sha))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn select_installed_image(root: &Path) -> Result<bool, Failure> {
     let binary = std::env::current_exe().map_err(|e| io_failure("locate supervisor", e))?;
     let hash = binary_sha256(&binary).map_err(Failure::for_read)?;
-    DataDir::open_existing(root)
-        .and_then(|data| data.select_supervisor_image(&binary, &hash, None))
-        .map_err(Failure::for_mutation)
+    let data = DataDir::open_existing(root).map_err(Failure::for_mutation)?;
+    // Skip the write only when the selected release is already running.
+    // A fresh id would restart the running daemon for nothing and race
+    // the next update. Any other case writes a new selection exactly as
+    // before, which also releases a Release hold on the repaired image.
+    if let Ok(image) = data.supervisor_image()
+        && image.sha256 == hash
+        && running_image_hash(root).is_some_and(|(_, sha)| sha == hash)
+    {
+        return Ok(false);
+    }
+    data.select_supervisor_image(&binary, &hash, None)
+        .map_err(Failure::for_mutation)?;
+    Ok(true)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn selection_effect_note(root: &Path, changed: bool) -> String {
+    let hash = std::env::current_exe()
+        .ok()
+        .and_then(|binary| binary_sha256(&binary).ok())
+        .unwrap_or_default();
+    let short: String = hash.chars().take(12).collect();
+    if short.is_empty() {
+        return "selection recorded; the supervisor starts it on the next launch".to_owned();
+    }
+    let word = if changed { "newly" } else { "already" };
+    match running_image_hash(root) {
+        Some((pid, sha)) if sha == hash => {
+            if changed {
+                format!(
+                    "release {short} is already running (pid {pid}); selection updated to match it"
+                )
+            } else {
+                format!(
+                    "release {short} is already selected and running (pid {pid}); nothing changes"
+                )
+            }
+        }
+        Some((pid, _)) => {
+            format!(
+                "release {short} {word} selected; it starts when the running daemon (pid {pid}) exits"
+            )
+        }
+        None => format!("release {short} {word} selected; the supervisor starts it"),
+    }
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -145,6 +199,16 @@ pub(super) async fn run_scheduled_daemon(root: &Path) -> Result<u8, Failure> {
                 continue;
             }
         };
+        // While another holder owns the transition, only an open handoff
+        // that holder wrote may start. Install never marks its selection;
+        // both updater handoffs do, and the mark resolves on every read,
+        // so a selection written before the transition never starts inside
+        // it. A handoff still starts once per id: a launched handoff that
+        // is down waits for the holder like any other launched selection.
+        if transition.is_none() && !image.handoff {
+            poll().await;
+            continue;
+        }
         if (transition.is_none() || Instant::now() < retry)
             && launched.as_ref().is_none_or(|id| id == &image.id)
         {

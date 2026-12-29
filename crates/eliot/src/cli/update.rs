@@ -572,28 +572,47 @@ async fn run_update(
         );
         return Ok(error.exit_code);
     }
-    if !container
-        && let Err(error) = lock_offline(&startup_path)
-            .and_then(|_offline| verify_update_backup(&startup_path, backup.id))
-    {
-        return Ok(rollback(
-            &startup_path,
-            &previous,
-            &backup,
-            RollbackStore::Current,
-            format!(
-                "Update deferred because the rollback backup could not be verified. {}",
-                error.message
-            ),
-            UpdateAgents {
-                before,
-                stopped,
-                mode,
-                health: None,
-            },
-            json_output,
-        )
-        .await);
+    // The supervisor starts only holder-written selections while the
+    // updater owns the transition, so a lock refusal here means a foreign
+    // holder, not a stale start racing this update.
+    if !container {
+        if let Err(error) = lock_offline(&startup_path) {
+            return Ok(report_unverified_backup(
+                &startup_path,
+                &old,
+                &previous,
+                &backup,
+                error,
+                UpdateAgents {
+                    before,
+                    stopped,
+                    mode,
+                    health: None,
+                },
+                json_output,
+            )
+            .await);
+        }
+        if let Err(error) = verify_update_backup(&startup_path, backup.id) {
+            return Ok(rollback(
+                &startup_path,
+                &previous,
+                &backup,
+                RollbackStore::Current,
+                format!(
+                    "Update deferred because the rollback backup could not be verified. {}",
+                    error.message
+                ),
+                UpdateAgents {
+                    before,
+                    stopped,
+                    mode,
+                    health: None,
+                },
+                json_output,
+            )
+            .await);
+        }
     }
     let next_release = async {
         #[cfg(target_os = "linux")]
@@ -1862,6 +1881,109 @@ async fn retain_candidate(
     4
 }
 
+fn is_previous_release(
+    path: &Path,
+    old: &DaemonInfo,
+    running: &DaemonInfo,
+    previous_hash: &str,
+) -> bool {
+    running != old
+        && daemon_alive(running).unwrap_or(false)
+        && check_same_daemon(path, running).is_ok()
+        && eliot_daemon::operator::running_binary(running)
+            .ok()
+            .and_then(|binary| eliot_daemon::operator::binary_sha256(&binary).ok())
+            .is_some_and(|sha| sha == previous_hash)
+}
+
+/// The lock holder may be a just-started previous release: it takes the
+/// lock at startup but publishes only after opening the Store. Wait for
+/// that publication within the usual startup budget; a freed lock or the
+/// deadline hands back to rollback. A record already checked keeps its
+/// verdict, so only a new publication re-hashes the running image.
+async fn wait_for_previous_release(
+    path: &Path,
+    old: &DaemonInfo,
+    previous_hash: &str,
+) -> Option<DaemonInfo> {
+    let deadline = Instant::now() + STARTUP_WAIT;
+    let mut settled: Option<(DaemonInfo, bool)> = None;
+    loop {
+        let current = eliot_client::data_dir::daemon_info(path).ok()??;
+        let matches = match &settled {
+            Some((last, verdict)) if last == &current => *verdict,
+            _ => {
+                let verdict = is_previous_release(path, old, &current, previous_hash);
+                settled = Some((current.clone(), verdict));
+                verdict
+            }
+        };
+        if matches {
+            return Some(current);
+        }
+        if lock_offline(path).is_ok() || Instant::now() >= deadline {
+            return None;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The update command waits for the blocking daemon to publish within the startup budget"
+        )]
+        sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The backup could not even be locked for verification, so the candidate
+/// never started. When the running daemon is still the previous release,
+/// the Store is untouched: report the deferral instead of a rollback with
+/// an unknown outcome.
+async fn report_unverified_backup(
+    path: &Path,
+    old: &DaemonInfo,
+    previous: &PreviousRelease<'_>,
+    backup: &StoreBackup<'_>,
+    error: eliot_core::Error,
+    agents: UpdateAgents,
+    json_output: bool,
+) -> u8 {
+    if error.code == ErrorCode::DaemonAlreadyRunning
+        && let Some(running) = wait_for_previous_release(path, old, previous.sha256).await
+    {
+        // Nothing changed and no Store replacement ran. Drop this attempt's
+        // sealed backup and leave the previous release serving.
+        let cleanup = discard_update_backup(path, backup.id)
+            .err()
+            .map(|error| error.to_string());
+        let reply = json!({
+            "state": "update_deferred",
+            "previous_pid": old.pid, "pid": running.pid,
+            "message": format!(
+                "Update deferred because the rollback backup could not be verified. {}. The previous release (pid {}) still runs and the Store is unchanged; retry the update.",
+                error.message, running.pid,
+            ),
+            "deadline_policy": agents.mode,
+            "interrupted_agents": hold_interrupted(&agents.stopped, "update deferred while the previous release runs").0,
+            "agents_before": agents.before,
+            "backup": backup.retained(), "backup_cleanup_error": cleanup,
+            "continuation": "retry swarm daemon update",
+        });
+        print_update_value(&reply, json_output);
+        return 4;
+    }
+    rollback(
+        path,
+        previous,
+        backup,
+        RollbackStore::Current,
+        format!(
+            "Update deferred because the rollback backup could not be verified. {}",
+            error.message
+        ),
+        agents,
+        json_output,
+    )
+    .await
+}
+
 async fn rollback(
     path: &Path,
     previous: &PreviousRelease<'_>,
@@ -1979,13 +2101,52 @@ async fn rollback(
         }
         if let Some(data) = previous.scheduled {
             let since = daemon_now_ms();
-            data.select_supervisor_image(previous.binary, previous.sha256, None)
-                .map_err(Failure::for_mutation)?;
+            // The rollback handoff carries the update attempt like the
+            // upgrade handoff: only a holder-written selection may start
+            // while the updater owns the transition. The handoff decision
+            // is recorded before the selection, so the selection stays
+            // readable without the sealed backup and the previous release
+            // boots without the upgrade attempt, exactly as before. Both
+            // decisions store the exact selection path.
+            let rollback_id = ulid::Ulid::generate().to_string();
+            let mut handoff = json!({
+                "restart_id": rollback_id, "state": "rollback_held",
+                "binary": previous.binary,
+                "sha256": previous.sha256,
+                "backup": eliot_core::display_path(&backup.path.to_string_lossy()),
+            });
+            if persist_health_decision(path, &rollback_id, &mut handoff) {
+                let error = handoff
+                    .get("health_decision_error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("could not record the rollback handoff decision")
+                    .to_owned();
+                pending["health_decision_error"] = json!(&error);
+                return Err(Failure::new(4, error));
+            }
+            data.select_supervisor_image(
+                previous.binary,
+                previous.sha256,
+                Some((rollback_id.as_str(), backup.id)),
+            )
+            .map_err(Failure::for_mutation)?;
             drop(offline);
             let last = published.unwrap_or(previous.daemon);
             let info =
                 super::operator::wait_for_supervised_daemon(path, None, last, false, since).await?;
             verify_running_release(path, &info, previous.sha256)?;
+            let mut decision = json!({
+                "restart_id": rollback_id, "state": "rolled_back",
+                "binary": previous.binary,
+                "sha256": previous.sha256,
+                "backup": eliot_core::display_path(&backup.path.to_string_lossy()),
+                "pid": info.pid,
+            });
+            if persist_health_decision(path, &rollback_id, &mut decision)
+                && let Some(error) = decision.get("health_decision_error")
+            {
+                pending["health_decision_error"] = error.clone();
+            }
             return Ok(info.pid);
         }
         drop(offline);
