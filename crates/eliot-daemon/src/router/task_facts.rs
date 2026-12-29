@@ -1,5 +1,39 @@
 use super::*;
 
+/// The Workspace already proves ancestry for an outstanding merge. Check the
+/// same frozen range for ordinary submissions, including after an edit.
+pub(super) async fn task_base_finding(
+    input: &WorkspacePreparationInput,
+    commit: &str,
+    rework: Option<&eliot_store::TaskIntegrationRework>,
+    rework_complete: bool,
+) -> Result<Option<String>> {
+    let base = &input.base_oid;
+    let contains_base = if rework.is_some() {
+        rework_complete
+    } else {
+        let ancestry = crate::git_monitor::GitProbe::new()?
+            .workspace_command(
+                std::path::Path::new(&input.worktree_path),
+                &["merge-base", "--is-ancestor", base, commit],
+                None,
+            )
+            .await?;
+        match ancestry.code {
+            0 => true,
+            1 => false,
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "Git could not verify the Task result base",
+                ));
+            }
+        }
+    };
+    Ok((!contains_base)
+        .then(|| format!("Merge exactly {base} into this branch and submit task.done again.")))
+}
+
 impl Router {
     pub(super) async fn task_fact(
         &self,
@@ -116,7 +150,18 @@ impl Router {
                 "Commit the changes in this worktree and submit task.done again.",
             ));
         }
-        if require_diff && (!workspace.rework_complete || workspace.paths.is_empty()) {
+        if require_clean
+            && let Some(detail) = task_base_finding(
+                &input,
+                &workspace.commit,
+                rework.as_ref(),
+                workspace.rework_complete,
+            )
+            .await?
+        {
+            return Err(Error::new(ErrorCode::Invalid, detail));
+        }
+        if require_diff && workspace.paths.is_empty() {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 format!(

@@ -1641,7 +1641,9 @@ pub(crate) fn task_scope_workspace_on(
         &raw.ok_or_else(|| Error::new(ErrorCode::Unavailable, "Task Workspace is unavailable"))?,
     )?;
     let mut preparation = stored.preparation;
-    if let Some(handoff) = stored.handoff {
+    if let Some(base) = super::task_attempts::accepted_base_on(conn, scope)? {
+        preparation.base_oid = base;
+    } else if let Some(handoff) = stored.handoff {
         preparation.base_oid = handoff.comparison_base;
     }
     // A rebuild replaces the result range without moving the executor
@@ -1672,29 +1674,7 @@ pub(crate) fn task_scope_workspace_on(
                 "Task Workspace is outside the rejected merge test repository",
             ));
         }
-        let result = super::tasks::task_result_on(conn, &scope.task)?;
-        let frozen_base = match result {
-            Some(TaskResult::Change {
-                scope: author,
-                base,
-                ..
-            })
-            | Some(TaskResult::NoChange {
-                scope: author,
-                base_oid: base,
-                ..
-            }) if author.task == scope.task
-                && author.rev == scope.rev
-                && author.r#gen == scope.r#gen
-                && author.attempt_id == scope.attempt_id =>
-            {
-                Some(base)
-            }
-            _ => None,
-        };
-        if let Some(base) = frozen_base {
-            preparation.base_oid = base;
-        } else if preparation.base_oid == rework.rejected_commit {
+        if preparation.base_oid == rework.rejected_commit {
             preparation.base_oid = rework.original_base;
         }
     }

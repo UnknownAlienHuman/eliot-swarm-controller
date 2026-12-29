@@ -1926,11 +1926,15 @@ impl Router {
                 "Commit the changes in this worktree and submit task.done again.".to_owned(),
             ));
         }
-        if !workspace.rework_complete {
-            return Ok(TaskDoneObservation::MissingChange(format!(
-                "The Task has no corrected commit on the required publication base {}. Resolve the rejected integration before submitting done.",
-                input.base_oid,
-            )));
+        if let Some(detail) = super::task_facts::task_base_finding(
+            &input,
+            &workspace.commit,
+            rework.as_ref(),
+            workspace.rework_complete,
+        )
+        .await?
+        {
+            return Ok(TaskDoneObservation::MissingChange(detail));
         }
         if !submission.request.no_change && workspace.paths.is_empty() {
             return Ok(TaskDoneObservation::MissingChange(

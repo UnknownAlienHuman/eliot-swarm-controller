@@ -1,9 +1,8 @@
 //! One executor handover from the frozen result or rejected integration.
 use super::*;
 
-/// The rejected Candidate and the main commit its executor must integrate.
+/// A rejected Candidate and the main commit required by this revision.
 pub struct TaskIntegrationRework {
-    step_id: String,
     pub rejected_commit: String,
     pub required_base: String,
     pub source: CommandScope,
@@ -30,7 +29,7 @@ struct ExecutorRework {
     commit: String,
     checks: Option<String>,
     step: Option<String>,
-    comparison: Option<TaskIntegrationRework>,
+    required_main: Option<TaskIntegrationRework>,
 }
 
 impl Store {
@@ -79,14 +78,15 @@ impl Store {
             text.push_str(&format!("\n\nPrevious scan refusal:\n{}", fence(&detail)));
         }
         if let Some(handoff) = workspace {
+            let accepted = accepted_base_on(conn, scope)?;
+            let base = accepted.as_ref().unwrap_or(&handoff.comparison_base);
             text.push_str(&format!(
                 "\n\nTask handoff from executor Attempt {} (generation {}, revision {}). \
-                 The verified handoff tip is {}. The previous comparison base was {}.",
+                 The verified handoff tip is {}. Compare the result against {base}.",
                 handoff.source.attempt_id,
                 handoff.source.r#gen,
                 handoff.source_revision,
                 handoff.tip,
-                handoff.comparison_base,
             ));
             text.push_str(" Inspect the retained Workspace and continue the remaining work using the current task card.");
         }
@@ -189,11 +189,49 @@ fn replacement_reason(
     Ok(reason)
 }
 
+/// Review and integration retain admitted executor Candidates after an edit
+/// clears the live result. A rebuild belongs to the integrator, not the branch.
+pub(crate) fn accepted_base_on(conn: &Connection, scope: &CommandScope) -> Result<Option<String>> {
+    let candidate: Option<(i64, String)> = db!(conn.query_row(
+        "WITH candidates(gen,rev,at_ms,base,tip) AS (
+           SELECT json_extract(result,'$.scope.gen'),json_extract(result,'$.scope.rev'),updated_at,
+                  coalesce(json_extract(result,'$.base'),json_extract(result,'$.base_oid')),json_extract(result,'$.commit')
+           FROM tasks WHERE id=?1 AND json_extract(result,'$.kind') IN ('change','no_change')
+             AND json_type(result,'$.check_run_ids')='array'
+           UNION ALL
+           SELECT gen,rev,updated_at,json_extract(input,'$.base'),json_extract(input,'$.commit')
+           FROM integration_steps WHERE task_id=?1 AND kind='merge_test'
+           UNION ALL
+           SELECT i.gen,i.rev,i.created_at,json_extract(a.receipt,'$.base'),json_extract(a.receipt,'$.commit')
+           FROM task_runtime_intents i JOIN task_admissions a ON a.id=i.op_id AND a.task_id=i.task_id
+           WHERE i.task_id=?1 AND i.kind='start' AND a.method=?4 AND json_extract(a.receipt,'$.kind')='code_candidate'
+         )
+         SELECT gen,base FROM candidates c WHERE gen<=?2 AND rev<=?3
+           AND EXISTS (SELECT 1 FROM task_attempts WHERE task_id=?1 AND gen=?2 AND attempt_id=?5 AND role='executor')
+           AND NOT EXISTS (SELECT 1 FROM integration_steps s
+             WHERE s.task_id=?1 AND s.rev=c.rev AND s.gen=c.gen AND s.kind='merge_test'
+               AND s.outcome='rebased' AND s.new_oid=c.tip)
+         ORDER BY gen DESC,rev DESC,at_ms DESC LIMIT 1",
+        params![scope.task, scope.r#gen, scope.rev, analysis::REVIEW_ASSIGNMENT, scope.attempt_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional());
+    let Some((generation, base)) = candidate else {
+        return Ok(None);
+    };
+    if !core::api::is_git_oid(&base) {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Invalid Task Candidate base",
+        ));
+    }
+    Ok((!analysis::restart_clean_applied_on(conn, scope, generation)?).then_some(base))
+}
+
 pub(crate) fn task_integration_rework_on(
     conn: &Connection,
     scope: &CommandScope,
 ) -> Result<Option<TaskIntegrationRework>> {
-    Ok(executor_rework_on(conn, scope)?.and_then(|work| work.comparison))
+    Ok(executor_rework_on(conn, scope)?.and_then(|work| work.required_main))
 }
 
 pub(crate) fn rework_instructions_on(
@@ -223,25 +261,34 @@ pub(crate) fn rework_instructions_on(
         .flatten()
         .unwrap_or_else(|| "Integration rejected".to_owned()),
         None if work.checks.is_none() => {
-            let Some((true, detail)) = check_runs::captured_result_issue(conn, &work.source)?
-            else {
-                return Ok(None);
-            };
-            core::fence_untrusted_text(&detail)
+            let issue = check_runs::captured_result_issue(conn, &work.source)?;
+            // Older releases could reject the right commit against the launch pin.
+            if matches!(issue, Some((true, _)))
+                && work.required_main.is_none()
+                && let Some(base) = accepted_base_on(conn, scope)?
+                && base != work.base
+            {
+                return Ok(Some(format!(
+                    "The previous refusal used an obsolete base. Check the committed changes against {base}."
+                )));
+            }
+            match issue {
+                Some((true, detail)) => core::fence_untrusted_text(&detail),
+                _ if work.required_main.is_some() => "Integration rejected".to_owned(),
+                _ => return Ok(None),
+            }
         }
         None => return Ok(None),
     };
     let mut text = format!("Candidate {} on base {}.", work.commit, work.base);
     if let Some(id) = work.step {
         text.push_str(&format!(" IntegrationStep {id}."));
-        if let Some(required_main) = work.comparison
-            && required_main.step_id == id
-        {
-            text.push_str(&format!(
-                "\nMerge exactly main {} into the Task branch at {} or rebase onto it.",
-                required_main.required_base, required_main.rejected_commit
-            ));
-        }
+    }
+    if let Some(required_main) = work.required_main {
+        text.push_str(&format!(
+            "\nMerge exactly main {} into the Task branch at {} or rebase onto it.",
+            required_main.required_base, required_main.rejected_commit
+        ));
     }
     Ok(Some(format!(
         "{text}\nCorrect the failure, commit and submit done again.\n\n{detail}"
@@ -266,7 +313,7 @@ fn executor_rework_on(conn: &Connection, scope: &CommandScope) -> Result<Option<
                 OR (s.kind IN ('push_main','push_branch','pr') AND s.outcome='rejected'))
          WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.kind='change'
            AND a.attempt_id=?4 AND a.role='executor'
-         ORDER BY s.gen DESC,s.updated_at DESC,s.id DESC"
+         ORDER BY s.gen DESC,s.updated_at DESC,s.id DESC LIMIT 1"
     ));
     let mut rows = db!(query.query(params![
         scope.task,
@@ -274,85 +321,82 @@ fn executor_rework_on(conn: &Connection, scope: &CommandScope) -> Result<Option<
         scope.r#gen,
         scope.attempt_id
     ]));
-    // A result or a later push failure supplies the reason, but only the
-    // newest failed merge test can change the submission comparison base.
-    let mut work = None;
-    while let Some(row) = db!(rows.next()) {
-        if work.is_none()
-            && let Some(result) = db!(row.get::<_, Option<String>>(9))
-        {
-            let source: CommandScope = decode_runtime_json(&result)?;
-            if source.task != scope.task
-                || source.rev != scope.rev
-                || source.r#gen > scope.r#gen
-                || analysis::restart_clean_applied_on(conn, scope, source.r#gen)?
-            {
-                return Ok(None);
-            }
-            work = Some(ExecutorRework {
-                source,
-                base: db!(row.get(10)),
-                commit: db!(row.get(11)),
-                checks: db!(row.get(12)),
-                step: None,
-                comparison: None,
-            });
-        }
-        let Some(id) = db!(row.get::<_, Option<String>>(0)) else {
-            break;
-        };
-        let merge_test: bool = db!(row.get(13));
-        if !merge_test && work.is_some() {
-            continue;
-        }
-        if analysis::restart_clean_applied_on(conn, scope, db!(row.get(1)))? {
-            break;
-        }
-        let main: String = db!(row.get(3));
-        let source: CommandScope = decode_runtime_json(&db!(row.get::<_, String>(4)))?;
-        let original_base: String = db!(row.get(5));
-        let rejected_commit: String = db!(row.get(6));
-        if source.validate().is_err()
-            || source.task != scope.task
+    let Some(row) = db!(rows.next()) else {
+        return Ok(None);
+    };
+    let result = if let Some(result) = db!(row.get::<_, Option<String>>(9)) {
+        let source: CommandScope = decode_runtime_json(&result)?;
+        if source.task != scope.task
             || source.rev != scope.rev
-            || source.r#gen != db!(row.get::<_, i64>(1))
-            || [&original_base, &rejected_commit, &main]
-                .into_iter()
-                .any(|oid| !core::api::is_git_oid(oid) || oid.len() != main.len())
+            || source.r#gen > scope.r#gen
+            || analysis::restart_clean_applied_on(conn, scope, source.r#gen)?
         {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Rejected integration is missing its exact Candidate and main OIDs",
-            ));
+            return Ok(None);
         }
-        if work.is_none() {
-            work = Some(ExecutorRework {
-                source: source.clone(),
-                base: main.clone(),
-                commit: db!(row.get::<_, Option<String>>(7))
-                    .unwrap_or_else(|| rejected_commit.clone()),
-                checks: db!(row.get(8)),
-                step: Some(id.clone()),
-                comparison: None,
-            });
-        }
-        if merge_test {
-            if original_base != main
-                && let Some(work) = &mut work
-            {
-                work.comparison = Some(TaskIntegrationRework {
-                    step_id: id,
-                    rejected_commit,
-                    source,
-                    original_base,
-                    required_base: main,
-                    common_dir: db!(row.get(2)),
-                });
-            }
-            break;
-        }
+        Some(ExecutorRework {
+            source,
+            base: db!(row.get(10)),
+            commit: db!(row.get(11)),
+            checks: db!(row.get(12)),
+            step: None,
+            required_main: None,
+        })
+    } else {
+        None
+    };
+    // A result admitted to checks has already satisfied any earlier merge
+    // instruction. A refusal before checks has not.
+    if result.as_ref().is_some_and(|work| work.checks.is_some()) {
+        return Ok(result);
     }
-    Ok(work)
+    let Some(id) = db!(row.get::<_, Option<String>>(0)) else {
+        return Ok(result);
+    };
+    if analysis::restart_clean_applied_on(conn, scope, db!(row.get(1)))? {
+        return Ok(result);
+    }
+    let main: String = db!(row.get(3));
+    let source: CommandScope = decode_runtime_json(&db!(row.get::<_, String>(4)))?;
+    let original_base: String = db!(row.get(5));
+    let rejected_commit: String = db!(row.get(6));
+    if source.validate().is_err()
+        || source.task != scope.task
+        || source.rev != scope.rev
+        || source.r#gen != db!(row.get::<_, i64>(1))
+        || [&original_base, &rejected_commit, &main]
+            .into_iter()
+            .any(|oid| !core::api::is_git_oid(oid) || oid.len() != main.len())
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Rejected integration is missing its exact Candidate and main OIDs",
+        ));
+    }
+    let mut work = if let Some(result) = result {
+        result
+    } else {
+        ExecutorRework {
+            source: source.clone(),
+            base: main.clone(),
+            commit: db!(row.get::<_, Option<String>>(7)).unwrap_or_else(|| rejected_commit.clone()),
+            checks: db!(row.get(8)),
+            step: Some(id),
+            required_main: None,
+        }
+    };
+    if db!(row.get::<_, bool>(13))
+        && original_base != main
+        && accepted_base_on(conn, scope)?.as_ref() != Some(&main)
+    {
+        work.required_main = Some(TaskIntegrationRework {
+            rejected_commit,
+            source,
+            original_base,
+            required_base: main,
+            common_dir: db!(row.get(2)),
+        });
+    }
+    Ok(Some(work))
 }
 
 fn failed_check(
