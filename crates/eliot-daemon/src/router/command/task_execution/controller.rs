@@ -1120,7 +1120,7 @@ impl Router {
                     let high_water = store.high_water()?;
                     keys = store.task_controller_keys(now, &cleanup_root)?;
                     keys.extend(store.task_aggregate_work_keys()?);
-                    keys.extend(store.task_result_work_keys(now)?);
+                    keys.extend(store.task_result_work_keys()?);
                     // A control may have committed after the barrier. Leave
                     // its wake pending until the journal has caught up.
                     (durable && store.pending_task_control(None)?.is_none()).then_some(high_water)

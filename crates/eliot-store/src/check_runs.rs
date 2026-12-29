@@ -292,7 +292,7 @@ impl Store {
         required_task_checks(&self.connection, revision)
     }
 
-    pub fn task_result_work_keys(&self, now: i64) -> Result<Vec<String>> {
+    pub fn task_result_work_keys(&self) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
         let sql = format!(
             "SELECT t.id {READY_CHECK}
@@ -302,7 +302,7 @@ impl Store {
              UNION SELECT r.task_id {LOCAL_SCAN_RETRY} AND r.status='queued'"
         );
         let mut statement = db!(self.connection.prepare_cached(&sql));
-        let rows = db!(statement.query_map([now], |row| row.get(0)));
+        let rows = db!(statement.query_map([], |row| row.get(0)));
         let mut keys = rows
             .collect::<rusqlite::Result<Vec<String>>>()
             .map_err(sql_error!())?;
