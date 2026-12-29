@@ -26,6 +26,12 @@ Store records controller evidence in the transaction that appends its history. T
 
 Runtime custody uses a release per Agent generation. A degraded release excludes the legacy Windows fallback. Only an exact restart release can substitute for proof that the native stream drained. A later Stop command fences restart. An interrupt keeps its first ACK on the command and independent native interruption evidence on the turn, so Owner attribution cannot fabricate a native terminal. The upgrade backfills retained evidence once from history (`crates/eliot-store/migrations/controller_facts.sql:1`). Check migration and readback with `swarm --operator-check-store` on a private update copy.
 
+An interrupted chat setup can leave the checkout one generation ahead of the Agent. Removal checks each generation against its own admission. The Owner can resolve a removal as failed only when the marker proves Git removal was never dispatched. The same transaction restores the prior settled Workspace phase. Restart repairs older command-only decisions from the exact command and checkout marker. A missing dispatch field is not proof.
+
+Restart and Owner retry check the recorded setup family even after Stop. Windows requires closure of the former daemon’s Job and absence of every recorded process birth; Linux checks the boot, process births and group. Exit releases process custody but does not prove setup succeeded. Never replay interrupted setup.
+
+Stage check: stop one chat during setup and interrupt the daemon during another setup. After restart, verify the original process identities and command outcomes. Retry removal with a clean checkout, a dirty checkout, a foreign branch and a surviving writer; only the first may be removed. Verify that a failed removal decision and its Workspace phase agree after another restart.
+
 Read-only open checks the highest recorded migration before serving queries. It accepts older initialized schemas within the supported range and reports upgrade or restore guidance for incompatible schemas.
 
 Логически Task и Attempt принадлежат task controller, ProjectAssignment — project API, Runtime и Hold — harness supervisor, CheckRun — check runner, IntegrationStep — интегратору, Workspace — workspace. Контроллер передаёт типизированное изменение владельцу таблицы. Межсущностный переход выполняется одной транзакцией через методы владельцев; прямого SQL из демона и вызова соседнего контроллера нет. Task-specific проверки применяются к TaskAttempt; обычный chat сохраняет существующие Agent command semantics.

@@ -773,6 +773,16 @@ impl Store {
             }
         }
         let mut events = Vec::new();
+        if state == CommandState::Failed && record.command.verb == "worktree.remove" {
+            workspace_resolution_outcome =
+                super::workspace::resolve_failed_removal_tx(&tx, &record, now, &mut events)?;
+            if workspace_resolution_outcome.is_none() {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "worktree removal needs its exact no-write marker; check Git before resolving",
+                ));
+            }
+        }
         let removal_outcome =
             if state == CommandState::Applied && record.command.verb == "worktree.remove" {
                 let Some(CommandReadback::RemovalAbsent(preparation, outcome)) = readback else {

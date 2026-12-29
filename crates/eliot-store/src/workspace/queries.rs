@@ -345,6 +345,10 @@ impl Store {
                 "SELECT {WORKSPACE_COLUMNS} FROM workspaces WHERE agent > ?1
              AND phase <> 'removed' AND (
                  phase IN ('unknown', 'removing') OR EXISTS (
+                     SELECT 1 FROM processes
+                     WHERE owner = 'workspace:a' || workspaces.agent || '#' || workspaces.target_generation
+                       AND state = 'unknown'
+                 ) OR EXISTS (
                      SELECT 1 FROM commands c WHERE c.id = workspaces.start_command_id
                      AND c.state IN ('accepted', 'queued', 'unknown')
                  )

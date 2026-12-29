@@ -184,7 +184,7 @@ impl Store {
             let agent = load_agent_by_num(&tx, agent_num)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner was not found"))?;
             if command.command.generation != Some(agent.generation)
-                || workspace.target_generation != agent.generation
+                || removal_target(&command.command) != Some(workspace.target_generation)
                 || !agent.is_terminal()
                 || agent.active_turn.is_some()
                 || command.expected_turn_id.is_some()

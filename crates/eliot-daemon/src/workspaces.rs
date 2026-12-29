@@ -20,9 +20,10 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{AutomaticCleanupPolicy, CommandResolveRequest, CommandResolveResponse};
 use eliot_core::is_start_verb;
 use eliot_core::{
-    Agent, Command as CoreCommand, CommandState, Error, Result, SecretPolicy, SubmitCommand,
-    WorkspaceCancelOutcome, WorkspaceCreationOutcome, WorkspacePhase, WorkspacePreparation,
-    WorkspacePreparationInput, WorkspaceRemovalOutcome, WorkspaceSetupOutcome,
+    Agent, Command as CoreCommand, CommandState, Error, ProcessSample, ProcessSnapshot,
+    ProcessState, Result, SecretPolicy, SubmitCommand, WorkspaceCancelOutcome,
+    WorkspaceCreationOutcome, WorkspacePhase, WorkspacePreparation, WorkspacePreparationInput,
+    WorkspaceRemovalOutcome, WorkspaceSetupOutcome,
 };
 use eliot_plugin::sync::LockExt;
 use eliot_store::{WorkspaceGitReservation, WorkspaceLaunchCleanup};
@@ -412,7 +413,10 @@ impl WorkspaceManager {
                 if let Some(value) = preflight {
                     return Ok(value);
                 }
-                if !workspace_git_effect_quiescent(&slot) {
+                if !self
+                    .reconcile_previous_processes(&slot, preparation)
+                    .await?
+                {
                     return Err(problem(
                         ErrorCode::BadState,
                         "workspace process custody has not drained",
@@ -2293,6 +2297,102 @@ impl WorkspaceManager {
         ))
     }
 
+    // Caller holds the spawn gate. The former daemon was the sole holder of
+    // each anonymous Windows kill-on-close Job. Check every retained birth too;
+    // on Linux the former daemon's death alone says nothing about its groups.
+    async fn reconcile_previous_processes(
+        &self,
+        slot: &Slot,
+        preparation: &WorkspacePreparation,
+    ) -> Result<bool> {
+        if slot.active.lock_recover().is_some() || slot.last.lock_recover().is_some() {
+            return Ok(workspace_git_effect_quiescent(slot));
+        }
+        let agent = &preparation.agent;
+        let generation = preparation.target_generation;
+        let owner = crate::monitor::workspace_owner(agent, generation);
+        let mut after = None;
+        let mut exits = Vec::new();
+        loop {
+            let page = self
+                .inner
+                .store
+                .read(|store| store.list_processes(&owner, after.as_ref(), PAGE_SIZE))?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.identity.clone());
+            for mut record in page {
+                if record.state == ProcessState::Exited {
+                    continue;
+                }
+                if record.state != ProcessState::Unknown
+                    || !matches!(
+                        crate::platform::exact_process_alive(&record.identity),
+                        Ok(false)
+                    )
+                {
+                    return Ok(false);
+                }
+                #[cfg(target_os = "linux")]
+                if record.role != "child"
+                    && record.identity.host_boot_id == crate::platform::unix::host_boot_id()?
+                    && !crate::platform::unix::recorded_process_group_empty(record.identity.pid)?
+                {
+                    return Ok(false);
+                }
+                record.state = ProcessState::Exited;
+                exits.push(ProcessSample {
+                    record,
+                    cpu_time_ns: None,
+                    rss_bytes: None,
+                });
+            }
+        }
+        if exits.is_empty() || !cfg!(any(windows, target_os = "linux")) {
+            return Ok(cfg!(windows));
+        }
+        #[cfg(target_os = "linux")]
+        if exits.iter().all(|sample| sample.record.role == "child") {
+            return Ok(false);
+        }
+        require_managed_cleanup_path(&self.inner.data_root, Path::new(&preparation.worktree_path))?;
+        // Leave the group leader until the last page if recovery is interrupted.
+        #[cfg(target_os = "linux")]
+        exits.sort_unstable_by_key(|sample| sample.record.role != "child");
+        let mut store = self.inner.store.admission().await;
+        if store.get_workspace(agent)?.as_ref() != Some(preparation) {
+            return Ok(false);
+        }
+        for samples in exits.chunks(PAGE_SIZE) {
+            self.publish(&store.observe_workspace_processes(
+                agent,
+                generation,
+                &ProcessSnapshot {
+                    samples: samples.to_vec(),
+                    complete: false,
+                },
+                now_ms(),
+            )?);
+        }
+        *slot.last.lock_recover() = Some(RunResult {
+            state: RunState::Interrupted,
+            quiescent: true,
+            code: "workspace_restart_readback",
+        });
+        Ok(true)
+    }
+
+    pub(crate) async fn recheck_removal_custody(
+        &self,
+        preparation: &WorkspacePreparation,
+    ) -> Result<()> {
+        let slot = self.register_slot(preparation).await?;
+        let _gate = slot.gate.lock().await;
+        // Store admission checks the remaining writers, including unknown rows.
+        self.reconcile_previous_processes(&slot, preparation)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn recover(&self) -> Result<Vec<String>> {
         let mut forward = Vec::new();
         let mut after = None;
@@ -2388,9 +2488,6 @@ impl WorkspaceManager {
         let readback = preparation.phase == WorkspacePhase::Unknown
             && (marker.stage == Some("removal")
                 || marker.stage == Some("creation") && marker.cancel_requested != Some(true));
-        if !readback && !self.pending_start(preparation).await? {
-            return Ok(None);
-        }
         if require_managed_cleanup_path(
             &self.inner.data_root,
             Path::new(&preparation.worktree_path),
@@ -2408,7 +2505,29 @@ impl WorkspaceManager {
         }
         let slot = self.register_slot(preparation).await?;
         let _operation = slot.operation.lock().await;
-        if !workspace_git_effect_quiescent(&slot) {
+        let quiescent = {
+            let _gate = slot.gate.lock().await;
+            self.reconcile_previous_processes(&slot, preparation).await
+        };
+        if !quiescent? {
+            return Ok(None);
+        }
+        if preparation.phase == WorkspacePhase::Unknown
+            && matches!(marker.stage, Some("setup" | "cancel"))
+            && marker.cancel_requested == Some(true)
+            && let Some(stop) = marker.stop_command_id
+            && self
+                .inner
+                .store
+                .read(|store| store.get_command(stop))?
+                .is_some_and(|cmd| {
+                    matches!(cmd.state, CommandState::Dispatched | CommandState::Unknown)
+                })
+        {
+            self.cancel(stop).await?;
+            return Ok(None);
+        }
+        if !readback && !self.pending_start(preparation).await? {
             return Ok(None);
         }
         let git = WorkspaceGit::new()?;
@@ -2490,9 +2609,7 @@ impl WorkspaceManager {
                     }) {
                         return Ok(None);
                     }
-                    if marker.reason == Some("daemon_restart")
-                        && marker.native_git_write_dispatched == Some(false)
-                    {
+                    if marker.native_git_write_dispatched == Some(false) {
                         let _gate = slot.gate.clone().lock_owned().await;
                         let change = self
                             .inner
@@ -2502,7 +2619,7 @@ impl WorkspaceManager {
                                 preparation.target_generation,
                                 removal_refused(
                                     "workspace_git_not_dispatched",
-                                    "The daemon restarted before Git worktree removal started.",
+                                    "Git worktree removal was never dispatched.",
                                     "restart_readback",
                                 ),
                             )
@@ -2952,7 +3069,7 @@ impl WorkspaceManager {
         let gate = slot.gate.clone().lock_owned().await;
         let current = {
             let mut store = self.inner.store.admission().await;
-            let current = store
+            let mut current = store
                 .get_workspace(&preparation.agent)?
                 .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
             require_same(preparation, &current)?;
@@ -2972,6 +3089,7 @@ impl WorkspaceManager {
                     now_ms(),
                 )?;
                 self.publish(&change.events);
+                current = change.value;
             }
             current
         };
@@ -2986,9 +3104,9 @@ impl WorkspaceManager {
         if let Some(active) = &active {
             active.cancel.send_replace(true);
         }
-        drop(gate);
         let quiescent = match active {
             Some(mut active) => {
+                drop(gate);
                 let deadline = Instant::now() + CANCEL_TIME;
                 loop {
                     if let Some(result) = *active.done.borrow() {
@@ -3002,21 +3120,23 @@ impl WorkspaceManager {
                     }
                 }
             }
-            None => match *slot.last.lock_recover() {
-                Some(result) => result.quiescent,
-                // After exclusive daemon acquisition, prior Windows kill-on-close
-                // Jobs cannot survive. This proves physical custody only: the
-                // cancellation below withdraws the start, never succeeds/replays setup.
-                // A retained failed current run above cannot use this prior-custody rule.
-                None => {
-                    no_git_write
-                        || cfg!(windows)
-                        || !matches!(
-                            current.phase,
-                            WorkspacePhase::Unknown | WorkspacePhase::SetupRunning
-                        )
-                }
-            },
+            None => {
+                let drained = if matches!(
+                    current.phase,
+                    WorkspacePhase::Unknown | WorkspacePhase::SetupRunning
+                ) && !no_git_write
+                {
+                    self.reconcile_previous_processes(&slot, &current)
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    slot.last
+                        .lock_recover()
+                        .is_none_or(|result| result.quiescent)
+                };
+                drop(gate);
+                drained
+            }
         };
         let _gate = slot.gate.clone().lock_owned().await;
         let mut store = self.inner.store.admission().await;

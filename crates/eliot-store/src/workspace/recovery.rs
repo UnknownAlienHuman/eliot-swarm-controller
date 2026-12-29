@@ -288,6 +288,57 @@ pub(super) fn request_workspace_cancel_tx(
     Ok(())
 }
 
+/// The Owner can refuse an unwritten removal, not clear an uncertain Git write.
+/// Older releases recorded the same decision on the command alone.
+pub(crate) fn resolve_failed_removal_tx(
+    tx: &Transaction<'_>,
+    record: &CommandRecord,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<Option<Value>> {
+    let command = &record.command;
+    let Some(agent) = record.target else {
+        return Ok(None);
+    };
+    let Some(old) = load_workspace(tx, agent)? else {
+        return Ok(None);
+    };
+    let marker = old.marker();
+    let Some(phase) = unwritten_removal_phase(marker, &command.id) else {
+        return Ok(None);
+    };
+    if command.verb != "worktree.remove"
+        || old.phase != WorkspacePhase::Unknown
+        || !marker.matches_removal_scope(&old.start_command_id, old.target_generation)
+        || record.state == CommandState::Unknown && command.outcome != old.outcome
+        || removal_target(command) != Some(old.target_generation)
+        || !load_agent_by_num(tx, agent)?.is_some_and(|owner| {
+            command.generation == Some(owner.generation)
+                && owner.is_terminal()
+                && owner.active_turn.is_none()
+        })
+    {
+        return Ok(None);
+    }
+    let mut next = old.clone();
+    next.phase = phase;
+    next.updated_at = now;
+    next.outcome = Some(super::persistence::removal_marker(
+        tx,
+        agent,
+        &old,
+        &command.id,
+        &WorkspaceRemovalOutcome::Failed {
+            code: "workspace_git_not_dispatched".to_owned(),
+            message: "Git worktree removal was never dispatched.".to_owned(),
+            failure_where: Some("workspace.remove.readback".to_owned()),
+        },
+    )?);
+    persist_workspace(tx, &old, &next)?;
+    events.push(workspace_event(tx, &next, now)?);
+    Ok(next.outcome)
+}
+
 pub(crate) fn recover_workspaces(
     tx: &Transaction<'_>,
     now: i64,
@@ -298,7 +349,7 @@ pub(crate) fn recover_workspaces(
          OR (phase IN ('setup_ready','ready') AND
              CASE WHEN json_valid(outcome) THEN json_extract(outcome, '$.cancel_requested') = 1 END)
          OR (phase = 'unknown' AND CASE WHEN json_valid(outcome) THEN
-             json_extract(outcome, '$.reuse') = 1
+             (json_extract(outcome, '$.reuse') = 1 OR json_extract(outcome, '$.stage') = 'removal')
              AND json_extract(outcome, '$.native_git_write_dispatched') = 0 END))"
     )).map_err(sql_error!())?;
     let rows = statement
@@ -309,6 +360,17 @@ pub(crate) fn recover_workspaces(
         .map_err(sql_error!())?;
     drop(statement);
     for mut workspace in workspaces {
+        if workspace.phase == WorkspacePhase::Unknown
+            && let Some(id) = workspace.marker().removal_id()
+        {
+            if let Some(record) = load_command_record(tx, id)?
+                && owner_resolved_failure(&record)
+                && record.target == Some(parse_agent_id(&workspace.agent)?)
+            {
+                resolve_failed_removal_tx(tx, &record, now, events)?;
+            }
+            continue;
+        }
         let old = workspace.clone();
         if Store::resume_workspace_preflight_unperformed(&workspace) {
             let (start, _) = match preparation_command(tx, &workspace) {

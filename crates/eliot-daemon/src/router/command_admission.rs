@@ -197,6 +197,16 @@ impl Router {
             }
             Err(error) => return Err(error),
         }
+        if request.verb == "worktree.remove"
+            && let Some(target) = request.target.as_deref()
+            && let Some(workspace) = self.inner.store.read(|store| store.get_workspace(target))?
+            && workspace.phase == eliot_core::WorkspacePhase::Failed
+        {
+            self.inner
+                .workspaces
+                .recheck_removal_custody(&workspace)
+                .await?;
+        }
         // A managed Goal commits a ready Task before its executor competes
         // for capacity. Never turn that Task into a plain Agent intent.
         if launch

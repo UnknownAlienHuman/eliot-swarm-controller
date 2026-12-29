@@ -1,5 +1,13 @@
 use super::*;
 
+// Admission freezes the checkout separately from the Agent generation.
+// Only commands predating that argument use a single generation for both.
+pub(super) fn removal_target(cmd: &Command) -> Option<i64> {
+    cmd.args
+        .get("target_generation")
+        .map_or(cmd.generation, Value::as_i64)
+}
+
 /// Resolve a durable, workspace-scoped worktree removal fence. The retained
 /// command row catches accepted/queued removals before dispatch has written a
 /// workspace marker; the marker preserves exact readback for dispatched and
@@ -204,16 +212,10 @@ impl Store {
             return Ok(None);
         };
         let cmd = record.command;
-        // Admission freezes the workspace in args. The command generation
-        // belongs to the Agent and only scopes older commands without args.
-        let target = match cmd.args.get("target_generation") {
-            Some(value) => value.as_i64(),
-            None => cmd.generation,
-        };
         let exact = record.target == Some(agent)
             && cmd.verb == "worktree.remove"
             && cmd.state == CommandState::Failed
-            && target == Some(generation);
+            && removal_target(&cmd) == Some(generation);
         let uncertain = receipt.failure_may_have_effect()
             || cmd
                 .outcome

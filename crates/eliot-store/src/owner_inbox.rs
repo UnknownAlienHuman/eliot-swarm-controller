@@ -1265,7 +1265,13 @@ fn project_unknown_commands(
             .transpose()?;
         let removal_no_write = removal_outcome
             .as_ref()
-            .is_some_and(|outcome| crate::Store::is_no_write_unknown_removal(outcome, &id));
+            .and_then(|outcome| {
+                crate::workspace::unwritten_removal_phase(
+                    eliot_core::WorkspaceMarker::read(outcome),
+                    &id,
+                )
+            })
+            .is_some();
         let mut recommended = None;
         if method == "command.submit" && stop_turn.is_none() {
             let stop_applied_proven = match (verb.as_str(), target, generation) {
@@ -1300,7 +1306,7 @@ fn project_unknown_commands(
                         }),
                     ));
                 }
-            } else {
+            } else if start_command || removal_no_write {
                 choices.push(action(
                     "failed",
                     "command.resolve",
@@ -1345,14 +1351,15 @@ fn project_unknown_commands(
                 "Owned processes exited and the reader drained for this Stop. Reconciliation can complete it as applied. Use `swarm cmd settle-stopped` to review the retained proof."
                     .to_owned(),
             );
+        } else if verb == "worktree.remove" && !removal_no_write {
+            projected.instructions = Some(
+                "Git may have run. Compare the checkout path and branch with `git worktree list --porcelain` in the source repository. Leave the outcome unknown until guarded readback confirms removal."
+                    .to_owned(),
+            );
         } else if method == "command.submit" {
             let check = match verb.as_str() {
-                "worktree.remove" if removal_no_write => Some((
-                    "The retained marker proves Git never ran. Check the exact checkout and its registration with `git worktree list --porcelain` in the source repository. If both remain, the removal failed. If both are absent, check the recorded branch and let the guarded absence readback complete it.",
-                    false,
-                )),
                 "worktree.remove" => Some((
-                    "Git may have run. Compare the recorded checkout path on disk with `git worktree list --porcelain` in the source repository. If both are absent, leave the outcome for guarded completion readback. Assert failure only when the checkout and registration both remain and the evidence rules out a removal effect. Leave inconsistent or unreadable results unknown.",
+                    "The marker proves Git removal was never dispatched. Verify the checkout, its registration and the recorded branch before confirming failure.",
                     false,
                 )),
                 "resume" => Some((

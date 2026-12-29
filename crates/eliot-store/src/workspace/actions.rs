@@ -836,6 +836,8 @@ impl Store {
             WorkspaceAction::Removal(outcome) => {
                 if command.verb != "worktree.remove"
                     || command.generation != Some(owner.generation)
+                    || removal_target(command) != Some(target)
+                    || !previous.matches_removal_scope(&old.start_command_id, target)
                     || !owner.is_terminal()
                     || !matches!(
                         command.state,
@@ -867,11 +869,7 @@ impl Store {
                     }
                     WorkspaceRemovalOutcome::Failed { .. } => {
                         workspace.phase = match previous.previous_phase {
-                            Some(
-                                phase @ (WorkspacePhase::Ready
-                                | WorkspacePhase::Failed
-                                | WorkspacePhase::Unknown),
-                            ) => phase,
+                            Some(phase @ (WorkspacePhase::Ready | WorkspacePhase::Failed)) => phase,
                             _ => {
                                 return Err(Error::new(
                                     ErrorCode::SourceIntegrity,

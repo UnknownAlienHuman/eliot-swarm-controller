@@ -11,6 +11,19 @@ mod queries;
 mod recovery;
 mod removal;
 
+/// The Inbox and the Owner decision must require the same no-write proof.
+pub(crate) fn unwritten_removal_phase(
+    marker: core::WorkspaceMarker<'_>,
+    id: &str,
+) -> Option<WorkspacePhase> {
+    marker.previous_phase.filter(|phase| {
+        matches!(phase, WorkspacePhase::Ready | WorkspacePhase::Failed)
+            && marker.removal_id() == Some(id)
+            && marker.native_git_write_dispatched == Some(false)
+            && marker.removal_write_guard.is_none()
+    })
+}
+
 /// Read-only classification of the exact retained Workspace refusal.
 pub(super) enum RetainedRemoval {
     CheckGit(String),
@@ -39,7 +52,9 @@ pub use queries::{
 pub(super) use queries::{load_workspace, load_workspace_by_path, workspace_cancel_requested};
 pub(super) use recovery::{
     pending_workspace_for_stop, recover_workspace_cancellations, recover_workspaces,
+    resolve_failed_removal_tx,
 };
+use removal::removal_target;
 pub(super) use removal::{
     MISSING_WORKTREE_RESUBMIT_MS, WORKSPACE_REMOVAL_QUIET_MS, assignment_overlaps_workspace,
     require_workspace_owner_deletable, require_workspace_removable, workspace_has_borrowers,

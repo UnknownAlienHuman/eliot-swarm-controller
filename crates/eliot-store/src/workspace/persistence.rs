@@ -289,7 +289,7 @@ pub(crate) fn resolve_legacy_removal_tx(
     let id = &command.command.id;
     let eligible = |marker: &Value| Store::is_legacy_missing_branch_removal(marker, id);
     if command.target != Some(agent_num)
-        || command.command.generation != Some(proof.target_generation)
+        || removal_target(&command.command) != Some(proof.target_generation)
         || proof.phase != WorkspacePhase::Unknown
         || !command.command.outcome.as_ref().is_some_and(eligible)
         || !proof.outcome.as_ref().is_some_and(eligible)
@@ -304,7 +304,7 @@ pub(crate) fn resolve_legacy_removal_tx(
         )
         || load_workspace(tx, agent_num)?.as_ref() != Some(proof)
         || !load_agent_by_num(tx, agent_num)?.is_some_and(|agent| {
-            agent.generation == proof.target_generation
+            command.command.generation == Some(agent.generation)
                 && agent.is_terminal()
                 && agent.active_turn.is_none()
         })
@@ -359,13 +359,13 @@ pub(crate) fn reconcile_no_write_removal_tx(
         || record.command.verb != "worktree.remove"
         || record.command.method != "command.submit"
         || record.target != Some(agent_num)
-        || record.command.generation != Some(proof.target_generation)
+        || removal_target(&record.command) != Some(proof.target_generation)
         || proof.phase != WorkspacePhase::Unknown
         || !proof.outcome.as_ref().is_some_and(eligible)
         || !record.command.outcome.as_ref().is_some_and(eligible)
         || load_workspace(tx, agent_num)?.as_ref() != Some(proof)
         || !load_agent_by_num(tx, agent_num)?.is_some_and(|agent| {
-            agent.generation == proof.target_generation
+            record.command.generation == Some(agent.generation)
                 && agent.is_terminal()
                 && !agent.observe_only
                 && agent.active_turn.is_none()
