@@ -34,11 +34,13 @@ pub(crate) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
             {
                 Some(match harness {
                     Some(harness) => format!(
-                        "Sign in through {harness}, then verify and clear the Hold or select another route."
+                        "Sign in through {harness}, then run `swarm provider clear-hold {} --corrective-evidence credentials_updated`.",
+                        hold.scope,
                     ),
-                    None => {
-                        "Sign in to the harness for this Hold, or add another route.".to_owned()
-                    }
+                    None => format!(
+                        "Sign in to the harness for this Hold, then run `swarm provider clear-hold {} --corrective-evidence credentials_updated`.",
+                        hold.scope,
+                    ),
                 })
             }
             ProviderRestrictionKind::Quota | ProviderRestrictionKind::RateLimit => {
@@ -85,12 +87,6 @@ pub(super) fn sync_hold_wait_tx(
             route.route_id, hold.scope,
         ));
     } else if let Some(route) = route {
-        if hold.kind == ProviderRestrictionKind::Auth && wait.owner_action.is_some() {
-            wait.owner_action = Some(format!(
-                "Sign in through {}. Swarm will recheck the route after sign-in is verified.",
-                route.harness,
-            ));
-        }
         wait.next_step = format!(
             "{} account `{}`, route `{}`. {}",
             route.harness, route.account_id, route.route_id, wait.next_step,

@@ -46,10 +46,20 @@ impl Router {
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "owner projection reader failed"))??;
         for item in &mut projection.items {
-            if item.kind == OwnerInboxKind::HarnessAuth
-                && !super::auth_login::supports_login(&item.subject)
-            {
-                item.choices.retain(|choice| choice.method != "auth.login");
+            let mut removed_login = false;
+            item.choices.retain(|choice| {
+                if choice.method != "auth.login" {
+                    return true;
+                }
+                let supported = choice
+                    .args
+                    .get("harness")
+                    .and_then(Value::as_str)
+                    .is_some_and(super::auth_login::supports_login);
+                removed_login = removed_login || !supported;
+                supported
+            });
+            if removed_login && item.kind == OwnerInboxKind::HarnessAuth {
                 item.detail = Some("Use the harness's own sign-in to restore access.".to_owned());
             }
         }
