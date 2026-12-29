@@ -345,14 +345,20 @@ impl Router {
         projects: Option<super::settings_repair::PreparedProjects>,
     ) -> Result<eliot_core::api::SettingsSaveResponse> {
         let publication = self.inner.store.settings.write().await;
-        let (reply, events, rearmed_cleanup) = super::settings_repair::save(
+        let saved = super::settings_repair::save(
             &self.inner.data_root,
             &self.inner.store,
             request,
             policy,
             projects,
         )
-        .await?;
+        .await;
+        // Pending history fences claims for every section, even if the
+        // publication ultimately fails. Wake before any fallible readback.
+        if !request.dry_run && saved.as_ref().map_or(true, |(reply, ..)| reply.saved) {
+            self.signal_task_policy();
+        }
+        let (reply, events, rearmed_cleanup) = saved?;
         self.publish_locked(&events);
         if reply.saved
             && reply
@@ -439,22 +445,7 @@ impl Router {
             self.signal_progress();
         }
         if reply.saved && !request.dry_run {
-            use eliot_core::api::SettingsSection;
             self.signal_launch_wake();
-            if reply.changed_sections.iter().any(|section| {
-                matches!(
-                    section,
-                    SettingsSection::Profiles
-                        | SettingsSection::Routing
-                        | SettingsSection::Projects
-                        | SettingsSection::Accounts
-                        | SettingsSection::Daemon
-                        | SettingsSection::Proxies
-                        | SettingsSection::OwnerRules
-                )
-            }) {
-                self.signal_task_policy();
-            }
         }
         // The save committed above: a response that fails local validation
         // is an unknown effect, never a pre-admission rejection.

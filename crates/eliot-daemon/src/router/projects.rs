@@ -242,17 +242,9 @@ impl Router {
         require_owner(principal)?;
         let request: ProjectDiscoverRequest = params.decode()?;
         request.validate()?;
-        let policy = self.secret_policy_snapshot();
-        let (response, rearmed_cleanup) = project_discovery::discover_project(
-            &self.inner.data_root,
-            &self.inner.store,
-            std::path::Path::new(&request.workspace),
-            &policy,
-        )
-        .await?;
-        if rearmed_cleanup {
-            self.signal_progress();
-        }
+        let response =
+            project_discovery::discover_project(self, std::path::Path::new(&request.workspace))
+                .await?;
         request.validate_response(&response)?;
         RpcReply::encode_internal(response, "project discovery could not be encoded")
     }

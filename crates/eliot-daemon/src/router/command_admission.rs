@@ -1455,16 +1455,7 @@ impl Router {
         workspace: &std::path::Path,
     ) -> Result<Option<eliot_core::api::ProjectRegistrationView>> {
         if matches!(principal, Principal::Owner) {
-            let (response, rearmed_cleanup) = super::project_discovery::discover_project(
-                &self.inner.data_root,
-                &self.inner.store,
-                workspace,
-                &self.secret_policy_snapshot(),
-            )
-            .await?;
-            if rearmed_cleanup {
-                self.signal_progress();
-            }
+            let response = super::project_discovery::discover_project(self, workspace).await?;
             return Ok(response.project);
         }
         let Some(project) =

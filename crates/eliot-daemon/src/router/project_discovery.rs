@@ -13,16 +13,17 @@ use std::{collections::BTreeMap, path::Path};
 /// directory is a no-op; existing project settings and their allowlists are
 /// preserved.
 pub(super) async fn discover_project(
-    data_root: &Path,
-    store: &crate::rpc_latency::StoreLock,
+    router: &super::Router,
     workspace: &Path,
-    policy: &SecretPolicy,
-) -> Result<(ProjectDiscoverResponse, bool)> {
+) -> Result<ProjectDiscoverResponse> {
     use crate::config::settings;
 
     let Some((checkout, common_dir, linked)) = workspace_identity(workspace).await? else {
-        return Ok((ProjectDiscoverResponse { project: None }, false));
+        return Ok(ProjectDiscoverResponse { project: None });
     };
+    let data_root = &router.inner.data_root;
+    let store = &router.inner.store;
+    let policy = router.secret_policy_snapshot();
     let (revision, configured) = settings::project_configs_snapshot(data_root)?;
     let matching = matching_project(configured, &checkout, &common_dir, linked).await?;
     let registration_snapshot = if matching.is_none() {
@@ -30,12 +31,12 @@ pub(super) async fn discover_project(
         Some(settings::read_snapshot(
             data_root,
             Some(&[Profiles, Projects]),
-            policy,
+            &policy,
         )?)
     } else {
         None
     };
-    let _publication = store.settings.write().await;
+    let publication = store.settings.write().await;
     if settings::current_revision(data_root)? != revision {
         return Err(Error::new(
             ErrorCode::Conflict,
@@ -60,19 +61,27 @@ pub(super) async fn discover_project(
                     "project registration settings snapshot is missing",
                 )
             })?;
-            register_project(
+            let registration = register_project(
                 data_root,
                 store,
                 &checkout,
                 &common_dir,
                 revision.as_deref(),
-                policy,
+                &policy,
                 snapshot,
             )
-            .await?
+            .await;
+            if !matches!(registration, Ok((None, _))) {
+                router.signal_task_policy();
+            }
+            registration?
         }
     };
-    Ok((ProjectDiscoverResponse { project }, rearmed_cleanup))
+    drop(publication);
+    if rearmed_cleanup {
+        router.signal_progress();
+    }
+    Ok(ProjectDiscoverResponse { project })
 }
 
 /// Resolve an existing registration for a launch that cannot discover projects.

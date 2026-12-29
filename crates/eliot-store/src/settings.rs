@@ -55,8 +55,8 @@ pub(super) fn settings_revision(conn: &Connection) -> Result<i64> {
 
 // One compiled input per open daemon database. The slot never owns admission:
 // SQL checks the publication revision again inside the deciding transaction.
-// File reads and parsing happen before taking the slot, and the writer never
-// waits on a publisher. Older concurrent reads cannot undo a newer refresh.
+// File reads and parsing precede the lock. Readers wait only for the
+// in-memory swap; older refreshes cannot undo a newer publication.
 #[derive(Default)]
 pub(super) struct TaskRouting {
     next: std::sync::atomic::AtomicU64,
@@ -103,9 +103,10 @@ impl TaskRouting {
                 let revision = args.get::<i64>(0)?;
                 let role = args.get::<String>(1)?;
                 let after = args.get::<Option<String>>(2)?;
-                let Ok(slot) = input.input.try_read() else {
-                    return Ok(None);
-                };
+                let slot = input
+                    .input
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(accepted) = slot.as_ref() else {
                     return Ok(None);
                 };

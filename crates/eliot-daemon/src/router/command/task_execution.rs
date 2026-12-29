@@ -251,16 +251,12 @@ impl Router {
             candidate.author_family.as_deref(),
         )?;
 
-        match self
+        let events = self
             .inner
             .store
             .admit_task_aggregate_reviewer(&candidate, &choices, &operation_id(), &operation_id())
-            .await
-        {
-            Ok(events) => self.publish_locked(&events),
-            Err(error) if transient_admission_change(&error) => {}
-            Err(error) => return Err(error),
-        }
+            .await?;
+        self.publish_locked(&events);
         Ok(())
     }
 
@@ -311,7 +307,7 @@ impl Router {
             admission.route.executor_family.as_deref(),
         )?;
 
-        let result = self
+        let change = self
             .inner
             .store
             .admit_task_analyst(
@@ -321,12 +317,8 @@ impl Router {
                 &operation_id(),
                 &operation_id(),
             )
-            .await;
-        match result {
-            Ok(change) => self.publish_locked(&change.events),
-            Err(error) if transient_admission_change(&error) => {}
-            Err(error) => return Err(error),
-        }
+            .await?;
+        self.publish_locked(&change.events);
         Ok(())
     }
 
@@ -354,16 +346,12 @@ impl Router {
             op_id: operation_id(),
         };
 
-        match self
+        let events = self
             .inner
             .store
             .admit_task_reviewer(&scope, &admission.subject, &choices)
-            .await
-        {
-            Ok(events) => self.publish_locked(&events),
-            Err(error) if transient_admission_change(&error) => {}
-            Err(error) => return Err(error),
-        }
+            .await?;
+        self.publish_locked(&events);
         Ok(())
     }
 
@@ -2145,11 +2133,8 @@ impl Router {
             .await?;
         self.prepare_task_routing().await?;
         let mut store = self.inner.store.admission().await;
-        match store.claim_task(input, blocked, now_ms()) {
-            Ok(change) => self.publish_locked(&change.events),
-            Err(error) if transient_admission_change(&error) => return Ok(()),
-            Err(error) => return Err(error),
-        }
+        let change = store.claim_task(input, blocked, now_ms())?;
+        self.publish_locked(&change.events);
         Ok(())
     }
 
@@ -2339,14 +2324,9 @@ impl Router {
             task_id: task.task_id.clone(),
             expected_rev: task.rev,
         };
-        match self
-            .submit_task_manager(None, &request, &task, needs_owner)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(error) if transient_admission_change(&error) => Ok(()),
-            Err(error) => Err(error),
-        }
+        self.submit_task_manager(None, &request, &task, needs_owner)
+            .await?;
+        Ok(())
     }
 
     pub(in crate::router) async fn admit_task_manager(

@@ -27,8 +27,9 @@ struct TaskQueue {
     publication_at: Option<i64>,
     ready: HashSet<String>,
     deferred: HashSet<String>,
-    // A wake during reconciliation needs one more pass after it finishes.
-    reconciling: HashMap<String, bool>,
+    // Exact wakes always need another pass. Journal progress matters only
+    // if the worker parks after the controller already drained that wake.
+    reconciling: HashMap<String, (bool, watch::Receiver<()>)>,
     // Only a dispatch for this same Task can unblock its pending work.
     waiting: HashSet<String>,
     // Each no-op is fenced at its own post-dispatch Store snapshot.
@@ -202,6 +203,12 @@ impl TaskQueue {
     fn wake(&mut self, key: &str) {
         self.deferred.remove(key);
         self.ready.insert(key.to_owned());
+    }
+
+    fn finish_pass(&mut self, key: &str, (again, journal): (bool, watch::Receiver<()>)) {
+        if again || (self.deferred.contains(key) && matches!(journal.has_changed(), Ok(true))) {
+            self.wake(key);
+        }
     }
 
     fn arm_publication(&mut self, at: i64) {
@@ -399,7 +406,8 @@ impl Router {
                     .await?,
             );
         }
-        let mut journal = self.inner.store.task_control_journal.progress.subscribe();
+        let progress_tx = &self.inner.store.task_control_journal.progress;
+        let mut journal = progress_tx.subscribe();
         let mut publication = self.inner.publication_deadline.subscribe();
         let mut queue = TaskQueue {
             publication_at: *publication.borrow_and_update(),
@@ -425,13 +433,14 @@ impl Router {
         #[cfg(windows)]
         let mut instance_pending = HashSet::new();
         let mut progress = self.progress_receiver();
-        let mut dispatches: HashMap<Id, (String, TaskDispatch)> = HashMap::new();
+        let mut dispatches: HashMap<Id, (String, TaskDispatch, watch::Receiver<()>)> =
+            HashMap::new();
         loop {
             if *shutdown.borrow() {
                 return Ok(());
             }
             let mut in_flight = HashMap::new();
-            for (key, dispatch) in dispatches.values() {
+            for (key, dispatch, _) in dispatches.values() {
                 *in_flight.entry(key.clone()).or_default() |= dispatch.owns_runtime();
             }
             resource_retry.retain(|_, at| *at > Instant::now());
@@ -481,7 +490,7 @@ impl Router {
             }
             for key in std::mem::take(&mut queue.ready) {
                 queue.disarm(&key);
-                if let Some(again) = queue.reconciling.get_mut(&key) {
+                if let Some((again, _)) = queue.reconciling.get_mut(&key) {
                     *again = true;
                     continue;
                 }
@@ -490,8 +499,7 @@ impl Router {
                         queue.waiting.insert(key);
                     } else {
                         let starts = queue.exits.remove(&key).expect("pending exit");
-                        queue.reconciling.insert(key.clone(), false);
-                        self.spawn_task_recovery(&mut recoveries, key, starts);
+                        self.spawn_task_recovery(&mut queue, &mut recoveries, key, starts);
                     }
                     continue;
                 }
@@ -509,7 +517,9 @@ impl Router {
                     .get(&key)
                     .map(|rows| rows.keys().cloned().collect())
                     .unwrap_or_default();
-                queue.reconciling.insert(key.clone(), false);
+                queue
+                    .reconciling
+                    .insert(key.clone(), (false, progress_tx.subscribe()));
                 let worker = reconciles.spawn(async move {
                     router
                         .reconcile_task(&task, busy.is_none(), skipped, &bus)
@@ -588,6 +598,11 @@ impl Router {
                         })
                         .await
                 });
+            }
+            // Don't spend a buffered ACK on a future deferral. Workers
+            // already in flight keep their own cursor until finish_pass.
+            if queue.deferred.is_empty() {
+                journal.borrow_and_update();
             }
             tokio::select! {
                 Some(result) = dependency_read.join_next(), if !dependency_read.is_empty() => {
@@ -721,13 +736,14 @@ impl Router {
                         let (task, deferred) = result.map_err(|_| {
                             Error::new(ErrorCode::WorkerTaskFailed, "Task start recovery did not complete")
                         })??;
-                        let again = queue.reconciling.remove(&task).expect("active recovery");
-                        if deferred && !again {
-                            queue.deferred.insert(task);
+                        if deferred {
+                            queue.deferred.insert(task.clone());
                         } else {
                             // The initial rebuild may have preceded the recovery's last write.
                             queue.wake(&task);
                         }
+                        let pass = queue.reconciling.remove(&task).expect("active recovery");
+                        queue.finish_pass(&task, pass);
                         completed = recoveries.try_join_next();
                     }
                 }
@@ -737,7 +753,7 @@ impl Router {
                         let (id, result) = joined(worker);
                         let (key, busy) = claims.remove(&id).expect("registered reconciliation");
                         wakes.refresh.insert(key.clone());
-                        let again = queue.reconciling.remove(&key).expect("active reconciliation");
+                        let pass = queue.reconciling.remove(&key).expect("active reconciliation");
                         match result {
                             Ok(Some(dispatch)) if busy.is_none() || (dispatch.control() && busy == Some(false)) => {
                                 let router = self.clone();
@@ -745,10 +761,11 @@ impl Router {
                                 let work = dispatch.clone();
                                 let task = key.clone();
                                 let stop = shutdown.clone();
+                                let observed = progress_tx.subscribe();
                                 let worker = workers.spawn(async move {
                                     router.run_task_dispatch(&task, work, &workspaces, stop).await
                                 });
-                                dispatches.insert(worker.id(), (key.clone(), dispatch));
+                                dispatches.insert(worker.id(), (key.clone(), dispatch, observed));
                             }
                             Ok(_) if busy.is_some() => {
                                 // Never issue a control based on a snapshot that
@@ -760,9 +777,11 @@ impl Router {
                                 }
                             }
                             Ok(_) => {}
+                            // Still eligible is not a wake. A concurrent change
+                            // survives in pass; otherwise wait for its source.
                             Err(error) => self.defer_task_reconcile(&key, &error, &mut queue.deferred).await?,
                         }
-                        if again { queue.wake(&key); }
+                        queue.finish_pass(&key, pass);
                         completed = reconciles.try_join_next_with_id();
                     }
                 }
@@ -770,12 +789,11 @@ impl Router {
                     let mut completed = Some(first);
                     while let Some(worker) = completed {
                         let (id, result) = joined(worker);
-                        let (task, dispatch) = dispatches.remove(&id).expect("registered dispatch");
+                        let (task, dispatch, observed) = dispatches.remove(&id).expect("registered dispatch");
                         wakes.refresh.insert(task.clone());
-                        if queue.waiting.remove(&task) || queue.reconciling.contains_key(&task) {
-                            queue.ready.insert(task.clone());
-                        }
-                        self.finish_task_dispatch(&mut queue, &mut wakes, task, dispatch, result).await?;
+                        let again = queue.waiting.remove(&task) || queue.reconciling.contains_key(&task);
+                        self.finish_task_dispatch(&mut queue, &mut wakes, task.clone(), dispatch, result).await?;
+                        queue.finish_pass(&task, (again, observed));
                         completed = workers.try_join_next_with_id();
                     }
                 }
@@ -791,6 +809,17 @@ impl Router {
         dispatch: TaskDispatch,
         result: Result<bool>,
     ) -> Result<()> {
+        // A journal barrier or a lost analyst claim is not a no-op.
+        // Suppressing the unchanged row would mask the wake that unblocks it.
+        if let Err(error) = &result
+            && (error.failure_where.as_deref() == Some(eliot_store::Store::TASK_CONTROL_PENDING)
+                || matches!(dispatch, TaskDispatch::Analysis(_))
+                    && transient_admission_change(error))
+        {
+            return self
+                .defer_task_reconcile(&task, error, &mut queue.deferred)
+                .await;
+        }
         let failure = result.as_ref().err().map(|error| {
             let policy = self.secret_policy_snapshot();
             let (kind, id) = dispatch.key();
@@ -941,18 +970,20 @@ impl Router {
             .rearm_parked_git_resources(None, GitParkReason::OriginSweep)
             .await?;
         for (task, scopes) in by_task {
-            queue.reconciling.insert(task.clone(), false);
-            self.spawn_task_recovery(workers, task, scopes);
+            self.spawn_task_recovery(queue, workers, task, scopes);
         }
         Ok(())
     }
 
     fn spawn_task_recovery(
         &self,
+        queue: &mut TaskQueue,
         workers: &mut JoinSet<Result<(String, bool)>>,
         task: String,
         scopes: Vec<Recovery>,
     ) {
+        let journal = self.inner.store.task_control_journal.progress.subscribe();
+        queue.reconciling.insert(task.clone(), (false, journal));
         let router = self.clone();
         workers.spawn(async move {
             let mut failures = HashSet::new();

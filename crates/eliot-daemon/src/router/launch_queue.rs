@@ -452,16 +452,7 @@ impl Router {
                 "queued launch workspace is unavailable",
             )
         })?;
-        let (resolved, rearmed_cleanup) = super::project_discovery::discover_project(
-            &self.inner.data_root,
-            &self.inner.store,
-            &workspace,
-            &self.secret_policy_snapshot(),
-        )
-        .await?;
-        if rearmed_cleanup {
-            self.signal_progress();
-        }
+        let resolved = super::project_discovery::discover_project(self, &workspace).await?;
         // Match the normal launch identity for unregistered workspaces.
         Ok(resolved
             .project

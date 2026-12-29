@@ -132,7 +132,7 @@ impl Router {
         });
         let result = match selection {
             Ok((entries, selected)) if !selected.is_empty() => {
-                settings::remove_stale_projects(
+                let result = settings::remove_stale_projects(
                     &self.inner.data_root,
                     &self.inner.store,
                     revision,
@@ -140,7 +140,9 @@ impl Router {
                     &selected,
                     &policy,
                 )
-                .await
+                .await;
+                self.signal_task_policy();
+                result
             }
             Ok(_) => Ok(()),
             Err(error) => Err(error),

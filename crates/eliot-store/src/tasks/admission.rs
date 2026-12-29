@@ -540,12 +540,15 @@ impl Store {
         self.require_acknowledged_controls()
     }
 
+    pub const TASK_CONTROL_PENDING: &str = "store.task_control.pending";
+
     pub(crate) fn require_acknowledged_controls(&self) -> Result<()> {
         if let Some((seq, _, _)) = self.next_task_control(0)? {
             return Err(Error::new(
                 ErrorCode::Unavailable,
                 format!("Task control record {seq} must reach control.log before dispatch"),
-            ));
+            )
+            .with_where(Self::TASK_CONTROL_PENDING));
         }
         Ok(())
     }
