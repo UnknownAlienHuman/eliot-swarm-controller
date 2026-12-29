@@ -141,7 +141,7 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
 
 /// Wait only when the root is owned by this user and has a repairable ACL
 /// deviation. No credential, endpoint, or request is opened during the wait.
-pub(crate) async fn open_client_data_dir(data_dir: &Path) -> Result<DataDir> {
+pub async fn open_client_data_dir(data_dir: &Path) -> Result<DataDir> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         match DataDir::open_existing(data_dir) {

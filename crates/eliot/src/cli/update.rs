@@ -13,7 +13,7 @@ use super::support::{
     submit_request, wait_for_command,
 };
 use super::waits::WaitClient;
-use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms, repairable_data_dir_acl};
+use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms, open_client_data_dir};
 use eliot_core::api::discovery::{IdentityRequest, IdentityResponse, MethodHelpRequest};
 use eliot_core::api::{
     AgentGetRequest, AgentGetResponse, CommandGetRequest, DaemonRestartStatusRequest,
@@ -241,33 +241,13 @@ pub(super) async fn run_interrupting(
     .await
 }
 
-/// Wait up to two seconds for the live daemon's own ACL repair, the same
-/// bound the RPC startup wait uses. While a daemon serves, it remains the
-/// only repairer and the only notice writer; the CLI never repairs under it.
-async fn wait_for_daemon_acl_repair(path: &Path) -> Result<(), Failure> {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match eliot_daemon::DataDir::open_existing(path) {
-            Ok(_) => return Ok(()),
-            Err(error) if repairable_data_dir_acl(&error) && Instant::now() < deadline => {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "Update waits up to two seconds for the live daemon to repair a checked root, like the RPC startup wait."
-                )]
-                sleep(Duration::from_millis(100)).await;
-            }
-            Err(error) => return Err(Failure::for_read(error)),
-        }
-    }
-}
-
 /// Rollback usually runs while no daemon serves, so nothing else can repair
 /// the root it must read: repair locally and diagnose on the console. A
 /// still-running published candidate repairs itself first through the wait
 /// above and files its own notice. No inbox notice here — only the daemon
 /// may write the Store.
 async fn repair_offline_acl_root(path: &Path) -> Result<(), Failure> {
-    if wait_for_daemon_acl_repair(path).await.is_ok() {
+    if open_client_data_dir(path).await.is_ok() {
         return Ok(());
     }
     let removed =
@@ -294,7 +274,9 @@ async fn run_update(
     if !eliot_client::client_is_owner(&data_dir).map_err(Failure::for_read)? {
         return Err(Failure::new(3, "daemon update requires the local Owner"));
     }
-    wait_for_daemon_acl_repair(&data_dir).await?;
+    let _ = open_client_data_dir(&data_dir)
+        .await
+        .map_err(Failure::for_read)?;
     let (old, _) = require_running(&data_dir).await?;
     let identity: IdentityResponse =
         crate::cli::support::call_typed(&data_dir, "api.identity", &IdentityRequest::default())
@@ -1271,7 +1253,9 @@ async fn drain_prepared(
                 // The drain may have outlived the initial wait. Refuse
                 // before committing the restart; the live daemon owns
                 // any repair and its notice.
-                wait_for_daemon_acl_repair(path).await?;
+                let _ = open_client_data_dir(path)
+                    .await
+                    .map_err(Failure::for_read)?;
                 match call_shutdown(path, commit).await {
                     Ok(()) => return Ok(()),
                     Err(error) if error.code.as_deref() == Some("restart_busy") => error.message,
