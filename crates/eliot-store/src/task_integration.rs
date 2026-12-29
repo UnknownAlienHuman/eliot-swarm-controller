@@ -1691,8 +1691,13 @@ impl Store {
             .connection
             .query_row(
                 "SELECT CASE WHEN json_extract(admissions,'$.phase')='pin_failed' THEN outcome
+                         WHEN json_extract(admissions,'$.reason')='scan_finding' THEN coalesce((
+                           SELECT r.findings FROM check_runs r WHERE r.task_id=s.task_id AND r.rev=s.rev AND r.gen=s.gen
+                             AND r.check_id='secret_scan' AND r.status='failed' AND r.reason='secret_found'
+                             AND json_extract(r.command,'$.tip')=s.new_oid
+                           ORDER BY r.finished_at DESC LIMIT 1),'scan_finding')
                          ELSE json_extract(admissions,'$.reason') END
-             FROM integration_steps WHERE task_id=?1 AND rev=?2 AND gen=?3
+             FROM integration_steps s WHERE task_id=?1 AND rev=?2 AND gen=?3
                AND kind='checkpoint_branch' AND state IN ('failed','cancelled','done')
              ORDER BY updated_at DESC,id DESC LIMIT 1",
                 params![task.task_id, task.rev, task.r#gen],
@@ -1857,8 +1862,8 @@ impl Store {
         })
     }
 
-    /// Index paths once, with either a proven existing tip or preparation
-    /// of a scanned fast-forward. Neither transition arms a sender.
+    /// Retain a refused checkpoint, or index paths for an existing tip or
+    /// a scanned fast-forward. None of these transitions arms a sender.
     pub fn prepare_task_checkpoint_send(
         &mut self,
         id: &str,
@@ -1880,6 +1885,22 @@ impl Store {
                 || crate::check_runs::local_scan_custody_open_on(tx, &step.input.scope)?
             {
                 return Ok(None);
+            }
+            // The exact negative receipt is immutable and takes precedence
+            // over any shared pass. No remote observation is needed to retain it.
+            let scope = &step.input.scope;
+            if let Some(detail) = db!(tx.query_row(
+                "SELECT findings FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4
+                  AND check_id='secret_scan' AND command=?5 AND subject_key=?6 AND status='failed'
+                  ORDER BY attempt_n DESC LIMIT 1",
+                params![scope.task,scope.rev,scope.r#gen,scope.attempt_id,encode_json(scan_key)?,crate::check_runs::secret_scan_subject_key(scan_key)?],
+                |row| row.get::<_,Option<String>>(0),
+            ).optional()) {
+                let phase = TaskCheckpointPhase::Retained { reason: TaskCheckpointDisposition::ScanFinding };
+                let mut mail = Self::checkpoint_finding_tx(tx, scope, detail.as_deref()
+                    .unwrap_or("Remove the secret from the outgoing range before resubmitting."), limits, now)?;
+                mail.events.extend(retain_checkpoint_tx(tx, &step, None, "failed", "checkpoint_retained", &phase, now)?);
+                return Ok(Some(mail));
             }
             // Git proves the fast-forward and leases this exact OID. Only
             // final publication (which may replace history) needs ownership.
@@ -2207,17 +2228,7 @@ impl Store {
             {
                 return Ok(Vec::new());
             }
-            let changed = db!(tx.execute(
-                "UPDATE integration_steps SET state=?2,outcome=coalesce(outcome,?3),admissions=?4,updated_at=?5,
-                    sender_boot=NULL,sender_process=NULL,sender_armed=0
-                 WHERE id=?1 AND kind='checkpoint_branch' AND state IN ('planned','sending','unknown')
-                   AND admissions=?6 AND sender_boot IS ?7 AND sender_process IS ?8",
-                params![id,state,outcome,encode_json(&phase)?,now,encode_json(&expected.phase)?,
-                    expected.sender_boot,closed_sender.map(encode_json).transpose()?],
-            ));
-            if changed == 0 { return Ok(Vec::new()); }
-            Ok(vec![insert_task_event(tx, now, "task.checkpoint_disposition", &expected.input.scope.task,
-                json!({"task_id":expected.input.scope.task, "step_id":id, "tip":expected.tip, "disposition":phase}))?])
+            retain_checkpoint_tx(tx, expected, closed_sender, state, outcome, &phase, now)
         })
     }
 
@@ -2245,6 +2256,36 @@ impl Store {
             )) == 1)
         })
     }
+}
+
+fn retain_checkpoint_tx(
+    tx: &Transaction<'_>,
+    expected: &TaskCheckpointStep,
+    closed_sender: Option<&ProcessIdentity>,
+    state: &str,
+    outcome: &str,
+    phase: &TaskCheckpointPhase,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let id = &expected.input.scope.op_id;
+    let changed = db!(tx.execute(
+        "UPDATE integration_steps SET state=?2,outcome=coalesce(outcome,?3),admissions=?4,updated_at=?5,
+            sender_boot=NULL,sender_process=NULL,sender_armed=0
+         WHERE id=?1 AND kind='checkpoint_branch' AND state IN ('planned','sending','unknown')
+           AND admissions=?6 AND sender_boot IS ?7 AND sender_process IS ?8",
+        params![id,state,outcome,encode_json(phase)?,now,encode_json(&expected.phase)?,
+            expected.sender_boot,closed_sender.map(encode_json).transpose()?],
+    ));
+    if changed == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(vec![insert_task_event(
+        tx,
+        now,
+        "task.checkpoint_disposition",
+        &expected.input.scope.task,
+        json!({"task_id":expected.input.scope.task, "step_id":id, "tip":expected.tip, "disposition":phase}),
+    )?])
 }
 
 fn checkpoint_tip_saved_tx(

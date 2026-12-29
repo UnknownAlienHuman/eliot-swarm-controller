@@ -205,11 +205,14 @@ impl Router {
     ) -> Result<CheckpointProgress> {
         self.checkpoint_current_workspace(step).await?;
         let id = &step.input.scope.op_id;
-        match self
+        let Some((key, outcome)) = self
             .scan_pinned_task_checkpoint(id.clone(), shutdown.clone())
             .await?
-        {
-            Some((key, SecretScanOutcome::Passed)) => {
+        else {
+            return Ok(CheckpointProgress::Waiting);
+        };
+        let (old, paths) = match outcome {
+            SecretScanOutcome::Passed => {
                 // The executor can push while the scan runs. Observe origin
                 // only when we are ready to freeze the lease.
                 let git =
@@ -222,39 +225,41 @@ impl Router {
                 let mut paths = git.checkpoint_history_paths(base, &step.tip, &main).await?;
                 let policy = self.secret_policy_snapshot();
                 paths.retain(|path| !policy.contains_sensitive_output(path));
-                {
-                    let mut store = self.inner.store.admission().await;
-                    if let Some(mail) = store.prepare_task_checkpoint_send(
-                        id,
-                        old.as_deref(),
-                        &key,
-                        &paths,
-                        self.inner.mail.limits(),
-                        now_ms(),
-                    )? {
-                        if !mail.events.is_empty() {
-                            self.publish_locked(&mail.events);
-                            drop(store);
-                            self.signal_progress();
-                            let router = self.clone();
-                            tokio::spawn(async move { router.wake_recipients(&mail.value).await });
-                        }
-                        return Ok(CheckpointProgress::Advanced);
-                    }
-                }
-                self.retain_checkpoint(step, None, TaskCheckpointDisposition::SendAdmissionChanged)
-                    .await
+                (old, paths)
             }
-            Some((_, SecretScanOutcome::Finding)) => {
-                self.retain_checkpoint(step, None, TaskCheckpointDisposition::ScanFinding)
-                    .await
+            // Store checks the failed receipt for this exact key and retains
+            // the pin together with the notification to the live executor.
+            SecretScanOutcome::Finding(_) => (None, Vec::new()),
+            SecretScanOutcome::Unavailable => {
+                return self
+                    .retain_checkpoint(step, None, TaskCheckpointDisposition::ScanUnavailable)
+                    .await;
             }
-            Some((_, SecretScanOutcome::Unavailable)) => {
-                self.retain_checkpoint(step, None, TaskCheckpointDisposition::ScanUnavailable)
-                    .await
+        };
+        let mail = self
+            .inner
+            .store
+            .admission()
+            .await
+            .prepare_task_checkpoint_send(
+                id,
+                old.as_deref(),
+                &key,
+                &paths,
+                self.inner.mail.limits(),
+                now_ms(),
+            )?;
+        if let Some(mail) = mail {
+            if !mail.events.is_empty() {
+                self.publish_locked(&mail.events);
+                self.signal_progress();
+                let router = self.clone();
+                tokio::spawn(async move { router.wake_recipients(&mail.value).await });
             }
-            None => Ok(CheckpointProgress::Waiting),
+            return Ok(CheckpointProgress::Advanced);
         }
+        self.retain_checkpoint(step, None, TaskCheckpointDisposition::SendAdmissionChanged)
+            .await
     }
 
     async fn send_prepared_checkpoint(

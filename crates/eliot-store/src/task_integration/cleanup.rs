@@ -285,6 +285,7 @@ impl Store {
             }
             require_cleanup_workspace_tx(tx, &step, false)?;
             require_cleanup_writers_closed(tx, &step)?;
+            crate::check_runs::record_wip_finding_tx(tx, &workspace.scope, &wip)?;
             step.admission.removal_wip = Some(wip);
             retain_cleanup_admission_tx(tx, params![id, encode_json(&step.admission)?])
         })

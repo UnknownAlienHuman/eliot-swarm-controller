@@ -15,10 +15,7 @@ impl Router {
             .await
         {
             Ok(Some(TaskSecretScan::Passed(key))) => return Ok(Some(key)),
-            Ok(Some(TaskSecretScan::Unavailable(detail))) => {
-                (SecretScanOutcome::Unavailable, detail)
-            }
-            Ok(Some(TaskSecretScan::Finding)) => (SecretScanOutcome::Finding, None),
+            Ok(Some(TaskSecretScan::Refused(outcome, detail))) => (outcome, detail),
             Ok(None) => return Ok(None),
             Err(error) if error.code == ErrorCode::CustodyUnproven => {
                 (SecretScanOutcome::Unavailable, None)
@@ -82,7 +79,7 @@ impl Router {
             .ok_or_else(unfinished)?;
         let (mut store, _admission) = self.lock_after_task_controls().await?;
         let (saved, events) =
-            store.settle_secret_scan(scope, &prepared.key, &id, outcome, now_ms())?;
+            store.settle_secret_scan(scope, &prepared.key, &id, outcome.clone(), now_ms())?;
         self.publish_locked(&events);
         if !events.is_empty() {
             return Ok(None);
@@ -115,10 +112,10 @@ impl Router {
             Err(error) => {
                 let detail = self.safe_task_check_error(&error);
                 let detail = eliot_core::api::truncate_bytes(&detail, 512).0;
-                return Ok(Some(TaskSecretScan::Unavailable(Some(format!(
-                    "{}: {detail}",
-                    error.code.as_str()
-                )))));
+                return Ok(Some(TaskSecretScan::Refused(
+                    SecretScanOutcome::Unavailable,
+                    Some(format!("{}: {detail}", error.code.as_str())),
+                )));
             }
         };
         let Some(outcome) = self
@@ -129,8 +126,7 @@ impl Router {
         };
         Ok(Some(match outcome {
             SecretScanOutcome::Passed => TaskSecretScan::Passed(prepared.key),
-            SecretScanOutcome::Finding => TaskSecretScan::Finding,
-            SecretScanOutcome::Unavailable => TaskSecretScan::Unavailable(None),
+            refused => TaskSecretScan::Refused(refused, None),
         }))
     }
 }

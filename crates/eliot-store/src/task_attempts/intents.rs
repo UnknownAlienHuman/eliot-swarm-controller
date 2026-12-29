@@ -108,6 +108,10 @@ pub struct TaskWip {
     pub parent: String,
     pub commit: String,
     pub scan: core::api::SecretScanKey,
+    // Only carried into the planning transaction. CheckRun owns the finding;
+    // keep the strict Stop and cleanup JSON readable by earlier releases.
+    #[serde(skip)]
+    pub finding: Option<String>,
 }
 
 impl TaskWip {
@@ -1391,8 +1395,7 @@ impl Store {
         Ok(false)
     }
 
-    /// Freeze the exact scanner-approved commit before referencing it in
-    /// Git. A retry can only publish this same object.
+    /// Freeze the exact local commit before creating its write-once ref.
     pub fn plan_task_wip(
         &mut self,
         start: &CommandScope,
@@ -1434,10 +1437,13 @@ impl Store {
                     "Task WIP plan no longer owns this writer",
                 ));
             }
-            db!(tx.execute(
+            let changed = db!(tx.execute(
                 "UPDATE task_runtime_intents SET wip_json=?2 WHERE op_id=?1 AND wip_json IS NULL",
                 params![start.op_id, encoded],
             ));
+            if changed == 1 {
+                check_runs::record_wip_finding_tx(tx, start, wip)?;
+            }
             Ok(())
         })
     }

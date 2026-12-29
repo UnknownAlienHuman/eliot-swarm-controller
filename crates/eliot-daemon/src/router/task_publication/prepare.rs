@@ -507,13 +507,7 @@ impl Router {
                     )
                     .await?
                 else {
-                    return if *shutdown.borrow() {
-                        Ok(PublicationProgress::Idle)
-                    } else {
-                        self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                            .await
-                            .map(|()| PublicationProgress::Idle)
-                    };
+                    return Ok(PublicationProgress::Idle);
                 };
                 match run {
                     Some(run) => {

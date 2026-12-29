@@ -577,7 +577,7 @@ impl TaskExecutionState {
                 .is_some_and(TaskBlocker::is_hold)
     }
 
-    pub fn held_edit_can_resume(&self, legacy_scope_repaired: bool) -> bool {
+    pub fn held_edit_can_resume(&self, result_rework: bool) -> bool {
         self.status == TaskStatus::Held
             && (self.executor_blocked()
                 || matches!(
@@ -591,7 +591,10 @@ impl TaskExecutionState {
                             | "gate:analysis_verdict"
                     )
                 )
-                || (self.held_reason.as_deref() == Some("infra") && legacy_scope_repaired))
+                || (matches!(
+                    self.held_reason.as_deref(),
+                    Some("infra" | "blocked:secret_scan")
+                ) && result_rework))
     }
 }
 
@@ -902,7 +905,8 @@ pub enum TaskEditRuntime {
     },
     Held {
         aggregate: bool,
-        legacy_scope_repaired: bool,
+        #[serde(rename = "legacy_scope_repaired")]
+        result_rework: bool,
         resume: Option<Box<(TaskAttempt, TaskCheckContinuation)>>,
         stop_op_id: String,
     },
@@ -1731,7 +1735,7 @@ pub fn reduce_task_execution(
                 TaskStatus::Held => {
                     let Some(TaskEditRuntime::Held {
                         aggregate,
-                        legacy_scope_repaired,
+                        result_rework,
                         resume,
                         stop_op_id,
                     }) = runtime
@@ -1740,18 +1744,15 @@ pub fn reduce_task_execution(
                             "held Task edit requires held runtime facts",
                         ));
                     };
-                    let can_resume =
-                        !aggregate && state.held_edit_can_resume(*legacy_scope_repaired);
+                    let can_resume = !aggregate && state.held_edit_can_resume(*result_rework);
                     let rule = match (*aggregate, hold, resume.is_some()) {
                         (true, _, _) => EDIT_HELD_AGGREGATE,
-                        (false, Some("infra"), true) if *legacy_scope_repaired => {
-                            EDIT_HELD_SCOPE_RESUME
-                        }
-                        (false, Some("infra"), false) if *legacy_scope_repaired => {
-                            EDIT_HELD_SCOPE_READY
-                        }
+                        (false, Some("infra"), true) if *result_rework => EDIT_HELD_SCOPE_RESUME,
+                        (false, Some("infra"), false) if *result_rework => EDIT_HELD_SCOPE_READY,
                         (false, Some(reason), retain)
-                            if reason == "analysis" || TaskBlocker::is_hold(reason) =>
+                            if reason == "analysis"
+                                || TaskBlocker::is_hold(reason)
+                                || (reason == "blocked:secret_scan" && *result_rework) =>
                         {
                             if retain {
                                 EDIT_HELD_RESUME

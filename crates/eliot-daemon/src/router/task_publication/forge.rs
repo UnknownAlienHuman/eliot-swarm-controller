@@ -45,12 +45,7 @@ impl Router {
             )
             .await?;
         let Some(scan) = scan else {
-            return if *shutdown.borrow() {
-                Ok(())
-            } else {
-                self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                    .await
-            };
+            return Ok(());
         };
         match git.ancestor(old_oid, new_oid).await {
             Ok(true) => {}
@@ -269,10 +264,7 @@ impl Router {
             }
         };
         let Some(scan) = scan else {
-            return self
-                .finish_unsent_forge_scan(step, &shutdown)
-                .await
-                .map(|()| PublicationProgress::Idle);
+            return Ok(PublicationProgress::Idle);
         };
         if !match git.ancestor(&step.candidate.base, &new_oid).await {
             Ok(value) => value,
@@ -450,10 +442,7 @@ impl Router {
             }
         };
         let Some(scan) = scan else {
-            return self
-                .finish_unsent_forge_scan(step, &shutdown)
-                .await
-                .map(|()| PublicationProgress::Idle);
+            return Ok(PublicationProgress::Idle);
         };
         if !match git.ancestor(&step.candidate.base, &new_oid).await {
             Ok(value) => value,
@@ -637,18 +626,6 @@ impl Router {
         self.publish_locked(&events);
         self.cleanup_publication_view(&step.id);
         Ok(())
-    }
-
-    async fn finish_unsent_forge_scan(
-        &self,
-        step: &TaskIntegrationStep,
-        shutdown: &watch::Receiver<bool>,
-    ) -> Result<()> {
-        if *shutdown.borrow() {
-            return Ok(());
-        }
-        self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-            .await
     }
 
     async fn settle_forge(

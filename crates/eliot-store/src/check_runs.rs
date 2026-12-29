@@ -230,11 +230,20 @@ impl TaskCheckOutcome {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SecretScanOutcome {
     Passed,
-    Finding,
+    Finding(String),
     Unavailable,
+}
+
+impl SecretScanOutcome {
+    fn finding(&self) -> Option<&str> {
+        match self {
+            Self::Finding(detail) => Some(detail),
+            _ => None,
+        }
+    }
 }
 
 pub enum SecretScanWork {
@@ -727,10 +736,10 @@ impl Store {
                 Some(key) => ("running", encode_json(key)?),
                 None => ("queued", encode_json(&retry.result)?),
             };
-            let (status, exit, reason) = match (qualified, outcome, diagnostic) {
+            let (status, exit, reason) = match (qualified, &outcome, diagnostic) {
                 (false, _, _) => ("superseded", None, None),
                 (_, SecretScanOutcome::Passed, _) => ("passed", Some(0), None),
-                (_, SecretScanOutcome::Finding, _) => {
+                (_, SecretScanOutcome::Finding(..), _) => {
                     ("failed", Some(42), Some("secret_found".to_owned()))
                 }
                 (_, SecretScanOutcome::Unavailable, detail) => (
@@ -743,7 +752,7 @@ impl Store {
                 ),
             };
             let changed = db!(tx.execute(
-                "UPDATE check_runs SET status=?8,exit_code=?9,reason=?10,finished_at=?11,local_receipt=NULL
+                "UPDATE check_runs SET status=?8,exit_code=?9,reason=?10,finished_at=?11,local_receipt=NULL,findings=?12
                  WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5 AND status=?6
                    AND command=?7 AND check_id='secret_scan'",
                 params![
@@ -757,7 +766,8 @@ impl Store {
                     status,
                     exit,
                     reason,
-                    now
+                    now,
+                    outcome.finding()
                 ],
             ));
             if changed != 1 {
@@ -1498,21 +1508,21 @@ impl Store {
                 return Ok(Some(SecretScanWork::Settled(SecretScanOutcome::Passed)));
             }
             let subject_key = secret_scan_subject_key(key)?;
-            let previous: Option<(String, bool)> = db!(tx.query_row(
-                "SELECT status,reason IS 'scanner_exit_without_result' FROM check_runs
+            let previous: Option<(String, bool, Option<String>)> = db!(tx.query_row(
+                "SELECT status,reason IS 'scanner_exit_without_result',findings FROM check_runs
                  WHERE check_id='secret_scan' AND task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4
                    AND subject_key=?5 AND command=?6 AND status IN ('failed','error')
                  ORDER BY attempt_n DESC LIMIT 1",
                 params![scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject_key,encode_json(key)?],
-                |row| Ok((row.get(0)?,row.get(1)?)),
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
             ).optional());
-            if let Some((status, interrupted)) = previous {
+            if let Some((status, interrupted, detail)) = previous {
                 let cloud_retry = !interrupted && status == "error"
                     && state.status == TaskStatus::Held
                     && state.held_reason.as_deref() == Some("infra:cloud_import");
                 if !cloud_retry {
                     return Ok(Some(SecretScanWork::Settled(if status == "failed" {
-                        SecretScanOutcome::Finding
+                        SecretScanOutcome::Finding(detail.unwrap_or_else(|| "Remove the secret from the frozen range before resubmitting.".into()))
                     } else {
                         SecretScanOutcome::Unavailable
                     })));
@@ -1546,13 +1556,13 @@ impl Store {
             }
             let (status, exit, reason) = match outcome {
                 SecretScanOutcome::Passed => ("passed", Some(0), None),
-                SecretScanOutcome::Finding => ("failed", Some(42), Some("secret_found")),
+                SecretScanOutcome::Finding(..) => ("failed", Some(42), Some("secret_found")),
                 SecretScanOutcome::Unavailable => {
                     ("error", None, Some("scanner_unavailable_or_unknown"))
                 }
             };
             let changed = db!(tx.execute(
-                "UPDATE check_runs SET status=?7,exit_code=?8,reason=?9,finished_at=?10,local_receipt=NULL
+                "UPDATE check_runs SET status=?7,exit_code=?8,reason=?9,finished_at=?10,local_receipt=NULL,findings=?12
                  WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5
                    AND subject_key=?6 AND check_id='secret_scan' AND status='running'
                    AND id GLOB 'secret-scan-first-*' AND command=?11 AND local_receipt IS NOT NULL",
@@ -1567,7 +1577,8 @@ impl Store {
                     exit,
                     reason,
                     now,
-                    encode_json(key)?
+                    encode_json(key)?,
+                    outcome.finding()
                 ],
             ));
             let events = if changed == 1 && state.status == TaskStatus::Checking {
@@ -1615,7 +1626,7 @@ impl Store {
     ) -> Result<Vec<Event>> {
         let (disposition, event_kind) = match outcome {
             SecretScanOutcome::Passed => return Ok(Vec::new()),
-            SecretScanOutcome::Finding => {
+            SecretScanOutcome::Finding(..) => {
                 (TaskCheckTransition::SecretFound, "task.secret_scan_finding")
             }
             SecretScanOutcome::Unavailable => (
@@ -1649,7 +1660,7 @@ impl Store {
                 now,
                 event_kind,
                 &scope.task,
-                json!({"scope":scope}),
+                json!({"scope":scope,"detail":outcome.finding()}),
             )?);
             Ok(events)
         } else {
@@ -1702,8 +1713,27 @@ fn sync_check_stall_wait_tx(
     )
 }
 
-fn secret_scan_subject_key(key: &SecretScanKey) -> Result<String> {
+pub(super) fn secret_scan_subject_key(key: &SecretScanKey) -> Result<String> {
     Ok(core::task_revision_digest(encode_json(key)?.as_bytes()))
+}
+
+/// Local retention can record a failure but never grants a clean receipt.
+pub(crate) fn record_wip_finding_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    wip: &TaskWip,
+) -> Result<()> {
+    let Some(detail) = &wip.finding else {
+        return Ok(());
+    };
+    db!(tx.execute(
+        "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,exit_code,reason,findings,finished_at)
+         SELECT ?1,?2,?3,?4,?5,?6,'secret_scan',COALESCE(MAX(attempt_n),0)+1,'failed',?7,42,'secret_found',?8,CAST(unixepoch('subsec')*1000 AS INTEGER)
+         FROM check_runs WHERE task_id=?2 AND rev=?3 AND gen=?4 AND subject_key=?6 AND check_id='secret_scan'",
+        params![format!("secret-scan-wip-{}",ulid::Ulid::generate()),scope.task,scope.rev,scope.r#gen,
+            scope.attempt_id,secret_scan_subject_key(&wip.scan)?,encode_json(&wip.scan)?,detail],
+    ));
+    Ok(())
 }
 
 pub(crate) fn clean_secret_scan_receipt_on(

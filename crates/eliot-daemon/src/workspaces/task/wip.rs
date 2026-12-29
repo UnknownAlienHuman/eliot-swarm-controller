@@ -207,23 +207,19 @@ pub(crate) async fn prepare_task_wip(
         &commit,
     )
     .await?;
-    match prepared.run(policy, shutdown).await {
-        eliot_store::SecretScanOutcome::Passed => {}
-        eliot_store::SecretScanOutcome::Finding => {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Task WIP commit contains a secret finding",
-            ));
-        }
+    let finding = match prepared.run(policy, shutdown).await {
+        eliot_store::SecretScanOutcome::Passed => None,
+        eliot_store::SecretScanOutcome::Finding(detail) => Some(detail),
         eliot_store::SecretScanOutcome::Unavailable => {
             return Err(unavailable("Task WIP commit secret scan is unavailable"));
         }
-    }
+    };
 
     Ok(Some(eliot_store::TaskWip {
         parent: head,
         commit,
         scan: prepared.key,
+        finding,
     }))
 }
 

@@ -326,7 +326,7 @@ impl WorkspaceManager {
         let wip = if let Some(wip) = retained {
             wip
         } else {
-            let Some(wip) = self
+            let Some(mut wip) = self
                 .prepare_workspace_wip(workspace, shutdown.clone())
                 .await?
             else {
@@ -334,6 +334,7 @@ impl WorkspaceManager {
             };
             let plan = wip.prepare_plan()?;
             self.inner.store.apply((&start, identity, plan)).await?;
+            wip.finding = None;
             wip
         };
         if *shutdown.borrow() {

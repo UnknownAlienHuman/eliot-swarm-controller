@@ -3,6 +3,7 @@ use super::*;
 pub(crate) const TASK_INFRA_FIXED_METHOD: &str = "task.infra_fixed";
 
 pub(crate) const TASK_REPLACEMENT_DISK_WAIT: &str = "replacement_disk_reserve";
+pub(crate) const HANDOFF_WITHHELD: &str = "Local commit withheld from handoff.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -11,16 +11,30 @@ fn edit_task_execution_tx(
     let active = matches!(state.status, TaskStatus::Claimed | TaskStatus::Running);
     let runtime = if state.status == TaskStatus::Held {
         let aggregate = definition.mode == TaskMode::Aggregate;
-        let legacy_scope_repaired = !aggregate
-            && state.held_reason.as_deref() == Some("infra")
-            && super::tasks::legacy_task_scope_repaired_on(tx, task_id, &definition.scope)?;
-        let resume = if !aggregate && state.held_edit_can_resume(legacy_scope_repaired) {
+        let mut text = "Read the revised Task definition before continuing.".to_owned();
+        // Read the exact result before the edit clears it. A rescan of an
+        // unchanged revision remains an Owner retry, not an executor turn.
+        let result_rework = match state.held_reason.as_deref() {
+            Some("infra") if !aggregate => {
+                tasks::legacy_task_scope_repaired_on(tx, task_id, &definition.scope)?
+            }
+            Some(reason @ "blocked:secret_scan")
+                if !aggregate
+                    && check_runs::local_secret_scan_hold_on(tx, &state, reason)?.is_some()
+                    && let Some(detail) = tasks::blocked_scan_finding_on(tx, task_id)? =>
+            {
+                text.push_str(&format!("\n{}", core::fence_untrusted_text(&detail)));
+                true
+            }
+            _ => false,
+        };
+        let resume = if !aggregate && state.held_edit_can_resume(result_rework) {
             task_held_resume_on(
                 tx,
                 &state,
                 definition,
                 format!("edit-resume-{}", request.id),
-                "Read the revised Task definition before continuing.",
+                &text,
             )?
             .map(Box::new)
         } else {
@@ -28,7 +42,7 @@ fn edit_task_execution_tx(
         };
         Some(TaskEditRuntime::Held {
             aggregate,
-            legacy_scope_repaired,
+            result_rework,
             resume,
             stop_op_id: format!("edit-stop-{}", request.id),
         })

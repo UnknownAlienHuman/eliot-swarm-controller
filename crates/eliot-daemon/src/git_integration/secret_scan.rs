@@ -3,9 +3,11 @@ use super::*;
 
 const SECRET_SCANNER: &str = "betterleaks";
 const MAX_SECRET_SCAN_CONFIG_BYTES: usize = 16 * 1024;
-const PUBLICATION_SCAN_ARGS: [&str; 9] = [
+const PUBLICATION_SCAN_ARGS: [&str; 11] = [
     "stdin",
     "--silent",
+    "--jsonl",
+    "--output=-",
     "--no-color",
     "--redact=100",
     "--log-level=warn",
@@ -164,7 +166,7 @@ impl PreparedSecretScan {
             None,
         )
         .await;
-        let mut outcome = settled_secret_scan_outcome(output)?;
+        let mut outcome = settled_secret_scan_outcome(output, &policy, "Git range")?;
         if outcome == SecretScanOutcome::Passed
             && let Some(text) = &self.publication_text
         {
@@ -184,13 +186,13 @@ impl PreparedSecretScan {
             let output = crate::scripts::process::run_check_process(
                 command,
                 text.clone(),
-                policy,
+                policy.clone(),
                 shutdown,
                 lease,
                 None,
             )
             .await;
-            outcome = settled_secret_scan_outcome(output)?;
+            outcome = settled_secret_scan_outcome(output, &policy, "publication text")?;
         }
         if outcome != SecretScanOutcome::Unavailable
             && executable_digest(&self.scanner, None)
@@ -205,7 +207,11 @@ impl PreparedSecretScan {
     }
 }
 
-fn settled_secret_scan_outcome(output: ProcessOutcome) -> Option<eliot_store::SecretScanOutcome> {
+fn settled_secret_scan_outcome(
+    output: ProcessOutcome,
+    policy: &SecretPolicy,
+    source: &str,
+) -> Option<eliot_store::SecretScanOutcome> {
     let closed = match &output {
         ProcessOutcome::Completed(capture) => capture.custody_proven(),
         ProcessOutcome::NotSpawned(_) | ProcessOutcome::ProgramUnrunnable(_) => true,
@@ -220,10 +226,14 @@ fn settled_secret_scan_outcome(output: ProcessOutcome) -> Option<eliot_store::Se
         ProcessOutcome::Failed { capture: None, .. } => false,
         ProcessOutcome::Unknown { quiescent, .. } => *quiescent,
     };
-    closed.then(|| secret_scan_outcome(output))
+    closed.then(|| secret_scan_outcome(output, policy, source))
 }
 
-fn secret_scan_outcome(output: ProcessOutcome) -> eliot_store::SecretScanOutcome {
+fn secret_scan_outcome(
+    output: ProcessOutcome,
+    policy: &SecretPolicy,
+    source: &str,
+) -> eliot_store::SecretScanOutcome {
     use eliot_store::SecretScanOutcome;
     // Even redacted scanner output can contain sensitive paths and rule text.
     match output {
@@ -238,10 +248,39 @@ fn secret_scan_outcome(output: ProcessOutcome) -> eliot_store::SecretScanOutcome
             SecretScanOutcome::Passed
         }
         ProcessOutcome::Failed {
-            reason: ProcessFailure::Exit,
+            reason: ProcessFailure::Exit | ProcessFailure::OutputLimit,
             capture: Some(capture),
-        } if capture.status.code() == Some(42) && capture.custody_proven() => {
-            SecretScanOutcome::Finding
+        } if capture.custody_proven()
+            && (capture.status.code() == Some(42) || !capture.stdout_complete) =>
+        {
+            // Exit 42 is authoritative even if the diagnostic cannot be decoded.
+            // Never forward a match, context, description or raw scanner output.
+            let location = capture.stdout.split(|b| *b == b'\n').find_map(|line| {
+                let record: serde_json::Value = serde_json::from_slice(line).ok()?;
+                let finding = &record["finding"];
+                let rule = policy.redact_bounded(finding["rule_id"].as_str()?, 160);
+                let location = &finding["location"];
+                let line = location["start_line"].as_u64()?;
+                // The publication scan receives the one-line title, a blank
+                // separator, then the body. Report field-relative positions.
+                let (path, line) = match location["path"].as_str() {
+                    Some(path) if !path.is_empty() => (path.trim_end(), line),
+                    _ if source == "publication text" && line >= 3 => ("PR body", line - 2),
+                    _ if source == "publication text" => ("PR title", line),
+                    _ => (source, line),
+                };
+                let path = policy.redact_bounded(path, 768);
+                Some(format!("{path:?}:{line} ({rule:?})"))
+            });
+            // A bounded stream may contain a complete finding before it fills.
+            // Such evidence can only refuse a scan, never authorize a send.
+            if capture.status.code() != Some(42) && location.is_none() {
+                return SecretScanOutcome::Unavailable;
+            }
+            let location = location.as_deref().unwrap_or(source);
+            SecretScanOutcome::Finding(format!(
+                "Betterleaks: {location}. Remove the match from the entire outgoing history or publication text before resubmitting. Rotate any exposed credential."
+            ))
         }
         _ => SecretScanOutcome::Unavailable,
     }
@@ -428,10 +467,12 @@ async fn prepare_bound(
     })
 }
 
-fn secret_scan_args(revision: &str) -> [&str; 14] {
+fn secret_scan_args(revision: &str) -> [&str; 16] {
     [
         "git",
         "--silent",
+        "--jsonl",
+        "--output=-",
         "--no-color",
         "--redact=100",
         "--log-level=warn",

@@ -39,8 +39,7 @@ enum TurnControl<'a> {
 
 enum TaskSecretScan {
     Passed(SecretScanKey),
-    Unavailable(Option<String>),
-    Finding,
+    Refused(SecretScanOutcome, Option<String>),
 }
 
 // A cancellation receipt can include the preceding hold in its control hash.
@@ -1652,7 +1651,7 @@ impl Router {
         } else if let Some(binding) = remote {
             let outcome = self.import_remote_task_result(&binding, shutdown).await;
             let error = match outcome {
-                Ok(Some(SecretScanOutcome::Finding)) => None,
+                Ok(Some(SecretScanOutcome::Finding(..))) => None,
                 Ok(Some(SecretScanOutcome::Unavailable)) => Some(ErrorCode::Unavailable),
                 Err(error) => Some(error.code),
                 Ok(_) => return Ok(true),
@@ -1980,10 +1979,7 @@ impl Router {
             .await?
         {
             Some(TaskSecretScan::Passed(key)) => key,
-            Some(TaskSecretScan::Finding) => return Ok(Some(SecretScanOutcome::Finding)),
-            Some(TaskSecretScan::Unavailable(_)) => {
-                return Ok(Some(SecretScanOutcome::Unavailable));
-            }
+            Some(TaskSecretScan::Refused(outcome, _)) => return Ok(Some(outcome)),
             None => return Ok(None),
         };
         let change = self

@@ -59,6 +59,25 @@ impl Store {
                 fence(&detail)
             ));
         }
+        // An edit can replace a parked executor instead of resuming it.
+        // Carry the refusal of the preceding revision, never its raw output.
+        if scope.rev > 1
+            && scope.r#gen > 1
+            && let Some(detail) = db!(conn.query_row(
+                "SELECT coalesce(json_extract(data,'$.detail'),json_extract(data,'$.error_message'))
+                 FROM events WHERE source='daemon' AND (
+                   (kind='task.secret_scan_finding' AND json_extract(data,'$.scope.task')=?1
+                    AND json_extract(data,'$.scope.rev')=?2 AND json_extract(data,'$.scope.gen')=?3)
+                   OR (kind='task.publication_blocked' AND json_extract(data,'$.task_id')=?1
+                    AND json_extract(data,'$.rev')=?2 AND json_extract(data,'$.gen')=?3
+                    AND json_extract(data,'$.error_where')='publication.admission.secret_scan'))
+                 ORDER BY seq DESC LIMIT 1",
+                params![scope.task,scope.rev-1,scope.r#gen-1], |row| row.get::<_,Option<String>>(0)
+            ).optional())
+            .flatten()
+        {
+            text.push_str(&format!("\n\nPrevious scan refusal:\n{}", fence(&detail)));
+        }
         if let Some(handoff) = workspace {
             text.push_str(&format!(
                 "\n\nTask handoff from executor Attempt {} (generation {}, revision {}). \

@@ -1261,33 +1261,53 @@ impl Router {
     ) -> Result<Option<eliot_core::api::SecretScanKey>> {
         let lock = self.inner.workspaces.check_lock(&step.transport.common_dir);
         let _guard = lock.lock().await;
-        let Some((scan, policy)) = self
+        let prepared = self
             .prepare_integration_scan(
                 step,
                 range,
                 publication_text,
                 previous.passed.take().map(|(_, scan)| scan),
             )
-            .await
-        else {
-            return Ok(None);
-        };
-        let id = step.id.clone();
-        let scope = self
-            .read_snapshot(move |store| store.integration_scan_scope(&id))
-            .await?;
-        // Reuse only the preparation. Store still verifies scope, unresolved
-        // custody and the exact clean receipt for every Step.
-        if self.run_task_scan(&scope, &scan, policy, shutdown).await?
-            != Some(SecretScanOutcome::Passed)
-        {
-            return Ok(None);
+            .await;
+        let mut finding = None;
+        if let Some((scan, policy)) = prepared {
+            let id = step.id.clone();
+            let scope = self
+                .read_snapshot(move |store| store.integration_scan_scope(&id))
+                .await?;
+            // Only reuse preparation. Store checks the exact receipt at each Step.
+            match self
+                .run_task_scan(&scope, &scan, policy, shutdown.clone())
+                .await?
+            {
+                Some(SecretScanOutcome::Passed) => {
+                    let key = scan.key.clone();
+                    if let Some(text) = publication_text {
+                        previous.passed = Some((text.clone(), scan));
+                    }
+                    return Ok(Some(key));
+                }
+                Some(SecretScanOutcome::Finding(detail)) => finding = Some(detail),
+                _ => {}
+            }
         }
-        let key = scan.key.clone();
-        if let Some(text) = publication_text {
-            previous.passed = Some((text.clone(), scan));
+        if !*shutdown.borrow() {
+            // A combined finding cannot be attributed to the head. Split
+            // first; only a single Task can require an Owner correction.
+            if finding.is_some() && step.candidate.train_len().is_some_and(|n| n > 1) {
+                self.finish_publication(step, IntegrationOutcome::Rejected, None, true)
+                    .await?;
+            } else if let Some(detail) = finding {
+                let error = Error::new(ErrorCode::NotAllowed, detail)
+                    .with_where("publication.admission.secret_scan");
+                self.defer_unsent_publication(step, error, &shutdown)
+                    .await?;
+            } else {
+                self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                    .await?;
+            }
         }
-        Ok(Some(key))
+        Ok(None)
     }
 
     async fn reconcile_publication(
