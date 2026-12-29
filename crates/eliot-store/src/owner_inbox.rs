@@ -2449,7 +2449,10 @@ fn project_holds(
                     'provider.hold_probe_outcome_unknown','provider.hold_cleared','provider.hold_probe_deferred')),0),
                 EXISTS(SELECT 1 FROM commands c WHERE c.id=h.probe_command AND c.state IN ('accepted','queued','dispatched')),
                 h.source, m.delivery_id, h.task_probe_op IS NOT NULL,
-                CASE WHEN h.task_only=1 THEN m.text END
+                CASE WHEN h.task_only=1
+                          OR (h.kind='breaker' AND h.state='held'
+                              AND h.next_probe_at IS NULL AND h.probe_outcome_unknown=0)
+                         THEN m.text END
          FROM provider_holds h
          LEFT JOIN messages m ON m.thread='hold:' || h.scope
             AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
@@ -2546,6 +2549,15 @@ fn project_holds(
                         crate::Error::new(ErrorCode::Corrupt, "invalid Task provider Hold Envelope")
                     })?;
                 wait.owner_action = retained.owner_action;
+                // A stopped Breaker Hold keeps the provider message written
+                // at the stop; the probe Agent that produced it is gone.
+                if kind == eliot_core::ProviderRestrictionKind::Breaker
+                    && state == eliot_core::ProviderHoldState::Held
+                    && next_probe.is_none()
+                    && !unknown
+                {
+                    wait.next_step = retained.next_step.clone();
+                }
                 // A notice survives route edits. Describe its observation,
                 // not the current target set, and keep the Task trial date.
                 if retained.reason == "probe_target_unavailable"

@@ -105,13 +105,13 @@ impl TaskTurnOutcome {
                 || self.cyber_policy_refusal().is_some())
     }
 
-    fn provider_restriction(&self) -> Option<&ProviderRestriction> {
+    pub(super) fn provider_restriction(&self) -> Option<&ProviderRestriction> {
         self.provider_restriction.as_ref().filter(|restriction| {
             self.origin.as_deref() == Some("provider") && restriction.validate().is_ok()
         })
     }
 
-    fn local_failure(&self) -> bool {
+    pub(super) fn local_failure(&self) -> bool {
         // A bare Harness origin also labels unmapped native errors.
         self.outcome == core::TurnOutcome::Failure
             && (self.origin.as_deref() == Some("local")
@@ -308,7 +308,7 @@ pub(crate) fn settle_absent_task_probe_tx(
     scope: &core::CommandScope,
     now: i64,
 ) -> Result<core::Event> {
-    reschedule_task_probe_tx(tx, hold, scope, false, &task_probe_policy(tx)?, now)
+    reschedule_task_probe_tx(tx, hold, scope, false, &task_probe_policy(tx)?, now, None)
 }
 
 pub(crate) fn apply_task_turn_outcome_tx(

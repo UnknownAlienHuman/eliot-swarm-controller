@@ -6,6 +6,24 @@ const CLEAR_HOLD_METHOD: &str = "provider.clear_hold";
 pub(crate) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
     let harness = hold.source.as_ref().map(|source| source.harness.as_str());
     let auth = hold.kind == ProviderRestrictionKind::Auth;
+    let refused = hold.source.as_ref().and_then(|source| source.code.clone());
+    // A Breaker counts as stopped by refusal only when the decoded answer
+    // code is recorded in the Hold; without a code the base text applies
+    // (for example a Hold paused for an unsupported probe).
+    let stopped_code: Option<&str> = if hold.kind == ProviderRestrictionKind::Breaker
+        && hold.state == ProviderHoldState::Held
+        && hold.next_probe_at.is_none()
+        && !hold.probe_outcome_unknown
+    {
+        refused.as_deref()
+    } else {
+        None
+    };
+    let breaker_wait: Option<String> = stopped_code.map(|code| {
+        format!(
+            "The provider refused this route again ({code}). Change the route or profile, then clear the Hold with corrective evidence."
+        )
+    });
     let next_step = if hold.probe_outcome_unknown {
         "Read back the existing probe outcome before starting another probe."
     } else if hold.state == ProviderHoldState::Probing {
@@ -19,6 +37,8 @@ pub(crate) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
         ProviderRestrictionKind::ModelRemoved | ProviderRestrictionKind::ModelMismatch
     ) {
         "Wait for the Owner to correct the route configuration and clear the Hold."
+    } else if let Some(refusal) = breaker_wait.as_deref() {
+        refusal
     } else if hold.next_probe_at.is_none() {
         "No automatic probe is scheduled. Verify recovery before clearing this exact Hold."
     } else {
@@ -57,6 +77,11 @@ pub(crate) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
                     |harness| format!("Correct the model on {harness} or configure another route."),
                 ))
             }
+            ProviderRestrictionKind::Breaker if stopped_code.is_some() => Some(format!(
+                "The provider refused this route again ({}). Run `swarm provider clear-hold {} --corrective-evidence configuration_updated` after fixing the cause, or configure another route.",
+                stopped_code.unwrap_or("unknown"),
+                hold.scope,
+            )),
             _ => Some(harness.map_or_else(
                 || "Configure another route for this provider failure.".to_owned(),
                 |harness| format!("Check {harness} availability or configure another route."),

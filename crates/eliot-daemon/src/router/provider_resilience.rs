@@ -656,8 +656,10 @@ impl Router {
         .await
     }
 
-    /// Always attempt cleanup after settling or stopping an owned probe.
-    /// Startup uses this same path for an Agent with already-ended custody.
+    /// Stop an owned probe and delete its ended chat. The deletion carries
+    /// the probe's verified ended generation as its native-subtree
+    /// authorization: the chat is daemon-owned scratch whose session did no
+    /// more than run the probe turn, so no Owner subtree is affected.
     pub(crate) async fn finish_provider_probe(
         &self,
         work: ProviderProbeWork,
@@ -743,24 +745,30 @@ impl Router {
         Ok(())
     }
 
+    /// Delete an ended probe chat after settling its exact claims. The
+    /// request carries the probe's verified ended generation as its
+    /// native-subtree authorization (issue #2839): without it the ordinary
+    /// ownership check refuses and the stopped chat is left behind.
+    /// Startup uses this same path for an Agent with already-ended custody.
     async fn cleanup_ended_provider_probe(&self, agent_id: &str) -> Result<()> {
         use crate::rpc_latency::ProbeWrite;
         let key = agent_id.to_owned();
         let current = self
             .read_snapshot(move |store| store.get_agent(&key))
             .await?;
-        if !current.is_some_and(|agent| {
+        let Some(agent) = current.filter(|agent| {
             agent.is_automatic_provider_probe()
                 && matches!(
                     agent.state,
                     AgentState::Stopped | AgentState::Failed | AgentState::Lost
                 )
-        }) {
+        }) else {
             return Ok(());
-        }
+        };
+        let generation = agent.generation;
         let request = eliot_core::api::AgentDeleteRequest {
-            native_subtree: false,
-            native_subtree_generation: None,
+            native_subtree: true,
+            native_subtree_generation: Some(generation),
             id: ulid::Ulid::generate().to_string(),
             agent: agent_id.to_owned(),
         };
@@ -820,7 +828,9 @@ impl Router {
             Some(agents) => agents,
             None => {
                 // Only the writer can finish a pending receipt.
-                let (replay, agents) = self.inspect_agent_delete(&request.id, agent, None).await?;
+                let (replay, agents) = self
+                    .inspect_agent_delete(&request.id, agent, request.native_subtree_generation)
+                    .await?;
                 if replay.is_some() {
                     return Ok(());
                 }

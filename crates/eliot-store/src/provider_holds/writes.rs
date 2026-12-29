@@ -388,6 +388,7 @@ pub(super) fn settle_task_provider_probe_tx(
                 false,
                 policy,
                 now,
+                None,
             )?],
         });
     }
@@ -449,6 +450,23 @@ pub(super) fn settle_task_provider_probe_tx(
                 outcome.origin.as_deref() == Some("provider")
                     && restriction.kind == ProviderRestrictionKind::Auth
             });
+        // A decoded definite refusal on a Breaker Hold either stops the
+        // probes (same answer again) or is recorded with the base schedule.
+        // Anything else – transient, local, answer-less, or a probe that
+        // never reached a terminal answer – is probed as before.
+        let refusal = if !auth
+            && outcome.outcome == core::TurnOutcome::Failure
+            && !outcome.local_failure()
+            && outcome.provider_restriction().is_none()
+        {
+            outcome
+                .native_error
+                .as_ref()
+                .and_then(|error| error.message.as_deref())
+                .and_then(decode_native_refusal)
+        } else {
+            None
+        };
         events.push(reschedule_task_probe_tx(
             tx,
             hold,
@@ -456,6 +474,7 @@ pub(super) fn settle_task_provider_probe_tx(
             auth,
             policy,
             now,
+            refusal,
         )?);
     }
     let transition = if lifted {
@@ -501,6 +520,7 @@ pub(super) fn reschedule_task_probe_tx(
     auth: bool,
     policy: &core::api::ProbeDefinition,
     now: i64,
+    refusal: Option<NativeRefusal>,
 ) -> Result<core::Event> {
     let attempts: u32 = tx
         .query_row(
@@ -546,15 +566,51 @@ pub(super) fn reschedule_task_probe_tx(
             json!({"scope":hold,"reason":"superseded_evidence","probe":scope}),
         );
     }
+    // A decoded definite refusal on a Breaker Hold either stops the probes
+    // (same answer as the recorded one) or records the first answer and
+    // keeps the base schedule.
+    let mut fresh_code: Option<String> = None;
+    if let Some(answer) = &refusal
+        && let Some(held) = get(tx, hold)?
+        && held.kind == ProviderRestrictionKind::Breaker
+    {
+        if held
+            .source
+            .as_ref()
+            .and_then(|source| source.code.as_deref())
+            == Some(answer.code.as_str())
+        {
+            tx.execute(
+                "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0,
+                        next_probe_at=NULL,probe_attempts=?3,updated_at=?4
+                 WHERE scope=?1 AND task_probe_op=?2
+                   AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)",
+                params![hold, &scope.op_id, attempts, now],
+            )
+            .map_err(sql_error!())?;
+            sync_breaker_stop_wait_tx(tx, hold, answer, now)?;
+            return crate::insert_daemon_event(
+                tx,
+                now,
+                "provider.hold_probe_finished",
+                "provider",
+                None,
+                None,
+                json!({"scope":hold,"reason":"task_probe_failed","next_probe_at":null,"probe":scope,"answer":answer.code}),
+            );
+        }
+        fresh_code = Some(answer.code.clone());
+    }
     tx.execute(
         "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0,
                 kind=CASE WHEN ?5 THEN 'auth' ELSE kind END,
                 next_probe_at=CASE WHEN retry_after IS NULL THEN ?3 END,
+                source=CASE WHEN ?7 IS NOT NULL THEN json_set(source,'$.code',?7) ELSE source END,
                 probe_attempts=?6,updated_at=?4,
                 task_only=CASE WHEN probe_profile IS NOT NULL THEN 0 ELSE task_only END
              WHERE scope=?1 AND task_probe_op=?2
                AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)",
-        params![hold, &scope.op_id, next, now, auth, attempts],
+        params![hold, &scope.op_id, next, now, auth, attempts, fresh_code],
     )
     .map_err(sql_error!())?;
     if let Some(provider_hold) = get(tx, hold)?
@@ -571,6 +627,26 @@ pub(super) fn reschedule_task_probe_tx(
         None,
         json!({"scope":hold,"reason":"task_probe_failed","next_probe_at":next,"probe":scope}),
     )
+}
+
+/// Refresh the Owner wait after a repeated definite refusal stopped the
+/// probes. The wait names the decoded provider message; the reissue fires
+/// because the stopped Breaker owner action differs from the probing one.
+fn sync_breaker_stop_wait_tx(
+    tx: &Transaction<'_>,
+    scope: &str,
+    answer: &NativeRefusal,
+    now: i64,
+) -> Result<()> {
+    if let Some(stopped) = get(tx, scope)? {
+        let mut wait = hold_owner_wait(&stopped);
+        if let Some(message) = answer.message.as_deref() {
+            let short: String = message.chars().take(500).collect();
+            wait.next_step = format!("Provider refused this route again: {short}");
+        }
+        crate::coordination::sync_owner_wait_tx(tx, &format!("hold:{scope}"), Some(&wait), now)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn record_task_provider_cursor_tx(tx: &Transaction<'_>, seq: i64) -> Result<()> {
@@ -1398,9 +1474,36 @@ pub(super) fn reschedule_failed_probe_tx(
     tx: &Transaction<'_>,
     scope: &str,
     now: i64,
+    refusal: Option<NativeRefusal>,
 ) -> Result<Option<i64>> {
     let Some(hold) = get(tx, scope)? else {
         return Ok(None);
+    };
+    // A repeated definite refusal stops the probes: the standalone caller
+    // decided the currency from the Hold version loaded before the claim
+    // release, the Task caller from its claim fence below. A first refusal
+    // is recorded and keeps the base schedule; anything else – including a
+    // probe that never reached a terminal answer – is probed as before.
+    if let Some(answer) = &refusal
+        && hold.kind == ProviderRestrictionKind::Breaker
+        && hold
+            .source
+            .as_ref()
+            .and_then(|source| source.code.as_deref())
+            == Some(answer.code.as_str())
+    {
+        tx.execute(
+            "UPDATE provider_holds SET next_probe_at = NULL, probe_attempts = 0,
+                 updated_at = ?1 WHERE scope = ?2 AND state = 'held'",
+            params![now, scope],
+        )
+        .map_err(sql_error!())?;
+        sync_breaker_stop_wait_tx(tx, scope, answer, now)?;
+        return Ok(None);
+    }
+    let fresh_code: Option<&str> = match &refusal {
+        Some(answer) if hold.kind == ProviderRestrictionKind::Breaker => Some(answer.code.as_str()),
+        _ => None,
     };
     if !supports_turn_probe(hold.kind) || hold.retry_after.is_some() {
         tx.execute(
@@ -1423,8 +1526,9 @@ pub(super) fn reschedule_failed_probe_tx(
         (!automatic_probe_paused(&hold)).then(|| next_automatic_probe_at(now, attempts));
     tx.execute(
         "UPDATE provider_holds SET next_probe_at = ?1, probe_attempts = ?2,
+             source=CASE WHEN ?5 IS NOT NULL THEN json_set(source,'$.code',?5) ELSE source END,
              updated_at = ?3 WHERE scope = ?4 AND state = 'held'",
-        params![next_probe_at, attempts, now, scope],
+        params![next_probe_at, attempts, now, scope, fresh_code],
     )
     .map_err(sql_error!())?;
     Ok(next_probe_at)

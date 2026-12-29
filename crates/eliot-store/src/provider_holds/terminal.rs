@@ -170,7 +170,40 @@ pub(crate) fn terminal_tx(
         };
         // The probe claim and its SEND use the same admission timestamp.
         // A newer refusal advances the Hold version even in the same tick.
+        // Decide currency here, from the Hold version loaded before the
+        // release: the release below stamps updated_at with now, so a later
+        // read can no longer tell which version this probe claimed.
         let admitted_at = command.command.created_at;
+        let refusal = if hold.updated_at == admitted_at
+            && outcome
+                .unwrap_or_else(|| core::TurnOutcome::classify_legacy_status(status.as_deref()))
+                == core::TurnOutcome::Failure
+            && !native_event
+                .data
+                .get("origin")
+                .and_then(Value::as_str)
+                .is_some_and(|origin| {
+                    origin == "local"
+                        || matches!(
+                            core::FailureOrigin::parse(origin),
+                            Some(
+                                core::FailureOrigin::Swarm
+                                    | core::FailureOrigin::HarnessContractMismatch
+                                    | core::FailureOrigin::Environment
+                            )
+                        )
+                })
+            && restriction_value.is_none()
+        {
+            native_event
+                .data
+                .get("native_error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .and_then(decode_native_refusal)
+        } else {
+            None
+        };
         let successful = *state == TurnState::Completed
             && status.as_deref() == Some("completed")
             && restriction_value.is_none()
@@ -229,7 +262,7 @@ pub(crate) fn terminal_tx(
             )?);
         } else {
             if release_probe_claim_tx(tx, command_id, now)? {
-                let next_probe_at = reschedule_failed_probe_tx(tx, &scope, now)?;
+                let next_probe_at = reschedule_failed_probe_tx(tx, &scope, now, refusal)?;
                 events.push(crate::insert_daemon_event(
                     tx,
                     now,
@@ -303,7 +336,9 @@ pub(crate) fn command_terminal_tx(
         if let Some(scope) = scope
             && release_probe_claim_tx(tx, &probe_id, now)?
         {
-            let next_probe_at = reschedule_failed_probe_tx(tx, &scope, now)?;
+            // A failed launch or send carries no terminal answer: keep the
+            // base schedule.
+            let next_probe_at = reschedule_failed_probe_tx(tx, &scope, now, None)?;
             crate::insert_daemon_event(
                 tx,
                 now,

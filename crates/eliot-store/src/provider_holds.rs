@@ -60,3 +60,40 @@ pub(super) use writes::{
     migrate_legacy_holds, migrate_route_holds_tx, record_task_provider_cursor_tx,
     refresh_unknown_task_probes_tx, release_unsent_task_probe_tx, reserve_task_probe_tx,
 };
+
+/// A structured provider refusal decoded from a native error message. The
+/// code is the bounded answer stored in the Hold; the message names the
+/// refusal for the Owner wait.
+pub(super) struct NativeRefusal {
+    pub code: String,
+    pub message: Option<String>,
+}
+
+fn valid_refusal_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 128
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
+}
+
+/// Decode the structured provider refusal carried in a native error message.
+/// Only a JSON body whose `error.type` is the definite invalid-request
+/// refusal decodes; anything else – including a refusal that arrives only as
+/// plain text – keeps today's probe schedule.
+pub(super) fn decode_native_refusal(raw: &str) -> Option<NativeRefusal> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let error = value.get("error")?;
+    if error.get("type").and_then(Value::as_str) != Some("invalid_request_error") {
+        return None;
+    }
+    let code = match error.get("code").and_then(Value::as_str) {
+        Some(code) if valid_refusal_code(code) => code.to_owned(),
+        _ => "invalid_request_error".to_owned(),
+    };
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some(NativeRefusal { code, message })
+}
