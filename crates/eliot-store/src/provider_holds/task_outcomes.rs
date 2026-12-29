@@ -130,10 +130,25 @@ impl TaskTurnOutcome {
                     == Some("model_mismatch"))
     }
 
+    /// An ambiguous provider 429 carries no structured class, so it proves
+    /// no Hold of its own. It is still a failed turn of its route and
+    /// counts toward the route breaker like any other classless failure.
+    /// Only the structured `native_error.code` selects this, never text.
+    fn ambiguous_provider_turn(&self) -> bool {
+        self.outcome == core::TurnOutcome::Failure
+            && self.origin.as_deref() == Some("provider")
+            && self.provider_restriction.is_none()
+            && self
+                .native_error
+                .as_ref()
+                .and_then(|error| error.code.as_deref())
+                == Some(core::CODEX_AMBIGUOUS_RESPONSE_429)
+    }
+
     fn breaker_failure(&self) -> bool {
         self.outcome == core::TurnOutcome::Failure
             && self.provider_restriction.is_none()
-            && self.origin.as_deref() != Some("provider")
+            && (self.origin.as_deref() != Some("provider") || self.ambiguous_provider_turn())
             && !self.provider_policy_refusal()
             && !self.local_failure()
     }
@@ -398,8 +413,11 @@ pub(crate) fn apply_task_turn_outcome_tx(
     let kind = if outcome.outcome == core::TurnOutcome::Failure
         && outcome.origin.as_deref() == Some("provider")
         && restriction.is_none()
+        && !outcome.ambiguous_provider_turn()
     {
-        // An ambiguous failure neither trips nor resets the route breaker.
+        // A classless provider failure with a structured non-ambiguous code
+        // infers an outage Hold. The ambiguous 429 below takes the breaker
+        // path instead: no Hold of its own, one step toward the breaker.
         ProviderRestrictionKind::inferred_outage(
             outcome
                 .native_error
