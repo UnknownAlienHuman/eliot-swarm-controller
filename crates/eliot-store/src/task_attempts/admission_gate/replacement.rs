@@ -78,21 +78,21 @@ pub(super) fn replacement_context_on(
     conn: &Connection,
     task: &str,
 ) -> Result<Option<ReplacementProposal>> {
-    if let Some(gate) = read_executor_gate_on(conn, task)?
-        && let Some(replacement) = gate.replacement
-    {
-        return Ok(Some(replacement.proposal));
-    }
-    if let Some(replacement) = pending_replacement_on(conn, task)?
-        && replacement.view.rev == tasks::task_summary(conn, task)?.rev
-    {
-        return Ok(Some(replacement.proposal));
-    }
-    proposed_replacement_on(conn, task)
-}
-
-fn proposed_replacement_on(conn: &Connection, task: &str) -> Result<Option<ReplacementProposal>> {
     let summary = tasks::task_summary(conn, task)?;
+    // While the provider owns continuation its live evidence can change:
+    // a repaired source invalidates even a pending fallback Gate.
+    if summary.held_reason.as_deref() != Some("provider") {
+        if let Some(gate) = read_executor_gate_on(conn, task)?
+            && let Some(replacement) = gate.replacement
+        {
+            return Ok(Some(replacement.proposal));
+        }
+        if let Some(replacement) = pending_replacement_on(conn, task)?
+            && replacement.view.rev == summary.rev
+        {
+            return Ok(Some(replacement.proposal));
+        }
+    }
     if summary.status != TaskStatus::Held || summary.mode != TaskMode::Direct {
         return Ok(None);
     }
@@ -123,20 +123,13 @@ fn proposed_replacement_on(conn: &Connection, task: &str) -> Result<Option<Repla
                     reason: ReplacementReason::Analysis { verdict_id },
                 }));
             }
-            if summary.held_reason.as_deref() != Some("provider") {
-                return Ok(None);
-            }
-            let prior: Option<(String, String)> = db!(conn
-                .query_row(
-                    "SELECT attempt_id,route_binding_json FROM task_attempts
-                 WHERE task_id=?1 AND gen=?2 AND role='executor' ORDER BY n DESC LIMIT 1",
-                    params![task, summary.r#gen],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional());
-            let Some((prior_attempt_id, route)) = prior else {
+            let Some(prior) = load_task_execution_state_on(conn, task)?
+                .current_attempt
+                .filter(|a| a.role == AttemptRole::Executor && a.r#gen == summary.r#gen)
+            else {
                 return Ok(None);
             };
+            let prior_attempt_id = prior.id;
             if let Some(refusal) = tasks::task_cyber_policy_wait_on(conn, task)? {
                 let hop = !refusal.r#final && refusal.attempt_id == prior_attempt_id;
                 return Ok(hop.then_some(ReplacementProposal {
@@ -146,8 +139,25 @@ fn proposed_replacement_on(conn: &Connection, task: &str) -> Result<Option<Repla
                     },
                 }));
             }
+            // A local refusal is not a provider failure. The repaired
+            // profile itself can be the first permitted choice.
+            if matches!(
+                (prior.status, prior.native_work),
+                (AttemptStatus::Parked, NativeWorkEvidence::Observed)
+                    | (AttemptStatus::Lost, NativeWorkEvidence::ConfirmedAbsent)
+            ) && (summary.held_reason.as_deref() == Some(REPLACE_WAIT)
+                || !definitions::route_current(conn, &prior.route_binding)?)
+            {
+                return Ok(Some(ReplacementProposal {
+                    prior_attempt_id,
+                    reason: ReplacementReason::RouteChanged,
+                }));
+            }
+            if summary.held_reason.as_deref() != Some("provider") {
+                return Ok(None);
+            }
             let Some((hold_scope, _)) =
-                provider_holds::task_route_hold_on(conn, &decode_runtime_json(&route)?, None)?
+                provider_holds::task_route_hold_on(conn, &prior.route_binding, None)?
             else {
                 return Ok(None);
             };
@@ -242,14 +252,15 @@ fn replacement_basis_on(
         return Ok(None);
     };
     let applies = match &proposal.reason {
-        ReplacementReason::OwnerMove { .. } => !prior.quarantined,
+        ReplacementReason::OwnerMove { .. } | ReplacementReason::RouteChanged => !prior.quarantined,
         ReplacementReason::Provider { hold_scope } => {
             // Once authorized, the replacement owns continuation. A short
             // cooldown expiring between Gate, claim and Start must not strand
             // the successor waiting for the original Hold to reappear.
             task.held_reason.as_deref() != Some("provider")
-                || provider_holds::task_route_hold_on(conn, &prior.route, None)?
-                    .is_some_and(|(scope, _)| &scope == hold_scope)
+                || ((prior.quarantined || definitions::route_current(conn, &prior.route)?)
+                    && provider_holds::task_route_hold_on(conn, &prior.route, None)?
+                        .is_some_and(|(scope, _)| &scope == hold_scope))
         }
         ReplacementReason::CyberPolicy { refusal_seq } => {
             tasks::latest_task_cyber_policy_refusal_on(conn, &task.task_id)?.is_some_and(
@@ -446,7 +457,9 @@ pub(super) fn decide_replacement_gate_tx(
                     "provider"
                 }
                 ReplacementReason::Analysis { .. } => "analysis",
-                ReplacementReason::OwnerMove { .. } => REPLACE_WAIT,
+                ReplacementReason::OwnerMove { .. } | ReplacementReason::RouteChanged => {
+                    REPLACE_WAIT
+                }
             }
             .to_owned(),
         );
@@ -618,19 +631,41 @@ impl Store {
     ) -> Result<Vec<Event>> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
-            let task = super::super::tasks::task_summary(tx, &input.task_id)?;
-            if task.rev != input.expected_rev
-                || task.status != TaskStatus::Held
-                || !matches!(
-                    task.held_reason.as_deref(),
-                    Some("provider" | REPLACE_WAIT | "analysis")
-                )
-            {
+            let mut task = super::super::tasks::task_summary(tx, &input.task_id)?;
+            if task.rev != input.expected_rev || task.status != TaskStatus::Held {
                 return Ok(Vec::new());
             }
-            let Some(proposal) = replacement_context_on(tx, &task.task_id)? else {
+            let proposal = match task.held_reason.as_deref() {
+                Some("provider" | REPLACE_WAIT | "analysis") => replacement_context_on(tx, &task.task_id)?,
+                // Older releases parked a refused resume in a route wait.
+                // An unsent external adoption still needs its original session.
+                Some(reason) if core::TaskRouteWait::from_reason(reason).is_some() =>
+                    providers::retained_route_wait_on(tx, &task.task_id)?
+                        .filter(|intent| intent.retained_resume)
+                        .map(|intent| ReplacementProposal {
+                            prior_attempt_id: intent.attempt.id,
+                            reason: ReplacementReason::RouteChanged,
+                        }),
+                _ => None,
+            };
+            let Some(proposal) = proposal else {
                 return Ok(Vec::new());
             };
+            let mut events = Vec::new();
+            if proposal.reason == ReplacementReason::RouteChanged
+                && task.held_reason.as_deref() != Some(REPLACE_WAIT)
+            {
+                if prior_executor_on(tx, &task.task_id, &proposal.prior_attempt_id)?
+                    .is_none_or(|prior| prior.quarantined)
+                {
+                    return Ok(Vec::new());
+                }
+                let mut state = load_task_execution_state_on(tx, &task.task_id)?;
+                events = retire_executor_admission_tx(tx, &task.task_id, now)?;
+                state.held_reason = Some(REPLACE_WAIT.into());
+                tasks::apply_task_execution_state_tx(tx, &state, now)?;
+                task.held_reason = state.held_reason;
+            }
             if task.held_reason.as_deref() == Some(REPLACE_WAIT)
                 && let Some(blocker) = input
                     .external_blockers
@@ -655,13 +690,13 @@ impl Store {
                     Some(&wait),
                     now,
                 )?;
-                return Ok(Vec::new());
+                return Ok(events);
             }
             let (workflow_rev, workflow) = super::super::tasks::accepted_task_workflow(tx)?;
             if let Some(route) = &input.route_binding
                 && !executor_choice_current_on(tx, &task.task_id, &task.project_id, input, route)?
             {
-                return Ok(Vec::new());
+                return Ok(events);
             }
             let prior = read_executor_gate_on(tx, &task.task_id)?;
             if let Some(gate) = &prior
@@ -686,9 +721,8 @@ impl Store {
                         now,
                     )?;
                 }
-                return Ok(Vec::new());
+                return Ok(events);
             }
-            let mut events = Vec::new();
             if let Some(gate) = prior {
                 set_task_gate_wait_tx(tx, &task.task_id, "replace_executor", None, None)?;
                 events.push(task_gate_event(
@@ -703,16 +737,21 @@ impl Store {
                 }
             }
             let Some(route) = &input.route_binding else {
-                if let ReplacementReason::Analysis { verdict_id } = &proposal.reason {
+                let cause = match &proposal.reason {
+                    ReplacementReason::Analysis { verdict_id } => Some(format!("Analyst verdict {verdict_id}")),
+                    ReplacementReason::RouteChanged => Some("The changed route or profile".into()),
+                    _ => None,
+                };
+                if let Some(cause) = cause {
                     let wait = core::api::OwnerWait {
                         reason: "replacement_route".into(),
                         next_step: format!(
-                            "Analyst verdict {verdict_id} requires a replacement for Attempt {}. No eligible route is available. Swarm will recheck the Task class, Holds and capacity.",
+                            "{cause} requires a replacement for Attempt {}. No eligible route is available. Swarm will recheck the Task class, Holds and capacity.",
                             proposal.prior_attempt_id
                         ),
                         next_at_ms: None,
-                        owner_action: input.prior_routes.is_empty().then(||
-                            "Configure another Project-allowed route in this Task's class.".into()
+                        owner_action: (input.prior_routes.is_empty() || proposal.reason == ReplacementReason::RouteChanged).then(||
+                            "In Settings > Routing, add an available Project-allowed profile with a matching route to this Task's class.".into()
                         ),
                     };
                     tasks::sync_task_notice_tx(tx, &format!("task:{}", task.task_id), Some(&wait), now)?;
@@ -750,6 +789,7 @@ impl Store {
                 return Ok(events);
             }
             let reason = match &proposal.reason {
+                ReplacementReason::RouteChanged => "route_changed",
                 ReplacementReason::OwnerMove { .. } => "owner_move",
                 ReplacementReason::Provider { .. } => "route_unavailable",
                 ReplacementReason::CyberPolicy { .. } => "cyber_policy",

@@ -316,21 +316,9 @@ fn move_tx(
     // Commit the stop and replacement wait together. Only the controller
     // can admit the successor after proof of exit and Workspace capture.
     transition.state.held_reason = Some(admission_gate::REPLACE_WAIT.to_owned());
-    let mut events = Vec::new();
-    if let Some(gate) = admission_gate::read_executor_gate_on(tx, task)? {
-        events.push(tasks::task_gate_event(
-            tx,
-            &gate.view,
-            "task.gate_superseded",
-            now,
-        )?);
-        admission_gate::write_claim_gate_tx(tx, task, None)?;
-        tasks::set_task_gate_wait_tx(tx, task, "replace_executor", None, None)?;
-    }
-    admission_gate::consume_replacement_gate_tx(tx, task)?;
+    let mut events = admission_gate::retire_executor_admission_tx(tx, task, now)?;
     supersede_owner_pauses_tx(tx, task, &request.id)?;
     write_previous_hold_tx(tx, task, None, None)?;
-    tasks::set_provider_wait_tx(tx, task, None)?;
     events.extend(tasks::supersede_pending_done_tx(
         tx,
         task,

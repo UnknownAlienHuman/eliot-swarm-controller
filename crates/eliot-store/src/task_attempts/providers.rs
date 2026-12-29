@@ -348,10 +348,12 @@ impl Store {
             return Ok(None);
         };
         let route = &intent.attempt.route_binding;
-        let adopted = intent.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent;
-        if !definitions::route_current(conn, route)?
-            || (adopted && provider_holds::task_route_hold_on(conn, route, None)?.is_some())
-            || !continuation_ready_on(conn, task, &intent.attempt, adopted)?
+        // A legacy refused resume may need a different account. Check
+        // capacity for the old account only if we actually resume it.
+        if !intent.retained_resume
+            && (!definitions::route_current(conn, route)?
+                || provider_holds::task_route_hold_on(conn, route, None)?.is_some()
+                || !continuation_ready_on(conn, task, &intent.attempt, true)?)
         {
             return Ok(None);
         }
@@ -378,7 +380,10 @@ impl Store {
     }
 }
 
-fn retained_route_wait_on(conn: &Connection, task: &str) -> Result<Option<TaskRuntimeIntent>> {
+pub(super) fn retained_route_wait_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<TaskRuntimeIntent>> {
     let raw: Option<String> = db!(conn
         .query_row(
             "SELECT i.scope_json FROM tasks t
@@ -497,6 +502,11 @@ pub(crate) fn continue_task_provider_tx(
         && (attempt.status != AttemptStatus::Parked
             || attempt.native_work != NativeWorkEvidence::Observed)
     {
+        return Ok(Vec::new());
+    }
+    // Route edits wake the replacement controller. Don't race it by
+    // clearing the stop proof for resume or returning an absent start to Ready.
+    if !definitions::route_current(tx, &attempt.route_binding)? {
         return Ok(Vec::new());
     }
     continue_settled_task_tx(tx, &state, attempt, probe_hold, false, now)

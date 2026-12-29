@@ -223,18 +223,15 @@ impl Store {
             }
             let state = load_task_execution_state_on(tx, &scope.task)?;
             let edited_start = scope.rev < intent.attempt.authorized_rev;
-            let initial_local_route = match refusal {
-                TaskLaunchRefusal::LocalRoute(wait)
-                    if state.status == TaskStatus::Claimed
-                        && intent.attempt.role == AttemptRole::Executor
-                        && intent.attempt.status == AttemptStatus::Starting
-                        && intent.dispatch_state == TaskDispatchState::Planned
-                        && native_work == NativeWorkEvidence::ConfirmedAbsent
-                        && intent.initial_turn_state.is_none()
-                        && !edited_start => Some(wait),
-                _ => None,
-            };
-            let adoption_wait = initial_local_route.filter(|_| intent.external_adoption.is_some());
+            let unsent_executor = current_start_absent && !edited_start
+                && intent.attempt.role == AttemptRole::Executor
+                && intent.attempt.status == AttemptStatus::Starting
+                && intent.dispatch_state == TaskDispatchState::Planned;
+            let mut gate_events = Vec::new();
+            let gate_superseded = if unsent_executor && state.status == TaskStatus::Claimed && !permanent {
+                admission_gate::supersede_unsent_start_tx(tx, &intent, refusal, now, &mut gate_events)?
+            } else { None };
+            let mut adoption_wait = None;
             let events = if current_start_absent && edited_start {
                 if matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
                     && intent.attempt.status == AttemptStatus::Starting
@@ -255,45 +252,41 @@ impl Store {
                 // only this unspawned start so that stop can prove its absence.
                 Vec::new()
             } else if let TaskLaunchRefusal::LocalRoute(wait) = refusal
-                && current_start_absent
-                && intent.dispatch_state == TaskDispatchState::Planned
-                && intent.retained_resume
-                && intent.attempt.role == AttemptRole::Executor
-                && intent.attempt.native_work == NativeWorkEvidence::Observed
+                && unsent_executor
+                && gate_superseded.is_none()
                 && intent.initial_turn_state.is_none()
-                && state.status == TaskStatus::Running
+                && ((state.status == TaskStatus::Claimed && native_work == NativeWorkEvidence::ConfirmedAbsent)
+                    || (state.status == TaskStatus::Running && intent.retained_resume
+                        && intent.attempt.native_work == NativeWorkEvidence::Observed))
             {
-                let transition = reduce_task_execution(&state, &TaskExecutionEvent::RetainedRouteBlocked {
-                    scope: scope.clone(),
-                    wait,
-                })?;
-                if let Some(hold) = provider_holds::task_probe_scope_on(tx, &scope.op_id)? {
-                    provider_holds::release_unsent_task_probe_tx(tx, &hold, &scope.op_id, now)?;
-                }
-                super::super::tasks::set_provider_wait_tx(tx, &scope.task, None)?;
-                transitions::record_stop_proof_tx(tx, scope,
-                    &encode_runtime_json(&TaskStopProof::ConfirmedAbsent { observed_at_ms: now })?, now)?;
-                persist_task_execution_transition_tx(tx, &transition, now)?
-            } else {
-                let mut gate_events = Vec::new();
-                let gate_superseded = if !permanent
-                    && state.status == TaskStatus::Claimed && intent.attempt.role == AttemptRole::Executor
-                    && intent.dispatch_state == TaskDispatchState::Planned && current_start_absent
-                    && adoption_wait.is_none() {
-                    super::admission_gate::supersede_unsent_start_tx(tx, &intent, now, &mut gate_events)?
-                } else { None };
-                let initial_route_wait = initial_local_route.is_some() && gate_superseded.is_none();
-                let event = if initial_route_wait {
+                let event = if state.status == TaskStatus::Claimed {
+                    adoption_wait = intent.external_adoption.as_ref().map(|_| wait);
                     TaskExecutionEvent::InitialRouteRefused { scope: scope.clone(), adoption_wait }
                 } else {
-                    TaskExecutionEvent::LaunchRefused {
-                        scope: scope.clone(),
-                        route_failure: provider_failure.is_some(),
-                        auth_required,
-                        native_work,
-                        stop_op_id: stop_op_id.to_owned(),
-                        gate_superseded,
+                    TaskExecutionEvent::RetainedRouteBlocked { scope: scope.clone(), wait }
+                };
+                let transition = reduce_task_execution(&state, &event)?;
+                let mut events = Vec::new();
+                if adoption_wait.is_none() {
+                    if let Some(hold) = provider_holds::task_probe_scope_on(tx, &scope.op_id)? {
+                        provider_holds::release_unsent_task_probe_tx(tx, &hold, &scope.op_id, now)?;
                     }
+                    if intent.retained_resume {
+                        transitions::record_stop_proof_tx(tx, scope,
+                            &encode_runtime_json(&TaskStopProof::ConfirmedAbsent { observed_at_ms: now })?, now)?;
+                    }
+                    events = admission_gate::retire_executor_admission_tx(tx, &scope.task, now)?;
+                }
+                events.extend(persist_task_execution_transition_tx(tx, &transition, now)?);
+                events
+            } else {
+                let event = TaskExecutionEvent::LaunchRefused {
+                    scope: scope.clone(),
+                    route_failure: provider_failure.is_some(),
+                    auth_required,
+                    native_work,
+                    stop_op_id: stop_op_id.to_owned(),
+                    gate_superseded,
                 };
                 let transition = reduce_task_execution(&state, &event)?;
                 let mut events = Vec::new();

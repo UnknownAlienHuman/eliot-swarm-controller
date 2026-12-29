@@ -1127,6 +1127,16 @@ impl Router {
         let store = &self.inner.store;
         let planned = intent.dispatch_state == TaskDispatchState::Planned;
         let executor = intent.attempt.role == AttemptRole::Executor;
+        // A changed binding also invalidates the claim Gate. Settle the
+        // specific route refusal before treating it as generic Gate drift.
+        let TaskStartInputs {
+            project,
+            mut task_md,
+            resume_session,
+        } = match self.task_start_inputs(&intent).await {
+            Ok(inputs) => inputs,
+            Err(failure) => return self.refuse_task_start_input(&scope, failure).await,
+        };
         if executor && planned {
             self.prepare_task_routing().await?;
             let gate_current =
@@ -1141,14 +1151,6 @@ impl Router {
                     .await;
             }
         }
-        let TaskStartInputs {
-            project,
-            mut task_md,
-            resume_session,
-        } = match self.task_start_inputs(&intent).await {
-            Ok(inputs) => inputs,
-            Err(failure) => return self.refuse_task_start_input(&scope, failure).await,
-        };
         if planned
             && let Some(detail) = self
                 .disk_reserve_blocker(Some(Path::new(&project.checkout)))
@@ -2185,16 +2187,25 @@ impl Router {
 
     async fn reconcile_retained_route(&self, intent: &TaskRuntimeIntent) -> Result<()> {
         let id = intent.attempt.route_binding.route_id.clone();
-        let route = match self
+        let current = match self
             .read_snapshot(move |store| store.selected_route(&id))
             .await
         {
-            Ok(route) => route,
-            Err(error) if error.code == ErrorCode::NotFound => return Ok(()),
+            Ok(route) => self.task_route_matches(&route, &intent.attempt.route_binding),
+            Err(error) if error.code == ErrorCode::NotFound => Ok(false),
             Err(error) => return Err(error),
         };
-        match self.task_route_matches(&route, &intent.attempt.route_binding) {
+        match current {
             Ok(true) => {}
+            Ok(false) if intent.retained_resume => {
+                return self
+                    .reconcile_task_executor_replacement(TaskClaimCandidate {
+                        task_id: intent.scope.task.clone(),
+                        project_id: intent.project_id.clone(),
+                        rev: intent.attempt.authorized_rev,
+                    })
+                    .await;
+            }
             Ok(false) => return Ok(()),
             Err(error) if error.code == ErrorCode::ProfileError => return Ok(()),
             Err(error) => return Err(error),

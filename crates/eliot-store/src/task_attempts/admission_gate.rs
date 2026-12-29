@@ -173,6 +173,29 @@ fn gate_decision_response(
 pub(super) const CLAIM_WAIT: &str = "gate:claim";
 pub(super) const REPLACE_WAIT: &str = "gate:replace_executor";
 
+/// An Owner move and a refused binding both retire the old admission.
+/// Only the replacement Gate can release the previous writer for claim.
+pub(super) fn retire_executor_admission_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let mut events = Vec::new();
+    if let Some(gate) = read_executor_gate_on(tx, task)? {
+        events.push(task_gate_event(
+            tx,
+            &gate.view,
+            "task.gate_superseded",
+            now,
+        )?);
+        write_claim_gate_tx(tx, task, None)?;
+        set_task_gate_wait_tx(tx, task, "replace_executor", None, None)?;
+    }
+    consume_replacement_gate_tx(tx, task)?;
+    tasks::set_provider_wait_tx(tx, task, None)?;
+    Ok(events)
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct ExecutorGate {
     #[serde(flatten)]
@@ -215,6 +238,7 @@ struct ReplacementProposal {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub(super) enum ReplacementReason {
+    RouteChanged,
     OwnerMove {
         id: String,
         route_id: Option<String>,
@@ -359,14 +383,26 @@ pub(super) fn claim_sender_admitted_on(
 pub(super) fn supersede_unsent_start_tx(
     tx: &Transaction<'_>,
     intent: &TaskRuntimeIntent,
+    refusal: TaskLaunchRefusal<'_>,
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<Option<core::ExecutorGateRevocation>> {
     let scope = &intent.scope;
-    if claim_sender_admitted_on(tx, scope, &intent.attempt.route_binding)? {
+    // A local refusal also covers profile revisions the Store cannot resolve.
+    // Only a successor has an earlier replacement proposal to restore.
+    let local_route = matches!(refusal, TaskLaunchRefusal::LocalRoute(_));
+    if !local_route && claim_sender_admitted_on(tx, scope, &intent.attempt.route_binding)? {
         return Ok(None);
     }
-    let Some(authority) = claim_authority_on(tx, scope)? else {
+    let authority = claim_authority_on(tx, scope)?;
+    if local_route
+        && authority
+            .as_ref()
+            .is_none_or(|claim| claim.replacement.is_none())
+    {
+        return Ok(None);
+    }
+    let Some(authority) = authority else {
         return Ok(Some(core::ExecutorGateRevocation::Claim));
     };
     if let Some(gate) = authority.gate {

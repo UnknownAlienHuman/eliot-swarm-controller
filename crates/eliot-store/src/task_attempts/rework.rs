@@ -115,6 +115,11 @@ fn replacement_reason(
     use admission_gate::ReplacementReason;
     let prior = replacement.prior_attempt_id();
     let (mut reason, diagnostic) = match replacement.reason() {
+        ReplacementReason::RouteChanged => {
+            return Ok(format!(
+                "The route or process profile of executor Attempt {prior} changed or is no longer available. Continue on the newly admitted route."
+            ));
+        }
         ReplacementReason::OwnerMove { .. } => {
             return Ok(format!(
                 "The Owner moved this Task from executor Attempt {prior}."

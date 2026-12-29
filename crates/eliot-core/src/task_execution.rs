@@ -1070,13 +1070,13 @@ lifecycle_rules! {
         EDIT_HELD_OTHER: [Held] "edit" ["held_other"] => None;
         LAUNCH_OK: [Claimed] "launch_ok" ["first_running"] => Some(TaskStatus::Running);
         LAUNCH_ROUTE: [Claimed] "launch_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
-        LAUNCH_LOCAL_ROUTE: [Claimed] "launch_failed" ["initial_route_refused_before_dispatch"] => Some(TaskStatus::Ready);
+        LAUNCH_LOCAL_ROUTE: [Claimed] "launch_failed" ["initial_route_refused_before_dispatch"] => Some(TaskStatus::Held), "gate:replace_executor";
         LAUNCH_CLAIM_GATE_STALE: [Claimed] "launch_failed" ["claim_gate_superseded"] => Some(TaskStatus::Ready);
         LAUNCH_REPLACEMENT_GATE_STALE: [Claimed] "launch_failed" ["replacement_gate_superseded"] => Some(TaskStatus::Held), "gate:replace_executor";
         LAUNCH_INFRA: [Claimed] "launch_failed" ["infrastructure"] => Some(TaskStatus::Held), "infra";
         RESUME_ROUTE: [Running] "resume_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
         RESUME_FRESH: [Running] "resume_failed" ["fresh_session"] => Some(TaskStatus::Ready);
-        ROUTE_WAIT: [Running] "route_wait" ["retained_start_refused_before_dispatch"] => Some(TaskStatus::Held);
+        ROUTE_WAIT: [Running] "route_wait" ["retained_start_refused_before_dispatch"] => Some(TaskStatus::Held), "gate:replace_executor";
         ADOPTED_ROUTE_WAIT: [Claimed] "route_wait" ["adopted_start_refused_before_dispatch"] => Some(TaskStatus::Held);
         ADOPTED_ROUTE_CONTINUE: [Held] "route_restored" ["adopted_route_current"] => Some(TaskStatus::Claimed);
         ROUTE_WAIT_CONTINUE: [Held] "route_restored" ["retained_route_current"] => Some(TaskStatus::Running);
@@ -1942,7 +1942,6 @@ pub fn reduce_task_execution(
             ROUTE_WAIT.apply_task(&mut state)?;
             let attempt = current_attempt_mut(&mut state, scope)?;
             ATTEMPT_ROUTE_WAIT.apply(&mut attempt.status)?;
-            state.held_reason = Some(wait.reason().into());
             facts.push(TaskExecutionFact::RetainedRouteBlocked {
                 scope: scope.clone(),
                 wait: *wait,
