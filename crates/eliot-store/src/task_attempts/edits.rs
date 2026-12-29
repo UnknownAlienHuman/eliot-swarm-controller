@@ -691,137 +691,131 @@ impl Store {
                 "Only the Owner can cancel a Task",
             ));
         }
-        let payload = serde_json::to_value(request)
-            .map_err(|_| Error::new(ErrorCode::Internal, "Task cancel encoding failed"))?;
-        if policy.contains_payload_secret(&payload) {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "Task cancellation contains a credential",
-            ));
-        }
-        let digest = canonical::digest(&payload)?;
-        let delegation = self.delegated_task_fence();
+        let admission =
+            self.task_admission(principal, &request.id, "task.cancel", request, policy, now)?;
+        admission.check_cancel()?;
         super::tasks::RemoteFence::refuse_unfenced(principal)?;
         self.ensure_committed_reads()?;
-        if delegation.is_none()
-            && let Some(value) = super::tasks::replay::<TaskMutationResponse>(
-                &self.connection,
+        if let Some(value) = admission.replay_on(&self.connection)? {
+            return Ok(Change::without_events(value));
+        }
+        self.task_write(|tx| admission.commit_cancel(tx, request))
+    }
+
+    pub(crate) fn commit_cancel_tx(
+        tx: &Transaction<'_>,
+        request: &TaskCancelRequest,
+        policy: &core::SecretPolicy,
+        now: i64,
+        payload: Value,
+        digest: Vec<u8>,
+        delegation: Option<tasks::DelegatedTaskFence>,
+    ) -> Result<Change<TaskMutationResponse>> {
+        let principal = "owner";
+        let verified_scope = delegation
+            .as_ref()
+            .map(|fence| fence.verify_tx(tx, "task.cancel", &payload))
+            .transpose()?;
+        let replayed = if let Some(fence) = &delegation {
+            fence.replay::<TaskMutationResponse>(tx, &request.id, "task.cancel", &digest)?
+        } else {
+            super::tasks::replay::<TaskMutationResponse>(
+                tx,
                 &request.id,
                 principal,
                 "task.cancel",
                 &digest,
             )?
-        {
+        };
+        if let Some(value) = replayed {
             return Ok(Change::without_events(value));
         }
-        self.task_write(|tx| {
-            let verified_scope = delegation
-                .as_ref()
-                .map(|fence| fence.verify_tx(tx, "task.cancel", &payload))
-                .transpose()?;
-            let replayed = if let Some(fence) = &delegation {
-                fence.replay::<TaskMutationResponse>(tx, &request.id, "task.cancel", &digest)?
-            } else {
-                super::tasks::replay::<TaskMutationResponse>(
-                    tx,
-                    &request.id,
-                    principal,
-                    "task.cancel",
-                    &digest,
-                )?
-            };
-            if let Some(value) = replayed {
-                return Ok(Change::without_events(value));
-            }
-            if let Some(verified) = &verified_scope {
-                verified.require_fresh_tx(tx)?;
-            }
-            if super::command_binding(tx, &request.id)?.is_some()
-                || super::write_exists(tx, &request.id)?
-            {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "Task operation id is already bound to another mutation",
-                ));
-            }
-            validate_id_age(&request.id, now)?;
-            let receipt_principal = delegation
-                .as_ref()
-                .map_or(principal, |fence| fence.receipt_principal("task.cancel"));
-            let verified_delegation = delegation.as_ref().zip(verified_scope);
-            // Like other Task operations, reserve the ID for every write path.
-            super::insert_write_tx(
-                tx,
-                &request.id,
-                receipt_principal,
-                "task.cancel",
-                &digest,
-                "null",
-                now,
-            )?;
-            let control = match verified_delegation {
-                Some(_) => None,
-                None => {
-                    super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?
-                }
-            };
-            let audit = |value: &TaskMutationResponse, pending: bool| {
-                verified_delegation
+        if let Some(verified) = &verified_scope {
+            verified.require_fresh_tx(tx)?;
+        }
+        if super::command_binding(tx, &request.id)?.is_some()
+            || super::write_exists(tx, &request.id)?
+        {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "Task operation id is already bound to another mutation",
+            ));
+        }
+        validate_id_age(&request.id, now)?;
+        let receipt_principal = delegation
+            .as_ref()
+            .map_or(principal, |fence| fence.receipt_principal("task.cancel"));
+        let verified_delegation = delegation.as_ref().zip(verified_scope);
+        // Like other Task operations, reserve the ID for every write path.
+        super::insert_write_tx(
+            tx,
+            &request.id,
+            receipt_principal,
+            "task.cancel",
+            &digest,
+            "null",
+            now,
+        )?;
+        let control = match verified_delegation {
+            Some(_) => None,
+            None => super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?,
+        };
+        let audit = |value: &TaskMutationResponse, pending: bool| {
+            verified_delegation
                     .as_ref()
                     .map(|(fence, scope)| {
                         let outcome = json!({"task_id": &value.task_id, "status": value.status, "pending": pending});
                         fence.audit_tx(tx, now, &request.id, "task.cancel", &scope.primary_project, outcome)
                     })
                     .transpose()
-            };
-            let state = load_task_execution_state_on(tx, &request.task_id)?;
-            if state.rev != request.expected_rev {
-                return Err(Error::new(
-                    ErrorCode::StaleRevision,
-                    "Task revision changed before cancellation",
-                ));
-            }
-            let task = &request.task_id;
-            let mut events = owner_control::cancel_tx(tx, &state, &request.id, &request.reason, now)?;
-            let summary = task_summary(tx, task)?;
-            if summary.status == TaskStatus::Cancelled {
-                adoption::remove_pending_adoption_tx(tx, task)?;
-            }
-            let value = TaskMutationResponse {
-                id: request.id.clone(),
-                task_id: task.clone(),
-                rev: summary.rev,
-                status: summary.status,
-                held_reason: summary.held_reason,
-                plan_ready: summary.plan_ready,
-                edit_disposition: None,
-            };
-            super::tasks::insert_task_admission_tx(
-                tx,
-                &request.id,
-                receipt_principal,
-                "task.cancel",
-                &digest,
-                &request.task_id,
-                &value,
-                now,
-            )?;
-            super::tasks::record_task_control_tx(
-                tx,
-                control,
-                principal,
-                "task.cancel",
-                &digest,
-                payload,
-                policy,
-                &value,
-                &events,
-                now,
-                None,
-                None,
-            )?;
-            events.extend(audit(&value, value.status != TaskStatus::Cancelled)?);
-            Ok(Change { value, events })
-        })
+        };
+        let state = load_task_execution_state_on(tx, &request.task_id)?;
+        if state.rev != request.expected_rev {
+            return Err(Error::new(
+                ErrorCode::StaleRevision,
+                "Task revision changed before cancellation",
+            ));
+        }
+        let task = &request.task_id;
+        let mut events = owner_control::cancel_tx(tx, &state, &request.id, &request.reason, now)?;
+        let summary = task_summary(tx, task)?;
+        if summary.status == TaskStatus::Cancelled {
+            adoption::remove_pending_adoption_tx(tx, task)?;
+        }
+        let value = TaskMutationResponse {
+            id: request.id.clone(),
+            task_id: task.clone(),
+            rev: summary.rev,
+            status: summary.status,
+            held_reason: summary.held_reason,
+            plan_ready: summary.plan_ready,
+            edit_disposition: None,
+        };
+        super::tasks::insert_task_admission_tx(
+            tx,
+            &request.id,
+            receipt_principal,
+            "task.cancel",
+            &digest,
+            &request.task_id,
+            &value,
+            now,
+        )?;
+        super::tasks::record_task_control_tx(
+            tx,
+            control,
+            principal,
+            "task.cancel",
+            &digest,
+            payload,
+            policy,
+            &value,
+            &events,
+            now,
+            None,
+            None,
+        )?;
+        events.extend(audit(&value, value.status != TaskStatus::Cancelled)?);
+        Ok(Change { value, events })
     }
 }

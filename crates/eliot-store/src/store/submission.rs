@@ -527,18 +527,7 @@ impl Store {
         process: &OwnerProcess,
         now: i64,
     ) -> Result<Event> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let event = owner_submission_event_tx(&tx, method, mutation_id, process, now)?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(event)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        self.task_write(|tx| owner_submission_event_tx(tx, method, mutation_id, process, now))
     }
 
     /// Commit a bounded group of already-authenticated Owner RPC audit facts.
@@ -549,46 +538,43 @@ impl Store {
         submissions: &[(String, Option<String>, OwnerProcess)],
         now: i64,
     ) -> Vec<Result<Event>> {
-        match submissions {
-            [] => return Vec::new(),
-            [(method, mutation_id, process)] => {
-                return vec![self.record_owner_submission(
-                    method,
-                    mutation_id.as_deref(),
-                    process,
-                    now,
-                )];
-            }
-            _ => {}
+        self.owner_group(submissions, |tx, (method, id, process)| {
+            owner_submission_event_tx(tx, method, id.as_deref(), process, now)
+        })
+        .unwrap_or_else(|error| submissions.iter().map(|_| Err(error.clone())).collect())
+    }
+
+    pub(crate) fn owner_group<I, T>(
+        &mut self,
+        submissions: &[I],
+        mut apply: impl FnMut(&Transaction<'_>, &I) -> Result<T>,
+    ) -> Result<Vec<Result<T>>> {
+        if let [only] = submissions {
+            return self
+                .task_write(|tx| apply(tx, only))
+                .map(|value| vec![Ok(value)]);
+        }
+        if submissions.is_empty() {
+            return Ok(Vec::new());
         }
         if submissions.len() > MAX_OWNER_SUBMISSION_GROUP {
-            return submissions
-                .iter()
-                .map(|_| {
-                    Err(Error::new(
-                        ErrorCode::Invalid,
-                        "Owner submission group exceeds bound",
-                    ))
-                })
-                .collect();
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Owner submission group exceeds bound",
+            ));
         }
 
-        let result = (|| {
-            self.ensure_writer_healthy()?;
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!(@ "BEGIN IMMEDIATE"))?;
+        self.task_write(|tx| {
             let mut outcomes = Vec::with_capacity(submissions.len());
-            for (method, mutation_id, process) in submissions {
+            for input in submissions {
                 tx.execute_batch("SAVEPOINT owner_submission")
                     .map_err(sql_error!(@ "SAVEPOINT owner_submission"))?;
-                let outcome =
-                    owner_submission_event_tx(&tx, method, mutation_id.as_deref(), process, now);
+                let outcome = apply(tx, input);
                 if let Err(error) = &outcome {
-                    if error.code == ErrorCode::Busy
-                        || error.code == ErrorCode::Internal
-                        || error.is_persistence_failure()
+                    if matches!(
+                        error.code,
+                        ErrorCode::Busy | ErrorCode::Internal | ErrorCode::Unknown
+                    ) || error.is_persistence_failure()
                     {
                         return Err(error.clone());
                     }
@@ -599,14 +585,8 @@ impl Store {
                     .map_err(sql_error!(@ "RELEASE owner_submission"))?;
                 outcomes.push(outcome);
             }
-            commit_transaction(tx, &self.write_faulted)?;
             Ok(outcomes)
-        })();
-        self.fault_on_persistence_error(&result);
-        match result {
-            Ok(outcomes) => outcomes,
-            Err(error) => submissions.iter().map(|_| Err(error.clone())).collect(),
-        }
+        })
     }
 }
 

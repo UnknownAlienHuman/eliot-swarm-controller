@@ -192,13 +192,14 @@ pub(crate) mod task_attempts;
 mod task_integration;
 mod tasks;
 pub use task_attempts::{
-    PreparedTaskStop, TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission, TaskAnalysisRoute,
-    TaskCheckpointWatch, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
-    TaskClaimOutcome, TaskControllerAction, TaskCorrectionReadback, TaskDetectorSteer,
-    TaskDispatchState, TaskInfraProbe, TaskInstanceBinding, TaskIntegrationRework, TaskIntentKind,
-    TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent, TaskStartRecovery, TaskStopCallback,
-    TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture,
-    TaskWip, TaskWipPlan, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    OwnerTask, OwnerTaskChange, PreparedTaskStop, TASK_ADOPTION_PROJECT_DRIFT,
+    TaskAnalysisAdmission, TaskAnalysisRoute, TaskCheckpointWatch, TaskClaimBlockerTransition,
+    TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome, TaskControllerAction,
+    TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState, TaskInfraProbe,
+    TaskInstanceBinding, TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal,
+    TaskRuntimeIntent, TaskStartRecovery, TaskStopCallback, TaskStopDecision, TaskStopProof,
+    TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture, TaskWip, TaskWipPlan,
+    TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
     verdict_assignment_unavailable,
 };
 pub use task_integration::{

@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::api::TaskCancelRequest;
 
 const MAX_CONTROL_RECORD: usize = core::limits::MAX_FRAME_BYTES;
 const CONTROL_REPLAY_MISMATCH: &str = "Restored Task control differs from original admission";
@@ -102,7 +103,37 @@ impl<'a> TaskAdmission<'a> {
         self
     }
 
-    fn commit(
+    pub(crate) fn check_cancel(&self) -> Result<()> {
+        if self.secrets.contains_payload_secret(&self.payload) {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task cancellation contains a credential",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_cancel(
+        self,
+        tx: &Transaction<'_>,
+        request: &TaskCancelRequest,
+    ) -> Result<Change<TaskMutationResponse>> {
+        Store::commit_cancel_tx(
+            tx,
+            request,
+            self.secrets,
+            self.now,
+            self.payload,
+            self.digest,
+            self.delegation,
+        )
+    }
+
+    pub(crate) fn into_binding(self) -> (String, String, Vec<u8>) {
+        (self.id.to_owned(), self.method.to_owned(), self.digest)
+    }
+
+    pub(crate) fn commit(
         self,
         tx: &Transaction<'_>,
         apply: impl FnOnce(&Transaction<'_>) -> Result<TaskMutationResponse>,
@@ -553,18 +584,35 @@ impl Store {
         Ok(())
     }
 
-    pub fn acknowledge_task_control(&mut self, seq: i64, hash: &str) -> Result<()> {
+    /// Snapshot only already committed obligations. The append owner never
+    /// holds this reader across disk sync or waits to fill a group.
+    pub fn pending_task_controls(&self) -> Result<Vec<(i64, String, String)>> {
+        let reader = self.task_control_reader()?;
+        let mut records = Vec::new();
+        let mut after = 0;
+        while records.len() < MAX_OWNER_SUBMISSION_GROUP {
+            let Some(record) = reader.next_pending(after)? else {
+                break;
+            };
+            after = record.0;
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    pub fn acknowledge_task_controls(&mut self, records: &[(i64, String)]) -> Result<()> {
         self.task_write(|tx| {
-            let changed = db!(tx.execute(
+            let mut acknowledge = db!(tx.prepare_cached(
                 "UPDATE task_admissions SET control_record=NULL
                  WHERE control_seq=?1 AND control_hash=?2 AND control_seq=(
-                    SELECT MIN(control_seq) FROM task_admissions WHERE control_record IS NOT NULL)",
-                params![seq, hash],
+                    SELECT MIN(control_seq) FROM task_admissions WHERE control_record IS NOT NULL)"
             ));
-            if changed != 1 {
-                return Err(control_error(
-                    "journal acknowledgment differs from the first pending record",
-                ));
+            for (seq, hash) in records {
+                if db!(acknowledge.execute(params![seq, hash])) != 1 {
+                    return Err(control_error(
+                        "journal acknowledgment differs from the first pending record",
+                    ));
+                }
             }
             Ok(())
         })

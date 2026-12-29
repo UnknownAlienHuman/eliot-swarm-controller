@@ -1,5 +1,7 @@
 use super::*;
 use eliot_core::api::discovery::{Method, MethodHandler};
+use eliot_store::{MAX_OWNER_SUBMISSION_GROUP, OwnerTask, OwnerTaskChange};
+use std::time::Instant;
 
 /// Build an error from a code read back from retained or peer supplied data.
 /// Unknown bounded codes remain forward compatible; an overlong value is a
@@ -16,7 +18,7 @@ pub(super) fn error_from_wire_code(code: &str, message: &str) -> Error {
 
 pub(super) struct OwnerSubmissionQueue {
     slots: Semaphore,
-    pending: Mutex<VecDeque<PendingOwnerSubmission>>,
+    pending: Mutex<Vec<PendingOwnerSubmission>>,
     flush: AsyncMutex<()>,
 }
 
@@ -30,9 +32,78 @@ impl Default for OwnerSubmissionQueue {
     }
 }
 
-struct PendingOwnerSubmission {
-    input: (String, Option<String>, OwnerProcess),
-    reply: oneshot::Sender<(Result<()>, std::time::Instant)>,
+enum PendingOwnerSubmission {
+    Audit {
+        input: (String, Option<String>, OwnerProcess),
+        reply: oneshot::Sender<(Result<()>, Instant)>,
+    },
+    Task {
+        input: OwnerTask,
+        reply: oneshot::Sender<TaskCommit>,
+    },
+}
+
+struct TaskCommit {
+    result: Result<OwnerTaskChange>,
+    boundary: Result<Option<i64>>,
+    acquired: Instant,
+    commit: Option<(Instant, Duration)>,
+}
+
+impl OwnerSubmissionQueue {
+    fn push(&self, write: PendingOwnerSubmission) {
+        let mut pending = self.pending.lock_recover();
+        pending.retain(|entry| match entry {
+            PendingOwnerSubmission::Audit { reply, .. } => !reply.is_closed(),
+            PendingOwnerSubmission::Task { reply, .. } => !reply.is_closed(),
+        });
+        pending.push(write);
+    }
+
+    // Audit and admission have different durability gates. Take a ready
+    // prefix of one class, keeping FIFO order within the control reserve.
+    fn take<T, R>(
+        &self,
+        tasks: bool,
+        controls_only: bool,
+        unpack: impl FnMut(PendingOwnerSubmission) -> Option<(T, R)>,
+    ) -> (Vec<T>, Vec<R>) {
+        let mut pending = self.pending.lock_recover();
+        let eligible = |entry: &PendingOwnerSubmission| {
+            matches!(entry, PendingOwnerSubmission::Task { .. }) == tasks
+        };
+        let control = |entry: &PendingOwnerSubmission| match entry {
+            PendingOwnerSubmission::Audit { input, .. } => {
+                matches!(input.0.as_str(), "task.stop" | "task.cancel")
+            }
+            PendingOwnerSubmission::Task { input, .. } => !matches!(input, OwnerTask::Create(..)),
+        };
+        let urgent = controls_only
+            || pending
+                .iter()
+                .any(|entry| eligible(entry) && control(entry));
+        pending
+            .extract_if(.., |entry| eligible(entry) && control(entry) == urgent)
+            .take(MAX_OWNER_SUBMISSION_GROUP)
+            .filter_map(unpack)
+            .unzip()
+    }
+}
+
+impl Router {
+    pub(super) fn owner_task_slot(
+        &self,
+        principal: &Principal,
+    ) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        if !matches!(principal, Principal::Owner)
+            || crate::rpc_latency::command_submissions::current_binding().is_some()
+            || self.inner.store.last_write_faulted()
+        {
+            return None;
+        }
+        // A full audit FIFO must not take away the direct control path.
+        self.inner.owner_submissions.slots.try_acquire().ok()
+    }
 }
 
 #[derive(Clone)]
@@ -401,9 +472,11 @@ impl Router {
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| ulid::Ulid::from_string(id).is_ok());
-            let batched = operation.handler == MethodHandler::TaskCreate
-                || (context.direct_command_rpc
-                    && params["verb"].as_str().is_some_and(is_user_event_verb));
+            let batched = matches!(
+                operation.handler,
+                MethodHandler::TaskCreate | MethodHandler::TaskStop | MethodHandler::TaskCancel
+            ) || (context.direct_command_rpc
+                && params["verb"].as_str().is_some_and(is_user_event_verb));
             let result = if batched {
                 self.record_ready_owner_submission(method, mutation_id, process)
                     .await
@@ -490,9 +563,7 @@ impl Router {
         process: &OwnerProcess,
     ) -> Result<()> {
         let mut store = match operation.handler {
-            MethodHandler::TaskStop
-            | MethodHandler::TaskCancel
-            | MethodHandler::TaskGateDecide
+            MethodHandler::TaskGateDecide
             | MethodHandler::OwnerDecide
             | MethodHandler::OwnerDecideBulk => self.inner.store.control_admission().await,
             MethodHandler::CommandSubmit if params["verb"] == "stop" => {
@@ -540,8 +611,6 @@ impl Router {
         mutation_id: Option<&str>,
         process: &OwnerProcess,
     ) -> Result<()> {
-        use eliot_store::MAX_OWNER_SUBMISSION_GROUP;
-
         let queue = &self.inner.owner_submissions;
         let queued_at = std::time::Instant::now();
         let prior_wait = crate::rpc_latency::store_wait();
@@ -557,20 +626,30 @@ impl Router {
         if let Some(result) = immediate {
             return result;
         }
-        let _slot = queue.slots.acquire().await.expect("audit slots stay open");
+        let control = matches!(method, "task.stop" | "task.cancel");
+        let _slot = if control {
+            let Ok(slot) = queue.slots.try_acquire() else {
+                let mut store = self.inner.store.control_admission().await;
+                return self.commit_owner_submission_locked(
+                    &mut store,
+                    method,
+                    mutation_id,
+                    process,
+                );
+            };
+            slot
+        } else {
+            queue.slots.acquire().await.expect("audit slots stay open")
+        };
         let (reply, mut received) = oneshot::channel();
-        {
-            let mut pending = queue.pending.lock_recover();
-            pending.retain(|write| !write.reply.is_closed());
-            pending.push_back(PendingOwnerSubmission {
-                input: (
-                    method.to_owned(),
-                    mutation_id.map(str::to_owned),
-                    process.clone(),
-                ),
-                reply,
-            });
-        }
+        queue.push(PendingOwnerSubmission::Audit {
+            input: (
+                method.to_owned(),
+                mutation_id.map(str::to_owned),
+                process.clone(),
+            ),
+            reply,
+        });
         loop {
             // One live RPC leads. If it is cancelled while acquiring the writer,
             // another waiter takes over with the same ready FIFO.
@@ -587,22 +666,93 @@ impl Router {
                 }
                 guard = queue.flush.lock() => guard,
             };
-            let mut store = self.inner.store.admission().await;
-            let acquired_at = std::time::Instant::now();
-            let (inputs, replies): (Vec<_>, Vec<_>) = {
-                let mut pending = queue.pending.lock_recover();
-                let count = pending.len().min(MAX_OWNER_SUBMISSION_GROUP);
-                pending
-                    .drain(..count)
-                    .map(|write| (write.input, write.reply))
-                    .unzip()
+            let mut store = if control {
+                self.inner.store.control_admission().await
+            } else {
+                self.inner.store.admission().await
             };
+            let (inputs, replies) = queue.take(false, control, |write| match write {
+                PendingOwnerSubmission::Audit { input, reply } => Some((input, reply)),
+                _ => None,
+            });
+            let started = Instant::now();
             let results = store.record_owner_submission_group(&inputs, now_ms());
+            let acquired_at = started + crate::rpc_latency::last_acquire_wait();
             for (result, reply) in results.into_iter().zip(replies) {
                 let result = result.map(|event| self.publish_locked(&[event]));
                 let _ = reply.send((result, acquired_at));
             }
         }
+    }
+
+    pub(super) async fn commit_owner_task(
+        &self,
+        input: OwnerTask,
+        slot: tokio::sync::SemaphorePermit<'_>,
+    ) -> Result<(OwnerTaskChange, Result<Option<i64>>)> {
+        use crate::rpc_latency::{self, StoreChecks as _};
+        let queue = &self.inner.owner_submissions;
+        let writer = &self.inner.store;
+        let create = matches!(input, OwnerTask::Create(..));
+        let queued = Instant::now();
+        let prior_wait = rpc_latency::store_wait();
+        let (reply, mut received) = oneshot::channel();
+        queue.push(PendingOwnerSubmission::Task { input, reply });
+        let receipt = loop {
+            // Drain only after admission: cancelling the leader while waiting
+            // leaves every other request in the same bounded Owner FIFO.
+            let (mut store, _admission) = tokio::select! {
+                biased;
+                result = &mut received => break result.map_err(|_| Error::new(ErrorCode::Unknown, "Owner Task result was not delivered"))?,
+                guard = async {
+                    if create {
+                        writer.lock_task_control_write(&self.inner.data_root, &self.inner.secrets).await
+                    } else {
+                        Ok(writer.lock_task_control_admission().await)
+                    }
+                } => guard?,
+            };
+            let (inputs, replies) = queue.take(true, !create, |write| match write {
+                PendingOwnerSubmission::Task { input, reply } if !reply.is_closed() => {
+                    Some((input, reply))
+                }
+                _ => None,
+            });
+            let policy = self.secret_policy_snapshot();
+            let started = Instant::now();
+            let (results, commit) = eliot_store::observe_commit(|| {
+                store.commit_owner_tasks(&inputs, &policy, now_ms())
+            });
+            let acquired = started + rpc_latency::last_acquire_wait();
+            let results =
+                results.unwrap_or_else(|error| inputs.iter().map(|_| Err(error.clone())).collect());
+            for (result, reply) in results.into_iter().zip(replies) {
+                let boundary = match &result {
+                    Ok(OwnerTaskChange::Stop(change)) => {
+                        writer.task_control_journal.stop_committed.send_replace(());
+                        store.pending_task_control(Some(&change.value.id))
+                    }
+                    Ok(OwnerTaskChange::Mutation(change)) => {
+                        store.pending_task_control(Some(&change.value.id))
+                    }
+                    Err(_) => Ok(None),
+                };
+                let _ = reply.send(TaskCommit {
+                    result,
+                    boundary,
+                    acquired,
+                    commit,
+                });
+            }
+        };
+        drop(slot);
+        let change = receipt.result?;
+        if let Some(commit) = receipt.commit {
+            rpc_latency::set_store_wait(prior_wait);
+            let wait = receipt.acquired.saturating_duration_since(queued);
+            rpc_latency::record_admission(commit, wait, wait);
+        }
+        Ok((change, receipt.boundary))
     }
 
     pub(crate) async fn handle_rpc_with_log_context(

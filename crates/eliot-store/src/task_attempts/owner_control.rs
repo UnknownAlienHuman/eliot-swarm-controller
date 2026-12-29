@@ -21,7 +21,111 @@ struct PauseEvidence {
     source_stop_id: Option<String>,
 }
 
+/// Ready local Owner writes only. Delegated and Inbox calls keep their own
+/// authority check at the writer; a group leader cannot stand in for them.
+pub enum OwnerTask {
+    Create(Box<TaskCreateRequest>, Result<i64>),
+    Stop(TaskStopRequest),
+    Cancel(TaskCancelRequest),
+}
+
+pub enum OwnerTaskChange {
+    Mutation(Change<TaskMutationResponse>),
+    Stop(Change<TaskControlResponse>),
+}
+
+impl OwnerTask {
+    fn prepare<'a>(
+        &'a self,
+        policy: &'a core::SecretPolicy,
+        now: i64,
+    ) -> Result<TaskAdmission<'a>> {
+        match self {
+            Self::Create(request, _) => {
+                TaskAdmission::prepare("owner", &request.id, "task.create", request, policy, now)
+            }
+            Self::Stop(request) => {
+                TaskAdmission::prepare("owner", &request.id, "task.stop", request, policy, now)
+            }
+            Self::Cancel(request) => {
+                TaskAdmission::prepare("owner", &request.id, "task.cancel", request, policy, now)
+            }
+        }
+    }
+
+    fn apply(
+        &self,
+        tx: &Transaction<'_>,
+        policy: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<OwnerTaskChange> {
+        let admission = self.prepare(policy, now)?;
+        match self {
+            Self::Create(request, checked) => admission
+                .commit(tx, |tx| {
+                    let scope = checked.clone().and_then(|revision| {
+                        if crate::projects::project_registration_tx(
+                            tx,
+                            &request.definition.project_id,
+                        )?
+                        .is_none_or(|current| current.revision != revision)
+                        {
+                            return Err(Error::new(
+                                ErrorCode::StaleSubject,
+                                "project changed during Task scope inspection",
+                            ));
+                        }
+                        Ok(())
+                    });
+                    crate::tasks::create_task_definition_tx(tx, request, scope, now)
+                })
+                .map(OwnerTaskChange::Mutation),
+            Self::Stop(request) => {
+                request.validate()?;
+                admission
+                    .commit_with(tx, |tx, _| stop_tx(tx, request, now))
+                    .map(OwnerTaskChange::Stop)
+            }
+            Self::Cancel(request) => {
+                request.validate()?;
+                admission.check_cancel()?;
+                admission
+                    .commit_cancel(tx, request)
+                    .map(OwnerTaskChange::Mutation)
+            }
+        }
+    }
+}
+
 impl Store {
+    pub fn commit_owner_tasks(
+        &mut self,
+        tasks: &[OwnerTask],
+        policy: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Vec<Result<OwnerTaskChange>>> {
+        if self.delegated_task_fence.is_some() {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Task grouping requires the local Owner",
+            ));
+        }
+        let result = self.owner_group(tasks, |tx, task| task.apply(tx, policy, now));
+        if matches!(&result, Err(error) if error.code == ErrorCode::Unknown)
+            && self.is_write_faulted()
+            && self.write_faulted.uncertain_tasks.is_empty()
+        {
+            // Recreate only the bindings on this exceptional path. Inputs
+            // rejected by prepare have no admissible ID/digest to resolve.
+            self.write_faulted.uncertain_tasks = tasks
+                .iter()
+                .filter_map(|task| task.prepare(policy, now).ok())
+                .map(TaskAdmission::into_binding)
+                .collect();
+        }
+        result
+    }
+
     /// Read back the explicit Owner pause that created this Stop.
     pub fn retained_owner_pause_for_stop(&self, scope: &CommandScope, rev: i64) -> Result<bool> {
         self.ensure_committed_reads()?;

@@ -15,8 +15,9 @@ use eliot_core::api::{
     task_plan_section,
 };
 use eliot_store::{
-    LocalSecretScanRetry, SecretScanOutcome, SecretScanWork, Store, TaskCheckOutcome,
-    TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission, TaskTurnAdmission,
+    LocalSecretScanRetry, OwnerTask, OwnerTaskChange, SecretScanOutcome, SecretScanWork, Store,
+    TaskCheckOutcome, TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
+    TaskTurnAdmission,
 };
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
@@ -248,9 +249,18 @@ impl Router {
             })?;
         }
         let scope_admission = self.task_scope_admission(&request.definition).await;
-        let policy = self.secret_policy_snapshot();
         let owner_create = matches!(principal, Principal::Owner) && launch.is_none();
-        let (change, boundary) = {
+        let (change, boundary) = if owner_create && let Some(slot) = self.owner_task_slot(principal)
+        {
+            let (OwnerTaskChange::Mutation(change), boundary) = self
+                .commit_owner_task(OwnerTask::Create(Box::new(request), scope_admission), slot)
+                .await?
+            else {
+                unreachable!("Create returns a mutation")
+            };
+            (change, Some(boundary))
+        } else {
+            let policy = self.secret_policy_snapshot();
             // Keep launch policy stable through commit. A replay still wins
             // over a failed policy or scope inspection.
             let _settings = if launch.is_some() {
@@ -318,16 +328,7 @@ impl Router {
             (change, boundary)
         };
         let durability = if let Some(boundary) = boundary {
-            let result = self
-                .inner
-                .store
-                .flush_task_controls(
-                    boundary,
-                    &self.inner.data_root,
-                    &self.inner.secrets,
-                    owner_create.then_some(change.value.id.as_str()),
-                )
-                .await;
+            let result = self.flush_task_controls(boundary).await;
             if result.is_ok() {
                 crate::rpc_latency::record_owner_ack();
             }
@@ -882,9 +883,17 @@ impl Router {
     ) -> Result<RpcReply<TaskMutationResponse>> {
         let request = params.decode()?;
         request.validate()?;
-        let policy = self.secret_policy_snapshot();
-        let caller = principal.task_caller();
-        let (change, boundary) = {
+        let (change, boundary) = if let Some(slot) = self.owner_task_slot(principal) {
+            let (OwnerTaskChange::Mutation(change), boundary) = self
+                .commit_owner_task(OwnerTask::Cancel(request), slot)
+                .await?
+            else {
+                unreachable!("Cancel returns a mutation")
+            };
+            (change, boundary)
+        } else {
+            let policy = self.secret_policy_snapshot();
+            let caller = principal.task_caller();
             let (mut store, admission) = self.inner.store.lock_task_control_admission().await;
             // Owner cancellation must still reach Store when an earlier journal
             // record is pending. Store sequences the new obligation after it.
@@ -913,12 +922,38 @@ impl Router {
         params: RpcParams<'_, TaskStopRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<TaskControlResponse>> {
-        task_reply(
-            self.inner
-                .store
-                .commit_task_stop(params.decode()?, self.task_control_context(principal))
-                .await?,
-        )
+        let request = params.decode()?;
+        let writer = &self.inner.store;
+        let caller = principal.task_caller();
+        let local = matches!(&caller, crate::rpc_latency::AdmissionCaller::Local(_));
+        let (change, boundary) = if let Some(slot) = self.owner_task_slot(principal) {
+            let (OwnerTaskChange::Stop(change), boundary) = self
+                .commit_owner_task(OwnerTask::Stop(request), slot)
+                .await?
+            else {
+                unreachable!("Stop returns a control receipt")
+            };
+            (change, boundary)
+        } else {
+            let policy = self.secret_policy_snapshot();
+            let (mut store, admission) = writer.lock_task_control_admission().await;
+            let change = crate::rpc_latency::measure_admission(|| {
+                store.stop_task(&caller, &request, &policy)
+            })?;
+            writer.task_control_journal.stop_committed.send_replace(());
+            drop(admission);
+            (
+                change,
+                store.into_task_control_boundary(local.then_some(request.id.as_str())),
+            )
+        };
+        let durability = self.flush_task_controls(boundary).await;
+        if durability.is_ok() {
+            crate::rpc_latency::record_owner_ack();
+        }
+        self.inner.bus.publish(&change.events);
+        durability?;
+        task_reply(writer.enrich_stop(change.value))
     }
 
     pub(super) async fn task_resume(
@@ -1448,7 +1483,7 @@ impl Router {
     pub(super) async fn flush_task_controls(&self, boundary: Result<Option<i64>>) -> Result<()> {
         self.inner
             .store
-            .flush_task_controls(boundary, &self.inner.data_root, &self.inner.secrets, None)
+            .flush_task_controls(boundary, &self.inner.data_root, &self.inner.secrets)
             .await
     }
 

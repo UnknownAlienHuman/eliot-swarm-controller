@@ -630,6 +630,24 @@ fn validate_control_journal(
             }
             let mut expected = raw.as_bytes().to_vec();
             expected.push(b'\n');
+            // A crash before head replacement may leave complete frames and
+            // part of the next one. A rollback reader from before grouping
+            // accepts only the first frame; require recovery before downgrade.
+            let mut after = *seq;
+            while control_reader.is_none()
+                && after - head.seq < eliot_store::MAX_OWNER_SUBMISSION_GROUP as i64
+                && (expected.len() as u64) < length - head.end
+            {
+                let Some((next, _, raw)) = store.next_pending(after)? else {
+                    break;
+                };
+                if Some(next) != after.checked_add(1) {
+                    return Err(control_gap("missing pending record in unwitnessed suffix"));
+                }
+                expected.extend_from_slice(raw.as_bytes());
+                expected.push(b'\n');
+                after = next;
+            }
             check_control_suffix(reader.get_mut(), head.end, &expected)?;
         }
     } else {
@@ -658,83 +676,64 @@ fn validate_control_journal(
     Ok(replay_from)
 }
 
-pub(crate) type PendingTaskControl = (i64, String, String);
-
-/// The append lane writes one frame and its head before advancing to the next
-/// frame. After a cancelled drain, the Store may still owe both FULL ACKs.
-pub(crate) fn witness_task_control(
+/// The head may have reached disk while the matching Store acknowledgement
+/// was interrupted. Verify those bytes too, then complete any partial suffix.
+pub(crate) fn witness_task_controls(
     root: &Path,
-    watermark: &(i64, String),
-    pending: &PendingTaskControl,
-    successor: Option<&PendingTaskControl>,
-) -> Result<()> {
-    let (seq, hash, _) = pending;
-    let frame = checked_control_frame((watermark.0, &watermark.1), pending)?;
-    let head = read_control_head(root)?
-        .ok_or_else(|| control_gap(format!("control.head is missing before record {seq}")))?;
-    let mut file = open_private_log_file(&root.join(CONTROL_LOG))?;
-    if head.identifies(watermark) {
-        let written = check_control_suffix(&mut file, head.end, &frame)?;
-        file.write_all(&frame[written..]).map_err(journal_io)?;
-        file.sync_all().map_err(journal_io)?;
-        return write_control_head(
-            root,
-            &ControlHead {
-                version: 1,
-                seq: *seq,
-                hash: hash.clone(),
-                end: file.stream_position().map_err(journal_io)?,
-            },
-        );
+    watermark: (i64, String),
+    pending: Vec<(i64, String, String)>,
+) -> Result<Vec<(i64, String)>> {
+    if pending.is_empty() {
+        return Err(control_gap("missing pending prefix"));
     }
-    let successor_frame = successor
-        .map(|record| checked_control_frame((*seq, hash), record))
-        .transpose()?
-        .unwrap_or_default();
-    let (witnessed, suffix) = if head.seq == *seq && head.hash == *hash {
-        ([frame.as_slice(), &[][..]], successor_frame.as_slice())
-    } else if successor.is_some_and(|(seq, hash, _)| head.seq == *seq && head.hash == *hash) {
-        ([frame.as_slice(), successor_frame.as_slice()], &[][..])
-    } else {
-        return Err(control_gap("control.head differs from the pending prefix"));
-    };
+    let head = read_control_head(root)?
+        .ok_or_else(|| control_gap("control.head is missing before append"))?;
+    let mut covered = head.identifies(&watermark).then_some(0);
+    let mut receipts = Vec::with_capacity(pending.len());
+    let mut frames = Vec::new();
+    for (seq, hash, raw) in pending {
+        let prior = receipts.last().unwrap_or(&watermark);
+        let (frame_seq, previous, _, _, _) = Store::task_control_coordinates(&raw)?;
+        if Some(seq) != prior.0.checked_add(1)
+            || frame_seq != seq
+            || previous != prior.1
+            || eliot_core::task_revision_digest(raw.as_bytes()) != hash
+        {
+            return Err(control_gap(format!(
+                "pending record {seq} is out of Store order"
+            )));
+        }
+        frames.extend_from_slice(raw.as_bytes());
+        frames.push(b'\n');
+        if seq == head.seq && hash == head.hash {
+            covered = Some(frames.len());
+        }
+        receipts.push((seq, hash));
+    }
+    let covered =
+        covered.ok_or_else(|| control_gap("control.head differs from the pending prefix"))?;
     let start = head
         .end
-        .checked_sub(witnessed.iter().map(|frame| frame.len() as u64).sum())
+        .checked_sub(covered as u64)
         .ok_or_else(|| control_gap("invalid witnessed pending prefix boundary"))?;
-    file.seek(SeekFrom::Start(start)).map_err(journal_io)?;
-    let mut actual = Vec::new();
-    for frame in witnessed {
-        actual.resize(frame.len(), 0);
-        file.read_exact(&mut actual).map_err(journal_io)?;
-        if actual != frame {
-            return Err(control_gap("witnessed pending prefix differs from Store"));
-        }
+    let mut file = open_private_log_file(&root.join(CONTROL_LOG))?;
+    let written = check_control_suffix(&mut file, start, &frames)?;
+    if written < covered {
+        return Err(control_gap("control.log ends before the witnessed prefix"));
     }
-    check_control_suffix(&mut file, head.end, suffix)?;
-    // A failed head replacement may have reached the final path before
-    // reporting a directory sync failure. Re-sync before accepting it.
+    file.write_all(&frames[written..]).map_err(journal_io)?;
     file.sync_all().map_err(journal_io)?;
-    sync_directory(root)
-}
-
-fn checked_control_frame(
-    (previous_seq, previous_hash): (i64, &str),
-    (seq, hash, raw): &PendingTaskControl,
-) -> Result<Vec<u8>> {
-    let (frame_seq, previous, _, _, _) = Store::task_control_coordinates(raw)?;
-    if Some(*seq) != previous_seq.checked_add(1)
-        || frame_seq != *seq
-        || previous != previous_hash
-        || eliot_core::task_revision_digest(raw.as_bytes()) != *hash
-    {
-        return Err(control_gap(format!(
-            "pending record {seq} is out of Store order"
-        )));
-    }
-    let mut frame = raw.as_bytes().to_vec();
-    frame.push(b'\n');
-    Ok(frame)
+    let (seq, hash) = receipts.last().expect("non-empty pending prefix");
+    write_control_head(
+        root,
+        &ControlHead {
+            version: 1,
+            seq: *seq,
+            hash: hash.clone(),
+            end: file.stream_position().map_err(journal_io)?,
+        },
+    )?;
+    Ok(receipts)
 }
 
 /// Boot holds the daemon lock and has admitted no work. Validate the complete
@@ -785,7 +784,7 @@ pub(crate) fn recover_task_controls(
         if seq > head.seq {
             break;
         }
-        store.acknowledge_task_control(seq, &hash)?;
+        store.acknowledge_task_controls(&[(seq, hash)])?;
     }
     if let Some(offset) = replay_from {
         let mut reader = BufReader::new(&mut file);
@@ -801,14 +800,19 @@ pub(crate) fn recover_task_controls(
                     error.code.as_str()
                 ))
             })?;
-            store
-                .acknowledge_task_control(seq, &eliot_core::task_revision_digest(raw.as_bytes()))?;
+            store.acknowledge_task_controls(&[(
+                seq,
+                eliot_core::task_revision_digest(raw.as_bytes()),
+            )])?;
         }
     }
-    while let Some((seq, hash, raw)) = store.next_task_control(0)? {
-        let pending = (seq, hash, raw);
-        witness_task_control(root, &store.task_control_watermark()?, &pending, None)?;
-        store.acknowledge_task_control(seq, &pending.1)?;
+    loop {
+        let pending = store.pending_task_controls()?;
+        if pending.is_empty() {
+            break;
+        }
+        let records = witness_task_controls(root, store.task_control_watermark()?, pending)?;
+        store.acknowledge_task_controls(&records)?;
     }
     Ok(())
 }

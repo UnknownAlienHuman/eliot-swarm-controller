@@ -153,6 +153,8 @@ pub(crate) struct WriterRecovery {
 
 #[derive(Default)]
 pub(crate) struct WriterFault {
+    /// Only the identities covered by an uncertain Task COMMIT, not work to resubmit.
+    pub(crate) uncertain_tasks: Vec<(String, String, Vec<u8>)>,
     pub(crate) corrupt: Cell<bool>,
     pub(crate) recovery: Cell<Option<WriterRecovery>>,
     /// Set once the restart seal closes the writer (PRAGMA query_only).
@@ -162,6 +164,18 @@ pub(crate) struct WriterFault {
 }
 
 impl WriterFault {
+    pub(crate) fn check_uncertain_tasks(&self, connection: &Connection) -> Result<()> {
+        // Never reopen dispatch or admit a retry on a partial readback.
+        for (id, method, digest) in &self.uncertain_tasks {
+            match crate::tasks::replay::<Value>(connection, id, "owner", method, digest) {
+                Ok(_) => {}
+                Err(error) if error.code == ErrorCode::IdConflict => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_not_corrupt(&self) -> Result<()> {
         if self.corrupt.get() {
             return Err(Error::new(

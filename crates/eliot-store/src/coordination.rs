@@ -1141,6 +1141,7 @@ impl Store {
             if recovery.undo_failed_seal {
                 db!(self.connection.pragma_update(None, "query_only", false));
             }
+            self.write_faulted.check_uncertain_tasks(&self.connection)?;
             let wait = eliot_core::api::OwnerWait {
                 reason: "The Store writer recovered after a persistence failure".to_owned(),
                 next_step: "Swarm resumed writes. Retained operations can be checked by their original IDs.".to_owned(),
@@ -1156,6 +1157,7 @@ impl Store {
         })();
         self.fault_on_persistence_error(&result);
         result?;
+        self.write_faulted.uncertain_tasks.clear();
         self.write_faulted.recovery.set(None);
         Ok(true)
     }

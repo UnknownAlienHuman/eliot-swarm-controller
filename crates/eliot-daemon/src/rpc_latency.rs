@@ -135,7 +135,7 @@ pub(crate) fn record_admission(
     });
 }
 
-fn last_acquire_wait() -> Duration {
+pub(crate) fn last_acquire_wait() -> Duration {
     STORE_TIMING
         .try_with(|timing| timing.get().last_acquire)
         .unwrap_or_default()
@@ -473,7 +473,7 @@ mod writer {
             local_secret_scan_retry(task: &str) -> Result<Option<LocalSecretScanRetry>>;
             matches_agent_runtime_start(agent: &str, generation: i64, start_op_id: &str, process: &ProcessIdentity, native_session: (&str, &str)) -> Result<bool>;
             native_child_generation(parent: &str, parent_generation: i64, child: &str) -> Result<Option<i64>>;
-            next_task_control(after: i64) -> Result<Option<(i64, String, String)>>;
+            pending_task_controls() -> Result<Vec<(i64, String, String)>>;
             next_task_done_submission(task: &str, now: i64) -> Result<Option<TaskDoneSubmission>>;
             next_task_export(after: &str, retry_blocked: bool) -> Result<TaskExportReadiness>;
             owned_exit_proof(agent: &str, generation: i64) -> Result<OwnedExitProof>;
@@ -832,7 +832,7 @@ mod writer {
             }
         }
         compound! {
-            acknowledge_task_control(seq: i64, hash: &str) -> Result<()>;
+            acknowledge_task_controls(records: &[(i64, String)]) -> Result<()>;
             activate_task_manager_provider_wait(task: &str, now: i64) -> Result<bool>;
             activate_task_provider_wait(task: &str, now: i64) -> Result<Vec<Event>>;
             admit_enqueued_launch(principal: &str, original: &LaunchQueueRequest, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, context: SubmissionContext<'_>, now: i64) -> Result<(LaunchIntentView, Option<Admission>)>;
@@ -964,6 +964,7 @@ mod writer {
             record_owned_reader_drained(agent: &str, generation: i64, now: i64) -> Result<Vec<Event>>;
             record_owner_submission(method: &str, mutation_id: Option<&str>, process: &OwnerProcess, now: i64) -> Result<Event>;
             record_owner_submission_group(submissions: &[(String, Option<String>, OwnerProcess)], now: i64) -> Vec<Result<Event>>;
+            commit_owner_tasks(tasks: &[eliot_store::OwnerTask], policy: &eliot_core::SecretPolicy, now: i64) -> Result<Vec<Result<eliot_store::OwnerTaskChange>>>;
             record_rejected_batch_gap(gap: SourceGap, producer: (&str, i64), now: i64) -> Result<Change<SourceGapAck>>;
             record_restart_and_seal(id: &str, principal: &str, semantic_payload: &Value, result: &Value, now: i64, sources: RestartSources<'_>) -> Result<(WriteAdmission, Vec<Event>)>;
             record_restart_capacity_retained(agent: &str, generation: i64, missing: &str, now: i64) -> Result<Vec<Event>>;
