@@ -854,14 +854,6 @@ impl Store {
                         "removal settlement requires its exact removing/unknown marker",
                     ));
                 }
-                // Only legacy rows can have an ACL journal. Recovery must clear it
-                // before a new receipt can replace the original marker.
-                if previous.removal_write_guard.is_some() {
-                    return Err(Error::new(
-                        ErrorCode::Unknown,
-                        "workspace permissions are still unsettled",
-                    ));
-                }
                 let state = match outcome {
                     WorkspaceRemovalOutcome::Removed { .. } => {
                         apply_removed_workspace(&tx, &mut workspace, &outcome)?;

@@ -23,12 +23,12 @@ use eliot_core::{
     Agent, AgentState, Command, CommandState, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
 };
 use eliot_daemon::operator::{
-    ACL_ROLLBACK_UNREADABLE, CONTROL_READER_VERSION, RollbackReaderCheck, RollbackReaders,
-    STORE_REPLACEMENT_PROTOCOL, UpdatePlan, archive_verified_update_backup, binary_sha256,
-    check_rollback_readers, continue_after_restart, copy_rollback_store_for_update_check,
-    copy_store_for_update_check, discard_update_backup, lock_offline, lock_update_transition,
-    record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
-    update_backup_path, verify_update_backup, verify_update_unpublished,
+    CONTROL_READER_VERSION, RollbackReaderCheck, STORE_REPLACEMENT_PROTOCOL, UpdatePlan,
+    archive_verified_update_backup, binary_sha256, check_rollback_readers, continue_after_restart,
+    copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
+    lock_offline, lock_update_transition, record_update_health_decision, replacement_data_dir,
+    restore_update_backup, running_binary, update_backup_path, verify_update_backup,
+    verify_update_unpublished,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -328,15 +328,12 @@ async fn run_update(
     let plan = UpdatePlan::upgrade(&startup_path, previous.store_schema, candidate.store_schema)
         .await
         .map_err(|error| Failure::new(2, format!("Store update refused: {}", error.message)))?;
-    let (CONTROL_READER_VERSION, Some(worktree_acl_bytes)) = (
-        previous.control_reader_version,
-        previous.worktree_acl_journal_bytes,
-    ) else {
+    if previous.control_reader_version != CONTROL_READER_VERSION {
         return Err(rollback_preflight_failure(
             ErrorCode::Unsupported,
-            "The previous release must advertise a supported control reader and worktree ACL journal limit.",
+            "The previous release must advertise a supported control reader.",
         ));
-    };
+    }
     if plan.needs_backup() {
         if !previous.backup_update || !candidate.backup_update {
             return Err(Failure::new(
@@ -447,10 +444,6 @@ async fn run_update(
         sha256: &previous_hash,
         daemon: &old,
         plan,
-        readers: RollbackReaders {
-            control: previous.control_reader_version,
-            worktree_acl_bytes,
-        },
         #[cfg(target_os = "linux")]
         container,
         scheduled: scheduled.then_some(&data),
@@ -828,7 +821,6 @@ struct PreviousRelease<'a> {
     sha256: &'a str,
     daemon: &'a DaemonInfo,
     plan: UpdatePlan,
-    readers: RollbackReaders,
     #[cfg(target_os = "linux")]
     container: bool,
     scheduled: Option<&'a eliot_daemon::DataDir>,
@@ -1055,13 +1047,11 @@ async fn retire_failed_candidate(
             Preparation::Exited | Preparation::Restarting => {}
             // A reader-gate refusal already names its cause and location.
             Preparation::Open | Preparation::Unconfirmed
-                if matches!(
-                    error
-                        .wire
-                        .as_ref()
-                        .and_then(|wire| wire.failure_where.as_deref()),
-                    Some("update.rollback.journal_unreadable" | ACL_ROLLBACK_UNREADABLE)
-                ) =>
+                if error
+                    .wire
+                    .as_ref()
+                    .and_then(|wire| wire.failure_where.as_deref())
+                    == Some("update.rollback.journal_unreadable") =>
             {
                 return Err(error);
             }
@@ -1981,7 +1971,7 @@ async fn rollback(
             }
             // Scan acknowledged history before starting the bounded restart lease.
             diag!("Checking retained journals before preparing rollback");
-            let check = RollbackReaderCheck::scan(path, &live_store, previous.readers)
+            let check = RollbackReaderCheck::scan(path, &live_store)
                 .map_err(rollback_journal_failure)?;
             retire_failed_candidate(path, current, &check).await?;
             repair_offline_acl_root(path).await?;
@@ -2030,13 +2020,8 @@ async fn rollback(
                 ));
             }
             let rollback_store = if restore_needed { backup.path.as_path() } else { &live_store };
-            check_rollback_readers(path, rollback_store, previous.readers).map_err(|error| {
-                if error.failure_where.as_deref() == Some(ACL_ROLLBACK_UNREADABLE) {
-                    rollback_journal_failure(error)
-                } else {
-                    rollback_preflight_failure(error.code, *error.message)
-                }
-            })?;
+            check_rollback_readers(path, rollback_store)
+                .map_err(|error| rollback_preflight_failure(error.code, *error.message))?;
             if restore_needed {
                 let evidence = restore_update_backup(
                     path, backup.id, previous.daemon, previous.sha256, &offline,
@@ -2047,8 +2032,6 @@ async fn rollback(
                 rollback_evidence = Some(eliot_core::display_path(&evidence.to_string_lossy()));
                 store_restored = true;
             }
-        } else if matches!(store, RollbackStore::Current) {
-            previous.readers.check_worktree_acl(&live_store).map_err(rollback_journal_failure)?;
         }
         if let Some(data) = previous.scheduled {
             let since = daemon_now_ms();
@@ -2131,7 +2114,6 @@ async fn rollback(
     let restore_pending = restore_location == Some("update.rollback.store_replacement");
     let rollback_preflight_failed = restore_location == Some("update.rollback.preflight");
     let journal_unreadable = restore_location == Some("update.rollback.journal_unreadable");
-    let acl_unreadable = restore_location == Some(ACL_ROLLBACK_UNREADABLE);
     let (state, pid, rollback_error) = match restored {
         Ok(pid) => ("rolled_back", Some(pid), None),
         Err(error) => (
@@ -2183,8 +2165,6 @@ async fn rollback(
             "preserve the retained Store backup and inspect the previous release preflight failure"
         } else if journal_unreadable {
             "the previous release cannot read the candidate's control journal; the candidate keeps the Store (start it again if it has exited)"
-        } else if acl_unreadable {
-            "use the release that wrote the ACL journal to recover the worktree, then retry rollback"
         } else if state == "rollback_held" {
             "unconfirmed candidate is held for settlement"
         } else if retained_candidate.is_some() && pid.is_none() {
@@ -2392,7 +2372,6 @@ struct ReleaseInfo {
     store_replacement_protocol: u8,
     #[serde(default)]
     control_reader_version: u8,
-    worktree_acl_journal_bytes: Option<u32>,
     #[serde(default)]
     update_readiness_v1: bool,
     supervisor_restart_exit: Option<u8>,
@@ -2406,12 +2385,10 @@ fn rollback_preflight_failure(code: ErrorCode, message: impl Into<String>) -> Fa
 }
 
 fn rollback_journal_failure(error: eliot_core::Error) -> Failure {
-    let location = if error.failure_where.as_deref() == Some(ACL_ROLLBACK_UNREADABLE) {
-        ACL_ROLLBACK_UNREADABLE
-    } else {
-        "update.rollback.journal_unreadable"
-    };
-    Failure::from_core(error.with_where(location), false)
+    Failure::from_core(
+        error.with_where("update.rollback.journal_unreadable"),
+        false,
+    )
 }
 
 // Only recovery needs to run an older executable's writable migration probe.

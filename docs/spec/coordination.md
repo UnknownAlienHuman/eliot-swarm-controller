@@ -360,12 +360,7 @@ their remaining page budget for a scan. Bulk planning and apply allow up to
 120 seconds per scan under daemon custody. A Windows root sharing conflict
 gets a bounded retry before any disposition. A persistent conflict keeps the
 artifact with reason `busy`.
-Managed-worktree removal uses a separate [write-fence inventory](../../crates/eliot-daemon/src/platform/worktree_guard.rs#L34),
-bounded to 20,000 entries and depth 64 with a ten-second deadline for each
-prepare and activation pass. Exceeding an applicable bound refuses its operation
-before filesystem deletion. Failed worktree removal receipts identify the
-fence condition and preserve the Windows error when a filesystem operation
-fails. A full plan ledger self-heals
+A full plan ledger self-heals
 on retain first: it reclaims fully settled consumed plans (no `unknown` item
 outcome), consumed plans whose receipt was pruned while their own settlement
 is terminal and known (none of their item artifacts is still `unknown`), and

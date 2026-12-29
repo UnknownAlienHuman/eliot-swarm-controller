@@ -2230,7 +2230,6 @@ impl WorkspaceManager {
         let marker = current.marker();
         if *current != *expected
             || current.phase != WorkspacePhase::Removing
-            || marker.removal_write_guard.is_some()
             || marker.cancel_requested == Some(true)
             || retained.verb != "worktree.remove"
             || retained.state != CommandState::Dispatched
@@ -2505,8 +2504,6 @@ impl WorkspaceManager {
         )
         .is_err()
         {
-            // Recovery may restore directory protections recorded by the
-            // removal write guard. A copied Store carries those records too.
             return Ok(None);
         }
         if preparation.phase == WorkspacePhase::Creating
@@ -2591,27 +2588,6 @@ impl WorkspaceManager {
                             "unknown removal has no command id",
                         )
                     })?;
-                    // Older releases persisted the original permissions before
-                    // activating the fence. Settle that exact record before readback.
-                    let restored;
-                    let preparation = if let Some(journal) = marker.removal_write_guard {
-                        if crate::platform::worktree_guard::recover(
-                            Path::new(&preparation.worktree_path),
-                            journal,
-                        )
-                        .is_err()
-                        {
-                            return Ok(None);
-                        }
-                        restored = self
-                            .inner
-                            .store
-                            .clear_workspace_removal_write_guard(preparation, id)
-                            .await?;
-                        &restored
-                    } else {
-                        preparation
-                    };
                     if preparation.outcome.as_ref().is_some_and(|outcome| {
                         outcome["result"]["code"] == "identity_changed"
                             // The existing paced reconciliation records the

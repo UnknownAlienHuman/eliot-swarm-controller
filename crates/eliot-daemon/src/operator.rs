@@ -30,11 +30,11 @@ pub use crate::stand_cleanup::{
     write_stand_registration,
 };
 pub use crate::update_backup::{
-    ACL_ROLLBACK_UNREADABLE, CONTROL_READER_VERSION, RollbackReaderCheck, RollbackReaders,
-    STORE_REPLACEMENT_PROTOCOL, UpdatePlan, archive_verified_update_backup, check_rollback_readers,
-    check_update_store_copy, copy_rollback_store_for_update_check, copy_store_for_update_check,
-    discard_update_backup, lock_update_publication, restore_update_backup, update_backup_path,
-    verify_update_backup, verify_update_unpublished,
+    CONTROL_READER_VERSION, RollbackReaderCheck, STORE_REPLACEMENT_PROTOCOL, UpdatePlan,
+    archive_verified_update_backup, check_rollback_readers, check_update_store_copy,
+    copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
+    lock_update_publication, restore_update_backup, update_backup_path, verify_update_backup,
+    verify_update_unpublished,
 };
 use eliot_client::DaemonInfo;
 #[cfg(target_os = "linux")]
@@ -42,7 +42,6 @@ use eliot_client::daemon_alive;
 use eliot_client::data_dir::{READ_ONLY_STAND_STORE, read_only_stand_exists};
 #[cfg(windows)]
 use eliot_client::process::birth_time;
-pub use eliot_store::MAX_WORKTREE_ACL_JOURNAL_BYTES;
 pub const STORE_SCHEMA_VERSION: i64 = Store::SCHEMA_VERSION;
 
 impl UpdatePlan {

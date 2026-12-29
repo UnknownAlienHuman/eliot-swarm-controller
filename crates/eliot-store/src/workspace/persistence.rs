@@ -116,10 +116,6 @@ pub(crate) fn workspace_event(
     workspace: &WorkspacePreparation,
     now: i64,
 ) -> Result<Event> {
-    let mut outcome = workspace.outcome.clone();
-    if let Some(outcome) = outcome.as_mut().and_then(Value::as_object_mut) {
-        outcome.remove("removal_write_guard");
-    }
     insert_daemon_event(
         tx,
         now,
@@ -128,7 +124,7 @@ pub(crate) fn workspace_event(
         Some(parse_agent_id(&workspace.agent)?),
         Some(workspace.target_generation),
         json!({"start_command_id": workspace.start_command_id, "phase": workspace.phase,
-            "setup_index": workspace.setup_index, "target_generation": workspace.target_generation, "outcome": outcome}),
+            "setup_index": workspace.setup_index, "target_generation": workspace.target_generation, "outcome": workspace.outcome}),
     )
 }
 

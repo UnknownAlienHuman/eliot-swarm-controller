@@ -222,7 +222,8 @@ fn main() -> ExitCode {
                 "backup_update": true,
                 "store_replacement_protocol": eliot_daemon::operator::STORE_REPLACEMENT_PROTOCOL,
                 "control_reader_version": eliot_daemon::operator::CONTROL_READER_VERSION,
-                "worktree_acl_journal_bytes": eliot_daemon::operator::MAX_WORKTREE_ACL_JOURNAL_BYTES,
+                // Older updaters require this release field even with no pending journal.
+                "worktree_acl_journal_bytes": 768 * 1024,
                 "update_readiness_v1": true,
                 "supervisor_restart_exit": eliot_daemon::crash::RestartManager::RESTART,
                 "container_runtime_protocol": u8::from(cfg!(target_os = "linux")),

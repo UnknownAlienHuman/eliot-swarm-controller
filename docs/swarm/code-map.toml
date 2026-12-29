@@ -2449,13 +2449,10 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/platform/worktree_guard.rs"
-fate = "keep"
-stage = 4
-target = "integrator.md"
-take = "Restore an existing Windows Workspace ACL journal only. No cleanup creates a new fence."
-why = "Workspace restart still has to restore the permissions saved by an older writer before Git readback."
+fate = "delete"
+stage = 12
+why = "No checkout removal writes an ACL journal. Store 240 requires prior recovery by the previous release."
 src = "checked"
-edits = [{ stage = 12, what = "Keep only recovery of an interrupted ordinary Workspace removal.", refs = ["crates/eliot-daemon/src/workspaces.rs:2445"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/connection.rs"
@@ -4274,7 +4271,7 @@ fate = "keep"
 stage = 0
 target = "security.md"
 take = "Идентичность открытого файла и каталога для проверки владения и восстановления старых разрешений Workspace."
-why = "удаление на этапе 3 ломает проверки подмены в путях безопасности (data_dir, script_file, worktree_guard, stand_cleanup); замены нет (migration.md:10 «старое не удаляется раньше замены»); каталог 0700 и reparse points — security.md:61-62"
+why = "удаление на этапе 3 ломает проверки подмены в путях безопасности (data_dir, script_file, stand_cleanup); замены нет (migration.md:10 «старое не удаляется раньше замены»); каталог 0700 и reparse points — security.md:61-62"
 src = "checked"
 
 [[entry]]

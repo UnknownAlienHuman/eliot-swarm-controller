@@ -72,41 +72,6 @@ impl Store {
         Ok(owner)
     }
 
-    /// Only legacy removals can have a journal. Clear exactly the snapshot
-    /// whose permissions the recovery worker just restored.
-    pub fn clear_workspace_removal_write_guard(
-        &mut self,
-        expected: &WorkspacePreparation,
-        command_id: &str,
-    ) -> Result<WorkspacePreparation> {
-        self.ensure_writer_healthy()?;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        let agent = parse_agent_id(&expected.agent)?;
-        let old = load_workspace(&tx, agent)?
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace preparation disappeared"))?;
-        let marker = old.marker();
-        if old != *expected
-            || old.phase != WorkspacePhase::Unknown
-            || marker.removal_write_guard.is_none()
-            || marker.removal_id() != Some(command_id)
-        {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "workspace removal marker changed",
-            ));
-        }
-        let mut next = old.clone();
-        if let Some(outcome) = next.outcome.as_mut().and_then(Value::as_object_mut) {
-            outcome.remove("removal_write_guard");
-        }
-        persist_workspace(&tx, &old, &next)?;
-        commit_transaction(tx, &self.write_faulted)?;
-        Ok(next)
-    }
-
     /// Reserve one native managed-worktree Git mutator after read-only preflight.
     /// The durable outcome marker is committed before the caller may spawn Git.
     pub fn begin_workspace_git_effect(

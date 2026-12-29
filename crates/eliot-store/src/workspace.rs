@@ -46,9 +46,7 @@ pub(super) use preparation::{
     overlaps_task_workspace, require_absolute_workspace_path, require_managed_path_ready,
     settle_preparation_command, validate_workspace_input, workspace_paths_overlap,
 };
-pub use queries::{
-    MAX_WORKTREE_ACL_JOURNAL_BYTES, StandWorkspaceRecord, oversized_worktree_acl_journal,
-};
+pub use queries::StandWorkspaceRecord;
 pub(super) use queries::{load_workspace, load_workspace_by_path, workspace_cancel_requested};
 pub(super) use recovery::{
     pending_workspace_for_stop, recover_workspace_cancellations, recover_workspaces,

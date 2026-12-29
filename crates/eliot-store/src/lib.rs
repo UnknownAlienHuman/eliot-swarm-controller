@@ -79,9 +79,7 @@ pub use turn_recovery::{
     TurnStallEvidence,
 };
 pub use usage::ResolvedUsageScope;
-pub use workspace::{
-    MAX_WORKTREE_ACL_JOURNAL_BYTES, StandWorkspaceRecord, oversized_worktree_acl_journal,
-};
+pub use workspace::StandWorkspaceRecord;
 
 use eliot_core::api::{
     HeavySummaryView, InstructionDeliveryView, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView,

@@ -1164,7 +1164,6 @@ mod writer {
             clear_observed_quota_hold(expected: &ProviderHold, observed_at_ms: i64, now: i64) -> Vec<eliot_core::Event>;
             clear_task_check_stall(id: &str;) -> ();
             clear_task_workspace_process(scope: &CommandScope, identity: &ProcessIdentity;) -> ();
-            clear_workspace_removal_write_guard(expected: &WorkspacePreparation, command_id: &str) -> WorkspacePreparation;
             close_observed_pr_sender(id: &str, boot: &str, process: Option<&ProcessIdentity>) -> bool;
             commit_observe_event(agent: Option<&str>, generation: Option<i64>, kind: &str, data: Value, now: i64) -> Event;
             commit_rule_coordination(prepared: PreparedRuleCoordination<'_>, limits: MailLimits;) -> RuleCoordinationDispatch;

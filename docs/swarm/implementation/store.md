@@ -34,7 +34,7 @@ Stage check: stop one chat during setup and interrupt the daemon during another 
 
 ### Schema and compatibility
 
-An empty database receives schema 238, its initial rows and the complete migration receipt prefix in one immediate transaction. The prefix permits rollback to 2acf2671. Opening an initialized Store at 238 does not rebuild or normalize its schema. Later versions advance in order, one transaction per change and receipt, after the existing backup boundary.
+An empty database receives schema 238, its initial rows and the complete migration receipt prefix in one immediate transaction. Later versions advance in order, one transaction per change and receipt, after the existing backup boundary. Schema 240 requires all legacy checkout permission changes to be settled. It discards obsolete Agent Goal check timings and route qualification results, not event coverage, Goal markers or checkpoint recovery evidence.
 
 Writable and read-only opens verify the receipt sequence. The minimum supported version is 238. For an older Store, upgrade with 2acf2671 first. If the offline conversion left recovery pending, complete startup with that release before switching. Never replay a gap or open a newer schema with an older release. Verify a private update copy with `swarm --operator-check-store` before replacement.
 
@@ -103,7 +103,7 @@ Owner `task.create`, `task.edit`, and `task.cancel` commit a pending journal rec
 
 For local Owner field edits, a v2 frame retains the original field-intent fingerprint as well as the canonical full definition used to replay. Restore recreates the fingerprint in the same admission receipt; it neither reprojects the patch nor derives its identity from the current definition. A v1 frame cannot prove field intent absent from the snapshot.
 
-Before drain, verify that the running release advertises control compatibility level 14 and its worktree ACL journal limit. This level supports frame versions 1–3. Rollback still checks the actual frames, Store watermark and retained ACL journal sizes against the previous release.
+Before drain, verify that the running release advertises control compatibility level 14. This level supports frame versions 1–3. Rollback checks the actual frames and Store watermark. The release still advertises the 768 KiB checkout ACL journal limit for older updaters. New updaters do not scan journal sizes.
 
 Successful mutation receipt readback uses the same exact-ID journal boundary as submit. A committed admission whose control record is still pending returns AdmissionUnknown; its existence is not a durable ACK. This includes task.edit.get. A read does not create another journal or repeat the mutation, and a client keeps the original intent until the existing journal owner completes it.
 

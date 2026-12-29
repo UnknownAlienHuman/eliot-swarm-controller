@@ -9,8 +9,7 @@ use eliot_core::{Error, Result};
 use eliot_plugin::file_identity;
 use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord, SourceReceipt};
 use eliot_store::{
-    ProjectionReaders, RuntimeSourceWatermark, Store, TaskControlReader,
-    oversized_worktree_acl_journal, read_task_control_store,
+    ProjectionReaders, RuntimeSourceWatermark, Store, TaskControlReader, read_task_control_store,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,8 +35,6 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 /// Every release that can open Store 238 supports control reader 14,
 /// including bound launches, Task moves and detached CheckRun receipts.
 pub const CONTROL_READER_VERSION: u8 = 14;
-pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
-
 const RUNTIME_RESTORE: &str = "runtime-restore";
 const UPDATE_CANDIDATE_ATTEMPT: &str = "update-candidate-attempt.json";
 const UPDATE_ACCEPTED_CANDIDATE: &str = "update-accepted-candidate.json";
@@ -2337,41 +2334,15 @@ fn open_rollback_control_journal(root: &Path) -> Result<(ControlHead, Option<Fil
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct RollbackReaders {
-    pub control: u8,
-    pub worktree_acl_bytes: u32,
-}
-
-impl RollbackReaders {
-    pub fn check_worktree_acl(self, store: &Path) -> Result<()> {
-        if let Some((agent, bytes)) =
-            oversized_worktree_acl_journal(store, self.worktree_acl_bytes)?
-        {
-            return Err(Error::new(
-                ErrorCode::RollbackHeld,
-                format!(
-                    "the previous release can read worktree ACL journals up to {} bytes, but Agent {agent} has a retained {bytes}-byte journal; use the current release to settle the removal before rolling back",
-                    self.worktree_acl_bytes,
-                ),
-            )
-            .with_where(ACL_ROLLBACK_UNREADABLE));
-        }
-        Ok(())
-    }
-}
-
 /// A prefix verified before taking the restart lease, bound to its open file.
 /// The settled checks re-read it to detect in-place changes since the pre-scan.
 pub struct RollbackReaderCheck {
-    readers: RollbackReaders,
     cursor: ControlCursor,
     file: Option<File>,
 }
 
 impl RollbackReaderCheck {
-    pub fn scan(root: &Path, store: &Path, readers: RollbackReaders) -> Result<Self> {
-        readers.check_worktree_acl(store)?;
+    pub fn scan(root: &Path, store: &Path) -> Result<Self> {
         let (head, mut file) = open_rollback_control_journal(root)?;
         // While the daemon is live, acknowledgment can advance past the head
         // we opened. Only the settled checks compare a simultaneous boundary.
@@ -2381,22 +2352,22 @@ impl RollbackReaderCheck {
             let mut journal = BufReader::new(file);
             let mut raw = Vec::new();
             while cursor.seq < head.seq.min(watermark.0) {
-                cursor.read(&mut journal, &mut raw, head.end, Some(readers.control))?;
+                cursor.read(
+                    &mut journal,
+                    &mut raw,
+                    head.end,
+                    Some(CONTROL_READER_VERSION),
+                )?;
             }
         }
         cursor.check_watermark(&watermark)?;
         if cursor.seq == head.seq {
             cursor.check_head(&head)?;
         }
-        Ok(Self {
-            readers,
-            cursor,
-            file,
-        })
+        Ok(Self { cursor, file })
     }
 
     pub fn recheck(&self, root: &Path, store: &Path) -> Result<()> {
-        self.readers.check_worktree_acl(store)?;
         let (head, mut file) = open_rollback_control_journal(root)?;
         if let Some(original) = &self.file {
             let identity = file
@@ -2416,7 +2387,7 @@ impl RollbackReaderCheck {
                 &head,
                 &self.cursor,
                 store,
-                Some(self.readers.control),
+                Some(CONTROL_READER_VERSION),
             )
             .map(|_| ())
         })
@@ -2424,9 +2395,8 @@ impl RollbackReaderCheck {
 }
 
 /// Validate a settled journal against the Store the previous release will open.
-pub fn check_rollback_readers(root: &Path, store: &Path, readers: RollbackReaders) -> Result<()> {
+pub fn check_rollback_readers(root: &Path, store: &Path) -> Result<()> {
     RollbackReaderCheck {
-        readers,
         cursor: ControlCursor::default(),
         file: None,
     }

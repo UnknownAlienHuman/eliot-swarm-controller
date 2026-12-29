@@ -46,6 +46,16 @@ const UPGRADES: &[&str] = &[
              AND json_extract(a.body,'$.kind')='remote_branch'
              AND json_extract(a.body,'$.op_id')=s.id)
      ON CONFLICT(id) DO NOTHING;",
+    // 240: an interrupted ACL change still needs the previous release's recovery.
+    "CREATE TEMP TABLE checkout_recovery (
+         pending INTEGER CONSTRAINT recover_checkout_permissions_before_upgrade CHECK (pending = 0)
+     );
+     INSERT INTO checkout_recovery SELECT EXISTS(
+         SELECT 1 FROM workspaces WHERE json_type(outcome, '$.removal_write_guard') IS NOT NULL
+     );
+     DROP TABLE temp.checkout_recovery;
+     DROP TABLE goal_check_history;
+     DROP TABLE route_qualifications;",
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
