@@ -547,10 +547,15 @@ fn terminal_agent_ended_at(
 ) -> Result<i64> {
     // The terminal projection is conservative when retention pruned the end
     // event or the vendor timestamp predates the Store's committed end.
+    // Intersect the terminal kinds with this Agent's sequence range in
+    // the indexes before fetching timestamps, not every turn and tool row.
     connection
         .query_row(
             "SELECT MAX(?3, COALESCE(MAX(ts), ?3)) FROM events WHERE agent=?1 AND generation=?2
-             AND kind IN ('session.ended','agent.stopped','agent.failed','agent.lost')",
+             AND seq IN (SELECT seq FROM events
+               WHERE kind IN ('session.ended','agent.stopped','agent.failed','agent.lost')
+                 AND seq BETWEEN (SELECT MIN(seq) FROM events WHERE agent=?1)
+                             AND (SELECT MAX(seq) FROM events WHERE agent=?1))",
             params![agent, generation, updated_at],
             |row| row.get(0),
         )
@@ -558,6 +563,42 @@ fn terminal_agent_ended_at(
 }
 
 impl Store {
+    /// Match the source dependency in check_workspace_removal, including
+    /// Windows path aliases. A missing binding must not suppress the wake.
+    pub fn task_affects_agent_cleanup(&self, step: &str) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        let Some((source, checkout)) = db!(self
+            .connection
+            .query_row(
+                "SELECT w.repo_path,w.worktree_path FROM integration_steps s
+             JOIN task_attempt_custody c ON c.task_id=s.task_id AND c.gen=s.gen
+               AND c.attempt_id=json_extract(s.input,'$.scope.attempt_id')
+             JOIN workspaces w ON w.id=c.workspace_id
+             WHERE s.id=?1 AND s.kind='cleanup'",
+                [step],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            )
+            .optional())
+        else {
+            return Ok(true);
+        };
+        if self.known_artifact_path(&checkout)?.is_some() {
+            return Ok(true);
+        }
+        let mut query = db!(self.connection.prepare_cached(
+            "SELECT worktree_path FROM workspaces INDEXED BY workspaces_live_path
+             WHERE phase<>'removed' AND agent IS NOT NULL"
+        ));
+        let paths = db!(query.query_map([], |row| row.get::<_, String>(0)));
+        for path in paths {
+            let path = db!(path);
+            if managed_path_contains(&path, &source) || workspace_paths_overlap(&path, &checkout) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The instant a missing-worktree wait ends on a Store clock, if any:
     /// the later of the removal quiet-period end and the missing-directory
     /// resubmission window end. `Ok(None)` means no future Store deadline.

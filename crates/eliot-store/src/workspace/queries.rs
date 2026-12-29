@@ -186,6 +186,8 @@ impl Store {
         worktree_path: &str,
     ) -> Result<bool> {
         require_absolute_workspace_path(worktree_path)?;
+        // Walk the (agent, generation, source) key so non-Git sources
+        // are rejected before reading their batch and replay payloads.
         let mut statement = conn
             .prepare(
                 "SELECT COALESCE(
@@ -194,7 +196,8 @@ impl Store {
                     AND e.kind = 'source.opened' AND json_extract(e.data, '$.source') = 'git'
                   ORDER BY e.seq DESC LIMIT 1), a.workspace)
              FROM source_state s LEFT JOIN agents a ON a.id = s.agent
-             WHERE s.source = 'git' AND s.state = 'open'",
+             WHERE s.source = 'git' AND s.state = 'open'
+             ORDER BY s.agent, s.generation",
             )
             .map_err(sql_error!())?;
         let paths = statement

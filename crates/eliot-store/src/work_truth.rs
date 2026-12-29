@@ -38,34 +38,31 @@ pub(super) fn require_workspace_agents_idle(
     workspace: &str,
     owner: Option<i64>,
 ) -> Result<()> {
+    // The workspace index covers both columns. Load custody only on overlap.
     let mut statement = tx
         .prepare(
-            "SELECT id, workspace, state FROM agents
+            "SELECT id, workspace FROM agents
              WHERE workspace IS NOT NULL AND (?1 IS NULL OR id <> ?1)",
         )
         .map_err(sql_error!())?;
     let agents = statement
         .query_map([owner], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })
         .map_err(sql_error!())?;
     for agent in agents {
-        let (id, path, state) = agent.map_err(sql_error!())?;
+        let (id, path) = agent.map_err(sql_error!())?;
         if !workspace::workspace_paths_overlap(workspace, &path) {
             continue;
         }
-        if !matches!(state.as_str(), "stopped" | "failed" | "lost") {
+        let agent = load_agent_by_num(tx, id)?
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Workspace Agent is missing"))?;
+        if !agent.is_terminal() {
             return Err(Error::new(
                 ErrorCode::Busy,
                 format!("Workspace overlaps active Agent {}", format_agent_id(id)),
             ));
         }
-        let agent = load_agent_by_num(tx, id)?
-            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Workspace Agent is missing"))?;
         if let Some(blocker) = handoff::session_exit_blocker(tx, &agent)? {
             return Err(Error::new(
                 ErrorCode::Busy,

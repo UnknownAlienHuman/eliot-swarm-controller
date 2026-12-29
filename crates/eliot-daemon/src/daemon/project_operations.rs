@@ -149,7 +149,7 @@ pub(super) async fn run_project_operations(
                     }
                     // Coalesce bursts into a fresh inventory snapshot. A wake
                     // during a sweep survives until its final page settles.
-                    if changes_cleanup_eligibility(&event) {
+                    if changes_cleanup_eligibility(&router, &event) {
                         cleanup_requested = cleanup_config.is_some();
                         scratch_requested = true;
                     }
@@ -226,7 +226,7 @@ pub(super) async fn run_project_operations(
     result
 }
 
-fn changes_cleanup_eligibility(event: &eliot_core::Event) -> bool {
+fn changes_cleanup_eligibility(router: &Router, event: &eliot_core::Event) -> bool {
     match event.kind.as_str() {
         // A manager Stop may settle after session.ended. Its command
         // result admits the deferred child cleanup.
@@ -241,11 +241,18 @@ fn changes_cleanup_eligibility(event: &eliot_core::Event) -> bool {
         // Failed removal can restore the previous phase. Do not immediately
         // resubmit the cleanup that produced that refusal.
         "workspace.ready" | "workspace.failed" => event.data["outcome"]["stage"] != "removal",
-        // Account slots wake admission, not cleanup: a Task can retain its
-        // workspace after releasing the slot. Its removal wakes us without
-        // an Agent binding, when the source worktree can actually be freed.
+        // Releasing capacity does not release a Task's source checkout.
         "capacity.released" => event.agent.is_some(),
-        "task.workspace_checkout_removed" | "task.workspace_removed" => true,
+        // Task Git artifacts have their own controller. A released checkout
+        // can unblock its Agent source. If the binding is unknown, wake.
+        "task.workspace_checkout_removed" | "task.workspace_removed" => {
+            event.data["step_id"].as_str().is_none_or(|step| {
+                router
+                    .projection_readers()
+                    .read(|store| store.task_affects_agent_cleanup(step))
+                    .unwrap_or(true)
+            })
+        }
         "agent.starting"
         | "agent.stopped"
         | "agent.failed"
@@ -265,7 +272,7 @@ fn changes_cleanup_eligibility(event: &eliot_core::Event) -> bool {
         | "workspace.removed"
         | "artifact.custody_rebound"
         | "artifact.removed"
-        | "task.artifact_removed"
+        // A merge can prove early reclaim even in another clone of the remote.
         | "task.step_merged"
         | "task.done"
         | "task.cancelled"
