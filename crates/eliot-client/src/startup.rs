@@ -7,9 +7,9 @@ use std::time::Duration;
 use eliot_core::api::{Checked, DaemonStatusRequest, DaemonStatusResponse};
 use eliot_core::{Error, FailureOrigin, Result};
 
-use crate::DataDir;
 pub use crate::data_dir::{check_acl_repair_target, repairable_data_dir_acl};
 pub use crate::platform::daemon_now_ms;
+use crate::{DaemonInfo, DataDir};
 
 /// Failure location for the daemon's validation of its startup config.
 pub const CONFIG_STARTUP_LOCATION: &str = "daemon.start.config";
@@ -139,19 +139,45 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
     }
 }
 
-/// Wait only when the root is owned by this user and has a repairable ACL
-/// deviation. No credential, endpoint, or request is opened during the wait.
+/// Wait only when the root is owned by this user, has a repairable ACL
+/// deviation, and its own daemon still runs. No credential, endpoint, or
+/// request is opened during the wait.
+///
+/// Bound: one full 1 s daemon check interval (acl_tick in
+/// crates/eliot-daemon/src/daemon.rs) for a change that lands just after a
+/// check, plus the repair (measured 1.4-2.1 s from change to record on
+/// release 6e326cde), plus margin for a busy machine. A healthy root returns
+/// on the first
+/// check; a foreign root, a missing token, or a stopped daemon is refused
+/// without waiting.
 pub async fn open_client_data_dir(data_dir: &Path) -> Result<DataDir> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let problem = match DataDir::open_existing(data_dir) {
+        Ok(root) => return Ok(root),
+        Err(error) if repairable_data_dir_acl(&error) => error,
+        Err(error) => return Err(error),
+    };
+    // Only this root's own daemon repairs its ACL, and only an initialized
+    // root is ever repaired: refuse anything else at once, as fast as today.
+    if check_acl_repair_target(data_dir, problem.clone()).is_err()
+        || !client_daemon_running(data_dir)
+    {
+        return Err(problem);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
         match DataDir::open_existing(data_dir) {
             Err(error) if repairable_data_dir_acl(&error) => {
+                // The daemon may stop mid-wait; a dead root is refused at
+                // once instead of waiting out the clock.
+                if !client_daemon_running(data_dir) {
+                    return Err(error);
+                }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(error);
                 }
                 #[expect(
                     clippy::disallowed_methods,
-                    reason = "Local IPC waits up to two seconds for the daemon to repair a checked root before opening credentials or the endpoint."
+                    reason = "Local IPC waits up to six seconds for the daemon to repair a checked root before opening credentials or the endpoint."
                 )]
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -160,12 +186,33 @@ pub async fn open_client_data_dir(data_dir: &Path) -> Result<DataDir> {
     }
 }
 
+/// Whether the recorded daemon process of this directory still runs. Reads
+/// only the daemon metadata file: the root itself stays unopened, so an
+/// unrepaired root is never trusted here. Unreadable metadata, or a process
+/// the OS no longer knows, means no proven daemon, and the caller refuses
+/// without waiting. This gates waiting only and grants nothing.
+fn client_daemon_running(data_dir: &Path) -> bool {
+    let bytes = match std::fs::read(data_dir.join(crate::data_dir::DAEMON_INFO_FILE)) {
+        Ok(bytes) => bytes,
+        Err(_) => return false,
+    };
+    let info: DaemonInfo = match serde_json::from_slice(&bytes) {
+        Ok(info) => info,
+        Err(_) => return false,
+    };
+    crate::daemon_alive(&info).unwrap_or(false)
+}
+
 /// Warm-path liveness probe: confirm the recorded endpoint accepts a
 /// connection without issuing an RPC. The dispatch that follows still
 /// performs full authentication and peer verification, so skipping the
 /// `daemon.status` preflight RPC here cannot weaken any security check;
 /// this only decides whether a (re)start is needed.
 async fn probe(data_dir: &Path) -> Result<bool> {
+    // The startup path waits here for the live daemon first: a second
+    // process must not repair the root and drop the grant list while the
+    // live daemon still holds it. The caller records a surviving ACL error
+    // as `acl_problem`.
     let data_dir = match open_client_data_dir(data_dir).await {
         Ok(data_dir) => data_dir,
         Err(error) if error.code == ErrorCode::DataDirUnavailable => return Ok(false),
@@ -216,7 +263,20 @@ async fn status(data_dir: &Path) -> Result<DaemonStatusResponse> {
 pub async fn probe_status(
     data_dir: &Path,
 ) -> std::result::Result<Result<DaemonStatusResponse>, tokio::time::error::Elapsed> {
-    tokio::time::timeout(STARTUP_RPC_TIMEOUT, status(data_dir)).await
+    // A starting daemon repairs the root before it publishes daemon.json, so a
+    // repairable ACL error here means "not ready yet". Only the timeout ends
+    // this wait: the caller owns the startup limit.
+    tokio::time::timeout(STARTUP_RPC_TIMEOUT, async {
+        loop {
+            match status(data_dir).await {
+                Err(error) if repairable_data_dir_acl(&error) => {
+                    pause_before_probe(tokio::time::Instant::now() + STARTUP_POLL).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
 }
 
 pub async fn pause_before_probe(deadline: tokio::time::Instant) {
