@@ -529,11 +529,6 @@ fn restore_points(root: &Path) -> Result<BTreeMap<String, [PartIdentity; 2]>> {
             ],
         );
     }
-    if ids.is_empty() {
-        return Err(restore_gap(
-            "No completed Store restore point covers the journal",
-        ));
-    }
     Ok(ids)
 }
 
@@ -970,7 +965,6 @@ fn read_receipt(plugins: &Path, name: &str) -> Result<Option<RetirementReceipt>>
     if receipt.version != 1
         || receipt.binding.path(plugins)? != plugins.join(name)
         || !(1..=MAX_PARTS as usize).contains(&receipt.part_hashes.len())
-        || receipt.covered_backups.is_empty()
     {
         return Err(restore_gap(
             "Runtime retirement receipt has invalid custody",

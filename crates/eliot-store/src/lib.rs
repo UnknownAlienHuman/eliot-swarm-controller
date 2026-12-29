@@ -1500,19 +1500,31 @@ mod store_regression_tests {
                 106,
             )
             .unwrap()
-            .unwrap()
         };
-        let due = item();
+        assert!(item().is_none());
+        db.execute(
+            "INSERT INTO tasks(id,rev,status,held_reason,provider_wait_scope,request,scope,kind,mode,
+                 review,depends,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
+                 counters,created_at,updated_at)
+             VALUES ('waiting',1,'held','provider',?1,'fixture','[]','report','direct',
+                 0,'[]','waiting',1,1,1000,'{}',105,105)",
+            [future],
+        )
+        .unwrap();
+        let due = item().unwrap();
         let wait = due.owner_wait().unwrap();
         assert_eq!(wait.reason, "outage");
         assert_eq!(wait.next_at_ms, Some(105));
         assert!(wait.next_step.contains("when Swarm sent the notice"));
+        db.execute("UPDATE tasks SET status='cancelled' WHERE id='waiting'", [])
+            .unwrap();
+        assert!(item().is_none());
         db.execute(
             "UPDATE provider_holds SET probe_outcome_unknown=1 WHERE scope=?1",
             [future],
         )
         .unwrap();
-        let unknown = item();
+        let unknown = item().unwrap();
         assert!(unknown.outcome_unknown);
         assert!(
             unknown

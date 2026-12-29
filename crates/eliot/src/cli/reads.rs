@@ -871,6 +871,11 @@ pub(crate) fn print_profile_command_issue(issue: &ProfileCommandIssue) {
 }
 
 pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
+    for (kind, count) in &response.retained_records {
+        if *count > 0 {
+            outln!("Retained {}: {count}", kind.replace('_', " "));
+        }
+    }
     outln!(
         "{:<12} {:<9} {:<14} {:<11} DOC",
         "HARNESS",

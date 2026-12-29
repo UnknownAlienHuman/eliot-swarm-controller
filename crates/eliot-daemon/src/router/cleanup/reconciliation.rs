@@ -31,6 +31,28 @@ fn native_presence_subject(store: &eliot_store::Store, id: &str) -> Result<(Arti
 }
 
 impl Router {
+    pub(super) async fn read_probe_session(
+        &self,
+        principal: &str,
+        item: &CleanupCandidate,
+    ) -> Result<Option<bool>> {
+        let (agent, reference) = {
+            let store = self.inner.store.readers().snapshot()?;
+            if !store.probe_readback_authorized(principal, item)? {
+                return Ok(None);
+            }
+            let agent = store.native_cleanup_owner(principal, &item.artifact)?;
+            let (_, reference) = frozen_session_profile(&agent, &item.artifact)?;
+            (agent, reference)
+        };
+        self.check_cleanup_worker_shutdown()?;
+        self.inner
+            .plugin_host
+            .native_session_present(&agent, &reference)
+            .await
+            .map(Some)
+    }
+
     async fn read_native_presence(
         &self,
         (artifact, mut agent): (ArtifactView, Agent),

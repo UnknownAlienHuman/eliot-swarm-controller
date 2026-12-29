@@ -498,6 +498,8 @@ impl DesktopApp {
                         return;
                     };
                     Some(serde_json::json!({ "reason": reason }))
+                } else if action.is_some_and(|a| a.method == "provider.clear_hold") {
+                    Some(serde_json::json!({ "corrective_evidence": "owner_verified" }))
                 } else {
                     None
                 };
@@ -1387,6 +1389,10 @@ impl DesktopApp {
         let main_click = |choice: &str| -> (String, Callback<()>) {
             let words = choice_words(choice);
             match (item.kind, choice, agent) {
+                (OwnerInboxKind::Hold, "clear_hold", _) => (
+                    "I verified the fix — clear hold".to_owned(),
+                    decide(choice, "Clear hold"),
+                ),
                 (OwnerInboxKind::HarnessAuth, "sign_in", _) => (
                     "Sign in".to_owned(),
                     context.message(Message::Inbox(InboxMsg::AuthLogin(
@@ -1565,12 +1571,13 @@ impl DesktopApp {
             KeyedView::new("title", title),
             KeyedView::new(
                 "reason",
-                controls::secondary(reason.clone())
-                    .text_trimming(TextTrimming::CharacterEllipsis)
-                    .tooltip(match &item.detail {
-                        Some(detail) => format!("{reason}\n{detail}"),
-                        None => reason.clone(),
-                    }),
+                controls::secondary(
+                    item.detail
+                        .as_ref()
+                        .map_or_else(|| reason.clone(), |detail| format!("{reason}\n{detail}")),
+                )
+                .text_wrapping(TextWrapping::Wrap)
+                .is_text_selection_enabled(true),
             ),
         ];
         text.push(KeyedView::new(

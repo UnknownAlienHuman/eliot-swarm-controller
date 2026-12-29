@@ -663,6 +663,8 @@ impl HarnessDoctorRequest {
 /// Read-only per-harness installation, version and contract report.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessDoctorResponse {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub retained_records: std::collections::BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc_latency: Option<super::RpcLatencyReport>,
     pub harnesses: Vec<DoctorHarnessEntry>,

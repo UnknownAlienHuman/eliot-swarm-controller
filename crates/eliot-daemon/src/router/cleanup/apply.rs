@@ -626,10 +626,7 @@ impl Router {
                     continue;
                 }
                 let recovery = matches!(mode, CleanupApplyMode::Recovery);
-                if recovery
-                    && (!item.artifact.workspace_native_session()
-                        || response.items[index].native_cascade.is_none())
-                {
+                if recovery && response.items[index].native_cascade.is_none() {
                     continue;
                 }
                 if self.is_force_requested()
@@ -667,7 +664,24 @@ impl Router {
                                         ))
                             },
                         ));
-                let removal = if recovery {
+                let removal = if recovery && !item.artifact.workspace_native_session() {
+                    let present = match self.read_probe_session(name, item).await {
+                        Ok(Some(present)) => present,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            page_error.get_or_insert(error);
+                            continue;
+                        }
+                    };
+                    if present {
+                        Err(Error::new(
+                            ErrorCode::NativeDeleteRefused,
+                            "The original probe session is still present.",
+                        ))
+                    } else {
+                        Ok(CleanupRemoval::AlreadyAbsent { archive: None })
+                    }
+                } else if recovery {
                     let prior = &response.items[index].native_effects;
                     match self.cleanup_native_session(name, item, false, prior).await {
                         Ok(CleanupRemoval::NativeCascade {

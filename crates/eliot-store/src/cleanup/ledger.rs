@@ -250,27 +250,9 @@ pub(crate) mod scratch {
         if let ScratchOwner::Integration { command_id, .. } = &row.owner {
             return integration_wait_tx(tx, command_id, reason, state == "orphan", now);
         }
-        let wait = reason.map(|reason| OwnerWait {
-            reason: format!(
-                "Scratch {} ({}) {state}. {reason}",
-                row.artifact.id, row.artifact.path
-            ),
-            next_step: if state == "orphan" {
-                "Preserve the directory until its ownership is verified."
-            } else {
-                "Cleanup will recheck custody before retrying."
-            }
-            .to_owned(),
-            next_at_ms: None,
-            owner_action: (state == "orphan")
-                .then(|| "Inspect the original operation and directory identity.".to_owned()),
-        });
-        crate::coordination::sync_owner_wait_tx(
-            tx,
-            &format!("scratch:{}", row.artifact.id),
-            retained_owner_wait(wait).as_ref(),
-            now,
-        )
+        // An unowned temporary directory stays protected in the ledger.
+        // No Owner decision can grant custody of it.
+        Ok(())
     }
 
     impl Store {

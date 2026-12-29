@@ -502,9 +502,9 @@ pub(super) fn close_actionless_retained_waits_tx(tx: &Transaction<'_>, now: i64)
     db!(tx.execute(
         "UPDATE messages SET owner_wait_closed_at=?1
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
-           AND (thread GLOB 'git:retention:*' OR thread GLOB 'scratch:*'
-                OR thread GLOB 'git-integration:*')
-           AND json_extract(text,'$.owner_action') IS NULL",
+           AND (thread GLOB 'scratch:*' OR
+                ((thread GLOB 'git:retention:*' OR thread GLOB 'git-integration:*')
+                 AND json_extract(text,'$.owner_action') IS NULL))",
         [now],
     ));
     Ok(())

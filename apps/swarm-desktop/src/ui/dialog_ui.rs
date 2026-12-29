@@ -222,6 +222,20 @@ impl DesktopApp {
                 let dialog = dialog
                     .primary_button_text("Keep working in the background")
                     .secondary_button_text("Stop work and close");
+                // Stop compares the full list, including generations and turns.
+                // Shorten only the labels, keeping separators inside titles.
+                let work = work
+                    .iter()
+                    .map(|item| match item.split_once(" · ") {
+                        Some((kind @ ("Attempt" | "Check" | "Integration"), task)) => task
+                            .rsplit_once(" · Task ")
+                            .map_or(kind, |(title, _)| title),
+                        Some((label, _)) if label.starts_with("Queued ") => label,
+                        _ => item
+                            .rsplit_once(" · ")
+                            .map_or(item.as_str(), |(name, _)| name),
+                    })
+                    .collect::<Vec<_>>();
                 let text = format!(
                     "Swarm will work through the queue and exit after 30 idle seconds. Stopped Tasks stay paused until you resume them.\n• {}",
                     work.join("\n• ")

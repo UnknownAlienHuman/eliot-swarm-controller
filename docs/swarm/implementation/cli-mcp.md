@@ -205,7 +205,7 @@ omit the intent field for older daemons and enforce the read restriction locally
 | send / note / done / blocked | Команда агента с id; done запускает проверку, не ставит Task done |
 | check / merge | Проверка кандидата либо постановка в очередь; не обходят gate |
 | console / bg | Сессия и фоновые процессы через свой runtime/custody |
-| inbox / approve | CLI, MCP and Fluent read the same committed `owner.inbox` page with the reason, next automatic step and owner action. A Task has one primary wait row. Scoped Envelopes retain their own identity. `owner.decide` with choice `acknowledge` records that the Owner saw the exact Envelope and leaves the blocker visible. Approval or rejection binds the specific Gate and its current subject and revisions. Read the outcome by the original decision id. |
+| inbox / approve | CLI, MCP and Fluent read the same committed `owner.inbox` page with the reason, next automatic step and owner action. The page and count cover decisions, blocked work and unresolved risks. Routine progress stays in Task detail. A route Hold needs current work to appear, except that an unknown probe outcome stays visible even without a waiting Task or Agent. After proven exit and drain, a failed resume stays in Agent detail only if no work or workspace decision remains. Any undelivered message to the agent since its last successful start keeps the latest failed resume in the Inbox, linked to that resume or not. Doctor reports retained record counts, including archived unknown outcomes, unchecked branches of absent repositories, protected temporary directories and journals waiting for cleanup. A Task has at most one primary wait row. Scoped Envelopes retain their own identity. `owner.decide` with choice `acknowledge` records that the Owner saw the exact Envelope and leaves the blocker visible. Approval or rejection binds the specific Gate and its current subject and revisions. Read the outcome by the original decision id. |
 | stop / resume | Долговечный owner_stop и явное разрешение продолжить |
 | interrupt / steer | Interrupt targets the exact current turn. Steer targets that turn or queues for the next eligible turn under the same live Attempt scope when native steer is unavailable. |
 | configure effort | Owner override следующего хода того же Attempt по [routing.md](routing.md#параметры-следующего-хода); закреплённая model не меняется |
@@ -302,6 +302,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 
 **artifact**
 - `swarm artifact reconcile <ARTIFACT>` — re-read an unknown artifact as Owner without performing cleanup.
+- For an ended provider check with proven exit and drained readers, ordinary recovery can verify a single session in its original store when the approved deletion had no children. The original cleanup receipt records confirmed absence or returns the still-present session to normal cleanup. Failed readback leaves the outcome unknown; recovery never repeats the uncertain deletion.
 - `swarm artifact register --kind <KIND> --purpose <PURPOSE> <PATH>` — register an artifact directory owned by this Agent generation.
 
 **settings**

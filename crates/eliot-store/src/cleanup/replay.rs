@@ -171,9 +171,10 @@ impl Store {
         }
         let mut recover = false;
         for (item, result) in plan.items.iter().zip(&response.items) {
-            if !item.artifact.workspace_native_session()
-                || result.outcome != "unknown"
+            if result.outcome != "unknown"
                 || result.native_cascade.is_none()
+                || (!item.artifact.workspace_native_session()
+                    && !self.probe_readback_authorized(principal, item)?)
             {
                 continue;
             }
@@ -200,6 +201,37 @@ impl Store {
             recover = true;
         }
         Ok(recover.then(|| self.track_cleanup_attempt(plan, response)))
+    }
+
+    /// A single frozen probe session has no descendant effects to infer.
+    /// Authorize presence readback only, never a replay of native deletion.
+    pub fn probe_readback_authorized(
+        &self,
+        principal: &str,
+        item: &CleanupCandidate,
+    ) -> Result<bool> {
+        let root = &item.artifact;
+        if principal != "owner"
+            || root.kind != ArtifactKind::NativeSession
+            || item.native_cascade.as_deref() != Some(&[])
+        {
+            return Ok(false);
+        }
+        let Some(agent) = self.get_agent(&root.agent)? else {
+            return Ok(false);
+        };
+        Ok(agent.is_automatic_provider_probe()
+            && agent.state.is_terminal()
+            && agent.generation == root.generation
+            && agent.native_scope.as_ref() == Some(&root.identity)
+            && agent
+                .native_ref
+                .as_ref()
+                .is_some_and(|id| root.path == format!("native:{}:{id}", root.identity))
+            && self.has_owned_exit_and_reader_drain(&root.agent, root.generation)?
+            && self
+                .frozen_native_delete_artifacts(&agent, true)?
+                .is_empty())
     }
 }
 

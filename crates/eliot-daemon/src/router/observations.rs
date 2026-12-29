@@ -187,7 +187,7 @@ impl Router {
         })
         .await
         .map_err(|_| Error::new(ErrorCode::Internal, "Windows shell custody check failed"))?;
-        let (harnesses, summaries) = self
+        let (harnesses, summaries, retained_records) = self
             .read_snapshot(move |store| {
                 let mut harnesses = Vec::new();
                 for (harness, entry) in &probes {
@@ -254,7 +254,11 @@ impl Router {
                         contract_mismatch,
                     });
                 }
-                Ok((harnesses, store.doctor_usage_summaries()?))
+                Ok((
+                    harnesses,
+                    store.doctor_usage_summaries()?,
+                    store.retained_records()?,
+                ))
             })
             .await?;
         let (
@@ -302,6 +306,7 @@ impl Router {
             .await
             .unwrap_or(((Vec::new(), true), ProjectCheckConfiguration::Unavailable));
         let response = HarnessDoctorResponse {
+            retained_records,
             rpc_latency: Some(self.inner.rpc_latencies.report(&self.inner.store)),
             harnesses,
             profile_command_issues,
