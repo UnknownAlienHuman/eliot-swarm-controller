@@ -149,8 +149,6 @@ impl Store {
                 &state,
                 &TaskExecutionEvent::LaunchApplied {
                     scope: scope.clone(),
-                    native_work: NativeWorkEvidence::Observed,
-                    now_ms: now,
                     stop_op_id: stop_op_id.to_owned(),
                 },
             )?;

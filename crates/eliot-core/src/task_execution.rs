@@ -686,8 +686,6 @@ pub enum TaskExecutionEvent {
     },
     LaunchApplied {
         scope: CommandScope,
-        native_work: NativeWorkEvidence,
-        now_ms: i64,
         stop_op_id: String,
     },
     ResumeApplied {
@@ -740,8 +738,6 @@ pub enum TaskExecutionEvent {
     ReviewExpired {
         scope: CommandScope,
         stop_op_id: String,
-        #[serde(default)]
-        runtime_exited: bool,
     },
     /// The reviewer's turn ended unknown: its harness answered with an
     /// internal error that proves neither success nor failure. The
@@ -749,10 +745,6 @@ pub enum TaskExecutionEvent {
     /// Stop settles custody on process exit alone; a verdict that arrived
     /// before the stop counts, one after it does not.
     ReviewTurnUnknown {
-        scope: CommandScope,
-        stop_op_id: String,
-    },
-    AnalystExpired {
         scope: CommandScope,
         stop_op_id: String,
     },
@@ -820,7 +812,6 @@ pub enum TaskExecutionEvent {
     StopConfirmed {
         scope: CommandScope,
         native_work: NativeWorkEvidence,
-        now_ms: i64,
         retry_start_op_id: Option<String>,
     },
     StopTimeout {
@@ -828,8 +819,6 @@ pub enum TaskExecutionEvent {
     },
     Recover {
         scope: CommandScope,
-        now_ms: i64,
-        evidence: RecoveryEvidence,
         stop_op_id: String,
     },
 }
@@ -864,14 +853,6 @@ pub enum TaskCheckTransition {
 pub struct TaskCheckContinuation {
     pub op_id: String,
     pub text: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoveryEvidence {
-    Found,
-    ConfirmedAbsent,
-    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -1135,7 +1116,6 @@ lifecycle_rules! {
         ATTEMPT_OWNER_RELEASE_PARK: [Parked] "owner_resume" ["parked_fresh_claim"] => Some(AttemptStatus::Stopped);
         ATTEMPT_GONE: [Lost] "confirmed_gone" ["no_retry"] => Some(AttemptStatus::Stopped);
         ATTEMPT_TIMEOUT: [Stopping] "stop_timeout" ["unconditional"] => Some(AttemptStatus::Lost);
-        ATTEMPT_RESUME_GONE: [Starting,Running] "start_readback_absent" ["running_task"] => Some(AttemptStatus::Lost);
         ATTEMPT_RESULT_PARK: [Stopping,Lost] "park_confirmed" ["result_and_spent"] => Some(AttemptStatus::Parked);
         ATTEMPT_RESULT_RESUME: [Parked] "resume_requested" ["check_continuation"] => Some(AttemptStatus::Starting);
     }
@@ -1696,19 +1676,9 @@ pub fn reduce_task_execution(
                 }
             }
         }
-        TaskExecutionEvent::LaunchApplied {
-            scope,
-            native_work,
-            now_ms: _,
-            stop_op_id,
-        } => {
-            if *native_work != NativeWorkEvidence::Observed {
-                return Err(invalid_transition(
-                    "launch_ok requires observed native work",
-                ));
-            }
+        TaskExecutionEvent::LaunchApplied { scope, stop_op_id } => {
             let attempt = current_attempt_mut(&mut state, scope)?;
-            attempt.native_work = *native_work;
+            attempt.native_work = NativeWorkEvidence::Observed;
             if attempt.status == AttemptStatus::Starting && current.status != TaskStatus::Cancelled
             {
                 ATTEMPT_LAUNCH_OK.apply(&mut attempt.status)?;
@@ -2011,16 +1981,7 @@ pub fn reduce_task_execution(
             let attempt = current_attempt_mut(&mut state, scope)?;
             intents.push(request_stop(attempt, stop_op_id, "missing_report")?);
         }
-        TaskExecutionEvent::ReviewExpired {
-            scope,
-            stop_op_id,
-            runtime_exited,
-        } => {
-            if !runtime_exited {
-                return Err(invalid_transition(
-                    "Reviewer launches no longer expire by time",
-                ));
-            }
+        TaskExecutionEvent::ReviewExpired { scope, stop_op_id } => {
             if state.status != TaskStatus::Review {
                 return Err(invalid_transition("Task is not awaiting review"));
             }
@@ -2048,11 +2009,6 @@ pub fn reduce_task_execution(
                 ));
             }
             intents.push(request_stop(attempt, stop_op_id, "review_turn_unknown")?);
-        }
-        TaskExecutionEvent::AnalystExpired { .. } => {
-            return Err(invalid_transition(
-                "Analyst assignments no longer expire by time",
-            ));
         }
         TaskExecutionEvent::AggregateChildrenDone => {
             if hold != Some("children") {
@@ -2345,7 +2301,6 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::StopConfirmed {
             scope,
             native_work,
-            now_ms: _,
             retry_start_op_id,
         } => {
             let attempt = current_attempt_mut(&mut state, scope)?;
@@ -2413,12 +2368,7 @@ pub fn reduce_task_execution(
                 scope: scope.clone(),
             });
         }
-        TaskExecutionEvent::Recover {
-            scope,
-            now_ms: _,
-            evidence,
-            stop_op_id,
-        } => {
+        TaskExecutionEvent::Recover { scope, stop_op_id } => {
             let attempt = current_attempt_mut_owner(&mut state, scope)?;
             if attempt.status != AttemptStatus::Starting
                 && !(attempt.status == AttemptStatus::Running
@@ -2431,40 +2381,11 @@ pub fn reduce_task_execution(
                 ));
             }
             let cancelled = current.status == TaskStatus::Cancelled;
-            match evidence {
-                RecoveryEvidence::Found => {}
-                RecoveryEvidence::ConfirmedAbsent => {
-                    attempt.native_work = NativeWorkEvidence::ConfirmedAbsent;
-                    if !cancelled {
-                        if current.status == TaskStatus::Running
-                            || attempt.status == AttemptStatus::Running
-                        {
-                            ATTEMPT_RESUME_GONE.apply(&mut attempt.status)?;
-                        } else {
-                            intents.push(TaskExecutionIntent::Start {
-                                scope: scope.clone(),
-                            });
-                        }
-                    }
-                }
-                RecoveryEvidence::Unknown => {
-                    if !cancelled || attempt.native_work != NativeWorkEvidence::Observed {
-                        attempt.native_work = NativeWorkEvidence::Unknown;
-                    }
-                }
-            }
-            if cancelled || matches!(evidence, RecoveryEvidence::Found) {
-                let reason = if cancelled { "cancel" } else { "recovery_reap" };
-                intents.push(request_stop(attempt, stop_op_id, reason)?);
-                if matches!(evidence, RecoveryEvidence::Unknown) {
-                    intents.push(TaskExecutionIntent::Readback {
-                        scope: scope.clone(),
-                    });
-                }
-                facts.push(TaskExecutionFact::StopUnknown {
-                    scope: scope.clone(),
-                });
-            }
+            let reason = if cancelled { "cancel" } else { "recovery_reap" };
+            intents.push(request_stop(attempt, stop_op_id, reason)?);
+            facts.push(TaskExecutionFact::StopUnknown {
+                scope: scope.clone(),
+            });
         }
     }
     Ok(TaskExecutionTransition {

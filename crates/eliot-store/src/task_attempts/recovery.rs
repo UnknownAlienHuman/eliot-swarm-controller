@@ -1,7 +1,5 @@
 use super::*;
 
-use eliot_core::RecoveryEvidence;
-
 impl Store {
     /// Persist a distinct readback command before invoking exact-process
     /// reconciliation. A retained readback is returned idempotently.
@@ -400,11 +398,11 @@ impl Store {
                     }
                 } else if state.status == TaskStatus::Review && intent.attempt.role == AttemptRole::Reviewer {
                     TaskExecutionEvent::ReviewExpired {
-                        scope: start.clone(), stop_op_id: stop_op_id.to_owned(), runtime_exited: true,
+                        scope: start.clone(), stop_op_id: stop_op_id.to_owned(),
                     }
                 } else {
                     TaskExecutionEvent::Recover {
-                        scope: start.clone(), now_ms: now, evidence: RecoveryEvidence::Found,
+                        scope: start.clone(),
                         stop_op_id: stop_op_id.to_owned(),
                     }
                 };
@@ -459,7 +457,6 @@ impl Store {
             let mut settled = reduce_task_execution(&stopping, &TaskExecutionEvent::StopConfirmed {
                 scope: CommandScope { rev: current.authorized_rev, ..stop_scope.clone() },
                 native_work,
-                now_ms: now,
                 retry_start_op_id: resume.map(str::to_owned),
             })?;
             if rebooted {

@@ -150,8 +150,6 @@ impl Store {
                             &state,
                             &TaskExecutionEvent::Recover {
                                 scope: scope.clone(),
-                                now_ms: now,
-                                evidence: eliot_core::RecoveryEvidence::Found,
                                 stop_op_id,
                             },
                         )?;

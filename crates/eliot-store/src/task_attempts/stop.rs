@@ -189,7 +189,6 @@ impl Store {
                 } else {
                     NativeWorkEvidence::Unknown
                 },
-                now_ms: now,
                 retry_start_op_id: None,
             }
         };

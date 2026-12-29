@@ -540,7 +540,6 @@ Attempt создаётся в состоянии starting; единственн�
 | lost | `resume_failed` | Отказ уже записан для текущего Attempt | = | — | Вернуть прежний исход без новой команды. |
 | lost | `confirmed_gone` | No authorized same-Attempt retry <!-- reducer: no_retry --> | stopped | — | Confirm process exit or a terminal provider state and settle work evidence. |
 | lost | `stop_requested` | — <!-- reducer: unconditional --> | stopping | — | Record a stop intent if cancellation or late evidence requires reaping the recorded Runtime. |
-| starting, running | `start_readback_absent` | Task is running <!-- reducer: running_task --> | lost | — | Record authoritative absence of the start during recovery. |
 
 #### Переходы Delivery
 
