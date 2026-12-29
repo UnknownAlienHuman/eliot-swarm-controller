@@ -299,35 +299,64 @@ impl Store {
 
     pub fn settle_task_start_recovery(
         &mut self,
-        start: &CommandScope,
-        prepared: Option<PreparedTaskStop>,
-        resume_op_id: &str,
+        observed: &TaskRuntimeIntent,
+        evidence: TaskStartRecovery<'_>,
         stop_op_id: &str,
         now: i64,
     ) -> Result<Change<bool>> {
+        let start = &observed.scope;
         start.validate()?;
-        require_nonempty(resume_op_id, "Task resume operation ID")?;
         require_nonempty(stop_op_id, "Task stop operation ID")?;
-        let Some(mut prepared) = prepared else {
-            return self.mark_task_start_unknown(start, NativeWorkEvidence::Unknown, now);
-        };
         self.task_write(|tx| {
-            if prepared.scope != *start {
-                return Err(Error::new(ErrorCode::ScopeMismatch, "Task recovery proof belongs to another start"));
-            }
-            prepared.verify(tx)?;
-            let proof = prepared.proof.clone();
             let intent = load_task_runtime_intent_on(tx, start)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task start intent was not found"))?;
-            let TaskStopProof::ProcessExited { identity, .. } = &proof else {
-                return Err(Error::new(ErrorCode::ProcessCustodyUnproven, "Task recovery needs recorded process exit proof"));
+            let (mut proof, retained_wip) = match &evidence {
+                TaskStartRecovery::Unproven => return Self::mark_task_start_unknown_on(tx, start, NativeWorkEvidence::Unknown, now),
+                TaskStartRecovery::Reconciled(stop, resume) => {
+                    require_nonempty(resume, "Task resume operation ID")?;
+                    if stop.scope != *start {
+                        return Err(Error::new(ErrorCode::ScopeMismatch, "Task recovery proof belongs to another start"));
+                    }
+                    stop.verify(tx)?;
+                    let TaskStopProof::ProcessExited { identity, .. } = &stop.proof else {
+                        return Err(Error::new(ErrorCode::ProcessCustodyUnproven, "Task recovery needs recorded process exit proof"));
+                    };
+                    validate_process_identity(identity)?;
+                    if intent.intent_kind != TaskIntentKind::Start || intent.process_identity.as_ref() != Some(identity) {
+                        return Err(Error::new(ErrorCode::Conflict, "Task recovery proof does not match recorded process"));
+                    }
+                    (stop.proof.clone(), stop.wip.clone())
+                }
+                TaskStartRecovery::HostRebooted { .. } => {
+                    // The platform proved this exact Start predates the boot.
+                    // A different Start may have reused the Attempt meanwhile.
+                    let (latest, wip) = wip_start_on(tx, start)?;
+                    if &intent != observed || latest != *start || intent.is_unbound_restored_adoption_start()
+                        || !db!(tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM task_attempt_custody c JOIN custody_binding b
+                               ON b.singleton=1 AND b.namespace=c.custody_namespace
+                             WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3 AND c.stop_proof_json IS NULL
+                               AND NOT EXISTS(SELECT 1 FROM task_remote_runtimes r
+                                 WHERE r.swarm_task_id=c.task_id AND r.gen=c.gen AND r.attempt_id=c.attempt_id))",
+                            params![start.task,start.r#gen,start.attempt_id], |r| r.get::<_,bool>(0)))
+                    {
+                        return Ok(Change::without_events(false));
+                    }
+                    NativeOperation::task(tx,start,TaskIntentKind::Start)?
+                        .require(&[CommandState::Dispatched,CommandState::Unknown,CommandState::Applied])?;
+                    if let Some(id) = &intent.initial_turn_op_id {
+                        NativeOperation::TaskInput(&intent,id).transition(tx, CommandState::Unknown, now)?;
+                    }
+                    let proof = match &intent.process_identity {
+                        Some(identity) => TaskStopProof::ProcessExited { identity: identity.clone(), exit_code: None, observed_at_ms: now },
+                        None => TaskStopProof::ConfirmedAbsent { observed_at_ms: now },
+                    };
+                    (proof, wip.as_ref().map(encode_runtime_json).transpose()?)
+                }
             };
-            validate_process_identity(identity)?;
-            if intent.intent_kind != TaskIntentKind::Start || intent.process_identity.as_ref() != Some(identity) {
-                return Err(Error::new(ErrorCode::Conflict, "Task recovery proof does not match recorded process"));
-            }
+            let rebooted = matches!(evidence, TaskStartRecovery::HostRebooted { .. });
             let state = load_task_execution_state_on(tx, &start.task)?;
-            let (mut stopping, stop_scope, mut events) = if matches!(intent.attempt.status, AttemptStatus::Stopping | AttemptStatus::Lost) {
+            let (mut stopping, stop_scope, stop_reason, mut events) = if matches!(intent.attempt.status, AttemptStatus::Stopping | AttemptStatus::Lost) {
                 let (raw, reason): (String, Option<String>) = tx.query_row(
                     "SELECT scope_json,reason FROM task_runtime_intents WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
                      AND kind='stop' AND state IN ('planned','sending','unknown') ORDER BY created_at DESC,op_id DESC LIMIT 1",
@@ -335,22 +364,29 @@ impl Store {
                 ).map_err(sql_error!())?;
                 let scope = decode_runtime_json(&raw)?;
                 // Apply the committed report decision even when recovery proved exit.
-                if matches!(TaskIntentReason::read(reason)?.reason.as_deref(), Some("false_done" | "missing_report")) {
+                let reason = TaskIntentReason::read(reason)?;
+                if rebooted && let Some(retained) = reason.recovery_exit {
+                    if !matches!(&retained, TaskStopProof::ProcessExited { identity, .. } if Some(identity) == intent.process_identity.as_ref()) {
+                        return Err(Error::new(ErrorCode::Conflict, "Retained exit belongs to another Task process"));
+                    }
+                    proof = retained;
+                }
+                if matches!(reason.reason.as_deref(), Some("false_done" | "missing_report"))
+                    && let TaskStartRecovery::Reconciled(mut prepared, _) = evidence {
                     if begin_task_stop_on(tx, &scope, now)?.is_none() {
                         return Err(Error::new(ErrorCode::Conflict, "Task recovery lost its Stop receipt"));
                     }
                     prepared.scope = scope.clone();
-                    let mut change = Self::record_task_stop_proof_on(tx, prepared, now)?;
+                    let mut change = Self::record_task_stop_proof_on(tx, *prepared, now)?;
                     change.events.push(insert_task_event(tx, now, "task.custody_reaped", &start.task, json!({"start":start,"stop":scope,"proof":proof}))?);
                     return Ok(change);
                 }
-                (state, scope, Vec::new())
+                (state, scope, reason.reason, Vec::new())
             } else {
-                let event = if state.status == TaskStatus::Running && state.rev == start.rev
+                let event = if !rebooted && state.status == TaskStatus::Running && state.rev == start.rev
                     && intent.attempt.role == AttemptRole::Executor
                     && intent.attempt.status == AttemptStatus::Starting
                     && intent.attempt.native_work == NativeWorkEvidence::Observed
-                    && intent.attempt.native_work != NativeWorkEvidence::ConfirmedAbsent
                     && matches!(intent.dispatch_state, TaskDispatchState::Sending | TaskDispatchState::Unknown | TaskDispatchState::Applied)
                     && intent.continuation.is_some() && intent.initial_turn_op_id.is_none()
                 {
@@ -377,7 +413,7 @@ impl Store {
                 let stop_scope = recovery.intents.iter().find_map(|intent| match intent {
                     TaskExecutionIntent::Stop { scope, .. } => Some(scope.clone()), _ => None,
                 }).ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task recovery did not create a stop fence"))?;
-                (recovery.state, stop_scope, events)
+                (recovery.state, stop_scope, None, events)
             };
             let native_work = if intent.turn_id.is_some() || intent.attempt.native_work == NativeWorkEvidence::Observed {
                 NativeWorkEvidence::Observed
@@ -397,11 +433,16 @@ impl Store {
             let retry_manager = intent.attempt.role == AttemptRole::Manager && stop_scope.op_id == stop_op_id
                 && intent.attempt.role.matches_task(stopping.status, stopping.held_reason.as_deref())
                 && require_task_manager_authority(tx, &start.task, &start.attempt_id).is_ok();
-            let retry = trial_hold.is_none() && intent.native_scope.is_some() && intent.native_ref.is_some()
+            let resume = match &evidence {
+                TaskStartRecovery::Reconciled(_, op) if trial_hold.is_none() && intent.native_scope.is_some() && intent.native_ref.is_some()
                 && (stopping.status == TaskStatus::Running
                     || stopping.status == TaskStatus::Claimed
-                    || retry_manager);
+                    || retry_manager) => Some(*op),
+                _ => None,
+            };
+            let retry = resume.is_some();
             let interrupted_turn = if retry && let Some(turn) = intent.turn_id.as_deref()
+                && let TaskStartRecovery::Reconciled(prepared, _) = &evidence
                 && prepared.binding.0.as_deref() == Some(turn)
                 && prepared.terminal.as_ref().is_some_and(|(_, outcome)| outcome == "interrupted")
             {
@@ -419,8 +460,11 @@ impl Store {
                 scope: CommandScope { rev: current.authorized_rev, ..stop_scope.clone() },
                 native_work,
                 now_ms: now,
-                retry_start_op_id: retry.then(|| resume_op_id.to_owned()),
+                retry_start_op_id: resume.map(str::to_owned),
             })?;
+            if rebooted {
+                settled.state.hold_unresolved_executor()?;
+            }
             if let Some(turn) = interrupted_turn {
                 let [TaskExecutionIntent::Start { scope }] = settled.intents.as_slice() else {
                     return Err(Error::new(ErrorCode::SourceIntegrity, "Interrupted Task recovery did not plan a continuation"));
@@ -435,14 +479,11 @@ impl Store {
                     *scope = stop_scope.clone();
                 }
             }
-            // Check the exiting writer's scanned WIP before the replacement
-            // start becomes the latest start for this Attempt.
-            let retained_wip = prepared.wip;
             // Continue consumes the old Runtime's exit proof when resetting
             // custody for the resumed session. Record it in this transaction
             // before persisting the replacement intent.
-            transitions::record_stop_proof_tx(tx, start, &prepared.encoded, now)?;
-            if let Some(drained) = &prepared.drained_instance {
+            transitions::record_stop_proof_tx(tx, start, &encode_runtime_json(&proof)?, now)?;
+            if let TaskStartRecovery::Reconciled(prepared, _) = &evidence && let Some(drained) = &prepared.drained_instance {
                 intents::record_drained_task_instance_tx(tx, start, drained)?;
             }
             events.extend(persist_task_execution_transition_tx(tx, &settled, now)?);
@@ -451,6 +492,9 @@ impl Store {
             }
             settle_task_stop_on(tx, &stop_scope, retained_wip, now)?;
             crate::tasks::sync_task_notice_tx(tx, &task_custody_wait_thread(start), None, now)?;
+            if intent.attempt.role == AttemptRole::Analyst && stop_reason.as_deref() == Some("analysis_verdict") {
+                events.extend(super::analysis::resolve_analysis_stop_tx(tx, &stop_scope, now)?);
+            }
             if intent.attempt.role == AttemptRole::Reviewer && stop_scope.op_id.starts_with("verdict-stop-") {
                 events.extend(super::analysis::resolve_review_stop_tx(tx, &stop_scope, now)?);
             }
@@ -460,7 +504,13 @@ impl Store {
             // Process exit closes outstanding delivery to the old endpoint.
             // The replacement start carries and acknowledges the current card.
             intents::supersede_recovered_revisions_tx(tx, start, now)?;
-            events.push(insert_task_event(tx, now, "task.custody_reaped", &start.task, json!({"start":start,"stop":stop_scope,"proof":proof}))?);
+            let mut result = json!({"start":start,"stop":stop_scope,"proof":proof});
+            if let TaskStartRecovery::HostRebooted { loss } = evidence {
+                result["evidence"] = json!("host_rebooted");
+                result["native_effect"] = json!("unknown");
+                result["detail"] = json!(loss);
+            }
+            events.push(insert_task_event(tx, now, "task.custody_reaped", &start.task, result)?);
             Ok(Change { value: retry, events })
         })
     }

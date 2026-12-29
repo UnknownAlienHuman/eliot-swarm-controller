@@ -148,6 +148,8 @@ pub struct TaskRuntimeIntent {
     pub dispatch_state: TaskDispatchState,
     pub workspace: Option<TaskWorkspaceCustody>,
     pub custody_namespace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_boot: Option<String>,
     pub process_identity: Option<ProcessIdentity>,
     pub native_scope: Option<String>,
     pub native_ref: Option<String>,
@@ -472,6 +474,8 @@ pub(super) fn record_drained_task_instance_tx(
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct TaskIntentReason {
     pub(super) reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sender_boot: Option<String>,
     pub(super) wait: Option<TaskIntentWait>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) revision_input: bool,
@@ -776,14 +780,14 @@ impl Store {
                             };
                             core::api::OwnerWait {
                                 reason: "task_custody_unproven".into(),
-                                next_step: format!("{cause}. Restore the original evidence and restart Swarm. This cancelled Attempt remains reserved. Swarm rechecks on restart or a new Task fact."),
+                                next_step: format!("{cause}. Restore the original evidence and restart Swarm. A proven host reboot also releases writer custody, not the unknown native effect."),
                                 next_at_ms: sibling,
                                 owner_action: None,
                             }
                         } else if owner_wait {
                             core::api::OwnerWait {
                                 reason: "task_custody_unproven".into(),
-                                next_step: format!("{detail}. No evidence left can prove that this start did no native work, so Swarm does not recheck it by itself. It waits for an Owner decision on this exact Attempt or for a new fact. Its Workspace and capacity stay reserved until custody closes."),
+                                next_step: format!("{detail}. Restore the original journal and restart Swarm. A proven host reboot also releases writer custody without repeating unknown native work."),
                                 next_at_ms: None,
                                 owner_action: None,
                             }

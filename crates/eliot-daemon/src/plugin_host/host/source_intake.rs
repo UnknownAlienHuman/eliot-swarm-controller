@@ -1853,7 +1853,7 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
     store
         .confirm_task_workspace(&runtime, Some("fixture-worktree"), at)
         .unwrap();
-    assert!(store.begin_task_start(&runtime, at).unwrap());
+    assert!(store.begin_task_start(&runtime, None, at).unwrap());
     store
         .record_task_runtime_process(
             &runtime,

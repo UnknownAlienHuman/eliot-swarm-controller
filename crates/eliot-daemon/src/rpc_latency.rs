@@ -861,7 +861,7 @@ mod writer {
             begin_task_check(task: &str, run: &mut TaskCheckRun, environment_digest: &str, diagnostic_digest: &str, receipt: TaskCheckReceipt, now: i64) -> Result<bool>;
             begin_task_detector_steer(steer: &TaskDetectorSteer, text: Result<String>, disk_blocker: Option<String>, now: i64) -> Result<Change<Option<eliot_core::TaskAttemptInitialSendParams>>>;
             begin_task_initial_turn(scope: &CommandScope, turn_op_id: &str, text: Result<String>, now: i64) -> Result<Option<(String, eliot_core::TaskAttemptInitialSendParams)>>;
-            begin_task_start(scope: &CommandScope, now: i64) -> Result<bool>;
+            begin_task_start(scope: &CommandScope, sender_boot: Option<String>, now: i64) -> Result<bool>;
             begin_task_stop(scope: &CommandScope, now: i64) -> Result<Option<CommandState>>;
             begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>, now: i64) -> Result<WorkspaceGitReservation>;
             bind_harness_auth_hold(harness: &str, scope: &str, updated_at: i64) -> Result<()>;
@@ -1014,7 +1014,7 @@ mod writer {
             settle_stop_after_proven_exit(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
             settle_stopped(request: &SettleStoppedRequest, now: i64) -> Result<Change<SettleStoppedResponse>>;
             settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, pre_native_exit: Option<(&ProcessIdentity, i64, bool)>, native_work: NativeWorkEvidence, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
-            settle_task_start_recovery(start: &CommandScope, prepared: Option<PreparedTaskStop>, resume_op_id: &str, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
+            settle_task_start_recovery(observed: &TaskRuntimeIntent, evidence: TaskStartRecovery<'_>, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
             settle_unspawned_start(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
             settle_workspace_cancel(stop_command: &str, start_command: &str, target_generation: i64, outcome: WorkspaceCancelOutcome, now: i64) -> Result<Change<WorkspacePreparation>>;
             settle_workspace_creation(command: &str, target_generation: i64, outcome: WorkspaceCreationOutcome, now: i64) -> Result<Change<WorkspacePreparation>>;

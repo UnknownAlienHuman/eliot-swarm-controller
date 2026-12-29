@@ -359,6 +359,7 @@ pub(super) fn load_task_runtime_intent_on(
         dispatch_state: read_runtime_enum(&dispatch)?,
         workspace,
         custody_namespace,
+        sender_boot: reason.sender_boot,
         process_identity: process_identity_json
             .as_deref()
             .map(decode_runtime_json)

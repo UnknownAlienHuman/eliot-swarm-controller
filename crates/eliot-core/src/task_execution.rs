@@ -516,6 +516,15 @@ pub struct TaskExecutionState {
 }
 
 impl TaskExecutionState {
+    /// Losing the source after a reboot cannot authorize another prompt.
+    /// Preserve any disposition already committed by cancellation or a Gate.
+    pub fn hold_unresolved_executor(&mut self) -> Result<()> {
+        if matches!(self.status, TaskStatus::Claimed | TaskStatus::Running) {
+            REBOOT_UNKNOWN.apply_task(self)?;
+        }
+        Ok(())
+    }
+
     /// A replacement may release only the named lost or parked predecessor.
     pub fn claim_blocking_attempt(&self, released: Option<&str>) -> Option<&TaskAttempt> {
         self.current_attempt
@@ -1031,6 +1040,7 @@ lifecycle_rules! {
         EDIT_HELD_KEEP: [Held] "edit" ["held_keep"] => None;
         EDIT_HELD_OTHER: [Held] "edit" ["held_other"] => None;
         LAUNCH_OK: [Claimed] "launch_ok" ["first_running"] => Some(TaskStatus::Running);
+        REBOOT_UNKNOWN: [Claimed, Running] "host_rebooted" ["unresolved_effect"] => Some(TaskStatus::Held), "blocked:input";
         LAUNCH_ROUTE: [Claimed] "launch_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
         LAUNCH_LOCAL_ROUTE: [Claimed] "launch_failed" ["initial_route_refused_before_dispatch"] => Some(TaskStatus::Held), "gate:replace_executor";
         LAUNCH_CLAIM_GATE_STALE: [Claimed] "launch_failed" ["claim_gate_superseded"] => Some(TaskStatus::Ready);

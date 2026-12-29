@@ -183,6 +183,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `route_restored` | task controller: the retained route is current and admission permits Start | held |
 | `route_provider_wait` | task controller: an existing provider Hold applies after the route becomes current | held |
 | `runtime_died` | supervisor: runtime текущего executor Attempt умер, процессы вышли | claimed, running, checking |
+| `host_rebooted` | supervisor: prior boot proves local writer exit but not the native outcome | claimed, running |
 | `resume_failed` | supervisor: Runtime того же executor Attempt не смог возобновиться | running |
 | `aux_died` | supervisor: старт или Runtime текущего reviewer/analyst/manager завершился ошибкой; также analyst не дал вердикта или manager не дал допустимого плана | review, held |
 | `fallback_available` | scheduler: структурный Hold и явно настроенный fallback route | held |
@@ -336,7 +337,8 @@ P7a1 убирает нынешний glob admission между независи�
 | running | `provider_hold` | The current route has an active Hold <!-- reducer: active_route_hold --> | held(provider) | — | Persist the scoped stop before dispatch. Park the same Attempt when custody is confirmed and evaluate allowed fallback. Open the provider wait Envelope when no eligible route remains. |
 | running | `route_wait` | Retained start refused locally before dispatch <!-- reducer: retained_start_refused_before_dispatch --> | held(gate:replace_executor) | — | Park the original session. Verify writer stop before handing the Workspace to a new executor selected from the full Task class list. |
 | claimed | `runtime_died` | Подтверждён отказ запуска | held(infra) | — | prev = ready; Attempt → lost; сверить custody и сообщить причину |
-| running | `runtime_died` | — | = | — | Stop harness\_died с кодом выхода; resume той же сессии тем же Attempt (lost → starting → running), новый Runtime |
+| claimed, running | `host_rebooted` | Source or WIP recovery failed <!-- reducer: unresolved_effect --> | held(blocked:input) | — | Settle custody, retain the unknown effect and wait for Owner reconciliation before resume. |
+| running | `runtime_died` | Сверены исходный журнал и исход хода | = | — | Stop harness\_died с кодом выхода; resume той же сессии тем же Attempt (lost → starting → running), новый Runtime |
 | running | `resume_failed` | Route failure, including a native authentication refusal <!-- reducer: route_failure --> | held(provider) | — | Record the route Hold and Stop route_unavailable. Settle the Attempt using the resume failure custody rows below. Re-evaluate fallback after custody settles. |
 | running | `resume_failed` | class = other <!-- reducer: fresh_session --> | ready | — | Сверить прежний Start и закрыть custody до нового claim. Новая сессия — новая операция. |
 | checking | `runtime_died` | — | = | — | Attempt → lost (runtime\_unreachable), процессы подтверждённо вышли; при возврате в running — resumed (тот же n) |

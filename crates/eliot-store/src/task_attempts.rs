@@ -125,6 +125,14 @@ pub(crate) use workspaces::{
     task_workspace_custody_page_on,
 };
 
+/// A reboot proves writer exit, not source drain. Only a reconciled
+/// Runtime may supply the resume operation for the same Attempt.
+pub enum TaskStartRecovery<'a> {
+    Unproven,
+    Reconciled(Box<PreparedTaskStop>, &'a str),
+    HostRebooted { loss: &'a str },
+}
+
 /// Read-only evidence. The writer rechecks custody and mutable inputs before settlement.
 pub struct PreparedTaskStop {
     scope: CommandScope,

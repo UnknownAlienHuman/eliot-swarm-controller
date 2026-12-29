@@ -399,6 +399,14 @@ pub(crate) fn replace_file_once(source: &Path, target: &Path) -> std::io::Result
     }
 }
 
+/// The loader's boot sequence, not the GUID of its boot entry.
+pub(crate) fn host_boot_id() -> Option<u32> {
+    // SAFETY: Windows maps KUSER_SHARED_DATA read-only at this fixed user
+    // address. BootId is an aligned ULONG at offset 0x2c4 (ntddk.h).
+    let boot = unsafe { std::ptr::without_provenance::<u32>(0x7ffe_0000 + 0x2c4).read_volatile() };
+    (boot != 0).then_some(boot)
+}
+
 /// Writes the preexisting marker for ordinary Windows process and daemon records.
 pub(crate) fn legacy_host_boot_id() -> &'static str {
     static BOOT_MARKER: OnceLock<String> = OnceLock::new();

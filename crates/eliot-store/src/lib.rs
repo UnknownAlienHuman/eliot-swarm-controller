@@ -198,9 +198,9 @@ pub use task_attempts::{
     TaskCheckpointWatch, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
     TaskClaimOutcome, TaskControllerAction, TaskCorrectionReadback, TaskDetectorSteer,
     TaskDispatchState, TaskInfraProbe, TaskInstanceBinding, TaskIntegrationRework, TaskIntentKind,
-    TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent, TaskStopCallback, TaskStopDecision,
-    TaskStopProof, TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture, TaskWip, TaskWipPlan,
-    TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent, TaskStartRecovery, TaskStopCallback,
+    TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture,
+    TaskWip, TaskWipPlan, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
     verdict_assignment_unavailable,
 };
 pub use task_integration::{

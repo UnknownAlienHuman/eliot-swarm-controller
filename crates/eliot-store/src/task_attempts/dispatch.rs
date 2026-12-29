@@ -111,13 +111,24 @@ impl Store {
     }
 
     /// Atomically recheck start authority before dispatch.
-    pub fn begin_task_start(&mut self, scope: &CommandScope, now: i64) -> Result<bool> {
+    pub fn begin_task_start(
+        &mut self,
+        scope: &CommandScope,
+        sender_boot: Option<String>,
+        now: i64,
+    ) -> Result<bool> {
         scope.validate()?;
         self.task_write(|tx| {
             let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
                 return Ok(false);
             };
-            begin_task_start_tx(tx, &intent, now)
+            let sending = begin_task_start_tx(tx, &intent, now)?;
+            if sending && sender_boot.is_some() {
+                let mut reason = task_intent_reason_on(tx, &scope.op_id)?;
+                reason.sender_boot = sender_boot;
+                write_task_intent_reason_tx(tx, &scope.op_id, &reason)?;
+            }
+            Ok(sending)
         })
     }
 

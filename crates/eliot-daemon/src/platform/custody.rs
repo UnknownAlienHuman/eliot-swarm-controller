@@ -1206,6 +1206,86 @@ pub(crate) enum TaskCustodyTermination {
     TerminatedAndClosed,
 }
 
+pub(crate) fn task_sender_boot() -> Option<String> {
+    #[cfg(windows)]
+    return super::windows::host_boot_id().map(|id| format!("windows-boot-id:{id}"));
+    #[cfg(target_os = "linux")]
+    return super::unix::host_boot_id().ok();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    None
+}
+
+/// Only a *different host boot* proves a writer gone without a Runtime
+/// receipt. A Workspace may predate several starts on the same Attempt.
+pub(crate) fn previous_task_boot(start: &eliot_store::TaskRuntimeIntent) -> bool {
+    let process = start.process_identity.as_ref();
+    #[cfg(windows)]
+    {
+        let Some(current) = super::windows::host_boot_id() else {
+            return false;
+        };
+        if let Some(boot) = &start.sender_boot {
+            // A reset, wrap or unrecognized marker is not evidence of exit.
+            return boot
+                .strip_prefix("windows-boot-id:")
+                .filter(|id| !id.starts_with(['+', '0']))
+                .and_then(|id| id.parse::<u32>().ok())
+                .is_some_and(|id| id < current);
+        }
+        // Legacy production samples span 3.41 s within one boot, and the
+        // two clocks differ by ~0.35 s. Require both the legacy marker and
+        // the actual process birth (or an upper bound on send) before boot.
+        let boot_ms = |id: &str| {
+            let ticks = id
+                .strip_prefix("windows-boot-filetime-estimate:")
+                .or_else(|| id.strip_prefix("windows-kernel-boot-filetime:"))?
+                .parse()
+                .ok()?;
+            super::process_start_unix_ms(ticks)
+        };
+        let Some(boot) = boot_ms(super::windows::legacy_host_boot_id()) else {
+            return false;
+        };
+        let earlier = |ms| ms > 0 && ms < boot - 10_000;
+        let marker = process.or_else(|| start.workspace.as_ref()?.workspace_process.as_ref());
+        marker
+            .and_then(|p| boot_ms(&p.host_boot_id))
+            .is_some_and(earlier)
+            && process.map_or_else(
+                || earlier(start.changed_at_ms),
+                |p| super::process_start_unix_ms(p.start_time).is_some_and(earlier),
+            )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use eliot_plugin::turn_readback::is_native_uuid;
+        let Some(current) = task_sender_boot() else {
+            return false;
+        };
+        let prior = start.sender_boot.as_deref().or_else(|| {
+            if let Some(p) = process {
+                if !super::unix::runtime::is_retained_runtime(p) {
+                    return Some(p.host_boot_id.as_str());
+                }
+                if !super::unix::runtime::namespace_ended(p).unwrap_or(false) {
+                    return None;
+                }
+            }
+            let boot = super::process_start_unix_ms(0)?;
+            let mutator = start.workspace.as_ref()?.workspace_process.as_ref()?;
+            (0 < start.changed_at_ms && start.changed_at_ms < boot)
+                .then_some(mutator.host_boot_id.as_str())
+        });
+        is_native_uuid(&current)
+            && prior.is_some_and(|id| is_native_uuid(id) && !id.eq_ignore_ascii_case(&current))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = process;
+        false
+    }
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn require_local_namespace(
     store: &eliot_store::Store,

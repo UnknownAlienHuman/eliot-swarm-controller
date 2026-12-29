@@ -19,7 +19,7 @@ use eliot_plugin::sync::LockExt as _;
 use eliot_store::{
     GitParkReason, TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer,
     TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent,
-    TaskStopProof,
+    TaskStartRecovery, TaskStopProof,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -690,13 +690,10 @@ impl Router {
                     store.mark_task_custody_unknown(&scope, TaskIntentKind::Readback, now_ms())?;
                 self.publish_locked(&events);
             }
-            let change = store.settle_task_start_recovery(
-                &intent.scope,
-                prepared,
-                &resume_id,
-                &stop_id,
-                now_ms(),
-            )?;
+            let evidence = prepared.map_or(TaskStartRecovery::Unproven, |stop| {
+                TaskStartRecovery::Reconciled(Box::new(stop), &resume_id)
+            });
+            let change = store.settle_task_start_recovery(intent, evidence, &stop_id, now_ms())?;
             self.publish_locked(&change.events);
         }
         if proven && let Some(identity) = &intent.process_identity {
@@ -1202,9 +1199,10 @@ impl Router {
             if executor {
                 self.prepare_task_routing().await?;
             }
+            let boot = crate::platform::custody::task_sender_boot();
             let mut store = store.admission().await;
             store.ensure_task_control_durable()?;
-            store.begin_task_start(&scope, now_ms())
+            store.begin_task_start(&scope, boot, now_ms())
         };
         match sending {
             Ok(true) => {}
@@ -1734,6 +1732,65 @@ impl Router {
         .await
     }
 
+    // Read the original source first. Only if that failed can a reboot
+    // substitute for writer exit, never for native completion or source ACK.
+    async fn reap_previous_boot(&self, scope: &CommandScope, loss: &str) -> Result<bool> {
+        let start = {
+            let store = self.inner.store.readers().snapshot()?;
+            let Some(key) = store.latest_task_attempt_start(scope)? else {
+                return Ok(false);
+            };
+            let Some(start) = store.task_runtime_intent(&key)? else {
+                return Ok(false);
+            };
+            if key != *scope
+                && !store
+                    .task_current_stop(&scope.task)?
+                    .is_some_and(|stop| stop.scope == *scope)
+            {
+                return Ok(false);
+            }
+            start
+        };
+        if !matches!(
+            start.dispatch_state,
+            TaskDispatchState::Sending | TaskDispatchState::Unknown | TaskDispatchState::Applied
+        ) || start.is_unbound_restored_adoption_start()
+            || self
+                .inner
+                .task_start_senders
+                .lock_recover()
+                .contains(&start.scope.op_id)
+            || self.inner.plugin_host.controls_task_attempt(&start.scope)
+            || !crate::platform::custody::previous_task_boot(&start)
+        {
+            return Ok(false);
+        }
+        #[cfg(windows)]
+        if self.inner.plugin_host.task_runtime_job_exists(&start)?
+            || start
+                .process_identity
+                .as_ref()
+                .map(crate::platform::exact_process_alive)
+                .transpose()?
+                .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let change = {
+            let mut store = self.inner.store.admission().await;
+            store.ensure_task_control_durable()?;
+            store.settle_task_start_recovery(
+                &start,
+                TaskStartRecovery::HostRebooted { loss },
+                &operation_id(),
+                now_ms(),
+            )?
+        };
+        self.publish_locked(&change.events);
+        Ok(!change.events.is_empty())
+    }
+
     async fn defer_task_intent(
         &self,
         scope: &CommandScope,
@@ -1745,6 +1802,19 @@ impl Router {
         let error = error.clone().sanitized(&policy);
         let detail = format!("{}: {}", error.code, error.message);
         let detail = eliot_core::api::truncate_bytes(&detail, 512).0;
+        let unresolved = match work {
+            TaskIntentWork::MissingAfterExit(_) | TaskIntentWork::AwaitOwner => true,
+            TaskIntentWork::RecoverStart | TaskIntentWork::Readback => {
+                matches!(
+                    error.code,
+                    ErrorCode::ProcessCustodyUnproven | ErrorCode::SourceIntegrity
+                ) || error.failure_where.as_deref() == Some(WorkspaceManager::MISSING_WIP_SOURCE)
+            }
+            _ => false,
+        };
+        if unresolved && self.reap_previous_boot(scope, &detail).await? {
+            return Ok(());
+        }
         let events = self
             .inner
             .store
