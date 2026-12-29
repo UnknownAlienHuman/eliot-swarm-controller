@@ -504,6 +504,13 @@ impl Store {
             if let TaskStartRecovery::Reconciled(prepared, _) = &evidence && let Some(drained) = &prepared.drained_instance {
                 intents::record_drained_task_instance_tx(tx, start, drained)?;
             }
+            if loss.is_some() && matches!(proof, TaskStopProof::ProcessExited { .. }) {
+                // A reboot or a damaged journal with a recorded exit proves
+                // this start's instance is finished. Retire its folder
+                // through the ordinary reconcile when the Task ends; the
+                // unread journal itself stays unknown.
+                intents::record_drained_task_instance_tx(tx, start, start)?;
+            }
             events.extend(persist_task_execution_transition_tx(tx, &settled, now)?);
             if retry {
                 transitions::clear_recovered_process_tx(tx, start, now)?;
