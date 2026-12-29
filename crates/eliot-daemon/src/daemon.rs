@@ -192,14 +192,6 @@ fn compact_store_with_preflight(
     })
 }
 
-/// Open the private local daemon, recover durable state without replaying any
-/// external effects, and serve concurrent local RPC connections.
-pub async fn run(path: PathBuf) -> Result<()> {
-    run_with_update(path, None, std::future::ready(Ok(None)))
-        .await
-        .map(|_| ())
-}
-
 type AgentMcpStartup = (
     NonZeroU16,
     Option<JoinHandle<std::result::Result<(), String>>>,

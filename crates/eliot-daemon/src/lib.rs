@@ -46,8 +46,7 @@ mod workspaces;
 
 pub use config::{CloudOriginConfig, check_cloud_access_grant, load_cloud_origin_config};
 pub use daemon::{
-    StoreCompactionOutcome, StoreCompactionSpaceEstimate, compact_store_offline, run,
-    run_with_agent_mcp,
+    StoreCompactionOutcome, StoreCompactionSpaceEstimate, compact_store_offline, run_with_agent_mcp,
 };
 pub use logging::log_origin_rejection;
 pub use platform::data_dir::{DataDir, persist_selected_root};
