@@ -2582,7 +2582,7 @@ impl Router {
 }
 
 fn task_event_key(event: &Event) -> Option<&str> {
-    if event.kind == "turn.completed" && event.agent.is_none() {
+    if event.agent.is_none() && (event.kind == "turn.completed" || event.kind == "turn.unknown") {
         return event.data.pointer("/scope/task").and_then(Value::as_str);
     }
     if !(event.kind.starts_with("task.")

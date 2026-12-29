@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const MISSING_SUBMISSION_STOP: &str = "missing-submission-stop-";
+const REVIEW_TURN_UNKNOWN_STOP: &str = "review-unknown-stop-";
 const REVIEW_REQUEST: &str = "review-report-";
 const EXECUTOR_REQUEST: &str = "executor-report-";
 pub(super) const ANALYST_REQUEST: &str = "analyst-report-";
@@ -1434,6 +1435,155 @@ pub(super) fn settle_observed_report_tx(
     Ok(events)
 }
 
+/// A reviewer's live turn ended unknown: the harness answered with an
+/// internal error that proves neither success nor failure. Returns the
+/// stop scope and the native turn id when the current reviewer assignment
+/// in `state` is running, has no stop in flight, and its own turn is
+/// unsettled: either the initial send never receipted, or the committed
+/// turn.unknown with an unconfirmed native terminal names the current turn
+/// and no terminal was read back for it. Anything else — executors
+/// included, whose unknown turns stay on the readback path — yields nothing.
+pub(super) fn reviewer_unknown_turn_on(
+    conn: &Connection,
+    state: &TaskExecutionState,
+) -> Result<Option<(CommandScope, String)>> {
+    if state.status != TaskStatus::Review {
+        return Ok(None);
+    }
+    let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+        attempt.role == AttemptRole::Reviewer && attempt.status == AttemptStatus::Running
+    }) else {
+        return Ok(None);
+    };
+    // A stop already requested settles this unknown end on the ordinary
+    // path; a settled stop already opened the slot for reassignment.
+    let stop_open: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_runtime_intents WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+           AND kind='stop')",
+        params![state.task_id, attempt.r#gen, attempt.id],
+        |row| row.get(0),
+    ));
+    if stop_open {
+        return Ok(None);
+    }
+    let (custody_turn, busy): (Option<String>, bool) = db!(conn
+        .query_row(
+            "SELECT c.turn_id,
+               (EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.task_id=c.task_id
+                  AND s.attempt_id=c.attempt_id AND s.state IN ('sending','unknown'))
+                OR EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=c.task_id
+                  AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='revision_changed'
+                  AND i.state IN ('sending','unknown')))
+             FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
+            params![state.task_id, attempt.r#gen, attempt.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional())
+    .unwrap_or((None, false));
+    // An in-flight steer or revision input settles first.
+    if busy {
+        return Ok(None);
+    }
+    // Only the attempt's own concluded unknown end: the adapter commits
+    // turn.unknown exactly when it gives up waiting for a terminal, so a
+    // healthy in-flight send — which has no such row — never matches.
+    let journal_turn: Option<String> = db!(conn
+        .query_row(
+            "SELECT json_extract(e.data,'$.turn_id') FROM events e
+              WHERE e.task_id=?1 AND e.task_gen=?2 AND e.attempt_id=?3 AND e.kind='turn.unknown'
+                AND json_extract(e.data,'$.reason')='native_terminal_unconfirmed'
+              ORDER BY e.seq DESC LIMIT 1",
+            params![state.task_id, state.r#gen, attempt.id],
+            |row| row.get(0),
+        )
+        .optional());
+    let Some(journal_turn) = journal_turn.filter(|turn| !turn.trim().is_empty()) else {
+        return Ok(None);
+    };
+    // The current turn must name the committed unknown and have no
+    // terminal. A send with no receipt never opened a turn here, so it
+    // stays on the existing readback; only a receipted turn is stopped.
+    let Some(current) = custody_turn.filter(|current| current == &journal_turn) else {
+        return Ok(None);
+    };
+    let runtime_id: Option<String> = db!(conn
+        .query_row(
+            "SELECT i.op_id FROM task_runtime_intents i WHERE i.task_id=?1 AND i.gen=?2
+               AND i.attempt_id=?3 AND i.kind='start'
+             ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1",
+            params![state.task_id, attempt.r#gen, attempt.id],
+            |row| row.get(0),
+        )
+        .optional());
+    // The probe scope carries no new input; only the terminal read below
+    // uses it. The settled stop carries the op id.
+    let probe = CommandScope {
+        op_id: format!("{REVIEW_TURN_UNKNOWN_STOP}probe-{}", attempt.id),
+        task: state.task_id.clone(),
+        rev: attempt.authorized_rev,
+        r#gen: attempt.r#gen,
+        attempt_id: attempt.id.clone(),
+    };
+    let terminal = match runtime_id {
+        Some(runtime_id) => source::task_terminal_outcome(conn, &probe, &runtime_id, &current)?,
+        None => None,
+    };
+    if terminal.is_some() {
+        return Ok(None);
+    }
+    let turn_id = current;
+    // The attempt id scopes the deterministic op id: op_id is the intent
+    // primary key, and a native turn id alone could repeat across attempts.
+    let stop_op_id = format!(
+        "{REVIEW_TURN_UNKNOWN_STOP}{attempt}-{turn}",
+        attempt = attempt.id,
+        turn = turn_id
+    );
+    let scope = CommandScope {
+        op_id: stop_op_id,
+        task: state.task_id.clone(),
+        rev: attempt.authorized_rev,
+        r#gen: attempt.r#gen,
+        attempt_id: attempt.id.clone(),
+    };
+    scope.validate()?;
+    Ok(Some((scope, turn_id)))
+}
+
+/// Stop a reviewer whose live turn ended unknown, through the ordinary Stop
+/// with its proof. After proof the existing independent-route rule assigns
+/// the next reviewer for the same subject; a verdict that arrived before
+/// the stop counts, one after it does not. Executors are untouched.
+pub(super) fn settle_reviewer_turn_unknown_tx(
+    tx: &Transaction<'_>,
+    state: &TaskExecutionState,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let Some((scope, turn_id)) = reviewer_unknown_turn_on(tx, state)? else {
+        return Ok(Vec::new());
+    };
+    let stop_op_id = scope.op_id.clone();
+    let stop_data = json!({
+        "scope": scope, "role": AttemptRole::Reviewer, "reason": "review_turn_unknown",
+        "action": "reassign", "turn_id": turn_id,
+        "detail": "Review turn ended unknown after a harness error that proves neither success nor failure. Stopping the reviewer; a verdict that arrived before the stop counts.",
+    });
+    let event = TaskExecutionEvent::ReviewTurnUnknown {
+        scope,
+        stop_op_id: stop_op_id.clone(),
+    };
+    let transition = reduce_task_execution(state, &event)?;
+    let mut events = vec![insert_task_event(
+        tx,
+        now,
+        "task.stop",
+        &state.task_id,
+        stop_data,
+    )?];
+    events.extend(persist_task_result_transition_tx(tx, &transition, now)?);
+    Ok(events)
+}
+
 // Both auxiliary roles need two exact, adjacent unanswered reminders.
 // The assignment and the evidence which consumes a failure are role-specific.
 const PROVED_OMISSION: &str = "
@@ -1598,8 +1748,17 @@ pub(super) fn review_failures_on(
     let mut failures = Vec::new();
     while let Some(row) = db!(rows.next()) {
         let reason = TaskIntentReason::read(db!(row.get(1)))?.reason;
+        // A settled reviewer Stop with proof is evidence for route
+        // selection. An unknown turn end counts under its exact reason;
+        // owner pauses, provider holds and launch refusals are not
+        // reviewer failures and stay out of the repeat comparison.
         let outcome = match reason.as_deref() {
-            Some("review_runtime_exited" | "review_ttl" | "review_launch_failed") => reason,
+            Some(
+                "review_runtime_exited"
+                | "review_ttl"
+                | "review_launch_failed"
+                | "review_turn_unknown",
+            ) => reason,
             Some("missing_report") => db!(row.get(3)),
             _ => None,
         };

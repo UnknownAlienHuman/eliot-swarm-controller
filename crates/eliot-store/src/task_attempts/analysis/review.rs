@@ -12,7 +12,12 @@ impl Store {
     ) -> Result<Option<TaskRoleAdmission<TaskVerdictSubject>>> {
         self.ensure_committed_reads()?;
         let state = load_task_execution_state_on(&self.connection, task)?;
-        if !review_slot_available(&self.connection, &state)? {
+        // A live reviewer whose turn ended unknown still holds its slot,
+        // but the admission below stops it first through the ordinary Stop
+        // and reassigns after proof.
+        if !review_slot_available(&self.connection, &state)?
+            && detector::reviewer_unknown_turn_on(&self.connection, &state)?.is_none()
+        {
             return Ok(None);
         }
         let review = require_review_input(&self.connection, &state)?;
@@ -37,11 +42,16 @@ impl Store {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &scope.task)?;
+            // A live reviewer whose turn ended unknown is stopped through
+            // the ordinary Stop first; after proof the admission below
+            // assigns the next independent route. A verdict that arrived
+            // before the stop counts; one after it does not.
+            let mut events = detector::settle_reviewer_turn_unknown_tx(tx, &state, now)?;
             if state.rev != scope.rev
                 || state.r#gen != scope.r#gen
                 || !review_slot_available(tx, &state)?
             {
-                return Ok(Vec::new());
+                return Ok(events);
             }
             let review = require_review_input(tx, &state)?;
             if review.subject != *subject || review.author.attempt_id == scope.attempt_id {
@@ -57,7 +67,7 @@ impl Store {
                 };
                 if !clean {
                     tasks::sync_task_wait_tx(tx, &scope.task, Some("review_scan_pending"), now)?;
-                    return Ok(Vec::new());
+                    return Ok(events);
                 }
             }
             let author = review_author_route(tx, &review.author)?;
@@ -70,7 +80,7 @@ impl Store {
                 Some(&review),
                 now,
             )?;
-            let mut events = admission.events;
+            events.extend(admission.events);
             let Some(independence) = admission.value else {
                 return Ok(events);
             };

@@ -96,14 +96,15 @@ impl Store {
     }
 
     // Match task_event_key after broadcast lag. A post-exit turn receipt
-    // need not have a companion Task event in its transaction.
+    // need not have a companion Task event in its transaction. An unknown
+    // turn end wakes the same way so a stuck reviewer is reconsidered.
     pub fn task_dispatch_wake_after(&self, task: &str, after: i64) -> Result<Option<i64>> {
         self.ensure_committed_reads()?;
         self.connection
             .query_row(
                 "SELECT MAX(seq) FROM events WHERE seq>?1
              AND CASE
-                  WHEN kind='turn.completed' AND agent IS NULL THEN json_extract(data,'$.scope.task')
+                  WHEN kind IN ('turn.completed','turn.unknown') AND agent IS NULL THEN json_extract(data,'$.scope.task')
                   WHEN kind GLOB 'task.*' OR kind GLOB 'attempt.*' OR kind GLOB 'custody.*'
                   THEN COALESCE(json_extract(data,'$.task_id'),json_extract(data,'$.scope.task'),
                                 json_extract(data,'$.start.task'))
@@ -190,6 +191,15 @@ impl Store {
              UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                WHERE t.status='review' AND (a.status IN ('parked','stopped')
                  OR (a.status='lost' AND a.native_work='confirmed_absent'))
+             UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+               JOIN task_attempt_custody c ON c.task_id=t.id AND c.gen=t.gen AND c.attempt_id=a.attempt_id
+               WHERE t.status='review' AND a.role='reviewer' AND a.status='running'
+                 AND NOT EXISTS (SELECT 1 FROM task_runtime_intents i WHERE i.task_id=t.id AND i.gen=t.gen
+                   AND i.attempt_id=a.attempt_id AND i.kind='stop')
+                 AND c.turn_id IS NOT NULL AND EXISTS (SELECT 1 FROM events e WHERE e.task_id=t.id
+                   AND e.task_gen=t.gen AND e.attempt_id=a.attempt_id AND e.kind='turn.unknown'
+                   AND json_extract(e.data,'$.turn_id')=c.turn_id
+                   AND json_extract(e.data,'$.reason')='native_terminal_unconfirmed')
              UNION SELECT t.id FROM tasks t WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0
                AND {TASK_MANAGER_AUTO_DUE}
              UNION SELECT t.id FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id
