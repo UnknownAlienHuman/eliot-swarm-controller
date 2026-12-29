@@ -104,6 +104,31 @@ impl Store {
     }
 }
 
+/// The route and model recorded for one earlier executor Attempt, from its
+/// own route binding. A legacy row without a binding, route or model yields
+/// `None`, so the caller keeps the wording that names only the Attempt.
+fn prior_attempt_route_on(
+    conn: &Connection,
+    task: &str,
+    attempt: &str,
+) -> Result<Option<(String, String)>> {
+    let row: Option<(Option<String>, Option<String>)> = db!(conn
+        .query_row(
+            "SELECT json_extract(route_binding_json,'$.route_id'),
+                    json_extract(route_binding_json,'$.model')
+             FROM task_attempts WHERE task_id=?1 AND attempt_id=?2",
+            params![task, attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional());
+    Ok(match row {
+        Some((Some(route), Some(model))) if !route.is_empty() && !model.is_empty() => {
+            Some((route, model))
+        }
+        _ => None,
+    })
+}
+
 fn replacement_reason(
     conn: &Connection,
     task: &str,
@@ -112,15 +137,22 @@ fn replacement_reason(
 ) -> Result<String> {
     use admission_gate::ReplacementReason;
     let prior = replacement.prior_attempt_id();
+    // Both early-return reasons name where the replaced Attempt ran, read
+    // from its own recorded binding; a legacy Attempt without one keeps the
+    // wording that names only the Attempt.
+    let origin = match prior_attempt_route_on(conn, task, prior)? {
+        Some((route, model)) => format!(" on route {route} (model {model})"),
+        None => String::new(),
+    };
     let (mut reason, diagnostic) = match replacement.reason() {
         ReplacementReason::RouteChanged => {
             return Ok(format!(
-                "The route or process profile of executor Attempt {prior} changed or is no longer available. Continue on the newly admitted route."
+                "The route or process profile of executor Attempt {prior}{origin} changed or is no longer available. Continue on the newly admitted route."
             ));
         }
         ReplacementReason::OwnerMove { .. } => {
             return Ok(format!(
-                "The Owner moved this Task from executor Attempt {prior}."
+                "The Owner moved this Task from executor Attempt {prior}{origin}."
             ));
         }
         ReplacementReason::Analysis { verdict_id } => {
