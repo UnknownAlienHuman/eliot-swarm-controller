@@ -1,5 +1,3 @@
-use super::*;
-
 pub(crate) const REMOTE_IMPORT_WORK: &str = "
     FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
     JOIN task_remote_runtimes rr ON rr.swarm_task_id=t.id
@@ -9,47 +7,6 @@ pub(crate) const REMOTE_IMPORT_WORK: &str = "
       AND rr.result_branch IS NOT NULL AND rr.result_oid IS NOT NULL
       AND t.rev=rr.rev AND t.gen=rr.gen AND t.current_attempt_id=rr.attempt_id
       AND a.status='stopped' AND a.role='executor' AND a.native_work='observed'";
-
-impl Store {
-    pub fn due_task_claim_expiration(
-        &self,
-        _task_id: &str,
-        _now: i64,
-    ) -> Result<Option<CommandScope>> {
-        self.ensure_committed_reads()?;
-        Ok(None)
-    }
-
-    pub fn expire_task_claim(
-        &mut self,
-        scope: &CommandScope,
-        stop_op_id: &str,
-        now: i64,
-    ) -> Result<Change<bool>> {
-        scope.validate()?;
-        require_nonempty(stop_op_id, "Task stop operation ID")?;
-        self.task_write(|tx| {
-            let state = load_task_execution_state_on(tx, &scope.task)?;
-            let Some(attempt) = state.current_attempt.as_ref() else {
-                return Ok(Change::without_events(false));
-            };
-            if attempt.status == AttemptStatus::Stopping && scope_matches_attempt(scope, attempt) {
-                let transition = reduce_task_execution(
-                    &state,
-                    &TaskExecutionEvent::StopTimeout {
-                        scope: scope.clone(),
-                    },
-                )?;
-                let events = persist_task_execution_transition_tx(tx, &transition, now)?;
-                return Ok(Change {
-                    value: true,
-                    events,
-                });
-            }
-            Ok(Change::without_events(false))
-        })
-    }
-}
 
 pub(super) const TASK_MANAGER_CONTROLLER: &str = "task-controller";
 

@@ -357,18 +357,6 @@ impl Store {
         Ok(Change { value, events })
     }
 
-    /// Resolve one unknown command to its owner-asserted terminal state. The
-    /// mutation id binds the assertion for idempotent retries; the command
-    /// keeps any committed turn association and gains no invented one.
-    pub fn resolve_command(
-        &mut self,
-        principal: &str,
-        request: &CommandResolveRequest,
-        now: i64,
-    ) -> Result<Change<CommandResolveResponse>> {
-        self.resolve_command_with_readback(principal, request, None, now)
-    }
-
     pub fn resolve_command_with_readback(
         &mut self,
         principal: &str,
