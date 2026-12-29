@@ -1548,7 +1548,7 @@ pub(crate) fn retire_legacy_remote_steps_tx(tx: &Transaction<'_>) -> Result<()> 
     // An old cleanup may have inferred ownership from a candidate alone.
     // Never promote that inference into permission to delete a ref or PR.
     let mut stmt = db!(tx.prepare(
-        "SELECT c.id,c.task_id,c.updated_at,json_extract(c.input,'$.scope.attempt_id') FROM integration_steps c
+        "SELECT c.updated_at,json_extract(c.input,'$.scope.attempt_id') FROM integration_steps c
          WHERE c.kind='cleanup' AND json_extract(c.admissions,'$.effect')='remove_remote_branch'
            AND c.state IN ('planned','sending','unknown')
            AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.agent IS NULL AND json_valid(a.body)
@@ -1558,14 +1558,14 @@ pub(crate) fn retire_legacy_remote_steps_tx(tx: &Transaction<'_>) -> Result<()> 
     ));
     let mut rows = db!(stmt.query([]));
     while let Some(row) = db!(rows.next()) {
-        let id: String = db!(row.get(0));
-        let task: String = db!(row.get(1));
-        let closed_at: i64 = db!(row.get(2));
-        let attempt: Option<String> = db!(row.get(3));
-        // The step's wait key belongs to the migrated attempt: the superseding
-        // git:retention wait below carries the remote evidence, so the stale
-        // task-cleanup wait must close with the same write. Otherwise the
-        // counters keep a retry instant nobody rechecks.
+        let closed_at: i64 = db!(row.get(0));
+        let attempt: Option<String> = db!(row.get(1));
+        // The step is cancelled below with no artifact row for the origin
+        // sweep to answer, so no owner wait opens here: an unanswerable
+        // receipt notice would sit in the Owner inbox with no action the
+        // Owner can complete. The stale task-cleanup wait still closes with
+        // the same write, otherwise the counters keep a retry instant nobody
+        // rechecks. The cancelled step row keeps the per-item evidence.
         if let Some(attempt) = attempt {
             crate::tasks::sync_task_notice_tx(
                 tx,
@@ -1574,19 +1574,6 @@ pub(crate) fn retire_legacy_remote_steps_tx(tx: &Transaction<'_>) -> Result<()> 
                 closed_at,
             )?;
         }
-        crate::coordination::sync_owner_wait_tx(
-            tx,
-            &format!("git:retention:{id}"),
-            Some(&core::api::OwnerWait {
-                reason: format!("Task {task} has no verified receipt for remote cleanup {id}"),
-                next_step: "Keep the remote publication until ownership can be established.".into(),
-                next_at_ms: None,
-                owner_action: Some(
-                    "Inspect the original publication and its sender custody.".into(),
-                ),
-            }),
-            closed_at,
-        )?;
     }
     advance(
         tx,

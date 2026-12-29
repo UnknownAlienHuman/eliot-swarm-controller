@@ -470,6 +470,30 @@ pub(super) fn runtime_adoption_custody_released(
     .map_err(sql_error!())
 }
 
+/// Close legacy remote-cleanup notices whose operation can never answer.
+/// The upgrade migration cancelled these steps as migrated_to_artifacts and
+/// no artifact references them, so the origin sweep (which reads artifact
+/// rows) will never resolve them. The Owner has no action: the step and its
+/// task are terminal and the wait names no ref and offers no choice. The
+/// remote publication is kept. The cancelled step rows keep the per-item
+/// evidence.
+pub(super) fn close_orphaned_legacy_remote_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE messages SET owner_wait_closed_at=?1
+         WHERE recipient=0 AND owner_wait_closed_at IS NULL
+           AND thread IN (
+             SELECT 'git:retention:' || s.id FROM integration_steps s
+             WHERE s.kind='cleanup' AND s.state='cancelled' AND s.outcome='migrated_to_artifacts'
+               AND json_extract(s.admissions,'$.effect')='remove_remote_branch'
+               AND NOT EXISTS (
+                 SELECT 1 FROM artifacts a
+                 WHERE a.agent IS NULL AND json_valid(a.body)
+                   AND (json_extract(a.body,'$.removal')=s.id OR json_extract(a.body,'$.op_id')=s.id)))",
+        [now],
+    ));
+    Ok(())
+}
+
 /// Close retained-resource notices that name no owner action. New writes
 /// never open these (retained syncs keep only waits with an owner action);
 /// this lets already open ones drain on the ordinary restart path, whatever
