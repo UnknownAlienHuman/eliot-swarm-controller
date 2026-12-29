@@ -314,7 +314,7 @@ impl Store {
                 && !cleanup_task_terminal_on(tx, scope, step.task_rev)?
             {
                 let events =
-                    record_cleanup_wait_tx(tx, id, scope, false, "update_acceptance", now)?;
+                    record_cleanup_wait_tx(tx, id, scope, "planned", "update_acceptance", now)?;
                 return Ok(Change {
                     value: false,
                     events,
@@ -362,7 +362,9 @@ impl Store {
                             params![id, encode_json(&step.admission)?],
                         )?;
                     }
-                    events.extend(record_cleanup_wait_tx(tx, id, scope, false, "gate", now)?);
+                    events.extend(record_cleanup_wait_tx(
+                        tx, id, scope, "planned", "gate", now,
+                    )?);
                     return Ok(Change {
                         value: false,
                         events,
@@ -562,7 +564,7 @@ impl Store {
             });
             retain_cleanup_admission_tx(tx, params![id, encode_json(&step.admission)?])?;
             let events =
-                record_cleanup_wait_tx(tx, id, scope, false, "workspace_outside_root", now)?;
+                record_cleanup_wait_tx(tx, id, scope, "planned", "workspace_outside_root", now)?;
             Ok(Change {
                 value: true,
                 events,
@@ -659,7 +661,7 @@ impl Store {
             if decode_step::<CommandScope>(&start.ok_or_else(cleanup_integrity)?)? != scope {
                 return Err(cleanup_integrity());
             }
-            record_cleanup_wait_tx(tx, id, &scope, state != "planned", reason, now)
+            record_cleanup_wait_tx(tx, id, &scope, &state, reason, now)
         })
     }
 }
@@ -1040,7 +1042,7 @@ fn record_cleanup_wait_tx(
     tx: &Transaction<'_>,
     id: &str,
     scope: &CommandScope,
-    reconciling: bool,
+    state: &str,
     reason: &str,
     now: i64,
 ) -> Result<Vec<Event>> {
@@ -1049,19 +1051,18 @@ fn record_cleanup_wait_tx(
         [id],
         |row| row.get(0),
     ));
-    let (from, next) = if reconciling {
-        (StepFrom::CleanupPending, "unknown")
-    } else {
-        (StepFrom::CleanupPlanned, "planned")
-    };
-    advance(
-        tx,
-        from,
-        next,
-        "outcome=?2,updated_at=?3",
-        params![id, reason, now],
-    )?;
-    // The cleanup journal owns automatic retries. Only decisions need a scoped wait.
+    // The retry clock lives in the Store deadline, so a step whose state
+    // and outcome have not changed is not advanced again, whatever the
+    // outcome is. The first occurrence of an outcome is still written and
+    // still gives the first retry after 30 s. A wait that asks the Owner
+    // for an action has no timer: this match is the only list, and the
+    // deadline and dispatch queries read the stored wait. Every other code
+    // is a failed or racing read, a process that may still exit, or an
+    // update the step retries itself, so those keep their 30 s clock in
+    // the row the first time and in the dispatcher afterwards. A repeated
+    // wait never publishes a second event, which retention keeps forever.
+    // A selected gate try always advances: a current gate is parked out
+    // of selection, so a selected one is stale.
     let decision = match reason {
         "gate" => Some((
             "Swarm will preserve the archive and recheck branch retirement policy.",
@@ -1072,15 +1073,44 @@ fn record_cleanup_wait_tx(
             "Use the daemon root that owns this Workspace; do not move or rebind the checkout.",
         )),
         "dirty_workspace" => Some((
-            "Swarm will recheck the archived Workspace.",
+            "Swarm will recheck the archived Workspace on a new Task event or daemon restart.",
             "Preserve or remove uncommitted files before cleanup can proceed.",
         )),
         "repository_absent" => Some((
             "Swarm will recheck the original repository on a new Task event or daemon restart.",
             "Restore the original checkout and its Git common directory before retrying cleanup.",
         )),
+        "archive_collision" => Some((
+            "Swarm will recheck the archive ref on a new Task event or daemon restart.",
+            "The archive ref lacks the recorded tip; restore it, keep other commits under another ref.",
+        )),
+        "protected_content" => Some((
+            "Swarm will recheck the checkout on a new Task event or daemon restart.",
+            "A reserved name or a repository or configuration entry is inside the checkout; rename it or move it out.",
+        )),
         _ => None,
     };
+    let same = previous.as_deref() == Some(reason);
+    let next = if state == "planned" {
+        "planned"
+    } else {
+        "unknown"
+    };
+    let unchanged = same && state == next && reason != "gate";
+    let from = if state == "planned" {
+        StepFrom::CleanupPlanned
+    } else {
+        StepFrom::CleanupPending
+    };
+    if !unchanged {
+        advance(
+            tx,
+            from,
+            next,
+            "outcome=?2,updated_at=?3",
+            params![id, reason, now],
+        )?;
+    }
     let wait = decision.map(|(next_step, action)| OwnerWait {
         reason: format!("task_cleanup_{reason}"),
         next_step: next_step.to_owned(),
@@ -1088,7 +1118,7 @@ fn record_cleanup_wait_tx(
         owner_action: Some(action.to_owned()),
     });
     crate::tasks::sync_task_notice_tx(tx, &wait_key(scope), wait.as_ref(), now)?;
-    if previous.as_deref() == Some(reason) {
+    if same {
         return Ok(Vec::new());
     }
     cleanup_wait_event(tx, id, scope, reason, now)

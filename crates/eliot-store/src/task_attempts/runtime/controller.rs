@@ -45,15 +45,15 @@ impl Store {
             )) {
                 continue;
             }
-            // A parked missing-repository cleanup already owns an actionable,
-            // untimed wait. Do not advertise a second generic dispatch failure
-            // for it.
+            // A cleanup that waits on an Owner action already owns an
+            // actionable, untimed wait. Do not advertise a second generic
+            // dispatch failure for it.
             if kind == "cleanup" && failure.is_none() && db!(self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM integration_steps s JOIN tasks t ON t.id=s.task_id
-                 WHERE s.id=?1 AND t.id=?2 AND s.kind='cleanup' AND s.state IN ('planned','unknown')
-                   AND s.outcome='repository_absent'
-                   AND json_extract(t.counters,'$.waits.task-cleanup:' ||
-                       json_extract(s.input,'$.scope.attempt_id') || '.value.reason')='task_cleanup_repository_absent')",
+                &format!("SELECT EXISTS(SELECT 1 FROM integration_steps j JOIN tasks t ON t.id=j.task_id
+                 JOIN task_attempt_custody c ON c.task_id=j.task_id AND c.gen=j.gen
+                   AND c.attempt_id=json_extract(j.input,'$.scope.attempt_id')
+                 WHERE j.id=?1 AND t.id=?2 AND j.kind='cleanup' AND j.state IN ('planned','unknown')
+                   AND {CLEANUP_FACT_WAIT})"),
                 params![id,task], |r| r.get::<_,bool>(0)
             )) {
                 continue;

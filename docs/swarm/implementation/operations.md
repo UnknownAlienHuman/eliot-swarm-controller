@@ -174,6 +174,18 @@ then compares two snapshots of names and file identities. It unlinks only
 the pinned names inside the approved cache. Cargo hard links can have other
 names outside the cache. Those names and their file attributes survive.
 
+A cleanup step that waits writes nothing while nothing changes: a repeated
+wait with the same state and outcome advances neither the step nor its event.
+Only a completed read that contradicts the stored record becomes an Owner wait
+with no timer: an Owner decision on a gate, a checkout outside the managed
+root, uncommitted or uncovered content, a missing repository or registration,
+an archive ref that points elsewhere, or protected content that only the Owner
+can move or rename. Every other outcome keeps a retry about every 30 seconds
+while the daemon runs, held in the dispatcher's memory rather than the row,
+until a read succeeds or the record changes. The Owner sees the retry through
+the dispatcher's wait, not through an Owner action; a daemon start, a Task
+event, the decision, or a cleanup command tries the step again sooner.
+
 For a done or cancelled Task with confirmed writer exit, cleanup checks the
 generated card and the archived checkout. If tracked or untracked edits lack
 coverage before the cleanup Gate, the same private-index capture and secret

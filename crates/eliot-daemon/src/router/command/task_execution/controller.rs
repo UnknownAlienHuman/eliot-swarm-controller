@@ -14,10 +14,17 @@ type Recovery = (CommandScope, Option<eliot_core::ProcessIdentity>);
 
 const COMMAND_PAGE: usize = 64;
 const WORKTREE_READERS: usize = 4;
+/// In-memory retry of an unchanged cleanup wait without an Owner action.
+/// Matches the 30 s clock the Store writes on the first occurrence.
+const CLEANUP_UNCHANGED_RETRY_MS: i64 = 30_000;
 
 struct SuppressedDispatch {
     through: i64,
     failure: Option<String>,
+    /// Next in-memory retry of a cleanup row that owns no Owner wait.
+    /// The Store no longer advances such rows, so the dispatcher keeps
+    /// their 30 s clock here instead of in the row.
+    retry_ms: Option<i64>,
 }
 
 #[derive(Default)]
@@ -512,10 +519,22 @@ impl Router {
                 let router = self.clone();
                 let bus = bus.clone();
                 let task = key.clone();
+                // A due in-memory retry rejoins selection but stays in the
+                // map: the same map is the source of the dispatch wait text,
+                // so removing the row would rewrite that text on every retry.
+                // The Store deadline below still covers the due row with its
+                // in-flight exclusion and deferred clamp, and
+                // finish_task_dispatch arms the next retry.
+                let now = now_ms();
                 let skipped = queue
                     .suppressed
                     .get(&key)
-                    .map(|rows| rows.keys().cloned().collect())
+                    .map(|rows| {
+                        rows.iter()
+                            .filter(|(_, row)| row.retry_ms.is_none_or(|at| at > now))
+                            .map(|(key, _)| key.clone())
+                            .collect()
+                    })
                     .unwrap_or_default();
                 queue
                     .reconciling
@@ -906,11 +925,33 @@ impl Router {
                     }
                     return Ok(());
                 }
-                queue
-                    .suppressed
-                    .entry(task.clone())
-                    .or_default()
-                    .insert(dispatch.key(), SuppressedDispatch { through, failure });
+                // An unchanged cleanup wait without an Owner action keeps its
+                // 30 s retry in memory: the Store row no longer advances, so
+                // only this timer brings the row back. A wait that asks the
+                // Owner for an action is retried on Task events instead. A
+                // failed Owner-action read suppresses nothing: the refresh
+                // below rearms the row from its Store deadline instead.
+                let retry_ms = if matches!(&dispatch, TaskDispatch::Cleanup(..)) {
+                    let key = dispatch.key();
+                    match self.inner.store.read(|store| {
+                        store.prepare_task_dispatch_wait(&task, &[(key.0, key.1.as_str(), None)])
+                    }) {
+                        Ok(owner_wait) => owner_wait
+                            .is_some()
+                            .then(|| now_ms().saturating_add(CLEANUP_UNCHANGED_RETRY_MS)),
+                        Err(_) => return Ok(()),
+                    }
+                } else {
+                    None
+                };
+                queue.suppressed.entry(task.clone()).or_default().insert(
+                    dispatch.key(),
+                    SuppressedDispatch {
+                        through,
+                        failure,
+                        retry_ms,
+                    },
+                );
                 queue.changed_waits.insert(task.clone());
                 queue.wake(&task);
             }
@@ -1104,6 +1145,10 @@ impl Router {
         for task in &wakes.refresh {
             queue.disarm(task);
         }
+        // A due retry stays in the map so the wait text does not change,
+        // but it must not be skipped: selection and the Store deadline
+        // below both need to see it.
+        let now = now_ms();
         let deadline_bindings = |task: &String| {
             let active: HashMap<_, _> = in_flight
                 .get(task)
@@ -1115,8 +1160,9 @@ impl Router {
                 .get(task)
                 .into_iter()
                 .flat_map(|rows| {
-                    rows.keys()
-                        .map(|(kind, id)| (task.clone(), *kind, id.clone()))
+                    rows.iter()
+                        .filter(|(_, row)| row.retry_ms.is_none_or(|at| at > now))
+                        .map(|((kind, id), _)| (task.clone(), *kind, id.clone()))
                 })
                 .collect();
             (active, skipped)
@@ -1135,8 +1181,9 @@ impl Router {
                 .suppressed
                 .iter()
                 .flat_map(|(task, rows)| {
-                    rows.keys()
-                        .map(|(kind, id)| (task.clone(), *kind, id.clone()))
+                    rows.iter()
+                        .filter(|(_, row)| row.retry_ms.is_none_or(|at| at > now))
+                        .map(|((kind, id), _)| (task.clone(), *kind, id.clone()))
                 })
                 .collect()
         } else {
@@ -1232,6 +1279,40 @@ impl Router {
                 queue.armed.insert(key.clone(), at);
                 queue.timers.insert((at, key));
             }
+        }
+        // A refreshed or rebuilt Task loses its armed timer to the disarm
+        // above, and a suppressed cleanup row owns no Store deadline to
+        // rearm from. Restore the earlier of the armed Store deadline and
+        // the row's in-memory retry so neither starves the other. Only a
+        // retry still in the future is armed: a due retry stays in the map
+        // (so the wait text does not change) and stays covered by the Store
+        // deadline above, with its in-flight exclusion and deferred clamp.
+        for (task, rows) in &queue.suppressed {
+            if !rebuild && !wakes.refresh.contains(task) {
+                continue;
+            }
+            if queue.reconciling.contains_key(task) {
+                continue;
+            }
+            let Some(retry) = rows
+                .values()
+                .filter_map(|row| row.retry_ms)
+                .filter(|at| *at > now)
+                .min()
+            else {
+                continue;
+            };
+            let at = queue
+                .armed
+                .get(task)
+                .map_or(retry, |armed| (*armed).min(retry));
+            // The earlier retry may replace an armed Store deadline: drop
+            // its timer entry instead of leaving a stray wake behind.
+            if let Some(prev) = queue.armed.get(task).copied() {
+                queue.timers.remove(&(prev, task.clone()));
+            }
+            queue.armed.insert(task.clone(), at);
+            queue.timers.insert((at, task.clone()));
         }
         for key in keys {
             queue.wake(&key);

@@ -685,13 +685,7 @@ impl TaskCleanupGit {
         }
         let list = self
             .read_git(&["worktree", "list", "--porcelain", "-z"], deadline)
-            .await
-            .map_err(|_| {
-                problem(
-                    ErrorCode::Dirty,
-                    "staged covered worktree unverified (registration unreadable); refusing to force-delete",
-                )
-            })?;
+            .await?;
         let mut registered = std::collections::HashSet::new();
         for record in list.split(|byte| *byte == 0) {
             if let Some(path) = str::from_utf8(record)
@@ -902,6 +896,18 @@ impl TaskCleanupGit {
         Ok(())
     }
 
+    /// Content refusals that only an Owner fact ends: untracked files
+    /// outside the admitted scratch. A failed open (a file being deleted,
+    /// an unreadable cache entry) is not dirt and keeps its own retry.
+    fn is_scratch_refusal(message: &str) -> bool {
+        matches!(
+            message,
+            "untracked or ignored file lies outside allowed scratch"
+                | "scratch prefix escapes the exact worktree"
+                | "scratch candidate escapes the exact worktree"
+        )
+    }
+
     async fn preflight_removal(
         &self,
         manager: &WorkspaceManager,
@@ -924,7 +930,9 @@ impl TaskCleanupGit {
             )
             .await;
         let preflight = preflight.map_err(|error| {
-            if error.code == ErrorCode::NotAllowed {
+            if error.code == ErrorCode::NotAllowed
+                && Self::is_scratch_refusal(error.message.as_str())
+            {
                 problem(
                     ErrorCode::Dirty,
                     "Task Workspace contains uncommitted files outside the generated task card",

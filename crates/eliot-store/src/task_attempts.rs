@@ -83,9 +83,10 @@ pub(crate) use intents::{record_task_source_cursor_tx, write_runtime_receipt};
 pub(crate) use projections::{TaskOwnerWaitRow, owner_inbox_task_waits};
 pub(crate) use providers::task_account_blocker_on;
 pub(crate) use restart_cleanup::{
-    CUSTODY_BLOCKED_CLEANUP, RELEASED_TASK_WORKSPACE, TASK_WORKSPACE_CLEANUP_FOR_START,
-    TASK_WORKSPACE_CLEANUPS, TaskRestartCleanReleaseAuthorization,
-    task_restart_clean_release_authorization_on, task_restart_clean_release_authorization_valid_on,
+    CLEANUP_FACT_WAIT, CUSTODY_BLOCKED_CLEANUP, RELEASED_TASK_WORKSPACE,
+    TASK_WORKSPACE_CLEANUP_FOR_START, TASK_WORKSPACE_CLEANUPS,
+    TaskRestartCleanReleaseAuthorization, task_restart_clean_release_authorization_on,
+    task_restart_clean_release_authorization_valid_on,
 };
 pub use rework::TaskIntegrationRework;
 pub(super) use rework::{accepted_base_on, rework_instructions_on, task_integration_rework_on};

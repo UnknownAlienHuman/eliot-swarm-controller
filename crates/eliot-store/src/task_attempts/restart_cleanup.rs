@@ -55,6 +55,39 @@ macro_rules! cleanup_outside_root_filter {
     };
 }
 
+// A wait that asks the Owner for an action has no timer: the row below
+// is parked while its stored Owner wait names this same outcome with an
+// action to take. The deadline and dispatch queries share this test.
+macro_rules! cleanup_fact_wait {
+    () => {
+        concat!(
+            "(json_extract(t.counters,'$.waits.task-cleanup:' || c.attempt_id || '.value.reason')",
+            " IS 'task_cleanup_' || j.outcome",
+            " AND json_extract(t.counters,'$.waits.task-cleanup:' || c.attempt_id || '.value.owner_action') IS NOT NULL)"
+        )
+    };
+}
+
+pub(crate) const CLEANUP_FACT_WAIT: &str = cleanup_fact_wait!();
+
+// A current Owner gate is parked out of selection: the decision itself
+// retries the step. A stale gate stays selected and due.
+macro_rules! cleanup_gate_park {
+    () => {
+        concat!(
+            " AND NOT (",
+            "j.state IS 'planned' AND j.outcome IS 'gate'",
+            " AND json_extract(j.admissions,'$.effect') IS NOT 'remove_worktree'",
+            " AND c.updated_at<=j.updated_at",
+            " AND json_extract(j.admissions,'$.gate.view.rev') IS t.rev",
+            " AND json_extract(j.admissions,'$.gate.view.gen') IS t.gen",
+            " AND json_extract(j.admissions,'$.gate.view.policy_rev') IS COALESCE(t.policy_rev,0)",
+            " AND json_extract(j.admissions,'$.gate.view.workflow_rev') IS",
+            " (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow'))"
+        )
+    };
+}
+
 // An ordinary cleanup cannot settle this Attempt's parked Start or its
 // independently scheduled Stop. Either blocks task_cleanup_workspace_on.
 macro_rules! custody_blocked_cleanup {
@@ -106,18 +139,22 @@ macro_rules! task_workspace_cleanups {
                 ELSE j.state END AS dispatch_phase,
            CASE WHEN j.id IS NULL THEN c.updated_at
                 WHEN ", ordinary_cleanup_park!("workspace_outside_root"), " THEN j.updated_at
+                -- A still-selected gate row has a stale Gate and must be
+                -- tried now: the decision supersedes it and opens a new one
+                -- or removes the branch. A current Gate never reaches this
+                -- arm; it is parked out of selection above.
                 WHEN j.state='planned' AND (
                     j.outcome IS NULL
-                    OR (j.outcome='gate' AND (c.gen<t.gen OR
-                        json_extract(j.admissions,'$.effect')='remove_worktree'))
+                    OR j.outcome='gate'
                     OR (j.outcome='update_acceptance' AND ", released_task_workspace!(), ")
                 ) THEN j.updated_at
-                -- A parked missing-repository wait owns no timer in planned
-                -- or unknown state; an interrupted removal reconciles its
-                -- original effect on a Task event or daemon restart instead
+                -- A wait that asks the Owner for an action has no timer:
+                -- the row waits while its stored Owner wait names this
+                -- same outcome with an action to take. It wakes on a new
+                -- Task event, daemon restart or cleanup command instead
                 -- of retrying every 30 s.
                 WHEN j.state IN ('planned','unknown')
-                     AND j.outcome='repository_absent' THEN j.updated_at
+                     AND ", cleanup_fact_wait!(), " THEN j.updated_at
                 WHEN j.state='planned' AND j.outcome='agent_not_quiescent'
                      AND c.updated_at>j.updated_at THEN c.updated_at
                 ELSE j.updated_at+30000 END AS deadline
@@ -187,7 +224,7 @@ macro_rules! task_workspace_cleanups {
               AND pending.state IN ('planned','sending','unknown'))
       ))
       AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))
-", cleanup_outside_root_filter!(), " AND NOT ", custody_blocked_cleanup!())
+", cleanup_outside_root_filter!(), " AND NOT ", custody_blocked_cleanup!(), cleanup_gate_park!())
     };
 }
 
