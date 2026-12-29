@@ -941,15 +941,40 @@ impl MusePlugin {
 }
 
 /// Prove Muse actually relocated an adopted session before the Task's first
-/// business input. The userShell request is a fixed read-only path query; its
-/// durable completion must bind to this command and session exactly.
+/// business input. The userShell request runs this same Swarm executable,
+/// which prints its working directory; the vendor shell only launches the
+/// native entry point (as with the Codex Stop hook), so no shell program
+/// is supplied. The durable completion must bind to this command and
+/// session exactly.
+fn workspace_proof_command() -> Result<String> {
+    let executable = std::env::current_exe().map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Muse workspace proof could not locate its executable",
+        )
+    })?;
+    let path = executable.to_str().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            "Muse workspace proof executable path is not UTF-8",
+        )
+    })?;
+    if path.contains(['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}']) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "Muse workspace proof executable path cannot be quoted as a PowerShell literal",
+        ));
+    }
+    Ok(format!("& '{path}' plugin muse-workspace-proof"))
+}
+
 async fn verify_task_workspace_user_shell(
     client: &NativeClient,
     session_id: &str,
     workspace: &Path,
 ) -> Result<()> {
-    const COMMAND: &str = "(Get-Location).ProviderPath";
     const OUTPUT_LIMIT: usize = 4096;
+    let command = workspace_proof_command()?;
     let command_id = new_command_id();
     let acknowledgement = client
         .call(
@@ -957,7 +982,7 @@ async fn verify_task_workspace_user_shell(
             json!({
                 "commandId": command_id,
                 "sessionId": session_id,
-                "commandText": COMMAND,
+                "commandText": command,
             }),
             Instant::now() + RPC_TIMEOUT,
         )
@@ -1032,7 +1057,7 @@ async fn verify_task_workspace_user_shell(
                 if item.get("kind").and_then(Value::as_str) != Some("userShell")
                     || item.get("status").and_then(Value::as_str) != Some("completed")
                     || item.get("turnId") != Some(&Value::Null)
-                    || item.get("commandText").and_then(Value::as_str) != Some(COMMAND)
+                    || item.get("commandText").and_then(Value::as_str) != Some(command.as_str())
                     || item.get("exitCode").and_then(Value::as_i64) != Some(0)
                     || output.len() > OUTPUT_LIMIT
                     || !paths_equal(Path::new(output.trim()), workspace)
