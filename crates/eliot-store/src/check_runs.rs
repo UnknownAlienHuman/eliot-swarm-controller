@@ -1545,11 +1545,14 @@ pub(crate) fn clean_secret_scan_receipt_on(
     conn: &Connection,
     key: &SecretScanKey,
 ) -> Result<Option<String>> {
+    // Both scan admission and reviewer admission check the same frozen input.
+    // Seek by its digest, then compare the exact bytes used for that digest.
+    let command = encode_json(key)?;
     Ok(db!(conn
         .query_row(
             "SELECT id FROM check_runs WHERE check_id='secret_scan' AND subject_key=?1
            AND command=?2 AND status='passed' ORDER BY finished_at DESC,id DESC LIMIT 1",
-            params![secret_scan_subject_key(key)?, encode_json(key)?],
+            params![core::task_revision_digest(command.as_bytes()), command],
             |row| row.get(0),
         )
         .optional()))

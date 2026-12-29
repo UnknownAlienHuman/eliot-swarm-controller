@@ -319,6 +319,7 @@ pub(crate) fn apply_task_turn_outcome_tx(
     now: i64,
 ) -> Result<Change<Option<TaskProviderTransition>>> {
     let scope = &outcome.scope;
+    // MIN(seq) otherwise favors walking all turn.started events in seq order.
     let route: Option<(String, bool, bool, i64, Option<i64>, bool)> = tx.query_row(
         "SELECT a.route_binding_json,
            t.status='running' AND a.role='executor' AND t.rev=?6 AND t.gen=i.gen
@@ -330,7 +331,8 @@ pub(crate) fn apply_task_turn_outcome_tx(
                OR (a.role='reviewer' AND t.status='review')
                OR (a.role='analyst' AND t.status='held' AND t.held_reason='analysis')),
            i.created_at,
-           (SELECT MIN(e.seq) FROM events e WHERE e.task_id=i.task_id AND e.task_gen=i.gen
+           (SELECT MIN(e.seq) FROM events e INDEXED BY events_task_runtime_native
+            WHERE e.task_id=i.task_id AND e.task_gen=i.gen
             AND e.attempt_id=i.attempt_id AND e.runtime_id=i.op_id AND e.source='runtime'
             AND e.kind='turn.started' AND e.current=1 AND e.native_id IS NOT NULL
             AND json_extract(e.data,'$.turn_id')=?5),

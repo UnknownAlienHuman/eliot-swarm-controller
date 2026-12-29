@@ -2292,6 +2292,10 @@ impl Store {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS artifacts_removed ON artifacts(seq,id)
                 WHERE cleanup_state='removed' AND json_extract(body,'$.kind')<>'native_session';
+             CREATE INDEX IF NOT EXISTS artifacts_git_wait
+                 ON artifacts(json_extract(body,'$.op_id'),seq)
+                 WHERE agent IS NULL AND json_valid(body) AND json_type(body,'$.wait')='object'
+                   AND cleanup_state<>'removed';
              CREATE TEMP TABLE cleanup_refs(plan TEXT, artifact TEXT);
              CREATE INDEX temp.cleanup_refs_plan ON cleanup_refs(plan);
              CREATE INDEX temp.cleanup_refs_artifact ON cleanup_refs(artifact);

@@ -1206,10 +1206,12 @@ fn observed_report_terminal_on(
     // A report request advances custody to another turn; its omission can
     // stop the Attempt. Let routing settle this failure first, under its
     // original turn binding, even when the terminal beats the SEND receipt.
+    // Drive the event lookup from this Attempt's observations, not every
+    // turn.completed in the journal.
     Ok(db!(conn
         .query_row(
             "SELECT o.source_seq,o.runtime_id FROM task_counter_observations o
-         JOIN events e ON e.seq=o.source_seq
+         CROSS JOIN events e ON e.seq=o.source_seq
          JOIN task_attempt_custody c ON c.attempt_id=o.attempt_id
          WHERE o.attempt_id=?1 AND o.native_turn_id=?3
            AND (o.runtime_id=?2 OR (?5 AND c.native_ref IS NOT NULL AND c.native_scope IS NOT NULL))
@@ -1552,6 +1554,8 @@ pub(super) fn review_failures_on(
     subject: &core::api::TaskVerdictSubject,
 ) -> Result<Vec<ReviewFailure>> {
     let (task, rev, generation) = subject.coordinates();
+    // The assignment is admitted under its Start ID. Probe those receipts
+    // instead of scanning all admissions once per settled Stop.
     let mut statement = db!(conn.prepare_cached(
         "SELECT a.route_binding_json,i.reason,i.scope_json,
            (SELECT s.state FROM task_counter_observations o
@@ -1566,10 +1570,11 @@ pub(super) fn review_failures_on(
          FROM task_attempts a
          JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
          JOIN task_runtime_intents i USING(task_id,gen,attempt_id)
-         JOIN task_admissions r ON r.task_id=a.task_id
+         JOIN task_runtime_intents start USING(task_id,gen,attempt_id)
+         JOIN task_admissions r ON r.id=start.op_id AND r.task_id=a.task_id
            AND r.principal='attempt:' || a.attempt_id || ':' || i.rev
          WHERE a.task_id=?1 AND a.authorized_rev=?2 AND i.rev=?2 AND a.gen=?3
-           AND i.kind='stop' AND i.state='confirmed_absent'
+           AND start.kind='start' AND i.kind='stop' AND i.state='confirmed_absent'
            AND a.role='reviewer' AND a.status='stopped' AND r.digest=?4 AND r.method=?7
            AND c.stop_proof_json IS NOT NULL
            AND a.attempt_id NOT IN (
