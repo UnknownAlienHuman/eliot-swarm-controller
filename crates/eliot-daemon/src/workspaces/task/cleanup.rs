@@ -163,10 +163,14 @@ impl WorkspaceManager {
         preparation.phase = WorkspacePhase::Removing;
         let mut git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
         let deadline = Instant::now() + GIT_TIME;
-        // The recorded repository is provably absent. The Task worktree
-        // itself must be provably absent too: observe it the same way the
-        // missing-path preflight does, so a surviving, denied, unreadable
-        // or unmounted worktree keeps the retry below instead of closing.
+        // The recorded repository is provably absent. When the Task
+        // worktree itself is provably absent too, nothing is left to clean.
+        // A surviving worktree records one visible wait without a timer and
+        // is rechecked on a Task event (including Owner actions on the Task)
+        // or a daemon restart; a bare project move emits no Task event and
+        // does not re-wake the step. Only a denied, unreadable or otherwise
+        // unproven worktree keeps the retry below. The step and the worktree
+        // stay untouched either way.
         let refs = match git.refs(deadline).await {
             Err(error)
                 if error.code == ErrorCode::PlatformIo
@@ -176,18 +180,29 @@ impl WorkspaceManager {
                     ) =>
             {
                 let worktree = Path::new(&git.preparation.worktree_path);
-                let Ok(Some(parent)) = observe_worktree_absence(worktree) else {
-                    return Err(error);
-                };
-                if confirm_worktree_absence(worktree, &parent).is_err() {
-                    return Err(error);
+                match observe_worktree_absence(worktree) {
+                    Ok(Some(parent)) => {
+                        if confirm_worktree_absence(worktree, &parent).is_err() {
+                            return Err(error);
+                        }
+                        let closed = self.inner.store.park_missing_task_repository(step).await?;
+                        if !closed.value {
+                            return Err(error);
+                        }
+                        events.extend(closed.events);
+                        return Ok(None);
+                    }
+                    Ok(None) => {
+                        events.extend(
+                            self.inner
+                                .store
+                                .defer_task_cleanup(&step.id, "repository_absent")
+                                .await?,
+                        );
+                        return Ok(None);
+                    }
+                    Err(_) => return Err(error),
                 }
-                let closed = self.inner.store.park_missing_task_repository(step).await?;
-                if !closed.value {
-                    return Err(error);
-                }
-                events.extend(closed.events);
-                return Ok(None);
             }
             result => result?,
         };

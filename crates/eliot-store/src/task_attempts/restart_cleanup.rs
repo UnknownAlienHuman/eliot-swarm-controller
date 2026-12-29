@@ -112,6 +112,12 @@ macro_rules! task_workspace_cleanups {
                         json_extract(j.admissions,'$.effect')='remove_worktree'))
                     OR (j.outcome='update_acceptance' AND ", released_task_workspace!(), ")
                 ) THEN j.updated_at
+                -- A parked missing-repository wait owns no timer in planned
+                -- or unknown state; an interrupted removal reconciles its
+                -- original effect on a Task event or daemon restart instead
+                -- of retrying every 30 s.
+                WHEN j.state IN ('planned','unknown')
+                     AND j.outcome='repository_absent' THEN j.updated_at
                 WHEN j.state='planned' AND j.outcome='agent_not_quiescent'
                      AND c.updated_at>j.updated_at THEN c.updated_at
                 ELSE j.updated_at+30000 END AS deadline

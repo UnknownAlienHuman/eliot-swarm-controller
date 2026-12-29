@@ -1075,6 +1075,10 @@ fn record_cleanup_wait_tx(
             "Swarm will recheck the archived Workspace.",
             "Preserve or remove uncommitted files before cleanup can proceed.",
         )),
+        "repository_absent" => Some((
+            "Swarm will recheck the original repository on a new Task event or daemon restart.",
+            "Restore the original checkout and its Git common directory before retrying cleanup.",
+        )),
         _ => None,
     };
     let wait = decision.map(|(next_step, action)| OwnerWait {
