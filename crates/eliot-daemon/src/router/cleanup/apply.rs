@@ -146,8 +146,9 @@ impl Router {
     }
 
     async fn reconcile_one_git_resource(&self, row: eliot_store::GitResource) -> Result<()> {
-        // A finished Task's retained ref never needs its own Git process.
-        // One origin read answers every retained ref of its project.
+        // Only a row without delete authority needs no Git process here: one
+        // origin read answers every such parked ref of its project. A Ready
+        // row always takes the ordinary delete path below, even when retained.
         if let Some(sweep) = self
             .inner
             .store
@@ -257,9 +258,9 @@ impl Router {
         Ok(())
     }
 
-    /// Close finished Tasks' retained refs from one origin read. A ref the
+    /// Close refs without delete authority from one origin read. A ref the
     /// origin no longer advertises closes locally; a present or unreadable
-    /// origin keeps the record retained. Nothing is deleted on the origin.
+    /// origin keeps the record parked. Nothing is deleted on the origin.
     async fn sweep_finished_task_project(
         &self,
         sweep: &eliot_store::OriginSweepInput,
@@ -292,14 +293,14 @@ impl Router {
                 None,
             );
         }
-        let mut parked = false;
+        let mut left = Vec::new();
         for row in &sweep.rows {
             let outcome = match &heads {
                 Some(present) if !present.contains(&row.reference) => {
                     eliot_store::GitRemovalOutcome::Removed
                 }
                 _ => {
-                    parked = true;
+                    left.push(row.id.clone());
                     continue;
                 }
             };
@@ -307,10 +308,10 @@ impl Router {
                 self.publish_locked(&[event]);
             }
         }
-        if parked {
+        if !left.is_empty() {
             self.inner
                 .store
-                .park_origin_sweep_project(&sweep.project)
+                .park_origin_sweep_project(&sweep.project, &left)
                 .await?;
         }
         Ok(())
@@ -451,6 +452,21 @@ impl Router {
             } else {
                 git.qualify_hardened(eliot_store::IntegrationPhase::BranchPlanned, policy.clone())
                     .await?;
+            }
+            if row.kind == "remote_branch" && row.task.is_some() {
+                let hold = shutdown.clone();
+                crate::workspace_git::branch_retirement::ensure_task_tip_held(
+                    row,
+                    hold,
+                    || async {
+                        self.inner
+                            .store
+                            .record_task_tip_archive(row)
+                            .await
+                            .map(|_| ())
+                    },
+                )
+                .await?;
             }
             authorize().await?;
             sending = true;

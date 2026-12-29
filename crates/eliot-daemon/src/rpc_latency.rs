@@ -1213,7 +1213,7 @@ mod writer {
             plan_task_cleanup(candidate: &CommandScope; update_accepted: bool, cleanup_root: &str) -> Option<String>;
             park_task_cleanup_outside_root(id: &str, scope: &CommandScope, root: &str, path: &str;) -> Change<bool>;
             park_missing_task_repository(observed: &eliot_store::TaskCleanupStep;) -> Change<bool>;
-            park_origin_sweep_project(project: &str;) -> ();
+            park_origin_sweep_project(project: &str, ids: &[String];) -> ();
             plan_task_cleanup_wip(id: &str, wip: TaskWip) -> ();
             project_broadcast(principal: &str, request: &ProjectBroadcastRequest, owner_process: Option<&OwnerProcess>, admission_mode: Result<()>;) -> Change<ProjectBroadcastResponse>;
             prune_owner_inbox_snoozes(rows: &[OwnerInboxItemRef];) -> ();
@@ -1235,6 +1235,7 @@ mod writer {
             record_publication_failure(id: &str, reason: Option<&str>, error: &Error;) -> Vec<Event>;
             record_retired_native_store(artifact: ArtifactView, expected: &Agent) -> ();
             record_retirement_refs(workspace: &WorkspacePreparation, op: &str, refs: Vec<(String, String)>) -> ();
+            record_task_tip_archive(row: &GitResource;) -> ();
             record_startup_native_session(command_id: &str, artifact: ArtifactView) -> ();
             record_task_detector_after_exit(scope: &CommandScope, original: &CommandScope, exited: &ProcessIdentity, steer: &TaskDetectorSteer, turn_id: &str;) -> Vec<Event>;
             record_task_done_observation(submission: &TaskDoneSubmission, observation: TaskDoneObservation;) -> Vec<Event>;

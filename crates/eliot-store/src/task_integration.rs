@@ -1418,14 +1418,16 @@ fn publication_removal_on(conn: &Connection, row: &GitResource) -> Result<Public
         .transpose()
         .map_err(|_| stale("Invalid PR number"))?;
     let raw=db!(conn.query_row(
-        "SELECT CASE WHEN p.task_id=t.id THEN json_extract(p.input,'$.author')
-                   ELSE json_extract(p.input,'$.train.members[#-1].candidate.author') END AS owner,
+        "SELECT COALESCE(CASE WHEN p.task_id=t.id THEN json_extract(p.input,'$.author')
+                   ELSE json_extract(p.input,'$.train.members[#-1].candidate.author') END,
+                   json_extract(p.input,'$.scope')) AS owner,
                 p.transport,t.project_id
          FROM artifacts a JOIN integration_steps p ON p.id=json_extract(a.body,'$.op_id')
          JOIN tasks t ON t.id=json_extract(a.body,'$.task')
          JOIN task_attempts x ON x.task_id=t.id AND x.gen=a.generation AND x.role='executor'
-           AND x.attempt_id=CASE WHEN p.task_id=t.id THEN json_extract(p.input,'$.author.attempt_id')
-                    ELSE json_extract(p.input,'$.train.members[#-1].candidate.author.attempt_id') END
+           AND x.attempt_id=COALESCE(CASE WHEN p.task_id=t.id THEN json_extract(p.input,'$.author.attempt_id')
+                    ELSE json_extract(p.input,'$.train.members[#-1].candidate.author.attempt_id') END,
+                    json_extract(p.input,'$.scope.attempt_id'))
          JOIN task_attempt_custody c ON c.task_id=x.task_id AND c.gen=x.gen AND c.attempt_id=x.attempt_id
          JOIN workspaces w ON w.id=c.workspace_id AND w.agent IS NULL AND w.repo_common_dir=p.common_dir
          WHERE a.id=?1 AND p.id=?2 AND t.id=?3 AND p.new_oid=?4 AND p.observed_oid=p.new_oid
@@ -1433,7 +1435,7 @@ fn publication_removal_on(conn: &Connection, row: &GitResource) -> Result<Public
            AND (x.status<>'lost' OR x.native_work='confirmed_absent')
            AND NOT EXISTS (SELECT 1 FROM task_runtime_intents i WHERE i.task_id=x.task_id
                 AND i.gen=x.gen AND i.attempt_id=x.attempt_id AND i.state IN ('planned','sending','unknown'))
-           AND p.state='done' AND p.outcome='published' AND p.sender_armed=0 AND p.sender_process IS NULL
+           AND p.state='done' AND p.outcome IN ('published','checkpoint_published') AND p.sender_armed=0 AND p.sender_process IS NULL
            AND (a.generation<t.gen OR t.status IN ('done','cancelled'))
            AND (?7 OR (w.phase='removed' AND EXISTS (
              SELECT 1 FROM integration_steps l WHERE l.task_id=t.id AND l.kind='cleanup'
@@ -1444,7 +1446,11 @@ fn publication_removal_on(conn: &Connection, row: &GitResource) -> Result<Public
              OR (p.kind='pr' AND json_extract(p.admissions,'$.pr_receipt.number')=?6
                  AND 'refs/heads/'||json_extract(p.admissions,'$.pr_receipt.head_ref')=?5
                  AND json_extract(p.admissions,'$.pr_receipt.head_oid')=?4
-                 AND json_extract(p.admissions,'$.pr_receipt.repository_id')=json_extract(a.body,'$.repository_id')))",
+                 AND json_extract(p.admissions,'$.pr_receipt.repository_id')=json_extract(a.body,'$.repository_id'))
+             OR (?6 IS NULL AND p.kind='checkpoint_branch'
+                 AND json_extract(p.input,'$.workspace.head_ref')=?5
+                 AND json_extract(p.admissions,'$.phase') IN ('released','published_retained')
+                 AND json_extract(p.admissions,'$.observed_tip')=p.new_oid))",
         params![row.id,row.op_id,task,row.oid,row.reference,pr,workflow.gate.cleanup=="auto"],
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional())
         .ok_or_else(||stale("Publication custody or cleanup approval is missing"))?;
@@ -2232,7 +2238,7 @@ fn checkpoint_tip_saved_tx(
     let phase = TaskCheckpointPhase::Release {
         observed_tip: step.tip.clone(),
     };
-    Ok(db!(tx.execute(
+    let changed = db!(tx.execute(
         "UPDATE integration_steps SET state='planned',admissions=?2,observed_oid=?3,outcome=?5,
              sender_boot=NULL,sender_process=NULL,sender_armed=0,sender_started=0,updated_at=?4
          WHERE id=?1 AND kind='checkpoint_branch' AND state IN ('planned','sending','unknown')",
@@ -2243,7 +2249,41 @@ fn checkpoint_tip_saved_tx(
             now,
             already_present.then_some("checkpoint_already_present")
         ],
-    )) == 1)
+    )) == 1;
+    // Only a proven push grants the right to delete: a ref that already
+    // matched names no receipt for replacing the branch later, and a tip
+    // Swarm did not push is never recorded for removal.
+    if changed && !already_present {
+        record_checkpoint_remote_tx(tx, step)?;
+    }
+    Ok(changed)
+}
+
+/// A checkpoint tip Swarm pushed lives on the origin under the Attempt
+/// branch. Retain it as a `remote_branch` row so the ordinary Git resource
+/// cleanup deletes it after the Task ends with no open executor Attempt.
+/// Just before the origin delete the remover checks the exact tip against
+/// main and the archive and archives it first when nothing holds it; the
+/// Task cleanup archives only the last Workspace tip. A foreign tip stays.
+/// A match with an existing ref makes no record, and that branch is not
+/// removed.
+fn record_checkpoint_remote_tx(tx: &Transaction<'_>, step: &TaskCheckpointStep) -> Result<()> {
+    let scope = &step.input.scope;
+    let id = format!("git:remote_branch:{}", scope.op_id);
+    let body = serde_json::json!({
+        "kind": "remote_branch",
+        "state": "live",
+        "op_id": scope.op_id,
+        "task": scope.task,
+        "gen": scope.r#gen,
+        "reference": step.input.workspace.head_ref,
+        "repository_id": null,
+        "repo": step.transport.canonical_checkout,
+        "common": step.transport.common_dir,
+        "oid": step.tip,
+        "pr": null,
+    });
+    crate::cleanup::record_git_tx(tx, &id, &id, body)
 }
 
 enum CheckpointEffect {

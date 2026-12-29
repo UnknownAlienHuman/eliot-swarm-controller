@@ -3,7 +3,50 @@ use eliot_core::ErrorCode;
 
 const BASE: i64 = 238;
 // Append one SQL batch per version, starting at BASE + 1. Never edit a shipped step.
-const UPGRADES: &[&str] = &[];
+const UPGRADES: &[&str] = &[
+    // 239: retain checkpoint tips Swarm pushed as remote branches so the
+    // ordinary Git resource cleanup deletes finished Task branches.
+    // Checkpoint-only, superseded-generation and cancelled branches were
+    // never recorded, while the Task cleanup removed only the local branch.
+    // One row per latest proven push of each branch, whatever the Task
+    // status is; a row becomes due only after the end with no open
+    // executor Attempt. Just before the origin delete the remover checks
+    // the exact tip against main and the archive, and archives it first
+    // when nothing holds it; the Task cleanup archives only the last
+    // Workspace tip. A transient failure keeps its bounded retry, foreign
+    // tips stay, and a record without delete authority only waits for the
+    // origin read. A match with an
+    // existing ref makes no record, and that branch is not removed.
+    "INSERT INTO artifacts(id, generation, path, body, seq)
+     SELECT 'git:remote_branch:' || s.id,
+            json_extract(s.input,'$.scope.gen'),
+            'git:remote_branch:' || s.id,
+            json_object('kind','remote_branch','state','live','op_id',s.id,
+              'task',json_extract(s.input,'$.scope.task'),
+              'gen',json_extract(s.input,'$.scope.gen'),
+              'reference',json_extract(s.input,'$.workspace.head_ref'),
+              'repository_id',NULL,
+              'repo',json_extract(s.transport,'$.canonical_checkout'),
+              'common',json_extract(s.transport,'$.common_dir'),
+              'oid',s.new_oid,'pr',NULL),
+            (SELECT COALESCE(MAX(seq),0) FROM artifacts) + ROW_NUMBER() OVER (ORDER BY s.updated_at, s.id)
+     FROM integration_steps s
+     WHERE s.kind='checkpoint_branch' AND s.state='done' AND s.outcome='checkpoint_published'
+       AND s.new_oid=s.observed_oid
+       AND json_extract(s.admissions,'$.phase') IN ('released','published_retained')
+       AND json_extract(s.admissions,'$.observed_tip')=s.new_oid
+       AND NOT EXISTS (SELECT 1 FROM integration_steps newer
+             WHERE newer.kind='checkpoint_branch' AND newer.state='done'
+               AND newer.outcome='checkpoint_published'
+               AND json_extract(newer.input,'$.scope.task')=json_extract(s.input,'$.scope.task')
+               AND json_extract(newer.input,'$.scope.gen')=json_extract(s.input,'$.scope.gen')
+               AND json_extract(newer.input,'$.workspace.head_ref')=json_extract(s.input,'$.workspace.head_ref')
+               AND (newer.updated_at > s.updated_at OR (newer.updated_at=s.updated_at AND newer.id > s.id)))
+       AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.agent IS NULL AND json_valid(a.body)
+             AND json_extract(a.body,'$.kind')='remote_branch'
+             AND json_extract(a.body,'$.op_id')=s.id)
+     ON CONFLICT(id) DO NOTHING;",
+];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
     checked_schema_version(connection)

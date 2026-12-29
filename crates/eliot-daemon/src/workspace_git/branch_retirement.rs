@@ -241,6 +241,100 @@ pub(crate) async fn retire_pin(
     Ok(())
 }
 
+/// A Task branch tip on the origin is deleted only while a local ref holds
+/// it: main or an archive. Only those two count; a local Task branch, WIP,
+/// checkpoint or cloud ref does not. When nothing holds the tip, archive
+/// it through the ledger first so an unmerged commit is never lost with
+/// the branch.
+pub(crate) async fn ensure_task_tip_held(
+    row: &eliot_store::GitResource,
+    cancellation: watch::Receiver<bool>,
+    reserve_archive: impl AsyncFnOnce() -> Result<()>,
+) -> std::result::Result<(), GitRemovalFailure> {
+    let failed = GitRemovalFailure::Failed;
+    let leaf = row
+        .reference
+        .strip_prefix("refs/heads/swarm/")
+        .ok_or_else(|| {
+            failed(Error::new(
+                ErrorCode::InvalidBranch,
+                "Not a Task branch ref",
+            ))
+        })?;
+    if !eliot_core::api::is_git_oid(&row.oid) {
+        return Err(failed(Error::new(
+            ErrorCode::InvalidBranch,
+            "Invalid retained object id",
+        )));
+    }
+    let probe = crate::git_monitor::GitProbe::new()?;
+    let common = Path::new(&row.common);
+    let holders = probe
+        .workspace_command_bound(
+            Path::new(&row.repo),
+            &[
+                "--no-replace-objects",
+                "for-each-ref",
+                "--count=1",
+                "--contains",
+                row.oid.as_str(),
+                "--format=%(refname)",
+                "refs/heads/main",
+                "refs/swarm/archive",
+            ],
+            GitBinding {
+                git_dir: common,
+                common_dir: common,
+            },
+            None,
+        )
+        .await
+        .map_err(|_| {
+            failed(Error::new(
+                ErrorCode::BranchReadFailed,
+                "Holder refs are unreadable",
+            ))
+        })?;
+    if holders.code != 0 {
+        // The object itself is absent locally: nothing proves what it was.
+        // Park and keep the origin branch.
+        return Err(failed(Error::new(
+            ErrorCode::MergeProofUnavailable,
+            "Retained commit is absent locally",
+        )));
+    }
+    if holders
+        .stdout
+        .iter()
+        .any(|byte| !byte.is_ascii_whitespace())
+    {
+        return Ok(());
+    }
+    reserve_archive().await?;
+    let archive = format!("refs/swarm/archive/{leaf}-{}", row.op_id);
+    let transaction = format!(
+        "start\noption no-deref\ncreate {archive} {oid}\nprepare\ncommit\n",
+        oid = row.oid
+    );
+    let unreadable = || {
+        failed(Error::new(
+            ErrorCode::Unknown,
+            "Task tip archive could not be confirmed",
+        ))
+    };
+    let _refusal =
+        run_branch_ref_transaction(&probe, &row.repo, common, &transaction, cancellation)
+            .await
+            .map_err(|_| unreadable())?;
+    let archived = cleanup_ref_oid(&probe, &row.repo, common, &archive, None)
+        .await
+        .map_err(|_| unreadable())?;
+    if archived.as_deref() != Some(row.oid.as_str()) {
+        return Err(unreadable());
+    }
+    Ok(())
+}
+
 async fn ensure_branch_detached(
     probe: &crate::git_monitor::GitProbe,
     repo: &str,

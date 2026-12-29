@@ -950,6 +950,42 @@ impl Store {
         })
     }
 
+    /// Reserve the archive ref for a Task branch tip the remover is about
+    /// to delete. Same body shape as a Task cleanup archive; the row only
+    /// becomes due after the tip's remote row leaves the released set.
+    pub fn record_task_tip_archive(&mut self, row: &GitResource, _now: i64) -> Result<()> {
+        let task = row.task.as_deref().ok_or_else(|| {
+            Error::new(ErrorCode::SourceIntegrity, "Task branch row names no Task")
+        })?;
+        let leaf = row
+            .reference
+            .strip_prefix("refs/heads/swarm/")
+            .ok_or_else(|| Error::new(ErrorCode::InvalidBranch, "Not a Task branch ref"))?;
+        let reference = format!("refs/swarm/archive/{leaf}-{}", row.op_id);
+        let id = ref_id(&row.op_id, &reference);
+        self.task_write(|tx| {
+            let step: Option<(Option<String>, Option<i64>)> = db!(tx
+                .query_row(
+                    "SELECT COALESCE(json_extract(input,'$.author.attempt_id'),json_extract(input,'$.scope.attempt_id')),gen
+                     FROM integration_steps WHERE id=?1",
+                    [&row.op_id],
+                    |r| Ok((r.get(0)?, r.get(1)?))
+                )
+                .optional());
+            let (attempt, generation) = step
+                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task receipt step is gone"))?;
+            record_git_tx(
+                tx,
+                &id,
+                &id,
+                json!({"kind":"archive_ref","state":"planned","op_id":row.op_id,
+                "task":task,"gen":generation,"attempt":attempt,
+                "repo":row.repo,"common":row.common,"reference":reference,"oid":row.oid}),
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn record_retirement_refs(
         &mut self,
         workspace: &core::WorkspacePreparation,
@@ -985,6 +1021,13 @@ const RELEASED_GIT: &str = "FROM artifacts a WHERE a.agent IS NULL AND json_vali
           SELECT 1 FROM tasks t WHERE t.id=json_extract(a.body,'$.task')
             AND (a.generation<t.gen OR t.status IN ('done','cancelled'))
             AND (a.cleanup_state='removing' OR t.held_reason IS NOT 'blocked:owner_stop'))
+        AND NOT EXISTS (
+          SELECT 1 FROM task_attempts x WHERE x.task_id=json_extract(a.body,'$.task')
+            AND x.gen=a.generation AND x.role='executor'
+            AND NOT (x.status IN ('stopped','parked','lost')
+              AND (x.status<>'lost' OR x.native_work='confirmed_absent')
+              AND NOT EXISTS (SELECT 1 FROM task_runtime_intents i WHERE i.task_id=x.task_id
+                AND i.gen=x.gen AND i.attempt_id=x.attempt_id AND i.state IN ('planned','sending','unknown'))))
         AND (json_extract(a.body,'$.kind')='pull_request' OR NOT EXISTS (
           SELECT 1 FROM artifacts p WHERE p.agent IS NULL AND json_valid(p.body) AND p.generation=a.generation
             AND p.cleanup_state IN ('planned','live','removing','retained')
@@ -993,9 +1036,12 @@ const RELEASED_GIT: &str = "FROM artifacts a WHERE a.agent IS NULL AND json_vali
             AND json_extract(p.body,'$.kind')='pull_request'))
       WHEN json_extract(a.body,'$.workspace') IS NOT NULL THEN NOT EXISTS (
         SELECT 1 FROM workspaces w WHERE w.worktree_path=json_extract(a.body,'$.workspace') AND w.phase<>'removed')
-      WHEN json_extract(a.body,'$.kind')='archive_ref' THEN EXISTS (
+      WHEN json_extract(a.body,'$.kind')='archive_ref' THEN (EXISTS (
         SELECT 1 FROM integration_steps s WHERE s.id=json_extract(a.body,'$.op_id') AND s.kind='cleanup'
           AND s.state='done' AND s.outcome='ok')
+        OR EXISTS (
+          SELECT 1 FROM artifacts r WHERE r.id='git:remote_branch:'||json_extract(a.body,'$.op_id')
+            AND r.cleanup_state IN ('removed','foreign')))
       WHEN json_extract(a.body,'$.kind')='cloud_ref' THEN EXISTS (
         SELECT 1 FROM tasks t WHERE t.id=json_extract(a.body,'$.task') AND t.status IN ('done','cancelled')
           AND NOT EXISTS (SELECT 1 FROM integration_steps s WHERE s.task_id=t.id AND s.state IN ('planned','sending','unknown')))
@@ -1411,7 +1457,8 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
     assert_eq!(input.project, "missing");
     assert_eq!(input.endpoint, transport.endpoint);
     assert_eq!(input.rows.len(), 2);
-    // A retained ref that keeps failing settles without a timer.
+    // A transient failure on a finished Task's still-present ref keeps its
+    // bounded retry so the delete runs again through the ordinary due path.
     let stale = GitRemovalOutcome::Retained {
         wait: OwnerWait {
             reason: "stale".into(),
@@ -1422,7 +1469,7 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
         parked: None,
     };
     store.settle_git_removal(&rows[1], &stale, 10).unwrap();
-    assert_eq!(due(&store, "commit-first"), None);
+    assert_eq!(due(&store, "commit-first"), Some(60_000));
     let parked: Option<String> = store
         .connection
         .query_row(
@@ -1431,7 +1478,7 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(parked.as_deref(), Some("origin_sweep"));
+    assert_eq!(parked, None);
     // An absent origin ref closes the local record.
     store
         .settle_git_removal(&rows[1], &GitRemovalOutcome::Removed, 11)
@@ -1445,9 +1492,11 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
         )
         .unwrap();
     assert_eq!(state, "removed");
-    // A present or unreachable ref parks without a timer; the armed sender
-    // row is untouched.
-    store.park_origin_sweep_project("missing", 11).unwrap();
+    // A present or unreachable examined ref parks without a timer; rows the
+    // sweep did not examine and the armed sender row are untouched.
+    store
+        .park_origin_sweep_project("missing", &["park-first".to_owned()], 11)
+        .unwrap();
     let (due_at, parked): (Option<i64>, Option<String>) = store
         .connection
         .query_row(
@@ -1653,28 +1702,21 @@ pub struct OriginSweepInput {
     pub rows: Vec<GitResource>,
 }
 
-fn is_finished_task_git_row(tx: &Connection, row: &GitResource) -> Result<bool> {
-    if !matches!(row.kind.as_str(), "remote_branch" | "pull_request") {
-        return Ok(false);
-    }
-    let Some(task) = row.task.as_deref() else {
-        return Ok(false);
-    };
-    let current: Option<bool> = db!(tx
-        .query_row(
-            "SELECT status IN ('done','cancelled') FROM tasks WHERE id=?1",
-            [task],
-            |row| row.get::<_, bool>(0)
-        )
-        .optional());
-    Ok(current.unwrap_or(false))
+/// A row the remover can delete right now never belongs to the read-only
+/// sweep, even when retained. The sweep owns only rows without delete
+/// authority (moved checkout, changed registration).
+fn sweep_owns_git_row(store: &Store, row: &GitResource) -> bool {
+    !matches!(
+        store.publication_removal_read(row),
+        Ok(crate::PublicationRemovalRead::Ready(..))
+    )
 }
 
 impl Store {
-    /// Every retained branch or PR ref of finished Tasks in the row's
+    /// Every retained branch or PR ref without delete authority in the row's
     /// project, with the project's currently registered origin. None when
-    /// this row is not a finished Task's retained ref or the project has
-    /// no registered origin to read.
+    /// this row is Ready, is not a finished Task's retained ref, or the
+    /// project has no registered origin to read.
     pub fn origin_sweep_input_for_row(
         &self,
         row: &GitResource,
@@ -1687,6 +1729,9 @@ impl Store {
             return Ok(None);
         };
         self.ensure_committed_reads()?;
+        if !sweep_owns_git_row(self, row) {
+            return Ok(None);
+        }
         let project: Option<String> = db!(self
             .connection
             .query_row(
@@ -1727,9 +1772,12 @@ impl Store {
         let mut refs = Vec::new();
         while let Some(row) = db!(rows.next()) {
             let raw: String = db!(row.get(1));
-            refs.push(serde_json::from_str::<GitResource>(&raw).map_err(|_| {
+            let decoded: GitResource = serde_json::from_str(&raw).map_err(|_| {
                 Error::new(ErrorCode::SourceIntegrity, "Git resource row cannot decode")
-            })?);
+            })?;
+            if sweep_owns_git_row(self, &decoded) {
+                refs.push(decoded);
+            }
         }
         if refs.is_empty() {
             return Ok(None);
@@ -1742,10 +1790,15 @@ impl Store {
         }))
     }
 
-    /// Park every retained finished ref of a project after an origin read
-    /// that answered nothing new. No due instant: the next boot or
-    /// registration change re-arms the sweep.
-    pub fn park_origin_sweep_project(&mut self, project: &str, _now: i64) -> Result<()> {
+    /// Park the examined refs an origin read left retained. No due instant:
+    /// the next boot or registration change re-arms the sweep. Rows the
+    /// sweep did not examine keep their own due instant and park marker.
+    pub fn park_origin_sweep_project(
+        &mut self,
+        project: &str,
+        ids: &[String],
+        _now: i64,
+    ) -> Result<()> {
         self.task_write(|tx| {
             db!(tx.execute(
                 "UPDATE artifacts
@@ -1753,9 +1806,14 @@ impl Store {
                  WHERE agent IS NULL AND json_valid(body)
                    AND json_extract(body,'$.kind') IN ('remote_branch','pull_request')
                    AND json_extract(body,'$.state')='retained'
+                   AND id IN (SELECT value FROM json_each(?3))
                    AND json_extract(body,'$.task') IN
                        (SELECT id FROM tasks WHERE project_id=?1 AND status IN ('done','cancelled'))",
-                params![project, GitParkReason::OriginSweep.as_str()]
+                params![
+                    project,
+                    GitParkReason::OriginSweep.as_str(),
+                    encode_json(&ids.to_vec())?
+                ]
             ));
             Ok(())
         })
@@ -1860,21 +1918,12 @@ impl Store {
                     params![row.id, state, row.oid, row.state]
                 ))
             } else {
-                // A finished Task's retained ref never retries on a clock.
-                // One origin sweep at boot or after a registration change
-                // answers every retained ref of its project at once.
-                let finished = is_finished_task_git_row(tx, row)?;
-                let coerced;
+                // A transient failure keeps its bounded retry so the delete
+                // runs again through the ordinary due path. A conditional
+                // park keeps its own mark, which boot, settings save and
+                // mode restore already re-arm; records without delete
+                // authority wait for the origin read instead of looping.
                 let (wait, parked, project) = match outcome {
-                    GitRemovalOutcome::Retained { wait, .. } if finished => {
-                        coerced = OwnerWait {
-                            reason: wait.reason.clone(),
-                            next_step: wait.next_step.clone(),
-                            next_at_ms: None,
-                            owner_action: wait.owner_action.clone(),
-                        };
-                        (&coerced, Some(GitParkReason::OriginSweep.as_str()), None)
-                    }
                     GitRemovalOutcome::Retained { wait, parked } => {
                         (wait, parked.map(GitParkReason::as_str), None)
                     }
