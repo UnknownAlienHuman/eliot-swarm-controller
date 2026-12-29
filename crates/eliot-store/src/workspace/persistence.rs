@@ -243,9 +243,14 @@ pub(super) fn apply_removed_workspace(
             "workspace removal has no definite readback",
         ));
     };
+    // An unretained branch with a proven-absent checkout and no Git write
+    // also settles when the branch itself was never verified: the frozen
+    // repository that owned its refs is proven absent, so there is nothing
+    // to retain and nothing left to check. No live-repository readback
+    // produces this shape, so it stays distinguishable from a branch
+    // absence verified in a live repository.
     let absent_before_remove = !branch_retained
         && *directory_absent_before_remove
-        && *branch_absent_before_remove
         && workspace.marker().native_git_write_dispatched == Some(false);
     if repo_common_dir != &workspace.repo_common_dir
         || worktree_path != &workspace.worktree_path
@@ -254,7 +259,7 @@ pub(super) fn apply_removed_workspace(
     {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
-            "removal readback must prove exact absence and either retain the branch or prove its prior absence without a Git write",
+            "removal readback must prove exact absence and either retain the branch or close it unretained with a proven-absent checkout and no Git write",
         ));
     }
     workspace.phase = WorkspacePhase::Removed;

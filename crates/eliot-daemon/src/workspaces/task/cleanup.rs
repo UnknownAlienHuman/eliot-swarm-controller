@@ -109,6 +109,43 @@ impl WorkspaceManager {
         Ok(true)
     }
 
+    /// Reclaim a remaining empty directory through the managed path. Swarm
+    /// made it and there is nothing to verify or retain; remove_dir only
+    /// succeeds for an empty directory, so a file appearing concurrently, a
+    /// mount point or any other content errors visibly instead of deleting
+    /// anything. Anything but an empty directory is left untouched.
+    fn remove_empty_task_worktree_dir(data_root: &Path, worktree_path: &str) -> Result<()> {
+        let path = Path::new(worktree_path);
+        require_managed_cleanup_path(data_root, path)?;
+        let usable = std::fs::symlink_metadata(path)
+            .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+            .unwrap_or(false);
+        if !usable {
+            return Ok(());
+        }
+        match std::fs::remove_dir(path) {
+            Ok(()) => Ok(()),
+            // Vanished concurrently, or a file appeared concurrently: the
+            // ordinary flow below observes the path as it is now.
+            Err(_) if Self::gone_or_filled(path) => Ok(()),
+            Err(error) => Err(problem(
+                ErrorCode::PlatformIo,
+                &format!("Task worktree directory cannot be reclaimed: {worktree_path} ({error})"),
+            )),
+        }
+    }
+
+    fn gone_or_filled(path: &Path) -> bool {
+        match std::fs::symlink_metadata(path) {
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            Ok(metadata) => {
+                metadata.is_dir()
+                    && !metadata.file_type().is_symlink()
+                    && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+            }
+        }
+    }
+
     async fn drive_task_cleanup(
         &self,
         step: &TaskCleanupStep,
@@ -159,25 +196,30 @@ impl WorkspaceManager {
         }
         prove_task_workspace_mutator_exit(&workspace.scope, workspace.workspace_process.as_ref())
             .await?;
+        // A remaining empty directory is not a checkout: Swarm made it and
+        // there is nothing to verify or retain. Reclaim it through the
+        // managed path so the ordinary flow below observes it as absent.
+        // Anything else is left for that flow, which names it.
+        Self::remove_empty_task_worktree_dir(&self.inner.data_root, &input.worktree_path)?;
         let mut preparation = input;
         preparation.phase = WorkspacePhase::Removing;
         let mut git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
         let deadline = Instant::now() + GIT_TIME;
-        // The recorded repository is provably absent. When the Task
-        // worktree itself is provably absent too, nothing is left to clean.
-        // A surviving worktree records one visible wait without a timer and
-        // is rechecked on a Task event (including Owner actions on the Task)
-        // or a daemon restart; a bare project move emits no Task event and
-        // does not re-wake the step. Only a denied, unreadable or otherwise
-        // unproven worktree keeps the retry below. The step and the worktree
-        // stay untouched either way.
+        // The backing repository is provably absent, so any ref read
+        // failure is caused by that: a surviving checkout can no longer be
+        // verified, and an absent one leaves nothing to clean. Name the
+        // missing repository with a visible wait instead of retrying the
+        // raw read error. A refused park keeps the same wait: the step and
+        // the worktree stay untouched either way. Only an unreadable
+        // worktree parent or a checkout that reappears mid-check keeps the
+        // retry below. A returned repository fails the absence proof and
+        // re-enters the ordinary flow.
         let refs = match git.refs(deadline).await {
             Err(error)
-                if error.code == ErrorCode::PlatformIo
-                    && matches!(
-                        frozen_worktree_repository_absent(&git.preparation),
-                        Ok(true)
-                    ) =>
+                if matches!(
+                    frozen_worktree_repository_absent(&git.preparation),
+                    Ok(true)
+                ) =>
             {
                 let worktree = Path::new(&git.preparation.worktree_path);
                 match observe_worktree_absence(worktree) {
@@ -187,7 +229,17 @@ impl WorkspaceManager {
                         }
                         let closed = self.inner.store.park_missing_task_repository(step).await?;
                         if !closed.value {
-                            return Err(error);
+                            // Both paths are provably absent but this step
+                            // cannot park (for example a parked Attempt keeps
+                            // its row): leave a visible wait with no timer
+                            // instead of retrying the raw read error.
+                            events.extend(
+                                self.inner
+                                    .store
+                                    .defer_task_cleanup(&step.id, "repository_absent")
+                                    .await?,
+                            );
+                            return Ok(None);
                         }
                         events.extend(closed.events);
                         return Ok(None);

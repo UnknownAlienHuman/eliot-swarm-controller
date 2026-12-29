@@ -3224,16 +3224,30 @@ impl Store {
                     && serde_json::from_str::<Value>(&outcome)
                         .ok()
                         .is_some_and(|value| {
-                            value
-                                .get("result")
+                            let result = value.get("result");
+                            result
                                 .and_then(|result| result.get("branch"))
                                 .and_then(Value::as_str)
                                 == Some(git.branch.as_str())
-                                && value
-                                    .get("result")
+                                && (result
+                                .and_then(|result| result.get("branch_retained"))
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                                // Proven absence of the checkout without a
+                                // retained branch also retires the row: the
+                                // frozen repository that owned its refs is
+                                // gone, so the unchecked branch is never
+                                // presented as merged.
+                                || (result
                                     .and_then(|result| result.get("branch_retained"))
                                     .and_then(Value::as_bool)
-                                    == Some(true)
+                                    == Some(false)
+                                    && result
+                                        .and_then(|result| {
+                                            result.get("directory_absent_before_remove")
+                                        })
+                                        .and_then(Value::as_bool)
+                                        == Some(true)))
                         })
             });
             if !settled {

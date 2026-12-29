@@ -12,16 +12,16 @@ macro_rules! released_task_workspace {
                 JOIN workspaces nw ON nw.id=nc.workspace_id
                 WHERE newer.task_id=c.task_id AND newer.gen>c.gen AND newer.gen<=t.gen
                   AND newer.role='executor' AND nw.phase='ready'
-                  AND nw.agent IS NULL AND nw.target_generation=newer.gen))))
+                  AND nw.agent IS NULL AND nw.target_generation=newer.gen))
+              AND NOT EXISTS (SELECT 1 FROM task_analysis_subjects s
+                WHERE s.task_id=c.task_id AND s.closed_at IS NULL
+                  AND c.attempt_id IN (s.executor_attempt_id,s.analyst_attempt_id))))
           AND NOT EXISTS (SELECT 1 FROM integration_steps pending
             WHERE pending.task_id=c.task_id AND pending.gen=c.gen AND pending.kind<>'cleanup'
               AND pending.state IN ('planned','sending','unknown'))
           AND NOT EXISTS (SELECT 1 FROM check_runs r
             WHERE r.task_id=c.task_id AND r.gen=c.gen AND r.attempt_id=c.attempt_id
-              AND r.status IN ('queued','running'))
-          AND NOT EXISTS (SELECT 1 FROM task_analysis_subjects s
-            WHERE s.task_id=c.task_id AND s.closed_at IS NULL
-              AND c.attempt_id IN (s.executor_attempt_id,s.analyst_attempt_id)))"
+              AND r.status IN ('queued','running')))"
     };
 }
 

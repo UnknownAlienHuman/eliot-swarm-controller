@@ -392,16 +392,6 @@ impl Router {
                 .then(|| marker["result"].clone())
         });
         let receipt_where = receipt.as_ref().and_then(|result| result["where"].as_str());
-        // Frozen is matched by stored code, then re-verified: a restored
-        // repository must let one removal through.
-        if receipt.as_ref().is_some_and(|result| {
-            result["code"] == crate::workspace_git::WORKTREE_FROZEN_REPOSITORY_ABSENT
-        }) && matches!(
-            crate::workspace_git::frozen_worktree_repository_absent(&workspace),
-            Ok(true)
-        ) {
-            return Ok(WorktreeWait::Event);
-        }
         let parent = Path::new(&workspace.worktree_path)
             .parent()
             .map(Path::to_path_buf);

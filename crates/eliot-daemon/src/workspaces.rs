@@ -11,9 +11,9 @@ use crate::{
     scripts::process::GitProcess,
     setup,
     workspace_git::{
-        AbsentWorktreeAdmin, MissingWorktreeRemoval, RemovalBranch,
-        WORKTREE_FROZEN_REPOSITORY_ABSENT, WorkspaceGit, WorktreeRetirement,
-        confirm_worktree_absence, frozen_worktree_repository_absent, observe_worktree_absence,
+        AbsentWorktreeAdmin, MissingWorktreeRemoval, RemovalBranch, WorkspaceGit,
+        WorktreeRetirement, confirm_worktree_absence, frozen_worktree_repository_absent,
+        observe_worktree_absence,
     },
 };
 use eliot_core::ErrorCode;
@@ -1584,11 +1584,22 @@ impl WorkspaceManager {
             if let Err(error) = confirm_worktree_absence(path, &parent) {
                 return removal_preflight_error(&error, "missing_path");
             }
-            return removal_refused(
-                WORKTREE_FROZEN_REPOSITORY_ABSENT,
-                "Both the original repository and its frozen Git common directory are absent. The branch and registration cannot be verified; the workspace remains unsettled.",
-                "missing_path",
-            );
+            // Both the checkout and its frozen repository are provably
+            // absent, and this readback dispatches no Git write: there is
+            // nothing left to remove, so the row settles to its final phase
+            // with the absence evidence kept, like a Task row. The branch
+            // was never read, so branch_absent_before_remove stays false:
+            // the closure proves the owning repository is gone, not that
+            // the branch was verified absent. branch_retained stays false
+            // so the unchecked branch is never presented as merged.
+            return WorkspaceRemovalOutcome::Removed {
+                repo_common_dir: preparation.repo_common_dir.clone(),
+                worktree_path: preparation.worktree_path.clone(),
+                branch: preparation.requested_branch.clone(),
+                branch_retained: false,
+                directory_absent_before_remove: true,
+                branch_absent_before_remove: false,
+            };
         }
         let expected_tip = command.args.get("expected_tip").and_then(Value::as_str);
         let mut outcome = match git

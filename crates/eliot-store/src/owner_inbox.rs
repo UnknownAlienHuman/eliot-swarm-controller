@@ -34,6 +34,7 @@ pub(crate) const SWITCH_FENCE_NEEDS_OWNER: &str = "switch_checkout_release_needs
 pub(crate) const PROBE_RECOVERY_NEEDS_OWNER: &str = "provider_probe_artifact_unknown";
 pub(crate) const RESTART_CAPACITY_NEEDS_OWNER: &str = "restart_capacity_custody_unproven";
 const CLEANUP_WORKTREES_SUBJECT: &str = "automatic-sweep";
+const WORKTREE_REPOSITORY_ABSENT_SUBJECT: &str = "worktree-repository-absent";
 const ARCHIVED_UNKNOWN_COMMANDS_SUBJECT: &str = "archived-unknown-commands";
 const ARCHIVED_UNKNOWN_TURNS_SUBJECT: &str = "archived-unknown-turns";
 const ARCHIVED_RECEIPTS_LISTED: usize = 8;
@@ -128,6 +129,54 @@ fn cleanup_worktrees_item(
     Ok(Some(pending))
 }
 
+/// One line for every chat workspace closed after its frozen repository
+/// vanished: the row reached its final phase with the cause kept, and the
+/// unchecked branch is never presented as merged. Per-row entries would
+/// bury the Owner, so the count names them instead.
+fn project_absent_repository_settlement(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+) -> eliot_core::Result<()> {
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT w.agent, w.target_generation, w.updated_at FROM workspaces w
+             WHERE w.phase = 'removed' AND w.agent IS NOT NULL
+               AND json_extract(w.outcome,'$.result.state') = 'removed'
+               AND json_extract(w.outcome,'$.result.branch_retained') = 0
+               AND json_extract(w.outcome,'$.result.directory_absent_before_remove') = 1
+               AND json_extract(w.outcome,'$.result.branch_absent_before_remove') IS NULL
+             ORDER BY w.agent, w.target_generation",
+        )
+        .map_err(sql_error!())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(sql_error!())?;
+    let mut settled = Vec::new();
+    for row in rows {
+        let (agent, generation, since) = row.map_err(sql_error!())?;
+        settled.push((format!("a{agent}:g{generation}"), since));
+    }
+    if !settled.is_empty() {
+        items.push(archived_receipts(
+            OwnerInboxKind::WorkNotInGit,
+            WORKTREE_REPOSITORY_ABSENT_SUBJECT,
+            "worktree_closed_repository_absent",
+            "chat workspaces closed after their frozen repositories vanished",
+            &settled,
+            now,
+            "No action is required: both the checkouts and their frozen repositories are provably absent, so ordinary cleanup retired the rows without a Git write. The branches cannot be checked and are named as unchecked, never as merged. A repository or checkout that returns later is left untouched; restore it manually before reusing the paths.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn project(
     connection: &Connection,
     now: i64,
@@ -173,6 +222,7 @@ pub(super) fn project_into(
     if let Some(item) = cleanup_worktrees_item(connection, now)? {
         items.push(item);
     }
+    project_absent_repository_settlement(connection, now, items)?;
 
     Ok(liveness)
 }
@@ -210,6 +260,11 @@ pub(crate) fn project_item(
         let mut items = Vec::new();
         let mut stats = SwarmLiveness::default();
         project_unknown_turns(db, now, &mut items, &mut stats, &[])?;
+        return Ok(items.into_iter().find(|item| item.subject == subject));
+    }
+    if kind == OwnerInboxKind::WorkNotInGit && subject == WORKTREE_REPOSITORY_ABSENT_SUBJECT {
+        let mut items = Vec::new();
+        project_absent_repository_settlement(db, now, &mut items)?;
         return Ok(items.into_iter().find(|item| item.subject == subject));
     }
     if kind == OwnerInboxKind::TaskWait {
