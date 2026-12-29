@@ -1998,26 +1998,6 @@ impl StreamSource<'_> {
             .map(|_| ())
     }
 
-    /// Report an unverified cursor gap and use the daemon's committed decision
-    /// about continuing from the exact native compaction terminal.
-    pub async fn record_compaction_gap(
-        &mut self,
-        reason: &str,
-        expected: u64,
-        observed: u64,
-        boundary: eliot_core::CompactionGapBoundary,
-    ) -> Result<bool> {
-        self.record_gap_inner_until(
-            reason,
-            self.families,
-            (Some(expected.to_string()), Some(observed.to_string())),
-            Instant::now() + EVENT_DEADLINE,
-            true,
-            Some(boundary),
-        )
-        .await
-    }
-
     async fn record_gap_inner_until(
         &mut self,
         reason: &str,
@@ -2351,53 +2331,5 @@ pub fn interrupt_settlement_outcome(
             ErrorCode::Unknown,
             format!("{harness} interrupt settlement is unknown"),
         )),
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum RetainedStopStep {
-    Begin,
-    VerifyRetention,
-    Drain,
-    Process,
-    End,
-    Diagnostics,
-}
-
-/// For a retained native session, graceful stop drains the source while
-/// leaving process exit to the daemon. Forced cleanup can publish End only
-/// after proving closure of its owned process.
-pub async fn stop_retained_session(
-    harness: &str,
-    force: bool,
-    mut step: impl AsyncFnMut(RetainedStopStep) -> Result<()>,
-) -> Result<()> {
-    use RetainedStopStep::{Begin, Diagnostics, Drain, End, Process, VerifyRetention};
-
-    let began = step(Begin).await.is_ok();
-    let retained = began && step(VerifyRetention).await.is_ok();
-    let unknown = |stage| {
-        Error::new(
-            ErrorCode::Unknown,
-            format!("{harness} stop outcome is unknown at stage {stage}"),
-        )
-    };
-    if !force {
-        let drained = step(Drain).await.is_ok();
-        return if retained && drained {
-            Ok(())
-        } else {
-            Err(unknown(if began { "retention" } else { "begin" }))
-        };
-    }
-    if step(Process).await.is_err() {
-        return Err(unknown("end_ack"));
-    }
-    let ended = step(End).await.is_ok();
-    let _ = step(Diagnostics).await;
-    if retained && ended {
-        Ok(())
-    } else {
-        Err(unknown("end_ack"))
     }
 }

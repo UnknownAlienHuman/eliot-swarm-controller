@@ -38,7 +38,6 @@ pub enum RetryOperation {
 const READINESS_SETTLE_FIRST: Duration = Duration::from_millis(50);
 const READINESS_SETTLE_MAX: Duration = Duration::from_secs(1);
 const READINESS_SETTLE_BUDGET: Duration = Duration::from_secs(20);
-pub const NATIVE_READINESS_BUDGET: Duration = Duration::from_secs(60);
 
 /// Poll a native read or an explicitly idempotent bind. A break carries
 /// the translated observation (including a definite refusal, if any).

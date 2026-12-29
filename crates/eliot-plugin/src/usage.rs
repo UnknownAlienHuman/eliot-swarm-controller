@@ -86,35 +86,6 @@ pub fn call_input_tokens(
         .checked_add(cached)
 }
 
-/// The native message list is newest-first. The oldest assistant response
-/// within the exact input-to-terminal interval has the largest position.
-pub fn summarize_newest_first_usage(
-    harness: &str,
-    scope: &str,
-    newest_terminal: usize,
-    input_position: usize,
-    messages: impl IntoIterator<Item = (usize, TurnUsage)>,
-) -> Option<TurnUsage> {
-    let mut first = None;
-    let bounded = messages
-        .into_iter()
-        .filter(|(position, _)| *position > newest_terminal && *position < input_position)
-        .map(|(position, usage)| {
-            if first.is_none_or(|(previous, _)| position > previous) {
-                let input = call_input_tokens(
-                    harness,
-                    usage.input_tokens,
-                    usage.cache_read_tokens,
-                    usage.cache_write_tokens,
-                );
-                first = Some((position, input));
-            }
-            usage
-        });
-    let usage = TurnUsage::sum_native(scope, bounded);
-    with_first_call(scope, usage, first.and_then(|(_, input)| input))
-}
-
 fn with_first_call(
     scope: &str,
     mut usage: Option<TurnUsage>,
