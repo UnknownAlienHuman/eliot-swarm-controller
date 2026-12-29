@@ -605,22 +605,13 @@ impl WorkspaceManager {
         preparation: &WorkspacePreparation,
     ) -> WorkspaceCreationOutcome {
         let prior_generation = preparation.target_generation.saturating_sub(1);
-        let prior_drift = preparation
-            .outcome
-            .as_ref()
-            .and_then(|outcome| outcome.get("resume_previous"))
-            .and_then(|previous| previous.get("outcome"))
-            .and_then(|outcome| {
-                (outcome["stage"] == "creation")
-                    .then(|| outcome.get("result"))
-                    .flatten()
-                    .or_else(|| outcome.get("verified_creation"))
-            })
-            .and_then(|result| result.get("branch_drift"))
-            .and_then(|value| serde_json::from_value(value.clone()).ok());
+        let prior_drift = match preparation.marker().previous_creation() {
+            Some(WorkspaceCreationOutcome::Verified { branch_drift, .. }) => branch_drift,
+            _ => None,
+        };
         git.inspect_resume_retained(
             preparation,
-            prior_drift.as_ref(),
+            prior_drift.as_deref(),
             |branch, observed_at| async move {
                 self.inner.store.read(|snapshot| {
                     snapshot.native_branch_switch_candidates(
@@ -654,7 +645,8 @@ impl WorkspaceManager {
                 ));
             };
             require_same(preparation, &current)?;
-            if cancelled(&current) {
+            let marker = current.marker();
+            if marker.cancel_requested == Some(true) {
                 return Err(problem(
                     ErrorCode::BadState,
                     "workspace cancellation is pending",
@@ -682,12 +674,12 @@ impl WorkspaceManager {
                     return Ok(());
                 }
                 WorkspacePhase::Creating => {
-                    let reuse = current
-                        .outcome
-                        .as_ref()
-                        .and_then(|value| value.get("reuse"))
-                        .and_then(Value::as_bool)
-                        == Some(true);
+                    let reuse = self.creation_reuse(&current)?.ok_or_else(|| {
+                        problem(
+                            ErrorCode::Unknown,
+                            "workspace creation does not match its start",
+                        )
+                    })?;
                     let (outcome, created_here) = if reuse {
                         (self.inspect_resume_git(&git, &current).await, false)
                     } else {
@@ -843,7 +835,7 @@ impl WorkspaceManager {
                         problem(ErrorCode::NotFound, "workspace preparation disappeared")
                     })?;
                     require_same(&current, &fresh)?;
-                    if cancelled(&fresh) {
+                    if fresh.marker().cancel_requested == Some(true) {
                         return Err(problem(
                             ErrorCode::BadState,
                             "workspace cancellation is pending",
@@ -2220,31 +2212,18 @@ impl WorkspaceManager {
         retained: &CoreCommand,
         owner: &Agent,
     ) -> Result<()> {
+        let marker = current.marker();
         if *current != *expected
             || current.phase != WorkspacePhase::Removing
-            || current
-                .outcome
-                .as_ref()
-                .is_some_and(|value| value.get("removal_write_guard").is_some())
-            || cancelled(current)
+            || marker.removal_write_guard.is_some()
+            || marker.cancel_requested == Some(true)
             || retained.verb != "worktree.remove"
             || retained.state != CommandState::Dispatched
             || retained.target.as_deref() != Some(expected.agent.as_str())
             || retained.generation != Some(owner.generation)
             || !owner.is_terminal()
             || owner.active_turn.is_some()
-            || current
-                .outcome
-                .as_ref()
-                .and_then(|value| value.get("stage"))
-                .and_then(Value::as_str)
-                != Some("removal")
-            || current
-                .outcome
-                .as_ref()
-                .and_then(|value| value.get("command_id"))
-                .and_then(Value::as_str)
-                != Some(command.id.as_str())
+            || marker.removal_id() != Some(command.id.as_str())
         {
             return Err(problem(
                 ErrorCode::Unknown,
@@ -2338,11 +2317,9 @@ impl WorkspaceManager {
         git: &WorkspaceGit,
         preparation: &WorkspacePreparation,
     ) -> Result<WorkspaceCreationOutcome> {
-        let recorded_drift = preparation
-            .outcome
-            .as_ref()
-            .filter(|outcome| outcome["reuse"].as_bool() == Some(true))
-            .map(|outcome| &outcome["result"])
+        let marker = preparation.marker();
+        let recorded_drift = (marker.reuse == Some(true))
+            .then_some(marker.result)
             .filter(|result| {
                 result["branch_drift"].is_object() || result["state"] == "verified_detached"
             });
@@ -2385,7 +2362,7 @@ impl WorkspaceManager {
             WorkspacePhase::Ready | WorkspacePhase::SetupReady
         ) || (preparation.phase == WorkspacePhase::Creating
             && eliot_store::Store::resume_workspace_preflight_unperformed(preparation)))
-            || cancelled(preparation)
+            || preparation.marker().cancel_requested == Some(true)
         {
             return Ok(false);
         }
@@ -2407,13 +2384,10 @@ impl WorkspaceManager {
         &self,
         preparation: &WorkspacePreparation,
     ) -> Result<Option<String>> {
-        let stage = preparation
-            .outcome
-            .as_ref()
-            .and_then(|value| value.get("stage"))
-            .and_then(Value::as_str);
+        let marker = preparation.marker();
         let readback = preparation.phase == WorkspacePhase::Unknown
-            && (stage == Some("removal") || stage == Some("creation") && !cancelled(preparation));
+            && (marker.stage == Some("removal")
+                || marker.stage == Some("creation") && marker.cancel_requested != Some(true));
         if !readback && !self.pending_start(preparation).await? {
             return Ok(None);
         }
@@ -2439,14 +2413,11 @@ impl WorkspaceManager {
         }
         let git = WorkspaceGit::new()?;
         if preparation.phase == WorkspacePhase::Unknown {
-            match stage {
-                Some("creation") if !cancelled(preparation) => {
-                    let reuse = preparation
-                        .outcome
-                        .as_ref()
-                        .and_then(|value| value.get("reuse"))
-                        .and_then(Value::as_bool)
-                        == Some(true);
+            match marker.stage {
+                Some("creation") if marker.cancel_requested != Some(true) => {
+                    let Some(reuse) = self.creation_reuse(preparation)? else {
+                        return Ok(None);
+                    };
                     let outcome = if reuse {
                         self.inspect_resume_git(&git, preparation).await
                     } else {
@@ -2484,25 +2455,16 @@ impl WorkspaceManager {
                     }
                 }
                 Some("removal") => {
-                    let id = preparation
-                        .outcome
-                        .as_ref()
-                        .and_then(|value| value.get("command_id"))
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            problem(
-                                ErrorCode::SourceIntegrity,
-                                "unknown removal has no command id",
-                            )
-                        })?;
+                    let id = marker.command_id.ok_or_else(|| {
+                        problem(
+                            ErrorCode::SourceIntegrity,
+                            "unknown removal has no command id",
+                        )
+                    })?;
                     // Older releases persisted the original permissions before
                     // activating the fence. Settle that exact record before readback.
                     let restored;
-                    let preparation = if let Some(journal) = preparation
-                        .outcome
-                        .as_ref()
-                        .and_then(|value| value.get("removal_write_guard"))
-                    {
+                    let preparation = if let Some(journal) = marker.removal_write_guard {
                         if crate::platform::worktree_guard::recover(
                             Path::new(&preparation.worktree_path),
                             journal,
@@ -2528,10 +2490,9 @@ impl WorkspaceManager {
                     }) {
                         return Ok(None);
                     }
-                    if preparation.outcome.as_ref().is_some_and(|outcome| {
-                        outcome["reason"] == "daemon_restart"
-                            && outcome["native_git_write_dispatched"].as_bool() == Some(false)
-                    }) {
+                    if marker.reason == Some("daemon_restart")
+                        && marker.native_git_write_dispatched == Some(false)
+                    {
                         let _gate = slot.gate.clone().lock_owned().await;
                         let change = self
                             .inner
@@ -2549,10 +2510,8 @@ impl WorkspaceManager {
                         self.publish(&change.events);
                         return Ok(None);
                     }
-                    let branch = preparation
-                        .outcome
-                        .as_ref()
-                        .and_then(|marker| marker["branch_tip_before_remove"].as_str())
+                    let branch = marker
+                        .branch_tip_before_remove
                         .map_or(RemovalBranch::Retained, RemovalBranch::At);
                     if let outcome @ WorkspaceRemovalOutcome::Removed { .. } =
                         git.inspect_removal(preparation, branch).await
@@ -2623,12 +2582,7 @@ impl WorkspaceManager {
                 if preparation.phase == WorkspacePhase::Removing {
                     let slot = self.slot(&preparation);
                     let _gate = slot.gate.clone().lock_owned().await;
-                    let Some(id) = preparation
-                        .outcome
-                        .as_ref()
-                        .and_then(|value| value.get("command_id"))
-                        .and_then(Value::as_str)
-                    else {
+                    let Some(id) = preparation.marker().removal_id() else {
                         continue;
                     };
                     let mut store = self.inner.store.admission().await;
@@ -2661,7 +2615,7 @@ impl WorkspaceManager {
                     }
                     continue;
                 }
-                let id = if let Some(id) = stop_id(&preparation) {
+                let id = if let Some(id) = preparation.marker().stop_command_id {
                     id.to_owned()
                 } else {
                     let mut store = self.inner.store.admission().await;
@@ -2743,6 +2697,22 @@ impl WorkspaceManager {
             .read(|snapshot| snapshot.list_pending_workspace_preparations(after, PAGE_SIZE))
     }
 
+    fn creation_reuse(&self, preparation: &WorkspacePreparation) -> Result<Option<bool>> {
+        if let Some(reuse) = preparation.marker().reuse {
+            return Ok(Some(reuse));
+        }
+        let store = self.inner.store.readers().snapshot()?;
+        Ok(store
+            .get_command(&preparation.start_command_id)?
+            .filter(|start| {
+                matches!(
+                    start.state,
+                    CommandState::Accepted | CommandState::Queued | CommandState::Unknown
+                )
+            })
+            .and_then(|start| preparation.creation_reuse(&start)))
+    }
+
     async fn start(&self, id: &str) -> Result<Option<(Agent, WorkspacePreparation)>> {
         let store = self.inner.store.readers().snapshot()?;
         let command = store
@@ -2789,12 +2759,7 @@ impl WorkspaceManager {
             .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
         require_same(expected, &actual)?;
         Ok(actual.phase == WorkspacePhase::Creating
-            && actual
-                .outcome
-                .as_ref()
-                .and_then(|outcome| outcome.get("native_git_write_dispatched"))
-                .and_then(Value::as_bool)
-                == Some(false))
+            && actual.marker().native_git_write_dispatched == Some(false))
     }
 
     async fn require_current(
@@ -2807,7 +2772,9 @@ impl WorkspaceManager {
             .get_workspace(&expected.agent)?
             .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
         require_same(expected, &actual)?;
-        if actual.phase != phase || actual.setup_index != expected.setup_index || cancelled(&actual)
+        if actual.phase != phase
+            || actual.setup_index != expected.setup_index
+            || actual.marker().cancel_requested == Some(true)
         {
             return Err(problem(
                 ErrorCode::BadState,
@@ -3005,8 +2972,9 @@ impl WorkspaceManager {
                 .get_workspace(&preparation.agent)?
                 .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
             require_same(preparation, &current)?;
-            if cancelled(&current) {
-                if stop_id(&current) != Some(stop_command_id) {
+            let marker = current.marker();
+            if marker.cancel_requested == Some(true) {
+                if marker.stop_command_id != Some(stop_command_id) {
                     return Err(problem(
                         ErrorCode::Unknown,
                         "another workspace cancellation is unresolved",
@@ -3023,14 +2991,12 @@ impl WorkspaceManager {
             }
             current
         };
-        let creation = current.outcome.as_ref().filter(|outcome| {
-            matches!(
-                current.phase,
-                WorkspacePhase::Creating | WorkspacePhase::Unknown
-            ) && outcome["stage"] == "creation"
-        });
-        let no_git_write =
-            creation.is_some_and(|outcome| outcome["native_git_write_dispatched"] == false);
+        let marker = current.marker();
+        let creation = matches!(
+            current.phase,
+            WorkspacePhase::Creating | WorkspacePhase::Unknown
+        ) && marker.stage == Some("creation");
+        let no_git_write = creation && marker.native_git_write_dispatched == Some(false);
         // The durable marker is committed before any cancellation signal is sent.
         let active = slot.active.lock_recover().clone();
         if let Some(active) = &active {
@@ -3072,7 +3038,7 @@ impl WorkspaceManager {
         let mut store = self.inner.store.admission().await;
         // Empty custody proves the process stopped, but cannot resolve whether
         // an interrupted Git write left a worktree or branch behind.
-        let outcome = if creation.is_some() && !no_git_write {
+        let outcome = if creation && !no_git_write {
             WorkspaceCancelOutcome::Unknown {
                 code: "workspace_git_write_unknown".to_owned(),
                 message: "Git creation may have run. Verify the reserved path, registration and branch before resolving the start and stop commands.".to_owned(),
@@ -3350,23 +3316,6 @@ fn require_same(expected: &WorkspacePreparation, actual: &WorkspacePreparation) 
     Ok(())
 }
 
-fn cancelled(preparation: &WorkspacePreparation) -> bool {
-    preparation
-        .outcome
-        .as_ref()
-        .and_then(|value| value.get("cancel_requested"))
-        .and_then(Value::as_bool)
-        == Some(true)
-}
-
-fn stop_id(preparation: &WorkspacePreparation) -> Option<&str> {
-    preparation
-        .outcome
-        .as_ref()
-        .and_then(|value| value.get("stop_command_id"))
-        .and_then(Value::as_str)
-}
-
 fn problem(code: ErrorCode, message: &str) -> Error {
     Error::new(code, message)
 }
@@ -3480,11 +3429,7 @@ fn removal_refused(code: &str, message: &str, location: &str) -> WorkspaceRemova
 
 #[cfg(windows)]
 fn retained_worktree_identity(preparation: &WorkspacePreparation) -> Option<&str> {
-    preparation
-        .outcome
-        .as_ref()?
-        .get("worktree_identity")?
-        .as_str()
+    preparation.marker().worktree_identity
 }
 
 fn require_present_worktree_identity(preparation: &WorkspacePreparation) -> Result<()> {
@@ -3511,12 +3456,7 @@ fn native_removal_may_have_begun(preparation: &WorkspacePreparation) -> bool {
     if preparation.phase != WorkspacePhase::Removing {
         return true;
     }
-    preparation
-        .outcome
-        .as_ref()
-        .and_then(|outcome| outcome.get("native_git_write_dispatched"))
-        .and_then(Value::as_bool)
-        != Some(false)
+    preparation.marker().native_git_write_dispatched != Some(false)
 }
 
 /// Only Windows currently has both exact Job custody and a retained

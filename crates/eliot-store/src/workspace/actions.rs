@@ -1,8 +1,6 @@
-use super::persistence::{apply_removed_workspace, removal_marker};
+use super::persistence::{apply_removed_workspace, preparation_marker, removal_marker};
 use super::preparation::{preparation_command, require_workspace_sources_ready_for};
-use super::recovery::{
-    request_workspace_cancel_tx, settle_workspace_cancel_tx, workspace_cancel_marker,
-};
+use super::recovery::{request_workspace_cancel_tx, settle_workspace_cancel_tx};
 use super::*;
 use crate::lifecycle::cancel_unstarted_resume_input_tx;
 
@@ -121,59 +119,12 @@ fn valid_branch_switch_evidence(
     )
 }
 
-fn prior_workspace_ready_result(workspace: &WorkspacePreparation) -> Option<&Value> {
-    let outcome = workspace
-        .outcome
-        .as_ref()?
-        .get("resume_previous")?
-        .get("outcome")?;
-    (outcome["stage"] == "creation")
-        .then(|| outcome.get("result"))
-        .flatten()
-        .filter(|result| {
-            matches!(
-                result["state"].as_str(),
-                Some("verified" | "verified_detached")
-            )
-        })
-        .or_else(|| outcome.get("verified_creation"))
-}
-
-fn prior_workspace_head_identity(
-    workspace: &WorkspacePreparation,
-) -> Option<core::WorkspaceHeadIdentity> {
-    let result = prior_workspace_ready_result(workspace)?;
-    let head = result.get("head")?.as_str()?.to_owned();
-    match result.get("state")?.as_str()? {
-        "verified" => Some(core::WorkspaceHeadIdentity::Symbolic {
-            branch: result.get("branch")?.as_str()?.to_owned(),
-            head,
-        }),
-        "verified_detached" => Some(core::WorkspaceHeadIdentity::Detached { head }),
-        _ => None,
-    }
-}
-
-fn prior_workspace_detached_drift(
-    workspace: &WorkspacePreparation,
-) -> Option<core::WorkspaceDetachedDrift> {
-    let result = prior_workspace_ready_result(workspace)?;
-    (result["state"] == "verified_detached")
-        .then(|| result.get("checkout_drift"))
-        .flatten()
-        .and_then(|drift| serde_json::from_value(drift.clone()).ok())
-}
-
 fn prior_detached_start_applied(
     tx: &Transaction<'_>,
     agent: i64,
     workspace: &WorkspacePreparation,
 ) -> Result<bool> {
-    let Some(start) = workspace
-        .outcome
-        .as_ref()
-        .and_then(|outcome| outcome["resume_previous"]["start_command_id"].as_str())
-    else {
+    let Some(start) = workspace.marker().previous_start() else {
         return Ok(false);
     };
     Ok(load_command_record(tx, start)?.is_some_and(|record| {
@@ -182,35 +133,6 @@ fn prior_detached_start_applied(
             && record.state == CommandState::Applied
             && matches!(record.command.verb.as_str(), "launch" | "resume")
     }))
-}
-
-fn preserve_verified_creation(previous: Option<&Value>, outcome: &mut Value) {
-    // Setup receipts replace result; retain the creation readback for later
-    // branch-scoped reads and resume verification.
-    let current = (outcome["stage"] == "creation")
-        .then(|| outcome.get("result"))
-        .flatten()
-        .filter(|result| {
-            matches!(
-                result["state"].as_str(),
-                Some("verified" | "verified_detached")
-            )
-        });
-    let prior = previous.and_then(|value| {
-        (value["stage"] == "creation")
-            .then(|| value.get("result"))
-            .flatten()
-            .filter(|result| {
-                matches!(
-                    result["state"].as_str(),
-                    Some("verified" | "verified_detached")
-                )
-            })
-            .or_else(|| value.get("verified_creation"))
-    });
-    if let Some(verified) = current.or(prior) {
-        outcome["verified_creation"] = verified.clone();
-    }
 }
 
 enum WorkspaceAction {
@@ -496,9 +418,10 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
-        let command = load_command_record(&tx, command_id)?
+        let record = load_command_record(&tx, command_id)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace command was not found"))?;
-        let agent_num = command
+        let command = &record.command;
+        let agent_num = record
             .target
             .ok_or_else(|| Error::new(ErrorCode::Invalid, "workspace command has no Agent"))?;
         let mut workspace = load_workspace(&tx, agent_num)?.ok_or_else(|| {
@@ -514,31 +437,22 @@ impl Store {
                 "workspace command or target generation changed",
             ));
         }
-        let reuse = workspace
-            .outcome
-            .as_ref()
-            .and_then(|value| value.get("reuse"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let resume_previous = workspace
-            .outcome
-            .as_ref()
-            .and_then(|value| value.get("resume_previous"))
-            .cloned();
+        let previous = old.marker();
+        let resume = command.verb == "resume";
+        let pending = matches!(command.state, CommandState::Accepted | CommandState::Queued);
+        let next_setup =
+            |index| pending && index == old.setup_index && index < old.frozen_setup.len();
+        let mut events = Vec::new();
         let action = match action {
             WorkspaceAction::Begin(index) => {
-                project_assignment::check_dispatch(&tx, &command)?;
+                project_assignment::check_dispatch(&tx, &record)?;
                 if workspace.phase == WorkspacePhase::SetupRunning {
                     return Err(Error::new(
                         ErrorCode::Unknown,
                         "setup entry already has a running marker; never spawn it again",
                     ));
                 }
-                if workspace.phase != WorkspacePhase::SetupReady
-                    || index != workspace.setup_index
-                    || index >= workspace.frozen_setup.len()
-                    || !matches!(command.state, CommandState::Accepted | CommandState::Queued)
-                {
+                if workspace.phase != WorkspacePhase::SetupReady || !next_setup(index) {
                     return Err(Error::new(
                         ErrorCode::BadState,
                         "setup requires the exact next unperformed entry",
@@ -566,35 +480,42 @@ impl Store {
             other => other,
         };
         let mut marker = match &action {
-            WorkspaceAction::Creation(outcome) => {
-                json!({"stage": "creation", "reuse": reuse, "result": outcome})
-            }
-            WorkspaceAction::Begin(index) => json!({"stage": "setup", "index": index}),
-            WorkspaceAction::Setup(index, outcome) => {
-                json!({"stage": "setup", "index": index, "result": outcome})
-            }
             WorkspaceAction::CancelRequest(stop) => {
-                json!({"stage": "cancel", "stop_command_id": stop, "cancel_requested": true})
+                request_workspace_cancel_tx(&tx, &mut workspace, stop, now, &mut events)?;
+                commit_transaction(tx, &self.write_faulted)?;
+                return Ok(Change {
+                    value: workspace,
+                    events,
+                });
             }
             WorkspaceAction::Cancel(stop, outcome) => {
-                workspace_cancel_marker(&workspace, stop, outcome)?
+                let value = settle_workspace_cancel_tx(
+                    &tx,
+                    &old,
+                    command,
+                    stop,
+                    outcome,
+                    now,
+                    &mut events,
+                )?;
+                commit_transaction(tx, &self.write_faulted)?;
+                return Ok(Change { value, events });
             }
+            WorkspaceAction::Creation(outcome) => preparation_marker(
+                previous,
+                json!({"stage": "creation", "reuse": resume, "result": outcome}),
+            ),
+            WorkspaceAction::Begin(index) => {
+                preparation_marker(previous, json!({"stage": "setup", "index": index}))
+            }
+            WorkspaceAction::Setup(index, outcome) => preparation_marker(
+                previous,
+                json!({"stage": "setup", "index": index, "result": outcome}),
+            ),
             WorkspaceAction::Removal(outcome) => {
                 removal_marker(&tx, agent_num, &workspace, command_id, outcome)?
             }
         };
-        preserve_native_git_write_marker(old.outcome.as_ref(), &mut marker);
-        preserve_worktree_creation_identity(old.outcome.as_ref(), &mut marker);
-        preserve_verified_creation(old.outcome.as_ref(), &mut marker);
-        if reuse
-            && matches!(
-                &action,
-                WorkspaceAction::Creation(_) | WorkspaceAction::Cancel(_, _)
-            )
-            && let Some(previous) = resume_previous
-        {
-            marker["resume_previous"] = previous;
-        }
         if encode_json(&marker)?.len() > MAX_EVENT_BYTES {
             return Err(Error::new(
                 ErrorCode::FrameTooLarge,
@@ -602,12 +523,8 @@ impl Store {
             ));
         }
         if workspace.outcome.as_ref() == Some(&marker)
-            && !matches!(
-                &action,
-                WorkspaceAction::Begin(_) | WorkspaceAction::CancelRequest(_)
-            )
+            && !matches!(action, WorkspaceAction::Begin(_))
         {
-            let mut events = Vec::new();
             if removal && workspace.phase == WorkspacePhase::Removed {
                 close_finished_workspace_process_source(&tx, agent_num, target, now, &mut events)?;
             }
@@ -617,129 +534,66 @@ impl Store {
                 events,
             });
         }
-        let mut events = Vec::new();
-        if let WorkspaceAction::CancelRequest(stop) = &action {
-            request_workspace_cancel_tx(&tx, &mut workspace, stop, now, &mut events)?;
-            commit_transaction(tx, &self.write_faulted)?;
-            return Ok(Change {
-                value: workspace,
-                events,
-            });
-        }
-        if let WorkspaceAction::Cancel(stop_id, outcome) = &action {
-            let workspace =
-                settle_workspace_cancel_tx(&tx, &old, stop_id, outcome, marker, now, &mut events)?;
-            commit_transaction(tx, &self.write_faulted)?;
-            return Ok(Change {
-                value: workspace,
-                events,
-            });
-        }
         let mut result_state = None;
-        if removal {
-            let agent = load_agent_by_num(&tx, agent_num)?
-                .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner was not found"))?;
-            if command.command.verb != "worktree.remove"
-                || command.command.generation != Some(agent.generation)
-                || !agent.is_terminal()
-                || !matches!(
-                    command.state,
-                    CommandState::Dispatched | CommandState::Unknown
-                )
-                || !matches!(
-                    workspace.phase,
-                    WorkspacePhase::Removing | WorkspacePhase::Unknown
-                )
-                || workspace
-                    .outcome
-                    .as_ref()
-                    .and_then(|value| value.get("stage"))
-                    .and_then(Value::as_str)
-                    != Some("removal")
-                || workspace
-                    .outcome
-                    .as_ref()
-                    .and_then(|value| value.get("command_id"))
-                    .and_then(Value::as_str)
-                    != Some(command_id)
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "removal settlement requires its exact removing/unknown marker",
-                ));
-            }
+        let owner = if removal {
+            load_agent_by_num(&tx, agent_num)?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner was not found"))?
         } else {
-            preparation_command(&tx, &workspace)?;
-            if !matches!(
-                command.state,
-                CommandState::Accepted | CommandState::Queued | CommandState::Unknown
-            ) {
+            let (_, owner) = preparation_command(&tx, &workspace)?;
+            if !pending && command.state != CommandState::Unknown {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "native start was already dispatched or settled",
                 ));
             }
-            if workspace_cancel_requested(&workspace)
-                && !matches!(&action, WorkspaceAction::Cancel(_, _))
-            {
+            if previous.cancel_requested == Some(true) {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "workspace cancellation is pending",
                 ));
             }
-        }
+            owner
+        };
         match action {
             WorkspaceAction::Creation(outcome) => {
-                let pending =
-                    matches!(command.state, CommandState::Accepted | CommandState::Queued);
-                let unknown = matches!(&outcome, WorkspaceCreationOutcome::Unknown { .. });
-                let ready_resume_unknown = workspace.phase == WorkspacePhase::Ready
-                    && command.command.verb == "resume"
-                    && workspace.setup_index == workspace.frozen_setup.len()
-                    && pending
-                    && unknown;
-                let manager_identity_unknown = command.command.verb == "launch"
-                    && (command
-                        .command
-                        .args
-                        .get(project_assignment::MANAGER_LAUNCH_ARG)
-                        .is_some()
-                        || command
-                            .command
-                            .args
-                            .get(core::api::SWITCH_PROJECT_REVISION_ARG)
-                            .is_some())
+                let args = &command.args;
+                let managed = args.get(project_assignment::MANAGER_LAUNCH_ARG).is_some()
+                    || args.get(core::api::SWITCH_PROJECT_REVISION_ARG).is_some();
+                let setup_end = workspace.frozen_setup.len();
+                let expected_index = if resume { setup_end } else { 0 };
+                let pending_unknown =
+                    pending && matches!(outcome, WorkspaceCreationOutcome::Unknown { .. });
+                let ready_resume_unknown = pending_unknown
+                    && resume
+                    && workspace.phase == WorkspacePhase::Ready
+                    && workspace.setup_index == setup_end;
+                let creation = old.creation_reuse(command).is_some();
+                if (pending_unknown
+                    && !resume
+                    && managed
                     && matches!(
                         workspace.phase,
                         WorkspacePhase::Ready | WorkspacePhase::SetupReady
-                    )
-                    && pending
-                    && unknown;
-                let creation = workspace
-                    .outcome
-                    .as_ref()
-                    .is_some_and(|value| value["stage"] == "creation");
-                if manager_identity_unknown || (ready_resume_unknown && !(reuse && creation)) {
-                    // A lost identity after verified creation is distinct
-                    // from unknown creation. It cannot reopen setup.
+                    ))
+                    || (ready_resume_unknown && !creation)
+                {
+                    // A lost identity after verified creation cannot reopen setup.
                     marker["stage"] = json!("identity");
-                } else if !(matches!(
-                    workspace.phase,
-                    WorkspacePhase::Creating | WorkspacePhase::Unknown
-                ) || ready_resume_unknown)
-                    || !creation
-                    || workspace.setup_index
-                        != if reuse {
-                            workspace.frozen_setup.len()
-                        } else {
-                            0
-                        }
+                } else if !creation
+                    || !(matches!(
+                        workspace.phase,
+                        WorkspacePhase::Creating | WorkspacePhase::Unknown
+                    ) || ready_resume_unknown)
+                    || workspace.setup_index != expected_index
                 {
                     return Err(Error::new(
                         ErrorCode::BadState,
                         "creation readback cannot resolve an unknown setup/removal",
                     ));
                 }
+                let retained = resume
+                    && pending
+                    && owner.workspace.as_deref() == Some(workspace.worktree_path.as_str());
                 match outcome {
                     WorkspaceCreationOutcome::Verified {
                         repo_path,
@@ -753,7 +607,7 @@ impl Store {
                         if worktree_identity
                             .as_deref()
                             .is_some_and(|identity| identity.trim().is_empty())
-                            || (reuse && worktree_identity.is_some())
+                            || (resume && worktree_identity.is_some())
                         {
                             return Err(Error::new(
                                 ErrorCode::IdentityChanged,
@@ -763,49 +617,29 @@ impl Store {
                         validate_git_oid(&head)?;
                         let branch_identity_valid = match branch_drift {
                             Some(drift) => {
-                                let owner = load_agent_by_num(&tx, agent_num)?;
-                                let prior_generation_branch = workspace
-                                    .outcome
-                                    .as_ref()
-                                    .and_then(|value| value.get("resume_previous"))
-                                    .and_then(|value| value.get("outcome"))
-                                    .and_then(|value| {
-                                        value
-                                            .get("verified_creation")
-                                            .or_else(|| value.get("result"))
-                                    })
-                                    .and_then(|value| value.get("branch"))
-                                    .and_then(Value::as_str);
-                                reuse
-                                    && command.command.verb == "resume"
-                                    && matches!(
-                                        command.state,
-                                        CommandState::Accepted | CommandState::Queued
-                                    )
+                                let prior_generation_branch = match previous.previous_creation() {
+                                    Some(WorkspaceCreationOutcome::Verified { branch, .. }) => {
+                                        Some(branch)
+                                    }
+                                    _ => None,
+                                };
+                                retained
                                     && drift.original_branch == workspace.requested_branch
                                     && drift.observed_branch == branch
-                                    && drift.prior_generation_branch.as_deref()
-                                        == prior_generation_branch
+                                    && drift.prior_generation_branch == prior_generation_branch
                                     && core::api::validate_integration_branch(
                                         &drift.observed_branch,
                                     )
                                     .is_ok()
-                                    && drift.native_generation.is_some_and(|generation| {
-                                        generation <= command.command.generation.unwrap_or(-1)
-                                    })
+                                    && drift
+                                        .native_generation
+                                        .is_some_and(|generation| generation <= owner.generation)
                                     && valid_branch_switch_evidence(
                                         &tx,
                                         agent_num,
                                         drift.as_ref(),
                                         &workspace.worktree_path,
                                     )?
-                                    && owner.is_some_and(|agent| {
-                                        command.command.generation == Some(agent.generation)
-                                            && agent.is_terminal()
-                                            && agent.active_turn.is_none()
-                                            && agent.workspace.as_deref()
-                                                == Some(workspace.worktree_path.as_str())
-                                    })
                             }
                             None => branch == workspace.requested_branch,
                         };
@@ -813,7 +647,7 @@ impl Store {
                             || repo_common_dir != workspace.repo_common_dir
                             || worktree_path != workspace.worktree_path
                             || !branch_identity_valid
-                            || (!reuse && head != workspace.base_oid)
+                            || (!resume && head != workspace.base_oid)
                         {
                             return Err(Error::new(
                                 ErrorCode::SourceIntegrity,
@@ -823,24 +657,14 @@ impl Store {
                                 ),
                             ));
                         }
-                        workspace.phase = if workspace.setup_index == workspace.frozen_setup.len() {
+                        workspace.phase = if workspace.setup_index == setup_end {
                             WorkspacePhase::Ready
                         } else {
                             WorkspacePhase::SetupReady
                         };
                         if command.state == CommandState::Unknown {
-                            if command
-                                .command
-                                .args
-                                .get(project_assignment::MANAGER_LAUNCH_ARG)
-                                .is_some()
-                                || command
-                                    .command
-                                    .args
-                                    .get(core::api::SWITCH_PROJECT_REVISION_ARG)
-                                    .is_some()
-                            {
-                                project_assignment::check_dispatch(&tx, &command)?;
+                            if managed {
+                                project_assignment::check_dispatch(&tx, &record)?;
                             }
                             if !core::workspace_preparation_transition_allowed(
                                 command.state,
@@ -864,7 +688,7 @@ impl Store {
                                 now,
                                 "command.accepted",
                                 Some(agent_num),
-                                command.command.generation,
+                                command.generation,
                                 command_id,
                                 json!({"command_id": command_id, "reason": "exact_workspace_creation_readback"}),
                             )?);
@@ -878,36 +702,26 @@ impl Store {
                         worktree_identity,
                         checkout_drift,
                     } => {
+                        use eliot_core::WorkspaceHeadIdentity::{Detached, Symbolic};
                         validate_git_oid(&head)?;
-                        let prior = prior_workspace_head_identity(&workspace);
-                        let prior_detached_proof = prior_workspace_detached_drift(&workspace);
-                        let owner = load_agent_by_num(&tx, agent_num)?;
-                        let owner_ready = owner.is_some_and(|agent| {
-                            command.command.generation == Some(agent.generation)
-                                && agent.is_terminal()
-                                && agent.active_turn.is_none()
-                                && agent.workspace.as_deref()
-                                    == Some(workspace.worktree_path.as_str())
-                        });
+                        let (prior, prior_drift) = match previous.previous_creation() {
+                            Some(WorkspaceCreationOutcome::Verified { branch, head, .. }) => {
+                                (Some(Symbolic { branch, head }), None)
+                            }
+                            Some(WorkspaceCreationOutcome::VerifiedDetached {
+                                head,
+                                checkout_drift,
+                                ..
+                            }) => (Some(Detached { head }), checkout_drift),
+                            _ => (None, None),
+                        };
                         let identity_valid = match checkout_drift {
                             Some(drift) => {
                                 let reflog_target = drift.reflog_to.as_bytes();
-                                let inherited = matches!(
-                                    prior,
-                                    Some(core::WorkspaceHeadIdentity::Detached { .. })
-                                ) && prior_detached_proof.as_ref() == Some(&drift);
+                                let inherited = prior_drift.as_ref() == Some(&drift);
                                 let head_valid = if inherited {
-                                    match prior.as_ref() {
-                                        Some(core::WorkspaceHeadIdentity::Detached {
-                                            head: prior_head,
-                                        }) => {
-                                            head == *prior_head
-                                                || prior_detached_start_applied(
-                                                    &tx, agent_num, &workspace,
-                                                )?
-                                        }
-                                        _ => false,
-                                    }
+                                    matches!(&prior, Some(Detached {head: prior_head}) if head == *prior_head)
+                                        || prior_detached_start_applied(&tx, agent_num, &workspace)?
                                 } else {
                                     prior.as_ref() == Some(&drift.prior)
                                         && (head == drift.reflog_to
@@ -918,7 +732,7 @@ impl Store {
                                             .git_checkout
                                             .as_ref()
                                             .is_none_or(|proof| proof.head == drift.reflog_to)
-                                        && drift.native_generation == command.command.generation
+                                        && drift.native_generation == command.generation
                                 };
                                 drift.original_branch == workspace.requested_branch
                                     && !drift.reflog_from.is_empty()
@@ -947,13 +761,7 @@ impl Store {
                             }
                             None => false,
                         };
-                        if !reuse
-                            || command.command.verb != "resume"
-                            || !matches!(
-                                command.state,
-                                CommandState::Accepted | CommandState::Queued
-                            )
-                            || !owner_ready
+                        if !retained
                             || worktree_identity.is_some()
                             || repo_path != workspace.repo_path
                             || repo_common_dir != workspace.repo_common_dir
@@ -968,9 +776,7 @@ impl Store {
                         workspace.phase = WorkspacePhase::Ready;
                     }
                     WorkspaceCreationOutcome::Failed { .. } => {
-                        if old.phase == WorkspacePhase::Unknown
-                            && (reuse || command.command.verb != "launch")
-                        {
+                        if old.phase == WorkspacePhase::Unknown && resume {
                             return Err(Error::new(
                                 ErrorCode::Unknown,
                                 "reused workspace creation cannot settle absent",
@@ -990,9 +796,7 @@ impl Store {
                 let not_started = matches!(&outcome, WorkspaceSetupOutcome::NotStarted { .. });
                 if !(workspace.phase == WorkspacePhase::SetupRunning
                     || not_started && workspace.phase == WorkspacePhase::SetupReady)
-                    || index != workspace.setup_index
-                    || index >= workspace.frozen_setup.len()
-                    || !matches!(command.state, CommandState::Accepted | CommandState::Queued)
+                    || !next_setup(index)
                 {
                     return Err(Error::new(
                         ErrorCode::Unknown,
@@ -1025,20 +829,28 @@ impl Store {
                     }
                 }
             }
-            WorkspaceAction::Cancel(_, _) => {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "workspace cancellation requires its dedicated settlement path",
-                ));
-            }
             WorkspaceAction::Removal(outcome) => {
-                let write_guard = old
-                    .outcome
-                    .as_ref()
-                    .and_then(|value| value.get("removal_write_guard"));
-                if write_guard.is_some()
-                    && !matches!(outcome, WorkspaceRemovalOutcome::Unknown { .. })
+                if command.verb != "worktree.remove"
+                    || command.generation != Some(owner.generation)
+                    || !owner.is_terminal()
+                    || !matches!(
+                        command.state,
+                        CommandState::Dispatched | CommandState::Unknown
+                    )
+                    || !matches!(
+                        workspace.phase,
+                        WorkspacePhase::Removing | WorkspacePhase::Unknown
+                    )
+                    || previous.removal_id() != Some(command_id)
                 {
+                    return Err(Error::new(
+                        ErrorCode::BadState,
+                        "removal settlement requires its exact removing/unknown marker",
+                    ));
+                }
+                // Only legacy rows can have an ACL journal. Recovery must clear it
+                // before a new receipt can replace the original marker.
+                if previous.removal_write_guard.is_some() {
                     return Err(Error::new(
                         ErrorCode::Unknown,
                         "workspace permissions are still unsettled",
@@ -1050,36 +862,19 @@ impl Store {
                         CommandState::Applied
                     }
                     WorkspaceRemovalOutcome::Failed { .. } => {
-                        let previous = workspace
-                            .outcome
-                            .as_ref()
-                            .and_then(|value| value.get("previous_phase"))
-                            .cloned()
-                            .ok_or_else(|| {
-                                Error::new(
-                                    ErrorCode::SourceIntegrity,
-                                    "removal has no previous preparation phase",
-                                )
-                            })?;
-                        let previous: WorkspacePhase =
-                            serde_json::from_value(previous).map_err(|_| {
-                                Error::new(
-                                    ErrorCode::SourceIntegrity,
-                                    "invalid previous removal phase",
-                                )
-                            })?;
-                        if !matches!(
-                            previous,
-                            WorkspacePhase::Ready
+                        workspace.phase = match previous.previous_phase {
+                            Some(
+                                phase @ (WorkspacePhase::Ready
                                 | WorkspacePhase::Failed
-                                | WorkspacePhase::Unknown
-                        ) {
-                            return Err(Error::new(
-                                ErrorCode::SourceIntegrity,
-                                "removal cannot restore an active or removed preparation",
-                            ));
-                        }
-                        workspace.phase = previous;
+                                | WorkspacePhase::Unknown),
+                            ) => phase,
+                            _ => {
+                                return Err(Error::new(
+                                    ErrorCode::SourceIntegrity,
+                                    "removal requires a restorable previous phase",
+                                ));
+                            }
+                        };
                         CommandState::Failed
                     }
                     WorkspaceRemovalOutcome::Unknown { .. } => {
@@ -1093,29 +888,21 @@ impl Store {
                     now,
                     &format!("command.{}", state.as_str()),
                     Some(agent_num),
-                    command.command.generation,
+                    command.generation,
                     command_id,
                     json!({"command_id": command_id, "outcome": marker}),
                 )?);
-                if let Some(write_guard) = write_guard {
-                    marker["removal_write_guard"] = write_guard.clone();
-                }
             }
-            WorkspaceAction::CancelRequest(_) => unreachable!(),
+            WorkspaceAction::CancelRequest(_) | WorkspaceAction::Cancel(_, _) => unreachable!(),
         }
         workspace.outcome = Some(marker);
         workspace.updated_at = now;
-        let mut restored_workspace = None;
         if let Some(state) = result_state {
-            restored_workspace =
-                settle_preparation_command(&tx, &workspace, state, now, &mut events)?;
+            // Only cancellation can restore the previous generation.
+            settle_preparation_command(&tx, &workspace, state, now, &mut events)?;
         }
-        if let Some(restored) = restored_workspace {
-            workspace = restored;
-        } else {
-            persist_workspace(&tx, &old, &workspace)?;
-            events.push(workspace_event(&tx, &workspace, now)?);
-        }
+        persist_workspace(&tx, &old, &workspace)?;
+        events.push(workspace_event(&tx, &workspace, now)?);
         if removal && workspace.phase == WorkspacePhase::Removed {
             close_finished_workspace_process_source(&tx, agent_num, target, now, &mut events)?;
         }

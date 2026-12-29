@@ -54,15 +54,10 @@ impl Store {
                 {
                     return Ok(None);
                 }
-                let outcome = workspace.outcome.as_ref();
-                let retained = outcome
-                    .and_then(|value| value.get("worktree_identity"))
-                    .and_then(Value::as_str);
-                if let Some(retained) = retained {
+                let marker = workspace.marker();
+                if let Some(retained) = marker.worktree_identity {
                     Some(retained.to_owned())
-                } else if agent.state.is_terminal()
-                    && outcome.is_some_and(|value| value["reuse"].as_bool() == Some(true))
-                {
+                } else if agent.state.is_terminal() && marker.reuse == Some(true) {
                     self.resumed_worktree_creation_identity(&workspace, &artifact.identity)?
                 } else {
                     None

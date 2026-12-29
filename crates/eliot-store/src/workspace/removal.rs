@@ -16,21 +16,17 @@ pub(crate) fn workspace_removal_fence_tx(
         ));
     }
 
-    let marker = workspace
-        .outcome
-        .as_ref()
-        .filter(|outcome| outcome["stage"] == "removal");
-    let marker_command_id = marker
-        .and_then(|outcome| outcome["command_id"].as_str())
-        .map(str::to_owned);
-    if marker.is_some() && marker_command_id.is_none() {
+    let marker = workspace.marker();
+    let marker_command_id = marker.removal_id();
+    if marker.stage == Some("removal") && marker_command_id.is_none() {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "workspace removal marker has no exact command ID",
         ));
     }
 
-    if let Some(command_id) = marker_command_id.as_deref()
+    let uncertain = marker.failure_may_have_effect();
+    if let Some(command_id) = marker_command_id
         && let Some(command) = load_command_record(connection, command_id)?
     {
         if command.target != Some(agent_num)
@@ -66,7 +62,7 @@ pub(crate) fn workspace_removal_fence_tx(
                     .outcome
                     .as_ref()
                     .is_some_and(worktree_failure_may_have_effect)
-                    || marker.is_some_and(worktree_failure_may_have_effect) =>
+                    || uncertain =>
             {
                 return Ok(Some(command_id.to_owned()));
             }
@@ -87,13 +83,12 @@ pub(crate) fn workspace_removal_fence_tx(
         && !(matches!(
             workspace.phase,
             WorkspacePhase::Ready | WorkspacePhase::Failed
-        ) && marker.is_some_and(|marker| {
-            marker["result"]["state"] == "failed" && !worktree_failure_may_have_effect(marker)
-        }))
+        ) && marker.result["state"] == "failed"
+            && !uncertain)
     {
         // A retained marker can prove a refusal after command pruning.
         // Missing or uncertain settlement stays fenced.
-        return Ok(Some(command_id));
+        return Ok(Some(command_id.to_owned()));
     }
 
     let mut statement = connection
@@ -162,16 +157,7 @@ pub(crate) fn workspace_removal_fence_tx(
 }
 
 fn worktree_failure_may_have_effect(outcome: &Value) -> bool {
-    let dispatched = outcome
-        .get("native_git_write_dispatched")
-        .and_then(Value::as_bool);
-    let result = outcome.get("result").unwrap_or(outcome);
-    dispatched == Some(true)
-        || (dispatched.is_none()
-            && matches!(
-                result["code"].as_str(),
-                Some("platform_io" | "store_io" | "source_integrity")
-            ))
+    core::WorkspaceMarker::read(outcome).failure_may_have_effect()
 }
 
 impl Store {
@@ -206,14 +192,12 @@ impl Store {
         marker: &Value,
     ) -> Result<Option<RetainedRemoval>> {
         // Older markers omit the two scope fields. Never ignore a mismatch.
-        if marker["stage"] != "removal"
-            || marker["result"]["state"] != "failed"
-            || marker.get("start_command_id").is_some_and(|v| v != start)
-            || marker.get("generation").is_some_and(|v| v != generation)
+        let receipt = core::WorkspaceMarker::read(marker);
+        if receipt.result["state"] != "failed" || !receipt.matches_removal_scope(start, generation)
         {
             return Ok(None);
         }
-        let Some(id) = marker["command_id"].as_str() else {
+        let Some(id) = receipt.removal_id() else {
             return Ok(None);
         };
         let Some(record) = load_command_record(conn, id)? else {
@@ -230,18 +214,12 @@ impl Store {
             && cmd.verb == "worktree.remove"
             && cmd.state == CommandState::Failed
             && target == Some(generation);
-        let uncertain = worktree_failure_may_have_effect(marker)
+        let uncertain = receipt.failure_may_have_effect()
             || cmd
                 .outcome
                 .as_ref()
                 .is_some_and(worktree_failure_may_have_effect);
-        if !exact {
-            return Ok(None);
-        }
-        if uncertain {
-            return Ok(Some(RetainedRemoval::CheckGit(cmd.id)));
-        }
-        Ok(None)
+        Ok((exact && uncertain).then_some(RetainedRemoval::CheckGit(cmd.id)))
     }
 }
 

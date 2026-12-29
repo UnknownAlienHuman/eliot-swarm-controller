@@ -149,12 +149,7 @@ pub(crate) fn load_workspace_by_path(
 }
 
 pub(crate) fn workspace_cancel_requested(workspace: &WorkspacePreparation) -> bool {
-    workspace
-        .outcome
-        .as_ref()
-        .and_then(|outcome| outcome.get("cancel_requested"))
-        .and_then(Value::as_bool)
-        == Some(true)
+    workspace.marker().cancel_requested == Some(true)
 }
 
 impl Store {

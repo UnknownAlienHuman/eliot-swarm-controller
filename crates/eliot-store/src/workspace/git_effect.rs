@@ -3,8 +3,11 @@ use super::removal::require_no_unsettled_workspace_writer;
 use super::*;
 
 pub(crate) fn preserve_native_git_write_marker(previous: Option<&Value>, outcome: &mut Value) {
-    if let Some(marker) = previous.and_then(|value| value.get("native_git_write_dispatched")) {
-        outcome["native_git_write_dispatched"] = marker.clone();
+    if let Some(dispatched) = previous
+        .map(core::WorkspaceMarker::read)
+        .and_then(|m| m.native_git_write_dispatched)
+    {
+        outcome["native_git_write_dispatched"] = json!(dispatched);
     }
 }
 
@@ -33,25 +36,18 @@ fn set_workspace_git_effect_marker(
 
 pub(crate) fn preserve_worktree_creation_identity(previous: Option<&Value>, outcome: &mut Value) {
     let prior = previous
-        .and_then(|value| value.get("worktree_identity"))
-        .and_then(Value::as_str)
-        .or_else(|| {
-            previous
-                .and_then(|value| value.get("result"))
-                .and_then(|result| result.get("worktree_identity"))
-                .and_then(Value::as_str)
-        });
-    let current = outcome
-        .get("result")
-        .and_then(|result| result.get("worktree_identity"))
-        .and_then(Value::as_str);
-    if let Some(identity) = prior.or(current) {
-        outcome["worktree_identity"] = Value::String(identity.to_owned());
+        .map(core::WorkspaceMarker::read)
+        .and_then(core::WorkspaceMarker::creation_identity);
+    if let Some(identity) = prior.or_else(|| outcome["result"]["worktree_identity"].as_str()) {
+        outcome["worktree_identity"] = json!(identity);
     }
 }
 
 pub(crate) fn preserve_workspace_stop_id(previous: Option<&Value>, outcome: &mut Value) {
-    if let Some(id) = previous.and_then(|value| value["stop_command_id"].as_str()) {
+    if let Some(id) = previous
+        .map(core::WorkspaceMarker::read)
+        .and_then(|m| m.stop_command_id)
+    {
         outcome["stop_command_id"] = json!(id);
     }
 }
@@ -82,24 +78,21 @@ impl Store {
         let agent = parse_agent_id(&expected.agent)?;
         let old = load_workspace(&tx, agent)?
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace preparation disappeared"))?;
-        let mut next = old.clone();
-        let outcome = next
-            .outcome
-            .as_mut()
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "workspace removal marker is absent"))?;
+        let marker = old.marker();
         if old != *expected
             || old.phase != WorkspacePhase::Unknown
-            || !outcome.contains_key("removal_write_guard")
-            || outcome.get("stage").and_then(Value::as_str) != Some("removal")
-            || outcome.get("command_id").and_then(Value::as_str) != Some(command_id)
+            || marker.removal_write_guard.is_none()
+            || marker.removal_id() != Some(command_id)
         {
             return Err(Error::new(
                 ErrorCode::BadState,
                 "workspace removal marker changed",
             ));
         }
-        outcome.remove("removal_write_guard");
+        let mut next = old.clone();
+        if let Some(outcome) = next.outcome.as_mut().and_then(Value::as_object_mut) {
+            outcome.remove("removal_write_guard");
+        }
         persist_workspace(&tx, &old, &next)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(next)
@@ -158,32 +151,10 @@ impl Store {
             ));
         }
         project_assignment::check_dispatch(&tx, &command)?;
-        let outcome = workspace.outcome.as_ref();
-        let stage = outcome
-            .and_then(|value| value.get("stage"))
-            .and_then(Value::as_str);
-        let reuse = outcome
-            .and_then(|value| value.get("reuse"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        let resume_previous = outcome
-            .and_then(|value| value.get("resume_previous"))
-            .is_some();
-        if reuse && resume_previous {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "retained Resume readback does not start a native Git mutation",
-            ));
-        }
-        let creation_identity = stage == Some("creation")
-            && workspace.start_command_id == command_id
-            && command.command.verb == "launch"
-            && !reuse;
-        let removal_identity = stage == Some("removal")
-            && outcome
-                .and_then(|value| value.get("command_id"))
-                .and_then(Value::as_str)
-                == Some(command_id)
+        let marker = workspace.marker();
+        let creation_identity = workspace.creation_reuse(&command.command) == Some(false);
+        let removal_identity = marker.removal_id() == Some(command_id)
+            && marker.resume_previous.is_none()
             && command.command.verb == "worktree.remove";
         if !creation_identity && !removal_identity {
             return Err(Error::new(
@@ -248,16 +219,9 @@ impl Store {
             workspace.phase,
             WorkspacePhase::Creating | WorkspacePhase::Removing | WorkspacePhase::Unknown
         );
-        match outcome
-            .and_then(|value| value.get("native_git_write_dispatched"))
-            .and_then(Value::as_bool)
-        {
-            Some(true) if native_phase => {
-                commit_transaction(tx, &self.write_faulted)?;
-                return Ok(WorkspaceGitReservation::MayHaveBegun);
-            }
-            None if native_phase => {
-                // Old in-flight rows have no explicit no-dispatch proof.
+        match marker.native_git_write_dispatched {
+            // An old in-flight row without the flag is not a no-dispatch proof.
+            Some(true) | None if native_phase => {
                 commit_transaction(tx, &self.write_faulted)?;
                 return Ok(WorkspaceGitReservation::MayHaveBegun);
             }

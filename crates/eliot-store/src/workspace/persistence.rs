@@ -163,6 +163,34 @@ fn last_available_git_observation(
     }))
 }
 
+fn retain_checkout(previous: core::WorkspaceMarker<'_>, marker: &mut Value) {
+    if let Some(dispatched) = previous.native_git_write_dispatched {
+        marker["native_git_write_dispatched"] = json!(dispatched);
+    }
+    if let Some(identity) = previous
+        .creation_identity()
+        .or_else(|| marker["result"]["worktree_identity"].as_str())
+    {
+        marker["worktree_identity"] = json!(identity);
+    }
+}
+
+pub(super) fn preparation_marker(previous: core::WorkspaceMarker<'_>, mut marker: Value) -> Value {
+    retain_checkout(previous, &mut marker);
+    // Setup replaces result, not the creation evidence needed by the next resume.
+    let current = core::WorkspaceMarker::read(&marker);
+    let reuse = current.reuse;
+    if let Some(verified) = current.verified_creation.or(previous.verified_creation) {
+        marker["verified_creation"] = verified.clone();
+    }
+    if reuse == Some(true)
+        && let Some(saved) = previous.resume_previous
+    {
+        marker["resume_previous"] = saved.clone();
+    }
+    marker
+}
+
 pub(super) fn removal_marker(
     tx: &Transaction<'_>,
     agent: i64,
@@ -170,11 +198,11 @@ pub(super) fn removal_marker(
     command_id: &str,
     outcome: &WorkspaceRemovalOutcome,
 ) -> Result<Value> {
-    let previous = workspace.outcome.as_ref();
+    let previous = workspace.marker();
     let mut marker = json!({
         "stage": "removal", "command_id": command_id, "result": outcome,
         "start_command_id": workspace.start_command_id, "generation": workspace.target_generation,
-        "previous_phase": previous.and_then(|value| value.get("previous_phase"))
+        "previous_phase": previous.previous_phase
     });
     if matches!(outcome, WorkspaceRemovalOutcome::Unknown { code, .. }
         if code == "workspace_git_drain_unknown")
@@ -182,8 +210,8 @@ pub(super) fn removal_marker(
         marker["result"]["where"] = json!("workspace.remove.git_drain");
         marker["result"]["origin"] = json!(core::FailureOrigin::Swarm);
     }
-    if let Some(tip) = previous.and_then(|value| value.get("branch_tip_before_remove")) {
-        marker["branch_tip_before_remove"] = tip.clone();
+    if let Some(tip) = previous.branch_tip_before_remove {
+        marker["branch_tip_before_remove"] = json!(tip);
     }
     if matches!(
         outcome,
@@ -195,9 +223,10 @@ pub(super) fn removal_marker(
         marker["last_available_git_observation"] =
             last_available_git_observation(tx, agent, workspace)?;
     }
-    preserve_native_git_write_marker(previous, &mut marker);
-    preserve_worktree_creation_identity(previous, &mut marker);
-    preserve_workspace_stop_id(previous, &mut marker);
+    retain_checkout(previous, &mut marker);
+    if let Some(stop) = previous.stop_command_id {
+        marker["stop_command_id"] = json!(stop);
+    }
     Ok(marker)
 }
 
@@ -223,10 +252,7 @@ pub(super) fn apply_removed_workspace(
     let absent_before_remove = !branch_retained
         && *directory_absent_before_remove
         && *branch_absent_before_remove
-        && workspace
-            .outcome
-            .as_ref()
-            .is_some_and(|marker| marker["native_git_write_dispatched"].as_bool() == Some(false));
+        && workspace.marker().native_git_write_dispatched == Some(false);
     if repo_common_dir != &workspace.repo_common_dir
         || worktree_path != &workspace.worktree_path
         || branch != &workspace.requested_branch
@@ -247,13 +273,13 @@ pub(super) fn apply_removed_workspace(
 
 impl Store {
     pub fn is_legacy_missing_branch_removal(outcome: &Value, command_id: &str) -> bool {
-        outcome["stage"] == "removal"
-            && outcome["command_id"].as_str() == Some(command_id)
-            && outcome["native_git_write_dispatched"].as_bool() == Some(false)
-            && outcome.get("removal_write_guard").is_none()
-            && outcome["result"]["state"] == "unknown"
-            && outcome["result"]["code"] == "source_integrity"
-            && outcome["result"]["message"] == "removed workspace branch was not retained"
+        let marker = core::WorkspaceMarker::read(outcome);
+        marker.removal_id() == Some(command_id)
+            && marker.native_git_write_dispatched == Some(false)
+            && marker.removal_write_guard.is_none()
+            && marker.result["state"] == "unknown"
+            && marker.result["code"] == "source_integrity"
+            && marker.result["message"] == "removed workspace branch was not retained"
     }
 }
 
@@ -358,13 +384,8 @@ pub(crate) fn reconcile_no_write_removal_tx(
     let mut workspace = proof.clone();
     let (state, outcome) = match readback {
         crate::RemovalEvidence::Present => {
-            let previous = proof
-                .outcome
-                .as_ref()
-                .and_then(|marker| marker["previous_phase"].as_str());
-            workspace.phase = match previous {
-                Some("ready") => WorkspacePhase::Ready,
-                Some("failed") => WorkspacePhase::Failed,
+            workspace.phase = match proof.marker().previous_phase {
+                Some(phase @ (WorkspacePhase::Ready | WorkspacePhase::Failed)) => phase,
                 _ => return Ok(None),
             };
             (

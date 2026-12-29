@@ -88,6 +88,130 @@ pub struct WorkspacePreparation {
     pub updated_at: i64,
 }
 
+/// Borrowed view of the Agent checkout receipt. Keep the original JSON for
+/// exact replay, compare-and-swap and restoration, including unrecognized keys.
+/// A missing flag is not evidence that an operation was never dispatched.
+#[derive(Clone, Copy)]
+pub struct WorkspaceMarker<'a> {
+    raw: &'a Value,
+    pub stage: Option<&'a str>,
+    pub reuse: Option<bool>,
+    pub native_git_write_dispatched: Option<bool>,
+    pub cancel_requested: Option<bool>,
+    pub stop_command_id: Option<&'a str>,
+    pub command_id: Option<&'a str>,
+    pub previous_phase: Option<WorkspacePhase>,
+    pub branch_tip_before_remove: Option<&'a str>,
+    pub removal_write_guard: Option<&'a Value>,
+    pub reason: Option<&'a str>,
+    pub worktree_identity: Option<&'a str>,
+    pub resume_previous: Option<&'a Value>,
+    pub result: &'a Value,
+    pub verified_creation: Option<&'a Value>,
+}
+
+impl WorkspacePreparation {
+    pub fn marker(&self) -> WorkspaceMarker<'_> {
+        WorkspaceMarker::read(self.outcome.as_ref().unwrap_or(&Value::Null))
+    }
+
+    /// A legacy receipt may omit reuse. The exact start, not the absence of
+    /// that field, identifies a fresh launch or a retained checkout.
+    pub fn creation_reuse(&self, start: &crate::Command) -> Option<bool> {
+        let marker = self.marker();
+        if marker.stage != Some("creation")
+            || start.id != self.start_command_id
+            || start.target.as_deref() != Some(&self.agent)
+            || start.generation?.checked_add(1)? != self.target_generation
+        {
+            return None;
+        }
+        let resume = match start.verb.as_str() {
+            "launch" if start.generation == Some(0) && marker.resume_previous.is_none() => false,
+            "resume" => true,
+            _ => return None,
+        };
+        if marker.raw.get("reuse").is_some() {
+            marker.reuse.filter(|&stored| stored == resume)
+        } else if !resume || marker.resume_previous.is_some_and(Value::is_object) {
+            Some(resume)
+        } else {
+            None
+        }
+    }
+}
+
+impl<'a> WorkspaceMarker<'a> {
+    pub fn read(value: &'a Value) -> Self {
+        let stage = value["stage"].as_str();
+        let result = &value["result"];
+        let verified = stage == Some("creation")
+            && matches!(
+                result["state"].as_str(),
+                Some("verified" | "verified_detached")
+            );
+        Self {
+            raw: value,
+            stage,
+            reuse: value["reuse"].as_bool(),
+            native_git_write_dispatched: value["native_git_write_dispatched"].as_bool(),
+            cancel_requested: value["cancel_requested"].as_bool(),
+            stop_command_id: value["stop_command_id"].as_str(),
+            command_id: value["command_id"].as_str(),
+            previous_phase: value
+                .get("previous_phase")
+                .and_then(|phase| WorkspacePhase::deserialize(phase).ok()),
+            branch_tip_before_remove: value["branch_tip_before_remove"].as_str(),
+            removal_write_guard: value.get("removal_write_guard"),
+            reason: value["reason"].as_str(),
+            worktree_identity: value["worktree_identity"].as_str(),
+            resume_previous: value.get("resume_previous"),
+            result,
+            verified_creation: verified
+                .then_some(result)
+                .or_else(|| value.get("verified_creation")),
+        }
+    }
+
+    pub fn no_write_creation(self) -> bool {
+        self.stage == Some("creation") && self.native_git_write_dispatched == Some(false)
+    }
+
+    pub fn removal_id(self) -> Option<&'a str> {
+        self.command_id.filter(|_| self.stage == Some("removal"))
+    }
+
+    pub fn matches_removal_scope(self, start: &str, generation: i64) -> bool {
+        self.raw.get("start_command_id").is_none_or(|v| v == start)
+            && self.raw.get("generation").is_none_or(|v| v == generation)
+    }
+
+    pub fn failure_may_have_effect(self) -> bool {
+        match self.native_git_write_dispatched {
+            Some(dispatched) => dispatched,
+            // Old command failures could store the result directly.
+            None => matches!(
+                self.raw.get("result").unwrap_or(self.raw)["code"].as_str(),
+                Some("platform_io" | "store_io" | "source_integrity")
+            ),
+        }
+    }
+
+    pub fn previous_creation(self) -> Option<WorkspaceCreationOutcome> {
+        let previous = Self::read(&self.resume_previous?["outcome"]);
+        WorkspaceCreationOutcome::deserialize(previous.verified_creation?).ok()
+    }
+
+    pub fn previous_start(self) -> Option<&'a str> {
+        self.resume_previous?["start_command_id"].as_str()
+    }
+
+    pub fn creation_identity(self) -> Option<&'a str> {
+        self.worktree_identity
+            .or_else(|| self.result["worktree_identity"].as_str())
+    }
+}
+
 impl WorkspacePreparationInput {
     /// Bind frozen Git inputs to the execution that owns this operation.
     /// The Git port uses the Attempt id in the subject field for Task work.

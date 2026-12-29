@@ -564,19 +564,13 @@ pub(crate) fn settle_preparation_command(
             "workspace start is already settled or dispatched",
         ));
     }
-    let native_dispatched = workspace
-        .outcome
-        .as_ref()
-        .and_then(|value| value.get("native_git_write_dispatched"))
-        .and_then(Value::as_bool);
-    let mut outcome = json!({"stage": "workspace", "native_dispatched": native_dispatched, "target_generation": workspace.target_generation, "detail": workspace.outcome});
-    preserve_worktree_creation_identity(workspace.outcome.as_ref(), &mut outcome);
-    if matches!(state, CommandState::Failed | CommandState::Unknown)
-        && let Some(result) = workspace
-            .outcome
-            .as_ref()
-            .and_then(|value| value.get("result"))
-    {
+    let marker = workspace.marker();
+    let mut outcome = json!({"stage": "workspace", "native_dispatched": marker.native_git_write_dispatched, "target_generation": workspace.target_generation, "detail": workspace.outcome});
+    if let Some(identity) = marker.creation_identity() {
+        outcome["worktree_identity"] = json!(identity);
+    }
+    if matches!(state, CommandState::Failed | CommandState::Unknown) {
+        let result = marker.result;
         for key in [
             "code",
             "message",

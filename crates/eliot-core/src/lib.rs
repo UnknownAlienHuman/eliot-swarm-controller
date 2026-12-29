@@ -192,6 +192,7 @@ pub use workspace::{
     GitBaseline, GitCommit, GitHintPage, GitPathStatus, GitSnapshot, GitUpstreamMoved,
     GitUpstreamTip, GitWorkProbe, PROJECT_POLICY_APPLIED_ARG, WorkspaceBranchDrift,
     WorkspaceCancelOutcome, WorkspaceCreationOutcome, WorkspaceDetachedDrift, WorkspaceGitCheckout,
-    WorkspaceHeadIdentity, WorkspacePhase, WorkspacePreparation, WorkspacePreparationInput,
-    WorkspaceRemovalOutcome, WorkspaceSetup, WorkspaceSetupArg, WorkspaceSetupOutcome,
+    WorkspaceHeadIdentity, WorkspaceMarker, WorkspacePhase, WorkspacePreparation,
+    WorkspacePreparationInput, WorkspaceRemovalOutcome, WorkspaceSetup, WorkspaceSetupArg,
+    WorkspaceSetupOutcome,
 };
