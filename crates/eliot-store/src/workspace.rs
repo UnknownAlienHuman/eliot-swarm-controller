@@ -20,7 +20,6 @@ pub(crate) fn unwritten_removal_phase(
         matches!(phase, WorkspacePhase::Ready | WorkspacePhase::Failed)
             && marker.removal_id() == Some(id)
             && marker.native_git_write_dispatched == Some(false)
-            && marker.removal_write_guard.is_none()
     })
 }
 

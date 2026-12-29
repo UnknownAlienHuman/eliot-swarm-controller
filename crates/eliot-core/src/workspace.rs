@@ -102,7 +102,6 @@ pub struct WorkspaceMarker<'a> {
     pub command_id: Option<&'a str>,
     pub previous_phase: Option<WorkspacePhase>,
     pub branch_tip_before_remove: Option<&'a str>,
-    pub removal_write_guard: Option<&'a Value>,
     pub reason: Option<&'a str>,
     pub worktree_identity: Option<&'a str>,
     pub resume_previous: Option<&'a Value>,
@@ -152,7 +151,6 @@ impl<'a> WorkspaceMarker<'a> {
                 .get("previous_phase")
                 .and_then(|phase| WorkspacePhase::deserialize(phase).ok()),
             branch_tip_before_remove: value["branch_tip_before_remove"].as_str(),
-            removal_write_guard: value.get("removal_write_guard"),
             reason: value["reason"].as_str(),
             worktree_identity: value["worktree_identity"].as_str(),
             resume_previous: value.get("resume_previous"),
