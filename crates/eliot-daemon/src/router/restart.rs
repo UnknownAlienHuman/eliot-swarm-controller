@@ -1,6 +1,239 @@
 use super::*;
 use crate::rpc_latency::StoreChecks as _;
-use eliot_core::api::{DaemonShutdownRequest, DaemonShutdownResponse, ShutdownMode};
+use eliot_core::api::{
+    DaemonShutdownRequest, DaemonShutdownResponse, ShutdownMode, WindowRequest, WindowResponse,
+};
+
+#[cfg(windows)]
+use eliot_client::platform::windows as win;
+
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct Windows {
+    peers: HashMap<u32, win::ProcessHandle>,
+    idle: Option<Instant>,
+    stop_work: bool,
+}
+
+#[derive(Default)]
+struct Work {
+    active: bool,
+    names: Vec<String>,
+    stops: Vec<Value>,
+    tasks: Vec<Value>,
+}
+
+impl Router {
+    fn drain_work(&self, details: bool) -> Result<Work> {
+        let s = self.inner.store.readers().snapshot()?;
+        use eliot_core::AttemptStatus::{Running, Starting, Stopping};
+        use eliot_store::TaskPublicationWork::*;
+        let mut work = Work::default();
+        let mut tasks = std::collections::BTreeMap::new();
+        for id in s.task_result_work_keys()? {
+            tasks.insert(id, "Check");
+        }
+        let (steps, _) = s.task_publication_work(now_ms(), &mut HashMap::new())?;
+        for step in steps {
+            let id = match step {
+                Candidate { .. } => continue,
+                Step { id, .. } => s.integration_step(&id)?.candidate.author.task,
+                Checkpoint { id, .. } => match s.task_checkpoint_step(&id)? {
+                    Some(c) => c.input.scope.task,
+                    None => continue,
+                },
+            };
+            tasks.insert(id, "Integration");
+        }
+        let active = s.has_active_work()?;
+        for c in s.restart_command_blockers(i64::MAX)? {
+            if c.state != "dispatched" && (c.verb == "send" || is_start_verb(&c.verb)) {
+                let target = c.agent.unwrap_or_default();
+                work.names
+                    .push(format!("Queued {} · {target} · {}", c.verb, c.id));
+            }
+        }
+        work.active = active || !work.names.is_empty() || !tasks.is_empty();
+        if !details {
+            return Ok(work);
+        }
+        let policy = self.secret_policy_snapshot();
+        let mut agents = s.list_nonterminal_agents(PAGE_MAX)?;
+        let total = s.count_nonterminal_agents()? as usize;
+        let mut after = agents.last().map(|a| a.id.clone());
+        while agents.len() < total {
+            let (page, _) = s.list_agents(after.as_deref(), PAGE_MAX)?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.id.clone());
+            agents.extend(page.into_iter().filter(|a| {
+                !a.state.is_terminal() && !a.observe_only && a.state != AgentState::Unknown
+            }));
+        }
+        for a in agents {
+            if active && a.state != AgentState::Idle {
+                let name = policy.payload_text(a.name.as_deref().unwrap_or(&a.harness));
+                let state = if a.state == AgentState::Waiting {
+                    "waiting for your approval"
+                } else {
+                    "working"
+                };
+                let turn = a.active_turn.as_deref().unwrap_or_default();
+                let (id, generation) = (&a.id, a.generation);
+                work.names
+                    .push(format!("{name} · {id} #{generation} {state} {turn}"));
+            }
+            if !s.agent_has_active_stop(&a.id, a.generation)? {
+                work.stops.push(json!({"id":ulid::Ulid::generate().to_string(),"verb":"stop","target":a.id,
+                    "expected_generation":a.generation,"expected_turn_id":a.active_turn,"args":{"force":false}}));
+            }
+        }
+        if active {
+            let root = crate::workspaces::task_cleanup_root_key(&self.inner.data_root);
+            let mut scopes = s.task_runtime_recovery_intents()?;
+            for id in s.task_controller_keys(now_ms(), &root)? {
+                if let Some((scope, _)) = s.next_task_runtime_intent(&id, i64::MAX)? {
+                    scopes.push(scope);
+                }
+            }
+            for scope in scopes {
+                if let Some(i) = s.task_runtime_intent(&scope)?
+                    && matches!(i.attempt.status, Starting | Running | Stopping)
+                    && (!i.owner_wait || i.process_identity.is_some())
+                {
+                    tasks.insert(scope.task, "Attempt");
+                }
+            }
+            if tasks.is_empty() && work.names.is_empty() {
+                work.names
+                    .push("Turn or Attempt awaiting confirmation".into());
+            }
+        }
+        for (id, kind) in tasks {
+            let (mut task, def) = s.task_definition(&id)?;
+            task.set_title(&def.goal, &policy);
+            let (title, rev, generation) = (task.title.unwrap_or_default(), task.rev, task.r#gen);
+            work.names
+                .push(format!("{kind} · {title} · Task {id} r{rev} #{generation}"));
+            // Store withdraws Stop as soon as a pause is pending, even
+            // while integration is still reconciling the external effect.
+            if s.task_decisions(&id, now_ms())?
+                .iter()
+                .flat_map(|g| &g.choices)
+                .any(|a| a.method == "task.stop")
+            {
+                work.tasks.push(json!({"id":ulid::Ulid::generate().to_string(),"task_id":id,
+                    "expected_rev":task.rev,"reason":"Stopped by the Owner on close. Resume the Task to continue."}));
+            }
+        }
+        Ok(work)
+    }
+
+    pub(super) async fn window(
+        &self,
+        params: RpcParams<'_, WindowRequest>,
+        peer: Option<&OwnerProcess>,
+    ) -> Result<RpcReply<WindowResponse>> {
+        #[cfg(not(windows))]
+        {
+            let _ = (params, peer);
+            Err(Error::new(ErrorCode::Unsupported, "Windows only"))
+        }
+        #[cfg(windows)]
+        {
+            let pid = peer
+                .and_then(|p| p.pid)
+                .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "Missing desktop peer"))?;
+            let reply = self.visit_windows(Some((pid, params.decode()?))).await?;
+            RpcReply::encode_internal(reply, "Invalid window response")
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn visit_windows(
+        &self,
+        request: Option<(u32, WindowRequest)>,
+    ) -> Result<WindowResponse> {
+        use WindowRequest::*;
+        let (owned, startup) = *DESKTOP.get().expect("daemon startup");
+        let mut reply = WindowResponse::default();
+        let root = &self.inner.data_root;
+        let mut windows = match self.inner.windows.try_lock() {
+            Ok(w) => w,
+            Err(_) if request.is_none() => return Ok(reply),
+            Err(_) => self.inner.windows.lock().await,
+        };
+        windows.peers.retain(|_, p| {
+            win::observed_process_state(p).ok() != Some(eliot_core::ProcessState::Exited)
+        });
+        let mode = self.inner.mode.load(Ordering::SeqCst);
+        reply.draining = matches!(mode, MODE_DRAIN | MODE_FORCE | MODE_RESTART);
+        match request {
+            Some((_, Startup(set))) => reply.startup = startup(root, set).await?,
+            None if owned && mode == MODE_DRAIN && windows.peers.is_empty() => {
+                // A launch admitted just before the drain can leave another idle Agent.
+                let work = self.drain_work(true)?;
+                if windows.stop_work || !work.active {
+                    self.stop_window_work(work).await?;
+                }
+            }
+            _ if !owned || reply.draining => (),
+            Some((pid, Open)) => {
+                let (process, ..) = win::open_observed_process(pid)?;
+                windows.peers.insert(pid, process);
+                windows.idle = None;
+            }
+            _ if mode != MODE_OPEN => (),
+            Some((pid, _)) if windows.peers.len() > 1 => {
+                windows.peers.remove(&pid);
+            }
+            Some((pid, _)) if !windows.peers.contains_key(&pid) => (),
+            None if !windows.peers.is_empty() => (),
+            _ => {
+                let Ok(_update) = self.inner.restart_writes.try_read() else {
+                    return Ok(reply);
+                };
+                let idle = windows.idle.get_or_insert_with(Instant::now);
+                let due = request.is_some() || idle.elapsed() >= Duration::from_secs(30);
+                let work = self.drain_work(due)?;
+                if work.active || due {
+                    windows.idle = None;
+                }
+                if !due || startup(root, None).await? {
+                    return Ok(reply);
+                }
+                let stop = matches!(&request, Some((_, Stop(names))) if *names == work.names);
+                if work.active && !stop {
+                    reply.work = work.names;
+                } else {
+                    let drain = json!({"id":ulid::Ulid::generate().to_string(),"mode":"drain"});
+                    self.shutdown(RpcParams::new(&drain), &Principal::Owner)
+                        .await?;
+                    // The tick reads again after the drain fence, including
+                    // work admitted between the dialog and the receipt.
+                    windows.stop_work = stop;
+                    windows.peers.clear();
+                    if request.is_none() {
+                        self.response_finished(true);
+                    }
+                    reply.ending = true;
+                }
+            }
+        }
+        Ok(reply)
+    }
+
+    #[cfg(windows)]
+    async fn stop_window_work(&self, work: Work) -> Result<()> {
+        for task in work.tasks {
+            self.task_stop(RpcParams::new(&task), &Principal::Owner)
+                .await?;
+        }
+        for stop in work.stops {
+            Box::pin(self.submit(&stop, &Principal::Owner, "daemon.window")).await?;
+        }
+        Ok(())
+    }
+}
 
 const RESTART_LEASE: Duration = Duration::from_secs(120);
 const RESTART_SEAL_GRACE: Duration = Duration::from_secs(10);
@@ -150,7 +383,8 @@ impl Router {
             MODE_DRAIN if self.inner.shutdown_ready.load(Ordering::SeqCst) => {
                 // The exit gate repeats the bounded status checks so a
                 // blocker omitted from the response cannot end the drain.
-                Ok(self.status_blockers().await?.is_empty()
+                Ok(!self.drain_work(false)?.active
+                    && self.status_blockers().await?.is_empty()
                     && !self.inference_workers_active()
                     && self.inner.cleanup_worker.lock_recover().is_none())
             }
@@ -177,6 +411,14 @@ impl Router {
 
     pub(crate) fn background_admission_open(&self) -> bool {
         self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN
+    }
+
+    // Update quiescence keeps its own lossless handoff policy.
+    pub(super) fn task_admission_open(&self) -> bool {
+        matches!(
+            self.inner.mode.load(Ordering::SeqCst),
+            MODE_OPEN | MODE_QUIESCE
+        )
     }
 
     pub(super) async fn shutdown(

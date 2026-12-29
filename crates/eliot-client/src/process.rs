@@ -11,12 +11,25 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-/// Locate the Swarm executable packaged beside the current client.
+/// The updater runs a staged desktop from the installed release directory.
 pub fn sibling_swarm_executable() -> Result<PathBuf> {
-    let mut executable = std::env::current_exe()
+    let client = std::env::current_exe()
         .map_err(|error| crate::io_error("locate current executable", error))?;
-    executable.set_file_name(format!("swarm{}", std::env::consts::EXE_SUFFIX));
-    Ok(executable)
+    let name = format!("swarm{}", std::env::consts::EXE_SUFFIX);
+    let sibling = client.with_file_name(&name);
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    let release = std::env::current_dir()
+        .map_err(|error| crate::io_error("locate working directory", error))?
+        .join(&name);
+    if release.is_file() {
+        return Ok(release);
+    }
+    Err(Error::new(
+        ErrorCode::NotFound,
+        format!("{name} not found beside the client or in its working directory"),
+    ))
 }
 
 /// Exchange one JSON frame delimited by stdin EOF with a sibling helper.

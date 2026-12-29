@@ -28,13 +28,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use eliot_core::Command;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     AgentGetRequest, AgentGetResponse, AgentListOrder, AgentListRequest, CommandSubmitResponse,
-    ProfileListResponse, ProfileSummary, ReparentResponse,
+    ProfileListResponse, ProfileSummary, ReparentResponse, WindowRequest,
 };
 use windows_reactor::*;
 
@@ -262,6 +262,8 @@ enum FocusTarget {
 /// Messages are plain owned data so background workers can return them.
 #[derive(Clone, Debug)]
 enum Message {
+    WindowChoice(ContentDialogResult),
+    WindowReply(Result<Vec<String>, String>),
     DialogFocus(u64, u8),
     DialogFocusFallback(u64, u8),
     DialogClosed(u64),
@@ -288,10 +290,7 @@ enum Message {
     RevealFinished(u64, Option<String>, Fallible<()>),
 }
 
-/// The input to the single desktop window: the workspace, the saved window
-/// placement its first frame opens with, and the size note that remembers
-/// the last observed window size for the one `[desktop]` write after the
-/// window closes.
+/// Workspace and saved window layout for the first frame.
 #[derive(Clone)]
 struct DesktopInput {
     /// `--workspace`, when given.
@@ -302,37 +301,11 @@ struct DesktopInput {
     bounds: Option<windows_reactor::WindowPlacement>,
     /// `[desktop] panels`, read with `window`.
     panels: Option<crate::settings::Panels>,
-    close_note: CloseNote,
 }
 
 impl PartialEq for DesktopInput {
     fn eq(&self, other: &Self) -> bool {
         self.workspace == other.workspace
-    }
-}
-
-/// The data directory the one `[desktop]` write after the window closes
-/// goes to: the window names it once it is known. The size and place come
-/// from the closing window's placement ([`crate::window_place`]). Shared
-/// with [`run`], which outlives the component.
-#[derive(Clone, Default)]
-struct CloseNote(Arc<Mutex<Option<PathBuf>>>);
-
-impl PartialEq for CloseNote {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl CloseNote {
-    fn set_data_dir(&self, data_dir: PathBuf) {
-        if let Ok(mut note) = self.0.lock() {
-            *note = Some(data_dir);
-        }
-    }
-
-    fn data_dir(&self) -> Option<PathBuf> {
-        self.0.lock().ok().and_then(|note| note.clone())
     }
 }
 
@@ -347,6 +320,8 @@ struct DesktopApp {
     /// A notice for the owner above the composer, until dismissed.
     alert: Option<String>,
     dialog: dialog_ui::Focus,
+    closing: Option<Result<Vec<String>, String>>,
+    close_busy: bool,
     /// The `[desktop]` preferences (theme, what opens at start).
     prefs: crate::settings::Preferences,
     /// A preferences write is running (see `save_preferences`).
@@ -365,8 +340,6 @@ struct DesktopApp {
     /// The saved outer bounds Reactor restores before the first show
     /// (constant; Reactor reads only the first declaration).
     initial_bounds: Option<windows_reactor::WindowPlacement>,
-    /// Where the window's close write goes (see [`CloseNote`]).
-    close_note: CloseNote,
     /// The size class and docking result the size observer last posted.
     layout: split_ui::Layout,
     /// `[desktop]` was read.
@@ -863,6 +836,8 @@ impl Component for DesktopApp {
             status: "Connecting to the daemon…".to_owned(),
             alert: None,
             dialog: dialog_ui::Focus::default(),
+            closing: None,
+            close_busy: false,
             // The saved panel widths from the first frame, as the daemon's
             // read will report them.
             prefs: crate::settings::Preferences {
@@ -873,7 +848,6 @@ impl Component for DesktopApp {
             prefs_rev: 0,
             startup_done: false,
             focus_held: None,
-            close_note: input.close_note.clone(),
             preferred_window: input.window.map(|window| (window.width, window.height)),
             initial_bounds: input.bounds,
             // The first frame's guess from the saved size and panel widths,
@@ -1010,7 +984,6 @@ impl Component for DesktopApp {
         if let Err(error) = crate::elements::install() {
             app.status = error;
         }
-        app.note_data_dir();
         if let Ok(data_dir) = app.data_dir.clone() {
             let _start = app.start_connection(data_dir, 0, context);
         }
@@ -1030,6 +1003,21 @@ impl Component for DesktopApp {
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
         let here = self.location();
         match message {
+            Message::WindowChoice(answer) => match (answer, self.closing.take()) {
+                (ContentDialogResult::Primary, Some(_)) => crate::window_place::close(),
+                (ContentDialogResult::Secondary, Some(Ok(work))) => {
+                    self.request_window_close(WindowRequest::Stop(work), context)
+                }
+                _ => {}
+            },
+            Message::WindowReply(reply) => {
+                self.close_busy = false;
+                if matches!(&reply, Ok(work) if work.is_empty()) {
+                    crate::window_place::close();
+                } else {
+                    self.closing = Some(reply);
+                }
+            }
             Message::DialogClosed(epoch) => {
                 if self.dialog.epoch == epoch {
                     self.dialog_key(crate::shortcuts::PopoverKey::Escape, context);
@@ -1079,22 +1067,49 @@ impl Component for DesktopApp {
     }
 }
 
-/// Run the single desktop window. Blocks while the WinUI message loop runs;
-/// closing the window disconnects the UI, never the Agent. The window opens
-/// at the saved size, place and maximized state (`[desktop] window`, read
-/// from the settings file before it exists); afterwards its last normal
-/// size and place and its maximized state persist once into `[desktop]`,
-/// only when they differ from the saved value.
+impl DesktopApp {
+    fn request_window_close(&mut self, request: WindowRequest, context: &ComponentContext<Self>) {
+        if self.close_busy || self.closing.is_some() {
+            return;
+        }
+        let Ok(root) = self.data_dir.clone() else {
+            return crate::window_place::close();
+        };
+        self.close_busy = true;
+        let bounds = crate::window_place::current(self.preferred_window);
+        let _task = context.spawn_background(move |_| {
+            let reply = client::block_on(async {
+                tokio::time::timeout(eliot_client::startup::STARTUP_RPC_TIMEOUT, async {
+                    if let Some(bounds) = bounds
+                        && let Err(e) = crate::settings::save_window_on_close(&root, bounds).await
+                        && e.code != ErrorCode::Unavailable
+                    {
+                        return Err(e);
+                    }
+                    eliot_client::startup::window(&root, request).await
+                })
+                .await
+            });
+            Message::WindowReply(match reply {
+                Ok(Ok(reply)) => Ok(reply.work),
+                Ok(Err(e)) if e.code == ErrorCode::DaemonUpdateInProgress => Ok(Vec::new()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("Swarm hasn't answered. Work may still be running.".into()),
+            })
+        });
+    }
+}
+
+/// The placement hook lives as long as the WinUI message loop.
 pub fn run(workspace: Option<PathBuf>) -> Result<(), String> {
     let saved = client::data_dir()
         .ok()
         .map(|data_dir| crate::settings::saved_desktop(&data_dir))
         .unwrap_or_default();
     let window = saved.window;
-    let close_note = CloseNote::default();
-    // On this thread, which creates the window (Reactor runs WinUI here).
-    let placement = crate::window_place::install(window);
-    let result = App::run_component::<DesktopApp>(DesktopInput {
+    let _hook =
+        crate::window_place::install(window).inspect_err(|error| crate::startup::note(error));
+    App::run_component::<DesktopApp>(DesktopInput {
         workspace,
         window,
         bounds: crate::window_place::initial_bounds(
@@ -1105,43 +1120,6 @@ pub fn run(workspace: Option<PathBuf>) -> Result<(), String> {
             ),
         ),
         panels: saved.panels,
-        close_note: close_note.clone(),
     })
-    .map_err(|error| error.to_string());
-    let closed = match placement {
-        Ok(hook) => hook.finish(),
-        Err(error) => {
-            crate::startup::note(&error);
-            None
-        }
-    };
-    // Without a read placement the saved place stays as it was, and so
-    // does the saved size without a normal size in bounds.
-    let size = closed
-        .map(|closed| (closed.width, closed.height))
-        .filter(|&(width, height)| {
-            eliot_core::api::desktop_window_in_bounds(width, height, None, None)
-        })
-        .or(window.map(|saved| (saved.width, saved.height)));
-    if let (Some(data_dir), Some((width, height))) = (close_note.data_dir(), size) {
-        let placement = crate::settings::WindowPlacement {
-            width,
-            height,
-            x: closed
-                .map(|closed| closed.x)
-                .or(window.and_then(|saved| saved.x)),
-            y: closed
-                .map(|closed| closed.y)
-                .or(window.and_then(|saved| saved.y)),
-            maximized: closed.map_or(window.is_some_and(|saved| saved.maximized), |closed| {
-                closed.maximized
-            }),
-        };
-        if let Err(error) =
-            client::block_on(crate::settings::save_window_on_close(&data_dir, placement))
-        {
-            crate::startup::note(&format!("window placement not saved: {error}"));
-        }
-    }
-    result
+    .map_err(|error| error.to_string())
 }

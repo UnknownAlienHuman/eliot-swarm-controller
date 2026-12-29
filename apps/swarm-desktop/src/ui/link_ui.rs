@@ -2,7 +2,7 @@
 //! that fails asks it (`daemon.status`), and when no daemon answers and its
 //! Owner did not stop it, the desktop starts it again through the startup
 //! path it opened with ([`DesktopApp::start_connection`], whose
-//! `ensure_running` starts one only when none is reachable, and the data
+//! `open_window` starts one only when none is reachable, and the data
 //! directory's lock admits one daemon). Only a start that may succeed when
 //! tried again is retried, with growing pauses up to a cap; a calm notice
 //! above the composer counts the attempts. A daemon its Owner stopped
@@ -372,7 +372,6 @@ impl DesktopApp {
             self.monitor.data = Monitor::default();
         }
         self.data_dir = Ok(candidate.clone());
-        self.note_data_dir();
         self.link.candidate = true;
         self.retry_startup(context);
         self.set_status(format!("Starting Swarm in {}", candidate.display()));

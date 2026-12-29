@@ -508,6 +508,10 @@ async fn start_owned_inner(
         std::ffi::OsStr::new("daemon"),
         std::ffi::OsStr::new("--foreground"),
     ];
+    #[cfg(windows)]
+    if !use_stand_owner && previous.as_ref().is_some_and(|info| info.desktop) {
+        args.push(std::ffi::OsStr::new("--desktop"));
+    }
     if let Some(attempt) = attempt {
         args.extend([
             std::ffi::OsStr::new("--upgrade-attempt"),

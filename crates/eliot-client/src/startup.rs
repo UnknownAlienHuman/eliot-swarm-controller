@@ -1,6 +1,8 @@
 //! Shared CLI/desktop startup using the same private daemon and readiness RPC.
 
 use eliot_core::ErrorCode;
+#[cfg(windows)]
+use eliot_core::api::{WindowRequest, WindowResponse};
 use std::path::Path;
 use std::time::Duration;
 
@@ -29,9 +31,42 @@ pub(crate) fn unreachable_before_admission(code: &str) -> bool {
     matches!(code, "unavailable" | "platform_io" | "data_dir_unavailable")
 }
 
+#[cfg(windows)]
+pub async fn window(data_dir: &Path, request: WindowRequest) -> Result<WindowResponse> {
+    crate::client_call_typed(data_dir, "daemon.window", &request).await
+}
+
+#[cfg(windows)]
+pub async fn open_window(data_dir: &Path, executable: &Path) -> Result<bool> {
+    if !crate::client_is_owner(data_dir)? {
+        return Err(Error::new(ErrorCode::NotAllowed, "Owner required"));
+    }
+    let mut repaired = false;
+    loop {
+        repaired |= start(data_dir, executable, true).await?;
+        let Some(info) = crate::daemon_info(data_dir)? else {
+            continue;
+        };
+        match window(data_dir, WindowRequest::Open).await {
+            Ok(reply) if !reply.draining => return Ok(repaired),
+            Ok(_) => {}
+            Err(error) if error.code == ErrorCode::Unsupported => return Ok(repaired),
+            Err(error) if !crate::owner_stopped(data_dir) && crate::daemon_alive(&info)? => {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
+        crate::process::wait_for_daemon_exit(&info).await;
+    }
+}
+
 /// Start the supplied Swarm executable only when no daemon is reachable.
 /// Returns whether startup observed the daemon restore the root ACL.
 pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<bool> {
+    start(data_dir, swarm_executable, false).await
+}
+
+async fn start(data_dir: &Path, swarm_executable: &Path, desktop: bool) -> Result<bool> {
     // daemon.status is Owner-only. Use the same target-bound identity parser
     // as RPC calls so scoped Agent identities remain Agents and malformed role
     // context fails closed before this preflight.
@@ -77,7 +112,7 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
     if acl_problem.is_none() && probe(data_dir).await? {
         return Ok(false);
     }
-    let (started, supervised) = start_daemon_process(swarm_executable, data_dir).await?;
+    let (started, supervised) = start_daemon_process(swarm_executable, data_dir, desktop).await?;
     if supervised {
         // The supervisor needs the operator lock to start its selected image.
         drop(startup);
@@ -308,7 +343,11 @@ fn supervisor_running(root: &Path) -> Result<bool> {
 }
 
 /// Return the diagnostic start time and whether the supervisor owns startup.
-pub async fn start_daemon_process(executable: &Path, data_dir: &Path) -> Result<(u128, bool)> {
+pub async fn start_daemon_process(
+    exe: &Path,
+    data_dir: &Path,
+    _desktop: bool,
+) -> Result<(u128, bool)> {
     // Owner stop is acknowledged before the daemon releases its lock. Read the
     // recorded identity before the marker, which the next daemon clears before
     // publishing its own identity.
@@ -350,9 +389,9 @@ pub async fn start_daemon_process(executable: &Path, data_dir: &Path) -> Result<
         "--foreground"
     };
     #[cfg(windows)]
-    crate::platform::windows::start_background_daemon_executable(executable, data_dir, action)?;
+    crate::platform::windows::start_background_daemon_executable(exe, data_dir, action, _desktop)?;
     #[cfg(not(windows))]
-    crate::start_detached_daemon(executable, data_dir, action)
+    crate::start_detached_daemon(exe, data_dir, action)
         .map_err(|error| crate::io_error("start background daemon", error))?;
     Ok((started, supervised))
 }

@@ -156,6 +156,10 @@ pub struct DaemonInfo {
     pub rpc_protocol: Option<u64>,
     #[serde(default)]
     pub supports_rpc_intent: bool,
+    /// Origin for product replacement only; attaching never adopts a daemon.
+    #[cfg(windows)]
+    #[serde(default)]
+    pub desktop: bool,
 }
 
 impl DaemonInfo {

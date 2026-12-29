@@ -841,6 +841,9 @@ mod writer {
             admit_launch_intent(intent: &PendingLaunch, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, now: i64) -> Result<Admission>;
             admit_provider_attention_notices(now: i64, policy: &eliot_core::SecretPolicy) -> Result<Vec<eliot_store::Admission>>;
             admit_switch_launch(brief: &PreparedSwitchBrief, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, checkout: SwitchLaunchCheckout<'_>, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Admission>;
+            admit_task_aggregate_reviewer(candidate: &eliot_store::TaskAggregateReview, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str, now: i64) -> Result<Vec<Event>>;
+            admit_task_analyst(subject: &eliot_core::AnalysisSubject, scan: &SecretScanKey, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str, now: i64) -> Result<Change<bool>>;
+            admit_task_reviewer(scope: &CommandScope, subject: &TaskVerdictSubject, choices: &[TaskAnalysisRoute], now: i64) -> Result<Vec<Event>>;
             adopt_external_task(principal: &str, request: &TaskAdoptRequest, claim: &TaskClaimInput, accepted_project: &ProjectRegistrationView, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskAdoptResponse>>;
             advance_context_notes_cursor(seq: i64) -> Result<()>;
             advance_task_infra_retry(task: &str, now: i64) -> Result<Vec<Event>>;
@@ -878,6 +881,7 @@ mod writer {
             commit_acl_repair_notice(notice: &eliot_core::api::NotifyDefinitionArgs, now: i64) -> Result<Event>;
             commit_observe_event(agent: Option<&str>, generation: Option<i64>, kind: &str, data: Value, now: i64) -> Result<Event>;
             continue_due_provider_task(task: &str, hold: Option<&str>, reactions_enabled: bool, now: i64) -> Result<Vec<Event>>;
+            continue_task_retained_route(refused: &CommandScope, now: i64) -> Result<Vec<Event>>;
             create_task_from_launch(launch: &SubmitCommand, definition: TaskDefinition, expected_revisions: (i64, i64), binding: Option<TaskLaunchBinding>, check_binding: Option<TaskLaunchCheckBinding>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             create_task_from_trigger(trigger: eliot_store::TriggerAdmission<'_>, request: &TaskCreateRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             detach_chats(principal: &str, request: &ChatDetachRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
@@ -1128,9 +1132,6 @@ mod writer {
             record_task_workspace_process(scope: &CommandScope, process: &ProcessIdentity;) -> ();
             acknowledge_interrupt(id: &str, reported_command: Option<&str>, reported_turn: Option<&str>, still_queued: Option<&Value>;) -> Vec<Event>;
             acknowledge_task_export_notice(notice: &TaskExportNotice) -> ();
-            admit_task_aggregate_reviewer(candidate: &eliot_store::TaskAggregateReview, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str;) -> Vec<Event>;
-            admit_task_analyst(subject: &eliot_core::AnalysisSubject, scan: &SecretScanKey, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str;) -> Change<bool>;
-            admit_task_reviewer(scope: &CommandScope, subject: &TaskVerdictSubject, choices: &[TaskAnalysisRoute];) -> Vec<Event>;
             advance_work_truth_cursor(event: &Event, skip: Option<&str>;) -> Vec<Event>;
             apply_agent_config(command_id: &str;) -> AgentConfig;
             apply_agent_config_native(command_id: &str; native_model: Option<String>, native_effort: Option<String>) -> AgentConfig;
@@ -1170,7 +1171,6 @@ mod writer {
             confirm_revoked_task_workspace(stop: &CommandScope, workspace_process: Option<&ProcessIdentity>, present: bool;) -> ();
             confirm_task_workspace(scope: &CommandScope, worktree_identity: Option<&str>;) -> ();
             confirm_branch_retirement(row: &GitResource, artifact: &ArtifactView) -> ();
-            continue_task_retained_route(refused: &CommandScope;) -> Vec<Event>;
             decide_task_stop_callback(callback: &TaskStopCallback, live_until: Instant, capture: Option<&TaskTurnCapture>) -> Change<TaskStopDecision>;
             decide_task_stop_without_capture(callback: &TaskStopCallback, live_until: Instant) -> Option<Change<TaskStopDecision>>;
             defer_git_resource(id: &str, wait: &OwnerWait;) -> ();

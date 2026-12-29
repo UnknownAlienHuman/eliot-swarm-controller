@@ -222,6 +222,14 @@ impl Router {
         auth_login::authorize_local(method, &principal, owner_peer.as_ref(), remote.is_some())?;
         let operation = registered_method(method);
         validate_rpc_intent(method, operation, intent)?;
+        // An open desktop can reconnect to a replacement between two reads.
+        #[cfg(windows)]
+        if method == "auth.desktop.poll"
+            && let Some(peer) = &owner_peer
+        {
+            let open = eliot_core::api::WindowRequest::Open;
+            self.visit_windows(Some((peer.process_id(), open))).await?;
+        }
         let owner_process = (matches!(principal, Principal::Owner)
             && operation.is_some_and(|method| method.mutates))
         .then(|| self.owner_process(owner_peer.as_ref()));
@@ -358,7 +366,9 @@ impl Router {
         }
         let operation =
             operation.ok_or_else(|| discovery::unavailable_method(method, &principal))?;
-        let _write = if operation.mutates && operation.handler != MethodHandler::DaemonShutdown {
+        let window = operation.handler == MethodHandler::DaemonWindow;
+        let fenced = !window && operation.handler != MethodHandler::DaemonShutdown;
+        let _write = if operation.mutates && fenced {
             let guard = self.inner.restart_writes.read().await;
             if self.is_restart_requested() {
                 if operation.is_launch(&params) {
@@ -383,7 +393,8 @@ impl Router {
         };
         // The variable worker includes the audit in its group commit.
         // Its handler audits refusals before the worker through the FIFO.
-        if operation.handler != MethodHandler::VarSet
+        if !window
+            && operation.handler != MethodHandler::VarSet
             && let Some(process) = context.owner_process
         {
             let mutation_id = params

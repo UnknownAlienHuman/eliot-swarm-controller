@@ -156,7 +156,12 @@ pub(crate) async fn run_daemon(
         }
         #[cfg(any(windows, target_os = "linux"))]
         Some(DaemonAction::RunScheduledDaemon) => {
-            super::autostart::run_scheduled_daemon(&data_dir).await
+            super::autostart::run_scheduled_daemon(
+                &data_dir,
+                #[cfg(windows)]
+                args.desktop,
+            )
+            .await
         }
         #[cfg(target_os = "linux")]
         None if args.container_supervisor => {
@@ -195,7 +200,16 @@ pub(crate) async fn run_daemon(
                 Ok((bridge.port(), Some(tokio::spawn(bridge.serve()))))
             };
             use eliot_daemon::crash::RestartManager;
-            eliot_daemon::run_with_agent_mcp(data_dir, args.upgrade_attempt.as_deref(), bridge)
+            let daemon = eliot_daemon::run_with_agent_mcp(
+                data_dir,
+                args.upgrade_attempt.as_deref(),
+                bridge,
+                #[cfg(windows)]
+                (args.desktop, |path, set| {
+                    Box::pin(super::autostart::windows::startup(path, set))
+                }),
+            );
+            daemon
                 .await
                 .map(|restart| if restart { RestartManager::RESTART } else { 0 })
                 .map_err(|error| {
@@ -915,7 +929,7 @@ pub(crate) async fn start_daemon(data_dir: &Path, json_output: bool) -> Result<u
     }
     let executable = std::env::current_exe()
         .map_err(|error| Failure::new(1, format!("cannot locate Eliot executable: {error}")))?;
-    let (start_ms, _) = eliot_client::startup::start_daemon_process(&executable, data_dir)
+    let (start_ms, _) = eliot_client::startup::start_daemon_process(&executable, data_dir, false)
         .await
         .map_err(Failure::for_read)?;
     let log_path = data_dir.join("logs").join("daemon.log");

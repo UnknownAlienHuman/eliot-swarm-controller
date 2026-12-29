@@ -819,6 +819,11 @@ fn task_sections(snapshot: &TaskGetResponse) -> Vec<KeyedView> {
             ],
         ),
     )];
+    if task.held_reason.as_deref() == Some("blocked:owner_stop") {
+        items.push(KeyedView::new("resume", wrapped(&format!(
+            "Stopped by the Owner. To continue: swarm task resume --task-id {} --expected-rev {}", task.task_id, task.rev
+        ))));
+    }
     let Some(detail) = &snapshot.detail else {
         return items;
     };

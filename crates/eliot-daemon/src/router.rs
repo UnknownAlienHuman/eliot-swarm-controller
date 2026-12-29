@@ -87,6 +87,17 @@ pub(crate) use wake::run_background_wakes;
 pub(crate) use work_truth::{run_task_exports, run_work_truth};
 pub(crate) use worker_status::WorkerReporter;
 
+#[cfg(windows)]
+pub type DesktopLaunch = (
+    bool,
+    fn(
+        &std::path::Path,
+        Option<eliot_core::api::LogonChange>,
+    ) -> futures_util::future::BoxFuture<'_, Result<bool>>,
+);
+#[cfg(windows)]
+pub(crate) static DESKTOP: OnceLock<DesktopLaunch> = OnceLock::new();
+
 // Account wait scope (or a singleton intent ID) and interactive reserve class.
 type LaunchGroup = (String, bool);
 

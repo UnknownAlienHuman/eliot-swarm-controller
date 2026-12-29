@@ -22,6 +22,7 @@ const GOAL: u8 = 10;
 /// The project page's assignment, transfer or note dialog.
 const PROJECT: u8 = 11;
 const TASK_DECISION: u8 = 12;
+const WINDOW_CLOSE: u8 = 13;
 
 pub(super) fn surface(
     context: &mut ViewContext<DesktopApp>,
@@ -77,7 +78,9 @@ pub(super) fn actions(close: View, primary: impl Into<Option<View>>) -> View {
 
 impl DesktopApp {
     pub(super) fn dialog_kind(&self) -> u8 {
-        if self.handoff.open {
+        if self.closing.is_some() {
+            WINDOW_CLOSE
+        } else if self.handoff.open {
             1
         } else if self.menu.confirm.is_some() {
             2
@@ -133,7 +136,7 @@ impl DesktopApp {
     }
 
     pub(super) fn focus_dialog(&self, epoch: u64, tries: u8, context: &ComponentContext<Self>) {
-        if self.dialog.kind == 0 || self.dialog.epoch != epoch {
+        if matches!(self.dialog.kind, 0 | WINDOW_CLOSE) || self.dialog.epoch != epoch {
             return;
         }
         let later = context.sender();
@@ -197,7 +200,37 @@ impl DesktopApp {
             TASK_DECISION => {
                 self.task_update(task_ui::TaskMsg::CloseDecision(self.dialog.epoch), context)
             }
+            WINDOW_CLOSE if !self.close_busy => self.closing = None,
             _ => {}
         }
+    }
+
+    pub(super) fn window_close_dialog(
+        &self,
+        context: &mut ViewContext<DesktopApp>,
+    ) -> Option<ContentDialog> {
+        let reply = self.closing.as_ref()?;
+        let dialog = ContentDialog::new()
+            .is_open(true)
+            .title("Close Swarm?")
+            .default_button(ContentDialogButton::Close)
+            .close_button_text("Cancel")
+            .on_closed(context.callback(Message::WindowChoice));
+        let (dialog, text) = match reply {
+            Err(e) => (dialog.primary_button_text("Close window anyway"), e.clone()),
+            Ok(work) => {
+                let dialog = dialog
+                    .primary_button_text("Keep working in the background")
+                    .secondary_button_text("Stop work and close");
+                let text = format!(
+                    "Swarm will work through the queue and exit after 30 idle seconds. Stopped Tasks stay paused until you resume them.\n• {}",
+                    work.join("\n• ")
+                );
+                (dialog, text)
+            }
+        };
+        let body = controls::body(text).text_wrapping(TextWrapping::Wrap);
+        let scroll = ScrollViewer::new().max_height(tokens::layout::DIALOG_MAX_HEIGHT);
+        Some(dialog.content(scroll.content(body)))
     }
 }

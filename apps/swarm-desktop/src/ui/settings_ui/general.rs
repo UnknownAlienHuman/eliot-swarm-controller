@@ -73,6 +73,21 @@ impl DesktopApp {
                 ),
         )]);
         let widths = self.panel_widths();
+        let logon_row = {
+            let label = "Start Swarm when Windows starts";
+            let (state, loading) = (self.settings.logon, self.settings.logon_busy);
+            let switch = ToggleSwitch::new()
+                .is_on(state.unwrap_or(false))
+                .is_enabled(state.is_some() && !loading && !self.close_busy)
+                .automation_name(label)
+                .on_toggled(
+                    context.callback(move |on| Message::Settings(SettingsMsg::Logon(Some(on)))),
+                );
+            let help = "Keep Swarm running in the background after the window closes";
+            let note = self.settings.logon_error.as_deref().unwrap_or(help);
+            let row = controls::setting_row(label, note, View::from(switch));
+            KeyedView::new(format!("logon:{state:?}:{loading}"), row)
+        };
         StackPanel::new()
             .spacing(tokens::spacing::SM)
             .children((
@@ -113,6 +128,7 @@ impl DesktopApp {
                 ]),
                 controls::card_title("Start and work"),
                 controls::settings_card(vec![
+                    logon_row,
                     KeyedView::new(
                         "startup",
                         controls::setting_row(

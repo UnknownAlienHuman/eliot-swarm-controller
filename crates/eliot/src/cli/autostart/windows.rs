@@ -5,6 +5,7 @@ use super::super::support::{Failure, print_value};
 use super::{canonical_data_dir, canonical_path, io_failure};
 use eliot_client::platform::windows::{current_user_sid_string, windows_command_line};
 use eliot_client::startup::{STARTUP_RPC_TIMEOUT, pause_before_probe};
+use eliot_core::api::LogonChange;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -33,26 +34,70 @@ fn value_name(hash: &str) -> String {
     format!("{VALUE_PREFIX}{}", &hash[..SHORT_HASH_CHARS])
 }
 
-// Name written before 28.12.2026. Only the migration and uninstall paths
-// use it, never a live lookup.
+// Also recognize the legacy name until it is migrated.
 fn retired_value_name(hash: &str) -> String {
     format!("Eliot Swarm Daemon {hash}")
 }
 
 pub(crate) async fn install(root: &Path, json: bool, dry_run: bool) -> Result<u8, Failure> {
-    register(root, json, dry_run, true).await
+    let executable = std::env::current_exe().map_err(|e| io_failure("locate Swarm", e))?;
+    register(root, Some(json), dry_run, Some(&executable)).await
 }
 
 pub(crate) async fn uninstall(root: &Path, json: bool, dry_run: bool) -> Result<u8, Failure> {
-    register(root, json, dry_run, false).await
+    register(root, Some(json), dry_run, None).await
+}
+
+pub(crate) async fn startup(root: &Path, set: Option<LogonChange>) -> eliot_core::Result<bool> {
+    let failed = |e: Failure| eliot_core::Error::new(eliot_core::ErrorCode::Unavailable, e.message);
+    if set.is_some() {
+        let local = eliot_client::platform::windows::account_local_app_data()?;
+        eliot_client::data_dir::refuse_unverified_write(&local)?;
+    }
+    match set {
+        Some(LogonChange::On(executable)) => {
+            let _transition = super::lock_transition(root)?;
+            register(root, Some(false), false, Some(&executable))
+                .await
+                .map_err(failed)?
+        }
+        Some(LogonChange::Off) => super::uninstall(root, false, false).await.map_err(failed)?,
+        None => 0,
+    };
+    Ok(register(root, None, true, None).await.map_err(failed)? != 0)
+}
+
+fn launcher_path(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("swarm.exe"))
+        && validate_path(path, "Swarm executable").is_ok()
 }
 
 async fn register(
     root: &Path,
-    json_output: bool,
+    json_output: Option<bool>,
     dry_run: bool,
-    install: bool,
+    executable: Option<&Path>,
 ) -> Result<u8, Failure> {
+    let executable = if let Some(path) = executable {
+        if !launcher_path(path) {
+            return Err(Failure::new(
+                2,
+                "Windows startup requires an absolute path to swarm.exe",
+            ));
+        }
+        let binary = canonical_path(path, "Swarm executable")?;
+        if !launcher_path(&binary) || !binary.is_file() {
+            return Err(Failure::new(
+                2,
+                "Windows startup requires an installed swarm.exe file",
+            ));
+        }
+        Some(binary)
+    } else {
+        None
+    };
+    let install = executable.is_some();
     let root = canonical_data_dir(root, install && !dry_run, true, Failure::for_read)?;
     let sid = current_user_sid_string().map_err(Failure::for_read)?;
     let hash = registration_hash(&root, &sid)?;
@@ -72,13 +117,35 @@ async fn register(
         "daemon".as_ref(),
         "run-scheduled-daemon".as_ref(),
     ];
-    let executable = std::env::current_exe().map_err(|e| io_failure("locate Swarm", e))?;
-    let command = if install {
-        let args = windows_command_line(&argv).map_err(Failure::for_read)?;
-        let args = String::from_utf16(&args[..args.len() - 1]).expect("validated Unicode paths");
-        let host = canonical_path(&system.join("conhost.exe"), "Windows console host")?;
-        let host = eliot_core::display_path(host.to_str().expect("validated path"));
-        let binary = canonical_path(&executable, "Swarm executable")?;
+    let retired_previous = read_value(&key, &wide(&retired))?;
+    let args = windows_command_line(&argv).map_err(Failure::for_read)?;
+    let args = String::from_utf16(&args[..args.len() - 1]).expect("validated Unicode paths");
+    let host = canonical_path(&system.join("conhost.exe"), "Windows console host")?;
+    let host = eliot_core::display_path(host.to_str().expect("validated path"));
+    let mut enabled = false;
+    for entry in [&previous, &retired_previous].into_iter().flatten() {
+        let image = entry
+            .strip_prefix(&format!(r#""{host}" --headless ""#))
+            .and_then(|s| s.strip_suffix(&format!(r#"" {args}"#)))
+            .map(Path::new)
+            .filter(|p| launcher_path(p))
+            .ok_or_else(|| {
+                Failure::new(
+                    4,
+                    "Unknown startup entry or different data directory. Nothing changed.",
+                )
+            })?;
+        match std::fs::metadata(image) {
+            Ok(meta) if meta.is_file() => enabled = true,
+            Ok(_) => return Err(Failure::new(4, "Windows startup entry is not a file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_failure("inspect Windows startup executable", e)),
+        }
+    }
+    let Some(json_output) = json_output else {
+        return Ok(u8::from(enabled));
+    };
+    let command = if let Some(binary) = &executable {
         let line = format!(r#""{host}" --headless "{}" {args}"#, binary.display());
         if line.encode_utf16().count() > RUN_CHARS {
             return Err(Failure::new(
@@ -91,7 +158,6 @@ async fn register(
         None
     };
 
-    let retired_previous = read_value(&key, &wide(&retired))?;
     let mut retired_removed = false;
     let mut selection_changed = false;
     let state = if dry_run {
@@ -99,6 +165,11 @@ async fn register(
     } else {
         // Legacy scheduled tasks carry the retired long name.
         let legacy_task = remove_legacy(&system, &retired, &hash, &sid, install).await?;
+        if read_value(&key, &value)? != previous
+            || read_value(&key, &wide(&retired))? != retired_previous
+        {
+            return Err(Failure::new(4, "Windows startup changed. Check again."));
+        }
         if previous != command {
             write_value(&key, &value, command.as_deref())?;
             if read_value(&key, &value)? != command {
@@ -116,7 +187,7 @@ async fn register(
             }
             retired_removed = true;
         }
-        if install {
+        if let Some(executable) = &executable {
             selection_changed = super::select_installed_image(&root)?;
             let data = eliot_daemon::DataDir::open_existing(&root).map_err(Failure::for_read)?;
             // schtasks /End can return before the old supervisor releases its lock.
@@ -141,8 +212,8 @@ async fn register(
                 // WMI creates the process outside the installer's Job, even
                 // when the Job does not permit a direct child to break away.
                 eliot_daemon::operator::start_detached_in_directory(
-                    &executable,
-                    executable.parent().expect("current executable"),
+                    executable,
+                    executable.parent().expect("absolute launcher path"),
                     &argv,
                     true,
                     None,

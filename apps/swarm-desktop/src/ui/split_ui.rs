@@ -431,7 +431,7 @@ impl Component for SplitShell {
                 // Until the window is shown the next size observation
                 // tries again.
                 if !self.icon_set {
-                    self.icon_set = crate::app_window::set_icon();
+                    self.icon_set = crate::window_place::prepare() && crate::app_window::set_icon();
                 }
                 // The size the window restores to is read from its
                 // placement as it closes (`window_place`); a minimized

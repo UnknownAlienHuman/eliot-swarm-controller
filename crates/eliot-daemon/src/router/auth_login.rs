@@ -22,10 +22,7 @@ pub(super) fn authorize_local(
     peer: Option<&LocalPeer>,
     remote: bool,
 ) -> Result<()> {
-    if !matches!(
-        method,
-        "auth.login" | "auth.desktop.poll" | "auth.desktop.claim" | "auth.desktop.report"
-    ) {
+    if !matches!(method, "auth.login" | "daemon.window") && !method.starts_with("auth.desktop.") {
         return Ok(());
     }
     require_owner(principal)?;

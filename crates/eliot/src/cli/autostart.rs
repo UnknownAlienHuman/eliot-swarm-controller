@@ -7,7 +7,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(windows)]
-mod windows;
+pub(super) mod windows;
 #[cfg(any(windows, target_os = "linux"))]
 use eliot_daemon::{
     DataDir,
@@ -138,7 +138,10 @@ fn owner_stop_stamp(root: &Path) -> Result<Option<std::time::SystemTime>, Failur
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-pub(super) async fn run_scheduled_daemon(root: &Path) -> Result<u8, Failure> {
+pub(super) async fn run_scheduled_daemon(
+    root: &Path,
+    #[cfg(windows)] mut desktop: bool,
+) -> Result<u8, Failure> {
     use std::time::Duration;
     use tokio::time::{Instant, sleep_until};
 
@@ -265,6 +268,15 @@ pub(super) async fn run_scheduled_daemon(root: &Path) -> Result<u8, Failure> {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        if image.handoff {
+            let previous = eliot_client::daemon_info(root).map_err(Failure::for_read)?;
+            desktop = previous.is_some_and(|old| old.desktop);
+        }
+        #[cfg(windows)]
+        if desktop {
+            command.arg("--desktop");
+        }
         if let Some(attempt) = image.attempt {
             command.args(["--upgrade-attempt", &attempt]);
         }

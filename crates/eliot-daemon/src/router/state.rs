@@ -78,6 +78,8 @@ pub(super) struct RouterInner {
     pub(super) restart_lease: Arc<Mutex<Option<RestartLease>>>,
     pub(super) restart_writes: RwLock<()>,
     pub(super) shutdown_ready: AtomicBool,
+    #[cfg(windows)]
+    pub(super) windows: AsyncMutex<restart::Windows>,
     custody_wake: tokio::sync::Notify,
     pub(super) progress: watch::Sender<u64>,
     pub(super) operation_cancellation: watch::Sender<bool>,
@@ -229,6 +231,8 @@ impl Router {
                 restart_lease: Arc::default(),
                 restart_writes: RwLock::new(()),
                 shutdown_ready: AtomicBool::new(false),
+                #[cfg(windows)]
+                windows: AsyncMutex::default(),
                 custody_wake: tokio::sync::Notify::new(),
                 progress,
                 operation_cancellation,

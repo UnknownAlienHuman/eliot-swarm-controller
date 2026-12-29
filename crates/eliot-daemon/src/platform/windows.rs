@@ -567,7 +567,14 @@ impl LocalPeer {
             .and_then(|name| name.to_str())
             .map(str::to_owned)
             .or_else(|| toolhelp_image_file_name(self.pid))
-            .is_some_and(|name| name.eq_ignore_ascii_case("swarm-desktop.exe"))
+            .is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                name == "swarm-desktop.exe"
+                    || name
+                        .strip_prefix(".swarm-desktop-release-")
+                        .and_then(|s| s.strip_suffix(".exe"))
+                        .is_some_and(|sha| eliot_core::is_lowercase_hex(sha, 64))
+            })
             && interactive_session(self.pid)
     }
 

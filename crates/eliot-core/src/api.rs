@@ -196,8 +196,8 @@ pub use monitor_views::{
 };
 pub use mutations::{
     CommandSubmitRequest, CommandSubmitResponse, DaemonRestartStatusRequest,
-    DaemonRestartStatusResponse, DaemonShutdownRequest, DaemonShutdownResponse,
-    MAX_UPDATE_DRAIN_SECS, ShutdownMode,
+    DaemonRestartStatusResponse, DaemonShutdownRequest, DaemonShutdownResponse, LogonChange,
+    MAX_UPDATE_DRAIN_SECS, ShutdownMode, WindowRequest, WindowResponse,
 };
 pub use native_pages::{
     DiscoverCoverage, DiscoverCustody, DiscoverPage, DiscoverSubject, MAX_DISCOVER_PAGE_BYTES,

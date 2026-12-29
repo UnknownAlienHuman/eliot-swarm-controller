@@ -182,14 +182,19 @@ pub fn start_background_daemon_executable(
     executable: &Path,
     data_dir: &Path,
     action: &str,
+    desktop: bool,
 ) -> Result<()> {
-    let command_line = windows_command_line(&[
+    let mut args = vec![
         executable.as_os_str(),
         OsStr::new("--data-dir"),
         data_dir.as_os_str(),
         OsStr::new("daemon"),
-        OsStr::new(action),
-    ])?;
+    ];
+    if desktop {
+        args.push(OsStr::new("--desktop"));
+    }
+    args.push(OsStr::new(action));
+    let command_line = windows_command_line(&args)?;
     let application = wide_path(executable);
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,

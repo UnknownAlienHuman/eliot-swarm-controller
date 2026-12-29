@@ -152,6 +152,13 @@ impl TaskDispatch {
 }
 
 impl Router {
+    // Selection precedes routing and sometimes a scan. Keep the existing
+    // mode fence through the actual claim, never through preparation.
+    async fn task_claim_admission(&self) -> Option<crate::rpc_latency::StoreAdmission<'_>> {
+        let admission = self.inner.store.admission().await;
+        self.task_admission_open().then_some(admission)
+    }
+
     async fn reconcile_task(
         &self,
         task_id: &str,
@@ -160,6 +167,7 @@ impl Router {
         bus: &Bus,
     ) -> Result<Option<TaskDispatch>> {
         use eliot_store::TaskControllerAction as Action;
+        let claim = admit && self.task_admission_open();
         let task = task_id.to_owned();
         let suppressed = skipped.clone();
         let journal_failed = self
@@ -191,7 +199,7 @@ impl Router {
                     ));
                 }
                 let action = if control.is_none() {
-                    store.task_controller_action(&task, now, admit)?
+                    store.task_controller_action(&task, now, claim)?
                 } else {
                     None
                 };
@@ -233,10 +241,14 @@ impl Router {
         // and custody on the writer before performing an effect.
         let task = task_id.to_owned();
         let cleanup_root = crate::workspaces::task_cleanup_root_key(&self.inner.data_root);
-        self.read_snapshot(move |store| {
-            TaskDispatch::select(store, &task, admit, &skipped, None, &cleanup_root)
-        })
-        .await
+        let dispatch = self
+            .read_snapshot(move |store| {
+                TaskDispatch::select(store, &task, admit, &skipped, None, &cleanup_root)
+            })
+            .await?;
+        Ok(dispatch.filter(|work| {
+            !matches!(work, TaskDispatch::Analysis(_)) || self.task_admission_open()
+        }))
     }
 
     async fn claim_task_aggregate_reviewer(
@@ -251,11 +263,16 @@ impl Router {
             candidate.author_family.as_deref(),
         )?;
 
-        let events = self
-            .inner
-            .store
-            .admit_task_aggregate_reviewer(&candidate, &choices, &operation_id(), &operation_id())
-            .await?;
+        let Some(mut store) = self.task_claim_admission().await else {
+            return Ok(());
+        };
+        let events = store.admit_task_aggregate_reviewer(
+            &candidate,
+            &choices,
+            &operation_id(),
+            &operation_id(),
+            now_ms(),
+        )?;
         self.publish_locked(&events);
         Ok(())
     }
@@ -307,17 +324,17 @@ impl Router {
             admission.route.executor_family.as_deref(),
         )?;
 
-        let change = self
-            .inner
-            .store
-            .admit_task_analyst(
-                &admission.route.subject,
-                &scan,
-                &choices,
-                &operation_id(),
-                &operation_id(),
-            )
-            .await?;
+        let Some(mut store) = self.task_claim_admission().await else {
+            return Ok(());
+        };
+        let change = store.admit_task_analyst(
+            &admission.route.subject,
+            &scan,
+            &choices,
+            &operation_id(),
+            &operation_id(),
+            now_ms(),
+        )?;
         self.publish_locked(&change.events);
         Ok(())
     }
@@ -346,11 +363,10 @@ impl Router {
             op_id: operation_id(),
         };
 
-        let events = self
-            .inner
-            .store
-            .admit_task_reviewer(&scope, &admission.subject, &choices)
-            .await?;
+        let Some(mut store) = self.task_claim_admission().await else {
+            return Ok(());
+        };
+        let events = store.admit_task_reviewer(&scope, &admission.subject, &choices, now_ms())?;
         self.publish_locked(&events);
         Ok(())
     }
@@ -2144,7 +2160,9 @@ impl Router {
             .task_claim_input(&task, Some(AttemptRole::Executor), Some(&mut blocked))
             .await?;
         self.prepare_task_routing().await?;
-        let mut store = self.inner.store.admission().await;
+        let Some(mut store) = self.task_claim_admission().await else {
+            return Ok(());
+        };
         let change = store.claim_task(input, blocked, now_ms())?;
         self.publish_locked(&change.events);
         Ok(())
@@ -2249,11 +2267,10 @@ impl Router {
             Err(error) => return Err(error),
         }
 
-        let events = self
-            .inner
-            .store
-            .continue_task_retained_route(&intent.scope)
-            .await?;
+        let Some(mut store) = self.task_claim_admission().await else {
+            return Ok(());
+        };
+        let events = store.continue_task_retained_route(&intent.scope, now_ms())?;
         self.publish_locked(&events);
         Ok(())
     }
@@ -2279,7 +2296,9 @@ impl Router {
                 .task_claim_input(&task, Some(AttemptRole::Executor), None)
                 .await?;
             self.prepare_task_routing().await?;
-            let mut store = self.inner.store.admission().await;
+            let Some(mut store) = self.task_claim_admission().await else {
+                return Ok(());
+            };
             let events = store.reconcile_task_replacement(&input, now_ms())?;
             (input, events)
         };
@@ -2384,7 +2403,10 @@ impl Router {
         let input = self
             .task_claim_input(task, (!needs_owner).then_some(AttemptRole::Manager), None)
             .await?;
-        let mut store = self.inner.store.admission().await;
+        let mut store = self
+            .task_claim_admission()
+            .await
+            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "Daemon is shutting down"))?;
         store.ensure_task_control_durable()?;
         let change = store.admit_task_manager(caller.as_ref(), request, &input, now_ms())?;
         self.publish_locked(&change.events);

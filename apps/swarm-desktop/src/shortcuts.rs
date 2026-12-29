@@ -50,6 +50,7 @@ pub enum PopoverKey {
 /// What the window acts on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortcut {
+    Close,
     /// Ctrl+N.
     NewTask,
     /// Ctrl+K.
@@ -410,7 +411,7 @@ fn row_menu_key(key: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
         && ((key == VK_F10 && shift) || key == VK_APPS)
 }
 
-fn send(found: Shortcut) {
+pub(crate) fn send(found: Shortcut) {
     NOTIFY.with(|slot| {
         if let Some(notify) = slot.borrow().as_ref() {
             notify(found);

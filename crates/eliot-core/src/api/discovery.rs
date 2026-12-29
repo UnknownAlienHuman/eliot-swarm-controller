@@ -882,6 +882,9 @@ macro_rules! swarm_methods {
             DaemonStatus: "daemon.status", $crate::api::DaemonStatusRequest => $crate::api::DaemonStatusResponse,
                 false, [Owner], false, 30, direct rpc_status(request),
                 checked, "Read daemon liveness, custody and worker health.", {};
+            DaemonWindow: "daemon.window", $crate::api::WindowRequest => $crate::api::WindowResponse,
+                true, [Owner], false, 150, direct window(request, owner_process),
+                "Register or close the local desktop window. Only the last window of an application launch can request shutdown.", {"action":"open"};
             DaemonShutdown: "daemon.shutdown", $crate::api::DaemonShutdownRequest => $crate::api::DaemonShutdownResponse,
                 true, [Owner], false, 150, direct shutdown(request, principal),
                 "Request drain or force shutdown; acknowledgement is not process-exit proof.", {"id":$crate::api::discovery::EXAMPLE_ID,"mode":"drain"};

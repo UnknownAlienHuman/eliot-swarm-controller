@@ -9,6 +9,30 @@ use serde_json::{Map, Value};
 
 pub use crate::SubmitCommand as CommandSubmitRequest;
 
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogonChange {
+    On(std::path::PathBuf),
+    Off,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", content = "value", rename_all = "snake_case")]
+pub enum WindowRequest {
+    Open,
+    Close,
+    Stop(Vec<String>),
+    Startup(Option<LogonChange>),
+}
+
+#[derive(schemars::JsonSchema, Debug, Default, Serialize, Deserialize)]
+pub struct WindowResponse {
+    pub draining: bool,
+    pub ending: bool,
+    pub startup: bool,
+    pub work: Vec<String>,
+}
+
 impl CommandSubmitRequest {
     /// The configure verb also accepts an exact Task Attempt fence in its args.
     pub fn task_configure_scope(&self) -> Result<Option<crate::CommandScope>> {

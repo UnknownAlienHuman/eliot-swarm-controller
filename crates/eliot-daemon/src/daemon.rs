@@ -192,6 +192,9 @@ fn compact_store_with_preflight(
     })
 }
 
+#[cfg(windows)]
+use crate::router::{DESKTOP, DesktopLaunch};
+
 type AgentMcpStartup = (
     NonZeroU16,
     Option<JoinHandle<std::result::Result<(), String>>>,
@@ -203,7 +206,12 @@ pub async fn run_with_agent_mcp(
     path: PathBuf,
     attempt: Option<&str>,
     start_bridge: impl Future<Output = Result<AgentMcpStartup>>,
+    #[cfg(windows)] desktop: DesktopLaunch,
 ) -> Result<bool> {
+    #[cfg(windows)]
+    DESKTOP
+        .set(desktop)
+        .expect("one foreground daemon per process");
     run_with_update(path, attempt, async { start_bridge.await.map(Some) }).await
 }
 
@@ -594,6 +602,7 @@ fn restart_after_stall(root: &Path) -> Result<()> {
         &executable,
         root,
         "--foreground",
+        DESKTOP.get().is_some_and(|launch| launch.0),
     )?;
     #[cfg(not(windows))]
     eliot_client::start_detached_daemon(&executable, root, "--foreground").map_err(failure)?;
@@ -1020,6 +1029,8 @@ async fn spawn_workers(
             daemon_lock,
             listener.endpoint(),
             env!("ELIOT_BUILD_VERSION"),
+            #[cfg(windows)]
+            DESKTOP.get().is_some_and(|d| d.0),
         )?
     };
     logging::record(&policy, "daemon.ready", &[("boot_id", &info.boot_id)], None);
@@ -1459,6 +1470,10 @@ async fn supervise(
         }
         tokio::select! {
             _ = acl_tick.tick(), if cfg!(windows) => {
+                #[cfg(windows)]
+                if let Err(error) = Box::pin(router.visit_windows(None)).await {
+                    logging::record(&policy, "daemon.window_close_failed", &[], Some(&error));
+                }
                 for check in &mut acl_checks {
                     if Instant::now() < check.due {
                         continue;
@@ -1999,7 +2014,8 @@ async fn serve_connection_with_write_timeout(
                     store_timing = timing;
                     let response = match result {
                         Ok(result) => {
-                            arm_shutdown = is_shutdown;
+                            arm_shutdown = is_shutdown
+                                || (request.method == "daemon.window" && result["ending"] == true);
                             #[cfg(debug_assertions)]
                             {
                                 arm_panic =

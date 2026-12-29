@@ -728,6 +728,9 @@ impl Router {
         workers: &mut PublicationWorkers,
         running: &mut HashMap<String, PublicationSlot>,
     ) {
+        if matches!(work, TaskPublicationWork::Candidate { .. }) && !self.task_admission_open() {
+            return;
+        }
         let repository = work.repository().to_owned();
         running.insert(repository.clone(), PublicationSlot::default());
         let router = self.clone();
@@ -928,7 +931,7 @@ impl Router {
         let id = Ulid::generate().to_string();
         let event = {
             let (mut store, _admission) = self.lock_after_task_controls().await?;
-            if publication_stopping(shutdown) {
+            if publication_stopping(shutdown) || !self.task_admission_open() {
                 return Ok(None);
             }
             store.plan_task_integration(&id, candidate, &transport, wake_ticket, now_ms())?

@@ -1222,6 +1222,7 @@ impl DesktopApp {
                     Shortcut::Popover(key) if self.dialog_kind() != 0 => {
                         self.dialog_key(key, context)
                     }
+                    Shortcut::Close => self.request_window_close(WindowRequest::Close, context),
                     _ if self.dialog_kind() != 0 => {}
                     Shortcut::NewTask => self.new_task(context),
                     Shortcut::Back => self.step(false, context),
@@ -2104,14 +2105,6 @@ impl DesktopApp {
         });
     }
 
-    /// Name the data directory the `[desktop]` write after the window
-    /// closes goes to.
-    pub(super) fn note_data_dir(&self) {
-        if let Ok(data_dir) = self.data_dir.clone() {
-            self.close_note.set_data_dir(data_dir);
-        }
-    }
-
     /// After `delay_ms`, start the daemon when needed (Owner only, the
     /// sibling `swarm.exe`), register the checkout `--workspace` named (only
     /// that: registering a project is the owner's explicit act), then read
@@ -2140,7 +2133,7 @@ impl DesktopApp {
                 async {
                     let executable = eliot_client::process::sibling_swarm_executable()?;
                     let acl_repaired =
-                        eliot_client::startup::ensure_running(&data_dir, &executable).await?;
+                        eliot_client::startup::open_window(&data_dir, &executable).await?;
                     let mut discovered = None;
                     if let Some(workspace) = workspace {
                         let request = eliot_core::api::ProjectDiscoverRequest {
@@ -2650,7 +2643,10 @@ impl DesktopApp {
         // sidebar's menu flyout and the attach chooser's button; the
         // confirmation dialog is attached to it (a Reactor 0.101 dialog is
         // an attachment, not a view).
-        let overlay: Option<ContentDialog> = if self.handoff.open {
+        let overlay: Option<ContentDialog> = if let Some(dialog) = self.window_close_dialog(context)
+        {
+            Some(dialog)
+        } else if self.handoff.open {
             self.handoff_dialog(context)
         } else if self.settings.cleanup_confirm {
             self.cleanup_confirmation(context)

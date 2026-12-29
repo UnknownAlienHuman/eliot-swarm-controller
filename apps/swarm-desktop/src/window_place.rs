@@ -11,7 +11,7 @@
 //!
 //! A CBT hook scoped to the UI thread (Microsoft Learn: `SetWindowsHookExW`
 //! with `WH_CBT` and that thread's id, `CBTProc`) sees the WinUI window as
-//! it is created, first activated and destroyed:
+//! it is created and first activated:
 //! - `HCBT_CREATEWND`: the window is noted, unchanged.
 //! - `HCBT_ACTIVATE`, the first one (inside WinUI's first show, before
 //!   XAML draws): a window closed maximized is maximized, and a start asked
@@ -20,11 +20,9 @@
 //!   WinUI's first show (observed live: `start /min` opened a restored
 //!   window over the owner's work); a minimized window restores maximized,
 //!   which Reactor's own maximized placement would not keep.
-//! - `HCBT_DESTROYWND`: its placement (`GetWindowPlacement`) is read once
-//!   for the one `[desktop]` write after the window closes: the normal
-//!   place, the normal client size (the inverse of the creation's frame
-//!   math, so a maximized or minimized window still yields its restored
-//!   size) and the maximized state.
+//!
+//! The close request captures the normal bounds and maximized state while
+//! the window is still live, before releasing the daemon.
 //!
 //! The start's show command (`STARTUPINFO`) also says whether the desktop
 //! may take the foreground: a start minimized, hidden or without activation
@@ -56,27 +54,16 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
 };
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CBT_CREATEWNDW, CallNextHookEx, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
-    GetWindowLongW, GetWindowPlacement, HCBT_ACTIVATE, HCBT_CREATEWND, HCBT_DESTROYWND, HHOOK,
-    IsIconic, IsWindowVisible, KillTimer, SW_HIDE, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
-    SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE, SetTimer, SetWindowPlacement,
-    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_CBT, WINDOWPLACEMENT,
-    WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW,
+    GetWindowLongW, GetWindowPlacement, HCBT_ACTIVATE, HCBT_CREATEWND, HHOOK, IsIconic,
+    IsWindowVisible, KillTimer, PostMessageW, SW_HIDE, SW_MINIMIZE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE, SetTimer,
+    SetWindowPlacement, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_CBT,
+    WINDOWPLACEMENT, WM_CLOSE, WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_EX_WINDOWEDGE,
+    WS_OVERLAPPEDWINDOW,
 };
-
-/// Where the window was when it closed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Closed {
-    /// The normal (restored) outer top-left in physical screen pixels.
-    pub x: i32,
-    pub y: i32,
-    /// The normal (restored) client size in DIPs, as `[desktop] window`
-    /// keeps it.
-    pub width: u32,
-    pub height: u32,
-    pub maximized: bool,
-}
 
 /// The frame styles of WinUI's desktop window (`WS_OVERLAPPEDWINDOW` with
 /// `WS_EX_WINDOWEDGE`, read from the live window), for its outer size
@@ -125,7 +112,6 @@ pub fn initial_bounds(
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
-    static CLOSED: Cell<Option<Closed>> = const { Cell::new(None) };
     /// The window opens maximized at its first activation.
     static MAXIMIZE: Cell<bool> = const { Cell::new(false) };
     /// The start asked for a minimized window (see [`start_show`]).
@@ -139,7 +125,7 @@ static WINDOW_ID: AtomicIsize = AtomicIsize::new(0);
 /// Keyboard focus is held until the window is the foreground window.
 static FOCUS_HELD: AtomicBool = AtomicBool::new(false);
 
-/// The thread's CBT hook; removed by [`Hook::finish`].
+/// The thread's CBT hook, kept for the UI loop.
 pub struct Hook(HHOOK);
 
 /// Install the hook on the UI thread before the window exists, with the
@@ -179,19 +165,16 @@ pub fn install(saved: Option<crate::settings::WindowPlacement>) -> Result<Hook, 
     Ok(Hook(hook))
 }
 
-impl Hook {
-    /// Remove the hook and return where the window was when it closed.
-    pub fn finish(self) -> Option<Closed> {
+impl Drop for Hook {
+    fn drop(&mut self) {
         // SAFETY: the handle came from SetWindowsHookExW on this thread.
         unsafe { UnhookWindowsHookEx(self.0) };
-        CLOSED.take()
     }
 }
 
 /// `CBTProc`: note the WinUI window as it is created; at its first
 /// activation minimize it right after when the start asked so, and maximize
-/// it when it closed maximized; read its placement as it is destroyed;
-/// every event passes on unchanged.
+/// it when it closed maximized. Every event passes on unchanged.
 unsafe extern "system" fn cbt(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let window = wparam as HWND;
     if code == HCBT_CREATEWND as i32 && WINDOW.get().is_null() && is_winui(window) {
@@ -213,11 +196,44 @@ unsafe extern "system" fn cbt(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRES
         if MAXIMIZE.take() {
             maximize(window);
         }
-    } else if code == HCBT_DESTROYWND as i32 && !window.is_null() && window == WINDOW.get() {
-        CLOSED.set(placement(window));
     }
     // SAFETY: passes the event on unchanged.
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+pub fn prepare() -> bool {
+    let Some(w) = crate::app_window::own_window() else {
+        return false;
+    };
+    // SAFETY: the UI thread installs its own window's callback once shown.
+    unsafe { SetWindowSubclass(w, Some(intercept), 1, 0) != 0 }
+}
+
+unsafe extern "system" fn intercept(
+    w: HWND,
+    m: u32,
+    a: WPARAM,
+    b: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if m == WM_CLOSE {
+        crate::shortcuts::send(crate::shortcuts::Shortcut::Close);
+        return 0;
+    }
+    // SAFETY: pass through all other messages, including session end.
+    unsafe { DefSubclassProc(w, m, a, b) }
+}
+
+pub fn close() {
+    let Some(w) = crate::app_window::own_window() else {
+        return;
+    };
+    // SAFETY: release our subclass on this thread before closing the window.
+    unsafe {
+        RemoveWindowSubclass(w, Some(intercept), 1);
+        PostMessageW(w, WM_CLOSE, 0, 0);
+    }
 }
 
 /// The show command the starter asked for, if any (Microsoft Learn:
@@ -401,14 +417,20 @@ fn monitor_info(monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<
     (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
 }
 
-/// The window's normal top-left in screen pixels, its normal client size in
-/// DIPs and whether it is (or, minimized, restores to) maximized.
-fn placement(window: HWND) -> Option<Closed> {
+pub fn current(saved_size: Option<(u32, u32)>) -> Option<crate::settings::WindowPlacement> {
+    let mut value = placement(crate::app_window::own_window()?)?;
+    if !eliot_core::api::desktop_window_in_bounds(value.width, value.height, None, None) {
+        (value.width, value.height) = saved_size?;
+    }
+    Some(value)
+}
+
+fn placement(window: HWND) -> Option<crate::settings::WindowPlacement> {
     let mut placement = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
     };
-    // SAFETY: the window still exists during HCBT_DESTROYWND; length is set.
+    // SAFETY: the UI thread still owns this window; length is set.
     if unsafe { GetWindowPlacement(window, &mut placement) } == 0 {
         return None;
     }
@@ -444,9 +466,9 @@ fn placement(window: HWND) -> Option<Closed> {
         (pixels * 96.0 / f64::from(dpi)).round() as u32
     };
     let show = placement.showCmd as i32;
-    Some(Closed {
-        x: normal.left + dx,
-        y: normal.top + dy,
+    Some(crate::settings::WindowPlacement {
+        x: Some(normal.left + dx),
+        y: Some(normal.top + dy),
         width: dips(normal.right - normal.left, frame.right - frame.left),
         height: dips(normal.bottom - normal.top, frame.bottom - frame.top),
         maximized: show == SW_SHOWMAXIMIZED

@@ -1757,6 +1757,9 @@ pub(crate) struct DaemonArgs {
     /// Run the daemon in this process instead of detaching it.
     #[arg(long)]
     pub(crate) foreground: bool,
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    pub(crate) desktop: bool,
     #[arg(long, hide = true, requires = "foreground")]
     pub(crate) upgrade_attempt: Option<String>,
     /// Stop active turns through normal custody when the update wait expires.

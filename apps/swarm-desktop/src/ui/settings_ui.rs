@@ -348,6 +348,8 @@ pub(super) enum SettingsMsg {
     CloudField(usize, String),
     /// Configure (true) or remove Cloud MCP.
     CloudEnabled(bool),
+    Logon(Option<bool>),
+    LogonRead(Option<bool>, Option<String>),
     /// The Advanced JSON draft of every section.
     AllDraft(String),
     HistoryToggled,
@@ -603,6 +605,9 @@ pub(super) struct SettingsState {
     external_session_error: Option<String>,
     external_session_loading: bool,
     external_session_sequence: u64,
+    logon: Option<bool>,
+    logon_busy: bool,
+    logon_error: Option<String>,
 }
 
 impl SettingsState {
@@ -911,6 +916,41 @@ impl DesktopApp {
         let repairing = self.repairing_settings();
         let s = &mut self.settings;
         match msg {
+            SettingsMsg::Logon(set) => {
+                if s.logon_busy || set.is_some() && (s.logon.is_none() || set == s.logon) {
+                    return;
+                }
+                let Ok(root) = self.data_dir.clone() else {
+                    s.logon_error = Some("Data directory unavailable".to_owned());
+                    return;
+                };
+                s.logon_busy = true;
+                s.logon_error = None;
+                let _task = context.spawn_background(move |_| {
+                    let startup = |value| {
+                        use eliot_core::api::LogonChange;
+                        let req = WindowRequest::Startup(match value {
+                            Some(true) => Some(LogonChange::On(
+                                eliot_client::process::sibling_swarm_executable()?,
+                            )),
+                            Some(false) => Some(LogonChange::Off),
+                            None => None,
+                        });
+                        client::block_on(eliot_client::startup::window(&root, req))
+                            .map(|r| r.startup)
+                    };
+                    let (state, error) = match startup(set) {
+                        Ok(on) => (Some(on), None),
+                        Err(e) => (set.and_then(|_| startup(None).ok()), Some(e.to_string())),
+                    };
+                    Message::Settings(SettingsMsg::LogonRead(state, error))
+                });
+            }
+            SettingsMsg::LogonRead(state, error) => {
+                s.logon_busy = false;
+                s.logon = state;
+                s.logon_error = error;
+            }
             SettingsMsg::CleanupPlan(continuation) => {
                 if s.cleanup_busy {
                     return;
@@ -1972,6 +2012,7 @@ impl DesktopApp {
             self.load_settings(context);
         }
         match self.settings_page {
+            Page::General => self.settings_update(SettingsMsg::Logon(None), context),
             Page::Models => {
                 self.load_profile_list(context);
                 // Model names for the presets, not their ids.
