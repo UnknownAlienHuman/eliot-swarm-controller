@@ -503,13 +503,17 @@ impl Store {
             }
             WorkspaceAction::Creation(outcome) => preparation_marker(
                 previous,
+                old.outcome.as_ref(),
                 json!({"stage": "creation", "reuse": resume, "result": outcome}),
             ),
-            WorkspaceAction::Begin(index) => {
-                preparation_marker(previous, json!({"stage": "setup", "index": index}))
-            }
+            WorkspaceAction::Begin(index) => preparation_marker(
+                previous,
+                old.outcome.as_ref(),
+                json!({"stage": "setup", "index": index}),
+            ),
             WorkspaceAction::Setup(index, outcome) => preparation_marker(
                 previous,
+                old.outcome.as_ref(),
                 json!({"stage": "setup", "index": index, "result": outcome}),
             ),
             WorkspaceAction::Removal(outcome) => {

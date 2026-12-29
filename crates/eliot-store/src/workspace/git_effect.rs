@@ -34,12 +34,21 @@ fn set_workspace_git_effect_marker(
     Ok(())
 }
 
+/// Carry the checkout identity facts across a marker rebuild: the creation
+/// identity and the verified creation evidence the next resume needs to
+/// attribute a switched branch or detached HEAD.
 pub(crate) fn preserve_worktree_creation_identity(previous: Option<&Value>, outcome: &mut Value) {
-    let prior = previous
-        .map(core::WorkspaceMarker::read)
-        .and_then(core::WorkspaceMarker::creation_identity);
-    if let Some(identity) = prior.or_else(|| outcome["result"]["worktree_identity"].as_str()) {
+    let prior = previous.map(core::WorkspaceMarker::read);
+    if let Some(identity) = prior
+        .and_then(core::WorkspaceMarker::creation_identity)
+        .or_else(|| outcome["result"]["worktree_identity"].as_str())
+    {
         outcome["worktree_identity"] = json!(identity);
+    }
+    // The removal dispatch marker already calls this helper, so the fact
+    // survives dispatch and the settled refusal without touching dispatch.
+    if let Some(verified) = prior.and_then(|marker| marker.verified_creation) {
+        outcome["verified_creation"] = verified.clone();
     }
 }
 
@@ -153,9 +162,8 @@ impl Store {
         project_assignment::check_dispatch(&tx, &command)?;
         let marker = workspace.marker();
         let creation_identity = workspace.creation_reuse(&command.command) == Some(false);
-        let removal_identity = marker.removal_id() == Some(command_id)
-            && marker.resume_previous.is_none()
-            && command.command.verb == "worktree.remove";
+        let removal_identity =
+            marker.removal_id() == Some(command_id) && command.command.verb == "worktree.remove";
         if !creation_identity && !removal_identity {
             return Err(Error::new(
                 ErrorCode::BadState,

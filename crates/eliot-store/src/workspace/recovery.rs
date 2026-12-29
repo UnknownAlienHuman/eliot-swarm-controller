@@ -51,6 +51,7 @@ pub(super) fn settle_workspace_cancel_tx(
     };
     let marker = super::persistence::preparation_marker(
         previous,
+        old.outcome.as_ref(),
         json!({"stage": stage, "reuse": start.verb == "resume", "stop_command_id": stop_id,
             "cancel_requested": true, "result": outcome}),
     );

@@ -674,7 +674,7 @@ impl WorkspaceManager {
                     return Ok(());
                 }
                 WorkspacePhase::Creating => {
-                    let reuse = self.creation_reuse(&current)?.ok_or_else(|| {
+                    let reuse = current.marker().reuse.ok_or_else(|| {
                         problem(
                             ErrorCode::Unknown,
                             "workspace creation does not match its start",
@@ -2415,7 +2415,7 @@ impl WorkspaceManager {
         if preparation.phase == WorkspacePhase::Unknown {
             match marker.stage {
                 Some("creation") if marker.cancel_requested != Some(true) => {
-                    let Some(reuse) = self.creation_reuse(preparation)? else {
+                    let Some(reuse) = preparation.marker().reuse else {
                         return Ok(None);
                     };
                     let outcome = if reuse {
@@ -2695,22 +2695,6 @@ impl WorkspaceManager {
         self.inner
             .store
             .read(|snapshot| snapshot.list_pending_workspace_preparations(after, PAGE_SIZE))
-    }
-
-    fn creation_reuse(&self, preparation: &WorkspacePreparation) -> Result<Option<bool>> {
-        if let Some(reuse) = preparation.marker().reuse {
-            return Ok(Some(reuse));
-        }
-        let store = self.inner.store.readers().snapshot()?;
-        Ok(store
-            .get_command(&preparation.start_command_id)?
-            .filter(|start| {
-                matches!(
-                    start.state,
-                    CommandState::Accepted | CommandState::Queued | CommandState::Unknown
-                )
-            })
-            .and_then(|start| preparation.creation_reuse(&start)))
     }
 
     async fn start(&self, id: &str) -> Result<Option<(Agent, WorkspacePreparation)>> {

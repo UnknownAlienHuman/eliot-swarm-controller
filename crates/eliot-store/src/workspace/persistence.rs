@@ -163,20 +163,13 @@ fn last_available_git_observation(
     }))
 }
 
-fn retain_checkout(previous: core::WorkspaceMarker<'_>, marker: &mut Value) {
-    if let Some(dispatched) = previous.native_git_write_dispatched {
-        marker["native_git_write_dispatched"] = json!(dispatched);
-    }
-    if let Some(identity) = previous
-        .creation_identity()
-        .or_else(|| marker["result"]["worktree_identity"].as_str())
-    {
-        marker["worktree_identity"] = json!(identity);
-    }
-}
-
-pub(super) fn preparation_marker(previous: core::WorkspaceMarker<'_>, mut marker: Value) -> Value {
-    retain_checkout(previous, &mut marker);
+pub(super) fn preparation_marker(
+    previous: core::WorkspaceMarker<'_>,
+    previous_outcome: Option<&Value>,
+    mut marker: Value,
+) -> Value {
+    preserve_native_git_write_marker(previous_outcome, &mut marker);
+    preserve_worktree_creation_identity(previous_outcome, &mut marker);
     // Setup replaces result, not the creation evidence needed by the next resume.
     let current = core::WorkspaceMarker::read(&marker);
     let reuse = current.reuse;
@@ -223,7 +216,8 @@ pub(super) fn removal_marker(
         marker["last_available_git_observation"] =
             last_available_git_observation(tx, agent, workspace)?;
     }
-    retain_checkout(previous, &mut marker);
+    preserve_native_git_write_marker(workspace.outcome.as_ref(), &mut marker);
+    preserve_worktree_creation_identity(workspace.outcome.as_ref(), &mut marker);
     if let Some(stop) = previous.stop_command_id {
         marker["stop_command_id"] = json!(stop);
     }

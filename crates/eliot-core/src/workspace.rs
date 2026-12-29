@@ -115,8 +115,9 @@ impl WorkspacePreparation {
         WorkspaceMarker::read(self.outcome.as_ref().unwrap_or(&Value::Null))
     }
 
-    /// A legacy receipt may omit reuse. The exact start, not the absence of
-    /// that field, identifies a fresh launch or a retained checkout.
+    /// The stored `reuse` flag tells a fresh launch from a retained checkout.
+    /// Every writer sets it; a creation row without it is unknown, never
+    /// evidence of either form.
     pub fn creation_reuse(&self, start: &crate::Command) -> Option<bool> {
         let marker = self.marker();
         if marker.stage != Some("creation")
@@ -126,18 +127,7 @@ impl WorkspacePreparation {
         {
             return None;
         }
-        let resume = match start.verb.as_str() {
-            "launch" if start.generation == Some(0) && marker.resume_previous.is_none() => false,
-            "resume" => true,
-            _ => return None,
-        };
-        if marker.raw.get("reuse").is_some() {
-            marker.reuse.filter(|&stored| stored == resume)
-        } else if !resume || marker.resume_previous.is_some_and(Value::is_object) {
-            Some(resume)
-        } else {
-            None
-        }
+        marker.reuse
     }
 }
 
