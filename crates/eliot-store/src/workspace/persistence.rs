@@ -271,7 +271,6 @@ impl Store {
         let marker = core::WorkspaceMarker::read(outcome);
         marker.removal_id() == Some(command_id)
             && marker.native_git_write_dispatched == Some(false)
-            && marker.removal_write_guard.is_none()
             && marker.result["state"] == "unknown"
             && marker.result["code"] == "source_integrity"
             && marker.result["message"] == "removed workspace branch was not retained"

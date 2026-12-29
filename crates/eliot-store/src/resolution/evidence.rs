@@ -96,7 +96,6 @@ impl Store {
         outcome["stage"] == "removal"
             && outcome["command_id"].as_str() == Some(id)
             && outcome["native_git_write_dispatched"].as_bool() == Some(false)
-            && outcome.get("removal_write_guard").is_none()
             && outcome["result"]["state"] == "unknown"
             && outcome["result"]["code"] == "workspace_git_drain_unknown"
     }
