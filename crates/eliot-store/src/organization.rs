@@ -19,9 +19,6 @@ use eliot_core::api::{
 };
 use std::collections::BTreeMap;
 
-mod membership;
-pub(super) use membership::{membership_index_migration, membership_source, workspace_triggers};
-
 pub(super) const CHAT_ATTACH_METHOD: &str = "chat.attach";
 pub(super) const CHAT_DETACH_METHOD: &str = "chat.detach";
 pub(super) const CHAT_TAG_METHOD: &str = "chat.tag";
@@ -260,23 +257,12 @@ pub(super) fn retained_root_writers(
     rows.collect::<rusqlite::Result<_>>().map_err(sql_error!())
 }
 
-fn checkout_key_sql(column: &str) -> String {
+pub(super) fn checkout_key_sql(column: &str) -> String {
     if cfg!(windows) {
         format!(r"lower(rtrim(replace(replace({column}, '\\?\', ''), '\', '/'), '/'))")
     } else {
         format!("rtrim({column}, '/')")
     }
-}
-
-/// Functional indexes persist the normalized registration keys. Exact
-/// worktree lookups use the existing unique-path index and owner primary key.
-pub(super) fn registration_key_indexes() -> String {
-    format!(
-        "CREATE INDEX IF NOT EXISTS organization_registration_checkout ON project_registrations({});
-         CREATE INDEX IF NOT EXISTS organization_registration_common ON project_registrations({});",
-        checkout_key_sql("checkout"),
-        checkout_key_sql("repo_common_dir"),
-    )
 }
 
 fn legacy_project_matches(agent: &str) -> String {
@@ -400,7 +386,6 @@ struct GroupRead<'a> {
     now: i64,
     /// The search (`chat.organization` `query`), or `None`.
     query: Option<&'a str>,
-    has_first_owner_message: bool,
 }
 
 impl GroupRead<'_> {
@@ -416,11 +401,7 @@ impl GroupRead<'_> {
         }
         format!(
             " AND {}",
-            fleet::agent_search_predicate(
-                "a",
-                (first..first + words).map(|n| format!("?{n}")),
-                self.has_first_owner_message,
-            )
+            fleet::agent_search_predicate("a", (first..first + words).map(|n| format!("?{n}")))
         )
     }
 
@@ -613,7 +594,6 @@ impl Store {
             watermark,
             now,
             query: request.query.as_deref(),
-            has_first_owner_message: self.has_first_owner_message,
         };
         if let Some(project) = request.project.as_deref() {
             return self.single_project_organization(

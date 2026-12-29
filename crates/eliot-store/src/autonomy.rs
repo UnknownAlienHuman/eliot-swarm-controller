@@ -5,9 +5,6 @@ mod fleet;
 mod outcomes;
 mod shell;
 
-pub(super) use activity::SHELL_COVERING_INDEX;
-pub(super) use outcomes::INDEXES as OUTCOME_INDEXES;
-
 use super::{Result, Store};
 use eliot_core::api::{AutonomyResponse, AutonomyRow};
 use rusqlite::{Connection, OptionalExtension};
@@ -55,11 +52,6 @@ pub(super) fn revision(connection: &Connection) -> Result<(i64, u64)> {
         .map_err(sql_error!())?;
     Ok((version, connection.total_changes()))
 }
-
-pub(super) const PROVIDER_HOLD_AGE_INDEX: &str =
-    "CREATE INDEX IF NOT EXISTS autonomy_fleet_provider_hold_age
-    ON provider_holds(held_since, scope) WHERE state IN ('held', 'probing');";
-pub(super) const INDEXES: &[&str] = &[activity::INDEXES, fleet::INDEXES, PROVIDER_HOLD_AGE_INDEX];
 
 impl Store {
     pub fn autonomy_from_snapshot(

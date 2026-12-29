@@ -748,39 +748,15 @@ impl Store {
     /// Verify a live or retained Store has no pre-cutover turn left to export.
     pub fn require_legacy_journal_drained(&self) -> Result<()> {
         self.ensure_committed_reads()?;
-        let (columns, per_agent, cutoff): (i64, bool, bool) = db!(self.connection.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(name='agent'),0),
-                    COALESCE(MAX(name='legacy_readback_through'),0)
-             FROM pragma_table_info('work_truth_cursor')",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ));
-        if columns == 0 {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "legacy Agent journal cursor is missing",
-            ));
-        }
         let floor = self.event_bounds()?.pruned_through;
-        let own = if per_agent {
-            "LEFT JOIN work_truth_cursor own ON own.agent=e.agent"
-        } else {
-            "LEFT JOIN work_truth_cursor own ON 0"
-        };
-        let window = if cutoff {
-            "AND e.seq<=legacy.legacy_readback_through"
-        } else {
-            ""
-        };
         let pending: bool = db!(self.connection.query_row(
-            &format!(
-                "SELECT EXISTS(
+            "SELECT EXISTS(
                 SELECT 1 FROM events e JOIN agents a ON a.id=e.agent
-                JOIN work_truth_cursor legacy ON legacy.id=1 {own}
-                WHERE e.seq>MAX(?1,legacy.seq,COALESCE(own.seq,0)) {window}
+                JOIN work_truth_cursor legacy ON legacy.id=1
+                LEFT JOIN work_truth_cursor own ON own.agent=e.agent
+                WHERE e.seq>MAX(?1,legacy.seq,COALESCE(own.seq,0)) AND e.seq<=legacy.legacy_readback_through
                   AND e.kind IN ('turn.completed','turn.resolved')
-             )"
-            ),
+             )",
             [floor],
             |row| row.get(0),
         ));

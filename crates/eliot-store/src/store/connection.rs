@@ -1,19 +1,5 @@
 use super::*;
 
-/// Stand cleanup and rollback checks read older Stores without migration.
-/// Install the connection-local projection before enabling SQLite query_only.
-pub(crate) fn prepare_offline_workspace_reader(connection: &Connection) -> Result<()> {
-    if db!(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_attempt_custody') WHERE name='workspace_json')",
-        [], |row| row.get::<_,bool>(0),
-    )) {
-        db!(connection.execute_batch(
-            "CREATE TEMP VIEW task_custody_with_workspace AS SELECT * FROM main.task_attempt_custody;"
-        ));
-    }
-    Ok(())
-}
-
 /// A read-only connection to a stopped daemon's Store, or `None` when the
 /// file or the named table does not exist yet.
 pub(crate) fn open_stopped_store_table(db_path: &Path, table: &str) -> Result<Option<Connection>> {
@@ -259,8 +245,6 @@ pub fn observe_commit<T>(operation: impl FnOnce() -> T) -> (T, Option<(Instant, 
 /// IMMEDIATE transaction and return events only after commit succeeds.
 pub struct Store {
     pub(crate) connection: Connection,
-    pub(crate) has_first_owner_message: bool,
-    pub(crate) has_event_prune_coverage: bool,
     pub(crate) write_faulted: WriterFault,
     // Live applies fence overlapping cache work until their effects and
     // settlement end. Reconciliation still requires all applies to be idle.
@@ -310,37 +294,18 @@ impl Store {
         connection
             .busy_timeout(Duration::from_secs(1))
             .map_err(sql_error!())?;
-        prepare_offline_workspace_reader(&connection)?;
         connection
             .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
             .map_err(sql_error!())?;
         schema::validate_read_only_schema(&connection)?;
         let cache_workspace = cleanup::cache_workspace_slot(&connection)?;
-        // A read-only stand can contain an older Store, which it cannot migrate.
-        let has_first_owner_message = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agents')
-                               WHERE name = 'first_owner_command')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        let has_event_prune_coverage = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'event_prune_coverage')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        // Only the opening probes share this snapshot. Idle readers must not pin the WAL.
+        // Idle readers must not pin the WAL.
         connection
             .execute_batch("ROLLBACK")
             .map_err(sql_error!(@ "ROLLBACK"))?;
         Ok(Self {
             connection,
-            has_first_owner_message,
             command_watches: None,
-            has_event_prune_coverage,
             write_faulted: WriterFault::default(),
             cleanup_attempts: Vec::new(),
             initial_cleanup_discovery: cleanup::InitialCleanupDiscovery::default(),
@@ -405,24 +370,23 @@ impl Store {
             .busy_timeout(Duration::from_secs(5))
             .map_err(sql_error!())?;
         on_phase(StoreOpenPhase::ConnectionOpened);
-        let has_schema: bool = connection
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM sqlite_schema
-                    WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%'
-                 )",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if !has_schema {
+        let empty: bool = db!(connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)",
+            [],
+            |row| row.get(0),
+        ));
+        let current = if empty {
             // Set this before migrations create the first table. Existing
             // databases keep their current mode until an owner opts into the
             // startup VACUUM path; retention still reuses their freed pages.
             connection
                 .execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")
                 .map_err(sql_error!())?;
-        }
+            0
+        } else {
+            // Reject incompatible Stores before changing even the journal mode.
+            schema::checked_schema_version(&connection)?
+        };
         let mode: String = connection
             .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
             .map_err(sql_error!())?;
@@ -444,9 +408,7 @@ impl Store {
 
         let mut store = Self {
             connection,
-            has_first_owner_message: true,
             command_watches: None,
-            has_event_prune_coverage: true,
             write_faulted: WriterFault::default(),
             cleanup_attempts: Vec::new(),
             initial_cleanup_discovery: cleanup::InitialCleanupDiscovery::default(),
@@ -462,34 +424,9 @@ impl Store {
             remote_manager_policy: None,
             delegated_task_fence: None,
         };
-        store.migrate(before_migration)?;
+        before_migration(&store, current)?;
+        store.migrate(current)?;
         store.index_cleanup_plans()?;
-        store
-            .connection
-            .execute_batch(cleanup::PENDING_CLEANUP_INDEX)
-            .map_err(sql_error!())?;
-        store
-            .connection
-            .execute_batch(crate::launch_queue::QUEUED_LAUNCH_INDEX)
-            .map_err(sql_error!())?;
-        store
-            .connection
-            .execute_batch(&format!(
-                "CREATE INDEX IF NOT EXISTS commands_boot_admissions ON commands(created_at)
-                 WHERE state IN ('accepted','queued') OR ({RECOVER_DISPATCHED_USER_EVENT_FILTER});
-             CREATE INDEX IF NOT EXISTS pending_var_writes ON writes(method)
-                 WHERE method='var.set.pending';
-             CREATE INDEX IF NOT EXISTS commands_noncanonical_id ON commands(upper(id))
-                 WHERE length(id)=26 AND id<>upper(id);
-             CREATE INDEX IF NOT EXISTS writes_noncanonical_id ON writes(upper(id))
-                 WHERE length(id)=26 AND id<>upper(id);
-             CREATE INDEX IF NOT EXISTS task_admissions_noncanonical_id
-                 ON task_admissions(upper(id)) WHERE length(id)=26 AND id<>upper(id);
-             CREATE INDEX IF NOT EXISTS check_runs_clean_scan
-                 ON check_runs(subject_key,finished_at DESC,id DESC)
-                 WHERE check_id='secret_scan' AND status='passed';",
-            ))
-            .map_err(sql_error!())?;
         store.bind_custody_namespace(path)?;
         workspace::reconcile_checkpoint_restores(&mut store)?;
         on_phase(StoreOpenPhase::Migrated);

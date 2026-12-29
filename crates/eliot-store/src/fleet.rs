@@ -87,7 +87,6 @@ impl Store {
             Some(probe),
             AgentListProjection::Rows,
             custody.as_deref(),
-            self.has_first_owner_message,
         )?;
         self.read_agent_list_page(
             filter,
@@ -95,15 +94,7 @@ impl Store {
             limit,
             now_ms,
             |scoped, projection| {
-                agent_list_select(
-                    scoped,
-                    caller,
-                    None,
-                    None,
-                    projection,
-                    custody.as_deref(),
-                    self.has_first_owner_message,
-                )
+                agent_list_select(scoped, caller, None, None, projection, custody.as_deref())
             },
             |summary| summary.id.clone(),
         )
@@ -265,7 +256,6 @@ impl Store {
             Some(probe),
             AgentListProjection::Rows,
             custody.as_deref(),
-            self.has_first_owner_message,
         )?;
         self.read_agent_list_page(
             filter,
@@ -273,15 +263,7 @@ impl Store {
             limit,
             now_ms,
             |scoped, projection| {
-                agent_list_select_recent(
-                    scoped,
-                    caller,
-                    None,
-                    None,
-                    projection,
-                    custody.as_deref(),
-                    self.has_first_owner_message,
-                )
+                agent_list_select_recent(scoped, caller, None, None, projection, custody.as_deref())
             },
             |summary| encode_recent_cursor(&summary.id, summary.updated_at),
         )
@@ -545,7 +527,7 @@ impl Store {
                  AND source.health NOT IN ('error', 'stale') AND source.last_store_seq IS NOT NULL"
             ),
             organization::organization_group(),
-            agent_preview("a", "?2", self.has_first_owner_message)
+            agent_preview("a", "?2")
         );
         let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error!())?;
         statement
@@ -726,13 +708,8 @@ impl AgentListFilter {
 pub(super) fn agent_search_predicate(
     alias: &str,
     params: impl IntoIterator<Item = String>,
-    has_first_owner_message: bool,
 ) -> String {
-    let preview = agent_preview(
-        alias,
-        &core::api::AGENT_PREVIEW_CHARS.to_string(),
-        has_first_owner_message,
-    );
+    let preview = agent_preview(alias, &core::api::AGENT_PREVIEW_CHARS.to_string());
     let haystack = format!(
         "lower('a' || {alias}.id || ' ' || COALESCE({alias}.name, '') || ' ' \
          || COALESCE({preview}, '') || ' ' || {alias}.project || ' ' \
@@ -746,16 +723,13 @@ pub(super) fn agent_search_predicate(
 }
 
 /// A bounded title preview. Agents without a pin keep their existing SEND preview.
-fn agent_preview(alias: &str, limit: &str, has_first_owner_message: bool) -> String {
+fn agent_preview(alias: &str, limit: &str) -> String {
     let oldest_send = format!(
         "(SELECT substr(json_extract(c.args, '$.text'), 1, {limit})
           FROM commands c INDEXED BY commands_target
           WHERE c.target = {alias}.id AND c.verb = 'send' AND json_type(c.args, '$.text') = 'text'
           ORDER BY c.created_at, c.rowid LIMIT 1)"
     );
-    if !has_first_owner_message {
-        return oldest_send;
-    }
     format!(
         "COALESCE(
             (SELECT substr(
@@ -784,13 +758,11 @@ fn push_search(
     predicates: &mut Vec<String>,
     params: &mut Vec<rusqlite::types::Value>,
     query: &str,
-    has_first_owner_message: bool,
 ) {
     let words = search_words(query);
     predicates.push(agent_search_predicate(
         "agents",
         words.iter().map(|_| "?".to_owned()),
-        has_first_owner_message,
     ));
     params.extend(words);
 }
@@ -865,7 +837,6 @@ fn agent_list_select_recent(
     limit: Option<i64>,
     projection: AgentListProjection,
     custody: Option<&[i64]>,
-    has_first_owner_message: bool,
 ) -> Result<AgentListSelect> {
     let count = !matches!(projection, AgentListProjection::Rows);
     let columns = if matches!(projection, AgentListProjection::StateTotals) {
@@ -905,7 +876,7 @@ fn agent_list_select_recent(
         params.push(rusqlite::types::Value::from(harness.clone()));
     }
     if let Some(query) = &filter.query {
-        push_search(&mut predicates, &mut params, query, has_first_owner_message);
+        push_search(&mut predicates, &mut params, query);
     }
     match filter.archived {
         core::api::ArchivedFilter::Exclude => {
@@ -1024,7 +995,6 @@ fn agent_list_select(
     limit: Option<i64>,
     projection: AgentListProjection,
     custody: Option<&[i64]>,
-    has_first_owner_message: bool,
 ) -> Result<AgentListSelect> {
     let count = !matches!(projection, AgentListProjection::Rows);
     let columns = if matches!(projection, AgentListProjection::StateTotals) {
@@ -1111,7 +1081,7 @@ fn agent_list_select(
         note_index("agents_list_harness", false);
     }
     if let Some(query) = &filter.query {
-        push_search(&mut predicates, &mut params, query, has_first_owner_message);
+        push_search(&mut predicates, &mut params, query);
     }
     // Archive never hides custody the owner must still resolve: an ended
     // Agent that lost control after it was archived stays listed while its

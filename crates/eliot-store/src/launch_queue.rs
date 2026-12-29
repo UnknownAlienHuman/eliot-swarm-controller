@@ -22,12 +22,6 @@ macro_rules! queued_launch_filter {
     };
 }
 
-pub(crate) const QUEUED_LAUNCH_INDEX: &str = concat!(
-    "CREATE INDEX IF NOT EXISTS queued_launch_scope
-     ON writes(json_extract(result,'$.reason.scope'), id) WHERE ",
-    queued_launch_filter!()
-);
-
 pub struct PendingLaunch {
     pub direct: bool,
     pub view: LaunchIntentView,

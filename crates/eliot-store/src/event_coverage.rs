@@ -1,17 +1,6 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-/// Before scoped coverage, a retained creation proves that prefix pruning
-/// never reached this Agent. Otherwise resume before its first surviving row.
-pub(super) const LEGACY_AGENT_EVENT_FLOORS: &str = "
-    SELECT a.id, MIN(c.pruned_through, COALESCE(
-        (SELECT MIN(seq) - 1 FROM events WHERE agent = a.id), c.pruned_through
-    )) AS floor
-    FROM rule_history_coverage c CROSS JOIN agents a
-    WHERE c.singleton = 1 AND c.pruned_through > 0 AND NOT EXISTS (
-        SELECT 1 FROM events WHERE agent = a.id AND kind = 'agent.created'
-    )";
-
 impl Store {
     /// Maximum removed sequence visible to the same filter used for replay.
     /// `None` selects the whole journal; an empty named set matches no Agent.
@@ -34,29 +23,6 @@ impl Store {
             0
         };
         let placeholders = |count: usize| vec!["?"; count].join(",");
-        if !self.has_event_prune_coverage {
-            let Some(agents) = agents.filter(|agents| !agents.is_empty()) else {
-                return Ok(if agents.is_none() {
-                    journal_floor
-                } else {
-                    legacy_uncertain
-                });
-            };
-            return self
-                .connection
-                .query_row(
-                    &format!(
-                        "SELECT COALESCE(MAX(floor), 0) FROM ({LEGACY_AGENT_EVENT_FLOORS}
-                         AND a.id IN ({}))",
-                        placeholders(agents.len())
-                    ),
-                    rusqlite::params_from_iter(agents.iter()),
-                    |row| row.get(0),
-                )
-                .map(|floor: i64| floor.max(legacy_uncertain))
-                .map_err(sql_error!());
-        }
-
         let mut sql = String::from("SELECT COALESCE(MAX(seq), 0) FROM event_prune_coverage WHERE ");
         let mut values = Vec::<rusqlite::types::Value>::new();
         match agents {
@@ -92,32 +58,21 @@ impl Store {
     // For pre-upgrade deletes we only have the journal floor. Surviving
     // Agents and Agents with a recorded delete use their own coverage.
     fn legacy_uncertain_event_floor(&self, agents: &[i64], variables: bool) -> Result<i64> {
-        let (snapshot, has_scoped_coverage) = if self.has_event_prune_coverage {
-            (
-                "SELECT seq AS floor, legacy_agent_hi AS agent_hi FROM event_prune_coverage
-                 WHERE agent = 0 AND kind = '' AND source = '' AND var_scope = ''",
-                "AND NOT EXISTS (SELECT 1 FROM event_prune_coverage WHERE agent = candidate.value)",
-            )
-        } else {
-            (
-                "SELECT pruned_through AS floor,
-                   (SELECT seq FROM sqlite_sequence WHERE name = 'agents') AS agent_hi
-                 FROM rule_history_coverage WHERE singleton = 1",
-                "",
-            )
-        };
         let agents = serde_json::to_string(agents)
             .map_err(|_| Error::new(ErrorCode::Internal, "event filter could not be encoded"))?;
         self.connection
-            .prepare_cached(&format!(
-                "SELECT COALESCE((SELECT floor FROM ({snapshot})
-                 WHERE ?1 OR EXISTS (
+            .prepare_cached(
+                "SELECT COALESCE((SELECT seq FROM event_prune_coverage
+                 WHERE agent = 0 AND kind = '' AND source = '' AND var_scope = ''
+                   AND (?1 OR EXISTS (
                      SELECT 1 FROM json_each(?2) AS candidate
-                     WHERE candidate.value <= agent_hi AND NOT EXISTS (
+                     WHERE candidate.value <= legacy_agent_hi AND NOT EXISTS (
                          SELECT 1 FROM agents WHERE id = candidate.value
-                     ) {has_scoped_coverage}
-                 )), 0)"
-            ))
+                     ) AND NOT EXISTS (
+                         SELECT 1 FROM event_prune_coverage WHERE agent = candidate.value
+                     )
+                 ))), 0)",
+            )
             .and_then(|mut stmt| stmt.query_row(params![variables, agents], |row| row.get(0)))
             .map_err(sql_error!())
     }
@@ -178,24 +133,6 @@ pub enum CompactionGap {
     /// An untombstoned sequence, an unrecorded kind, or a filter that needs
     /// the removed data: surface as a gap.
     Hold,
-}
-
-/// Tombstone every sequence removed by a non-destructive compaction. Each
-/// removed row duplicates a surviving first reply; the trigger scan resolves
-/// these holes per subscription (skip, fire, or hold) instead of mistaking
-/// them for a restore gap. Recorded kinds arrive with the coverage table's
-/// kind column: tombstones without one fail closed at scan time.
-pub(super) fn record_event_compaction_tx(
-    tx: &Transaction<'_>,
-    predicate: &str,
-    params: impl rusqlite::Params,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        &format!(
-            "INSERT INTO event_compaction_coverage(seq) SELECT seq FROM events WHERE {predicate}"
-        ),
-        params,
-    )
 }
 
 /// Retain only the filter keys and highest removed sequence per key. The

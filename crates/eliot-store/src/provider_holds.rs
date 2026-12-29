@@ -38,9 +38,8 @@ use admission::{has_model_holds, model_hold, model_route_scope, probe_hold, rout
 pub(super) use management::{close_hold_wait_tx, hold_owner_wait};
 use management::{is_retired_text_quota_hold_attribution, sync_hold_wait_tx};
 use probe_policy::{
-    AUTOMATIC_PROBE_BACKOFF_MS, BACKGROUND_PROBE_DEFER_MS, PROVIDER_HOLD_RELEASE_BATCH,
-    automatic_probe_paused, background_probe_due, is_permanent, next_automatic_probe_at,
-    supports_turn_probe,
+    BACKGROUND_PROBE_DEFER_MS, PROVIDER_HOLD_RELEASE_BATCH, automatic_probe_paused,
+    background_probe_due, is_permanent, next_automatic_probe_at, supports_turn_probe,
 };
 pub(super) use probe_policy::{PROBE_DUE, probe_times, recoverable_provider_tasks};
 pub use recovery::ProviderHoldRecovery;
@@ -57,8 +56,8 @@ use writes::{
 };
 pub(super) use writes::{
     arm_task_auth_probes_tx, clear_deleted_probe_claims_tx, delete_verified_auth_holds_tx,
-    migrate_legacy_holds, migrate_route_holds_tx, record_task_provider_cursor_tx,
-    refresh_unknown_task_probes_tx, release_unsent_task_probe_tx, reserve_task_probe_tx,
+    migrate_route_holds_tx, record_task_provider_cursor_tx, refresh_unknown_task_probes_tx,
+    release_unsent_task_probe_tx, reserve_task_probe_tx,
 };
 
 /// A structured provider refusal decoded from a native error message. The

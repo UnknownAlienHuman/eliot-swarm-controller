@@ -313,7 +313,7 @@ Current releases refuse in-place repair. Use this offline route **only** when th
 1. Keep the original and its journals untouched. Make a consistent SQLite backup in a new private directory outside the data directory. Use a regular, owner-only file named `.eliot.db.update-01ARZ3NDEKTSV4RRFFQ69G5FAV.tmp` (the probe requires a canonical ULID).
 2. Inspect the copy read-only. Require exactly receipts 1–120 (except unused 90 and 93) and 147–172 in `schema_migrations`. Confirm `switch_child_id_reservations` exists and `turns.native_followup_pending`, table `checkpoint_restore_intents` and index `usage_daemon_tool_pairs` are absent. If provenance or any check is uncertain, restore a complete backup. Never edit receipts.
 3. Build `swarm` from `9aca9ace9bbd93aaad4787e89266f5bd2e848811` with `cargo build --locked -p eliot --bin swarm`. Run that binary with `--operator-check-store <absolute-copy-path>` once. This writes the copy and reads it back without starting the daemon. Require a successful exit and v208 with all 26 receipts restored.
-4. Run the current binary with the same arguments on the repaired copy. Require a successful exit and `PRAGMA integrity_check` returning `ok` before considering the copy for normal restore. On failure preserve the evidence and use a complete backup. Never run the legacy build against the live Store.
+4. Run 2acf2671 with the same arguments on the repaired copy to reach schema 238. Then repeat with the current binary. Require a successful exit and `PRAGMA integrity_check` returning `ok` before considering the copy for normal restore. On failure preserve the evidence and use a complete backup. Never run the legacy build against the live Store.
 
 #### Update and rollback runbook
 

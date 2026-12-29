@@ -953,9 +953,6 @@ impl Store {
     /// Original Owner input pinned by a root or chat, across generations.
     pub fn first_owner_message_command(&self, agent: &str) -> Result<Option<Command>> {
         self.ensure_committed_reads()?;
-        if !self.has_first_owner_message {
-            return Ok(None);
-        }
         let id = load_agent_record(&self.connection, parse_agent_id(agent)?)?
             .and_then(|row| row.first_owner_command);
         match id {

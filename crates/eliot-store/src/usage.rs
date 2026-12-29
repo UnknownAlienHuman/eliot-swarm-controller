@@ -1534,30 +1534,9 @@ impl Store {
                 .map(|i| format!("?{i}"))
                 .collect::<Vec<_>>()
                 .join(",");
-            // Read-only diagnostic Stores cannot apply the subject backfill.
-            let (has_subject, has_task_scope): (bool, bool) = self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_usage') WHERE name = 'native_ref'),
-                        EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name = 'task_id')",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).map_err(sql_error!())?;
-            let (subject_columns, ready_join) = if has_subject {
-                ("s.native_scope, s.native_ref", String::new())
-            } else if has_task_scope {
-                (
-                    "ready.native_scope, ready.native_ref",
-                    format!(
-                        "LEFT JOIN (SELECT * FROM ({}) WHERE agent IN ({placeholders})) AS ready
-                       ON ready.agent = s.agent AND ready.generation = s.generation",
-                        native_events::SESSION_USAGE_READY_SQL
-                    ),
-                )
-            } else {
-                ("NULL, NULL", String::new())
-            };
             let sql = format!(
-                "SELECT s.agent, s.generation, s.snapshot, a.harness, {subject_columns}
-                     FROM session_usage s JOIN agents a ON a.id = s.agent {ready_join}
+                "SELECT s.agent, s.generation, s.snapshot, a.harness, s.native_scope, s.native_ref
+                     FROM session_usage s JOIN agents a ON a.id = s.agent
                      WHERE s.agent IN ({placeholders})"
             );
             let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;

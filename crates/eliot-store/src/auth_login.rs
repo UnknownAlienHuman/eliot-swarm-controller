@@ -38,80 +38,6 @@ impl Store {
         Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
-    pub(super) fn migrate_auth_login(&mut self, version: i64) -> Result<()> {
-        let tx = self.connection.transaction().map_err(sql_error!())?;
-        tx.execute_batch(
-            "CREATE TABLE harness_auth (
-                harness TEXT PRIMARY KEY,
-                revision TEXT NOT NULL,
-                phase TEXT NOT NULL CHECK (phase IN
-                    ('queued', 'claimed', 'open', 'closed', 'failed', 'unsupported')),
-                first_seen INTEGER NOT NULL,
-                attempt TEXT,
-                claim_until INTEGER NOT NULL DEFAULT 0,
-                console_pid INTEGER,
-                console_start INTEGER,
-                recovered INTEGER NOT NULL DEFAULT 0,
-                retry_at INTEGER NOT NULL DEFAULT 0,
-                signed_out INTEGER NOT NULL,
-                resolved INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE TABLE harness_auth_holds (
-                harness TEXT NOT NULL REFERENCES harness_auth(harness),
-                scope TEXT NOT NULL,
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY(harness, scope)
-             );",
-        )
-        .map_err(sql_error!())?;
-        tx.execute(
-            "INSERT INTO schema_migrations(version) VALUES (?1)",
-            [version],
-        )
-        .map_err(sql_error!())?;
-        tx.commit().map_err(sql_error!(@ "COMMIT"))
-    }
-
-    pub(super) fn migrate_auth_login_unknown(&mut self, version: i64) -> Result<()> {
-        let tx = self.connection.transaction().map_err(sql_error!())?;
-        tx.execute_batch(
-            "CREATE TABLE harness_auth_next (
-                harness TEXT PRIMARY KEY,
-                revision TEXT NOT NULL,
-                phase TEXT NOT NULL CHECK (phase IN
-                    ('queued', 'claimed', 'open', 'closed', 'failed', 'unsupported', 'unknown')),
-                first_seen INTEGER NOT NULL,
-                attempt TEXT,
-                claim_until INTEGER NOT NULL DEFAULT 0,
-                console_pid INTEGER,
-                console_start INTEGER,
-                recovered INTEGER NOT NULL DEFAULT 0,
-                retry_at INTEGER NOT NULL DEFAULT 0,
-                signed_out INTEGER NOT NULL,
-                resolved INTEGER NOT NULL DEFAULT 0
-             );
-             INSERT INTO harness_auth_next SELECT * FROM harness_auth;
-             CREATE TABLE harness_auth_holds_next (
-                harness TEXT NOT NULL REFERENCES harness_auth_next(harness),
-                scope TEXT NOT NULL,
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY(harness, scope)
-             );
-             INSERT INTO harness_auth_holds_next SELECT * FROM harness_auth_holds;
-             DROP TABLE harness_auth_holds;
-             DROP TABLE harness_auth;
-             ALTER TABLE harness_auth_next RENAME TO harness_auth;
-             ALTER TABLE harness_auth_holds_next RENAME TO harness_auth_holds;",
-        )
-        .map_err(sql_error!())?;
-        tx.execute(
-            "INSERT INTO schema_migrations(version) VALUES (?1)",
-            [version],
-        )
-        .map_err(sql_error!())?;
-        tx.commit().map_err(sql_error!(@ "COMMIT"))
-    }
-
     pub fn request_harness_login(
         &mut self,
         harness: &str,
@@ -507,39 +433,6 @@ impl Store {
         self.fault_on_persistence_error(&result);
         result.map(|_| ())
     }
-}
-
-/// Reuse a live restriction without replacing its evidence or probe reservation.
-pub(super) fn recover_task_auth_scope_tx(
-    tx: &Transaction<'_>,
-    task: &str,
-    route: &core::AcceptedRouteBinding,
-    refused_at: i64,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<Option<String>> {
-    if let Some((scope, _)) = provider_holds::task_route_hold_on(tx, route, None)? {
-        bind_task_auth_holds_tx(tx, &route.harness, Some(&scope))?;
-        return Ok(Some(scope));
-    }
-    let signed_in: bool = db!(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM harness_auth WHERE harness=?1 AND resolved=1 AND first_seen>=?2)",
-        params![route.harness, refused_at], |row| row.get(0)
-    ));
-    if signed_in {
-        return Ok(None);
-    }
-    let hold = provider_holds::record_task_launch_hold_tx(
-        tx,
-        task,
-        route,
-        core::ProviderRestrictionKind::Auth,
-        false,
-        now,
-    )?;
-    bind_task_auth_holds_tx(tx, &route.harness, Some(&hold.value))?;
-    events.extend(hold.events);
-    Ok(Some(hold.value))
 }
 
 /// A login already in progress must settle Holds created after it was requested.

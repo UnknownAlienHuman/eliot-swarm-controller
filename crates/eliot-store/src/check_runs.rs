@@ -253,20 +253,7 @@ pub enum SecretScanWork {
 }
 
 impl super::tasks::TaskControlReader<'_> {
-    fn has_local_check_receipts(&self) -> Result<bool> {
-        // Pre-upgrade rollback snapshots are read without migrations. Before
-        // this column existed, the image could not retain a scanner receipt.
-        Ok(db!(self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('check_runs') WHERE name='local_receipt')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )))
-    }
-
     pub fn pending_detached_check_task(&self) -> Result<Option<String>> {
-        if !self.has_local_check_receipts()? {
-            return Ok(None);
-        }
         self.0
             .query_row(
                 "SELECT task_id FROM check_runs WHERE status IN ('running','superseded')

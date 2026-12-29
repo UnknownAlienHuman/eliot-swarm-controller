@@ -946,7 +946,6 @@ pub fn read_task_control_store<T>(
     let mut connection =
         Connection::open_with_flags(store_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sql_error!())?;
-    prepare_offline_workspace_reader(&connection)?;
     let snapshot = connection.transaction().map_err(sql_error!())?;
     read(TaskControlReader(&snapshot))
 }

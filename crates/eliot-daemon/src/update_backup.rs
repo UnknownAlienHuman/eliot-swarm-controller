@@ -46,12 +46,6 @@ pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
 pub const CONTROL_READER_VERSION: u8 = 14;
 pub const LEGACY_WORKTREE_ACL_READER_BYTES: u32 = 64 * 1024;
 pub const ACL_ROLLBACK_UNREADABLE: &str = "update.rollback.worktree_acl_unreadable";
-/// Store schema version from which every release reads adoption frames,
-/// for previous releases that predate the reader-version advertisement
-/// (their release info reports 0). Schema 198 arrived with `task.adopt`
-/// replay (e1adfd20d); the control frame shape is unchanged from there to
-/// reader 1. Production 06efd273a is schema 195, reader 0.
-pub const ADOPT_CONTROL_SCHEMA_VERSION: i64 = 198;
 
 const RUNTIME_RESTORE: &str = "runtime-restore";
 const UPDATE_CANDIDATE_ATTEMPT: &str = "update-candidate-attempt.json";

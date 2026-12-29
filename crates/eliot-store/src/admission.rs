@@ -1,5 +1,5 @@
+pub(super) use super::pin_first_owner_message_tx;
 use super::*;
-pub(super) use super::{FIRST_OWNER_MESSAGE_PREDICATE, pin_first_owner_message_tx};
 use eliot_core::ErrorCode;
 use eliot_core::{is_attachment_verb, is_request_reply_verb, is_start_verb};
 

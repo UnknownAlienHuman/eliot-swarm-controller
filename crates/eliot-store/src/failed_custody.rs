@@ -17,29 +17,6 @@ pub struct FailedGenerationExitSnapshot {
 }
 
 impl Store {
-    pub(super) fn migrate_failed_custody(&mut self, version: i64) -> Result<()> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error!())?;
-        tx.execute_batch(
-            "CREATE TABLE failed_generation_exits (
-                 agent INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-                 generation INTEGER NOT NULL,
-                 basis TEXT NOT NULL CHECK(basis IN ('owner_asserted_exit','verified_generation_job_exit','start_never_spawned')),
-                 reason TEXT NOT NULL,
-                 resolved_at INTEGER NOT NULL,
-                 PRIMARY KEY(agent, generation)
-             );",
-        ).map_err(sql_error!())?;
-        tx.execute(
-            "INSERT INTO schema_migrations(version) VALUES (?1)",
-            [version],
-        )
-        .map_err(sql_error!())?;
-        commit_transaction(tx, &self.write_faulted)
-    }
-
     pub fn failed_generation_exit_basis(
         &self,
         agent: &str,

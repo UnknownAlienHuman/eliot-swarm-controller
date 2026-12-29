@@ -58,7 +58,6 @@ pub enum CapacityIdentity {
     TaskAttempt(String),
 }
 
-const MIGRATION_BATCH_SIZE: i64 = 128;
 const RETAINED_PAGE_SIZE: i64 = 128;
 pub(super) const RESTART_RETAINED_RESERVATION: &str = "a.observe_only=0
     AND a.state IN ('lost','stopped') AND a.capacity_generation=a.generation";
@@ -1427,27 +1426,6 @@ impl Store {
     }
 }
 
-/// `since_seq` marks where named custody begins: generations started before
-/// this migration ran under unnamed custody that a later daemon cannot find.
-pub(super) fn create_store_identity_tx(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE store_identity (
-             singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-             id TEXT NOT NULL,
-             since_seq INTEGER NOT NULL
-         );",
-    )
-    .map_err(sql_error!())?;
-    tx.execute(
-        "INSERT INTO store_identity(singleton, id, since_seq)
-         VALUES (1, ?1, COALESCE(
-             (SELECT seq FROM sqlite_sequence WHERE name = 'events'), 0))",
-        [Ulid::generate().to_string()],
-    )
-    .map_err(sql_error!())?;
-    Ok(())
-}
-
 pub(super) fn reserve_tx(
     tx: &Transaction<'_>,
     agent: &Agent,
@@ -1972,76 +1950,6 @@ pub(super) fn release_owned_exit_event_tx(
     Ok(Some(event))
 }
 
-pub(super) fn migrate_reservations_tx(tx: &Transaction<'_>) -> Result<()> {
-    let mut after = 0_i64;
-    loop {
-        let mut statement = tx
-            .prepare(
-                "SELECT id, generation, observe_only FROM agents
-                 WHERE id > ?1 ORDER BY id LIMIT ?2",
-            )
-            .map_err(sql_error!())?;
-        let rows = statement
-            .query_map(params![after, MIGRATION_BATCH_SIZE], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, bool>(2)?,
-                ))
-            })
-            .map_err(sql_error!())?;
-        let mut agents = Vec::with_capacity(MIGRATION_BATCH_SIZE as usize);
-        for row in rows {
-            agents.push(row.map_err(sql_error!())?);
-        }
-        drop(statement);
-        let Some((last_agent, _, _)) = agents.last().copied() else {
-            break;
-        };
-        after = last_agent;
-
-        for (agent, generation, observe_only) in agents {
-            if observe_only {
-                continue;
-            }
-            let reserved = if generation == 0 {
-                pending_launch_tx(tx, agent)?.then_some(1)
-            } else if generation > 0 {
-                if has_physical_exit_tx(tx, agent, generation)?
-                    || has_rejected_dispatched_start_tx(tx, agent, generation)?
-                {
-                    if pending_resume_tx(tx, agent, generation)? {
-                        generation.checked_add(1)
-                    } else {
-                        None
-                    }
-                } else {
-                    Some(generation)
-                }
-            } else {
-                None
-            };
-            if let Some(reserved) = reserved {
-                set_reservation_generation_tx(tx, agent, None, reserved)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn pending_launch_tx(tx: &Transaction<'_>, agent: i64) -> Result<bool> {
-    tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM commands
-             WHERE target = ?1 AND verb = 'launch' AND generation = 0
-               AND state IN ('accepted', 'queued', 'unknown')
-         )",
-        [agent],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
-}
-
 fn pending_resume_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<bool> {
     let Some(target_generation) = generation.checked_add(1) else {
         return Ok(false);
@@ -2093,29 +2001,6 @@ fn has_other_start_claim_tx(
     .map_err(sql_error!())
 }
 
-fn has_rejected_dispatched_start_tx(
-    tx: &Transaction<'_>,
-    agent: i64,
-    generation: i64,
-) -> Result<bool> {
-    tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM commands c
-             WHERE c.target = ?1 AND c.generation = ?2
-               AND c.verb IN ('launch', 'resume') AND c.state = 'rejected'
-               AND EXISTS(
-                   SELECT 1 FROM events e
-                   WHERE e.agent = ?1 AND e.generation = ?2
-                     AND e.kind = 'agent.starting'
-                     AND json_extract(e.data, '$.command_id') = c.id
-               )
-         )",
-        params![agent, generation],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
-}
-
 /// Live release proof: physical exit plus the plugin host's drain record.
 pub(super) fn has_owned_exit_and_reader_drain_tx(
     connection: &Connection,
@@ -2134,14 +2019,6 @@ pub(super) fn owned_exit_proof_tx(
         process_custody_exited: has_process_custody_exit_tx(connection, agent, generation)?,
         native_source_drained: has_native_source_drain_tx(connection, agent, generation)?,
     })
-}
-
-// Physical exit facts, shared by the reservation migration (which predates the
-// drain record) and live release, so neither treats source closure alone as
-// custody proof.
-fn has_physical_exit_tx(connection: &Connection, agent: i64, generation: i64) -> Result<bool> {
-    Ok(has_process_custody_exit_tx(connection, agent, generation)?
-        && native_sources_closed_tx(connection, agent, generation)?)
 }
 
 pub(super) fn has_process_custody_exit_tx(

@@ -754,62 +754,6 @@ pub(crate) fn migrate_route_holds_tx(
     Ok(())
 }
 
-pub(crate) fn migrate_legacy_holds(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute(
-        "UPDATE provider_holds
-         SET retry_after = NULL,
-             next_probe_at = CASE WHEN kind IN ('rate_limit', 'quota') AND state = 'held'
-                  AND probe_outcome_unknown = 0
-                  THEN updated_at + CASE probe_attempts WHEN 0 THEN ?1 WHEN 1 THEN ?2 ELSE ?3 END END
-         WHERE retry_after - updated_at > ?4",
-        params![
-            AUTOMATIC_PROBE_BACKOFF_MS[0],
-            AUTOMATIC_PROBE_BACKOFF_MS[1],
-            AUTOMATIC_PROBE_BACKOFF_MS[2],
-            core::MAX_PROVIDER_RESET_HORIZON_MS,
-        ],
-    )
-    .map_err(sql_error!())?;
-    // Only the last refusal on the same uninterrupted hold can attribute a
-    // legacy account scope. A probe on the old shared scope may belong to a
-    // different harness. Preserve that uncertainty without transferring its claim.
-    tx.execute_batch(
-        "WITH last_refusals AS (
-            SELECT json_extract(data, '$.scope') AS scope, MAX(seq) AS seq
-            FROM events
-            WHERE kind = 'provider.hold_updated' AND json_type(data, '$.turn_id') = 'text'
-              AND json_extract(data, '$.scope') LIKE 'account:%'
-            GROUP BY 1
-         ), attributable AS (
-            SELECT hold.scope, hold.scope || '.' || producer.harness AS new_scope,
-                   producer.harness,
-                   hold.probe_command IS NOT NULL AND probe_owner.id IS NULL AS foreign_probe
-            FROM provider_holds hold
-            JOIN last_refusals refusal ON refusal.scope = hold.scope
-            JOIN events event ON event.seq = refusal.seq
-            JOIN agents producer ON producer.id = event.agent AND producer.generation = event.generation
-            LEFT JOIN commands probe ON probe.id = hold.probe_command
-            LEFT JOIN agents probe_owner ON probe_owner.id = probe.target
-              AND probe_owner.generation = probe.generation AND probe_owner.harness = producer.harness
-              AND json_extract(probe_owner.profile_snapshot, '$.account') = substr(hold.scope, 9)
-            WHERE json_extract(event.data, '$.held_since') = hold.held_since
-              AND json_extract(producer.profile_snapshot, '$.account') = substr(hold.scope, 9)
-         )
-         UPDATE provider_holds AS hold
-         SET scope = attributable.new_scope,
-             source = json_object('harness', attributable.harness),
-             probe_command = CASE WHEN attributable.foreign_probe THEN NULL ELSE hold.probe_command END,
-             state = CASE WHEN attributable.foreign_probe THEN 'held' ELSE hold.state END,
-             probe_outcome_unknown = MAX(hold.probe_outcome_unknown, attributable.foreign_probe)
-         FROM attributable WHERE hold.scope = attributable.scope;
-
-         UPDATE provider_holds SET next_probe_at = NULL
-         WHERE scope LIKE 'account:%' AND instr(substr(scope, 9), '.') = 0;",
-    )
-    .map_err(sql_error!())?;
-    Ok(())
-}
-
 fn provider_attention_candidates(conn: &Connection, limit: i64) -> Result<Vec<(String, String)>> {
     let mut query = conn
         .prepare_cached(

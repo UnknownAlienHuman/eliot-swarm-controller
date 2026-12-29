@@ -456,7 +456,6 @@ impl Store {
         }
 
         // Materialize Task start, stop and WIP evidence for the same Workspace rows.
-        prepare_offline_workspace_reader(&connection)?;
         let task_tables_exist = ["task_attempts", "task_attempt_custody"]
             .into_iter()
             .map(|table| {
@@ -476,10 +475,6 @@ impl Store {
             ));
         }
         if task_tables_exist[0] {
-            let has_task_cleanup_journal: bool = db!(connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='integration_steps_workspace_open')",
-                [], |row| row.get(0),
-            ));
             let export_pending_exists: bool = connection
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='export_pending')",
@@ -539,8 +534,8 @@ impl Store {
                         skipped += 1;
                         continue;
                     }
-                    let task_cleanup_pending = has_task_cleanup_journal
-                        && db!(connection.query_row(
+                    let task_cleanup_pending =
+                        db!(connection.query_row(
                         "SELECT EXISTS(SELECT 1 FROM integration_steps WHERE task_id=?1 AND gen=?2
                          AND kind='cleanup' AND state IN ('planned','sending','unknown')
                          AND json_extract(input,'$.scope.attempt_id')=?3)",

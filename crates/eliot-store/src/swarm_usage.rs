@@ -303,7 +303,7 @@ impl Store {
 
     /// Read recent exact-turn call/refusal counts with a fixed response bound.
     /// SQLite requires the partial-index terms as literals. Generate new SQL
-    /// from the wire constants; migration 146 retains its historical literals.
+    /// from the wire constants and keep the schema predicates in sync.
     pub fn swarm_mcp_turn_usage(
         &self,
         pairs: &[(i64, i64)],

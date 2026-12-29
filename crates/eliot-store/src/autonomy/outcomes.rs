@@ -8,14 +8,6 @@ use rusqlite::{Connection, params};
 const MAX_ROWS: i64 = 10_000;
 const PROBE_ROWS: i64 = MAX_ROWS + 1;
 
-pub(crate) const INDEXES: &str = "
-CREATE INDEX IF NOT EXISTS autonomy_unknown_turns_window
-    ON events(ts, seq) WHERE kind = 'turn.unknown';
-CREATE INDEX IF NOT EXISTS autonomy_launch_intents_window
-    ON writes(created_at, id) WHERE method = 'launch.enqueue';
-CREATE INDEX IF NOT EXISTS autonomy_integrations_window
-    ON commands(updated_at, id) WHERE verb = 'git.integrate' AND state = 'applied';";
-
 pub(super) fn window_changes(tx: &Connection, from: i64, through: i64) -> Result<bool> {
     tx.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM events INDEXED BY autonomy_unknown_turns_window

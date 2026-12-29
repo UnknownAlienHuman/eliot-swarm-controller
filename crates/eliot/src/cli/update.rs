@@ -23,13 +23,13 @@ use eliot_core::{
     Agent, AgentState, Command, CommandState, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
 };
 use eliot_daemon::operator::{
-    ACL_ROLLBACK_UNREADABLE, ADOPT_CONTROL_SCHEMA_VERSION, LEGACY_WORKTREE_ACL_READER_BYTES,
-    RESTART_CONTINUATION_BRIEF_SCHEMA, RollbackReaderCheck, RollbackReaders,
-    STORE_REPLACEMENT_PROTOCOL, UpdatePlan, archive_verified_update_backup, binary_sha256,
-    check_rollback_readers, continue_after_restart, copy_rollback_store_for_update_check,
-    copy_store_for_update_check, discard_update_backup, lock_offline, lock_update_transition,
-    record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
-    update_backup_path, verify_update_backup, verify_update_unpublished,
+    ACL_ROLLBACK_UNREADABLE, LEGACY_WORKTREE_ACL_READER_BYTES, RollbackReaderCheck,
+    RollbackReaders, STORE_REPLACEMENT_PROTOCOL, UpdatePlan, archive_verified_update_backup,
+    binary_sha256, check_rollback_readers, continue_after_restart,
+    copy_rollback_store_for_update_check, copy_store_for_update_check, discard_update_backup,
+    lock_offline, lock_update_transition, record_update_health_decision, replacement_data_dir,
+    restore_update_backup, running_binary, update_backup_path, verify_update_backup,
+    verify_update_unpublished,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -388,7 +388,6 @@ async fn run_update(
         sha256: &sha256,
         path: update_backup_path(&startup_path, &commit.id).map_err(Failure::for_read)?,
     };
-    let previous_schema = previous.store_schema;
     let mut cancel = DaemonShutdownRequest::new(mutation_id(None)?, ShutdownMode::CancelRestart);
     cancel.restart_id = Some(prepare.id.clone());
     #[cfg(target_os = "linux")]
@@ -434,20 +433,15 @@ async fn run_update(
             "start the installed daemon supervisor before updating this data directory",
         ));
     }
-    // Releases that predate the reader-version advertisement but ship a
-    // schema from which every release reads adoption frames are reader 1.
-    let control_reader = previous.control_reader_version.max(u8::from(
-        previous.store_schema >= ADOPT_CONTROL_SCHEMA_VERSION,
-    ));
     let previous = PreviousRelease {
         binary: &previous_binary,
         working_directory: previous_working_directory,
         sha256: &previous_hash,
         daemon: &old,
-        store_schema: previous_schema,
         plan,
         readers: RollbackReaders {
-            control: control_reader,
+            // Every supported Store release can read the first adoption frames.
+            control: previous.control_reader_version.max(1),
             worktree_acl_bytes: previous
                 .worktree_acl_journal_bytes
                 .unwrap_or(LEGACY_WORKTREE_ACL_READER_BYTES),
@@ -491,12 +485,7 @@ async fn run_update(
                     None
                 };
                 let (interruptions, resume_failed) = if recovered {
-                    Box::pin(resume_interrupted(
-                        &data_dir,
-                        &stopped,
-                        previous.store_schema,
-                    ))
-                    .await
+                    Box::pin(resume_interrupted(&data_dir, &stopped)).await
                 } else {
                     hold_interrupted(&stopped, "daemon admission unconfirmed")
                 };
@@ -770,12 +759,7 @@ async fn run_update(
     }
     // Read back the exact update Resume IDs. The replacement can already have
     // admitted them at boot, while older daemons still depend on the CLI.
-    let (interruptions, resume_failed) = Box::pin(resume_interrupted(
-        &data_dir,
-        &stopped,
-        candidate.store_schema,
-    ))
-    .await;
+    let (interruptions, resume_failed) = Box::pin(resume_interrupted(&data_dir, &stopped)).await;
     #[cfg(windows)]
     let (desktop_result, desktop_failed) =
         start_companion(&data_dir, desktop.clone(), &working_directory).await;
@@ -838,7 +822,6 @@ struct PreviousRelease<'a> {
     working_directory: &'a Path,
     sha256: &'a str,
     daemon: &'a DaemonInfo,
-    store_schema: i64,
     plan: UpdatePlan,
     readers: RollbackReaders,
     #[cfg(target_os = "linux")]
@@ -1667,11 +1650,7 @@ fn hold_interrupted(stopped: &[StoppedAgent], reason: &str) -> (Vec<Value>, bool
     )
 }
 
-async fn resume_interrupted(
-    path: &Path,
-    stopped: &[StoppedAgent],
-    store_schema: i64,
-) -> (Vec<Value>, bool) {
+async fn resume_interrupted(path: &Path, stopped: &[StoppedAgent]) -> (Vec<Value>, bool) {
     if stopped.is_empty() {
         return (Vec::new(), false);
     }
@@ -1688,7 +1667,6 @@ async fn resume_interrupted(
             );
         }
     };
-    let continuation_brief = store_schema >= RESTART_CONTINUATION_BRIEF_SCHEMA;
     // Read every original Stop concurrently. Give resumptions a separate
     // deadline so a missing Stop acknowledgement cannot consume their budget.
     let deadline = Instant::now() + RESUME_WAIT;
@@ -1723,12 +1701,7 @@ async fn resume_interrupted(
             }
             Ok(true) => {
                 let until = Instant::now() + RESUME_WAIT;
-                match timeout_at(
-                    until,
-                    resume_stopped(path, candidate, continuation_brief, until),
-                )
-                .await
-                {
+                match timeout_at(until, resume_stopped(path, candidate, until)).await {
                     Ok(result) => result,
                     Err(_) => Err(Failure::timeout()),
                 }
@@ -1752,23 +1725,12 @@ async fn resume_interrupted(
 async fn resume_stopped(
     path: &Path,
     candidate: &StoppedAgent,
-    continuation_brief: bool,
     deadline: Instant,
 ) -> Result<(), Failure> {
     let agent = &candidate.agent;
     // Admission revalidates the exact stopped generation and the Stop proof.
     // The same id also reads a Resume already admitted by the running daemon.
-    let args = if continuation_brief {
-        json!({(eliot_core::CONTINUE_FROM_STOP_ARG): candidate.stop_id})
-    } else {
-        // An older daemon recovered after cancellation or rollback only accepts text.
-        let body = eliot_core::format_restart_interrupted_turn_note_body(
-            &agent.id,
-            agent.generation,
-            Some(&candidate.turn),
-        );
-        json!({"text": eliot_core::swarm_note(&body, eliot_core::RESTART_PRINCIPAL)})
-    };
+    let args = json!({(eliot_core::CONTINUE_FROM_STOP_ARG): candidate.stop_id});
     let mut resume = submit_request(
         Some(candidate.resume_id.clone()),
         Some(agent.id.clone()),
@@ -2194,12 +2156,7 @@ async fn rollback(
         None
     };
     let (interruptions, _) = if pid.is_some() {
-        Box::pin(resume_interrupted(
-            path,
-            &agents_at_update.stopped,
-            previous.store_schema,
-        ))
-        .await
+        Box::pin(resume_interrupted(path, &agents_at_update.stopped)).await
     } else {
         hold_interrupted(&agents_at_update.stopped, "rollback unavailable")
     };

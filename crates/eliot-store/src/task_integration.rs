@@ -135,7 +135,6 @@ enum StepFrom {
     CleanupPlanned,
     CleanupPending,
     CleanupUnstarted,
-    LegacyRemote,
 }
 
 impl StepFrom {
@@ -167,17 +166,11 @@ impl StepFrom {
                 "kind='cleanup' AND state IN ('sending','unknown')"
             }
             (CleanupUnstarted, "cancelled") => "kind='cleanup' AND state IN ('planned','failed')",
-            (LegacyRemote, "cancelled") => {
-                "kind='cleanup' AND state IN ('planned','sending','unknown')
-                AND json_extract(admissions,'$.effect')='remove_remote_branch'"
-            }
             _ => return Err(stale("Invalid IntegrationStep transition")),
         })
     }
 }
 
-/// Only the legacy migration addresses a set of rows. All live transitions
-/// must win the guarded write before their Task or Workspace can advance.
 fn advance(
     tx: &Transaction<'_>,
     from: StepFrom,
@@ -186,20 +179,15 @@ fn advance(
     values: &[&dyn rusqlite::ToSql],
 ) -> Result<()> {
     let guard = from.guard(next)?;
-    let subject = if from == StepFrom::LegacyRemote {
-        ""
-    } else {
-        "id=?1 AND "
-    };
     let sql = format!(
-        "UPDATE integration_steps SET state=?{}, {columns} WHERE {subject}({guard})",
+        "UPDATE integration_steps SET state=?{}, {columns} WHERE id=?1 AND ({guard})",
         values.len() + 1
     );
     let count = db!(tx.execute(
         &sql,
         rusqlite::params_from_iter(values.iter().chain(params![next]))
     ));
-    if from != StepFrom::LegacyRemote && count != 1 {
+    if count != 1 {
         return Err(stale(
             "IntegrationStep no longer matches its expected state",
         ));
@@ -1542,46 +1530,6 @@ impl PublicationRemovalRead {
             Self::RegistrationMissing { .. } => Err(publication_registration_unavailable()),
         }
     }
-}
-
-pub(crate) fn retire_legacy_remote_steps_tx(tx: &Transaction<'_>) -> Result<()> {
-    // An old cleanup may have inferred ownership from a candidate alone.
-    // Never promote that inference into permission to delete a ref or PR.
-    let mut stmt = db!(tx.prepare(
-        "SELECT c.updated_at,json_extract(c.input,'$.scope.attempt_id') FROM integration_steps c
-         WHERE c.kind='cleanup' AND json_extract(c.admissions,'$.effect')='remove_remote_branch'
-           AND c.state IN ('planned','sending','unknown')
-           AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.agent IS NULL AND json_valid(a.body)
-             AND a.generation=c.gen AND json_extract(a.body,'$.task')=c.task_id
-             AND json_extract(a.body,'$.reference')=json_extract(c.admissions,'$.head_ref')
-             AND (c.state='planned' OR json_extract(a.body,'$.removal')=c.id))"
-    ));
-    let mut rows = db!(stmt.query([]));
-    while let Some(row) = db!(rows.next()) {
-        let closed_at: i64 = db!(row.get(0));
-        let attempt: Option<String> = db!(row.get(1));
-        // The step is cancelled below with no artifact row for the origin
-        // sweep to answer, so no owner wait opens here: an unanswerable
-        // receipt notice would sit in the Owner inbox with no action the
-        // Owner can complete. The stale task-cleanup wait still closes with
-        // the same write, otherwise the counters keep a retry instant nobody
-        // rechecks. The cancelled step row keeps the per-item evidence.
-        if let Some(attempt) = attempt {
-            crate::tasks::sync_task_notice_tx(
-                tx,
-                &format!("task-cleanup:{attempt}"),
-                None,
-                closed_at,
-            )?;
-        }
-    }
-    advance(
-        tx,
-        StepFrom::LegacyRemote,
-        "cancelled",
-        "outcome='migrated_to_artifacts'",
-        &[],
-    )
 }
 
 impl Store {

@@ -27,30 +27,13 @@ macro_rules! re {
     }};
 }
 
-fn migration_helper(path: &str, function: &str) -> bool {
-    matches!(
-        (path, function),
-        (
-            "src/auth_login.rs",
-            "migrate_auth_login" | "migrate_auth_login_unknown"
-        ) | (
-            "src/capacity.rs",
-            "create_store_identity_tx" | "migrate_reservations_tx"
-        ) | ("src/failed_custody.rs", "migrate_failed_custody")
-            | (
-                "src/organization/membership.rs",
-                "refresh" | "membership_index_migration"
-            )
-            | ("src/provider_holds/writes.rs", "migrate_legacy_holds")
-    )
-}
-
 fn without_writer(table: &str) -> Option<&'static str> {
     match table {
         "goal_check_history"
         | "route_qualifications"
         | "schema_migrations"
         | "task_remote_runtimes" => Some("src/schema.rs"),
+        "event_compaction_coverage" => Some("src/event_coverage.rs"),
         "assignment_legacy_floors" => Some("src/assignment.rs"),
         "store_identity" => Some("src/capacity.rs"),
         "git_work_task_revisions" => Some("src/work_truth/task_records.rs"),
@@ -255,7 +238,6 @@ fn analyze(files: &Sources) -> Result<Analysis> {
     let test =
         re!(r"#\s*\[\s*(?:test|(?:tokio\s*::\s*test)(?:\([^\]]*\))?|cfg\s*\(\s*test\s*\))\s*\]");
     let module = re!(r"\bmod\s+(\w+)\s*;$");
-    let function = re!(r"\bfn\s+(\w+)\s*(?:<[^{};]*?>)?\s*\(");
     let mut test_modules = BTreeSet::new();
     let mut test_spans = BTreeMap::new();
     for (path, src) in &sources {
@@ -294,18 +276,6 @@ fn analyze(files: &Sources) -> Result<Analysis> {
             continue;
         }
         let raw = &files[&format!("{STORE}{path}")].raw;
-        let mut migrations = Vec::new();
-        for fun in function.captures_iter(&src.code) {
-            if migration_helper(path, &fun[1]) {
-                let after = fun.get(0).expect("whole match").end();
-                if let Some(body) = item.find(&src.code[after..])
-                    && body.as_str().ends_with('{')
-                {
-                    let from = after + body.end();
-                    migrations.push(from..block_end(&src.code, from - 1)?);
-                }
-            }
-        }
         for &(start, ref literal, is_raw) in &src.strings {
             let literal = &raw[literal.clone()];
             if test_spans[path].iter().any(|span| span.contains(&start)) {
@@ -382,9 +352,7 @@ fn analyze(files: &Sources) -> Result<Analysis> {
                 if is_ddl
                     || op.name("quoted").is_some()
                     || op.name("update_clause").is_some()
-                    || path == "src/schema/migrations.rs"
-                    || path.starts_with("src/schema/migrations/")
-                    || migrations.iter().any(|span| span.contains(&start))
+                    || path == "src/schema.rs"
                 {
                     continue;
                 }

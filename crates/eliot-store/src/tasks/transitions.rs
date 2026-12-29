@@ -72,17 +72,6 @@ pub(crate) fn write_task_infra_retry_tx(
     Ok(())
 }
 
-/// Store the current wait independently of delivery. Cleanup, CheckRuns and
-/// custody can outlive the current Attempt and must not replace its wait.
-pub(crate) fn sync_task_notice_tx(
-    tx: &Transaction<'_>,
-    thread: &str,
-    wait: Option<&core::api::OwnerWait>,
-    now: i64,
-) -> Result<()> {
-    write_task_wait_tx(tx, thread, wait, now, None)
-}
-
 pub(crate) fn task_wait_owner_on(
     conn: &Connection,
     kind: &str,
@@ -99,12 +88,13 @@ pub(crate) fn task_wait_owner_on(
         .map_err(sql_error!())
 }
 
-fn write_task_wait_tx(
+/// Store the current wait independently of delivery. Cleanup, CheckRuns and
+/// custody can outlive the current Attempt and must not replace its wait.
+pub(crate) fn sync_task_notice_tx(
     tx: &Transaction<'_>,
     thread: &str,
     wait: Option<&core::api::OwnerWait>,
     now: i64,
-    imported_at: Option<i64>,
 ) -> Result<()> {
     let (kind, key) = thread
         .split_once(':')
@@ -129,15 +119,8 @@ fn write_task_wait_tx(
              ELSE json_set(counters,?2,json_object('value',json(?3),'since',
                CASE WHEN json_extract(counters,?2||'.value.reason')=json_extract(?3,'$.reason')
                     THEN json_extract(counters,?2||'.since') ELSE ?4 END)) END
-             WHERE id=?1 AND json_extract(counters,?2||'.value') IS NOT ?3
-               AND (?5 OR json_extract(counters,?2) IS NULL)",
-            params![
-                task,
-                path,
-                body,
-                imported_at.unwrap_or(now),
-                imported_at.is_none()
-            ],
+             WHERE id=?1 AND json_extract(counters,?2||'.value') IS NOT ?3",
+            params![task, path, body, now],
         ));
     }
     crate::coordination::sync_owner_wait_tx(
@@ -146,56 +129,6 @@ fn write_task_wait_tx(
         crate::coordination::retained_owner_wait(wait).as_ref(),
         now,
     )
-}
-
-/// Import open pre-split notices at Store upgrade. Retain the original delivery
-/// (including its acknowledgement) when the Owner still has a decision.
-pub(crate) fn migrate_task_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
-    let mut stmt = db!(tx.prepare(
-        "SELECT thread,text,admitted_at FROM messages WHERE recipient=0 AND sender='swarm'
-         AND owner_wait_closed_at IS NULL AND (thread GLOB 'task:*' OR thread GLOB 'task-*')"
-    ));
-    let rows = db!(stmt.query_map([], |row| Ok((
-        row.get::<_, String>(0)?,
-        row.get::<_, String>(1)?,
-        row.get::<_, i64>(2)?
-    ))));
-    let notices = db!(rows.collect::<rusqlite::Result<Vec<_>>>());
-    for (thread, raw, since) in notices {
-        match thread.split_once(':').map(|(kind, _)| kind) {
-            Some("task-review-route" | "task-analysis-route" | "task-workspace") => {
-                crate::coordination::sync_owner_wait_tx(tx, &thread, None, now)?;
-                continue;
-            }
-            Some(
-                "task" | "task-cleanup" | "task-manager" | "task-claim" | "task-dependency"
-                | "task-dispatch" | "task-custody" | "task-check" | "task-steer",
-            ) => {}
-            _ => continue,
-        }
-        let mut wait: core::api::OwnerWait = decode(&raw)?;
-        if matches!(
-            wait.reason.as_str(),
-            "task_cleanup_gate" | "task_cleanup_dirty_workspace"
-        ) {
-            wait.next_at_ms = None;
-        } else if wait.owner_action.as_deref() == Some("No action is needed now.")
-            || matches!(
-                wait.reason.as_str(),
-                "integration_target_access"
-                    | "integration_sender_access"
-                    | "integration_forge_unreadable"
-                    | "integration_ci_unreadable"
-                    | "detector_steer_disk_reserve"
-                    | TASK_REPLACEMENT_DISK_WAIT
-                    | "retained_claim_gate_rejected"
-            )
-        {
-            wait.owner_action = None;
-        }
-        write_task_wait_tx(tx, &thread, Some(&wait), now, Some(since))?;
-    }
-    Ok(())
 }
 
 pub(crate) fn restore_analysis_author_tx(

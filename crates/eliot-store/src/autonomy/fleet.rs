@@ -19,24 +19,6 @@ pub(super) struct Fleet {
     pub(super) tokens: WindowTokens,
 }
 
-pub(super) const INDEXES: &str = r#"
-CREATE INDEX IF NOT EXISTS autonomy_fleet_agents_created_range
-    ON agents(created_at DESC, id DESC) WHERE origin = 'eliot';
-CREATE INDEX IF NOT EXISTS autonomy_fleet_agent_created_event
-    ON events(agent, generation, seq) WHERE kind = 'agent.created';
-CREATE INDEX IF NOT EXISTS autonomy_fleet_current_unknown_commands
-    ON commands(id) WHERE state = 'unknown';
-CREATE INDEX IF NOT EXISTS autonomy_fleet_unknown_event_lookup
-    ON events(CAST(json_extract(data, '$.command_id') AS TEXT), ts DESC, seq DESC)
-    WHERE kind = 'command.unknown';
-CREATE INDEX autonomy_child_creation ON agents(parent, created_at);
-CREATE INDEX IF NOT EXISTS autonomy_fleet_agent_state_event
-    ON events(agent, generation, kind, ts DESC, seq DESC)
-    WHERE kind IN ('agent.failed', 'agent.lost');
-CREATE INDEX IF NOT EXISTS autonomy_fleet_turn_window
-    ON turns(COALESCE(completed_at, started_at, 0), agent, generation, turn_id);
-"#;
-
 pub(super) fn read(
     tx: &Connection,
     since: i64,

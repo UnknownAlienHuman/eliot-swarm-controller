@@ -1,14 +1,12 @@
 //! Shared probe eligibility, timing and backoff.
 use super::*;
 
-pub(super) const AUTOMATIC_PROBE_BACKOFF_MS: [i64; 3] = [60_000, 300_000, 1_800_000];
+const AUTOMATIC_PROBE_BACKOFF_MS: [i64; 3] = [60_000, 300_000, 1_800_000];
 pub(super) const BACKGROUND_PROBE_DEFER_MS: i64 = 300_000;
 pub(super) const PROVIDER_HOLD_RELEASE_BATCH: usize = 64;
 
 // Selection and admission use the same clock and custody fences. A missing
-// deadline means deliberately paused, never due; migration 224 restores
-// deadlines for legacy saturated rows only. An unknown outcome never times
-// out.
+// deadline means deliberately paused, never due. An unknown outcome never times out.
 // ?1 = now, ?2 = background deferral cutoff.
 pub(crate) const PROBE_DUE: &str = "h.state='held' AND h.probe_command IS NULL
     AND h.task_probe_op IS NULL AND h.probe_outcome_unknown=0 AND h.retry_after IS NULL

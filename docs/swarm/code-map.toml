@@ -5049,11 +5049,9 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-store/src/organization/membership.rs"
-fate = "keep"
-stage = 1
-target = "migration.md"
-take = "preserve local chat organization membership reads and writes under Fluent"
-why = "membership supports local chat grouping, not Task ownership"
+fate = "delete"
+stage = 12
+why = "P10d: the base schema owns membership triggers; the path expressions still come from organization."
 src = "checked"
 
 [[entry]]
@@ -5381,32 +5379,48 @@ why = "The Task Attempt writer owns correction input admission, revision fencing
 src = "checked"
 
 [[entry]]
-path = "crates/eliot-store/src/schema/"
-fate = "rewrite"
-stage = 7
-target = "store.md"
-why = "The split schema modules retain the schema's migration and live-definition ownership while superseded Task projections are retired."
+path = "crates/eliot-store/src/schema/migrations.rs"
+fate = "delete"
+stage = 12
+why = "P10d: the initial schema replaces historical conversions. Forward upgrades remain in schema.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/schema/migrations/after_42.rs"
+fate = "delete"
+stage = 12
+why = "P10d: the initial schema replaces historical conversions. Forward upgrades remain in schema.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/schema/migrations/after_146.rs"
+fate = "delete"
+stage = 12
+why = "P10d: the initial schema replaces historical conversions. Forward upgrades remain in schema.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/schema/migrations/rebuilds.rs"
+fate = "delete"
+stage = 12
+why = "P10d: the initial schema replaces historical conversions. Forward upgrades remain in schema.rs."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/schema/migrations/through_42.rs"
+fate = "delete"
+stage = 12
+why = "P10d: the initial schema replaces historical conversions. Forward upgrades remain in schema.rs."
 src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/schema.rs"
-fate = "rewrite"
-stage = 7
+fate = "keep"
+stage = 12
 target = "store.md"
-why = "Retire superseded Task projections after admitted source and command outcomes drain. Keep upgrade DDL and retained evidence."
+take = "One transaction for a fresh Store, a verified receipt prefix and one transaction per subsequent upgrade."
+why = "P10d: opening and backup share version validation. Release 2acf2671 still reads the seeded receipt history."
 src = "checked"
-edits = [
-  { stage = 3, what = "Retire legacy Task budget waits and extension Gates. Preserve Attempt usage and admitted receipts.", symbols = ["TASK_COUNTER_BUDGET_REMOVAL_VERSION"] },
-  { stage = 1, what = "снять только имена live tables из final schema в store-owners.toml; historical migration DDL/data movement и tests не становятся production writers, и на этапе 1 нет schema rewrite", refs = ["crates/eliot-store/src/schema.rs:445-557", "crates/eliot-store/src/schema.rs:1923-1932"] },
-  { stage = 2, what = "Stage 2 migrations add committed Task definitions, admissions, export intents, Attempt execution and runtime intents alongside accepted Account/Hold identities.", refs = ["crates/eliot-store/src/schema.rs:4", "crates/eliot-store/src/schema.rs:2949-3013", "crates/eliot-store/src/schema.rs:3030-3129"] },
-  { stage = 3, what = "Append journal sequence, digest and pending-frame fields to Task admissions.", refs = ["crates/eliot-store/src/schema.rs:3133"], symbols = ["TASK_CONTROL_LOG_VERSION"] },
-  { stage = 3, what = "Append a foreign-key-checked migration for generation-zero auxiliary Attempts and their existing custody and runtime intents.", symbols = ["migrate_task_auxiliary_generation"] },
-  { stage = 4, what = "Import the legacy folder source records and floor; reconcile pending timer receipts before accepting new work. Retire the assignment busy view, indexes and triggers only when old readers are clear. Preserve project-manager schema. Store startup runs the migration. Store assignment reads the legacy dedupe and floor through its owning module.", refs = ["crates/eliot-store/src/schema.rs:1242", "crates/eliot-store/src/schema.rs:1245", "crates/eliot-store/src/schema.rs:2045", "crates/eliot-store/src/schema.rs:2071", "crates/eliot-store/src/schema.rs:2978", "crates/eliot-store/src/schema.rs:2987", "crates/eliot-store/src/schema.rs:3035"], symbols = ["TASK_DEFINITIONS_VERSION", "TASK_EXECUTION_VERSION", "TASK_RUNTIME_INTENT_KIND_VERSION"] },
-  { stage = 4, what = "Add the journal's Stage 4 schema and lookups from the existing Store migration owner. Bind queue ordering to Task.queue_ticket, preserve legacy command custody rows and keep process/retention reconciliation references valid.", refs = ["crates/eliot-store/src/schema.rs:2191", "crates/eliot-store/src/schema.rs:2203", "crates/eliot-store/src/schema.rs:2978", "crates/eliot-store/src/schema.rs:2987", "crates/eliot-store/src/schema.rs:3133", "crates/eliot-store/src/lib.rs:5279", "crates/eliot-store/src/retention.rs:1115"], symbols = ["TASK_DEFINITIONS_VERSION"] },
-  { stage = 6, what = "Migrate existing Task runtime intents and source receipts into the shared Runtime identity and replay model before enabling live adoption. Preserve original scope, credential digests, batch receipts and pending recovery.", refs = ["crates/eliot-store/src/schema.rs:3084-3099", "crates/eliot-store/src/schema.rs:3148-3171"] },
-  { stage = 7, what = "Retain autonomy source history and coverage for the on-demand view.", refs = ["crates/eliot-store/src/schema.rs:2337", "crates/eliot-store/src/schema.rs:2914", "crates/eliot-store/src/schema.rs:3034", "crates/eliot-store/src/schema.rs:374"], symbols = ["autonomy::INDEXES", "autonomy::OUTCOME_INDEXES", "autonomy::PROVIDER_HOLD_AGE_INDEX", "autonomy::SHELL_COVERING_INDEX"] },
-  { stage = 5, what = "Preserve legacy obligations and evidence while filling out bounded Task CheckRun evidence and CI bindings.", refs = ["crates/eliot-store/src/schema.rs:2988", "crates/eliot-store/src/schema.rs:3445"] },
-]
 
 [[entry]]
 path = "crates/eliot-store/src/scripts.rs"

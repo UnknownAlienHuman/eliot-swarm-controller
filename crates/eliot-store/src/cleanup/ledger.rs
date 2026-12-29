@@ -776,59 +776,6 @@ pub(crate) fn record_git_tx(tx: &Connection, id: &str, path: &str, body: Value) 
     Ok(())
 }
 
-/// Backfill remote resources from settled Task publication receipts. Receipt
-/// fields provide ownership and ref identity, including the final train member.
-pub(crate) fn backfill_task_remote_resources_tx(tx: &Connection) -> Result<()> {
-    db!(tx.execute_batch(
-        "CREATE INDEX artifacts_git_owner ON artifacts(json_extract(body,'$.task'),generation,json_extract(body,'$.reference'))
-           WHERE agent IS NULL AND json_valid(body);
-         WITH receipts AS (
-            SELECT id,task_id,gen,new_oid AS oid,common_dir,updated_at,
-              json_extract(transport,'$.canonical_checkout') AS repo,
-              json_extract(admissions,'$.pr_receipt.repository_id') AS repository_id,
-              CASE kind WHEN 'pr' THEN 'pull_request' ELSE 'remote_branch' END AS kind,
-              CASE kind WHEN 'pr' THEN 'refs/heads/'||json_extract(admissions,'$.pr_receipt.head_ref')
-                   ELSE json_extract(admissions,'$.forge.head_ref') END AS head,
-              json_extract(admissions,'$.pr_receipt.number') AS pr,
-              json_extract(input,'$.train.members[#-1].candidate.author') AS tail
-            FROM integration_steps WHERE kind IN ('push_branch','pr') AND state='done' AND outcome='published'
-         ), owned AS (
-            SELECT *, 'git:'||kind||':'||id AS key,
-              CASE WHEN head IN ('refs/heads/swarm/'||task_id,'refs/heads/swarm/'||task_id||'-g'||gen)
-                   THEN task_id ELSE json_extract(tail,'$.task') END AS owner,
-              CASE WHEN head IN ('refs/heads/swarm/'||task_id,'refs/heads/swarm/'||task_id||'-g'||gen)
-                   THEN gen ELSE json_extract(tail,'$.gen') END AS generation
-            FROM receipts WHERE oid IS NOT NULL
-         )
-         INSERT INTO artifacts(id,path,generation,body,seq)
-         SELECT key,key,generation,json_object('kind',kind,'op_id',id,'task',owner,'gen',generation,
-            'reference',head,'oid',oid,'pr',pr,'repo',repo,'common',common_dir,'repository_id',repository_id,
-            'state',CASE WHEN EXISTS (
-              SELECT 1 FROM integration_steps c WHERE c.kind='cleanup' AND c.task_id=owned.owner
-                AND c.common_dir=owned.common_dir AND c.gen=owned.generation AND c.updated_at>=owned.updated_at
-                AND json_extract(c.admissions,'$.head_ref')=owned.head AND c.outcome='remote_absent'
-            ) THEN 'removed'
-              WHEN row_number() OVER (PARTITION BY owner,generation,common_dir,kind,head,pr
-                                      ORDER BY updated_at DESC,id DESC)>1 THEN 'superseded'
-              ELSE 'live' END),
-            (SELECT COALESCE(MAX(seq),0) FROM artifacts)+row_number() OVER (ORDER BY id)
-         FROM owned WHERE head IN ('refs/heads/swarm/'||owner,'refs/heads/swarm/'||owner||'-g'||generation);
-
-         UPDATE artifacts AS a SET body=json_set(a.body,'$.removal',c.id,'$.boot',c.sender_boot,
-             '$.armed',json(CASE WHEN c.sender_armed THEN 'true' ELSE 'false' END),
-             '$.process',json(c.sender_process),'$.state','removing')
-         FROM integration_steps c JOIN integration_steps p ON p.common_dir=c.common_dir
-           AND json_extract(p.transport,'$.endpoint') IS json_extract(c.transport,'$.endpoint')
-         WHERE c.kind='cleanup' AND c.state IN ('sending','unknown')
-           AND json_extract(a.body,'$.op_id')=p.id AND json_extract(a.body,'$.oid')=c.new_oid
-           AND json_extract(c.admissions,'$.effect')='remove_remote_branch'
-           AND a.agent IS NULL AND json_valid(a.body) AND a.cleanup_state='live' AND a.generation=c.gen
-           AND json_extract(a.body,'$.task')=c.task_id
-           AND json_extract(a.body,'$.reference')=json_extract(c.admissions,'$.head_ref')
-           AND json_extract(a.body,'$.pr') IS json_extract(c.admissions,'$.closing_pr');"));
-    Ok(())
-}
-
 /// Scalar head of one due ledger row. Discovery never decodes the body.
 pub struct DueGitResourceHead {
     pub id: String,
@@ -2290,13 +2237,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         tx.execute_batch(
-            "CREATE INDEX IF NOT EXISTS artifacts_removed ON artifacts(seq,id)
-                WHERE cleanup_state='removed' AND json_extract(body,'$.kind')<>'native_session';
-             CREATE INDEX IF NOT EXISTS artifacts_git_wait
-                 ON artifacts(json_extract(body,'$.op_id'),seq)
-                 WHERE agent IS NULL AND json_valid(body) AND json_type(body,'$.wait')='object'
-                   AND cleanup_state<>'removed';
-             CREATE TEMP TABLE cleanup_refs(plan TEXT, artifact TEXT);
+            "CREATE TEMP TABLE cleanup_refs(plan TEXT, artifact TEXT);
              CREATE INDEX temp.cleanup_refs_plan ON cleanup_refs(plan);
              CREATE INDEX temp.cleanup_refs_artifact ON cleanup_refs(artifact);
              CREATE TEMP TRIGGER cleanup_refs_insert AFTER INSERT ON main.cleanup_plans BEGIN

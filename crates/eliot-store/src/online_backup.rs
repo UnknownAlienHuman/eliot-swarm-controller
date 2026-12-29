@@ -147,7 +147,8 @@ impl Store {
     }
 
     pub fn runtime_source_watermarks(&self) -> Result<Vec<RuntimeSourceWatermark>> {
-        runtime_source_watermarks(&self.connection, self.recorded_schema_version()?)
+        self.recorded_schema_version()?;
+        runtime_source_watermarks(&self.connection)
     }
 
     pub fn sync_runtime_restore_wait(
@@ -248,27 +249,18 @@ impl Store {
         let destination = owned_path.as_path();
         let backup = Connection::open_with_flags(destination, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sql_error!())?;
-        // A direct conversion snapshots the source before its migration. Only
-        // a verified older prefix can predate the corresponding Task journal.
-        let version = schema::validate_read_only_schema(&backup)?;
-        let (control_seq, control_hash) = if version < schema::TASK_CONTROL_LOG_VERSION {
-            (0, String::new())
-        } else {
-            super::tasks::control_position(&backup, true)?
-        };
+        schema::validate_read_only_schema(&backup)?;
+        let (control_seq, control_hash) = super::tasks::control_position(&backup, true)?;
         Ok(BackupBoundary {
             event_high_water: super::event_high_water(&backup)?,
             control_seq,
             control_hash,
-            runtime_sources: runtime_source_watermarks(&backup, version)?,
+            runtime_sources: runtime_source_watermarks(&backup)?,
         })
     }
 }
 
-fn runtime_source_watermarks(
-    backup: &Connection,
-    version: i64,
-) -> Result<Vec<RuntimeSourceWatermark>> {
+fn runtime_source_watermarks(backup: &Connection) -> Result<Vec<RuntimeSourceWatermark>> {
     let mut agents = backup
         .prepare(
             "SELECT s.agent, s.generation, c.id, s.source, s.cursor,
@@ -303,9 +295,7 @@ fn runtime_source_watermarks(
         .map_err(sql_error!())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql_error!())?;
-    if version < schema::TASK_RUNTIME_SOURCE_FACTS_VERSION {
-        return Ok(sources);
-    }
+
     let mut tasks = backup.prepare(
         "SELECT i.task_id, i.gen, i.attempt_id, i.op_id, i.rev, a.authorized_rev,
                 i.source_runtime_id, i.source_cursor, i.source_last_batch_id,

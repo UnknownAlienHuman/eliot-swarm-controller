@@ -11,7 +11,7 @@ const INPUT_PROBE_ROWS: i64 = MAX_INPUT_ROWS as i64 + 1;
 const MAX_PROFILES: usize = 20;
 const PROFILE_PROBE_ROWS: i64 = MAX_PROFILES as i64 + 1;
 
-// SQLite matches partial-index predicates by syntax. Share them with the reads.
+// SQLite matches partial-index predicates by syntax. Keep these in sync with the schema.
 macro_rules! shell_start {
     () => {
         "kind = 'tool.started' AND source <> 'daemon'
@@ -29,46 +29,6 @@ macro_rules! swarm_start {
          AND json_extract(data, '$.tool') = 'swarm'"
     };
 }
-
-macro_rules! inject_applied {
-    () => {
-        "kind = 'command.applied' AND source = 'daemon' AND (
-             json_extract(data, '$.verb') = 'inject'
-             OR json_extract(data, '$.outcome.application_point') IN ('next_input', 'turn_safe_point')
-             OR json_extract(data, '$.outcome.context_outcome.application_point') = 'active_turn'
-         )"
-    };
-}
-
-pub(super) const INDEXES: &str = concat!(
-    "
-CREATE INDEX autonomy_activity_events_window ON events(kind, ts, seq, agent)
-    WHERE kind = 'turn.started' OR kind = 'goal.round'
-       OR kind = 'project.check.finished' OR kind = 'mail.delivered';
-CREATE INDEX autonomy_activity_shell_window ON events(ts, seq) WHERE ",
-    shell_start!(),
-    ";
-CREATE INDEX autonomy_activity_mcp_window ON events(ts, seq) WHERE ",
-    swarm_start!(),
-    ";
-CREATE INDEX autonomy_activity_inject_window ON events(ts, seq) WHERE ",
-    inject_applied!(),
-    ";
-CREATE INDEX autonomy_activity_commands_window ON commands(created_at, id) WHERE verb = 'steer';
-CREATE INDEX autonomy_activity_launch ON commands(target, created_at, id) WHERE verb = 'launch';
-"
-);
-
-// Cover the bounded shell scan without seeking the full native event payload.
-pub(crate) const SHELL_COVERING_INDEX: &str = concat!(
-    "DROP INDEX autonomy_activity_shell_window;
-     CREATE INDEX autonomy_activity_shell_window ON events(
-         ts, seq, agent, json_extract(data, '$.tool'), json_extract(data, '$.command'),
-         COALESCE(json_extract(data, '$.command_truncated'), 0))
-     WHERE ",
-    shell_start!(),
-    ";",
-);
 
 pub(super) struct Activity {
     pub(super) steer: AutonomyRow<AutonomySteer>,

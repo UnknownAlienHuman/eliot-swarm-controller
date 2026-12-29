@@ -19,11 +19,6 @@ macro_rules! pending_cleanup_filter {
     };
 }
 
-pub(crate) const PENDING_CLEANUP_INDEX: &str = concat!(
-    "CREATE INDEX IF NOT EXISTS pending_cleanup_applies ON writes(method,id) WHERE ",
-    pending_cleanup_filter!()
-);
-
 // Start with unresolved receipts, then seek the consumed plan by apply_id.
 pub(super) const PENDING_CLEANUP_ITEMS: &str = concat!(
     "FROM writes w INDEXED BY pending_cleanup_applies
