@@ -4,7 +4,7 @@
 
 Исторические этапы сохраняют свои зависимости и результаты. Текущий порядок ниже позволяет работать над явно открытым этапом 12 до завершения отложенной live qualification ранних этапов. Один самостоятельный пункт — одна ветка и PR; менеджер работает в одном worktree. Каждый срез подключает замену, переносит вызывающих и удаляет старый путь без параллельного владельца состояния. Числа [храповика](tools/ratchet.toml) не растут.
 
-**Решением владельца от 2026-12-14 отложены** проверка автозапуска демона через Windows Task Scheduler и Job breakaway (этап 6; надзор за демоном снят с отложенных решением владельца от 15.12 — пункт 1a.3), квалификация одного облачного адаптера и запуск одного удалённого Task Attempt (этап 11), а также P8f (Copilot remote).
+**Решением владельца от 2026-12-14 отложены** проверка автозапуска демона через Windows Task Scheduler и Job breakaway (этап 6; надзор за демоном снят с отложенных решением владельца от 15.12 — пункт 1a.3), а также облачный исполнитель (этап 11).
 
 ## Текущий порядок работ
 
@@ -86,7 +86,7 @@
   - **Файлы.** `crates/eliot-store/src/task_attempts/{stop,intents,runtime}.rs`, `crates/eliot-daemon/src/router/command/task_execution.rs`, `crates/eliot-daemon/src/plugin_host/host/task_runtime.rs`; контракт — [runtime.md](implementation/runtime.md), [automata.md](implementation/automata.md).
   - **После.** —
   - **Класс.** heavy.
-  - **Проверено.** Stage, `883fb4d4` и `6d73aab0`, 28.12.2026: все три случая проходят, второго запуска нет. Stop в первые доли секунды запуска раньше навсегда оставался `process_custody_unproven`; исправлено, на Stage повторить с разными задержками. Не проверен вживую повреждённый кадр журнала.
+  - **Проверено.** Stage, `883fb4d4` и `6d73aab0`, 28.12.2026: все три случая проходят, второго запуска нет. Stop в первые доли секунды запуска раньше навсегда оставался `process_custody_unproven`; исправлено, на Stage (`79e5e5df`) прошли девять задержек от 0 до 3 с. Не проверен вживую повреждённый кадр журнала.
 
 - [ ] **0.2 Finish reconciliation of worktrees that no longer exist**
   - **Факт.** 86 рабочих копий удалены вручную 15.12. Для каждой демон каждые 30 секунд пишет `resource.reconcile_failed` («worktree parent directory is unavailable or unreadable», `crates/eliot-daemon/src/workspace_git/removal.rs:966`), 172 строки в минуту. Повтор задан `RESOURCE_SCOPED_RETRY` (`router/command/task_execution/controller.rs:110`), конечного состояния нет.
@@ -163,7 +163,7 @@
   - **Не делать.** Второй supervisor, actor framework, второй реестр.
   - **Приёмка.** На stand `kill -9` демона во время хода и во время проверки → после запуска тот же ход продолжается и завершается, результат проверки прочитан без повторного запуска, interrupt и stop работают. По каждому харнессу раздельно записать: подхват того же живого Runtime/хода, продолжение сохранённой сессии или неподдерживаемый исход. Не заменять неизвестный прежний эффект новым запуском; поздний результат старой Attempt не принимается за текущий.
   - **Требования.** #2537, #2540, #2541, #2542 — замечания к закрытому PR #2535.
-  - **Проверено.** Stage, 27.12.2026. `cc4488f5`: `kill -9` демона во время хода Muse и Codex — тот же Runtime и та же native session продолжили ход, второго запуска не было. `d30b7bb1`: `kill -9` во время проверки на 60 с — новый демон прочитал её результат, повторного запуска не было. `b1703096`: демон лежал 8 минут, агент закончил без него, Task дошла до `main`; Stop после перезапуска подтверждён за 2,2 с, процессов не осталось. Не проверены Claude, Antigravity, OpenCode, interrupt и steer после перезапуска.
+  - **Проверено.** Stage, 27.12.2026. `cc4488f5`: `kill -9` демона во время хода Muse и Codex — тот же Runtime и та же native session продолжили ход, второго запуска не было. `d30b7bb1`: `kill -9` во время проверки на 60 с — новый демон прочитал её результат, повторного запуска не было. `b1703096`: демон лежал 8 минут, агент закончил без него, Task дошла до `main`; Stop после перезапуска подтверждён за 2,2 с, процессов не осталось. Стенд, `6d73aab0`: Claude, interrupt и Stop после перезапуска — прошли. Не проверены Antigravity и OpenCode; steer для Muse в Task не работает.
   - **Файлы.** `crates/eliot-daemon/src/platform/{windows,unix}/runtime.rs`, `crates/eliot-daemon/src/plugin_host/host/`, `crates/eliot-daemon/src/scripts/process.rs`, `crates/eliot-store/src/check_runs.rs`.
   - **После.** 1a.1.
   - **Класс.** heavy.
@@ -173,7 +173,7 @@
   - **Сделать.** (1) Один владелец перезапуска — этот supervisor. Обновление и watchdog, когда он установлен, не запускают демон сами: демон выходит с кодом «перезапусти», supervisor запускает его. Сейчас supervisor берёт свой исполняемый файл один раз до цикла (`std::env::current_exe`, `autostart/windows.rs:37`) и после обновления поднял бы старую версию. Перед каждым запуском он читает уже принятое и проверенное решение обновления и точный путь одобренного образа. Падение во время передачи не выбирает путь наугад и не откатывает Store, уже сдвинутый миграцией. (2) Живой Runtime при обрыве связи только переподключается к новому демону (1a.2) и сам демон не запускает. (3) Вместо остановки после четырёх падений — растущая пауза между запусками без потолка при случайных падениях. Если причина доказанно постоянная (ошибка конфигурации, несовместимая схема Store), — одна запись владельцу с нужным действием и ожидание нового факта, без повторов и без нового уведомления на каждую попытку. (4) Намеренный `swarm daemon stop` supervisor уважает, как сейчас (`owner_stop_changed`).
   - **Не делать.** Второго механизма перезапуска (из Runtime или отдельного процесса) не вводить.
   - **Приёмка.** На stand с `swarm daemon install`, демон запускается только через сторожа, стартующего при входе пользователя: supervisor выходит, если каталогом уже владеет другой демон (`autostart/windows.rs:46–51`), поэтому регистрация рядом с вручную запущенным демоном ничего не доказывает. (а) Живых Runtime нет, Task ждёт в очереди, `kill -9` демона → supervisor поднимает его, Task из очереди продолжается; (б) `swarm daemon stop` → демон не поднимается; (в) после `swarm daemon update` работает ровно один демон, и это новая версия; `kill -9` его → supervisor поднимает ровно один раз именно новую версию; (г) замена через watchdog остаётся под тем же supervisor. После этого — включение на рабочей машине: `swarm daemon install` (решение владельца от 15.12). Запись входа срабатывает при входе пользователя, не раньше.
-  - **Проверено.** Stage, `d13db323`, 27.12.2026. Task Scheduler заменён записью входа пользователя (HKCU Run): задача планировщика живёт в Job без выхода, и демон из неё не стартует (ошибка 5 при любых настройках планировщика). Пройдено: установка, `kill -9` (новый демон через 3 с), обновление под сторожем и `kill -9` новой версии (поднята она же), `daemon stop` (не поднимается), запуск обычной командой, `kill -9` посреди хода Muse (та же сессия дошла до `main`). На production включено. Не проверены: настоящий вход после перезагрузки и замена через watchdog.
+  - **Проверено.** Stage, `d13db323`, 27.12.2026. Task Scheduler заменён записью входа пользователя (HKCU Run): задача планировщика живёт в Job без выхода, и демон из неё не стартует (ошибка 5 при любых настройках планировщика). Пройдено: установка, `kill -9` (новый демон через 3 с), обновление под сторожем и `kill -9` новой версии (поднята она же), `daemon stop` (не поднимается), запуск обычной командой, `kill -9` посреди хода Muse (та же сессия дошла до `main`). На production включено. Не проверены: вход после перезагрузки с коротким именем записи (`73c033952`) и замена через watchdog.
   - **Файлы.** `crates/eliot/src/cli/autostart/windows.rs`, `crates/eliot/src/cli/autostart/linux.rs`, `crates/eliot/src/cli/update.rs`, `crates/eliot-daemon/src/daemon.rs`, [daemon.md](implementation/daemon.md).
   - **После.** 1a.2, 0.7 (общий `daemon.rs`).
   - **Класс.** heavy.
@@ -206,11 +206,11 @@
   - **После.** 0.1, 0.2 (без них журнал не тихий).
   - **Класс.** default.
 
-- [ ] **1c.1 Replace Task retry counters with one rule**
+- [x] **1c.1 Replace Task retry counters with one rule**
   - **Факт.** Редьюсер решает по счётчикам: `false_done >= 2`, `launch_failures >= 3`, `aux_restarts < 3`, `RetryExhausted` (`crates/eliot-core/src/task_execution.rs:1565, 2447, 1385, 1347`). Правило 3 архитектуры говорит не о лимитах, а о восстановлении по записанному состоянию.
   - **Сделать.** Четыре случая. (1) Та же доставка пришла повторно → прежний исход, ничего нового. (2) Тот же блокер → ждать относящегося к нему события. (3) Новый завершённый ход с той же ошибкой → новый факт, Task идёт в разбор. (4) Неизвестный внешний эффект → сначала сверка по исходному ID и адресу. Счётчики удалить после перевода тех, кто их читает. Не трогать два других правила: политику перезапуска демона ([daemon.md](implementation/daemon.md)) и ограничение Stop hook — не больше трёх блокировок хода подряд без изменения F/K (правило 6 [ARCHITECTURE.md](ARCHITECTURE.md), [hooks.md](implementation/hooks.md), «Bounded Task Stop decision»).
   - **Приёмка.** На stand: временный отказ Git → `task.done` продолжается без ручного повтора (#2482); повторная одинаковая ошибка проверки → разбор, а не круг.
-  - **Проверено.** Код в main: `91890513`. Аудит сверил правило с историей production. На Stage не проверены временный отказ Git и повтор одной ошибки проверки.
+  - **Проверено.** Код в main: `91890513`. Стенд, `be90e229`: временный отказ Git, повтор одной красной проверки и повтор команды — прошли.
   - **Файлы.** `crates/eliot-core/src/task_execution.rs`, `crates/eliot-store/src/task_attempts/`, [automata.md](implementation/automata.md), [task-controller.md](implementation/task-controller.md).
   - **После.** 0.1, 1b.1.
   - **Класс.** heavy.
@@ -244,15 +244,6 @@
   - **После.** 0.1.
   - **Класс.** heavy.
 
-- [ ] **1f Make agent builds impossible and see every process Swarm owns**
-  - **Факт.** Монитор не записывает тяжёлые процессы Task: для `ProcessKey::Task` он сразу уходит в `observe_turn_progress` (`crates/eliot-daemon/src/monitor.rs:2379`), ключа для проверок нет. 3–8.12 монитор записал около 12 тысяч `activity.heavy`, 13–15.12 — 26, ни одного с Task. Запрет сборок агентам — пока только текст.
-  - **Сделать.** (1) Монитор записывает тяжёлые процессы Task и проверок с `task_id` и `attempt_id`: для проверок добавить ключ `ProcessKey::CheckRun` рядом с `Agent`, `Task`, `Workspace` (`monitor.rs:140`). Чей `cargo`, решает Job: процесс в Job Runtime агента — агента, в Job проверки (`scripts/process.rs`) — Swarm. (2) Запрет `cargo` и `rustc` для агентов — правилами самого харнесса там, где они есть (у Claude Code `permissions.deny`, у Codex правила exec policy; проверить на установленных версиях). Где правил нет — монитор останавливает такой процесс и пишет одно событие владельцу. Проверки Swarm и сборка релиза менеджером продолжают собирать.
-  - **Приёмка.** На stand агент по просьбе запускает `cargo build` → отказ или остановка процесса и одно событие владельцу; проверка Task собирает как обычно.
-  - **Решение менеджера 27.12.2026.** Не делать: владелец разрешил исполнителям Clippy (`01MAVWN0R0E5DEC1S10NMDE001`), а учёт процессов ради телеметрии противоречит 1d. Проба дала +387 строк. Открыто до подтверждения владельца.
-  - **Файлы.** `crates/eliot-daemon/src/monitor.rs`, `plugins/*/src/` (настройки запуска харнесса).
-  - **После.** 1b.1 (общий `plugins/codex`).
-  - **Класс.** default.
-
 - [x] 1g.1 — [в архиве](archive/closed-stages.md#волна-1-механизмы-которых-требует-архитектура).
 
 - [ ] **1g.2 Run one shared build and test per batch, not per agent**
@@ -283,11 +274,11 @@
   - **После.** 1c.1.
   - **Класс.** heavy.
 
-- [ ] **1i.1 Keep the owner's request intact across edits** (аудит §2.1, §2.2, §2.7)
+- [x] **1i.1 Keep the owner's request intact across edits** (аудит §2.1, §2.2, §2.7)
   - **Факт.** Текущая редакция показывается агенту как «Original request» (`crates/eliot-daemon/src/work_truth/task_inputs.rs:53`), любая правка — как «The Owner revised this Task» (`crates/eliot-store/src/task_attempts/corrections.rs:178–192`), даже если правил менеджер. Все 331 правка 13–15.12 записаны как правки владельца. Вердикт аналитика `Edit` не несёт нового определения и не повышает ревизию (`crates/eliot-core/src/api/task.rs`, `TaskVerdictRequest`; `task_attempts/analysis.rs:1157`). Запуск managed Goal уходит из обычного допуска раньше `deliver_sources` (`router/command_admission.rs:186`, `router/task_records.rs`, `admit_managed_goal_launch`, 341 строка), поэтому `--source` передаёт имена файлов, а не содержимое.
   - **Сделать.** Агент видит исходное поручение владельца, текущую редакцию и настоящего автора правки. `Edit` проводится через `task.edit` с ожидаемой ревизией. Запуск managed Goal идёт через обычный допуск Task с `deliver_sources`; отдельный `admit_managed_goal_launch` удалить, если у него не остаётся своей работы.
   - **Приёмка.** После правки менеджера исполнитель видит оба текста и автора; вердикт `Edit` меняет ревизию; старый вердикт не принимает новый предмет.
-  - **Проверено.** Код в main: `4336973a`. Stage, `acef13cd`, 27.12.2026: после правки в карточке остались исходные слова владельца; правка на ходу дошла за 3,5 минуты, результат — по новой редакции. Не проверен вердикт `Edit`.
+  - **Проверено.** Стенд, `be90e229`: правка менеджера, вердикт аналитика `edit` и отказ по старому предмету — прошли.
   - **Файлы.** `crates/eliot-daemon/src/work_truth/task_inputs.rs`, `crates/eliot-store/src/task_attempts/{corrections,analysis}.rs`, `crates/eliot-core/src/api/task.rs`, `crates/eliot-daemon/src/router/{command_admission,task_records}.rs`.
   - **После.** 1h.2, 1b.1, 1c.2.
   - **Класс.** default.
@@ -427,14 +418,6 @@
   - **Класс.** simple.
   - **Проверено.** `e233b9880`, 28.12.2026: перечисленные противоречия сняты вместе с проверками, которые их требовали.
 
-- [ ] **3.10 Cut desktop settings to five pages** (решение владельца 15.12)
-  - **Факт.** Desktop — около 68 тысяч строк; функции UI длиной 600–900 строк: `shell_update` 921, `details_view` 782, `chat_update` 717, `settings_update` 601 (`apps/swarm-desktop/src/ui/`).
-  - **Сделать.** Пять страниц настроек; убрать страницы и функции, которые после этого никто не вызывает.
-  - **Приёмка.** Desktop собирается у менеджера и показывает пять страниц; удалённые страницы не вызываются.
-  - **Файлы.** `apps/swarm-desktop/src/ui/`.
-  - **После.** —
-  - **Класс.** default.
-
 ### Волна 4
 
 [Этап 9](#этап-9-эволюция-писателя-store) и оставшиеся P1–P10 — после волн 1–3. Их метрики используются уже в приёмке 1d и 1e.
@@ -560,11 +543,7 @@ Context — [Cloud agents](implementation/plugins/cloud-agents.md), [Remote MCP]
 Base — `de9d6d7a7428b0b8192fb8967d9d11c9de121aa3`, 2026-12-03.
 Open alongside earlier stages.
 
-- **Qualify one cloud adapter.** Verify the selected API, credentials and repository scope on the Owner-designated registered Project. For Copilot, use the production `UnknownAlienHuman/eliot-swarm-controller` repository and its existing publication policy. Exercise create, exact marker readback after a lost reply, bounded polling, terminal states, cancellation or its explicit refusal, and a result that can be pinned to a Git OID. Record which operations the provider can prove. An ambiguous or incomplete marker search leaves create unknown.
-  Run on the production daemon and registered production Project. Copilot uses that Project's configured `git.publication.github_cli` identity through the separate forge process. It creates no provider SecretRef or token and never exposes the CLI login to an Agent shell. Record that the provider session can write only its assigned `copilot/*` branch and that the existing integrator publishes through the configured forge path.
-  Needs: the production Project's working GitHub CLI keyring login and one available Copilot account with access to the production repository.
-- **Run one remote Task Attempt through the existing lifecycle.** Commit the scoped start intent and operation marker before dispatch. Extend the Store's existing Runtime start intent with the provider session reference, polling position, last observation and provider state. Recover the same start after restart. Cancel the Task immediately when requested. Keep the original Attempt's account slot reserved while external execution is unproven. Mark the Attempt orphaned, notify the owner, and settle that reservation on exact terminal readback. Unknown provider states and orphan output cannot enter the Candidate path.
-  Needs: item 1 and the existing Stage 3 Attempt admission and Stage 6 Runtime and account custody paths.
+- **Облачный исполнитель — отложен.** Поставщик не выбран.
 - [x] Import, ingress, Grant — [в архиве](archive/closed-stages.md#этап-11-облако-и-удалённый-mcp).
 
 **Что удаляется.** Retire the wider HTTP authority and the remote allowlists that the shared Grant decision replaces. Keep the existing local command path. The [Stage 11 code map](code-map.toml) identifies the affected owners and callers.
@@ -627,11 +606,10 @@ Open alongside earlier stages.
 
 - [x] P8g, P8a, P8a1, P8c1, P8d1, P8d2, P8d4, P8b1, P8b, P8c2, P8d3, P8c, P8d, P8e, P8h — [в архиве](archive/closed-stages.md#p8-тонкие-адаптеры-и-одна-effective-конфигурация).
 
-Для P8b–P8f lifecycle/intake/retry принадлежат существующему SDK/Runtime; vendor plugin оставляет native protocol, session identity и capability translation. Каждый пункт переносит его поддерживаемые callers и удаляет заменённые общие ветви в том же PR. Зависимость P2 означает готовность владельца переносимого семейства в P2a/P2b, а не удаление всех старых readers всех harness. Критерий для каждого: нет нового outbox/scheduler/process owner, общий путь используется обоими поддерживаемыми scope, native отличия и unsupported operations явны. Если часть уже общая — no_change с указанием реальных callers, без нового слоя.
+Для P8b–P8e lifecycle/intake/retry принадлежат существующему SDK/Runtime; vendor plugin оставляет native protocol, session identity и capability translation. Каждый пункт переносит его поддерживаемые callers и удаляет заменённые общие ветви в том же PR. Зависимость P2 означает готовность владельца переносимого семейства в P2a/P2b, а не удаление всех старых readers всех harness. Критерий для каждого: нет нового outbox/scheduler/process owner, общий путь используется обоими поддерживаемыми scope, native отличия и unsupported operations явны. Если часть уже общая — no_change с указанием реальных callers, без нового слоя.
 
 - P8d2: compact trace from the installed Claude CLI not verified.
 
-- **P8f — Copilot remote.** Использовать общий retained operation для provider marker, readback, polling и terminal outcome, сохранив remote session и различие отмены Task с прекращением внешней работы. Оставить capacity занятой при непроверенном orphan; не добавлять локальную process custody или обычный чат, которых native API не обещает. Зависимости: P2 и квалификация выбранного remote API из этапа 11. Этот пункт не блокирует P8b–P8e.
 
 ### P9. Точный вход и восстановление
 
