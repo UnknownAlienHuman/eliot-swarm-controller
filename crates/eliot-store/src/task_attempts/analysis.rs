@@ -16,8 +16,8 @@ mod admission;
 mod review;
 
 use admission::{
-    admit_independent_attempt_tx, analysis_admission_on, analysis_author_family_on,
-    review_author_route, review_slot_available, stop_proved_on,
+    admit_independent_attempt_tx, analysis_admission_on, review_author_route,
+    review_slot_available, reviewer_is_other_family_on, stop_proved_on,
 };
 pub(crate) use review::{accepted_code_review_on, apply_review_gate_tx};
 pub(super) use review::{record_review_assignment_tx, resolve_review_stop_tx};
@@ -262,17 +262,7 @@ impl Store {
                     // Backlog 1k: another family is verified at acceptance
                     // against the actual author binding, whatever the policy.
                     let author_binding = review_author_route(tx, &review.author)?;
-                    let author_family = analysis_author_family_on(tx, &author_binding)?;
-                    let reviewer_family = analysis_author_family_on(tx, &attempt.route_binding)?;
-                    let other_family = reviewer_family.as_deref().is_some_and(|family| {
-                        RouteIndependence::compare(
-                            &author_binding.model,
-                            author_family.as_deref(),
-                            &attempt.route_binding.model,
-                            family,
-                        ) == RouteIndependence::OtherFamily
-                    });
-                    if !other_family {
+                    if !reviewer_is_other_family_on(tx, &author_binding, &attempt.route_binding)? {
                         return Err(Error::new(ErrorCode::NotAllowed, "Review requires a reviewer from another family"));
                     }
                     let approved = request.verdict == TaskVerdictDecision::Accept;

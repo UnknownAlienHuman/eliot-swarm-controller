@@ -348,6 +348,25 @@ pub(super) fn analysis_author_family_on(
     Ok(definitions::route_at_binding(conn, binding)?.map(|route| route.family))
 }
 
+/// The admission and acceptance rule (backlog 1k): the reviewer must be from
+/// another family than the author, compared on the real route bindings.
+pub(super) fn reviewer_is_other_family_on(
+    conn: &Connection,
+    author_binding: &AcceptedRouteBinding,
+    reviewer_binding: &AcceptedRouteBinding,
+) -> Result<bool> {
+    let author_family = analysis_author_family_on(conn, author_binding)?;
+    let reviewer_family = analysis_author_family_on(conn, reviewer_binding)?;
+    Ok(reviewer_family.as_deref().is_some_and(|family| {
+        RouteIndependence::compare(
+            &author_binding.model,
+            author_family.as_deref(),
+            &reviewer_binding.model,
+            family,
+        ) == RouteIndependence::OtherFamily
+    }))
+}
+
 pub(super) fn review_slot_available(
     conn: &Connection,
     state: &core::TaskExecutionState,
