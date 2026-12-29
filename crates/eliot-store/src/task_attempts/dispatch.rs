@@ -25,7 +25,7 @@ impl Store {
         self.ensure_committed_reads()?;
         let mut query = db!(self.connection.prepare_cached(&format!(
             "{TASK_RUNTIME_DISPATCH}
-                 SELECT scope_json,control,kind,state,op_id FROM dispatch WHERE deadline<=?1
+                 SELECT scope_json,control,kind,state,op_id FROM dispatch WHERE task_id=?3 AND deadline<=?1
                  ORDER BY control DESC,priority,deadline,created_at,op_id",
         )));
         let mut rows = db!(query.query(params![now, "{}", task_id]));

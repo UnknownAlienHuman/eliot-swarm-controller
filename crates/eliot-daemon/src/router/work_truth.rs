@@ -25,7 +25,6 @@ pub(crate) async fn run_work_truth(
     router: Router,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut events = router.inner.bus.subscribe();
     let mut deferred = BTreeSet::new();
     let mut retry_at = Instant::now();
     router.note_worker_task_running("work_truth");
@@ -37,6 +36,9 @@ pub(crate) async fn run_work_truth(
             deferred.clear();
             retry_at = Instant::now() + Duration::from_secs(2);
         }
+        // The snapshot covers the previous burst. Subscribe first so a commit
+        // between the read and the wait remains observable.
+        let mut events = router.inner.bus.subscribe();
         let deferred_snapshot = deferred.clone();
         let page = router
             .read_snapshot(move |store| store.work_truth_events(&deferred_snapshot))
@@ -77,14 +79,21 @@ pub(crate) async fn run_work_truth(
             }
             continue;
         }
-        tokio::select! {
-            _ = tokio::time::sleep_until(retry_at), if !deferred.is_empty() => {},
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() { return Ok(()); }
-            }
-            event = events.recv() => {
-                if matches!(event, Err(broadcast::error::RecvError::Closed)) {
-                    return Err(Error::new(ErrorCode::Unavailable, "work truth event bus is closed"));
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(retry_at), if !deferred.is_empty() => break,
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() { return Ok(()); }
+                }
+                event = events.recv() => match event {
+                    Ok(e) if e.agent.is_some() && matches!((e.kind.as_str(), e.source.as_str()),
+                        ("turn.completed" | "turn.resolved", _) | ("session.ready" | "turn.started", "stream")
+                    ) => break,
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(broadcast::error::RecvError::Closed) => return Err(Error::new(
+                        ErrorCode::Unavailable, "work truth event bus is closed",
+                    )),
                 }
             }
         }

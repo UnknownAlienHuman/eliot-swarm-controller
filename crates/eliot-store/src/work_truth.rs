@@ -187,20 +187,20 @@ pub(super) fn inherit_work_task_generation_tx(
 impl Store {
     /// Read at most one outstanding event per Agent, in sequence order.
     pub fn work_truth_events(&self, deferred: &BTreeSet<String>) -> Result<Vec<Event>> {
-        let floor = self.event_bounds()?.pruned_through;
+        let floor = retention::coverage_pruned_through(&self.connection)?;
         let mut query = db!(self.connection.prepare_cached(
-            "SELECT e.seq,e.ts,e.kind,e.agent,e.generation,e.source,e.native_id,e.data,e.subject,e.cause
-             FROM agents a
-             JOIN work_truth_cursor floor ON floor.id=1
-             LEFT JOIN work_truth_cursor cursor ON cursor.agent=a.id
-             JOIN events e ON e.seq=(
-                 SELECT seq FROM events WHERE agent=a.id
-                   AND seq>MAX(?1,floor.seq,COALESCE(cursor.seq,0))
-                   AND (kind IN ('turn.completed','turn.resolved')
-                       OR source='stream' AND kind IN ('session.ready','turn.started'))
-                 ORDER BY seq LIMIT 1)
-             WHERE 'a'||a.id NOT IN (SELECT value FROM json_each(?2))
-             ORDER BY e.seq LIMIT 128",
+            "SELECT seq,ts,kind,agent,generation,source,native_id,data,subject,cause
+             FROM events WHERE seq IN (
+                 SELECT MIN(e.seq) FROM events e
+                 JOIN agents a ON a.id=e.agent
+                 JOIN work_truth_cursor floor ON floor.id=1
+                 LEFT JOIN work_truth_cursor cursor ON cursor.agent=a.id
+                 WHERE e.seq>MAX(?1,floor.seq) AND e.seq>COALESCE(cursor.seq,0)
+                   AND (e.kind IN ('turn.completed','turn.resolved')
+                       OR e.source='stream' AND e.kind IN ('session.ready','turn.started'))
+                   AND 'a'||a.id NOT IN (SELECT value FROM json_each(?2))
+                 GROUP BY e.agent)
+             ORDER BY seq LIMIT 128",
         ));
         let rows = db!(query.query_map(
             params![floor, encode_json(deferred)?],

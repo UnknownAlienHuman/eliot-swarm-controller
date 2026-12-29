@@ -508,7 +508,7 @@ impl Store {
                           OR EXISTS(SELECT 1 {SUPERSEDED_CHECK_WRITER} AND r.id=c.id))
                         AND t.id NOT IN (SELECT key FROM json_each(?2))
                         AND (t.id,c.id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='result')
-                    UNION ALL SELECT task_id,deadline FROM dispatch WHERE
+                    UNION ALL SELECT task_id,deadline FROM (SELECT * FROM dispatch {key_filter}) WHERE
                        (control OR task_id NOT IN (SELECT key FROM json_each(?2)))
                        AND (task_id,op_id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='runtime')
                     UNION ALL SELECT task_id,deadline FROM infra_probes WHERE closed AND deadline IS NOT NULL

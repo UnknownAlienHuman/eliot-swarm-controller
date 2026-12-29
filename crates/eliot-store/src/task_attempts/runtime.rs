@@ -6,6 +6,8 @@ pub use controller::TaskControllerAction;
 mod controller;
 pub(super) use super::transitions::begin_task_start_tx;
 
+// Keep dispatch flattenable: scoped callers supply task_id=?3, boot and lag
+// recovery omit it. An optional (?3 IS NULL OR ...) here scans every Task.
 pub(super) const TASK_RUNTIME_DISPATCH: &str = "
         WITH dispatch AS (
           SELECT i.scope_json, i.task_id, i.op_id, i.created_at, i.kind, i.state,
@@ -27,8 +29,7 @@ pub(super) const TASK_RUNTIME_DISPATCH: &str = "
           JOIN tasks t ON t.id=i.task_id
           JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
           JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
-          WHERE (?3 IS NULL OR i.task_id=?3)
-           AND i.task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
+          WHERE i.task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
           -- A start parked for the Owner holds its whole Attempt: none of its
           -- intents is dispatched, timed or woken until that start settles.
           AND NOT EXISTS (SELECT 1 FROM task_runtime_intents parked

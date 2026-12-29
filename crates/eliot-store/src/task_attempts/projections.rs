@@ -47,28 +47,8 @@ pub(crate) fn owner_inbox_task_waits(
     } else {
         "t.id>COALESCE(?1,'')"
     };
-    // The list lookup runs once per Task. Scan the small candidate side a
-    // single time (a held or retrying intent is rare) instead of scanning
-    // every intent row for every Task. The coarse predicate is a superset
-    // of the correlated one, so the same rows match. An exact-Task lookup
-    // seeks only that Task's intents instead of materializing every Task's
-    // open rows.
-    let (cte_index, cte_scope) = if task_id.is_some() {
-        (
-            "INDEXED BY task_runtime_intents_task_scope",
-            "AND task_id=?2",
-        )
-    } else {
-        ("", "")
-    };
-    let sql = format!("WITH intent_cands AS MATERIALIZED (
-          SELECT task_id,gen,attempt_id,op_id,kind,state,updated_at,reason,rev
-          FROM task_runtime_intents {cte_index}
-          WHERE (state IN ('planned','sending','unknown')
-             OR (state='applied' AND kind IN ('start','revision_changed')))
-          {cte_scope}
-        )
-        SELECT t.id,t.project_id,t.rev,t.status,
+    let sql = format!(
+        "SELECT t.id,t.project_id,t.rev,t.status,
           CASE WHEN t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
             AND json_extract(receipt.receipt,'$.task.status')='ready' THEN receipt.receipt END,
           attempt.attempt_id,attempt.gen,i.op_id,i.kind,i.state,
@@ -107,7 +87,9 @@ pub(crate) fn owner_inbox_task_waits(
             AND json_extract(t.counters,'$.cloud_wait.value.reason')='cloud_orphaned'
           ORDER BY rr.rev DESC LIMIT 1)
         LEFT JOIN task_runtime_intents i ON i.op_id=(
-          SELECT ri.op_id FROM intent_cands ri
+          -- Both page and detail seek the current Attempt on task_runtime_intents_task_scope.
+          -- Materializing candidates first includes all historical applied starts on a page.
+          SELECT ri.op_id FROM task_runtime_intents ri
           WHERE ri.task_id=t.id AND ri.gen=t.gen AND ri.attempt_id=attempt.attempt_id AND (
             (ri.kind='stop' AND ri.state='sending') OR (ri.state='unknown' AND NOT (
               ri.kind='stop' AND attempt.status='stopped'
@@ -149,8 +131,6 @@ pub(crate) fn owner_inbox_task_waits(
                 AND json_extract(receipt.receipt,'$.claim_blocker.reason') IS NOT NULL))
         ORDER BY t.id LIMIT ?3",
         crate::tasks::PENDING_TASK_DONE,
-        cte_index = cte_index,
-        cte_scope = cte_scope
     );
     let mut statement = conn.prepare_cached(&sql).map_err(sql_error!())?;
     let rows = statement
