@@ -390,8 +390,9 @@ impl Router {
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| ulid::Ulid::from_string(id).is_ok());
-            let batched = context.direct_command_rpc
-                && params["verb"].as_str().is_some_and(is_user_event_verb);
+            let batched = operation.handler == MethodHandler::TaskCreate
+                || (context.direct_command_rpc
+                    && params["verb"].as_str().is_some_and(is_user_event_verb));
             let result = if batched {
                 self.record_ready_owner_submission(method, mutation_id, process)
                     .await
@@ -516,7 +517,7 @@ impl Router {
         if !pending.is_empty() {
             return None;
         }
-        let mut store = self.inner.store.try_admission().ok()?;
+        let mut store = self.inner.store.try_command_admission().ok()?;
         drop(pending);
         crate::rpc_latency::set_store_wait(prior_wait + queued_at.elapsed());
         Some(self.commit_owner_submission_locked(&mut store, method, mutation_id, process))

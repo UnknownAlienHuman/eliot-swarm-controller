@@ -249,6 +249,7 @@ impl Router {
         }
         let scope_admission = self.task_scope_admission(&request.definition).await;
         let policy = self.secret_policy_snapshot();
+        let owner_create = matches!(principal, Principal::Owner) && launch.is_none();
         let (change, boundary) = {
             // Keep launch policy stable through commit. A replay still wins
             // over a failed policy or scope inspection.
@@ -275,7 +276,14 @@ impl Router {
             let (mut store, admission) = if local_manager {
                 (self.inner.store.admission().await, None)
             } else {
-                let (store, admission) = self.lock_after_task_controls().await?;
+                let (store, admission) = if owner_create {
+                    self.inner
+                        .store
+                        .lock_task_control_write(&self.inner.data_root, &self.inner.secrets)
+                        .await?
+                } else {
+                    self.lock_after_task_controls().await?
+                };
                 (store, Some(admission))
             };
             let scope_admission =
@@ -304,19 +312,32 @@ impl Router {
                 }
             })?;
 
-            (
-                change,
-                admission.map(|admission| {
-                    drop(admission);
-                    store.into_task_control_boundary(None)
-                }),
-            )
+            let boundary = admission.map(|_guard| {
+                store.into_task_control_boundary(owner_create.then_some(change.value.id.as_str()))
+            });
+            (change, boundary)
         };
-        if let Some(boundary) = boundary {
-            self.flush_task_controls(boundary).await?;
-            crate::rpc_latency::record_owner_ack();
-        }
+        let durability = if let Some(boundary) = boundary {
+            let result = self
+                .inner
+                .store
+                .flush_task_controls(
+                    boundary,
+                    &self.inner.data_root,
+                    &self.inner.secrets,
+                    owner_create.then_some(change.value.id.as_str()),
+                )
+                .await;
+            if result.is_ok() {
+                crate::rpc_latency::record_owner_ack();
+            }
+            result
+        } else {
+            Ok(())
+        };
+        // Replay returns the receipt without re-emitting the committed events.
         self.publish_locked(&change.events);
+        durability?;
         Ok(change.value)
     }
 

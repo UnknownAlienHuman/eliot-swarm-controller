@@ -762,10 +762,10 @@ mod writer {
                 secrets: &eliot_core::SecretPolicy,
                 now: i64,
             ) -> Result<Change<TaskMutationResponse>> {
-                // Recheck the control boundary in the creation statement.
-                // Project managers do not use the owner control journal.
+                // Local Owner creates append their own ordered obligation.
+                // Remote admissions still require a drained Owner journal.
                 self.authorized(caller, |store, principal| {
-                    if !matches!(caller, super::AdmissionCaller::ProjectManager(_)) {
+                    if matches!(caller, super::AdmissionCaller::Remote { .. }) {
                         store.ensure_task_control_durable()?;
                     }
                     store.create_task(principal, request, scope_admission, secrets, now)
@@ -1770,7 +1770,7 @@ mod writer {
         /// the writer before preflight, so a competing write can still win.
         /// Acquire for the actual statement as in grouped command admission.
         #[track_caller]
-        pub(super) fn try_command_admission(&self) -> Result<StoreAdmission<'_>, TryLockError> {
+        pub(crate) fn try_command_admission(&self) -> Result<StoreAdmission<'_>, TryLockError> {
             let mut admission = self.try_admission()?;
             admission.wait = WriterWait::Ordinary;
             Ok(admission)

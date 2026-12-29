@@ -103,8 +103,8 @@ impl StoreLock {
             record_owner_ack();
         }
         context.bus.publish(&change.events);
-        // SQLite has committed the pause. Enrich only the reply, including
-        // on replay. Neither journal lag nor a missing proof undoes admission.
+        durability?;
+        // Enrich only the durable reply, including on replay.
         let mut response = change.value;
         if response.pending {
             response.next_step = Some("Swarm will finish reconciliation before applying the pause. Check task.get section detail for the outcome.".into());
@@ -123,9 +123,6 @@ impl StoreLock {
                     response.next_step = Some("Stop status is unavailable. Check task.get section detail for custody proof before resuming.".into());
                 }
             }
-        }
-        if durability.is_err() {
-            response.next_step = Some("Swarm will retry the pending control journal write. Check task.get section detail for Stop proof before resuming.".into());
         }
         Ok(response)
     }
@@ -162,37 +159,41 @@ impl StoreLock {
         self: &Arc<Self>,
         context: &TaskControlContext,
         id: Option<&str>,
-        mut operation: impl for<'a> FnMut(
-            &mut StoreAdmission<'a>,
-        ) -> Result<Change<TaskControlResponse>>,
+        operation: impl for<'a> FnOnce(&mut StoreAdmission<'a>) -> Result<Change<TaskControlResponse>>,
     ) -> Result<TaskControlResponse> {
-        let admission = self.task_control_journal.admission.lock().await;
-        let (change, boundary) = loop {
-            let pending = {
-                let mut store = self.control_admission().await;
-                if self.task_control_journal.failed.load(Ordering::Relaxed)
-                    && let Some(through) = store.pending_task_control(None)?
-                {
-                    through
-                } else {
-                    let change = measure_admission(|| operation(&mut store))?;
-                    break (change, store.into_task_control_boundary(id));
-                }
-            };
-            self.flush_task_controls(
-                Ok(Some(pending)),
-                &context.data_root,
-                &context.secrets,
-                None,
-            )
-            .await?;
+        let (change, boundary) = {
+            let (mut store, _admission) = self
+                .lock_task_control_write(&context.data_root, &context.secrets)
+                .await?;
+            let change = measure_admission(|| operation(&mut store))?;
+            (change, store.into_task_control_boundary(id))
         };
-        drop(admission);
-        self.flush_task_controls(boundary, &context.data_root, &context.secrets, id)
-            .await?;
-        record_owner_ack();
+        let durability = self
+            .flush_task_controls(boundary, &context.data_root, &context.secrets, id)
+            .await;
+        if durability.is_ok() {
+            record_owner_ack();
+        }
         context.bus.publish(&change.events);
+        durability?;
         Ok(change.value)
+    }
+
+    /// Store orders pending frames. A new journaled write can follow a healthy
+    /// append without waiting for it; effect dispatch still needs the full drain.
+    pub(crate) async fn lock_task_control_write<'a>(
+        self: &'a Arc<Self>,
+        root: &Path,
+        secrets: &Arc<Mutex<HashSet<String>>>,
+    ) -> Result<(StoreAdmission<'a>, MutexGuard<'a, ()>)> {
+        let (store, admission) = self.lock_task_control_admission().await;
+        if self.task_control_journal.failed.load(Ordering::Relaxed) {
+            let pending = store.into_task_control_boundary(None);
+            self.flush_task_controls(pending, root, secrets, None)
+                .await?;
+            return Ok((self.control_admission().await, admission));
+        }
+        Ok((store, admission))
     }
 
     pub(crate) async fn lock_task_control_admission(
