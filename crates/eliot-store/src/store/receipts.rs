@@ -248,6 +248,11 @@ impl Store {
             return Err(error.with_code(ErrorCode::Unknown));
         }
         committed?;
+        if seal {
+            // The writer stays closed from here: refuse later writes before
+            // SQL so they keep their retryable handling without a SQLite log.
+            self.write_faulted.sealed.set(true);
+        }
         Ok((
             WriteAdmission {
                 result: result.clone(),

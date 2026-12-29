@@ -169,6 +169,10 @@ pub(crate) struct WriterRecovery {
 pub(crate) struct WriterFault {
     pub(crate) corrupt: Cell<bool>,
     pub(crate) recovery: Cell<Option<WriterRecovery>>,
+    /// Set once the restart seal closes the writer (PRAGMA query_only).
+    /// Reads stay available; later writes are refused before SQL so a
+    /// post-seal attempt never reaches SQLite or its error observer.
+    pub(crate) sealed: Cell<bool>,
 }
 
 impl WriterFault {
@@ -503,6 +507,14 @@ impl Store {
 
     pub(crate) fn ensure_writer_healthy(&self) -> Result<()> {
         self.write_faulted.ensure_not_corrupt()?;
+        if self.write_faulted.sealed.get() {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "Store writer is closed for restart; retry with the original operation ID",
+            )
+            .with_where(core::STORE_WRITER_RECOVERING)
+            .with_persistence_failure());
+        }
         let open_write_transaction =
             !self.connection.is_autocommit() && !db!(self.connection.is_readonly("main"));
         if self.write_faulted.recovery.get().is_some() || open_write_transaction {
