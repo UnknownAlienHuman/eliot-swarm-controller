@@ -24,13 +24,16 @@ pub(crate) fn task_account_blocker_on(
     binding: &AcceptedRouteBinding,
     command: Option<&CommandScope>,
 ) -> Result<Option<ClaimBlocker>> {
-    let hold = provider_holds::task_route_hold_on(conn, binding, command)?;
+    let hold = provider_holds::task_route_hold_on(conn, binding)?;
     if let Some((scope, retry_at_ms)) = hold {
         return Ok(Some(ClaimBlocker {
             reason: ClaimBlockerReason::Hold,
             blocking_ids: vec![scope],
             retry_at_ms,
-            detail: Some("A provider Hold blocks the selected route".into()),
+            detail: Some(format!(
+                "Waiting for {} ({})",
+                binding.process_profile_id, binding.harness
+            )),
         }));
     }
     task_account_capacity_blocker_on(conn, &binding.account_id, command)
@@ -56,7 +59,7 @@ pub(super) fn task_account_capacity_blocker_on(
                 reason: ClaimBlockerReason::Capacity,
                 blocking_ids: vec![account_id.to_owned()],
                 retry_at_ms: None,
-                detail: Some("Selected executor account has no available capacity".into()),
+                detail: Some(format!("Waiting for a slot on account {account_id}")),
             }));
         }
         return Err(error);
@@ -74,174 +77,36 @@ impl Store {
     }
 }
 
-impl Store {
-    pub fn task_provider_maintenance_pending(&self) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        let turns = provider_holds::read_task_turn_outcomes(&self.connection)?;
-        if !turns.is_empty() {
-            return Ok(true);
-        }
-        Ok(
-            !provider_holds::held_executors_on(&self.connection)?.is_empty()
-                || provider_holds::task_probe_work_pending(&self.connection)?,
-        )
+pub(crate) fn provider_failed_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    turn: &Event,
+    route: &str,
+    cyber: bool,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let state = load_task_execution_state_on(tx, &scope.task)?;
+    let Some(attempt) = state
+        .current_attempt
+        .as_ref()
+        .filter(|a| a.status == AttemptStatus::Running && scope.validate_for(a).is_ok())
+    else {
+        return Ok(Vec::new());
+    };
+    if cyber {
+        return enter_task_cyber_policy_tx(tx, scope, turn, attempt, now);
     }
-
-    pub fn maintain_task_provider_holds(
-        &mut self,
-        now: i64,
-        mut after: Option<String>,
-    ) -> Result<Change<Option<String>>> {
-        self.ensure_committed_reads()?;
-        let turns = provider_holds::read_task_turn_outcomes(&self.connection)?;
-        let waiting: bool = self
-            .connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op IS NOT NULL)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())?;
-        if turns.is_empty()
-            && !waiting
-            && provider_holds::held_executors_on(&self.connection)?.is_empty()
-        {
-            return Ok(Change::without_events(None));
-        }
-        self.task_write(|tx| {
-            let policy = provider_holds::task_probe_policy(tx)?;
-            let recovered = provider_holds::refresh_unknown_task_probes_tx(tx, now, &mut after)?;
-            let mut events = recovered.events;
-            for (live, (seq, turn)) in recovered
-                .value
-                .iter()
-                .map(|row| (false, row))
-                .chain(turns.iter().map(|row| (true, row)))
-            {
-                let change =
-                    provider_holds::apply_task_turn_outcome_tx(tx, *seq, turn, &policy, now)?;
-                events.extend(change.events);
-                match change.value {
-                    Some(provider_holds::TaskProviderTransition::Held { scope, attempt }) => {
-                        events.extend(enter_task_provider_hold_tx(tx, &attempt, &scope, now)?);
-                    }
-                    Some(provider_holds::TaskProviderTransition::CyberRefused {
-                        scope,
-                        auxiliary_route,
-                    }) => {
-                        events.extend(enter_task_cyber_policy_tx(
-                            tx,
-                            &scope,
-                            turn,
-                            *seq,
-                            auxiliary_route.as_deref(),
-                            now,
-                        )?);
-                    }
-                    Some(provider_holds::TaskProviderTransition::AuxHeld { scope }) => {
-                        let state = load_task_execution_state_on(tx, &scope.task)?;
-                        let stop_op_id = format!("provider-stop-{}", scope.op_id);
-                        let transition = reduce_task_execution(
-                            &state,
-                            &TaskExecutionEvent::Recover {
-                                scope: scope.clone(),
-                                stop_op_id,
-                            },
-                        )?;
-                        events.extend(persist_task_execution_transition_tx(tx, &transition, now)?);
-                    }
-                    Some(provider_holds::TaskProviderTransition::ProbeSucceeded) => {
-                        let state = load_task_execution_state_on(tx, &turn.scope.task)?;
-                        if state.status == TaskStatus::Running
-                            && state
-                                .current_attempt
-                                .as_ref()
-                                .is_some_and(|attempt| turn.scope.validate_for(attempt).is_ok())
-                        {
-                            super::tasks::set_provider_wait_tx(tx, &turn.scope.task, None)?;
-                            super::tasks::sync_task_wait_tx(tx, &turn.scope.task, None, now)?;
-                            events.push(insert_task_event(
-                                tx,
-                                now,
-                                "task.hold_lifted",
-                                &turn.scope.task,
-                                json!({"scope":turn.scope}),
-                            )?);
-                        }
-                    }
-                    None => {}
-                }
-                if live {
-                    provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
-                    if turn.outcome == core::TurnOutcome::Failure {
-                        events.extend(detector::settle_observed_report_tx(
-                            tx,
-                            &turn.scope,
-                            turn.turn_id(),
-                            now,
-                        )?);
-                    }
-                }
-            }
-            for (attempt, hold) in provider_holds::held_executors_on(tx)? {
-                events.extend(enter_task_provider_hold_tx(tx, &attempt, &hold, now)?);
-            }
-            Ok(Change {
-                value: after,
-                events,
-            })
-        })
+    if attempt.role == AttemptRole::Executor {
+        return enter_task_provider_hold_tx(tx, scope, route, now);
     }
-
-    pub fn continue_due_provider_task(
-        &mut self,
-        task: &str,
-        hold: Option<&str>,
-        reactions_enabled: bool,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        self.task_write(|tx| {
-            let [now, cutoff] = provider_holds::probe_times(now);
-            let row: Option<(String, Option<String>)> = db!(tx
-                .query_row(
-                    &format!(
-                        "SELECT a.route_binding_json, CASE WHEN h.scope IS NULL THEN (
-                    SELECT probe.scope FROM provider_holds probe
-                    WHERE probe.task_probe_op=a.start_op_id
-                    ORDER BY probe.scope LIMIT 1) END
-                    {} AND t.id=?4 AND h.scope IS ?5",
-                        provider_holds::recoverable_provider_tasks()
-                    ),
-                    params![now, cutoff, CYBER_POLICY_WAIT, task, hold],
-                    |row| Ok((row.get(0)?, row.get(1)?))
-                )
-                .optional());
-            let Some((raw, pending_probe)) = row else {
-                return Ok(Vec::new());
-            };
-            if hold.is_none() {
-                let active_hold = match pending_probe {
-                    Some(scope) => Some(scope),
-                    None => provider_holds::task_route_hold_on(tx, &tasks::decode(&raw)?, None)?
-                        .map(|(scope, _)| scope),
-                };
-                if let Some(scope) = active_hold {
-                    super::tasks::set_provider_wait_tx(tx, task, Some(&scope))?;
-                    return Ok(vec![insert_task_event(
-                        tx,
-                        now,
-                        "task.provider_wait_relinked",
-                        task,
-                        json!({"task_id":task,"hold_scope":scope}),
-                    )?]);
-                }
-            }
-            if !reactions_enabled {
-                return Ok(Vec::new());
-            }
-            continue_task_provider_tx(tx, task, hold, now)
-        })
-    }
+    let transition = reduce_task_execution(
+        &state,
+        &TaskExecutionEvent::Recover {
+            scope: scope.clone(),
+            stop_op_id: format!("provider-stop-{}", scope.op_id),
+        },
+    )?;
+    persist_task_execution_transition_tx(tx, &transition, now)
 }
 
 pub(crate) fn enter_task_provider_hold_tx(
@@ -284,7 +149,7 @@ impl Store {
                 return Ok(Vec::new());
             }
             let state = load_task_execution_state_on(tx, &refused.task)?;
-            continue_settled_task_tx(tx, &state, &attempt, None, true, now)
+            continue_settled_task_tx(tx, &state, &attempt, true, now)
         })
     }
 }
@@ -325,35 +190,19 @@ pub(super) fn retained_route_wait_on(
 fn enter_task_cyber_policy_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
-    turn: &provider_holds::TaskTurnOutcome,
-    turn_seq: i64,
-    auxiliary_route: Option<&str>,
+    turn: &Event,
+    attempt: &TaskAttempt,
     now: i64,
 ) -> Result<Vec<Event>> {
-    let (route_id, rerouted) = if let Some(route) = auxiliary_route {
-        (route.to_owned(), false)
-    } else {
-        let state = load_task_execution_state_on(tx, &scope.task)?;
-        let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
-            state.status == TaskStatus::Running
-                && attempt.status == AttemptStatus::Running
-                && scope.validate_for(attempt).is_ok()
-        }) else {
-            return Ok(Vec::new());
-        };
-        (
-            attempt.route_binding.route_id.clone(),
-            latest_task_cyber_policy_refusal_on(tx, &scope.task)?.is_some(),
-        )
-    };
-    let message = turn
-        .cyber_policy_refusal()
-        .and_then(|error| error.message.as_deref())
-        .map(|message| core::bound_chars(message, 1024));
+    let auxiliary = attempt.role != AttemptRole::Executor;
+    let rerouted = !auxiliary && latest_task_cyber_policy_refusal_on(tx, &scope.task)?.is_some();
+    let message = turn.data["native_error"]["message"]
+        .as_str()
+        .map(|m| core::bound_chars(m, 1024));
     let mut events = vec![insert_task_event(
         tx,
         now,
-        if auxiliary_route.is_some() {
+        if auxiliary {
             "task.auxiliary_cyber_policy_refused"
         } else {
             TASK_CYBER_POLICY_REFUSED
@@ -364,15 +213,15 @@ fn enter_task_cyber_policy_tx(
             "rev": scope.rev,
             "gen": scope.r#gen,
             "attempt_id": scope.attempt_id,
-            "turn_id": turn.turn_id(),
-            "turn_seq": turn_seq,
-            "route_id": route_id,
+            "turn_id": turn.data["turn_id"],
+            "turn_seq": turn.seq,
+            "route_id": attempt.route_binding.route_id,
             "code": core::CYBER_POLICY_REFUSAL,
             "message": message,
             "final": rerouted,
         }),
     )?];
-    if auxiliary_route.is_some() {
+    if auxiliary {
         return Ok(events);
     }
     events.extend(enter_task_provider_hold_tx(
@@ -387,21 +236,24 @@ fn enter_task_cyber_policy_tx(
     Ok(events)
 }
 
-pub(crate) fn continue_task_provider_tx(
-    tx: &Transaction<'_>,
-    task: &str,
-    probe_hold: Option<&str>,
-    now: i64,
-) -> Result<Vec<Event>> {
+impl Store {
+    pub fn continue_provider_task(&mut self, task: &str, now: i64) -> Result<Vec<Event>> {
+        self.task_write(|tx| continue_task_provider_tx(tx, task, now))
+    }
+}
+
+fn continue_task_provider_tx(tx: &Transaction<'_>, task: &str, now: i64) -> Result<Vec<Event>> {
     let state = load_task_execution_state_on(tx, task)?;
     let Some(attempt) = state.current_attempt.as_ref() else {
         return Ok(Vec::new());
     };
-    if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("provider") {
+    if state.status != TaskStatus::Held
+        || state.held_reason.as_deref() != Some("provider")
+        || tasks::task_cyber_policy_wait_on(tx, task)?.is_some()
+    {
         return Ok(Vec::new());
     }
-    let absent = probe_hold.is_none()
-        && attempt.status == AttemptStatus::Lost
+    let absent = attempt.status == AttemptStatus::Lost
         && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent;
     if !absent
         && (attempt.status != AttemptStatus::Parked
@@ -414,7 +266,7 @@ pub(crate) fn continue_task_provider_tx(
     if !definitions::route_current(tx, &attempt.route_binding)? {
         return Ok(Vec::new());
     }
-    continue_settled_task_tx(tx, &state, attempt, probe_hold, false, now)
+    continue_settled_task_tx(tx, &state, attempt, false, now)
 }
 
 fn continuation_ready_on(
@@ -444,23 +296,13 @@ fn continue_settled_task_tx(
     tx: &Transaction<'_>,
     state: &core::TaskExecutionState,
     attempt: &TaskAttempt,
-    probe_hold: Option<&str>,
     retained_route: bool,
     now: i64,
 ) -> Result<Vec<Event>> {
     let task = state.task_id.as_str();
     let adopted = retained_route && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent;
-    let route = attempt.route_binding.scope()?;
-    let account = AcceptedRouteBinding::account_scope(&attempt.route_binding.account_id);
-    let provider_hold: Option<String> = db!(tx
-        .query_row(
-            "SELECT scope FROM provider_holds WHERE
-         (scope IN (?1,?2) OR mapped_scope IN (?1,?2)) AND scope IS NOT ?3
-         ORDER BY CASE WHEN scope=?1 OR mapped_scope=?1 THEN 0 ELSE 1 END,scope LIMIT 1",
-            params![route, account, probe_hold],
-            |row| row.get(0)
-        )
-        .optional());
+    let provider_hold =
+        provider_holds::task_route_hold_on(tx, &attempt.route_binding)?.map(|(scope, _)| scope);
     if provider_hold.is_some() && (!retained_route || adopted) {
         return Ok(Vec::new());
     }
@@ -485,22 +327,14 @@ fn continue_settled_task_tx(
     } else {
         TaskExecutionEvent::ProviderContinue {
             scope: scope.clone(),
-            trial: probe_hold.is_some(),
         }
     };
     let transition = reduce_task_execution(state, &event)?;
     let mut events = admission_gate::supersede_provider_gate_tx(tx, task, now)?;
-    super::tasks::set_provider_wait_tx(tx, task, provider_hold.as_deref().or(probe_hold))?;
+    super::tasks::set_provider_wait_tx(tx, task, provider_hold.as_deref())?;
     events.extend(persist_task_execution_transition_tx(tx, &transition, now)?);
     if adopted {
         transitions::renew_parked_attempt_tx(tx, task, attempt, i64::MAX, now)?;
     }
-    if provider_hold.is_some() || transition.state.status == TaskStatus::Ready {
-        return Ok(events);
-    }
-    if let Some(hold) = probe_hold {
-        super::provider_holds::reserve_task_probe_tx(tx, hold, &scope, now)?;
-    }
-
     Ok(events)
 }

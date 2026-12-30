@@ -372,14 +372,10 @@ pub(super) fn admit_tx(
     now: i64,
     fact: Option<FactOrigin<'_>>,
 ) -> Result<Event> {
-    if request.target.is_none()
-        || request.selector.is_some()
-        || request.request_id.is_some()
-        || request.probe
-    {
+    if request.target.is_none() || request.selector.is_some() || request.request_id.is_some() {
         return Err(Error::new(
             ErrorCode::Invalid,
-            "inject requires an Agent target and has no request, selector, or probe binding",
+            "inject requires an Agent target and has no request or selector binding",
         ));
     }
     let mut args = serde_json::from_value::<InjectArgs>(request.args.clone())
@@ -621,7 +617,7 @@ fn deliver_notes(
                 if has_in_flight_stop_tx(tx, num, agent.generation)? {
                     return Err(Error::new(ErrorCode::BadState, "Agent is stopping"));
                 }
-                provider_holds::require_dispatch_tx(tx, agent, command)?;
+                provider_holds::require_unheld_tx(tx, agent)?;
             }
             Ok(())
         });

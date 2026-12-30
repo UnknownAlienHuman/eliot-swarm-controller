@@ -18,8 +18,7 @@ pub(crate) fn retain_infra_failure_tx(
     let failures = task_infra_retry_on(tx, task)?
         .filter(|retry| retry.rev == rev && retry.kind == kind)
         .map_or(0, |retry| retry.failures.saturating_add(1));
-    let next_at =
-        provider_holds::task_probe_at(now, failures, &provider_holds::task_probe_policy(tx)?);
+    let next_at = provider_holds::retry_at(now, failures);
     write_task_infra_retry_tx(
         tx,
         task,
@@ -141,7 +140,7 @@ impl Store {
                 now,
                 TASK_INFRA_FIXED_METHOD,
                 task,
-                json!({"task_id":task,"rev":retry.rev,"status":response.status,"probe":retry.kind}),
+                json!({"task_id":task,"rev":retry.rev,"status":response.status,"retry":retry.kind}),
             )?;
             if response.status == TaskStatus::Queued {
                 tasks::record_task_queue_ticket_tx(tx, task, event.seq)?;
@@ -213,7 +212,7 @@ fn recover_aux_infra_tx(
 fn recover_task_infra_tx(
     tx: &Transaction<'_>,
     request: &TaskInfraFixedRequest,
-    probe: Option<InfraRetryKind>,
+    retry_kind: Option<InfraRetryKind>,
     now: i64,
 ) -> Result<TaskMutationResponse> {
     let task = &request.task_id;
@@ -263,7 +262,7 @@ fn recover_task_infra_tx(
         .as_ref()
         .filter(|f| f.next_at.is_some())
         .map(|f| f.kind);
-    let previous = match (probe.or(scheduled), saved.as_deref()) {
+    let previous = match (retry_kind.or(scheduled), saved.as_deref()) {
         (Some(InfraRetryKind::Integration), _) => {
             if crate::tasks::task_has_open_integration_tx(tx, task)? {
                 return Err(Error::new(
@@ -325,7 +324,7 @@ fn recover_task_infra_tx(
     if previous == TaskStatus::Checking {
         super::super::check_runs::retry_task_checks_tx(tx, task, &request.id, now)?;
     }
-    if probe.is_none() && failure.is_some_and(|f| f.failed_profile.is_none()) {
+    if retry_kind.is_none() && failure.is_some_and(|f| f.failed_profile.is_none()) {
         write_task_infra_retry_tx(tx, task, None)?;
     }
     reset_task_infra_recovery_tx(tx, task)?;

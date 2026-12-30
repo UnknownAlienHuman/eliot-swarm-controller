@@ -353,7 +353,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 
 **provider**
 - `swarm provider holds` — read one bounded page of durable provider holds.
-- `swarm provider clear-hold --corrective-evidence <EVIDENCE> <SCOPE>` — clear a provider hold with exact owner corrective evidence.
+- `swarm provider clear-hold <SCOPE>` — release a route for ordinary work.
 
 **project**
 - `swarm project list` — list owner-registered projects and their authority bounds.

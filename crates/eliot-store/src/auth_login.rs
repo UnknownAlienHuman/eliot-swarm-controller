@@ -103,9 +103,6 @@ impl Store {
                     )
                     .map_err(sql_error!())?;
                 }
-                if supported {
-                    bind_task_auth_holds_tx(&tx, harness, None)?;
-                }
                 commit_transaction(tx, &self.write_faulted)?;
                 Ok(status)
             })();
@@ -410,68 +407,19 @@ impl Store {
             )
             .map_err(sql_error!())
     }
-
-    pub fn bind_harness_auth_hold(
-        &mut self,
-        harness: &str,
-        scope: &str,
-        updated_at: i64,
-    ) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = self
-            .connection
-            .execute(
-                "INSERT INTO harness_auth_holds(harness, scope, updated_at)
-             SELECT ?1, scope, updated_at FROM provider_holds
-             WHERE scope=?2 AND updated_at=?3 AND kind='auth' AND state='held'
-                 AND probe_command IS NULL AND probe_outcome_unknown=0
-                 AND json_extract(source, '$.harness')=?1
-             ON CONFLICT(harness, scope) DO UPDATE SET updated_at=excluded.updated_at",
-                params![harness, scope, updated_at],
-            )
-            .map_err(sql_error!());
-        self.fault_on_persistence_error(&result);
-        result.map(|_| ())
-    }
-}
-
-/// A login already in progress must settle Holds created after it was requested.
-pub(super) fn bind_task_auth_holds_tx(
-    tx: &Transaction<'_>,
-    harness: &str,
-    scope: Option<&str>,
-) -> Result<()> {
-    db!(tx.execute(
-        "INSERT INTO harness_auth_holds(harness,scope,updated_at)
-         SELECT a.harness,h.scope,h.updated_at FROM harness_auth a JOIN provider_holds h
-           ON json_extract(h.source,'$.harness')=a.harness
-         WHERE a.harness=?1 AND a.resolved=0 AND (?2 IS NULL OR h.scope=?2)
-           AND h.kind='auth' AND h.state='held' AND h.next_probe_at IS NULL
-           AND h.task_only=1 AND h.task_probe_op IS NULL AND h.probe_outcome_unknown=0
-         ON CONFLICT(harness,scope) DO UPDATE SET updated_at=excluded.updated_at",
-        params![harness, scope]
-    ));
-    Ok(())
 }
 
 fn settle_auth_holds(tx: &Transaction<'_>, harness: &str, now: i64) -> Result<Vec<Event>> {
-    // An absent first start has no retained session to trial. Release its exact
-    // verified Hold before arming trials changes the evidence timestamp.
-    let scopes =
-        super::provider_holds::delete_verified_auth_holds_tx(tx, harness).map_err(sql_error!())?;
-    let mut events = super::provider_holds::arm_task_auth_probes_tx(tx, harness, now)?;
-    tx.execute("DELETE FROM harness_auth_holds WHERE harness=?1", [harness])
-        .map_err(sql_error!())?;
+    let mut stmt = db!(tx.prepare(
+        "SELECT scope FROM provider_holds WHERE kind='auth' AND json_extract(source,'$.harness')=?1"
+    ));
+    let scopes = db!(
+        db!(stmt.query_map([harness], |row| row.get::<_, String>(0)))
+            .collect::<rusqlite::Result<Vec<_>>>()
+    );
+    let mut events = Vec::new();
     for scope in scopes {
-        events.push(insert_daemon_event(
-            tx,
-            now,
-            "provider.hold_cleared",
-            "provider",
-            None,
-            None,
-            json!({"scope": scope, "kind": "auth", "reason": "native_sign_in_verified"}),
-        )?);
+        events.extend(super::provider_holds::clear_route_tx(tx, &scope, now)?);
     }
     Ok(events)
 }

@@ -752,7 +752,6 @@ pub async fn launch_queue(data_dir: &Path) -> Result<LaunchQueueView> {
             None => {
                 return Ok(LaunchQueueView {
                     interactive,
-                    assignments: Vec::new(),
                     next_after: None,
                 });
             }
@@ -760,7 +759,6 @@ pub async fn launch_queue(data_dir: &Path) -> Result<LaunchQueueView> {
     }
     Ok(LaunchQueueView {
         interactive,
-        assignments: Vec::new(),
         next_after: after,
     })
 }

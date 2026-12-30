@@ -99,7 +99,6 @@ pub(super) struct ValidatedStartPlan {
     pub data_dir: PathBuf,
     pub mcp_server_name: String,
     pub agent_mcp_url: Option<String>,
-    pub provider_probe: bool,
 }
 pub(super) fn validate_start_plan(
     params: &AgentStartParams,
@@ -108,7 +107,7 @@ pub(super) fn validate_start_plan(
     use eliot_plugin::session::{agent_resume_subject, ensure_no_start_input};
     ensure_no_start_input(params, "Codex")?;
     let resume_subject = agent_resume_subject(params, "Codex")?;
-    let profile = frozen_start_profile(params, "Codex", "codex")?;
+    frozen_start_profile(params, "Codex", "codex")?;
     let mut worker = Worker::new(
         params.profile.as_ref().expect("validated profile"),
         params.target_environment.as_ref(),
@@ -124,29 +123,18 @@ pub(super) fn validate_start_plan(
             "Codex thread belongs to another store",
         ));
     }
-    let provider_probe =
-        profile.get(eliot_core::PROVIDER_PROBE_LAUNCH_ARG) == Some(&Value::Bool(true));
-    let agent_mcp_url = if provider_probe {
-        worker.target.variables.retain(|(k, _)| {
-            !k.to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("ELIOT_AGENT_")
-        });
-        None
-    } else {
-        let env = eliot_plugin::session::agent_mcp_environment(
-            params.mcp_environment.as_ref(),
-            &params.agent_id,
-            params.generation,
-            "Codex",
-        )?;
-        worker.target.secrets.extend(env.secrets);
-        eliot_plugin::native_cli::shared_agent_mcp_url(
-            params.agent_mcp_url.as_deref(),
-            &worker.target.variables,
-        )?
-        .map(str::to_owned)
-    };
+    let env = eliot_plugin::session::agent_mcp_environment(
+        params.mcp_environment.as_ref(),
+        &params.agent_id,
+        params.generation,
+        "Codex",
+    )?;
+    worker.target.secrets.extend(env.secrets);
+    let agent_mcp_url = eliot_plugin::native_cli::shared_agent_mcp_url(
+        params.agent_mcp_url.as_deref(),
+        &worker.target.variables,
+    )?
+    .map(str::to_owned);
     let data_dir = params
         .mcp_environment
         .as_ref()
@@ -160,7 +148,6 @@ pub(super) fn validate_start_plan(
         data_dir,
         mcp_server_name,
         agent_mcp_url,
-        provider_probe,
     })
 }
 pub(super) fn local_start_plan_profile_error(message: impl Into<String>) -> Error {

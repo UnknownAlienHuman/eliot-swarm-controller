@@ -107,7 +107,6 @@ impl PluginHost {
         let deadlines = if HarnessCapabilities::for_harness(&agent.harness)
             .is_some_and(|caps| caps.agent_runtime_deadlines)
             && matches!(command.verb.as_str(), "launch" | "resume")
-            && !agent.is_automatic_provider_probe()
             && !agent.is_harness_check()
         {
             let limits = self
@@ -253,13 +252,7 @@ impl PluginHost {
         {
             add_checkout_evidence_environment(environment, workspace, &command.id)?;
         }
-        // A harness self-check Agent runs real tool turns, so unlike a
-        // provider probe it keeps the ordinary MCP identity environment.
-        let mcp_environment = if agent.is_automatic_provider_probe() {
-            Some(data_root_only_mcp_environment(&mcp_environment)?)
-        } else {
-            Some(mcp_environment)
-        };
+        let mcp_environment = Some(mcp_environment);
         let root = crate::router::cleanup::agent_artifact_root(
             &self.state.data_root,
             &agent.id,
@@ -290,8 +283,7 @@ impl PluginHost {
         }
         // Another startup may have registered while this one waited for the gate.
         reject_running()?;
-        if !agent.is_automatic_provider_probe()
-            && !agent.is_harness_check()
+        if !agent.is_harness_check()
             && target_environment
                 .get(eliot_client::AGENT_DATA_SCOPE_ENV)
                 .is_some()

@@ -2,14 +2,11 @@
 //! `Hold.dc.html`): the decision panel in the composer's place (an
 //! approval, a question, a confidential question, an unconfirmed outcome),
 //! the provider-hold strip above the composer, the workers line, the live
-//! line under the header and the end-of-task notices. Every choice is the
-//! daemon's: a request's offered choices, an `owner.inbox` item's choices,
-//! a hold's corrective evidence.
+//! line under the header and the end-of-task notices. Choices use the daemon's actions.
 
 use super::*;
 use eliot_core::api::{
     OwnerDecideRequest, OwnerDecideResponse, OwnerInboxItem, OwnerInboxItemRef, OwnerInboxKind,
-    ProviderCorrectiveEvidence,
 };
 use eliot_core::requests::{ApprovalDecision, QuestionKind};
 
@@ -27,37 +24,11 @@ enum Decision<'a> {
 const PANEL_KINDS: [OwnerInboxKind; 2] =
     [OwnerInboxKind::UnknownTurn, OwnerInboxKind::UnknownCommand];
 
-/// The hold strip's corrective choices: the menu label, the daemon's
-/// evidence.
-const HOLD_CLEARS: [(&str, ProviderCorrectiveEvidence); 3] = [
-    (
-        "I've signed in",
-        ProviderCorrectiveEvidence::CredentialsUpdated,
-    ),
-    (
-        "I've fixed the settings",
-        ProviderCorrectiveEvidence::ConfigurationUpdated,
-    ),
-    ("Clear anyway…", ProviderCorrectiveEvidence::OwnerVerified),
-];
-
 /// The Agent an inbox subject names (`a12`, `a12:g1:…`).
 fn subject_agent(subject: &str) -> Option<&str> {
     let first = subject.split(':').next()?;
     let digits = first.strip_prefix('a')?;
     (!digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())).then_some(first)
-}
-
-impl HoldTarget {
-    fn unique_scope(&self, holds: Vec<eliot_core::ProviderHold>) -> Option<String> {
-        let mut matching = holds.into_iter().filter(|hold| {
-            hold.kind == self.kind
-                && hold.held_since == self.held_since
-                && hold.updated_at == self.updated_at
-        });
-        let scope = matching.next()?.scope;
-        matching.next().is_none().then_some(scope)
-    }
 }
 
 impl DesktopApp {
@@ -129,7 +100,6 @@ impl DesktopApp {
         target: ConversationTarget,
         goal: Fallible<Option<eliot_core::api::GoalView>>,
         decisions: Fallible<Vec<OwnerInboxItem>>,
-        holds: Vec<eliot_core::ProviderHold>,
     ) {
         match goal {
             Ok(goal) => {
@@ -145,9 +115,6 @@ impl DesktopApp {
             }
             Err(error) => self.chat.decisions_error = Some(error),
         }
-        self.chat.hold_scope = self
-            .hold_target()
-            .and_then(|hold| hold.unique_scope(holds).map(|scope| (hold, scope)));
     }
 
     pub(in crate::ui) fn shown_goal(
@@ -167,21 +134,6 @@ impl DesktopApp {
             .as_ref()
             .filter(|(target, _)| target.agent == agent && self.decision_target_is_current(target))
             .map(|(_, error)| error.as_str())
-    }
-
-    fn hold_target(&self) -> Option<HoldTarget> {
-        let detail = self.bound_detail().ok()?;
-        let hold = detail.reply.provider_hold.as_ref()?;
-        Some(HoldTarget {
-            conversation: ConversationTarget {
-                agent: detail.agent().id.clone(),
-                generation: detail.agent().generation,
-                epoch: self.chat.epoch,
-            },
-            kind: hold.kind,
-            held_since: hold.held_since,
-            updated_at: hold.updated_at,
-        })
     }
 
     /// Decide an inbox item from the conversation (`owner.decide`), bound
@@ -290,12 +242,8 @@ impl DesktopApp {
         self.refresh_chat(context);
     }
 
-    /// Clear the open Agent's hold with the owner's evidence.
-    pub(super) fn clear_hold(
-        &mut self,
-        evidence: ProviderCorrectiveEvidence,
-        context: &ComponentContext<Self>,
-    ) {
+    /// Clear the open Agent's hold.
+    pub(super) fn clear_hold(&mut self, context: &ComponentContext<Self>) {
         if self.submitting() {
             return;
         }
@@ -303,7 +251,7 @@ impl DesktopApp {
             self.alert("The hold's scope is not read yet.");
             return;
         };
-        let key = format!("clear_hold:{scope}:{}", evidence.as_str());
+        let key = format!("clear_hold:{scope}");
         let id = self.ledger.id_for(&key);
         self.in_flight_key = Some(key);
         self.alert = None;
@@ -311,7 +259,7 @@ impl DesktopApp {
         let epoch = self.chat.epoch;
         let _task = context.spawn_background(move |_| {
             let result = client::block_on(crate::config_client::provider_clear_hold(
-                &data_dir, id, &scope, evidence,
+                &data_dir, id, &scope,
             ))
             .map(|reply| {
                 if reply.cleared {
@@ -324,15 +272,16 @@ impl DesktopApp {
         });
     }
 
-    /// The scope of the open Agent's hold: the one `provider.holds` entry
-    /// with the same kind, start and update (the Agent row carries no
-    /// scope); `None` unless exactly one matches.
     fn hold_scope(&self) -> Option<String> {
-        let (target, scope) = self.chat.hold_scope.as_ref()?;
-        if self.hold_target().as_ref() != Some(target) {
-            return None;
-        }
-        Some(scope.clone())
+        Some(
+            self.bound_detail()
+                .ok()?
+                .reply
+                .provider_hold
+                .as_ref()?
+                .scope
+                .clone(),
+        )
     }
 
     /// The decision panel (`DecisionPanel`) in the composer's place: the
@@ -1089,30 +1038,29 @@ impl DesktopApp {
     /// The provider-hold strip above the composer (`AttentionStrip`): the
     /// hold in one line, then by its kind Wait
     /// and Switch model (a limit), Sign in (a sign-in), Pick another model
-    /// (a removed or mismatched model), and the corrective choices in a
-    /// menu, each with the daemon's evidence code.
+    /// (a removed or mismatched model), and a menu to clear the wait.
     pub(super) fn hold_strip(&self, context: &mut ViewContext<Self>) -> Option<View> {
         use eliot_core::ProviderRestrictionKind as Kind;
         let agent = self.selected_agent_id()?;
         let detail = self.bound_detail().ok()?;
-        let hold = detail.reply.provider_hold.as_ref()?;
+        let hold = detail
+            .reply
+            .provider_hold
+            .as_ref()
+            .filter(|h| h.active(crate::handoff::now_ms()))?;
         if self
             .chat
             .hold_waited
             .as_ref()
-            .is_some_and(|(waited, since)| *waited == agent && *since == hold.held_since)
+            .is_some_and(|(waited, since)| *waited == agent && *since == hold.updated_at)
         {
             return None;
         }
         let harness = crate::picker::harness_label(&detail.agent().harness).to_owned();
         let now = crate::handoff::now_ms();
-        let when = match (hold.retry_after, hold.next_probe_at) {
-            _ if hold.state == eliot_core::ProviderHoldState::Probing => {
-                format!("Checking {harness} again now.")
-            }
-            (Some(at), _) => format!("Resets at {}.", usage_ui::clock(at, now)),
-            (None, Some(at)) => format!("Next check at {}.", usage_ui::clock(at, now)),
-            (None, None) => "No reset time reported.".to_owned(),
+        let when = match hold.retry_at {
+            Some(at) => format!("Try again {}.", usage_ui::clock(at, now)),
+            None => "No retry time reported.".to_owned(),
         };
         let model = detail
             .settings
@@ -1123,21 +1071,16 @@ impl DesktopApp {
         let (lead, rest) = match hold.kind {
             Kind::RateLimit | Kind::Quota => (format!("{harness} limit reached."), when),
             Kind::Outage => (format!("{harness} is unavailable."), when),
-            Kind::Breaker => (
-                "The route is paused after repeated failed turns.".to_owned(),
-                when,
-            ),
             Kind::Auth => (format!("Sign in to {harness} needed."), String::new()),
-            Kind::ModelRemoved => (format!("{model} is no longer available."), String::new()),
+            Kind::ModelRemoved => (format!("{model} is no longer available."), when),
             Kind::ModelMismatch => (
                 format!("{harness} served another model than {model}."),
-                String::new(),
+                when,
             ),
         };
         let enabled = !self.submitting();
-        let scope = self.hold_scope().is_some();
         let primary: View = match hold.kind {
-            Kind::Breaker | Kind::Outage => controls::text_button()
+            Kind::Outage => controls::text_button()
                 .automation_name("Wait")
                 .on_click(context.message(Message::Chat(ChatMsg::HoldWait)))
                 .content(controls::label("Wait"))
@@ -1176,13 +1119,13 @@ impl DesktopApp {
                 .content(controls::label("Pick another model"))
                 .into(),
         };
-        let items: Vec<MenuItem> = HOLD_CLEARS
-            .iter()
-            .map(|(label, _)| {
-                if scope && enabled {
-                    MenuItem::item(*label, *label)
+        let items: Vec<_> = ["I've signed in", "I've fixed the settings", "Clear anyway…"]
+            .into_iter()
+            .map(|label| {
+                if enabled {
+                    MenuItem::item(label, label)
                 } else {
-                    MenuItem::disabled(*label, *label)
+                    MenuItem::disabled(label, label)
                 }
             })
             .collect();
@@ -1223,25 +1166,19 @@ impl DesktopApp {
                                 .content(primary),
                             controls::icon_button()
                                 .grid_column(3)
-                                .automation_name(if scope {
-                                    "Other options: I've signed in, I've fixed the settings, Clear anyway"
-                                } else {
-                                    "Other options (the hold's scope is not read yet)"
-                                })
+                                .automation_name("Clear hold")
                                 .content(controls::icon(controls::glyph::MORE_VERTICAL))
                                 .menu(Menu::new(
                                     items,
-                                    crate::views::menu_keys(context.callback(|label: String| {
-                                        HOLD_CLEARS
-                                            .iter()
-                                            .find(|(known, _)| *known == label)
-                                            .map_or(Message::Menu(MenuMsg::Ignored), |(_, evidence)| {
-                                                Message::Chat(ChatMsg::HoldClear(*evidence))
-                                            })
-                                    })),
+                                    crate::views::menu_keys(
+                                        context.callback(|_: String| {
+                                            Message::Chat(ChatMsg::HoldClear)
+                                        }),
+                                    ),
                                 )),
                         )),
-                ).into(),
+                )
+                .into(),
         )
     }
 

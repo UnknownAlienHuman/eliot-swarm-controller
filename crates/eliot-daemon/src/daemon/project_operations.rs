@@ -23,10 +23,6 @@ pub(super) async fn run_project_operations(
 ) -> Result<()> {
     let policy = router.secret_policy_snapshot();
     let mut events = bus.subscribe();
-    let mut launches = router.launch_wake_receiver();
-    let mut drains = crate::router::LaunchDrains::default();
-    // A persisted intent may have missed its release while this worker was down.
-    launches.mark_changed();
     let mut reconcile = tokio::time::interval(PROJECT_OPERATIONS_INTERVAL);
     reconcile.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut cleanup_task: Option<JoinHandle<Result<Option<i64>>>> = None;
@@ -64,9 +60,6 @@ pub(super) async fn run_project_operations(
                 }
             }
             _ = reconcile.tick() => {
-                if let Err(error) = drains.recheck_disks(&router).await {
-                    logging::record(&policy, "daemon.launch_disk_recheck_failed", &[], Some(&error));
-                }
                 reconcile_project_configuration(
                     &router,
                     &data_root,
@@ -93,34 +86,8 @@ pub(super) async fn run_project_operations(
                     logging::record(&policy, "daemon.runtime_temp_cleanup_failed", &[], Some(&error));
                 }
             }
-            changed = launches.changed() => {
-                if changed.is_err() {
-                    break Err(Error::new(ErrorCode::Unavailable, "launch wake signal is closed"));
-                }
-                if let Err(error) = drains.reconcile(&router).await {
-                    break Err(error);
-                }
-            }
-            Some(completed) = drains.join_next(&router) => {
-                if let Err(error) = completed {
-                    break Err(error);
-                }
-            }
             received = events.recv() => match received {
                 Ok(event) => {
-                    match event.kind.as_str() {
-                        "capacity.released" => {
-                            if let Some(account) = event.data["account_id"].as_str()
-                                .filter(|id| eliot_core::api::valid_id(id))
-                            {
-                                drains.wake_account(&router, account);
-                            } else {
-                                launches.mark_changed();
-                            }
-                        }
-                        "provider.hold_cleared" | "project.transferred" => launches.mark_changed(),
-                        _ => {}
-                    }
                     bus.note_command_events(std::slice::from_ref(&event));
                     if let Err(error) = router.deliver_project_guard(&event).await {
                         logging::record(
@@ -137,8 +104,6 @@ pub(super) async fn run_project_operations(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    // A lost release must not strand an intent until the next one.
-                    launches.mark_changed();
                     cleanup_requested = cleanup_config.is_some();
                     router.clear_terminal_unknown_cache().await;
                 }

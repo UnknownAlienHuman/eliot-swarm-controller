@@ -37,7 +37,7 @@ pub const NOT_CHECKED_UNCONFIRMED: &str = "unconfirmed_failure";
 pub const NOT_CHECKED_ATTEMPT_LIMIT: &str = "attempt_limit";
 
 /// Snapshot marker naming the daemon-owned check Agent's harness and
-/// version, mirroring the provider-probe launch argument.
+/// version.
 pub const HARNESS_CHECK_LAUNCH_ARG: &str = "_harness_check";
 
 /// Hard wall-clock budget for one harness check run, in seconds.

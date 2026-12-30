@@ -2,7 +2,7 @@
 //! asked, it is stuck, or it has remained live in one state too long.
 
 use crate::api::{LaunchIntentState, OwnerInboxKind};
-use crate::{AgentState, CommandState, ProviderHoldState, ProviderRestrictionKind, TurnState};
+use crate::{AgentState, CommandState, ProviderRestrictionKind, TurnState};
 
 const HOUR_MS: i64 = 60 * 60 * 1_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -45,12 +45,9 @@ pub enum LivenessObject {
         executor_active: bool,
     },
     Hold {
-        state: ProviderHoldState,
         kind: ProviderRestrictionKind,
         since: i64,
-        owner_item: bool,
-        probe_active: bool,
-        reset_at: Option<i64>,
+        retry_at: Option<i64>,
     },
     LaunchIntent {
         state: LaunchIntentState,
@@ -266,43 +263,18 @@ pub fn mover(object: &LivenessObject, now: i64) -> Mover {
             },
         },
         LivenessObject::Hold {
-            state,
             kind,
             since,
-            owner_item,
-            probe_active,
-            reset_at,
-        } => match state {
-            ProviderHoldState::Held => match (kind, reset_at, owner_item) {
-                (
-                    ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota,
-                    Some(at),
-                    _,
-                ) if *at > now => {
-                    moving_or_long(*since, now, 7 * DAY_MS, "provider_reset", Some(*at))
-                }
-                (_, _, true) => Mover::Asked {
-                    reason: "provider_hold_in_owner_inbox",
-                    item: OwnerInboxKind::Hold,
-                },
-                (_, _, false) => Mover::Stuck {
-                    reason: "provider_hold_without_probe_reset_or_owner_item",
-                },
+            retry_at,
+        } => match retry_at.filter(|at| *at > now) {
+            Some(at) => moving_or_long(*since, now, 7 * DAY_MS, "provider_retry", Some(at)),
+            None if *kind == ProviderRestrictionKind::Auth => Mover::Asked {
+                reason: "provider_sign_in",
+                item: OwnerInboxKind::Hold,
             },
-            ProviderHoldState::Probing => {
-                if *probe_active {
-                    moving_or_long(*since, now, DAY_MS, "provider_probe_command", None)
-                } else if *owner_item {
-                    Mover::Asked {
-                        reason: "provider_probe_owner_item",
-                        item: OwnerInboxKind::Hold,
-                    }
-                } else {
-                    Mover::Stuck {
-                        reason: "provider_probe_without_active_command",
-                    }
-                }
-            }
+            None => Mover::Stuck {
+                reason: "provider_hold_without_retry",
+            },
         },
         LivenessObject::LaunchIntent {
             state,

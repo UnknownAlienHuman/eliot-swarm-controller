@@ -4,15 +4,6 @@ pub(crate) const MAX_PAGE_ENTRIES: usize = 1_000;
 
 pub(crate) const MAX_PAGE_BYTES: usize = 900 * 1024;
 
-/// One due provider hold that the daemon may probe through its normal
-/// launch/SEND command path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProviderProbeCandidate {
-    pub scope: String,
-    pub profile: String,
-    pub route: Option<core::AcceptedRouteBinding>,
-}
-
 /// Lightweight scan result. Load and check the source separately so one
 /// maintenance scan never holds the writer while inspecting every Agent.
 pub struct AutomaticHandoffSource {

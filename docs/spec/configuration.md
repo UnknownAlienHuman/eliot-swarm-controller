@@ -325,7 +325,7 @@ enabled, so `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md` use documente
 native delivery. Muse starts with `--trust-workspace`; whether it then reads
 the root AGENTS.md is not yet proven live. Codex CLI 0.167.1 defaults to 32 KiB for
 project instruction content. A Codex profile may set `project_doc_max_bytes`
-to pass a native override. The provider-probe route uses zero. The inventory
+to pass a native override. The inventory
 compares each Codex instruction file with that limit and delivers an oversized
 primary through sources. OpenCode reads CLAUDE.md as a fallback. Antigravity
 does not return project-instruction readback, so its status remains unknown.
@@ -564,7 +564,7 @@ effective settings, the desktop Profiles view and `swarm why`.
 Ad-hoc Owner launches use the same default. A saved profile with an omitted
 setting uses the new default at its next freeze; an explicit saved `deny`
 (including one written by earlier bootstrap) and existing frozen snapshots
-are unchanged. Explicit denial on restricted provider probes is unchanged.
+are unchanged.
 
 Muse and Antigravity have no verified per-session switch. Settings validation
 and new launches reject `deny` with `unsupported` at `profiles.<name>.native_subagents`
@@ -968,7 +968,7 @@ Retired keys (`daemon.session_growth_ratio_permille`,
 `daemon.session_file_bytes`, `daemon.attention.session_growth`,
 `daemon.attention.repeated_command_failure`, a profile's
 `context_ceiling_tokens`, `checkpoint_max_file_bytes`,
-`checkpoint_max_total_bytes`, `max_live`, `quota_reserve_percent`,
+`checkpoint_max_total_bytes`, `max_live`,
 `quota_unknown`) are no longer read. An unknown configuration key is reported
 once and ignored; settings save drops it from every section it rewrites.
 Capacity is set on the Account through `routes.edit`, not in the
@@ -1562,9 +1562,7 @@ An explicit profile with a missing pin refuses with the replacement guidance.
 Role routing records a missing pin as `missing_profile_command` in the ordered
 skips shown by `swarm why`.
 At first admission, candidates must be installed, eligible under the
-[provider hold gate](monitoring.md#provider-holds), not known quota-exhausted
-where passive readback is supported, and within configured capacity. A fresh
-launch with input can claim a due probe for an unknown-reset hold.
+[provider hold gate](monitoring.md#provider-holds), and within configured capacity and reserve.
 Unknown quota is reported as unknown rather than fabricated availability. Freeze the
 chosen profile and selection reason on the launch command/event before dispatch.
 The retained [`RoutingDecision` and `RouteSkip` DTOs](../../crates/eliot-core/src/routing.rs)
@@ -1588,15 +1586,10 @@ switch keeps the executable bound to the source generation.
 
 #### Owner quota reserve (#872)
 
-`quota_reserve_percent` and `quota_unknown` are retired profile keys: the
-parser reports and ignores them, settings save strips them, and routing
-produces no quota skip reason or quota status from them.
-`swarm quota` shows the route's reserve readback.
-Provider holds and real provider limits retain their existing force.
-Routing retains the
-automation class of waiting work. A waiting automatic role launch evaluates
-its configured candidates again on each attempt. A waiting explicit profile
-launch keeps its original route binding.
+A profile's `quota_reserve_percent` (0–100, default 0) keeps automatic
+work out of the Owner's share when native quota data is fresh. Unknown
+quota does not block work. `swarm quota` reports the configured percentage.
+Account `reserve` applies separately to parallel slots.
 
 `on_provider_failure` defaults to `stop`. With `next`, an Owner's role-routed
 launch in a project freezes the configured `handoff_fallback` names. The daemon may continue
@@ -1932,12 +1925,8 @@ exact native terminal-session evidence accepted by existing settlement may still
 it. An owner command/turn assertion is not a capacity override. Do not count unknown
 reservations as free slots.
 
-Provider holds are durable Eliot state over the named local scope derived from the frozen
-route, account or profile. They do not infer vendor account identity, entitlement or
-quota. A held scope blocks new launch/send and queued dispatch without native effects;
-plain resume, reads, request replies, interrupt and stop remain available. Resume with
-new text is gated as a linked send. Rate/quota probe and auth/model-removal correction rules are in
-[monitoring](monitoring.md#provider-holds). A hold does not rewrite an existing
+[Provider limits](monitoring.md#provider-holds) gate launch, send and resume.
+Reads, request replies, interrupt and stop remain available. A hold does not rewrite an existing
 binding. Configured continuation can select another route: ordinary Agents use
 [automatic handoff](#automatic-handoff-918), while Tasks use the accepted Route's
 fallback list and the `replace_executor` Gate described in

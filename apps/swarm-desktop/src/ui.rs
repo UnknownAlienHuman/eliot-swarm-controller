@@ -972,7 +972,6 @@ impl Component for DesktopApp {
                 goal_error: None,
                 decisions: None,
                 decisions_error: None,
-                hold_scope: None,
                 sign_in_status: None,
                 hold_waited: None,
                 decision_at: 0,

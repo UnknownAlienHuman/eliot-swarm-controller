@@ -141,7 +141,7 @@ pub(super) fn stop_proved_on(conn: &Connection, attempt: &TaskAttempt) -> Result
     )))
 }
 
-pub(super) fn admit_independent_attempt_tx(
+pub(in crate::task_attempts) fn admit_independent_attempt_tx(
     tx: &Transaction<'_>,
     state: &core::TaskExecutionState,
     author: &AcceptedRouteBinding,
@@ -180,15 +180,9 @@ pub(super) fn admit_independent_attempt_tx(
     let mut selected = None;
     let mut retry = None;
     let mut repeats = Vec::new();
+    let mut waiting: Option<core::api::OwnerWait> = None;
     for choice in choices {
-        // Reviewer admission always needs another family (backlog 1k);
-        // an analyst keeps the configured policy.
-        if choice.independence != RouteIndependence::OtherFamily && review.is_some() {
-            continue;
-        }
-        if workflow.review.independence == "require"
-            && choice.independence == RouteIndependence::SameModel
-        {
+        if !eligible_independence(choice.independence, review.is_some(), &workflow) {
             continue;
         }
         let Some(route) = routes.definition.as_ref().and_then(|definition| {
@@ -209,8 +203,28 @@ pub(super) fn admit_independent_attempt_tx(
         {
             continue;
         }
-        if role_route_admission_blocker_on(tx, &project_id, &choice.binding, Some(scope))?.is_some()
-        {
+        let blocked =
+            role_route_admission_blocker_on(tx, &project_id, &choice.binding, Some(scope))?;
+        if choice.reserve_until.is_some() || blocked.is_some() {
+            let at = choice
+                .reserve_until
+                .or_else(|| blocked.as_ref()?.retry_at_ms);
+            if waiting
+                .as_ref()
+                .is_none_or(|wait| at.unwrap_or(i64::MAX) < wait.next_at_ms.unwrap_or(i64::MAX))
+            {
+                waiting = Some(core::api::OwnerWait {
+                    reason: "role_route".into(),
+                    next_step: format!(
+                        "Waiting for {} on {} ({}).",
+                        enum_text(role)?,
+                        choice.binding.process_profile_id,
+                        choice.binding.harness
+                    ),
+                    next_at_ms: at,
+                    owner_action: None,
+                });
+            }
             continue;
         }
         // An unrelated routes edit does not change the failed assignment.
@@ -243,23 +257,26 @@ pub(super) fn admit_independent_attempt_tx(
         }
     }
     let Some(choice) = selected.or_else(|| retry.map(|(_, choice)| choice)) else {
-        if let Some(review) = review {
-            if !repeats.is_empty()
-                && let Some(failure) = stopped
-            {
-                let events = review::diagnose_missing_verdict_tx(
-                    tx,
-                    state,
-                    &failure.stop,
-                    review,
-                    repeats,
-                    now,
-                )?;
-                return Ok(Change {
-                    value: None,
-                    events,
-                });
-            }
+        if let Some(review) = review
+            && !repeats.is_empty()
+            && let Some(failure) = stopped
+        {
+            let events = review::diagnose_missing_verdict_tx(
+                tx,
+                state,
+                &failure.stop,
+                review,
+                repeats,
+                now,
+            )?;
+            return Ok(Change {
+                value: None,
+                events,
+            });
+        }
+        if let Some(wait) = waiting {
+            tasks::sync_task_notice_tx(tx, &format!("task:{}", scope.task), Some(&wait), now)?;
+        } else if review.is_some() {
             tasks::sync_task_wait_tx(tx, &scope.task, Some("review_independent_route"), now)?;
         }
         return Ok(Change::without_events(None));
@@ -296,23 +313,16 @@ pub(super) fn analysis_author_family_on(
     Ok(definitions::route_at_binding(conn, binding)?.map(|route| route.family))
 }
 
-/// The admission and acceptance rule (backlog 1k): the reviewer must be from
-/// another family than the author, compared on the real route bindings.
-pub(super) fn reviewer_is_other_family_on(
-    conn: &Connection,
-    author_binding: &AcceptedRouteBinding,
-    reviewer_binding: &AcceptedRouteBinding,
-) -> Result<bool> {
-    let author_family = analysis_author_family_on(conn, author_binding)?;
-    let reviewer_family = analysis_author_family_on(conn, reviewer_binding)?;
-    Ok(reviewer_family.as_deref().is_some_and(|family| {
-        RouteIndependence::compare(
-            &author_binding.model,
-            author_family.as_deref(),
-            &reviewer_binding.model,
-            family,
-        ) == RouteIndependence::OtherFamily
-    }))
+fn eligible_independence(
+    independence: RouteIndependence,
+    review: bool,
+    workflow: &WorkflowDefinition,
+) -> bool {
+    match independence {
+        RouteIndependence::OtherFamily => true,
+        RouteIndependence::OtherModel => !review || workflow.review.independence != "require",
+        RouteIndependence::SameModel => !review && workflow.review.independence != "require",
+    }
 }
 
 pub(super) fn review_slot_available(

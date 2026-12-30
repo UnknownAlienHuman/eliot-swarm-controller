@@ -177,9 +177,8 @@ pub(super) fn finish_waiting_claim(
             claim_blocker: None,
             claim_blockers: Vec::new(),
             blocker_transition: None,
-            new_blocker_notice: None,
             facts: Vec::new(),
-            gate_authority: None,
+            replacement: None,
         },
         events,
     })
@@ -594,13 +593,11 @@ pub(super) fn decode_legacy_task_claim_value(
     {
         receipt.insert("claim_blocker".to_owned(), Value::Null);
     }
-    for key in ["blocker_transition", "new_blocker_notice"] {
-        if receipt
-            .get(key)
-            .is_some_and(retired_budget::<TaskClaimBlockerTransition>)
-        {
-            receipt.insert(key.to_owned(), Value::Null);
-        }
+    if receipt
+        .get("blocker_transition")
+        .is_some_and(retired_budget::<TaskClaimBlockerTransition>)
+    {
+        receipt.insert("blocker_transition".into(), Value::Null);
     }
     if let Some(blockers) = receipt
         .get_mut("claim_blockers")
@@ -767,78 +764,15 @@ impl Store {
             if scope.attempt_id == current.author_attempt_id {
                 return Err(Error::new(ErrorCode::NotAllowed, "The plan author cannot review its report"));
             }
-            let routes = definitions::routes(tx)?;
-            let mut selected = None;
-            for choice in choices {
-                if choice.independence != core::RouteIndependence::OtherFamily {
-                    continue;
-                }
-                let Some(route) = routes.definition.as_ref().and_then(|definition| {
-                    definition.route.iter().find(|route| route.id == choice.binding.route_id)
-                }) else {
-                    continue;
-                };
-                let independence = core::RouteIndependence::compare(
-                    &current.author_route.model, current.author_family.as_deref(),
-                    &route.model, &route.family,
-                );
-                if choice.independence == independence
-                    && role_route_admission_blocker_on(
-                        tx, &current.project_id, &choice.binding,
-                        Some(&scope),
-                    )?.is_none()
-                {
-                    selected = Some(choice);
-                    break;
-                }
-            }
-            let Some(choice) = selected else {
-                crate::tasks::sync_task_notice_tx(
-                    tx,
-                    &format!("task:{}", current.task_id),
-                    Some(&core::api::OwnerWait {
-                        reason: "The aggregate report is waiting for an eligible reviewer.".into(),
-                        next_step: "Retry admission when routing or capacity changes.".into(),
-                        next_at_ms: None,
-                        owner_action: None,
-                    }),
-                    now,
-                )?;
-                return Ok(events);
-            };
-            let ordinal: i64 = db!(tx.query_row(
-                "SELECT COALESCE(MAX(n),0)+1 FROM task_attempts WHERE task_id=?1 AND role='reviewer'",
-                [&scope.task],
-                |row| row.get(0),
-            ));
-            let attempt = TaskAttempt {
-                id: scope.attempt_id.clone(),
-                task: scope.task.clone(),
-                role: AttemptRole::Reviewer,
-                n: ordinal,
-                r#gen: scope.r#gen,
-                authorized_rev: scope.rev,
-
-                route_binding: choice.binding.clone(),
-                deadline_ms: i64::MAX,
-                status: AttemptStatus::Starting,
-                native_work: NativeWorkEvidence::NotObserved,
-                independence: Some(choice.independence),
-            };
-            events.extend(admit_auxiliary_attempt_tx(
-                tx, &state, attempt, start_op_id, now,
-            )?);
-            let core::api::TaskResult::Report { payload_digest, .. } = &result else {
-                return Err(Error::new(ErrorCode::SourceIntegrity, "Aggregate review requires a frozen report"));
-            };
-            let result_ref = core::api::TaskVerdictSubject::Report {
-                task_id: scope.task.clone(), rev: scope.rev, r#gen: scope.r#gen,
-                payload_digest: payload_digest.clone(),
-            };
+            let review=analysis::require_review_input(tx,&state)?;
+            let admission=analysis::admit_independent_attempt_tx(tx,&state,&current.author_route,choices,&scope,Some(&review),now)?;
+            events.extend(admission.events);
+            let Some(independence)=admission.value else {return Ok(events)};
+            let result_ref=review.subject;
             let snapshot_id = crate::tasks::retain_task_aggregate_report_tx(tx, &result, now)?;
             analysis::record_review_assignment_tx(tx, &scope, &result_ref, now)?;
             events.push(insert_task_event(
-                tx, now, "task.aggregate_review_admitted", &scope.task, json!({"task_id":scope.task,"scope":scope,"independence":choice.independence,"result_ref":result_ref,"snapshot_id":snapshot_id}),
+                tx, now, "task.aggregate_review_admitted", &scope.task, json!({"task_id":scope.task,"scope":scope,"independence":independence,"result_ref":result_ref,"snapshot_id":snapshot_id}),
             )?);
             Ok(events)
         })

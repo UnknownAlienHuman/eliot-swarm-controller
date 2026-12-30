@@ -43,8 +43,8 @@ mod workspace;
 
 pub(crate) use agent::wire_enum;
 use canonical::empty_object;
+use provider_scope::valid_name;
 pub(crate) use provider_scope::validate_retained_provider_scope;
-use provider_scope::{invalid_provider_scope, valid_name, validate_provider_scope};
 
 pub use agent::{
     Agent, AgentControl, AgentOrigin, AgentState, Command, CommandState, Event, EventCause,
@@ -149,15 +149,11 @@ pub use restart::{
 };
 pub use routing::{
     AcceptedRouteBinding, CODEX_AMBIGUOUS_RESPONSE_429, CYBER_POLICY_REFUSAL,
-    MAX_PROVIDER_RESET_HORIZON_MS, PROVIDER_LAUNCH_OVERRIDE_FIELDS, PROVIDER_MODEL_UNNAMED,
-    PROVIDER_PROBE_LAUNCH_ARG, PROVIDER_PROBE_PROMPT, ProviderHold, ProviderHoldSource,
-    ProviderHoldState, ProviderModelMismatch, ProviderRestriction, ProviderRestrictionKind,
-    RouteBinding, RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingConfig, RoutingDecision,
-    UNATTRIBUTED_PROVIDER_HOLD_REASON, frozen_provider_scope, frozen_provider_scope_for,
-    handoff_authority_refusal, is_unattributed_provider_hold, model_hold_scope,
-    provider_failover_authority_matches, provider_profile_refusal_marker,
-    provider_response_route_key, validate_profile_name, validate_routing_role,
-    withheld_fresh_session_matches,
+    PROVIDER_LAUNCH_OVERRIDE_FIELDS, ProviderHold, ProviderHoldSource, ProviderRestriction,
+    ProviderRestrictionKind, RouteBinding, RouteQuotaStatus, RouteSkip, RouteSkipReason,
+    RoutingConfig, RoutingDecision, handoff_authority_refusal, provider_failover_authority_matches,
+    provider_profile_refusal_marker, provider_response_route_key, validate_profile_name,
+    validate_routing_role, withheld_fresh_session_matches,
 };
 pub use secrets::SecretPolicy;
 pub use source::{

@@ -721,16 +721,6 @@ pub(crate) fn apply_task_execution_state_tx(
         Store::forget_task_paths_tx(tx, &state.task_id)?;
         retire_dependency_gate_tx(tx, &state.task_id, state.status, now)?;
     }
-    if state.status == TaskStatus::Running {
-        let trial: bool = db!(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks t JOIN provider_holds h ON h.scope=t.provider_wait_scope
-               WHERE t.id=?1)",
-            [&state.task_id], |row| row.get(0)
-        ));
-        if trial {
-            return Ok(());
-        }
-    }
     let wait = match state.status {
         TaskStatus::Held
             if state.held_reason.as_deref() == Some("gate:replace_executor")

@@ -170,7 +170,7 @@ fn hold_words(hold: &eliot_core::ProviderHold, now: i64) -> String {
         Kind::Auth => "You are signed out.",
         _ => "The maker does not answer.",
     };
-    match hold.retry_after.or(hold.next_probe_at) {
+    match hold.retry_at {
         Some(at) => format!("{why} Swarm tries again {}.", usage_ui::clock(at, now)),
         None => why.to_owned(),
     }

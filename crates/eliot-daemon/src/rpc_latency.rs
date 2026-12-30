@@ -160,23 +160,6 @@ mod writer {
             }
         }
 
-        pub(crate) enum ProbeWrite<'a> {
-            Reconcile(&'a str),
-            CloseGit(&'a str, i64),
-        }
-
-        impl Write for ProbeWrite<'_> {
-            type Output = Vec<Event>;
-            fn commit(self, store: &mut Store, now: i64) -> Result<Self::Output> {
-                match self {
-                    Self::Reconcile(agent) => store.reconcile_ended_provider_probe(agent, now),
-                    Self::CloseGit(agent, generation) => {
-                        store.close_ended_provider_probe_git(agent, generation, now)
-                    }
-                }
-            }
-        }
-
         pub(crate) enum StallSubject<'a> {
             Agent(&'a str, i64),
         }
@@ -215,7 +198,7 @@ mod writer {
             }
         }
     }
-    pub(crate) use prepared::{ProbeWrite, StallSubject, StallWrite};
+    pub(crate) use prepared::{StallSubject, StallWrite};
 
     // A declaration exposes exactly one Store operation. Callers supply only
     // its arguments. A semicolon in the argument list injects the commit-side
@@ -550,30 +533,12 @@ mod writer {
                 })
             }
 
-            // A release can arrive while a fallback is being inspected, before
-            // this Task has a receipt to wake it. Recheck only those bindings
-            // in the same writer statement that installs the claim receipt.
             pub(crate) fn claim_task(
                 &mut self,
-                mut input: TaskClaimInput,
-                blocked: Vec<AcceptedRouteBinding>,
+                input: TaskClaimInput,
                 now: i64,
             ) -> Result<Change<TaskClaimOutcome>> {
-                self.change(|store| {
-                    for binding in blocked {
-                        if let Some(blocker) = store.task_route_blocker(&binding)? {
-                            input.prior_routes.push(binding);
-                            input.external_blockers.push(blocker);
-                        } else {
-                            input
-                                .external_blockers
-                                .retain(|blocker| blocker.reason == ClaimBlockerReason::Definition);
-                            input.route_binding = Some(binding);
-                            break;
-                        }
-                    }
-                    store.claim_task(&input, now)
-                })
+                self.change(|store| store.claim_task(&input, now))
             }
 
             pub(crate) fn manager_start(
@@ -609,13 +574,11 @@ mod writer {
             }
         }
         compound! {
-            task_manager_provider_held(task: &str) -> Result<bool>;
             activate_task_provider_wait(task: &str, now: i64) -> Result<Vec<Event>>;
             admit_enqueued_launch(principal: &str, original: &LaunchQueueRequest, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, context: SubmissionContext<'_>, now: i64) -> Result<(LaunchIntentView, Option<Admission>)>;
             admit_folder_intake(request: &TriggerFolderIntakeRequest, input: FolderTaskInput, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             admit_folder_trigger(trigger: TriggerAdmission<'_>, input: FolderTaskInput, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             admit_launch_intent(intent: &PendingLaunch, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, now: i64) -> Result<Admission>;
-            admit_provider_attention_notices(now: i64, policy: &eliot_core::SecretPolicy) -> Result<Vec<eliot_store::Admission>>;
             admit_task_aggregate_reviewer(candidate: &eliot_store::TaskAggregateReview, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str, now: i64) -> Result<Vec<Event>>;
             admit_task_analyst(subject: &eliot_core::AnalysisSubject, choices: &[TaskAnalysisRoute], attempt_id: &str, start_op_id: &str, now: i64) -> Result<Change<bool>>;
             admit_task_reviewer(scope: &CommandScope, subject: &TaskVerdictSubject, choices: &[TaskAnalysisRoute], now: i64) -> Result<Vec<Event>>;
@@ -632,7 +595,6 @@ mod writer {
             arm_detached_task_check(run: &TaskCheckRun, process: &ProcessIdentity) -> Result<()>;
             begin_task_check(task: &str, run: &mut TaskCheckRun, environment_digest: &str, diagnostic_digest: &str, receipt: TaskCheckReceipt, now: i64) -> Result<bool>;
             begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>, now: i64) -> Result<WorkspaceGitReservation>;
-            bind_harness_auth_hold(harness: &str, scope: &str, updated_at: i64) -> Result<()>;
             cancel_handoff_input(principal: &str, request: &CommandCancelRequest, now: i64) -> Result<Change<CommandCancelResponse>>;
             claim_harness_check(harness: &str, version: &str, profile: &str, now: i64) -> Result<bool>;
             claim_harness_login(harness: &str, revision: &str, now: i64) -> Result<AuthDesktopClaimResponse>;
@@ -641,11 +603,10 @@ mod writer {
             claim_timed_attention_step(agent: &str, generation: i64, reason: Option<&str>, reaction: &AttentionStep, after_question: Option<i64>, now: i64) -> Result<Option<Event>>;
             hook_context(agent_id: &str, generation: i64, turn_id: &str, consumer_id: &str, now: i64) -> Result<Change<Vec<ContextItem>>>;
             clear_provider_hold(principal: &str, request: &ProviderClearHoldRequest, now: i64) -> Result<Change<ProviderClearHoldResponse>>;
-            clear_retired_text_quota_holds(harness: &str, now: i64) -> Result<Vec<eliot_core::Event>>;
             close_native_sources(agent: &str, generation: i64, now: i64) -> Result<Vec<Event>>;
             commit_acl_repair_notice(notice: &eliot_core::api::NotifyDefinitionArgs, now: i64) -> Result<Event>;
             commit_observe_event(agent: Option<&str>, generation: Option<i64>, kind: &str, data: Value, now: i64) -> Result<Event>;
-            continue_due_provider_task(task: &str, hold: Option<&str>, reactions_enabled: bool, now: i64) -> Result<Vec<Event>>;
+            continue_provider_task(task:&str, now:i64) -> Result<Vec<Event>>;
             continue_task_retained_route(refused: &CommandScope, now: i64) -> Result<Vec<Event>>;
             create_task_from_launch(launch: &SubmitCommand, definition: TaskDefinition, expected_revisions: (i64, i64), binding: Option<TaskLaunchBinding>, check_binding: Option<TaskLaunchCheckBinding>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             create_task_from_trigger(trigger: eliot_store::TriggerAdmission<'_>, request: &TaskCreateRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
@@ -668,15 +629,13 @@ mod writer {
             var_set(principal: &str, request: &VarSetRequest, now: i64) -> Result<Change<VarSetResponse>>;
             mail_send_as_swarm(request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
             mail_send_from_trigger(trigger: eliot_store::TriggerAdmission<'_>, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
-            maintain_task_provider_holds(now: i64, after: Option<String>) -> Result<Change<Option<String>>>;
             mark_lost_with_exit(agent: &str, generation: i64, now: i64, reason: &str, evidence: &AgentLossEvidence) -> Result<Vec<Event>>;
             mark_native_children_unavailable(producer: &str, producer_generation: i64, reason: &str, reader_closed: bool, now: i64) -> Result<Vec<Event>>;
             mark_task_infra_fixed(principal: &str, request: &TaskInfraFixedRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             note_harness_installed(harness: &str, version: Option<&str>, now: i64) -> Result<bool>;
-            note_launch_wait(intent: &PendingLaunch, reason: LaunchWaitReason, route: Option<&str>, rejected: bool) -> Result<()>;
+            note_launch_wait(intent: &PendingLaunch, reason: LaunchWaitReason, rejected: bool) -> Result<()>;
             observe_processes(agent: &str, generation: i64, records: &[ProcessRecord], now: i64) -> Result<Vec<Event>>;
             observe_workspace_processes(agent: &str, target_generation: i64, snapshot: &ProcessSnapshot, now: i64) -> Result<Vec<Event>>;
-            pause_unresolved_launch_probes(now: i64) -> Result<Vec<eliot_core::Event>>;
             begin_integration_preparation(id: &str, now: i64) -> Result<()>;
             cancel_unpublished_integration(id: &str, now: i64) -> Result<Option<(Vec<Event>, bool)>>;
             finish_integration_rebuild(id: &str, now: i64) -> Result<(Vec<Event>, Option<String>)>;
@@ -689,7 +648,6 @@ mod writer {
             record_integration_squash(id: &str, push_id: &str, new_oid: &str, now: i64) -> Result<(Vec<Event>, Option<String>)>;
             release_expired_integration_review_reservation(task: &str, now: i64) -> Result<Option<Event>>;
             refresh_merge_gates(now: i64) -> Result<Vec<Event>>;
-            prepare_provider_hold_recovery(plan: &ProviderHoldRecovery, now: i64) -> Result<Vec<eliot_core::Event>>;
             edit_project_owner_decision(principal: &str, request: &eliot_core::api::ProjectOwnerDecisionEdit, policy: &eliot_core::SecretPolicy, now: i64) -> Result<eliot_core::api::ProjectOwnerDecisionRevision>;
             project_transfer(request: &ProjectTransferRequest, launch: Option<Result<CommandSubmission>>, policy: &eliot_core::SecretPolicy, owner_process: Option<&OwnerProcess>, now: i64) -> Result<Change<ProjectTransferResult>>;
             put_batch(batch: PreparedSourceBatch, now: i64) -> Result<BatchCommit>;
@@ -725,7 +683,6 @@ mod writer {
             recover_writer(now: i64) -> Result<bool>;
             register_native_child(producer: &str, producer_generation: i64, request: ChildRegistration, now: i64) -> Result<Change<ChildRegistrationAck>>;
             reject_workspace_resume(command_id: &str, error_outcome: &Value, now: i64) -> Result<Change<Command>>;
-            release_expired_provider_holds(now: i64, limit: usize) -> Result<Vec<eliot_core::Event>>;
             release_restart_closed_generation(agent: &str, generation: i64, evidence: &str, orphan_possible: bool, now: i64) -> Result<Vec<Event>>;
             replan_after_child_change(task_id: &str, now: i64) -> Result<Vec<Event>>;
             request_harness_login(harness: &str, revision: Option<&str>, manual: bool, supported: bool, now: i64) -> Result<AuthLoginStatus>;
@@ -878,8 +835,6 @@ mod writer {
             block_task_export(task_id: &str, rev: i64, reason: &str, notice_id: &str) -> ();
             claim_release(principal: &str, request: &ClaimReleaseRequest;) -> Change<ClaimReleaseResponse>;
             claim_set(principal: &str, request: &ClaimSetRequest;) -> Change<ClaimSetResponse>;
-            clear_changed_model_hold(expected: &ProviderHold, revision: &str;) -> Vec<eliot_core::Event>;
-            clear_observed_quota_hold(expected: &ProviderHold, observed_at_ms: i64, now: i64) -> Vec<eliot_core::Event>;
             clear_task_check_stall(id: &str;) -> ();
             clear_task_workspace_process(scope: &CommandScope, identity: &ProcessIdentity;) -> ();
             close_observed_pr_sender(id: &str, boot: &str, process: Option<&ProcessIdentity>) -> bool;
@@ -889,7 +844,6 @@ mod writer {
             confirm_task_workspace(scope: &CommandScope, worktree_identity: Option<&str>;) -> ();
             defer_git_resource(id: &str, wait: &OwnerWait;) -> ();
             defer_harness_check_profile(harness: &str, reason: &str, now: i64) -> ();
-            defer_provider_probe(expected: &ProviderHold; reason: &str) -> Vec<eliot_core::Event>;
             defer_task_cleanup(id: &str, reason: &str;) -> Vec<Event>;
             defer_task_done(task: &str, seq: i64, detail: &str;) -> ();
             dispatch_interrupt_stop(interrupt_id: &str, runtime_unavailable: bool;) -> Option<Change<(Agent, Command)>>;
@@ -1485,8 +1439,8 @@ mod writer {
     }
 }
 pub(crate) use writer::{
-    AdmissionCaller, ManagerStart, PreparedInput, ProbeWrite, StallSubject, StallWrite,
-    StoreAdmission, StoreChecks, StoreLock,
+    AdmissionCaller, ManagerStart, PreparedInput, StallSubject, StallWrite, StoreAdmission,
+    StoreChecks, StoreLock,
 };
 pub(crate) mod command_submissions;
 

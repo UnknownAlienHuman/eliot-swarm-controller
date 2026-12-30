@@ -692,12 +692,6 @@ async fn initialize_runtime(
         .map_err(startup_config_failure)?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;
-    let now = now_ms();
-    for (harness, capabilities) in eliot_core::api::HarnessCapabilities::declarations() {
-        if capabilities.retired_text_quota_holds {
-            store.clear_retired_text_quota_holds(harness, now)?;
-        }
-    }
     // Startup compaction is opt-in because converting an existing DB needs a
     // full VACUUM and temporary disk space. It shares the same preflight as
     // the offline owner command and runs before workers or IPC bind.

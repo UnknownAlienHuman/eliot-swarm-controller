@@ -54,10 +54,11 @@ fn dispatch_target_tx(tx: &Transaction<'_>, command: &CommandRecord) -> Result<(
     if matches!(command.command.verb.as_str(), "send" | "steer" | "resume") {
         handoff::require_not_handed_off(tx, agent_num)?;
     }
-    if matches!(command.command.verb.as_str(), "launch" | "send" | "steer") {
-        provider_holds::require_dispatch_tx(tx, &agent, &command.command)?;
-    } else if command.command.verb == "resume" {
-        provider_holds::require_model_unheld(tx, &agent)?;
+    if matches!(
+        command.command.verb.as_str(),
+        "launch" | "send" | "steer" | "resume"
+    ) {
+        provider_holds::require_unheld_tx(tx, &agent)?;
     }
     Ok((agent_num, agent, command_generation))
 }
@@ -1060,7 +1061,7 @@ fn dispatch_inject_tx(
         ));
     }
     handoff::require_not_handed_off(tx, parse_agent_id(&agent.id)?)?;
-    provider_holds::require_dispatch_tx(tx, agent, &command.command)?;
+    provider_holds::require_unheld_tx(tx, agent)?;
     if args
         .expires_at_ms
         .is_some_and(|expires_at| expires_at <= now)

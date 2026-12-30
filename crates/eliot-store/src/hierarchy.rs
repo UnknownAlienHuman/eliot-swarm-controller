@@ -620,7 +620,6 @@ pub(super) fn admit_selector_expansion(
         ordinal: None,
         turn_id: None,
         request_id: None,
-        probe: false,
         verb: &request.verb,
         args: &request.args,
         state: CommandState::Applied,

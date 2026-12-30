@@ -461,9 +461,6 @@ pub struct HarnessCapabilities {
     pub model_reader: ModelReaderOptions,
     /// Refuses native-login operations when the frozen route is external or ambiguous.
     pub external_route: Option<QuotaRouteRefusal>,
-    /// Clears only retired text-only quota holds without a reset.
-    /// Disable before introducing structured quota data.
-    pub retired_text_quota_holds: bool,
     /// Preview each configured auth integration in its own native store.
     pub models_preview_auth_integrations: bool,
     /// The native model refusal permits cleanup before any initial turn work.
@@ -511,8 +508,6 @@ pub struct HarnessCapabilities {
     pub output_excludes_reasoning: bool,
     /// The cumulative session prompt includes cache reads.
     pub session_input_includes_cache_reads: bool,
-    /// Supports automatic minimal provider probes.
-    pub provider_probe: bool,
     /// The adapter's delivery mechanism for committed owner rules.
     pub owner_rules_delivery: super::OwnerRulesDeliveryMethod,
     /// Native project instruction-file behavior for the frozen profile.
@@ -558,8 +553,6 @@ pub struct HarnessCapabilities {
     pub native_delete: bool,
     /// Native shapes accepted for read-only quota projection.
     pub quota_readback: Option<NativeQuotaReadback>,
-    /// The account quota applies without a model selector.
-    pub account_wide_quota: bool,
     /// Passes the Agent identity variables to the native process.
     pub agent_identity_env: bool,
     /// Resolves a default for a launch command that omits model.

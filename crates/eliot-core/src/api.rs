@@ -237,8 +237,8 @@ pub use overview::{
     ProjectUsageView,
 };
 pub use provider::{
-    ProviderClearHoldRequest, ProviderClearHoldResponse, ProviderCorrectiveEvidence,
-    ProviderHoldsRequest, ProviderHoldsResponse,
+    ProviderClearHoldRequest, ProviderClearHoldResponse, ProviderHoldsRequest,
+    ProviderHoldsResponse,
 };
 pub use reads::{
     AgentResultRequest, AgentResultResponse, CommandChildrenRequest, CommandChildrenResponse,

@@ -105,11 +105,7 @@ pub fn send_ids(events: &[Event], agent: &str) -> Vec<String> {
 /// binding, not a probe) bound to exactly `generation`.
 pub fn send_row(command: &Command, generation: i64) -> Option<SendRow> {
     let bound = command.generation.or(command.expected_generation);
-    if command.verb != "send"
-        || command.request_id.is_some()
-        || command.probe
-        || bound != Some(generation)
-    {
+    if command.verb != "send" || command.request_id.is_some() || bound != Some(generation) {
         return None;
     }
     let text = command

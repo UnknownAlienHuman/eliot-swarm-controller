@@ -930,7 +930,7 @@ fn plan_profile_routes(
 fn strip_retired_capacity(section: &mut JsonValue) {
     if let Some(entries) = section.as_object_mut() {
         for entry in entries.values_mut().filter_map(JsonValue::as_object_mut) {
-            for field in ["max_live", "quota_reserve_percent", "quota_unknown"] {
+            for field in ["max_live", "quota_unknown"] {
                 entry.remove(field);
             }
         }
@@ -1273,7 +1273,8 @@ fn replacements(
         ) && value.as_object().is_some_and(|entries| {
             entries.values().any(|entry| {
                 entry.get("max_live").is_some()
-                    || entry.get("quota_reserve_percent").is_some()
+                    || (*section != SettingsSection::Profiles
+                        && entry.get("quota_reserve_percent").is_some())
                     || entry.get("quota_unknown").is_some()
             })
         }) {

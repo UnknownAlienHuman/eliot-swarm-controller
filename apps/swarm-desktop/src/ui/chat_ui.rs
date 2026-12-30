@@ -28,14 +28,6 @@ use eliot_core::api::auth_login::{AuthLoginRequest, AuthLoginResponse};
 use live_feed::{PreviewReply, PreviewState, PreviewTurn};
 use transcript::starting_view;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct HoldTarget {
-    conversation: ConversationTarget,
-    kind: eliot_core::ProviderRestrictionKind,
-    held_since: i64,
-    updated_at: i64,
-}
-
 #[derive(Clone, Debug)]
 pub(super) enum ChatMsg {
     ComposerChanged(String),
@@ -88,8 +80,8 @@ pub(super) enum ChatMsg {
     DecisionsRecheck,
     /// Wait out the hold: the strip hides until the hold changes.
     HoldWait,
-    /// Clear the hold with the owner's evidence.
-    HoldClear(eliot_core::api::ProviderCorrectiveEvidence),
+    /// Clear the route hold.
+    HoldClear,
     /// Sign in to the held harness (`auth.login`).
     SignIn,
     SignInFinished(u64, String, Fallible<String>),
@@ -455,7 +447,6 @@ pub(super) struct ChatState {
     /// The last `owner.inbox` read for the panel failed: what it shows is
     /// as of `decisions`' time, and it says so.
     pub(super) decisions_error: Option<String>,
-    pub(super) hold_scope: Option<(HoldTarget, String)>,
     /// Sign-in feedback belongs to its conversation, not a command submit.
     pub(super) sign_in_status: Option<(u64, String)>,
     /// The hold the owner chose to wait out (Agent, hold start).
@@ -1001,10 +992,10 @@ impl DesktopApp {
                         .as_ref()
                         .and_then(|detail| detail.reply.provider_hold.as_ref()),
                 ) {
-                    self.chat.hold_waited = Some((agent, hold.held_since));
+                    self.chat.hold_waited = Some((agent, hold.updated_at));
                 }
             }
-            ChatMsg::HoldClear(evidence) => self.clear_hold(evidence, context),
+            ChatMsg::HoldClear => self.clear_hold(context),
             ChatMsg::SignIn => {
                 let (Ok(detail), Ok(data_dir)) = (self.bound_detail(), self.data_dir.clone())
                 else {

@@ -84,7 +84,6 @@ pub(super) fn dispatch_tx(
             || command.command.turn_id.is_some()
             || command.expected_turn_id.is_some()
             || command.command.request_id.is_some()
-            || command.command.probe
         {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,

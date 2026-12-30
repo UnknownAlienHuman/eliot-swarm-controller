@@ -6,7 +6,7 @@ use super::{GitView, HeavySummaryView, ObservationView, StatsCoverage, WorkSumma
 use crate::ErrorCode;
 use crate::{
     Agent, AgentEdit, AgentState, Command, CommandState, Error, NativeChildActivity,
-    NativeChildActivityState, ProcessIdentity, ProcessRecord, ProcessState, ProviderHoldState,
+    NativeChildActivityState, ProcessIdentity, ProcessRecord, ProcessState,
     ProviderRestrictionKind, Result, SessionUsage, StderrSnapshot, TurnOutcome,
     TurnResolutionSource, TurnUsage,
 };
@@ -58,46 +58,32 @@ impl NativeNotice {
     }
 }
 
-/// Provider-hold facts safe to include on one Agent row. Scope and probe
-/// command stay on the owner-only provider-hold surface.
+/// Provider-hold facts safe to include on one Agent row.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentProviderHold {
+    pub scope: String,
     pub kind: ProviderRestrictionKind,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "nullable"
     )]
-    pub retry_after: Option<i64>,
-    pub state: ProviderHoldState,
+    pub retry_at: Option<i64>,
     pub updated_at: i64,
     /// Whether this hold is the current wait reason for the Agent's active
     /// turn. Store clears this when native progress is newer than the hold.
     #[serde(default)]
     pub waiting_for_active_turn: bool,
-    /// Next automatic minimal probe time when no provider reset is known.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "nullable"
-    )]
-    pub next_probe_at: Option<i64>,
-    /// Timestamp when the current uninterrupted hold began.
-    #[serde(default)]
-    pub held_since: i64,
 }
 
 impl AgentProviderHold {
+    pub fn active(&self, now: i64) -> bool {
+        self.retry_at.is_none_or(|at| at > now)
+    }
+
     pub fn validate(&self) -> Result<()> {
-        if self.retry_after.is_some_and(|at| at < 0)
-            || self.next_probe_at.is_some_and(|at| at < 0)
-            || (self.retry_after.is_some() && self.next_probe_at.is_some())
-            || self.held_since < 0
-            || self.held_since > self.updated_at
-            || self.updated_at < 0
-            || (self.waiting_for_active_turn && self.state != ProviderHoldState::Probing)
-        {
+        if self.retry_at.is_some_and(|at| at < 0) || self.updated_at < 0 {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "Agent provider hold is invalid",
@@ -154,9 +140,7 @@ pub fn agent_status_line(
     now_ms: i64,
 ) -> Option<String> {
     let provider_hold = provider_hold.filter(|hold| {
-        active_turn.is_none()
-            || hold.state == ProviderHoldState::Held
-            || hold.waiting_for_active_turn
+        hold.active(now_ms) && (active_turn.is_none() || hold.waiting_for_active_turn)
     });
     let provider_kind = provider_hold
         .map(|hold| hold.kind)
@@ -168,7 +152,6 @@ pub fn agent_status_line(
             ProviderRestrictionKind::Auth => "authentication required",
             ProviderRestrictionKind::ModelRemoved => "model unavailable",
             ProviderRestrictionKind::ModelMismatch => "model mismatch",
-            ProviderRestrictionKind::Breaker => "route breaker open",
             ProviderRestrictionKind::Outage => "provider outage",
         };
         let waiting_for_provider = active_turn.is_some()
@@ -187,7 +170,7 @@ pub fn agent_status_line(
         if let Some(hold) = provider_hold {
             line.push_str(&format!(
                 ", held {}",
-                elapsed_time(now_ms.saturating_sub(hold.held_since))
+                elapsed_time(now_ms.saturating_sub(hold.updated_at))
             ));
         }
         match native_notice.map(|notice| notice.kind) {
@@ -195,32 +178,12 @@ pub fn agent_status_line(
             Some(NativeNoticeKind::Reconnecting) => line.push_str(", reconnecting"),
             Some(NativeNoticeKind::Error) => {}
             None if waiting_for_provider => line.push_str(", retrying"),
-            None if provider_hold.is_some_and(|hold| hold.state == ProviderHoldState::Probing) => {
-                line.push_str(", probe in progress");
-            }
             None => {
-                if let Some(next_probe_at) = provider_hold.and_then(|hold| hold.next_probe_at) {
-                    if next_probe_at > now_ms {
-                        line.push_str(&format!(
-                            ", probe in {}",
-                            remaining_time(next_probe_at - now_ms)
-                        ));
-                    } else {
-                        line.push_str(", probe due");
-                    }
-                } else if let Some(retry_after) = provider_hold
-                    .and_then(|hold| hold.retry_after)
+                if let Some(retry_at) = provider_hold
+                    .and_then(|hold| hold.retry_at)
                     .filter(|at| *at > now_ms)
                 {
-                    line.push_str(&format!(
-                        ", retry in {}",
-                        remaining_time(retry_after - now_ms)
-                    ));
-                } else if provider_hold
-                    .and_then(|hold| hold.retry_after)
-                    .is_some_and(|retry_after| retry_after <= now_ms)
-                {
-                    line.push_str(", reset elapsed; release pending");
+                    line.push_str(&format!(", retry in {}", remaining_time(retry_at - now_ms)));
                 }
             }
         }
@@ -2596,8 +2559,6 @@ pub struct DaemonStatusResponse {
     pub command_without_dispatcher: Option<CommandWithoutDispatcherStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_identity: Option<DaemonBuildIdentity>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub provider_probe_attention: Vec<crate::ProviderHold>,
     pub state: String,
     pub admission: String,
     pub agents: usize,

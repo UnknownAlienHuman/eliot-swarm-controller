@@ -492,8 +492,6 @@ impl DesktopApp {
         };
         let args = if let Some((field, text)) = words {
             Some(serde_json::json!({ field: text }))
-        } else if action.method == "provider.clear_hold" {
-            Some(serde_json::json!({ "corrective_evidence": "owner_verified" }))
         } else if action
             .args
             .get("reason")

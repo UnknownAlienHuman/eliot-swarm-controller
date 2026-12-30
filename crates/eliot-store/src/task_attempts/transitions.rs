@@ -177,8 +177,7 @@ pub(crate) fn persist_task_execution_transition_tx(
                 TaskExecutionFact::LaunchApplied { .. } => "task.launch_applied",
                 TaskExecutionFact::Resumed { .. } => "task.resumed",
                 TaskExecutionFact::ProviderHeld { .. } => "task.provider_hold",
-                TaskExecutionFact::ProviderContinued { trial: true, .. } => "task.provider_probe",
-                TaskExecutionFact::ProviderContinued { trial: false, .. } => "task.hold_lifted",
+                TaskExecutionFact::ProviderContinued { .. } => "task.hold_lifted",
                 TaskExecutionFact::RetainedRouteBlocked { .. } => "task.route_wait",
                 TaskExecutionFact::RetainedRouteContinued { .. } => "task.hold_lifted",
                 TaskExecutionFact::LaunchFailed { .. } => "task.launch_failed",
@@ -213,7 +212,7 @@ fn record_manager_exit_tx(
     }) else {
         return Ok(None);
     };
-    if provider_holds::task_route_hold_on(tx, &attempt.route_binding, None)?.is_some() {
+    if provider_holds::task_route_hold_on(tx, &attempt.route_binding)?.is_some() {
         return Ok(None);
     }
     let failed: bool = db!(tx.query_row(

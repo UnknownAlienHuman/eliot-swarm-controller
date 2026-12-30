@@ -141,7 +141,6 @@ impl CodexPlugin {
                 &plan.worker.workspace,
                 plan.agent_mcp_url.as_deref(),
                 params,
-                plan.provider_probe,
             )?,
         );
         // Both stdio and detached Agents have the host's start-bound journal.
@@ -292,24 +291,22 @@ impl CodexPlugin {
             )?;
             session.thread_id = Some(readback.thread.id.clone());
             session.native_effort = readback.reasoning_effort.clone();
-            if !plan.provider_probe {
-                session
-                    .native_client
-                    .call(
-                        "skills/extraRoots/set",
-                        json!({"extraRoots":[skill::skill_root(&plan.data_dir).join("skills")]}),
-                        Instant::now() + RPC_TIMEOUT,
-                    )
-                    .await
-                    .map_err(|e| e.with_code(ErrorCode::SkillUnavailable))?;
-            }
+            session
+                .native_client
+                .call(
+                    "skills/extraRoots/set",
+                    json!({"extraRoots":[skill::skill_root(&plan.data_dir).join("skills")]}),
+                    Instant::now() + RPC_TIMEOUT,
+                )
+                .await
+                .map_err(|e| e.with_code(ErrorCode::SkillUnavailable))?;
             let mcp = if plan.worker.mcp_policy == McpPolicy::Minimal {
                 Some(
                     Self::read_mcp_status(
                         &session.native_client,
                         &readback.thread.id,
                         Some(&plan.worker.mcp_allow),
-                        (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
+                        Some(&plan.mcp_server_name),
                         &[],
                         &plan.worker.target.metadata_secrets,
                         None,

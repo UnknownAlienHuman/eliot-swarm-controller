@@ -128,7 +128,7 @@ impl Store {
                 let created =
                     super::tasks::create_task_definition_tx(tx, &create, scope_admission, now)?;
                 let candidates = admission_gate::selected_routes_for_task_on(tx, &request.id, &request.definition.project_id)?;
-                let (routes_rev, route) = admission_gate::first_available_executor_on(tx, candidates, None)?
+                let (routes_rev, route) = admission_gate::first_available_executor_on(tx, candidates)?
                     .ok_or_else(|| Error::new(ErrorCode::ProfileError, "No Task executor route is selected"))?;
                 let binding = claim.route_binding.as_ref().ok_or_else(|| {
                     Error::new(ErrorCode::ScopeMismatch, "Task adoption requires a bound route")

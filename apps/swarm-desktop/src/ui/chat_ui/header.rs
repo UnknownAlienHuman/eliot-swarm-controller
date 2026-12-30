@@ -193,7 +193,9 @@ impl DesktopApp {
             .unwrap_or(eliot_core::AgentState::Unknown);
         let held = detail
             .and_then(|detail| detail.reply.provider_hold.as_ref())
-            .is_some_and(|hold| hold.state == eliot_core::ProviderHoldState::Held);
+            .is_some_and(|hold| {
+                hold.active(crate::handoff::now_ms()) && !hold.waiting_for_active_turn
+            });
         // A hold shows on a task that is waiting for its provider; an
         // ended one says it ended. A busy agent keeps working through it.
         let verdict = eliot_core::agent_verdict(state, None);

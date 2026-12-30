@@ -35,7 +35,6 @@ pub use git_integration_custody::IntegrationCustody;
 mod projection_readers;
 mod provider_holds;
 pub use projection_readers::{Projection, ProjectionReaders};
-pub use provider_holds::ProviderHoldRecovery;
 mod restart_queue;
 mod result_page;
 mod settings;
@@ -628,120 +627,6 @@ mod store_regression_tests {
         assert!(!view().has_due_next_input_contexts(100).unwrap());
         assert!(view().has_due_next_input_contexts(101).unwrap());
         drop(db);
-        drop(writer);
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn expired_hold_projection_releases_only_exact_due_scope() {
-        register_test_harness_metadata();
-        let path = std::env::temp_dir().join(format!("swarm-hold-{}.db", ulid::Ulid::generate()));
-        let mut writer = crate::Store::open(&path).unwrap();
-        let reader = crate::Store::open_read_only(&path).unwrap();
-        let db = rusqlite::Connection::open(&path).unwrap();
-        let due = "route:expiry-fixture-due";
-        let future = "route:expiry-fixture-future";
-        assert!(!reader.has_expired_provider_holds(100).unwrap());
-        for (scope, reset) in [(due, 100), (future, 101)] {
-            db.execute(
-                "INSERT INTO provider_holds
-                 (scope,kind,retry_after,state,updated_at,held_since,source)
-                 VALUES (?1,'rate_limit',?2,'held',10,10,'{}')",
-                rusqlite::params![scope, reset],
-            )
-            .unwrap();
-        }
-
-        assert!(!reader.has_expired_provider_holds(99).unwrap());
-        assert!(reader.has_expired_provider_holds(100).unwrap());
-        let events = writer.release_expired_provider_holds(100, 64).unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, "provider.hold_cleared");
-        assert_eq!(events[0].data["scope"], due);
-        assert_eq!(events[0].data["reason"], "provider_reset_elapsed");
-
-        let holds = db
-            .query_row("SELECT scope, retry_after FROM provider_holds", [], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-            .unwrap();
-        assert_eq!(holds, (future.to_owned(), 101));
-        assert!(!reader.has_expired_provider_holds(100).unwrap());
-        assert!(
-            writer
-                .release_expired_provider_holds(100, 64)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(reader.has_expired_provider_holds(101).unwrap());
-        // A permanent Hold is not eligible for retirement or a standalone
-        // trial. Its first missing notice still needs the ordinary writer.
-        db.execute(
-            "UPDATE provider_holds SET task_only=1,kind='auth',source=NULL,retry_after=NULL
-             WHERE scope=?1",
-            [future],
-        )
-        .unwrap();
-        let plan = reader.provider_hold_recovery(102).unwrap().unwrap();
-        let events = writer.prepare_provider_hold_recovery(&plan, 102).unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, "provider.hold_recovery_needs_owner");
-        assert!(reader.provider_hold_recovery(103).unwrap().is_none());
-
-        // An orphaned Task trial keeps its deadline. The earlier notice
-        // explains why no standalone probe was available, not a live claim.
-        db.execute(
-            "UPDATE provider_holds SET kind='outage',updated_at=104,next_probe_at=105 WHERE scope=?1",
-            [future],
-        ).unwrap();
-        let plan = reader.provider_hold_recovery(105).unwrap().unwrap();
-        let events = writer.prepare_provider_hold_recovery(&plan, 105).unwrap();
-        assert_eq!(events[0].data["reason"], "probe_target_unavailable");
-        assert!(reader.provider_hold_recovery(106).unwrap().is_none());
-        let item = || {
-            crate::owner_inbox::project_item(
-                &db,
-                eliot_core::api::OwnerInboxKind::Hold,
-                future,
-                106,
-            )
-            .unwrap()
-        };
-        assert!(item().is_none());
-        db.execute(
-            "INSERT INTO tasks(id,rev,status,held_reason,provider_wait_scope,request,scope,kind,mode,
-                 review,depends,budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,
-                 counters,created_at,updated_at)
-             VALUES ('waiting',1,'held','provider',?1,'fixture','[]','report','direct',
-                 0,'[]','waiting',1,1,1000,'{}',105,105)",
-            [future],
-        )
-        .unwrap();
-        let due = item().unwrap();
-        let wait = due.owner_wait().unwrap();
-        assert_eq!(wait.reason, "outage");
-        assert_eq!(wait.next_at_ms, Some(105));
-        assert!(wait.next_step.contains("No standalone probe was available"));
-        db.execute("UPDATE tasks SET status='cancelled' WHERE id='waiting'", [])
-            .unwrap();
-        assert!(item().is_none());
-        db.execute(
-            "UPDATE provider_holds SET probe_outcome_unknown=1 WHERE scope=?1",
-            [future],
-        )
-        .unwrap();
-        let unknown = item().unwrap();
-        assert!(unknown.outcome_unknown);
-        assert!(
-            unknown
-                .owner_wait()
-                .unwrap()
-                .next_step
-                .starts_with("Read back")
-        );
-        drop(db);
-        drop(reader);
         drop(writer);
         std::fs::remove_file(path).unwrap();
     }

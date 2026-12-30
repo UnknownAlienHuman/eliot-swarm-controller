@@ -2,7 +2,7 @@
 //! Validation is pure; credentials are referenced only by environment-variable name.
 
 use crate::ErrorCode;
-use crate::{Agent, Error, Result};
+use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -227,23 +227,12 @@ impl AcceptedRouteBinding {
 /// The routing choice frozen at launch admission. `profile` is absent when
 /// policy had no available candidate.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RoutingDecision {
     pub role: String,
     pub profile: Option<String>,
     pub source: String,
     pub reason: String,
     pub skipped: Vec<RouteSkip>,
-    /// Retired `quota_status` key, accepted when reading stored decisions.
-    #[serde(
-        default,
-        rename = "quota_status",
-        skip_serializing,
-        deserialize_with = "ignore_retired_quota_status"
-    )]
-    #[schemars(skip)]
-    #[doc(hidden)]
-    pub legacy_quota_status: (),
     /// Frozen, ordered tail of an Owner's opted-in role launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_failover: Option<Vec<String>>,
@@ -305,27 +294,9 @@ pub enum RouteQuotaStatus {
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RouteSkip {
     pub profile: String,
     pub reason: RouteSkipReason,
-    /// Retired `quota_status` key, accepted when reading stored decisions.
-    #[serde(
-        default,
-        rename = "quota_status",
-        skip_serializing,
-        deserialize_with = "ignore_retired_quota_status"
-    )]
-    #[schemars(skip)]
-    #[doc(hidden)]
-    pub legacy_quota_status: (),
-}
-
-// Accept the retired `quota_status` key when reading stored decisions.
-fn ignore_retired_quota_status<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<(), D::Error> {
-    serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
 }
 
 /// Explicit selectors belong to an ad-hoc launch or a saved role profile.
@@ -661,17 +632,10 @@ pub enum ProviderRestrictionKind {
     Auth,
     ModelRemoved,
     ModelMismatch,
-    Breaker,
     Outage,
 }
 
 impl ProviderRestrictionKind {
-    /// Infer an outage only after checking for explicit restrictions.
-    /// Use the structured launch or turn error code, never the message.
-    pub fn inferred_outage(code: Option<&str>) -> Option<Self> {
-        (code != Some(CODEX_AMBIGUOUS_RESPONSE_429)).then_some(Self::Outage)
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RateLimit => "rate_limit",
@@ -679,7 +643,6 @@ impl ProviderRestrictionKind {
             Self::Auth => "auth",
             Self::ModelRemoved => "model_removed",
             Self::ModelMismatch => "model_mismatch",
-            Self::Breaker => "breaker",
             Self::Outage => "outage",
         }
     }
@@ -699,8 +662,7 @@ pub struct ProviderRestriction {
 
 impl ProviderRestriction {
     pub fn validate(&self) -> Result<()> {
-        if self.kind == ProviderRestrictionKind::Breaker
-            || self.retry_after.is_some_and(|at| at < 0)
+        if self.retry_after.is_some_and(|at| at < 0)
             || !valid_refusal_metadata(self.code.as_deref(), self.http_status)
         {
             return Err(Error::new(
@@ -731,75 +693,18 @@ pub struct ProviderHoldSource {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_mismatch: Option<ProviderModelMismatch>,
     /// Exact model on a terminal turn confirmed by native quota readback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_model: Option<String>,
 }
 
-pub const PROVIDER_MODEL_UNNAMED: &str = "provider did not name a model";
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderModelMismatch {
-    pub requested_model: String,
-    pub reported_model: String,
-    /// Digest of the installed build and settings at mismatch observation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
-}
-
-impl ProviderModelMismatch {
-    pub fn validate(&self) -> Result<()> {
-        let valid_id = |model: &str| {
-            !model.trim().is_empty() && model.len() <= 256 && !model.chars().any(char::is_control)
-        };
-        if !valid_id(&self.requested_model)
-            || !valid_id(&self.reported_model)
-            || self.requested_model == self.reported_model
-            || self.revision.as_ref().is_some_and(|value| {
-                value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "invalid provider model mismatch evidence",
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn reason(&self) -> String {
-        format!(
-            "model_mismatch: requested {}, provider reported {}",
-            self.requested_model, self.reported_model
-        )
-    }
-}
-
-/// Separate profile model holds from account/quota holds on the same route.
-pub fn model_hold_scope(profile: &str) -> String {
-    format!("model:{profile}")
-}
-
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderHoldState {
-    Held,
-    Probing,
-}
-
-/// Reserved launch argument set only by daemon-owned provider maintenance.
-pub const PROVIDER_PROBE_LAUNCH_ARG: &str = "_provider_probe";
-/// Fixed task sent by the isolated maintenance probe Agent.
-pub const PROVIDER_PROBE_PROMPT: &str = "Reply with exactly OK. Do not use tools or modify files.";
-
-impl ProviderHoldState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Held => "held",
-            Self::Probing => "probing",
+impl ProviderHoldSource {
+    pub fn from_code(harness: &str, code: &str) -> Self {
+        Self {
+            harness: harness.to_owned(),
+            code: Some(code.to_owned()),
+            http_status: None,
+            quota_model: None,
         }
     }
 }
@@ -812,141 +717,8 @@ pub struct ProviderHold {
     pub kind: ProviderRestrictionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<ProviderHoldSource>,
-    pub retry_after: Option<i64>,
-    pub probe_command: Option<String>,
-    pub state: ProviderHoldState,
+    pub retry_at: Option<i64>,
     pub updated_at: i64,
-    /// Next automatic minimal probe time when no provider reset is known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_probe_at: Option<i64>,
-    /// Timestamp when the current uninterrupted hold began.
-    #[serde(default)]
-    pub held_since: i64,
-    #[serde(default)]
-    pub automatic_probes: u32,
-    #[serde(default)]
-    pub probe_outcome_unknown: bool,
-}
-
-pub const UNATTRIBUTED_PROVIDER_HOLD_REASON: &str =
-    "legacy account hold has no attributable harness";
-/// Allows weekly quota windows while bounding untrusted vendor deadlines.
-pub const MAX_PROVIDER_RESET_HORIZON_MS: i64 = 8 * 24 * 60 * 60 * 1_000;
-
-impl ProviderHold {
-    /// This subscription hold is eligible for a read-only allowance check.
-    pub fn uses_passive_quota_readback(&self) -> bool {
-        self.kind == ProviderRestrictionKind::Quota
-            && self.source.as_ref().is_some_and(|source| {
-                let capabilities = crate::api::HarnessCapabilities::of(&source.harness);
-                (capabilities.account_wide_quota || source.quota_model.is_some())
-                    && capabilities.quota_readback.is_some()
-            })
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        super::validate_provider_scope(&self.scope, crate::api::is_supported_harness)?;
-        self.validate_retained()
-    }
-
-    /// Validate a committed Hold whose original scope may predate current routing rules.
-    pub fn validate_retained(&self) -> Result<()> {
-        super::validate_retained_provider_scope(&self.scope)?;
-        let mismatch = self
-            .source
-            .as_ref()
-            .and_then(|source| source.model_mismatch.as_ref());
-        if (self.kind == ProviderRestrictionKind::ModelMismatch) != mismatch.is_some()
-            || (mismatch.is_some()
-                && (self.retry_after.is_some()
-                    || self.next_probe_at.is_some()
-                    || self.state != ProviderHoldState::Held
-                    || !self.scope.starts_with("model:")))
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "invalid model mismatch hold",
-            ));
-        }
-        if let Some(mismatch) = mismatch {
-            mismatch.validate()?;
-        }
-        let latest_reset = self
-            .updated_at
-            .saturating_add(MAX_PROVIDER_RESET_HORIZON_MS);
-        if self.source.as_ref().is_some_and(|source| {
-            source.harness.trim().is_empty()
-                || source.harness.chars().any(char::is_control)
-                || !valid_refusal_metadata(source.code.as_deref(), source.http_status)
-        }) || self
-            .retry_after
-            .is_some_and(|at| at < 0 || at > latest_reset)
-            || self.next_probe_at.is_some_and(|at| at < 0)
-            || self.held_since < 0
-            || self.held_since > self.updated_at
-            || (self.retry_after.is_some() && self.next_probe_at.is_some())
-            || (self.next_probe_at.is_some()
-                && !matches!(
-                    self.kind,
-                    ProviderRestrictionKind::RateLimit
-                        | ProviderRestrictionKind::Quota
-                        | ProviderRestrictionKind::Breaker
-                        | ProviderRestrictionKind::Auth
-                        | ProviderRestrictionKind::Outage
-                ))
-            || self.probe_command.as_ref().is_some_and(|command| {
-                command.trim().is_empty()
-                    || command.len() > crate::limits::MAX_COMMAND_ID_BYTES
-                    || command.chars().any(char::is_control)
-            })
-            || matches!(self.state, ProviderHoldState::Probing) != self.probe_command.is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "invalid provider hold state",
-            ));
-        }
-        Ok(())
-    }
-}
-
-pub fn is_unattributed_provider_hold(scope: &str) -> bool {
-    scope
-        .strip_prefix("account:")
-        .is_some_and(|name| !name.contains('.'))
-}
-
-/// Resolve the hold scope from the Agent's frozen account and harness, or profile only.
-/// A per-turn restriction applies to the admitted account or profile.
-/// It does not establish a hold on a shared proxy.
-pub fn frozen_provider_scope(agent: &Agent) -> Result<String> {
-    frozen_provider_scope_for(&agent.profile, &agent.harness, &agent.profile_snapshot)
-}
-
-/// Resolve the same frozen provider scope while projecting a compact Agent
-/// row from the stored profile snapshot. Account scopes include its harness so
-/// identically named accounts in different harnesses remain independent. The
-/// canonical account key is `account:<name>.<harness>`.
-pub fn frozen_provider_scope_for(
-    profile: &str,
-    harness: &str,
-    profile_snapshot: &Value,
-) -> Result<String> {
-    let snapshot = profile_snapshot
-        .as_object()
-        .ok_or_else(super::invalid_provider_scope)?;
-
-    let scope = match snapshot.get("account") {
-        Some(account) => {
-            let account = account.as_str().ok_or_else(super::invalid_provider_scope)?;
-            format!("account:{account}.{harness}")
-        }
-        None => format!("profile:{profile}"),
-    };
-
-    super::validate_provider_scope(&scope, crate::api::is_supported_harness)
-        .map_err(|_| super::invalid_provider_scope())?;
-    Ok(scope)
 }
 
 fn validate_http_url(value: &str) -> std::result::Result<Url, ()> {

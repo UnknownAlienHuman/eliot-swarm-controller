@@ -5,8 +5,6 @@ pub(crate) struct TaskStateWait {
     pub saved: Option<String>,
     pub manager: bool,
     pub since_ms: i64,
-    pub hold_due_ms: Option<i64>,
-    pub hold_probe_active: bool,
 }
 
 pub(crate) struct TaskOwnerWaitRow {
@@ -52,19 +50,16 @@ pub(crate) fn owner_inbox_task_waits(
               THEN COALESCE(json_extract(t.counters,'$.wait.value.reason'),'cyber_policy_route')
             WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
             WHEN pending.seq IS NOT NULL THEN 'done_pending'
-            WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
             WHEN t.status IN ('queued','review','integrating','checking')
               THEN COALESCE(json_extract(t.counters,'$.wait.value.reason'),t.status) END,
           CASE WHEN pending.seq IS NULL THEN COALESCE(manager.value,json_extract(t.counters,'$.wait.value')) END,
           COALESCE(pending.ts,CASE WHEN manager.value IS NOT NULL THEN json_extract(t.counters,'$.manager_wait.since') END,
                    json_extract(t.counters,'$.wait.since'),t.updated_at),
-          COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL,
           manager.value IS NOT NULL
         FROM tasks t
         LEFT JOIN json_each(t.counters,'$.manager_wait') manager ON manager.key='value'
           AND t.status='held' AND t.held_reason='children' AND t.plan_ready=0
           AND (json_extract(manager.value,'$.reason')<>'gate:manager_claim' OR {TASK_MANAGER_CLAIM_OWNER})
-        LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
         LEFT JOIN task_admissions receipt ON t.status='ready' AND receipt.id=(
           SELECT a2.id FROM task_admissions a2 WHERE a2.task_id=t.id AND a2.method='task.claim'
           ORDER BY a2.created_at DESC,a2.id DESC LIMIT 1)
@@ -75,7 +70,7 @@ pub(crate) fn owner_inbox_task_waits(
         ) END
         WHERE {filter}
           AND (t.status='held'
-               OR pending.seq IS NOT NULL OR (t.status='running' AND h.task_probe_op IS NOT NULL)
+               OR pending.seq IS NOT NULL
                OR t.status='queued'
                OR (t.status IN ('review','integrating','checking') AND json_extract(t.counters,'$.wait') IS NOT NULL) OR
                (t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
@@ -101,10 +96,8 @@ pub(crate) fn owner_inbox_task_waits(
                         Ok::<_, rusqlite::Error>(TaskStateWait {
                             reason,
                             saved: row.get(9)?,
-                            manager: row.get(13)?,
+                            manager: row.get(11)?,
                             since_ms: row.get(10)?,
-                            hold_due_ms: row.get(11)?,
-                            hold_probe_active: row.get(12)?,
                         })
                     })
                     .transpose()?,

@@ -7,109 +7,6 @@ use eliot_store::{PendingLaunch, account_wait};
 
 pub(super) const PLAIN_AGENT_LAUNCH: &str = "plain_agent_launch";
 
-enum LaunchRetry {
-    Continue,
-    Stop,
-    Disk(disk_usage::ReserveSample),
-    Moved(String),
-}
-
-struct LaunchPass {
-    group: LaunchGroup,
-    moved: HashSet<String>,
-    blocked: Vec<(String, disk_usage::ReserveSample)>,
-}
-
-/// One active FIFO per Account and reserve class. A racing wake requests
-/// one fresh read after the current pass, never a concurrent second head.
-#[derive(Default)]
-pub(crate) struct LaunchDrains {
-    active: HashMap<LaunchGroup, bool>,
-    tasks: tokio::task::JoinSet<Result<LaunchPass>>,
-    disks: disk_usage::LaunchDiskWaits,
-}
-
-impl LaunchDrains {
-    pub(crate) fn wake_account(&mut self, router: &Router, account: &str) {
-        for interactive in [false, true] {
-            self.wake(
-                router,
-                (format!("account:{account}"), interactive),
-                None,
-                None,
-            );
-        }
-    }
-
-    pub(crate) async fn reconcile(&mut self, router: &Router) -> Result<()> {
-        let groups = router
-            .read_snapshot(eliot_store::Store::launch_accounts)
-            .await?;
-        let mut previous = self.disks.take_all();
-        for (group, ids) in groups {
-            let sample = previous.remove(&group);
-            self.wake(router, group, Some(ids), sample);
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn recheck_disks(&mut self, router: &Router) -> Result<()> {
-        for (group, sample) in router.ready_launch_disks(&mut self.disks).await? {
-            self.wake(router, group, None, Some(sample));
-        }
-        Ok(())
-    }
-
-    fn wake(
-        &mut self,
-        router: &Router,
-        group: LaunchGroup,
-        snapshot: Option<Vec<String>>,
-        previous: Option<disk_usage::ReserveSample>,
-    ) {
-        if let Some(again) = self.active.get_mut(&group) {
-            *again = true;
-            return;
-        }
-        self.active.insert(group.clone(), false);
-        let router = router.clone();
-        self.tasks
-            .spawn(async move { router.drain_launch_group(group, snapshot, previous).await });
-    }
-
-    pub(crate) async fn join_next(&mut self, router: &Router) -> Option<Result<()>> {
-        let pass = match self.tasks.join_next().await? {
-            Ok(Ok(pass)) => pass,
-            Ok(Err(error)) => return Some(Err(error)),
-            Err(_) => {
-                return Some(Err(Error::new(
-                    ErrorCode::WorkerTaskFailed,
-                    "launch drain failed",
-                )));
-            }
-        };
-        let interactive = pass.group.1;
-        let again = self.active.remove(&pass.group) == Some(true);
-        let mut previous = None;
-        for (id, sample) in pass.blocked {
-            // Disk waits become singleton groups, even if the refusal
-            // originated in an Account FIFO. Keep their reserve class.
-            if again && id == pass.group.0 {
-                previous = Some(sample);
-            } else {
-                self.disks.track((id, interactive), sample);
-            }
-        }
-        if again {
-            self.wake(router, pass.group, None, previous);
-        }
-        for scope in pass.moved {
-            self.wake(router, (scope, interactive), None, None);
-        }
-        Some(Ok(()))
-    }
-}
-
 pub(super) fn reject_launch_derived_keys(args: &Value) -> Result<()> {
     let args = args
         .as_object()
@@ -283,12 +180,7 @@ impl Router {
         }
         let attempt = async {
             let prepared = self
-                .prepare_queued_launch(
-                    request.clone(),
-                    principal,
-                    context.owner_automation,
-                    SubmissionScope::Verify,
-                )
+                .prepare_queued_launch(request.clone(), principal, context.owner_automation)
                 .await?;
             let _settings = self.inner.store.settings.read().await;
             let mut store = self.inner.store.admission().await;
@@ -349,10 +241,10 @@ impl Router {
             && self.harness_auth_applies(harness, snapshot)
             && store.harness_auth_held(harness)?
         {
-            return Err(Error::new(
-                ErrorCode::AuthRequired,
-                "vendor sign-in is pending",
-            ));
+            return Err(
+                Error::new(ErrorCode::ProviderHeld, "vendor sign-in is pending")
+                    .with_launch_wait(harness.to_owned(), None),
+            );
         }
         Ok(())
     }
@@ -460,72 +352,11 @@ impl Router {
             .unwrap_or_else(|| workspace.to_string_lossy().into_owned()))
     }
 
-    async fn drain_launch_group(
-        &self,
-        group: LaunchGroup,
-        snapshot: Option<Vec<String>>,
-        mut previous: Option<disk_usage::ReserveSample>,
-    ) -> Result<LaunchPass> {
-        let (scope, interactive) = &group;
-        let ids = match snapshot {
-            Some(ids) => ids,
-            None if scope.starts_with("account:") => {
-                let (scope, interactive) = group.clone();
-                self.read_snapshot(move |store| store.launch_account_ids(&scope, interactive))
-                    .await?
-            }
-            None => vec![scope.clone()],
-        };
-        let rows = ids.len() as u64;
-        let mut preparations = 0;
-        let mut moved = HashSet::new();
-        let mut blocked = Vec::new();
-        for id in ids {
-            match self.retry_launch(&id, scope, &mut preparations).await {
-                Ok(LaunchRetry::Stop) => break,
-                Ok(LaunchRetry::Continue) => {}
-                Ok(LaunchRetry::Moved(next)) => {
-                    moved.insert(next);
-                }
-                Ok(LaunchRetry::Disk(sample)) => blocked.push((id, sample)),
-                Err(error) => {
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "launch.retry_failed",
-                        &[("intent", &id)],
-                        Some(&error),
-                    );
-                    if let Some(sample) = previous.take() {
-                        blocked.push((id, sample));
-                    }
-                }
-            }
-        }
-        if crate::logging::is_debug() {
-            crate::logging::record_debug(
-                &self.secret_policy_snapshot(),
-                "launch.drain",
-                &[("source", scope)],
-                &[
-                    ("interactive", u64::from(*interactive)),
-                    ("queue_rows", rows),
-                    ("preparations", preparations),
-                ],
-            );
-        }
-        Ok(LaunchPass {
-            group,
-            moved,
-            blocked,
-        })
-    }
-
     async fn prepare_queued_launch(
         &self,
         mut request: SubmitCommand,
         principal: &Principal,
         owner_automation: bool,
-        scope: SubmissionScope<'_>,
     ) -> Result<PreparedSubmission> {
         if request
             .args
@@ -545,7 +376,7 @@ impl Router {
             request,
             principal,
             false,
-            scope,
+            SubmissionScope::Verify,
             routing::LaunchRouting {
                 owner_automation,
                 ..Default::default()
@@ -558,7 +389,6 @@ impl Router {
         &self,
         intent: &PendingLaunch,
         mut frozen_request: SubmitCommand,
-        limiting: &mut Option<disk_usage::ReserveSample>,
     ) -> Result<PreparedSubmission> {
         let principal = if intent.principal == "owner" {
             Principal::Owner
@@ -613,65 +443,38 @@ impl Router {
                 .await?;
             frozen_request.args[super::sources::RETAINED_SOURCE_SNAPSHOT] = retained;
         }
-        let prepared = self
-            .prepare_queued_launch(
-                frozen_request,
-                &principal,
-                intent.owner_automation,
-                SubmissionScope::Queued(limiting),
-            )
-            .await?;
-        let project = if prepared.request.args.get("parent").is_some() {
-            self.queued_launch_project(&prepared.request).await?
-        } else {
-            prepared.request.args["registered_project"]
-                .as_str()
-                .or_else(|| prepared.request.args["project"].as_str())
-                .unwrap_or_default()
-                .to_owned()
-        };
-        if project != intent.view.project {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "queued launch project identity changed",
-            ));
-        }
-        Ok(prepared)
+        self.prepare_queued_launch(frozen_request, &principal, intent.metadata.owner_automation)
+            .await
     }
 
-    /// Stop this group only while its own Account is still full.
-    async fn retry_launch(
-        &self,
-        id: &str,
-        scope: &str,
-        preparations: &mut u64,
-    ) -> Result<LaunchRetry> {
+    // Await preparation and admission in Store order. A busy route leaves
+    // its intent queued without blocking work on a free route.
+    pub(super) async fn retry_chats(&self, ids: Vec<String>) -> Option<i64> {
+        let mut due = None;
+        for id in ids {
+            match self.retry_launch(&id).await {
+                Ok(retry) => due = due.into_iter().chain(retry).min(),
+                Err(error) => crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "launch.retry_failed",
+                    &[("intent", &id)],
+                    Some(&error),
+                ),
+            }
+        }
+        due
+    }
+
+    async fn retry_launch(&self, id: &str) -> Result<Option<i64>> {
         let id = id.to_owned();
         let Some((intent, request)) = self
             .read_snapshot(move |store| store.pending_launch(&id))
             .await?
         else {
-            return Ok(LaunchRetry::Continue);
+            return Ok(None);
         };
-        let current = intent
-            .view
-            .reason
-            .as_ref()
-            .map(|r| r.scope.as_str())
-            .filter(|s| s.starts_with("account:"))
-            .unwrap_or(&intent.view.id);
-        if current != scope {
-            return Ok(LaunchRetry::Continue);
-        }
-        let mut route = intent.route.clone();
-        let automatic = intent.owner_automation || intent.principal.starts_with("agent:");
-        let mut limiting = None;
         let outcome = async {
-            *preparations += 1;
-            let prepared = self
-                .prepare_launch_intent(&intent, request, &mut limiting)
-                .await?;
-            route = checked_route(&prepared.request, route.as_deref(), automatic)?;
+            let prepared = self.prepare_launch_intent(&intent, request).await?;
             let _settings = self.inner.store.settings.read().await;
             let mut store = self.inner.store.admission().await;
             self.check_queued_launch(&store, &prepared.request)?;
@@ -690,24 +493,17 @@ impl Router {
             Ok(admission) => {
                 self.schedule_admission(&admission);
                 self.signal_progress();
-                return Ok(LaunchRetry::Continue);
+                return Ok(None);
             }
             Err(error)
                 if error.code == ErrorCode::DaemonUpdateInProgress
                     || self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN =>
             {
-                return Ok(LaunchRetry::Stop);
+                return Ok(None);
             }
             Err(error) => error,
         };
         let wait = account_wait(&error);
-        let retry = match &wait {
-            Some(next) if next.scope == scope => LaunchRetry::Stop,
-            // A release can race persisting the new Account. Read it once
-            // after the move so that an earlier empty wake cannot strand it.
-            Some(next) => LaunchRetry::Moved(next.scope.clone()),
-            None => LaunchRetry::Continue,
-        };
         let transient = error.code.is_transient();
         let rejected = wait.is_none()
             && !transient
@@ -725,95 +521,23 @@ impl Router {
                 code: error.code.as_str().to_owned(),
                 scope: scope.into(),
                 changed_by: changed_by.into(),
+                retry_at: (error.code == ErrorCode::InsufficientDiskSpace)
+                    .then(|| now_ms() + 30_000),
             }
         });
-        if rejected || intent.view.reason.as_ref() != Some(&reason) || intent.route != route {
+        let deadline = reason.retry_at;
+        if rejected || intent.view.reason.as_ref() != Some(&reason) {
             let mut store = self.inner.store.admission().await;
             if store.is_write_faulted() {
                 return Err(error);
             }
-            store.note_launch_wait(&intent, reason, route.as_deref(), rejected)?;
+            store.note_launch_wait(&intent, reason, rejected)?;
             if rejected {
                 self.signal_progress();
             }
         }
-        Ok(match limiting {
-            Some(sample) if error.code == ErrorCode::InsufficientDiskSpace => {
-                LaunchRetry::Disk(sample)
-            }
-            _ => retry,
-        })
+        Ok(deadline)
     }
-}
-
-fn checked_route(
-    request: &SubmitCommand,
-    previous: Option<&str>,
-    automatic: bool,
-) -> Result<Option<String>> {
-    if automatic && request.args.get("profile_choice").is_some() {
-        return Ok(None);
-    }
-    let mut snapshot = request.args["profile_snapshot"].clone();
-    if let Some(scopes) = snapshot["capacity_scopes"].as_array_mut() {
-        for scope in scopes {
-            if let Some(object) = scope.as_object_mut() {
-                object.remove("max_live");
-            }
-        }
-    }
-    let mut workspace = request.args.get("workspace_preparation").cloned();
-    if let Some(object) = workspace.as_mut().and_then(Value::as_object_mut) {
-        // Preparation chooses a fresh unused destination on each probe.
-        // The repository, frozen base, naming inputs and setup must still match.
-        object.remove("worktree_path");
-        if object
-            .get("generated")
-            .and_then(|generated| generated.get("branch"))
-            .and_then(Value::as_str)
-            .is_none()
-        {
-            object.remove("requested_branch");
-        }
-    }
-    let digest_for = |snapshot: &Value| {
-        eliot_core::api::profile_metadata_digest(&json!({
-            "profile":request.args["profile"],"snapshot":snapshot,"workspace":workspace,
-        }))
-    };
-    let digest = digest_for(&snapshot)?;
-    let profile = request
-        .args
-        .get("profile_choice")
-        .and_then(|_| request.args["profile"].as_str());
-    let route = profile.map_or_else(|| digest.clone(), |profile| format!("{profile}:{digest}"));
-    if let Some(previous) = previous
-        && previous != route
-        && previous != digest
-    {
-        // Older waits hashed the profile and proxy labels, without their limits.
-        // Reproduce that digest only for readback. Never accept other drift.
-        if snapshot.get("capacity_scopes").is_none()
-            && let Some(name) = request.args["profile"].as_str()
-        {
-            let mut labels = vec![json!({"scope":format!("profile:{name}")})];
-            if let Some(proxy) = snapshot["proxy"].as_str() {
-                labels.push(json!({"scope":format!("proxy:{proxy}")}));
-            }
-            snapshot["capacity_scopes"] = Value::Array(labels);
-            let legacy = digest_for(&snapshot)?;
-            if previous == legacy
-                || profile.is_some_and(|name| previous == format!("{name}:{legacy}"))
-            {
-                return Ok(Some(previous.to_owned()));
-            }
-        }
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "queued launch route changed; submit a new intent",
-        ));
-    }
-    Ok(Some(route))
 }
 
 fn encode<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {

@@ -1072,7 +1072,7 @@ macro_rules! swarm_methods {
                 checked, "Page provider holds without credential values.", {"limit":20};
             ProviderClearHold: "provider.clear_hold", $crate::api::ProviderClearHoldRequest => $crate::api::ProviderClearHoldResponse,
                 true, [Owner], false, 30, direct provider_clear_hold(request, principal),
-                checked, "Record corrective evidence and clear a provider hold.", {"id":$crate::api::discovery::EXAMPLE_ID,"scope":"profile:codex","corrective_evidence":"owner_verified","expected_probe_command":null};
+                checked, "Clear a provider hold.", {"id":$crate::api::discovery::EXAMPLE_ID,"scope":"profile:codex"};
             GoalGet: "goal.get", $crate::api::GoalGetRequest => Option<$crate::api::GoalView>,
                 false, [Owner], false, 30, direct goal_get(request, principal),
                 checked, "Read the Eliot Goal for one Agent; null when it has none.", {"agent":"a1"};

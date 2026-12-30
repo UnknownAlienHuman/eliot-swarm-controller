@@ -53,6 +53,8 @@ pub struct LaunchWaitReason {
     pub code: String,
     pub scope: String,
     pub changed_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
 }
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,14 +67,6 @@ pub struct LaunchIntentView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     pub reason: Option<LaunchWaitReason>,
-}
-
-#[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AssignmentWaitView {
-    pub rule: String,
-    pub project: String,
-    pub due_at: i64,
-    pub reason: LaunchWaitReason,
 }
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +95,5 @@ impl LaunchQueueListRequest {
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchQueueView {
     pub interactive: Vec<LaunchIntentView>,
-    /// Empty on Task-capable daemons. Kept for older launch queue readers.
-    pub assignments: Vec<AssignmentWaitView>,
     pub next_after: Option<String>,
 }

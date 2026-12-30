@@ -1,8 +1,6 @@
 //! Reviewer assignment, evidence, approval and stop settlement.
 
-use super::admission::{
-    analysis_author_family_on, review_author_route, reviewer_is_other_family_on,
-};
+use super::admission::{analysis_author_family_on, review_author_route};
 use super::*;
 
 impl Store {
@@ -282,7 +280,7 @@ pub(super) fn diagnose_missing_verdict_tx(
     Ok(events)
 }
 
-fn require_review_input(
+pub(in crate::task_attempts) fn require_review_input(
     conn: &Connection,
     state: &core::TaskExecutionState,
 ) -> Result<ReviewInput> {
@@ -458,9 +456,6 @@ pub(crate) fn apply_review_gate_tx(
         else {
             return Err(stale());
         };
-        // The stored independence label is not trusted here: an old verdict is
-        // replayed against the real author and reviewer routes, like acceptance.
-        let author_binding = review_author_route(tx, &review.author)?;
         if request.gate_id != id
             || verdict.request.id != id
             || verdict.request.kind != TaskVerdictKind::Review
@@ -472,18 +467,6 @@ pub(crate) fn apply_review_gate_tx(
             || !stop_proved_on(tx, attempt)?
         {
             return Err(stale());
-        }
-        // The stored independence label is not trusted here: a same-family
-        // replay refuses the approval with the same error acceptance
-        // returns. The transaction rolls back, the Gate stays open, and an
-        // Owner rejection is still honored.
-        if request.reject.is_none()
-            && !reviewer_is_other_family_on(tx, &author_binding, &attempt.route_binding)?
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Review requires a reviewer from another family",
-            ));
         }
     } else if aggregate || summary.review || !matches!(subject, TaskVerdictSubject::Report { .. }) {
         return Err(stale());
@@ -640,29 +623,6 @@ pub(crate) fn accepted_code_review_on(
     else {
         return Ok(None);
     };
-    // The stored independence label is not trusted here: an old verdict is
-    // replayed against the real author and reviewer routes, like acceptance.
-    // The author is the single executor of this generation; a missing author
-    // or a same-family reviewer resolves to no acceptance here, leaving the
-    // candidate without an accepted review.
-    let author_binding: Option<String> = db!(conn
-        .query_row(
-            "SELECT route_binding_json FROM task_attempts
-         WHERE task_id=?1 AND gen=?2 AND authorized_rev=?3 AND role='executor'",
-            params![task_id, r#gen, rev],
-            |row| row.get(0),
-        )
-        .optional());
-    let Some(author_binding) = author_binding else {
-        return Ok(None);
-    };
-    let author_binding: AcceptedRouteBinding =
-        serde_json::from_str(&author_binding).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Stored review author route is invalid",
-            )
-        })?;
     let mut statement = db!(conn.prepare_cached(
         "SELECT a.id,a.receipt FROM task_admissions a
          WHERE a.task_id=?1 AND a.method='task.verdict'
@@ -697,26 +657,10 @@ pub(crate) fn accepted_code_review_on(
         {
             continue;
         }
-        let reviewer_binding: Option<String> = db!(conn
-            .query_row(
-                "SELECT route_binding_json FROM task_attempts
-             WHERE task_id=?1 AND gen=?2 AND authorized_rev=?3 AND attempt_id=?4
-               AND role='reviewer' AND status='stopped'",
-                params![task_id, r#gen, rev, verdict.author_attempt_id],
-                |row| row.get(0),
-            )
-            .optional());
-        let Some(reviewer_binding) = reviewer_binding else {
-            continue;
-        };
-        let reviewer_binding: AcceptedRouteBinding = serde_json::from_str(&reviewer_binding)
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Stored reviewer route is invalid",
-                )
-            })?;
-        if reviewer_is_other_family_on(conn, &author_binding, &reviewer_binding)? {
+        if db!(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_attempts WHERE task_id=?1 AND gen=?2
+                    AND authorized_rev=?3 AND attempt_id=?4 AND role='reviewer' AND status='stopped')",
+                params![task_id,r#gen,rev,verdict.author_attempt_id],|row|row.get::<_,bool>(0))) {
             return Ok(Some((id, verdict.author_attempt_id)));
         }
     }

@@ -61,7 +61,6 @@ impl CommandSubmitRequest {
             expected_generation: None,
             expected_turn_id: None,
             request_id: None,
-            probe: false,
             trusted_review_labels: None,
         }
     }
@@ -76,17 +75,15 @@ impl CommandSubmitRequest {
         request
     }
 
-    /// Whether the request carries a target, generation, turn, request or
-    /// probe binding. The selector has its own verb-specific rules.
+    /// Whether the request carries a target, generation, turn or request binding.
     pub fn has_agent_bindings(&self) -> bool {
         self.target.is_some()
             || self.expected_generation.is_some()
             || self.expected_turn_id.is_some()
             || self.request_id.is_some()
-            || self.probe
     }
 
-    /// Validate the absence of Agent/request bindings and probe markers while
+    /// Validate the absence of Agent/request bindings while
     /// retaining the caller's existing error text. Authority and current
     /// generation/turn state remain transaction-time Store checks.
     pub fn validate_no_agent_bindings(&self, message: &str) -> Result<()> {
@@ -109,18 +106,11 @@ impl CommandSubmitRequest {
         if self.verb == "configure"
             && (self.selector.is_some()
                 || self.expected_turn_id.is_some()
-                || self.request_id.is_some()
-                || self.probe)
+                || self.request_id.is_some())
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "configure takes only a target and an optional generation binding",
-            ));
-        }
-        if self.probe && self.verb != "send" {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "provider probes are supported only for send",
             ));
         }
         if self.verb == "git.integrate" {

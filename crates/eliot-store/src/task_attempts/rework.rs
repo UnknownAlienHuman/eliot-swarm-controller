@@ -45,9 +45,7 @@ impl Store {
         let conn = &self.connection;
         let fence = |text: &str| core::fence_untrusted_text(policy.payload_text(text));
         let mut text = String::new();
-        if let Some(replacement) =
-            admission_gate::claim_authority_on(conn, scope)?.and_then(|claim| claim.replacement)
-        {
+        if let Some(replacement) = admission_gate::claimed_replacement_on(conn, scope)? {
             text.push_str("\n\n");
             text.push_str(&replacement_reason(conn, &scope.task, &replacement, fence)?);
         }
@@ -165,7 +163,7 @@ fn replacement_reason(
                 "SELECT json_extract(h.data,'$.kind'),json_extract(e.data,'$.native_error.message')
                  FROM events h JOIN events e ON e.seq=json_extract(h.data,'$.task_terminal_seq')
                  WHERE h.kind='provider.hold_updated' AND h.source='daemon' AND json_extract(h.data,'$.scope')=?3
-                   AND e.task_id=?1 AND e.attempt_id=?2 AND e.source='runtime'
+                   AND e.task_id=?1 AND e.attempt_id=?2
                  ORDER BY h.seq DESC LIMIT 1",
                 params![task, prior, hold_scope], |r| Ok((r.get(0)?,r.get(1)?)),
             ).optional());

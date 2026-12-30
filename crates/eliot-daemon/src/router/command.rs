@@ -1009,7 +1009,6 @@ impl Router {
             return self.queued_user_event_dispatch(id).await;
         }
         loop {
-            self.refresh_model_hold_for_dispatch(command).await;
             if !self.wait_for_disk_reserve(id, command).await {
                 return None;
             }

@@ -222,9 +222,6 @@ impl Router {
         }
         let supported = supports_login(&agent.harness);
         store.request_harness_login(&agent.harness, None, false, supported, now_ms())?;
-        if supported {
-            store.bind_harness_auth_hold(&agent.harness, &scope, event.ts)?;
-        }
         self.signal_progress();
         Ok(())
     }

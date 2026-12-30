@@ -465,7 +465,6 @@ pub(crate) async fn run_send(
         sources,
         wait,
         wait_seconds,
-        probe,
         generation: GenerationArgs { generation },
         timeout_seconds,
     }: SendArgs,
@@ -485,7 +484,6 @@ pub(crate) async fn run_send(
     }
     let mut params = submit_request(id, Some(agent), "send", args)?;
     params.expected_generation = generation;
-    params.probe = probe;
     let submitted = submit_command_at(&data_dir, &params, deadline).await?;
     let submit_exit = response_exit_code(submitted.state);
     if matches!(submit_exit, 1 | 3 | 4) {

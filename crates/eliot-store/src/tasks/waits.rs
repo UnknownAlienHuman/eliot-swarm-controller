@@ -351,7 +351,7 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             None,
         ),
         "review_independent_route" => (
-            "Swarm will retry reviewer admission when another family has capacity.",
+            "Swarm will retry reviewer admission when an eligible route is free.",
             None,
         ),
         "gate:dependency" => (

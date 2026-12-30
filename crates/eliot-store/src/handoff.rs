@@ -458,7 +458,6 @@ pub(super) fn transferable_send(record: &CommandRecord, stopped_source: bool) ->
         && c.turn_id.is_none()
         && record.expected_turn_id.is_none()
         && c.request_id.is_none()
-        && !c.probe
         && c.selector.is_none()
         && c.args.as_object().is_some_and(|args| {
             args.keys()

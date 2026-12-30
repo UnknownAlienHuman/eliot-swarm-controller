@@ -10,9 +10,8 @@ pub(crate) struct PreparedSubmission {
     pub(super) disk_available: Option<u64>,
 }
 
-pub(super) enum SubmissionScope<'a> {
+pub(super) enum SubmissionScope {
     Verify,
-    Queued(&'a mut Option<disk_usage::ReserveSample>),
     Verified,
     DirectRpc,
 }
@@ -973,33 +972,14 @@ impl Router {
         mut request: SubmitCommand,
         principal: &Principal,
         project_authority_preverified: bool,
-        submission_scope: SubmissionScope<'_>,
+        submission_scope: SubmissionScope,
         routing: routing::LaunchRouting<'_>,
     ) -> Result<PreparedSubmission> {
         let queued_source_snapshot = request
             .args
             .as_object_mut()
             .and_then(|args| args.remove(sources::RETAINED_SOURCE_SNAPSHOT));
-        if request
-            .args
-            .get(eliot_core::PROVIDER_PROBE_LAUNCH_ARG)
-            .is_some()
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "provider probe launch metadata is daemon-owned",
-            ));
-        }
-        if request.probe && request.verb != "send" {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "only an explicit send may probe a provider hold",
-            ));
-        }
-        if matches!(
-            submission_scope,
-            SubmissionScope::Verify | SubmissionScope::Queued(_)
-        ) {
+        if matches!(submission_scope, SubmissionScope::Verify) {
             self.authorize_submission_scope(&mut request, principal)
                 .await?;
         }
@@ -1168,15 +1148,8 @@ impl Router {
             eliot_core::validate_persisted_command_text_len(text.len())?;
         }
 
-        self.refresh_model_hold_for_submission(&request, principal)
-            .await;
         let disk_available = if request.verb == "launch" {
-            Some(match submission_scope {
-                SubmissionScope::Queued(limiting) => {
-                    self.check_launch_disk(&request, limiting).await?
-                }
-                _ => self.launch_disk_available(&request).await?,
-            })
+            Some(self.launch_disk_available(&request).await?)
         } else {
             None
         };
@@ -1376,9 +1349,6 @@ impl Router {
             return retained_preparation(&request.args);
         }
         let launch = LaunchCommandArgs::read(&request.args)?;
-        let profile = LaunchCommandArgs::required_text(launch.profile.as_deref(), "profile")?;
-        self.refresh_model_hold(profile, &request.args["profile_snapshot"])
-            .await;
         self.freeze_launch_workspace(
             principal,
             request,
@@ -1985,6 +1955,11 @@ impl Router {
         }
         self.resolve_launch_selection(&harness, &name, &mut snapshot, &launch, deadline)
             .await?;
+        if routing.automatic(principal)
+            && let Some(error) = self.quota_reserve_wait(&name, &snapshot, deadline).await
+        {
+            return Err(error);
+        }
         install_frozen_profile(request, &harness, snapshot, true)?;
         {
             let store = self.inner.store.readers().snapshot()?;

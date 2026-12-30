@@ -1,6 +1,6 @@
 //! Logical disk usage measured in resumable, paced filesystem walks.
 
-use super::{LaunchGroup, Router};
+use super::Router;
 use crate::common::now_ms;
 use crate::platform::script_file::measurement::DirectoryWalk;
 use eliot_core::api::{AutomaticCleanupView, DiskUsageDirectory, DiskUsageView, OwnerWait};
@@ -35,32 +35,9 @@ const DISK_WARNING_INTERVAL_MS: i64 = 60 * 60 * 1_000;
 
 pub(super) struct ReserveSample {
     volume: u64,
-    directory: PathBuf,
     available: u64,
     total: u64,
     location: &'static str,
-}
-
-/// Worker-local wake hints only. Startup and missed events revisit durable intents.
-#[derive(Default)]
-pub(super) struct LaunchDiskWaits {
-    by_volume: HashMap<u64, std::collections::VecDeque<(LaunchGroup, ReserveSample)>>,
-}
-
-impl LaunchDiskWaits {
-    pub(super) fn track(&mut self, group: LaunchGroup, sample: ReserveSample) {
-        self.by_volume
-            .entry(sample.volume)
-            .or_default()
-            .push_back((group, sample));
-    }
-
-    pub(super) fn take_all(&mut self) -> HashMap<LaunchGroup, ReserveSample> {
-        self.by_volume
-            .drain()
-            .flat_map(|(_, waits)| waits)
-            .collect()
-    }
 }
 
 fn accepted_disk_reserve(store: &impl crate::rpc_latency::StoreChecks) -> EliotResult<u64> {
@@ -103,7 +80,6 @@ fn sample_reserve(location: &'static str, path: &Path) -> EliotResult<ReserveSam
         let (available, total) = crate::platform::disk_space(directory)?;
         return Ok(ReserveSample {
             volume,
-            directory: directory.to_owned(),
             available,
             total,
             location,
@@ -192,53 +168,6 @@ impl Snapshot {
 }
 
 impl Router {
-    pub(super) async fn ready_launch_disks(
-        &self,
-        waits: &mut LaunchDiskWaits,
-    ) -> EliotResult<HashMap<LaunchGroup, ReserveSample>> {
-        if waits.by_volume.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let reserve = self.inner.store.read(accepted_disk_reserve)?;
-        let volumes: Vec<_> = waits
-            .by_volume
-            .values_mut()
-            .filter_map(|group| {
-                // A lost workspace must not keep its volume's other paths from being sampled.
-                group.rotate_left(1);
-                let (_, sample) = group.front()?;
-                Some((sample.volume, sample.location, sample.directory.clone()))
-            })
-            .collect();
-        // Probe once per volume without running admission, cleanup or owner notifications.
-        let policy = self.secret_policy_snapshot();
-        let ready = tokio::task::spawn_blocking(move || {
-            let mut ready = Vec::new();
-            for (volume, location, directory) in volumes {
-                match sample_reserve(location, &directory) {
-                    Ok(sample) if sample.volume != volume || sample.available >= reserve => {
-                        ready.push(volume);
-                    }
-                    Ok(_) => {}
-                    Err(error) => crate::logging::record(
-                        &policy,
-                        "daemon.launch_disk_probe_failed",
-                        &[],
-                        Some(&error),
-                    ),
-                }
-            }
-            ready
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Unavailable, "Launch disk probe did not finish"))?;
-        Ok(ready
-            .into_iter()
-            .filter_map(|volume| waits.by_volume.remove(&volume))
-            .flatten()
-            .collect())
-    }
-
     async fn disk_reserve_samples(
         &self,
         workspace: Option<&Path>,
@@ -280,19 +209,9 @@ impl Router {
         &self,
         request: &eliot_core::SubmitCommand,
     ) -> EliotResult<u64> {
-        self.check_launch_disk(request, &mut None).await
-    }
-
-    pub(super) async fn check_launch_disk(
-        &self,
-        request: &eliot_core::SubmitCommand,
-        limiting: &mut Option<ReserveSample>,
-    ) -> EliotResult<u64> {
         let workspace = request.args["workspace"].as_str().map(Path::new);
         let (sample, blocker) = self.disk_reserve_status(workspace).await?;
         let available = sample.available;
-        // Keep the limiting volume even if only the transaction sees a higher reserve.
-        *limiting = Some(sample);
         match blocker {
             Some(detail) => Err(Error::new(ErrorCode::InsufficientDiskSpace, detail)),
             None => Ok(available),

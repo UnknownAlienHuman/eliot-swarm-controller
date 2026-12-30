@@ -6,14 +6,6 @@ use eliot_core::api::HandoffReason;
 use eliot_core::api::RouteDefinition;
 use eliot_core::{RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision};
 
-/// An independent Task route candidate. Capacity, Holds, and final admission
-/// remain Store concerns.
-pub(crate) struct IndependentTaskRouteCandidate {
-    pub(crate) definition: RouteDefinition,
-    pub(crate) binding: eliot_core::AcceptedRouteBinding,
-    pub(crate) independence: eliot_core::RouteIndependence,
-}
-
 #[derive(Clone, Copy, Default)]
 pub(super) struct LaunchRouting<'a> {
     pub(super) owner_automation: bool,
@@ -21,12 +13,11 @@ pub(super) struct LaunchRouting<'a> {
     pub(super) switch_source: Option<&'a Agent>,
     pub(super) switch_reuse_source_checkout: bool,
     pub(super) switch_allows_other_profiles: bool,
-    pub(super) preview: bool,
     pub(super) harness_check_candidate: Option<&'a eliot_core::api::HarnessCandidate>,
 }
 
 impl LaunchRouting<'_> {
-    fn automatic(self, principal: &Principal) -> bool {
+    pub(super) fn automatic(self, principal: &Principal) -> bool {
         self.owner_automation || matches!(principal, Principal::Agent { .. })
     }
 }
@@ -123,10 +114,8 @@ fn withheld_role(source: &Agent) -> Option<&str> {
 
 #[derive(Default)]
 struct RoutePreflight {
-    preview: bool,
     automatic: bool,
     provider_switch: bool,
-    offer_due_probe: bool,
     provider_source: Option<Agent>,
     handoff_source: Option<Agent>,
     withheld_provider_routes: HashSet<String>,
@@ -148,7 +137,19 @@ impl RoutePreflight {
             }
             ErrorCode::ProfileError | ErrorCode::Conflict => RouteSkipReason::InvalidProfile,
             _ => {
-                self.provider_refusal.get_or_insert(refusal);
+                let deadline = |error: &Error| {
+                    error
+                        .launch_wait()
+                        .and_then(|wait| wait.retry_at)
+                        .unwrap_or(i64::MAX)
+                };
+                if self
+                    .provider_refusal
+                    .as_ref()
+                    .is_none_or(|prior| deadline(&refusal) < deadline(prior))
+                {
+                    self.provider_refusal = Some(refusal);
+                }
                 RouteSkipReason::ProviderHold
             }
         }
@@ -156,14 +157,13 @@ impl RoutePreflight {
 }
 
 impl Router {
-    /// Enumerate independent reviewer and analyst routes in deterministic
-    /// independence order. Store rechecks the binding, Holds, and capacity.
-    pub(crate) fn independent_task_routes(
+    /// Prefer another provider family, then preserve configured priority.
+    pub(super) async fn independent_task_routes(
         &self,
         project_id: &str,
         executor: &eliot_core::AcceptedRouteBinding,
         executor_family: Option<&str>,
-    ) -> Result<Vec<IndependentTaskRouteCandidate>> {
+    ) -> Result<Vec<eliot_store::TaskAnalysisRoute>> {
         if project_id.is_empty() {
             return Ok(Vec::new());
         }
@@ -193,29 +193,36 @@ impl Router {
                 &route.model,
                 &route.family,
             );
-            let binding = match self.task_route_binding(&route, routes_rev) {
-                Ok(binding) => binding,
-                Err(_) => continue,
+            let Ok((revision, mut profile)) = self.task_route_profile(&route, None) else {
+                continue;
             };
-            candidates.push(IndependentTaskRouteCandidate {
-                definition: route,
-                binding,
-                independence,
-            });
+            profile["model"] = json!(route.model);
+            let reserve_until = self
+                .quota_reserve_wait(
+                    route.process_profile_id(),
+                    &profile,
+                    std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+                )
+                .await
+                .and_then(|error| error.launch_wait()?.retry_at);
+            let binding = route.binding(routes_rev, revision);
+            candidates.push((
+                std::cmp::Reverse(route.priority),
+                eliot_store::TaskAnalysisRoute {
+                    binding,
+                    independence,
+                    reserve_until,
+                },
+            ));
         }
-        candidates.sort_by_key(|candidate| {
-            let independence_rank = match candidate.independence {
-                eliot_core::RouteIndependence::OtherFamily => 0,
-                eliot_core::RouteIndependence::OtherModel => 1,
-                eliot_core::RouteIndependence::SameModel => 2,
-            };
+        candidates.sort_by_key(|(priority, choice)| {
             (
-                independence_rank,
-                std::cmp::Reverse(candidate.definition.priority),
-                candidate.definition.id.clone(),
+                choice.independence as u8,
+                *priority,
+                choice.binding.route_id.clone(),
             )
         });
-        Ok(candidates)
+        Ok(candidates.into_iter().map(|(_, choice)| choice).collect())
     }
 
     /// `routing.preview`: run the admission selection for `role` without a
@@ -234,14 +241,7 @@ impl Router {
             probe.args = json!({ "role": role });
         }
         let decision = match self
-            .route_launch_profile(
-                principal,
-                &probe,
-                LaunchRouting {
-                    preview: true,
-                    ..Default::default()
-                },
-            )
+            .route_launch_profile(principal, &probe, LaunchRouting::default())
             .await
         {
             Ok((_, decision)) => decision,
@@ -299,7 +299,6 @@ impl Router {
             source: format!("settings.routing.{role}"),
             reason: "no available candidate".into(),
             skipped: Vec::new(),
-            legacy_quota_status: (),
             provider_failover: (provider_reactions
                 && routing.auto_handoff()
                 && routing.provider_failover()
@@ -308,15 +307,8 @@ impl Router {
             .then(|| routing.handoff_fallback.clone()),
             owner_automation: mode.owner_automation,
         };
-        // A held account is never replaced with another account of the same
-        // harness. Policy may still select a different native harness.
         let preflight = RoutePreflight {
-            preview: mode.preview,
             automatic: mode.automatic(principal),
-            offer_due_probe: mode.preview
-                || request.args["text"]
-                    .as_str()
-                    .is_some_and(|text| !text.trim().is_empty()),
             ..RoutePreflight::default()
         };
         self.choose_route(
@@ -380,7 +372,6 @@ impl Router {
         decision.skipped.push(RouteSkip {
             profile: source.profile.clone(),
             reason: RouteSkipReason::ProviderFailure,
-            legacy_quota_status: (),
         });
         let routing = crate::config::load_routing_config(&self.inner.data_root)?;
         let candidates: Vec<_> = automatic_fallback(routing)?
@@ -625,7 +616,6 @@ impl Router {
                     HandoffReason::CyberPolicy => RouteSkipReason::CyberPolicy,
                     _ => RouteSkipReason::ProviderFailure,
                 },
-                legacy_quota_status: (),
             });
         }
         let reason = match route.reason {
@@ -657,7 +647,6 @@ impl Router {
             profile: None,
             reason,
             skipped,
-            legacy_quota_status: (),
             provider_failover: None,
             owner_automation: true,
         };
@@ -721,15 +710,10 @@ impl Router {
                 Err(reason) => decision.skipped.push(RouteSkip {
                     profile: name,
                     reason,
-                    legacy_quota_status: (),
                 }),
             }
         }
-        let wait = preflight.capacity_refusal.or_else(|| {
-            preflight
-                .provider_refusal
-                .filter(|error| error.failure_where.as_deref() == Some("provider.model_mismatch"))
-        });
+        let wait = preflight.provider_refusal.or(preflight.capacity_refusal);
         let mut error = match wait.or(preflight.profile_command_refusal) {
             Some(error) => error,
             None => Error::new(
@@ -887,18 +871,26 @@ impl Router {
             self.resolve_launch_default(&harness, name, &mut snapshot, deadline)
                 .await?;
         }
+        if preflight.automatic
+            && let Some(error) = self.quota_reserve_wait(name, &snapshot, deadline).await
+        {
+            return Ok(Err(preflight.record(error)));
+        }
         // Recheck live state before freezing.
         {
-            if !preflight.preview {
-                self.refresh_model_hold(name, &snapshot).await;
-            }
             let store = self.inner.store.readers().snapshot()?;
-            let probe_at = preflight.offer_due_probe.then(now_ms);
+            if self.harness_auth_applies(&harness, &snapshot)
+                && store.harness_auth_held(&harness)?
+            {
+                return Ok(Err(preflight.record(
+                    Error::new(ErrorCode::ProviderHeld, "Sign in to continue")
+                        .with_launch_wait(harness, None),
+                )));
+            }
             if let Some(error) = store.routing_refusal_with_reserve(
                 name,
                 &harness,
                 &snapshot,
-                probe_at,
                 !preflight.automatic,
                 preflight
                     .provider_source

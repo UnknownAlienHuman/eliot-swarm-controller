@@ -210,12 +210,7 @@ impl DesktopApp {
         self.show_control_failure();
         self.sync_open_agent();
         self.ensure_catalog(context);
-        self.apply_decisions(
-            target,
-            projection.goal,
-            projection.decisions,
-            projection.holds,
-        );
+        self.apply_decisions(target, projection.goal, projection.decisions);
         if let Some(convo) = self.chat.convo.as_mut() {
             let mut error = None;
             for (command, read) in projection.waiting {
@@ -389,7 +384,6 @@ impl DesktopApp {
         self.chat.decisions = None;
         self.chat.answers.clear();
         self.chat.decisions_error = None;
-        self.chat.hold_scope = None;
         self.chat.decision_at = 0;
         self.chat.decide_reason.clear();
         self.alert = None;

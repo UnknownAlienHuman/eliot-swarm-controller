@@ -1,8 +1,7 @@
-//! Owner provider-hold reads and corrective writes.
+//! Owner provider-hold reads and resets.
 
 use super::{DEFAULT_LIMIT, MAX_LIMIT, mutations::nullable, reads::validate_identifier};
 use crate::ErrorCode;
-use crate::limits::MAX_COMMAND_ID_BYTES;
 use crate::{Error, ProviderHold, Result, validate_retained_provider_scope};
 use serde::{Deserialize, Serialize};
 
@@ -33,21 +32,9 @@ impl ProviderHoldsRequest {
     }
 
     pub fn validate_response(&self, response: &ProviderHoldsResponse) -> Result<()> {
-        if self.validate().is_err() || response.holds.len() > self.effective_limit() {
-            return Err(unproven());
-        }
-
-        let mut previous = self.after.as_deref();
-        for hold in &response.holds {
-            hold.validate_retained().map_err(|_| unproven())?;
-            if previous.is_some_and(|scope| scope >= hold.scope.as_str()) {
-                return Err(unproven());
-            }
-            previous = Some(&hold.scope);
-        }
-
-        let expected_next = response.holds.last().map(|hold| hold.scope.as_str());
-        if response.next.as_deref() != expected_next {
+        if response.holds.len() > self.effective_limit()
+            || response.next.as_deref() != response.holds.last().map(|hold| hold.scope.as_str())
+        {
             return Err(unproven());
         }
         Ok(())
@@ -61,50 +48,17 @@ pub struct ProviderHoldsResponse {
     pub next: Option<String>,
 }
 
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderCorrectiveEvidence {
-    CredentialsUpdated,
-    ConfigurationUpdated,
-    OwnerVerified,
-}
-
-impl ProviderCorrectiveEvidence {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CredentialsUpdated => "credentials_updated",
-            Self::ConfigurationUpdated => "configuration_updated",
-            Self::OwnerVerified => "owner_verified",
-        }
-    }
-}
-
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderClearHoldRequest {
     pub id: String,
     pub scope: String,
-    pub corrective_evidence: ProviderCorrectiveEvidence,
-    /// Required on the wire; `null` means no probe claim is expected.
-    #[serde(deserialize_with = "nullable")]
-    #[schemars(with = "super::discovery::RequiredNullable<String>")]
-    pub expected_probe_command: Option<String>,
 }
 
 impl ProviderClearHoldRequest {
     pub fn validate(&self) -> Result<()> {
         validate_identifier(&self.id, "invalid provider hold write id")?;
         validate_retained_provider_scope(&self.scope)?;
-        if self
-            .expected_probe_command
-            .as_deref()
-            .is_some_and(|command| validate_probe_command(command).is_err())
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "invalid expected provider probe command",
-            ));
-        }
         Ok(())
     }
 
@@ -126,17 +80,6 @@ pub struct ProviderClearHoldResponse {
     pub id: String,
     pub scope: String,
     pub cleared: bool,
-}
-
-fn validate_probe_command(command: &str) -> Result<()> {
-    validate_identifier(command, "invalid provider hold write id")?;
-    if command.len() > MAX_COMMAND_ID_BYTES {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "expected provider probe command exceeds its byte limit",
-        ));
-    }
-    Ok(())
 }
 
 fn unproven() -> Error {

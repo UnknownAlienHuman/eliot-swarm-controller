@@ -190,7 +190,6 @@ pub(super) fn validate_new_send(request: &SubmitCommand) -> Result<()> {
         || request.expected_generation.is_some()
         || request.expected_turn_id.is_some()
         || request.request_id.is_some()
-        || request.probe
         || request.args.get("notice_kind").is_some()
     {
         return Err(parking_refusal());

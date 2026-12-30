@@ -51,7 +51,7 @@ struct TaskQueue {
 
 #[derive(Default)]
 struct Wakes {
-    dependencies: DependencyWakes,
+    admission: bool,
     assignments: HashSet<String>,
     disk_reclaimed: bool,
     refresh: HashSet<String>,
@@ -62,14 +62,6 @@ struct Wakes {
     children: HashSet<String>,
     check_intents: Vec<String>,
     check_results: Vec<String>,
-}
-
-#[derive(Default)]
-struct DependencyWakes {
-    accounts: HashSet<String>,
-    holds: HashSet<String>,
-    completed: HashSet<String>,
-    disk_reclaimed: bool,
 }
 
 #[derive(Default)]
@@ -248,24 +240,15 @@ impl TaskQueue {
                                     wakes.assignments.insert(project.to_owned());
                                 }
                             }
-                            "capacity.released" => {
-                                if let Some(id) = event.data["account_id"].as_str() {
-                                    wakes.dependencies.accounts.insert(id.to_owned());
-                                }
-                            }
-                            kind if kind.starts_with("provider.hold_") => {
-                                if let Some(scope) = event.data["scope"].as_str() {
-                                    wakes.dependencies.holds.insert(scope.to_owned());
-                                }
-                            }
+                            "capacity.released"
+                            | "provider.hold_cleared"
+                            | "provider.hold_updated" => wakes.admission = true,
                             _ if event.kind == "task.done"
                                 || event.kind == "task.step_merged"
                                 || event.kind.starts_with("task.")
                                     && event.data["status"] == "done" =>
                             {
-                                if let Some(id) = task {
-                                    wakes.dependencies.completed.insert(id.to_owned());
-                                }
+                                wakes.admission = true;
                             }
                             _ => {}
                         }
@@ -341,7 +324,7 @@ impl TaskQueue {
                     ));
                 }
             }
-            if !wakes.dependencies.pending()
+            if !wakes.admission
                 && !wakes.disk_reclaimed
                 && wakes.assignments.is_empty()
                 && !wakes.inventory
@@ -393,6 +376,10 @@ impl Router {
         admissions: tokio::sync::mpsc::Sender<Vec<String>>,
     ) -> Result<()> {
         let mut events = bus.subscribe();
+        let mut launches = self.launch_wake_receiver();
+        let mut launch_pass = JoinSet::new();
+        let mut launch_due: Option<i64> = None;
+        let mut launch_wake = false;
         let mut drains = bus.reader_drained.subscribe();
         // Publish before even the first Task recovery read. A failed snapshot
         // releases the permit for supervision to retry. Full or closed means
@@ -427,8 +414,6 @@ impl Router {
             ..Wakes::default()
         };
         let mut reconciles = JoinSet::new();
-        let mut dependency_read = JoinSet::new();
-        let mut dependencies = DependencyWakes::default();
         let mut claims = HashMap::new();
         let mut workers = JoinSet::new();
         let mut resources = JoinSet::<(String, Result<WorktreeWait>)>::new();
@@ -448,12 +433,18 @@ impl Router {
             let mut resource_excluded = resource_running.clone();
             resource_excluded.extend(resource_retry.keys().cloned());
             wakes.inventory |= queue.watch_retry.is_some_and(|at| at <= now_ms());
-            if !wakes.rebuild {
-                dependencies.extend(
-                    std::mem::take(&mut wakes.dependencies),
-                    wakes.disk_reclaimed,
-                );
+            if launch_due.is_some_and(|at| at <= now_ms()) {
+                launch_due = None;
+                wakes.rebuild = true;
+                // Expiry admits restart resumes too, without a hold-cleared event.
+                self.custody_wake().notify_one();
             }
+            let include_launches = (launch_pass.is_empty() && std::mem::take(&mut launch_wake))
+                || wakes.rebuild
+                || wakes.disk_reclaimed
+                || !wakes.assignments.is_empty()
+                || wakes.admission;
+            let shared = wakes.admission || wakes.disk_reclaimed;
             let mut commands = std::mem::take(&mut wakes.commands);
             commands.rebuild |= initial;
             let (next, in_flight) = self
@@ -462,7 +453,27 @@ impl Router {
             if *shutdown.borrow() {
                 return Ok(());
             }
-            for key in std::mem::take(&mut queue.ready) {
+            let ready = std::mem::take(&mut queue.ready);
+            let work = if include_launches {
+                let (work, retry) = self
+                    .read_snapshot(move |store| {
+                        Ok((
+                            store.ready_work(&ready, shared)?,
+                            store.next_provider_retry()?,
+                        ))
+                    })
+                    .await?;
+                launch_due = launch_due.into_iter().chain(retry).min();
+                work
+            } else {
+                ready.into_iter().map(|key| (key, false)).collect()
+            };
+            let mut chats = Vec::new();
+            for (key, chat) in work {
+                if chat {
+                    chats.push(key);
+                    continue;
+                }
                 queue.disarm(&key);
                 if let Some(again) = queue.reconciling.get_mut(&key) {
                     *again = true;
@@ -501,6 +512,14 @@ impl Router {
                         .await
                 });
                 claims.insert(worker.id(), (key, busy));
+            }
+            if !chats.is_empty() {
+                if launch_pass.is_empty() {
+                    let router = self.clone();
+                    launch_pass.spawn(async move { router.retry_chats(chats).await });
+                } else {
+                    launch_wake = true;
+                }
             }
 
             // Start ready Tasks before Agent discovery or writer admission.
@@ -546,6 +565,7 @@ impl Router {
             }
             let next = next
                 .into_iter()
+                .chain(launch_due)
                 .chain(queue.publication_at)
                 .chain(resource_wakes.next)
                 .chain(retry_next)
@@ -558,30 +578,14 @@ impl Router {
                     sleep_until(Instant::now() + delay).await;
                 }
             };
-            if dependency_read.is_empty() && dependencies.pending() {
-                let router = self.clone();
-                let deps = std::mem::take(&mut dependencies);
-                dependency_read.spawn(async move {
-                    router
-                        .read_snapshot(move |store| {
-                            store.task_dependency_keys(
-                                &deps.accounts,
-                                &deps.holds,
-                                &deps.completed,
-                                deps.disk_reclaimed,
-                            )
-                        })
-                        .await
-                });
-            }
             tokio::select! {
-                Some(result) = dependency_read.join_next(), if !dependency_read.is_empty() => {
-                    let keys = result.map_err(|_| {
-                        Error::new(ErrorCode::WorkerTaskFailed, "Task dependency read did not complete")
-                    })??;
-                    for key in keys {
-                        queue.wake(&key);
-                    }
+                changed = launches.changed() => {
+                    if changed.is_err() { return Ok(()); }
+                    launch_wake = true;
+                }
+                Some(pass) = launch_pass.join_next(), if !launch_pass.is_empty() => {
+                    let retry = pass.map_err(|error| crate::maintenance::maintenance_join_error("queued launches", &error))?;
+                    launch_due = launch_due.into_iter().chain(retry).min();
                 }
                 () = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => return Ok(()),
                 () = deadline, if next.is_some() => {
@@ -690,8 +694,8 @@ impl Router {
                     while let Some(worker) = completed {
                         let (id, result) = joined(worker);
                         let (key, busy) = claims.remove(&id).expect("registered reconciliation");
-                        wakes.refresh.insert(key.clone());
                         let pass = queue.reconciling.remove(&key).expect("active reconciliation");
+                        wakes.refresh.insert(key.clone());
                         match result {
                             Ok(Some(dispatch)) if busy.is_none() || (dispatch.control() && busy == Some(false)) => {
                                 let router = self.clone();
@@ -1272,20 +1276,6 @@ impl Router {
                 workspaces.cleanup_task_workspace(&scope, shutdown).await
             }
         }
-    }
-}
-
-impl DependencyWakes {
-    fn extend(&mut self, next: Self, disk_reclaimed: bool) {
-        self.accounts.extend(next.accounts);
-        self.holds.extend(next.holds);
-        self.completed.extend(next.completed);
-        self.disk_reclaimed |= disk_reclaimed;
-    }
-
-    fn pending(&self) -> bool {
-        self.disk_reclaimed
-            || !(self.accounts.is_empty() && self.holds.is_empty() && self.completed.is_empty())
     }
 }
 

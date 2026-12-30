@@ -311,8 +311,6 @@ pub struct RoutesDefinition {
     pub route: Vec<RouteDefinition>,
     #[serde(default)]
     pub legacy_account: Vec<LegacyAccountMapping>,
-    #[serde(default)]
-    pub probe: Option<ProbeDefinition>,
 }
 
 /// Encode one accepted definition as TOML from the same serde schema that
@@ -455,9 +453,6 @@ impl RoutesDefinition {
                 ErrorCode::Invalid,
                 "route fallback contains a cycle",
             ));
-        }
-        if let Some(probe) = &self.probe {
-            probe.validate()?;
         }
         Ok(())
     }
@@ -737,35 +732,6 @@ fn validate_price(value: &serde_json::Value) -> Result<()> {
             ErrorCode::Invalid,
             "route price must be unknown or [input, output]",
         )),
-    }
-}
-
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProbeDefinition {
-    #[serde(default = "default_probe_min")]
-    pub probe_min: u64,
-    #[serde(default = "default_probe_max")]
-    pub probe_max_min: u64,
-    #[serde(default = "default_breaker_turns")]
-    pub breaker_turns: u64,
-}
-fn default_probe_min() -> u64 {
-    15
-}
-fn default_probe_max() -> u64 {
-    120
-}
-fn default_breaker_turns() -> u64 {
-    3
-}
-impl ProbeDefinition {
-    fn validate(&self) -> Result<()> {
-        if self.probe_min == 0 || self.probe_max_min < self.probe_min || self.breaker_turns == 0 {
-            Err(Error::new(ErrorCode::Invalid, "probe bounds are invalid"))
-        } else {
-            Ok(())
-        }
     }
 }
 

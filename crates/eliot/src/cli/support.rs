@@ -544,7 +544,6 @@ async fn read_mutation(
                 || params["selector"].as_str() != command.selector.as_deref()
                 || params["expected_generation"].as_i64() != command.expected_generation
                 || params["request_id"].as_str() != command.request_id.as_deref()
-                || params["probe"].as_bool().unwrap_or(false) != command.probe
                 || params["expected_turn_id"]
                     .as_str()
                     .is_some_and(|turn| Some(turn) != command.turn_id.as_deref())

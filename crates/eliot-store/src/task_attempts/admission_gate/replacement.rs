@@ -4,7 +4,6 @@ use super::*;
 
 struct PriorExecutor {
     route: AcceptedRouteBinding,
-    custody: String,
     quarantined: bool,
 }
 
@@ -157,7 +156,7 @@ pub(super) fn replacement_context_on(
                 return Ok(None);
             }
             let Some((hold_scope, _)) =
-                provider_holds::task_route_hold_on(conn, &prior.route_binding, None)?
+                provider_holds::task_route_hold_on(conn, &prior.route_binding)?
             else {
                 return Ok(None);
             };
@@ -208,15 +207,6 @@ fn prior_executor_on(
     else {
         return Ok(None);
     };
-    // The gate digest includes the serialized string. Re-encode the typed
-    // projection in the original field order, omitting absent optional fields.
-    let workspace_identity = workspace_identity
-        .as_deref()
-        .map(tasks::decode::<TaskWorkspaceReadback>)
-        .transpose()?
-        .as_ref()
-        .map(encode_json)
-        .transpose()?;
     let unresolved = pending_operation.is_some();
     let settled = !unresolved
         && (matches!(status.as_str(), "stopped" | "parked") && stop.is_some()
@@ -230,24 +220,16 @@ fn prior_executor_on(
     }
     Ok(Some(PriorExecutor {
         route: tasks::decode(&route)?,
-        custody: encode_json(&(
-            status,
-            native_work,
-            workspace,
-            workspace_identity,
-            stop,
-            unresolved,
-        ))?,
         quarantined,
     }))
 }
 
-fn replacement_basis_on(
+fn replacement_quarantine_on(
     conn: &Connection,
     task: &core::api::TaskSummary,
     proposal: &ReplacementProposal,
     route: &AcceptedRouteBinding,
-) -> Result<Option<(String, bool)>> {
+) -> Result<Option<bool>> {
     let Some(prior) = prior_executor_on(conn, &task.task_id, &proposal.prior_attempt_id)? else {
         return Ok(None);
     };
@@ -259,7 +241,7 @@ fn replacement_basis_on(
             // the successor waiting for the original Hold to reappear.
             task.held_reason.as_deref() != Some("provider")
                 || ((prior.quarantined || definitions::route_current(conn, &prior.route)?)
-                    && provider_holds::task_route_hold_on(conn, &prior.route, None)?
+                    && provider_holds::task_route_hold_on(conn, &prior.route)?
                         .is_some_and(|(scope, _)| &scope == hold_scope))
         }
         ReplacementReason::CyberPolicy { refusal_seq } => {
@@ -288,14 +270,10 @@ fn replacement_basis_on(
     if !applies {
         return Ok(None);
     }
-    let Some(route_basis) = route_basis_on(conn, task, route, Some(proposal))? else {
-        return Ok(None);
-    };
-    let basis = encode_json(&(task.rev, task.r#gen, proposal, prior.custody, route_basis))?;
-    Ok(Some((
-        core::task_revision_digest(basis.as_bytes()),
-        prior.quarantined,
-    )))
+    let allowed = executor_routes_on(conn, &task.task_id, &task.project_id, Some(proposal))?
+        .iter()
+        .any(|(_, candidate)| candidate.matches_binding(route));
+    Ok(allowed.then_some(prior.quarantined))
 }
 
 pub(super) fn replacement_current_on(
@@ -315,11 +293,8 @@ pub(super) fn replacement_current_on(
         return Ok(false);
     }
     Ok(
-        replacement_basis_on(conn, task, &replacement.proposal, route_binding)?.is_some_and(
-            |(basis, quarantined)| {
-                basis == replacement.basis && quarantined == replacement.quarantined
-            },
-        ),
+        replacement_quarantine_on(conn, task, &replacement.proposal, route_binding)?
+            == Some(replacement.quarantined),
     )
 }
 
@@ -446,9 +421,8 @@ pub(super) fn decide_replacement_gate_tx(
     } else {
         TaskGateState::Approved
     };
-    gate.decision_id = Some(request.id.clone());
     replacement.view = gate.view.clone();
-    replacement.decision_id = gate.decision_id.clone();
+    replacement.decision_id = Some(request.id.clone());
     let events = if request.reject.is_some() {
         let mut state = load_task_execution_state_on(tx, &task.task_id)?;
         state.held_reason = Some(
@@ -491,7 +465,7 @@ pub(super) fn replacement_route_can_approve_on(
     route: &AcceptedRouteBinding,
 ) -> Result<bool> {
     Ok(definitions::route_current(conn, route)?
-        && provider_holds::task_route_hold_on(conn, route, None)?.is_none())
+        && provider_holds::task_route_hold_on(conn, route)?.is_none())
 }
 
 fn authorize_replacement_tx(
@@ -512,8 +486,6 @@ fn authorize_replacement_tx(
         return analysis::apply_replacement_proposal_tx(tx, &task.task_id, verdict_id, now);
     }
     if replacement.proposal.reason.uses_fallback() {
-        // The Hold still protects the source route. The new executor is
-        // neither waiting for that Hold nor probing it.
         tasks::set_provider_wait_tx(tx, &task.task_id, None)?;
     }
     let mut state = load_task_execution_state_on(tx, &task.task_id)?;
@@ -692,11 +664,6 @@ impl Store {
                 return Ok(events);
             }
             let (workflow_rev, workflow) = super::super::tasks::accepted_task_workflow(tx)?;
-            if let Some(route) = &input.route_binding
-                && !executor_choice_current_on(tx, &task.task_id, &task.project_id, input, route)?
-            {
-                return Ok(events);
-            }
             let prior = read_executor_gate_on(tx, &task.task_id)?;
             if let Some(gate) = &prior
                 && gate
@@ -749,9 +716,7 @@ impl Store {
                             proposal.prior_attempt_id
                         ),
                         next_at_ms: None,
-                        owner_action: (input.prior_routes.is_empty() || proposal.reason == ReplacementReason::RouteChanged).then(||
-                            "In Settings > Routing, add an available Project-allowed profile with a matching route to this Task's class.".into()
-                        ),
+                        owner_action: Some("In Settings > Routing, add an available Project-allowed profile with a matching route to this Task's class.".into()),
                     };
                     tasks::sync_task_notice_tx(tx, &format!("task:{}", task.task_id), Some(&wait), now)?;
                 } else if !proposal.reason.uses_fallback() {
@@ -764,7 +729,7 @@ impl Store {
                 }
                 return Ok(events);
             };
-            let Some((basis, quarantined)) = replacement_basis_on(tx, &task, &proposal, route)?
+            let Some(quarantined) = replacement_quarantine_on(tx, &task, &proposal, route)?
             else {
                 if !proposal.reason.uses_fallback() {
                     super::super::tasks::sync_task_wait_tx(
@@ -810,7 +775,6 @@ impl Store {
             }
             let replacement = ReplacementAuthority {
                 view: view.clone(),
-                basis: basis.clone(),
                 proposal,
                 decision_id: None,
                 quarantined,
@@ -828,8 +792,6 @@ impl Store {
                     &task.task_id,
                     &ExecutorGate {
                         view: view.clone(),
-                        basis,
-                        decision_id: None,
                         replacement: Some(replacement),
                         replacement_gate_id: None,
                         retained_start_scope: None,

@@ -15,11 +15,10 @@ use eliot_core::{
 mod admission;
 mod review;
 
-use admission::{
-    admit_independent_attempt_tx, analysis_admission_on, review_author_route,
-    review_slot_available, reviewer_is_other_family_on, stop_proved_on,
-};
+pub(super) use admission::admit_independent_attempt_tx;
+use admission::{analysis_admission_on, review_slot_available, stop_proved_on};
 use review::require_assigned_review_input;
+pub(super) use review::require_review_input;
 pub(crate) use review::{accepted_code_review_on, apply_review_gate_tx};
 pub(super) use review::{record_review_assignment_tx, resolve_review_stop_tx};
 
@@ -72,8 +71,8 @@ pub struct TaskAnalysisAdmission {
     pub source_role: AttemptRole,
 }
 
-struct ReviewInput {
-    subject: TaskVerdictSubject,
+pub(super) struct ReviewInput {
+    pub(super) subject: TaskVerdictSubject,
     author: CommandScope,
     artifact: Option<String>,
 }
@@ -84,6 +83,7 @@ pub(super) const REVIEW_ASSIGNMENT: &str = "task.review.assign";
 pub struct TaskAnalysisRoute {
     pub binding: AcceptedRouteBinding,
     pub independence: RouteIndependence,
+    pub reserve_until: Option<i64>,
 }
 
 pub fn verdict_assignment_unavailable() -> Error {
@@ -229,12 +229,6 @@ impl Store {
                     let workflow = task_verdict_workflow(tx, &scope.task)?;
                     if aggregate && !matches!(review.subject, TaskVerdictSubject::Report { .. }) {
                         return Err(Error::new(ErrorCode::StaleSubject, "Aggregate review requires its frozen report"));
-                    }
-                    // Backlog 1k: another family is verified at acceptance
-                    // against the actual author binding, whatever the policy.
-                    let author_binding = review_author_route(tx, &review.author)?;
-                    if !reviewer_is_other_family_on(tx, &author_binding, &attempt.route_binding)? {
-                        return Err(Error::new(ErrorCode::NotAllowed, "Review requires a reviewer from another family"));
                     }
                     let approved = request.verdict == TaskVerdictDecision::Accept;
                     let owner_gate = approved && workflow.gate.accept_review == "owner";
@@ -430,8 +424,7 @@ pub(super) fn record_analyst_exit_tx(
         return Ok(None);
     };
     tasks::restore_analysis_author_tx(tx, &state.task_id, &analyst.id, &author)?;
-    if super::super::provider_holds::task_route_hold_on(tx, &analyst.route_binding, None)?.is_some()
-    {
+    if super::super::provider_holds::task_route_hold_on(tx, &analyst.route_binding)?.is_some() {
         return Ok(None);
     }
     super::infra::retain_aux_failure_tx(tx, analyst, tasks::InfraRetryKind::Analysis, now)?;

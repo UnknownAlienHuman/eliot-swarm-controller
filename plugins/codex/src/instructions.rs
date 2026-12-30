@@ -45,8 +45,5 @@ const DEFAULT_PROJECT_DOC_MAX_BYTES: u64 = 32 * 1024;
 
 /// The native override shared by the launch report and Codex argv.
 pub(super) fn project_doc_override(profile: &Map<String, Value>) -> Option<u64> {
-    if profile.get(eliot_core::PROVIDER_PROBE_LAUNCH_ARG) == Some(&Value::Bool(true)) {
-        return Some(0);
-    }
     profile.get("project_doc_max_bytes").and_then(Value::as_u64)
 }

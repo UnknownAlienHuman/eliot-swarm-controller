@@ -520,12 +520,9 @@ fn workspace_predecessor(
         }
         return Ok(None);
     }
-    if super::admission_gate::claim_authority_on(conn, scope)?
-        .and_then(|authority| authority.replacement)
-        .is_some_and(|replacement| {
-            replacement.quarantined && replacement.prior_attempt_id() == prior.attempt_id
-        })
-    {
+    if super::admission_gate::claimed_replacement_on(conn, scope)?.is_some_and(|replacement| {
+        replacement.quarantined && replacement.prior_attempt_id() == prior.attempt_id
+    }) {
         // The prior custody row and account slot remain reserved. Start from
         // the new generation's base without opening the quarantined checkout.
         if bound_branch {

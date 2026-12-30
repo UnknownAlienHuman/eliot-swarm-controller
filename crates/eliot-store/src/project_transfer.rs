@@ -829,7 +829,10 @@ fn launch_replacement(
     let snapshot = &launch.args["profile_snapshot"];
     let mut candidate = Agent::new("a1", &from.project, harness, profile, now);
     candidate.profile_snapshot = snapshot.clone();
-    if provider_holds::profile_held(tx, &candidate)? {
+    if let Err(error) = provider_holds::require_unheld_tx(tx, &candidate) {
+        if error.code != ErrorCode::ProviderHeld {
+            return Err(error);
+        }
         value
             .blockers
             .push(blocker("provider_hold", Some(profile.into())));

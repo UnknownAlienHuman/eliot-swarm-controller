@@ -54,19 +54,6 @@ pub(super) fn metadata_secret_snapshot(
     source_secret_snapshot(&policy_profile, environment, known)
 }
 
-/// Scope only the daemon data root to a probe or a plugin-owned skill lookup.
-pub(super) fn data_root_only_mcp_environment(environment: &Value) -> Result<Value> {
-    let root = environment
-        .as_object()
-        .and_then(|values| values.get("ELIOT_HOME"))
-        .and_then(Value::as_str)
-        .filter(|path| Path::new(path).is_absolute() && Path::new(path).is_dir())
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "managed MCP data root is unavailable"))?;
-    let mut scoped = Map::new();
-    insert_environment(&mut scoped, "ELIOT_HOME", root.to_owned());
-    Ok(Value::Object(scoped))
-}
-
 pub(super) fn start_wire_profile(agent: &Agent) -> Value {
     let mut profile = agent.profile_snapshot.clone();
     if let Some(values) = profile.as_object_mut() {

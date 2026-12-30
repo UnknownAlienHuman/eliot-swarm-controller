@@ -522,7 +522,6 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
             || request.expected_turn_id.is_some()
             || request.selector.is_some()
             || request.request_id.is_some()
-            || request.probe
         {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
