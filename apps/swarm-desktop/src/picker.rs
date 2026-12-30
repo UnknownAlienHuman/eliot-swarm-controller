@@ -207,14 +207,14 @@ pub fn effort_label(effort: &str) -> &str {
 }
 
 /// A model chip's short words, Home's and the conversation's alike: the
-/// short model ([`model_short`]) and a chosen effort (`haiku 5.5 · low`),
+/// model's name ([`model_title`]) and a chosen effort (`Claude Haiku 5.5 · low`),
 /// the model alone at its default effort; the full id and the effort in
 /// words are the chip's accessible name and tooltip.
 pub fn model_effort_label(model: Option<&str>, effort: Option<&str>) -> String {
-    let model = model.map_or(Cow::Borrowed("default model"), model_short);
+    let model = model.map_or_else(|| "Default model".to_owned(), |id| model_title("", id));
     match effort {
         Some(effort) => format!("{model} · {}", effort_label(effort)),
-        None => model.into_owned(),
+        None => model,
     }
 }
 

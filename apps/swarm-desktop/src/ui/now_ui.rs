@@ -14,6 +14,10 @@ use eliot_core::{AgentClass, AttemptRole};
 
 /// How far back Finished goes.
 const FINISHED_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Finished rows on Now, and per page on Finished. The page scrolls as one, so
+/// its lists build every row they get.
+const FINISHED_ROWS: usize = 10;
+const FINISHED_PAGE: usize = 50;
 
 #[derive(Clone, Debug)]
 pub(super) enum NowMsg {
@@ -21,6 +25,10 @@ pub(super) enum NowMsg {
     /// Stop a Task at the revision shown.
     Stop(String, i64),
     Stopped(String, Box<MutationResult<TaskControlResponse>>),
+    /// Open the page with all finished work.
+    All,
+    /// Show the next page of it.
+    More,
     /// The selection a list reports when it is built or cleared.
     Nothing,
 }
@@ -32,6 +40,8 @@ pub(super) struct NowState {
     read: feed::Refresh,
     /// Tasks whose Stop was sent.
     stopping: HashSet<String>,
+    /// Pages of finished work shown after the first.
+    more: usize,
 }
 
 /// One line of work: a Task or a chat.
@@ -178,6 +188,8 @@ impl DesktopApp {
                 }
                 self.read_work(context);
             }
+            NowMsg::All => self.open_place(page_ui::Place::Finished, context),
+            NowMsg::More => self.now.more += 1,
             NowMsg::Nothing => {}
         }
     }
@@ -299,6 +311,8 @@ impl DesktopApp {
             .agents
             .iter()
             .filter(|agent| !agent.native_child && agent.parent.is_none())
+            // Swarm asks a model that failed whether it answers again.
+            .filter(|agent| agent.title != eliot_core::PROVIDER_PROBE_PROMPT)
     }
 
     /// What is in work: first what somebody works on, then what waits for
@@ -395,12 +409,22 @@ impl DesktopApp {
             items.push(group("Needs you", needs.len()));
             items.push(KeyedView::new("needs", needs_list(needs, context)));
         }
-        let finished = self.finished(monitor::today_start_ms(), now);
-        items.push(group("Finished today", finished.len()));
+        let mut finished = self.finished(monitor::today_start_ms(), now);
+        let total = finished.len();
+        finished.truncate(FINISHED_ROWS);
+        items.push(group("Finished today", total));
         items.push(KeyedView::new(
             "finished",
             work_list(finished, "Nothing finished yet today.", context),
         ));
+        if total > FINISHED_ROWS {
+            items.push(KeyedView::new(
+                "all",
+                HyperlinkButton::new()
+                    .on_click(context.message(Message::Shell(ShellMsg::Now(NowMsg::All))))
+                    .content("Show all"),
+            ));
+        }
         page_ui::page("Now", tokens::layout::READING_WIDTH, items)
     }
 
@@ -434,18 +458,34 @@ impl DesktopApp {
             ),
         )];
         items.extend(self.now_error());
-        let (new, old): (Vec<_>, Vec<_>) = self
-            .finished(0, now)
+        let rows = self.finished(0, now);
+        let shown = FINISHED_PAGE * (1 + self.now.more);
+        let (total, new) = (
+            rows.len(),
+            rows.iter().filter(|row| row.at >= today).count(),
+        );
+        let (first, second): (Vec<_>, Vec<_>) = rows
             .into_iter()
+            .take(shown)
             .partition(|row| row.at >= today);
-        for (name, rows) in [("Today", new), ("Earlier", old)] {
-            items.push(group(name, rows.len()));
+        for (name, count, rows) in [("Today", new, first), ("Earlier", total - new, second)] {
+            if rows.is_empty() && count != 0 {
+                continue;
+            }
+            items.push(group(name, count));
             items.push(KeyedView::new(
                 name,
                 work_list(rows, "Nothing here.", context),
             ));
         }
-        if self.nav.agents_next.is_some() {
+        if total > shown {
+            items.push(KeyedView::new(
+                "page",
+                Button::new()
+                    .on_click(context.message(Message::Shell(ShellMsg::Now(NowMsg::More))))
+                    .content("Show more"),
+            ));
+        } else if self.nav.agents_next.is_some() {
             items.push(KeyedView::new(
                 "more",
                 Button::new()
