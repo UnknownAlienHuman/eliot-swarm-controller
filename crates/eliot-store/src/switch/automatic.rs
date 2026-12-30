@@ -170,7 +170,8 @@ impl Store {
              FROM agents a
              LEFT JOIN broken_native_sessions b ON b.agent=a.id AND b.generation=a.generation
              LEFT JOIN events e ON e.seq=(
-                SELECT MAX(f.seq) FROM events f WHERE f.agent=a.id AND f.generation=a.generation
+                SELECT MAX(f.seq) FROM events f INDEXED BY events_handoff_refusals
+                 WHERE f.agent=a.id AND f.generation=a.generation
                   AND f.kind IN ('provider.response_withheld','provider.cyber_policy_refused')
                   AND f.source='daemon' AND json_extract(f.data,'$.turn_id')=(
                     SELECT t.turn_id FROM turns t WHERE t.agent=a.id AND t.generation=a.generation
