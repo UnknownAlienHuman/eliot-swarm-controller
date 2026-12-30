@@ -25,7 +25,6 @@ mod launch_refusal;
 mod online_backup;
 use eliot_core::ErrorCode;
 pub use launch_queue::{LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch};
-pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
 pub use cleanup::{
     DueGitResourceHead, GitParkReason, GitRemovalOutcome, GitResource, OriginSweepInput,

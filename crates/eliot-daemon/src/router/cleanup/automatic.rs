@@ -5,7 +5,6 @@ pub(in crate::router) struct AutomaticCleanupState {
     inventory_changed: Arc<tokio::sync::Notify>,
     owner_decision_worktrees: usize,
     last_sweep: Option<AutomaticCleanupSweep>,
-    runtime_retention: crate::update_backup::RuntimeRetention,
 }
 impl Router {
     pub(in crate::router) fn automatic_cleanup_view(
@@ -42,12 +41,11 @@ impl Router {
             .inventory_changed
             .clone()
     }
-    pub(crate) async fn sweep_runtime_retention(&self) -> Result<()> {
+    pub(crate) async fn sweep_runtime_temp(&self) -> Result<()> {
         let config = crate::config::load_automation_config(&self.inner.data_root)?;
         if config.auto_cleanup_policy() != AutomaticCleanupPolicy::Enabled {
             return Ok(());
         }
-        let retention_ms = crate::common::parse_positive_duration_ms(&config.auto_cleanup_after)?;
         let policy = self.secret_policy_snapshot();
         #[cfg(windows)]
         {
@@ -55,32 +53,10 @@ impl Router {
             self.report_acl_repairs(&policy, &self.inner.data_root, removed)
                 .await;
         }
-        let mut retention = std::mem::take(
-            &mut self
-                .inner
-                .automatic_cleanup
-                .lock_recover()
-                .runtime_retention,
-        );
         let root = self.inner.data_root.clone();
-        let store = self.inner.store.clone();
-        let (retention, result) = tokio::task::spawn_blocking(move || {
-            let result = crate::update_backup::sweep_runtime_retention(
-                &root,
-                &store,
-                &mut retention,
-                retention_ms,
-                &policy,
-            );
-            (retention, result)
-        })
-        .await
-        .map_err(|_| Error::new(ErrorCode::Internal, "Runtime retention sweep stopped"))?;
-        self.inner
-            .automatic_cleanup
-            .lock_recover()
-            .runtime_retention = retention;
-        result
+        tokio::task::spawn_blocking(move || crate::runtime_temp::sweep(&root, &policy))
+            .await
+            .map_err(|_| Error::new(ErrorCode::Internal, "Runtime temp cleanup stopped"))?
     }
 
     pub(crate) async fn auto_cleanup_worktrees(&self) -> Result<Option<i64>> {

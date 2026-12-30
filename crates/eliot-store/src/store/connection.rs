@@ -138,17 +138,13 @@ pub(crate) const WRITER_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) struct WriterRecovery {
     pub(crate) incident: Ulid,
     pub(crate) probe_at: Instant,
-    pub(crate) undo_failed_seal: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct WriterFault {
     pub(crate) corrupt: Cell<bool>,
     pub(crate) recovery: Cell<Option<WriterRecovery>>,
-    /// Set once the restart seal closes the writer (PRAGMA query_only).
-    /// Reads stay available; later writes are refused before SQL so a
-    /// post-seal attempt never reaches SQLite or its error observer.
-    pub(crate) sealed: Cell<bool>,
+    pub(crate) restarting: Cell<bool>,
 }
 
 impl WriterFault {
@@ -168,7 +164,6 @@ impl WriterFault {
             self.recovery.set(Some(WriterRecovery {
                 incident: Ulid::generate(),
                 probe_at: Instant::now() + WRITER_PROBE_INTERVAL,
-                undo_failed_seal: false,
             }));
         }
     }
@@ -423,7 +418,7 @@ impl Store {
 
     pub(crate) fn ensure_writer_healthy(&self) -> Result<()> {
         self.write_faulted.ensure_not_corrupt()?;
-        if self.write_faulted.sealed.get() {
+        if self.write_faulted.restarting.get() {
             return Err(Error::new(
                 ErrorCode::Unavailable,
                 "Store writer is closed for restart; retry with the original operation ID",

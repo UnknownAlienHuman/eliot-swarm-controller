@@ -33,8 +33,8 @@ pub(super) async fn run_project_operations(
     let mut cleanup_due: Option<i64> = None;
     let cleanup_wake = router.cleanup_wake();
     let mut runtime_task: Option<JoinHandle<Result<()>>> = None;
-    // Journal retention advances one filesystem chain per turn, independently
-    // of the Store's artifact inventory and its retention deadlines.
+    // Old private Runtime temp directories are reclaimed independently of
+    // the Store's artifact inventory and its retention deadlines.
     let mut runtime_turn = tokio::time::interval(Duration::from_secs(60));
     runtime_turn.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut config_error = None;
@@ -84,13 +84,13 @@ pub(super) async fn run_project_operations(
             _ = runtime_turn.tick(), if runtime_task.is_none() => {
                 if cleanup_config.is_some() {
                     let router = router.clone();
-                    runtime_task = Some(tokio::spawn(async move { router.sweep_runtime_retention().await }));
+                    runtime_task = Some(tokio::spawn(async move { router.sweep_runtime_temp().await }));
                 }
             }
             completed = wait_for_task(&mut runtime_task) => {
                 runtime_task = None;
                 if let Ok(Err(error)) = completed {
-                    logging::record(&policy, "daemon.runtime_retention_failed", &[], Some(&error));
+                    logging::record(&policy, "daemon.runtime_temp_cleanup_failed", &[], Some(&error));
                 }
             }
             changed = launches.changed() => {

@@ -85,13 +85,6 @@ pub struct Sending {
     digest: [u8; 32],
 }
 
-impl Sending {
-    /// Read-only access to the payload digest for restore proofs.
-    pub fn digest(&self) -> &[u8; 32] {
-        &self.digest
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Batch {
     Agent {
@@ -106,16 +99,6 @@ pub enum Batch {
 }
 
 impl Batch {
-    fn diagnostics_only(&self) -> bool {
-        let events = match self {
-            Self::Agent { batch, .. } | Self::Child { batch, .. } => &batch.events,
-            Self::Task(batch) => &batch.events,
-        };
-        events
-            .iter()
-            .all(|e| e.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT)
-    }
-
     fn belongs_to(&self, binding: &Binding, producer_owned: bool) -> bool {
         match self {
             Self::Agent { batch, .. } => identifies_agent(&binding.scope, batch),
@@ -174,43 +157,6 @@ enum Record {
 #[derive(Clone)]
 pub struct Journal(Arc<Mutex<State>>);
 
-pub enum RestoreRecord<'a> {
-    Start,
-    Command(&'a Sending),
-    Source {
-        frame: u64,
-        batch: &'a Batch,
-        receipt: SourceReceipt,
-    },
-}
-
-#[derive(Clone, Copy)]
-pub enum SourceReceipt {
-    Pending,
-    Acknowledged { first_seq: i64, last_seq: i64 },
-    Rejected,
-}
-
-impl SourceReceipt {
-    pub fn acknowledged_range(self) -> Option<(i64, i64)> {
-        match self {
-            Self::Acknowledged {
-                first_seq,
-                last_seq,
-            } => Some((first_seq, last_seq)),
-            Self::Pending | Self::Rejected => None,
-        }
-    }
-}
-
-type RestoreProof<'a> = dyn FnMut(&Binding, RestoreRecord<'_>) -> Result<Option<BatchAck>> + 'a;
-
-struct RestoreScan<'a> {
-    last_part: u64,
-    validate_file: &'a dyn Fn(&Path) -> Result<()>,
-    prove: &'a mut RestoreProof<'a>,
-}
-
 struct State {
     root: File,
     path: PathBuf,
@@ -234,63 +180,6 @@ struct PendingSource {
 }
 
 impl Journal {
-    /// Verify the whole chain without truncation before repairing lost ACKs.
-    /// The base lock excludes writers from the same chain throughout recovery.
-    /// For a pending source, the verifier may return no ACK only when it has
-    /// independently proved the publisher is closed. That frame stays intact.
-    /// ACKs and rejections both visit the verifier before settling their frame.
-    pub fn reconcile_restore(
-        path: &Path,
-        last_part: u64,
-        validate_file: impl Fn(&Path) -> Result<()>,
-        prove: impl FnMut(&Binding, RestoreRecord<'_>) -> Result<Option<BatchAck>>,
-    ) -> Result<()> {
-        Self::reconcile_restore_guarded(path, last_part, validate_file, prove, || Ok(()))
-    }
-
-    /// Online retirement must yield to an updater between durable ACKs. A
-    /// refused guard leaves the remaining frames pending for the next scan.
-    pub fn reconcile_restore_guarded<G>(
-        path: &Path,
-        last_part: u64,
-        validate_file: impl Fn(&Path) -> Result<()>,
-        mut prove: impl FnMut(&Binding, RestoreRecord<'_>) -> Result<Option<BatchAck>>,
-        mut before_append: impl FnMut() -> Result<G>,
-    ) -> Result<()> {
-        validate_file(path)?;
-        let mut root = private_file().open(path).map_err(|_| journal_io())?;
-        root.try_lock().map_err(|_| journal_io())?;
-        let binding = Binding::read(&mut root)?;
-        let mut state = State::new(root, path, binding);
-        prove(&state.binding, RestoreRecord::Start)?;
-        state.refresh(Some(&mut RestoreScan {
-            last_part,
-            validate_file: &validate_file,
-            prove: &mut prove,
-        }))?;
-        for command in state.commands.values() {
-            prove(&state.binding, RestoreRecord::Command(command))?;
-        }
-        let mut acknowledgements = Vec::new();
-        for (&seq, pending) in &state.pending {
-            if let Some(ack) = prove(
-                &state.binding,
-                RestoreRecord::Source {
-                    frame: seq,
-                    batch: &pending.batch,
-                    receipt: SourceReceipt::Pending,
-                },
-            )? {
-                acknowledgements.push((seq, pending.digest, ack));
-            }
-        }
-        for (seq, digest, ack) in acknowledgements {
-            let _guard = before_append()?;
-            state.append(ack_record(seq, digest, &ack))?;
-        }
-        Ok(())
-    }
-
     pub async fn open(path: PathBuf, binding: Binding, create: bool) -> Result<Option<Self>> {
         blocking(move || {
             State::open(&path, binding, create)
@@ -639,7 +528,7 @@ impl State {
         }
         // Keep the original lock carrier even when the writer changes parts.
         self.root.lock().map_err(|_| journal_io())?;
-        let result = self.refresh(None).and_then(|()| action(self));
+        let result = self.refresh().and_then(|()| action(self));
         if self.root.unlock().is_err() {
             self.faulted = true;
             return Err(journal_io());
@@ -647,31 +536,15 @@ impl State {
         result
     }
 
-    fn refresh(&mut self, mut restore: Option<&mut RestoreScan<'_>>) -> Result<()> {
+    fn refresh(&mut self) -> Result<()> {
         loop {
-            self.read_part(restore.as_deref_mut())?;
+            self.read_part()?;
             if !self.rolled {
-                if let Some(scan) = restore
-                    && self.part_number < scan.last_part
-                {
-                    // Rollover durably creates an empty next file before linking it.
-                    let path = self.next_part_path();
-                    if scan.last_part != self.part_number + 1 || part_length(&path)? != Some(0) {
-                        return Err(integrity("Runtime journal has an unlinked segment"));
-                    }
-                    (scan.validate_file)(&path)?;
-                }
                 return Ok(());
             }
             let path = self.next_part_path();
             let length = part_length(&path)?
                 .ok_or_else(|| integrity("Runtime journal is missing a linked segment"))?;
-            if let Some(scan) = restore.as_deref() {
-                if self.part_number >= scan.last_part {
-                    return Err(integrity("Runtime journal segment appeared during restore"));
-                }
-                (scan.validate_file)(&path)?;
-            }
             self.attach_part(&path, length)?;
         }
     }
@@ -718,7 +591,7 @@ impl State {
         self.write_binding()
     }
 
-    fn read_part(&mut self, mut restore: Option<&mut RestoreScan<'_>>) -> Result<()> {
+    fn read_part(&mut self) -> Result<()> {
         let length = self.active().metadata().map_err(|_| journal_io())?.len();
         // A legacy segment can already occupy MAX_BYTES when linked.
         let physical_limit = MAX_BYTES + (HEADER_BYTES + ROLLOVER.len()) as u64;
@@ -735,23 +608,20 @@ impl State {
             let seq = self.seq + 1;
             let start = self.end;
             let frame = read_frame(self.active(), length, start, seq).map_err(|error| {
-                if restore.is_none() && error.code == ErrorCode::SourceIntegrity {
+                if error.code == ErrorCode::SourceIntegrity {
                     error.with_where(DAMAGED_FRAME)
                 } else {
                     error
                 }
             })?;
             let Some((record, frame_end)) = frame else {
-                if restore.is_some() {
-                    return Err(integrity("Runtime restore journal has an incomplete frame"));
-                }
                 return self.cut_incomplete_tail(length);
             };
             let rollover = matches!(record, Record::Rollover);
             if (rollover && frame_end != length) || (!rollover && frame_end > MAX_BYTES) {
                 return Err(integrity("Runtime journal segment boundary is invalid"));
             }
-            self.observe(seq, record, frame_end - start, restore.as_deref_mut())?;
+            self.observe(seq, record, frame_end - start)?;
             self.seq = seq;
             self.end = frame_end;
         }
@@ -815,7 +685,7 @@ impl State {
         let size = payload.len();
         let bytes = (HEADER_BYTES + size) as u64;
         let seq = self.seq + 1;
-        self.observe(seq, record, bytes, None)?;
+        self.observe(seq, record, bytes)?;
         let mut header = [0; HEADER_BYTES];
         header[..8].copy_from_slice(MAGIC);
         header[8..16].copy_from_slice(&seq.to_le_bytes());
@@ -839,13 +709,7 @@ impl State {
         Ok(seq)
     }
 
-    fn observe(
-        &mut self,
-        seq: u64,
-        record: Record,
-        bytes: u64,
-        restore: Option<&mut RestoreScan<'_>>,
-    ) -> Result<()> {
+    fn observe(&mut self, seq: u64, record: Record, bytes: u64) -> Result<()> {
         match record {
             Record::Binding { binding } if self.end == 0 && binding == self.binding => Ok(()),
             Record::Binding { .. } => Err(integrity(
@@ -917,23 +781,6 @@ impl State {
                         "Runtime journal ACK does not identify its exact batch",
                     ));
                 }
-                // A settled counter increment has no Event range to prove.
-                // Pending frames and legacy positive ranges still require Store proof.
-                if let Some(scan) = restore
-                    && !(first_seq == 0 && self.pending[&source_frame].batch.diagnostics_only())
-                {
-                    (scan.prove)(
-                        &self.binding,
-                        RestoreRecord::Source {
-                            frame: source_frame,
-                            batch: &self.pending[&source_frame].batch,
-                            receipt: SourceReceipt::Acknowledged {
-                                first_seq,
-                                last_seq,
-                            },
-                        },
-                    )?;
-                }
                 self.settle_source(source_frame);
                 Ok(())
             }
@@ -949,16 +796,6 @@ impl State {
                     return Err(integrity(
                         "Runtime journal rejection does not identify its exact batch",
                     ));
-                }
-                if let Some(scan) = restore {
-                    (scan.prove)(
-                        &self.binding,
-                        RestoreRecord::Source {
-                            frame: source_frame,
-                            batch: &self.pending[&source_frame].batch,
-                            receipt: SourceReceipt::Rejected,
-                        },
-                    )?;
                 }
                 self.settle_source(source_frame);
                 Ok(())

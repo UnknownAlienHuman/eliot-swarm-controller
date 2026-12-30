@@ -485,7 +485,7 @@ impl PluginHost {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(temp) = runtime_temp {
-            command.envs(crate::update_backup::RUNTIME_TEMP_VARIABLES.map(|name| (name, temp)));
+            command.envs(crate::runtime_temp::RUNTIME_TEMP_VARIABLES.map(|name| (name, temp)));
         }
         #[cfg(windows)]
         if crash_nonce_stdin && let Some(path) = std::env::var_os("PATH") {

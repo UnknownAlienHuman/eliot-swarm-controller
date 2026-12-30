@@ -364,65 +364,6 @@ fn record_maintenance_result(
     }
 }
 
-/// Reclaim stale update backups as supervised maintenance after daemon
-/// readiness. Filesystem traversal, unlink and directory sync must not run on
-/// the async runtime threads that serve status and work.
-async fn run_stale_update_backup_sweep(
-    data_root: PathBuf,
-    router: crate::router::Router,
-    policy: Arc<SecretPolicy>,
-) -> Result<()> {
-    let result = tokio::task::spawn_blocking(move || {
-        crate::update_backup::discard_stale_update_backups(&data_root, |_| {
-            router.try_update_sidecar_cleanup()
-        })
-    })
-    .await;
-    match result {
-        Ok(Ok(sweep)) => {
-            for discard in &sweep.discarded {
-                let bytes = discard.bytes.to_string();
-                logging::record(
-                    &policy,
-                    "daemon.stale_update_backup_discarded",
-                    &[("update", discard.id.as_str()), ("bytes", bytes.as_str())],
-                    None,
-                );
-            }
-            for (id, reason) in &sweep.failed {
-                logging::record(
-                    &policy,
-                    "daemon.stale_update_backup_retained",
-                    &[("update", id.as_str()), ("reason", reason.as_str())],
-                    None,
-                );
-            }
-        }
-        Ok(Err(error)) => logging::record(
-            &policy,
-            "daemon.stale_update_backup_sweep_failed",
-            &[
-                ("producer", "daemon.maintenance"),
-                ("method", "update_backup.sweep"),
-            ],
-            Some(&error),
-        ),
-        Err(error) => {
-            let error = maintenance_join_error("stale update backup sweep", &error);
-            logging::record(
-                &policy,
-                "daemon.stale_update_backup_sweep_failed",
-                &[
-                    ("producer", "daemon.maintenance"),
-                    ("method", "update_backup.sweep"),
-                ],
-                Some(&error),
-            );
-        }
-    }
-    Ok(())
-}
-
 async fn run_retention(
     store: crate::rpc_latency::StoreHandle,
     router: crate::router::Router,
@@ -441,7 +382,6 @@ async fn run_retention(
     );
     git_gc.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut recovery = tokio::task::JoinSet::<Result<()>>::new();
-    let mut stale_backup_sweep = tokio::task::JoinSet::<Result<()>>::new();
     let mut boot = true;
     // Tokio's first tick is immediate: do one bounded startup pass, then keep
     // the configured cadence for subsequent passes.
@@ -455,10 +395,6 @@ async fn run_retention(
                 {
                     logging::record(&policy, "daemon.custody_recovery_failed", &[], Some(&error));
                 }
-                continue;
-            }
-            Some(joined) = stale_backup_sweep.join_next(), if !stale_backup_sweep.is_empty() => {
-                record_stale_update_backup_task(&policy, joined);
                 continue;
             }
             _ = git_gc.tick() => {
@@ -479,16 +415,6 @@ async fn run_retention(
         }
         if *shutdown.borrow() {
             break;
-        }
-        // Reuse the existing maintenance cadence. A slow sweep stays off the
-        // runtime threads and never overlaps the prior pass.
-        if stale_backup_sweep.is_empty() {
-            let data_root = data_root.clone();
-            let router = router.clone();
-            let policy = Arc::clone(&policy);
-            stale_backup_sweep.spawn(async move {
-                run_stale_update_backup_sweep(data_root, router, policy).await
-            });
         }
         if recovery.is_empty() {
             let router = router.clone();
@@ -547,32 +473,5 @@ async fn run_retention(
         // Also re-arm failed reads and waits when no handle could be pinned.
         router.custody_wake().notify_one();
     }
-    drain_stale_update_backup_tasks(&mut stale_backup_sweep, &policy).await;
     Ok(())
-}
-
-fn record_stale_update_backup_task(
-    policy: &SecretPolicy,
-    joined: std::result::Result<Result<()>, tokio::task::JoinError>,
-) {
-    if let Err(error) = joined
-        .map_err(|error| maintenance_join_error("stale update backup sweep", &error))
-        .and_then(|result| result)
-    {
-        logging::record(
-            policy,
-            "daemon.stale_update_backup_sweep_failed",
-            &[],
-            Some(&error),
-        );
-    }
-}
-
-async fn drain_stale_update_backup_tasks(
-    tasks: &mut tokio::task::JoinSet<Result<()>>,
-    policy: &SecretPolicy,
-) {
-    while let Some(joined) = tasks.join_next().await {
-        record_stale_update_backup_task(policy, joined);
-    }
 }

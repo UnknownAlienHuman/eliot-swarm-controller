@@ -275,7 +275,6 @@ async fn run_with_update(
     if let Ok(id) = std::env::var("ELIOT_SUPERVISOR_LAUNCH") {
         let image = data_dir.supervisor_image()?;
         if image.id != id
-            || image.attempt.as_deref() != attempt
             || Some(image.sha256.as_str()) != build_identity.executable_sha256.as_deref()
         {
             return Err(Error::new(
@@ -283,27 +282,6 @@ async fn run_with_update(
                 "superseded supervisor launch",
             ));
         }
-    }
-    crate::update_backup::resume_store_replacement(
-        &data_dir,
-        &daemon_lock,
-        build_identity.executable_sha256.as_deref(),
-        attempt,
-    )
-    .map_err(|error| {
-        Error::new(
-            error.code,
-            format!("{}. Dispatch is closed. Preserve the Store restore marker, backup and parked sidecars.", error.message),
-        )
-        .with_where("update.rollback.store_replacement")
-    })?;
-    if let Some(attempt) = attempt {
-        crate::update_backup::verify_update_backup(data_dir.path(), attempt)?;
-        crate::update_backup::record_update_candidate_attempt(
-            data_dir.path(),
-            attempt,
-            build_identity.executable_sha256.as_deref(),
-        )?;
     }
     data_dir.initialize_retention_config(&daemon_lock)?;
     let unavailable = "unavailable";
@@ -438,14 +416,7 @@ async fn run_owned(
     removed: Vec<crate::platform::ForeignDataDirAce>,
     agent_mcp_url: Option<String>,
 ) -> Result<bool> {
-    let runtime = initialize_runtime(
-        data_dir,
-        policy,
-        daemon_config,
-        agent_mcp_url,
-        attempt.is_some(),
-    )
-    .await?;
+    let runtime = initialize_runtime(data_dir, policy, daemon_config, agent_mcp_url).await?;
     let watchdog = watch_writer(data_dir.path(), &runtime)?;
     runtime
         .router
@@ -611,7 +582,6 @@ fn restart_after_stall(root: &Path) -> Result<()> {
 
 /// Validated startup state handed from initialization to the spawn phase.
 struct DaemonRuntime {
-    conversion_backup: Option<crate::update_backup::DirectConversion>,
     store: crate::rpc_latency::StoreHandle,
     router: Router,
     workspaces: crate::workspaces::WorkspaceManager,
@@ -650,7 +620,6 @@ async fn initialize_runtime(
     policy: Arc<SecretPolicy>,
     daemon_config: crate::config::DaemonConfig,
     agent_mcp_url: Option<String>,
-    rollback: bool,
 ) -> Result<DaemonRuntime> {
     let store_path = data_dir.path().join("eliot.db");
     crate::platform::data_dir::validate_store_files(data_dir.path())?;
@@ -658,10 +627,8 @@ async fn initialize_runtime(
     // Open and migrate SQLite on a blocking worker before starting admission.
     let open_path = store_path.clone();
     let open_policy = policy.clone();
-    let root = data_dir.path().to_owned();
-    let (mut store, conversion_backup) = tokio::task::spawn_blocking(move || {
-        let mut backup = None;
-        let store = eliot_store::Store::open_with_observer(
+    let mut store = tokio::task::spawn_blocking(move || {
+        eliot_store::Store::open_with_observer(
             &open_path,
             |phase| {
                 let code = match phase {
@@ -674,12 +641,6 @@ async fn initialize_runtime(
                 logging::record(&open_policy, code, &[], None);
             },
             |store, source| {
-                let plan = crate::update_backup::UpdatePlan::new(
-                    source,
-                    eliot_store::Store::SCHEMA_VERSION,
-                    rollback,
-                )?;
-                backup = plan.before_migration(&root, store)?;
                 if (1..249).contains(&source) {
                     for process in store.legacy_task_processes()? {
                         #[cfg(windows)]
@@ -710,11 +671,7 @@ async fn initialize_runtime(
                 error.with_where("daemon.startup.store_schema")
             }
             _ => error,
-        })?;
-        if rollback {
-            crate::update_backup::check_store_readback(&store)?;
-        }
-        Ok::<_, Error>((store, backup))
+        })
     })
     .await
     .map_err(|error| {
@@ -726,19 +683,6 @@ async fn initialize_runtime(
             Some(&evidence),
         );
         Error::new(ErrorCode::Internal, "startup Store open did not complete")
-    })??;
-    let restore_root = data_dir.path().to_owned();
-    let restore_policy = policy.clone();
-    let mut store = tokio::task::spawn_blocking(move || {
-        crate::update_backup::recover_runtime_restore(&restore_root, &mut store, &restore_policy)?;
-        Ok::<_, Error>(store)
-    })
-    .await
-    .map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "Runtime restore worker did not complete",
-        )
     })??;
     store.retire_completed_review_assignments()?;
     crate::config::load_automation_config(data_dir.path()).map_err(startup_config_failure)?;
@@ -903,7 +847,6 @@ async fn initialize_runtime(
         store.set_hierarchy_limits(daemon_config.limits)?;
     }
     Ok(DaemonRuntime {
-        conversion_backup,
         store,
         router,
         workspaces,
@@ -925,7 +868,6 @@ async fn spawn_workers(
     attempt: Option<&str>,
 ) -> Result<DaemonSupervision> {
     let DaemonRuntime {
-        conversion_backup,
         store,
         router,
         workspaces,
@@ -939,32 +881,14 @@ async fn spawn_workers(
     let bus = capacity.bus.clone();
     let listener = IpcListener::bind(data_dir, daemon_lock).await?;
     logging::record(&policy, "daemon.ipc_bound", &[], None);
-    let info = {
-        let _publication = attempt
-            .map(|id| crate::update_backup::lock_update_publication(data_dir.path(), id))
-            .transpose()?;
-        // This durable endpoint change is the admission boundary. Boot
-        // recovery workers, automation and RPC handling all follow it.
-        data_dir.publish_daemon(
-            daemon_lock,
-            listener.endpoint(),
-            env!("ELIOT_BUILD_VERSION"),
-            #[cfg(windows)]
-            DESKTOP.get().is_some_and(|d| d.0),
-        )?
-    };
+    let info = data_dir.publish_daemon(
+        daemon_lock,
+        listener.endpoint(),
+        env!("ELIOT_BUILD_VERSION"),
+        #[cfg(windows)]
+        DESKTOP.get().is_some_and(|d| d.0),
+    )?;
     logging::record(&policy, "daemon.ready", &[("boot_id", &info.boot_id)], None);
-    if let Some(binding) = conversion_backup
-        && let Err(error) = binding.published(data_dir.path())
-    {
-        logging::record(
-            &policy,
-            "daemon.conversion_backup_retained",
-            &[("id", &binding.id)],
-            Some(&error),
-        );
-    }
-
     let cloud_mcp_shutdown = CancellationToken::new();
     let mut cloud_mcp_tasks = JoinSet::new();
     if let Some(config) = cloud_mcp_config {

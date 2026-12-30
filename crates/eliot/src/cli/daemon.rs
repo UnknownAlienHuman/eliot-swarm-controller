@@ -39,7 +39,14 @@ pub(crate) async fn run_daemon(
                 "--foreground and --id are invalid with daemon update",
             ));
         }
-        return super::update::run_interrupting(release, data_dir, wait_seconds, json_output).await;
+        return Box::pin(super::update::run(
+            release,
+            data_dir,
+            wait_seconds,
+            true,
+            json_output,
+        ))
+        .await;
     }
     let foreground = args.foreground;
     if matches!(
@@ -82,16 +89,6 @@ pub(crate) async fn run_daemon(
     }
     match args.action {
         Some(DaemonAction::Update {
-            health_decision: Some(restart_id),
-            ..
-        }) => {
-            if id.is_some() {
-                return Err(Failure::new(2, "--id is invalid with --health-decision"));
-            }
-            super::update::read_health_decision(&data_dir, &restart_id, json_output)
-        }
-
-        Some(DaemonAction::Update {
             cancel: Some(restart_id),
             ..
         }) => {
@@ -111,11 +108,18 @@ pub(crate) async fn run_daemon(
             if id.is_some() {
                 return Err(Failure::new(2, "--id is not valid with daemon update"));
             }
-            super::update::run(release, data_dir, wait_seconds, json_output).await
+            Box::pin(super::update::run(
+                release,
+                data_dir,
+                wait_seconds,
+                false,
+                json_output,
+            ))
+            .await
         }
         Some(DaemonAction::Update { .. }) => Err(Failure::new(
             2,
-            "daemon update requires a release, --cancel or --health-decision",
+            "daemon update requires a release or --cancel",
         )),
         Some(DaemonAction::Stop(args)) => {
             if args.drain == args.force {

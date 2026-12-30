@@ -424,9 +424,6 @@ impl Store {
             if !self.connection.is_autocommit() {
                 db!(self.connection.execute_batch("ROLLBACK"), "ROLLBACK");
             }
-            if recovery.undo_failed_seal {
-                db!(self.connection.pragma_update(None, "query_only", false));
-            }
             let wait = eliot_core::api::OwnerWait {
                 reason: "The Store writer recovered after a persistence failure".to_owned(),
                 next_step: "Swarm resumed writes. Retained operations can be checked by their original IDs.".to_owned(),
@@ -458,32 +455,6 @@ impl Store {
             return Ok(());
         }
         self.task_write(|tx| sync_owner_wait_tx(tx, subject, wait, now))
-    }
-
-    /// Include vanished chains in the same round-robin sweep as on-disk journals.
-    pub fn next_runtime_retention_wait(&self, after: Option<&str>) -> Result<Option<String>> {
-        self.ensure_committed_reads()?;
-        const PREFIX: &str = "runtime-journal:retention:";
-        Ok(db!(self.connection.query_row(
-            "SELECT subject FROM supervisor_waits WHERE subject GLOB 'runtime-journal:retention:runtime-*.journal'
-             ORDER BY subject<=?1, subject LIMIT 1",
-            [format!("{PREFIX}{}", after.unwrap_or_default())],
-            |row| row.get::<_, String>(0),
-        ).optional()).map(|s| s[PREFIX.len()..].to_owned()))
-    }
-
-    pub fn runtime_retention_wait_matches(
-        &self,
-        journal: &str,
-        wait: Option<&eliot_core::api::OwnerWait>,
-    ) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        Ok(owner_wait_on(
-            &self.connection,
-            &format!("runtime-journal:retention:{journal}"),
-        )?
-        .as_ref()
-            == wait)
     }
 
     pub fn sync_runtime_journal_wait(

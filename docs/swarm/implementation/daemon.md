@@ -110,7 +110,7 @@ Watch — сигнал перечитать, а не журнал. Controller д
 | claimed без завершённого запуска | launch_failed по автомату; Runtime отозванного Attempt отвергается, Workspace не освобождается без остановки |
 | Шаг/команда с неизвестным исходом | Прочитать origin или runtime по сохранённому id, не отправлять эффект вслепую |
 
-Курсор сверки Git хранится в Store. После восстановления backup сначала применяются подтверждённые команды владельца; replay/adopt runtime tails требует точного исходного scope, source receipt и start intent. Старые поколения не оживают до сверки.
+Курсор сверки Git хранится в Store. После запуска применяются подтверждённые команды владельца; runtime journal читается только с исходными scope, source receipt и start intent. Старые поколения не оживают до сверки.
 
 Elapsed timers controller при простое процесса не объявляются истёкшими только по wall clock. После рестарта сначала сверяются runtime, его durable elapsed time и фактические исходы. Сроки, зависящие от календарного времени (Grant, JWT, cron, retention), используют UTC и проверяются после resume/reboot; monotonic counters не сериализуются через reboot. Локальный сон ОС не входит в интервалы runtime по контракту [runtime.md](runtime.md). При подозрительном скачке UTC новые remote-auth действия ждут достоверного времени. Общая классификация сроков и сон описаны в [operations.md](operations.md).
 

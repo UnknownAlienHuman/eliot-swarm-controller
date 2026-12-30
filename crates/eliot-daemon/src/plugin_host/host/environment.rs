@@ -364,7 +364,7 @@ pub(super) fn apply_runtime_environment(
     workspace: &Path,
     temp: Option<&str>,
 ) {
-    crate::update_backup::apply_runtime_temp_environment(environment, temp);
+    crate::runtime_temp::apply_environment(environment, temp);
     // Native launchers can clear the plugin environment. Put the workspace
     // default in the harness environment, preserving any profile override.
     const TARGET: &str = "CARGO_TARGET_DIR";

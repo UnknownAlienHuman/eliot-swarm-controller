@@ -29,6 +29,7 @@ mod redaction;
 mod restart_capacity;
 mod router;
 mod rpc_latency;
+mod runtime_temp;
 pub(crate) mod scripts;
 mod setup;
 mod skill;

@@ -171,6 +171,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
             let result = if let Some(plan) = candidate {
                 let update = &plan.update;
                 verify_candidate(update).and_then(|()| {
+                    crate::operator::backup_store(&root)?;
                     spawn_daemon(
                         &update.binary,
                         &update.cwd,

@@ -134,7 +134,6 @@ impl Store {
         &mut self,
         candidate: &CommandScope,
         now: i64,
-        update_accepted: bool,
         cleanup_root: &str,
     ) -> Result<Option<String>> {
         self.task_write(|tx| {
@@ -163,15 +162,7 @@ impl Store {
             if scope != *candidate {
                 return Err(cleanup_integrity());
             }
-            // Only restart-clean can release a predecessor before handoff.
-            // Ordinary cleanup no longer depends on the candidate daemon once
-            // the Task ends or a successor owns a ready checkout.
             let released = released_workspace_on(tx, &scope, rev)?;
-            if !released && !update_accepted && !cleanup_task_terminal_on(tx, &scope, rev)? {
-                sync_cleanup_update_wait_tx(tx, &scope, now, true)?;
-                return Ok(None);
-            }
-            sync_cleanup_update_wait_tx(tx, &scope, now, false)?;
             let mut removal_wip = None;
             let inherited_authorization = if let Some(id) = id {
                 let (input, raw): (String, String) = db!(tx.query_row(
@@ -264,7 +255,6 @@ impl Store {
         (tip, detached, creating): (&str, Option<&str>, bool),
         boot: &str,
         now: i64,
-        update_accepted: bool,
     ) -> Result<Change<bool>> {
         self.task_write(|tx| {
             let Some(mut step) = read_active_cleanup(tx, id)? else {
@@ -274,17 +264,6 @@ impl Store {
                 return Ok(Change::without_events(false));
             }
             let scope = &step.workspace.scope;
-            if !update_accepted
-                && !released_workspace_on(tx, scope, step.task_rev)?
-                && !cleanup_task_terminal_on(tx, scope, step.task_rev)?
-            {
-                let events =
-                    record_cleanup_wait_tx(tx, id, scope, "planned", "update_acceptance", now)?;
-                return Ok(Change {
-                    value: false,
-                    events,
-                });
-            }
             if !is_git_oid(tip) || step.tip.as_deref().is_some_and(|saved| saved != tip) {
                 return Err(cleanup_integrity());
             }
@@ -963,36 +942,6 @@ fn require_cleanup_writers_closed(tx: &Transaction<'_>, step: &TaskCleanupStep) 
 
 fn wait_key(scope: &CommandScope) -> String {
     format!("task-cleanup:{}", scope.attempt_id)
-}
-
-fn sync_cleanup_update_wait_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    now: i64,
-    blocked: bool,
-) -> Result<()> {
-    let key = wait_key(scope);
-    if blocked {
-        // Before planning there may be no Step. Update acceptance has no deadline.
-        crate::tasks::sync_task_notice_tx(
-            tx,
-            &key,
-            Some(&OwnerWait {
-                reason: "task_cleanup_update_acceptance".to_owned(),
-                next_step: "Swarm will retry Workspace cleanup after this daemon update is accepted and rollback is no longer possible.".to_owned(),
-                next_at_ms: None,
-                owner_action: None,
-            }),
-            now,
-        )?;
-    } else if db!(tx.query_row(
-        "SELECT json_extract(counters,?2) IS 'task_cleanup_update_acceptance' FROM tasks WHERE id=?1",
-        params![scope.task, format!("$.waits.\"{key}\".value.reason")],
-        |row| row.get::<_, bool>(0),
-    )) {
-        crate::tasks::sync_task_notice_tx(tx, &key, None, now)?;
-    }
-    Ok(())
 }
 
 fn record_cleanup_wait_tx(
