@@ -42,6 +42,11 @@ impl DesktopApp {
                     )),
             ),
         ];
+        if query.is_empty()
+            && let Some(local) = self.local_models(context)
+        {
+            items.push(KeyedView::new("local", local));
+        }
         let reply = match self.launch.catalog.as_ref() {
             Some(Ok(reply)) => reply,
             Some(Err(error)) => {
