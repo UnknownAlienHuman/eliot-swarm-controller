@@ -27,7 +27,6 @@ impl OwnerInboxItemSink for Vec<OwnerInboxItem> {
     }
 }
 
-pub(crate) const SWITCH_FENCE_NEEDS_OWNER: &str = "switch_checkout_release_needs_owner";
 /// An unknown artifact fences an ended provider probe's deletion. The
 /// startup recovery attempt already establishes the wait, so the inbox
 /// reports it without a second liveness sample.
@@ -167,7 +166,6 @@ pub(super) fn project_into(
     project_supervisor_waits(connection, now, items, None)?;
     project_handoffs(connection, now, items, &mut liveness, &[])?;
     project_cyber_policy_refusals(connection, now, items, &mut liveness, &[])?;
-    project_switch_fences(connection, now, items, &mut liveness, &[])?;
     project_work_not_in_git(connection, now, items, &mut liveness, &[])?;
     project_probe_recovery_artifacts(connection, now, items, &mut liveness, &[])?;
     if let Some(item) = cleanup_worktrees_item(connection, now)? {
@@ -259,7 +257,6 @@ pub(crate) fn project_item(
             Some(("command", id)) if kind == OwnerInboxKind::Stuck => {
                 (project_unknown_commands, id)
             }
-            Some(("switch", id)) if kind == OwnerInboxKind::Stuck => (project_switch_fences, id),
             Some(("hold", scope)) if kind == OwnerInboxKind::Stuck => (project_holds, scope),
             Some(("artifact", id)) if kind == OwnerInboxKind::Stuck => {
                 (project_probe_recovery_artifacts, id)
@@ -1613,64 +1610,6 @@ fn project_restart_capacity(
     Ok(())
 }
 
-/// A successor is working after a turn that may have left partial effects.
-fn project_switch_fences(
-    db: &Connection,
-    now: i64,
-    items: &mut dyn OwnerInboxItemSink,
-    stats: &mut SwarmLiveness,
-    bindings: &[&dyn ToSql],
-) -> eliot_core::Result<()> {
-    let mut stmt = projection_query(
-        db,
-        "SELECT c.id, c.updated_at
-         FROM (
-             SELECT DISTINCT switch_command
-             FROM switch_checkout_owners
-             WHERE switch_command IS NOT NULL
-         ) fenced
-         CROSS JOIN commands c ON c.id = fenced.switch_command
-         WHERE c.method = 'swarm.switch'
-           AND c.state IN ('unknown','failed','rejected','cancelled')",
-        "c.id = ?1",
-        bindings,
-    )?;
-    let rows = stmt
-        .query_map(bindings, |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-        })
-        .map_err(sql_error!())?;
-    for row in rows {
-        let (id, updated) = row.map_err(sql_error!())?;
-        stats.stuck += 1;
-        *stats
-            .reasons
-            .entry(SWITCH_FENCE_NEEDS_OWNER.to_owned())
-            .or_insert(0) += 1;
-        let choices = vec![
-            action("inspect", "command.get", json!({"id":id})),
-            action(
-                "release_checkout",
-                "command.resolve",
-                json!({"command_id":id,"as":"failed","reason":null}),
-            ),
-        ];
-        let mut projected = item(
-            OwnerInboxKind::Stuck,
-            format!("switch:{id}"),
-            format!("fence:{updated}"),
-            now,
-            updated,
-            SWITCH_FENCE_NEEDS_OWNER,
-            None,
-            choices,
-        );
-        projected.blocks_work = true;
-        items.push(projected);
-    }
-    Ok(())
-}
-
 /// A settled uncertain handoff needs no Owner decision once the recorded
 /// successor ended cleanly: it ran at least one turn, every turn completed,
 /// no command still needs an outcome, and no Goal is active or blocked.
@@ -2133,17 +2072,20 @@ fn project_work_not_in_git(
 ) -> eliot_core::Result<()> {
     let mut stmt = projection_query(
         db,
-        "SELECT c.agent, c.generation, c.state, c.updated_at, c.error,
-                w.requested_branch, c.paths, a.workspace
-         FROM git_checkpoints c CROSS JOIN agents a ON a.id = c.agent AND a.generation = c.generation
-         LEFT JOIN workspaces w ON w.agent = c.agent AND w.target_generation = c.generation
+        "SELECT a.id, json_extract(c.value,'$.generation'), json_extract(c.value,'$.state'),
+                json_extract(c.value,'$.at'), json_extract(c.value,'$.error'),
+                w.requested_branch, json_extract(c.value,'$.paths'), a.workspace
+         FROM agents a JOIN json_each(a.legacy_work,'$.checkpoints') c
+           ON json_extract(c.value,'$.generation')=a.generation
+         LEFT JOIN workspaces w ON w.agent = a.id
+             AND w.target_generation = json_extract(c.value,'$.generation')
          WHERE a.archived = 0
-           AND (c.state = 'failed'
-                OR (c.state = 'snapshot' AND a.state IN ('stopped','lost','failed')))
+           AND (json_extract(c.value,'$.state') = 'failed'
+                OR (json_extract(c.value,'$.state') = 'snapshot' AND a.state IN ('stopped','lost','failed')))
            AND NOT EXISTS(SELECT 1 FROM events x INDEXED BY events_generation_custody
-               WHERE x.kind = 'agent.handed_off' AND x.agent = c.agent
-                 AND x.generation = c.generation)",
-        "c.agent = ?1 AND c.generation = ?2",
+               WHERE x.kind = 'agent.handed_off' AND x.agent = a.id
+                 AND x.generation = json_extract(c.value,'$.generation'))",
+        "a.id = ?1 AND json_extract(c.value,'$.generation') = ?2",
         bindings,
     )?;
     let rows = stmt
@@ -2215,14 +2157,14 @@ fn project_worktree_receipts(
     let mut stmt = projection_query(
         db,
         "SELECT w.agent, w.target_generation, w.updated_at, w.repo_path, w.worktree_path,
-                w.requested_branch, c.checkpoint_ref, w.outcome, c.state IS NULL,
+                w.requested_branch, json_extract(c.value,'$.checkpoint_ref'), w.outcome, c.value IS NULL,
                 CASE WHEN w.phase='ready' THEN w.start_command_id END
          FROM workspaces w JOIN agents a ON a.id = w.agent
-         LEFT JOIN git_checkpoints c
-             ON c.agent = w.agent AND c.generation = w.target_generation
+         LEFT JOIN json_each(a.legacy_work,'$.checkpoints') c
+             ON json_extract(c.value,'$.generation') = w.target_generation
          WHERE ((w.phase = 'removed' AND a.archived = 0
            AND json_extract(w.outcome,'$.result.directory_absent_before_remove') = 1
-           AND (c.state = 'snapshot'
+           AND (json_extract(c.value,'$.state') = 'snapshot'
                 OR (json_extract(w.outcome,'$.last_available_git_observation.dirty') = 1
                     AND (json_extract(w.outcome,'$.work_in_git.observation_seq') IS NULL
                          OR json_extract(w.outcome,'$.work_in_git.dirty_digest') IS NOT

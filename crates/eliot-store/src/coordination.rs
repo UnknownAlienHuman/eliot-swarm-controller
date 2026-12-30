@@ -88,15 +88,6 @@ pub(super) fn orphan_attention_wake_select(messages: &str) -> String {
     )
 }
 
-// Same-generation handoffs can be recorded without sharing the checkout.
-macro_rules! untransferred_resume_lineage_sql {
-    () => {
-        "NOT EXISTS (SELECT 1 FROM handoff_task_lineages h
-            WHERE h.agent=a.id AND h.generation=a.generation AND h.successor_agent IS NOT NULL)"
-    };
-}
-pub(super) use untransferred_resume_lineage_sql;
-
 // Shared by the Inbox projection and the restart fence. The caller binds
 // command c to Agent a and its current generation.
 macro_rules! owner_resume_failure_sql {
@@ -108,9 +99,7 @@ macro_rules! owner_resume_failure_sql {
            AND json_type(a.profile_snapshot,'$._harness_check') IS NULL
            AND NOT EXISTS (SELECT 1 FROM agent_successors s
                WHERE s.agent=a.id AND s.generation=a.generation)
-           AND ",
-            $crate::coordination::untransferred_resume_lineage_sql!(),
-            " AND NOT EXISTS (SELECT 1 FROM commands stop WHERE stop.target=a.id
+           AND NOT EXISTS (SELECT 1 FROM commands stop WHERE stop.target=a.id
                AND stop.generation=a.generation AND stop.verb='stop' AND stop.principal='owner'
                AND stop.state='applied' AND stop.created_at > c.updated_at
                AND json_extract(stop.outcome,'$.process_custody_exit_proven') = 1
@@ -542,9 +531,6 @@ pub(super) fn close_retired_workspace_resume_waits_tx(
                AND m.thread='workspace-resume:a' || a.id
                AND (
                  a.archived=1
-                 OR EXISTS (SELECT 1 FROM handoff_task_lineages h
-                         WHERE h.agent=a.id AND h.generation=a.generation
-                           AND h.successor_agent IS NOT NULL)
                  OR EXISTS (SELECT 1 FROM agent_successors s
                             WHERE s.agent=a.id AND s.generation=a.generation)
                  OR EXISTS (SELECT 1 FROM commands stop
@@ -613,7 +599,7 @@ struct VarSetDigest<'a> {
     note: Option<&'a str>,
 }
 
-fn retained_write_binding(
+pub(super) fn retained_write_binding(
     connection: &rusqlite::Connection,
     principal: &str,
     id: &str,

@@ -926,7 +926,33 @@ impl Store {
             }
             let previous_outcome = encoded_outcome.as_deref().map(decode_json).transpose()?;
             let outcome = if verb == "switch" {
-                previous_outcome.unwrap_or_else(|| json!({}))
+                let mut value = previous_outcome.unwrap_or_else(|| json!({}));
+                // A switch is not resumed on restart. Reject its undispatched
+                // launch through ordinary settlement before the startup queues run.
+                if let Some(launch) = value["launch_command"].as_str()
+                    && let Some(start) = load_command(&tx, launch)?
+                    && start.verb == "launch"
+                    && matches!(start.state, CommandState::Accepted | CommandState::Queued)
+                {
+                    events.extend(
+                        Self::settle_command_tx(
+                            &tx,
+                            launch,
+                            CommandState::Rejected,
+                            Some(json!({"reason":"switch_interrupted"})),
+                            now,
+                            false,
+                        )?
+                        .events,
+                    );
+                    value["launch_state"] = json!(CommandState::Rejected);
+                }
+                value["state"] = json!(CommandState::Unknown);
+                value["error"] = json!(
+                    "Switch interrupted. Check the source and replacement before continuing."
+                );
+                value["next_action"] = json!("inspect_agents");
+                value
             } else if verb == "inject" {
                 context::unknown_claim_outcome(previous_outcome.as_ref(), "daemon_restart")
             } else {
@@ -1156,7 +1182,7 @@ pub(crate) fn read_owner_rules_delivery_on(
         .transpose()
 }
 
-/// Called only after the generation, handoff brief and input-order gates pass.
+/// Called after the generation and input-order gates pass.
 /// Commit the offer with the native dispatch decision so a waiting SEND cannot
 /// reserve the rules or inherit a preparation made for an earlier delivery.
 pub(crate) fn bind_send_owner_rules_tx(

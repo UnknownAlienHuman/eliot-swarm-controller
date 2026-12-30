@@ -265,7 +265,6 @@ fn changes_cleanup_eligibility(router: &Router, event: &eliot_core::Event) -> bo
         | "source.closed"
         | "turn.resolved"
         | "goal.check_custody_closed"
-        | "switch.checkout_released"
         | "project.transferred"
         | "command.resolved"
         | "command.cancelled"

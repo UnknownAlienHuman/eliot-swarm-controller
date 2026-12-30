@@ -49,7 +49,7 @@ pub(super) fn task_account_capacity_blocker_on(
         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task route account is missing"))?;
     let requested = command.map(|scope| CapacityIdentity::TaskAttempt(scope.attempt_id.clone()));
     if let Err(error) =
-        capacity::require_account_room(conn, account_id, account, requested.as_ref(), false, None)
+        capacity::require_account_room(conn, account_id, account, requested.as_ref(), false)
     {
         if error.code == ErrorCode::CapacityUnavailable {
             return Ok(Some(ClaimBlocker {

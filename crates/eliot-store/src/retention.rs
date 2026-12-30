@@ -538,11 +538,6 @@ fn install_command_watches(db: &Connection) -> Result<CommandWatches> {
         ),
         ("project_transfers", "launch_command", "NEW.launch_command"),
         (
-            "switch_checkout_owners",
-            "switch_command",
-            "NEW.switch_command",
-        ),
-        (
             "git_integration_custody",
             "command_id,cleaned",
             "NEW.command_id",
@@ -1420,8 +1415,6 @@ fn command_tree_query(tree: &str) -> String {
                                          json_extract(c.outcome,'$.code'))
                                 IN ('platform_io','store_io','source_integrity'))))
                   OR EXISTS(SELECT 1 FROM project_transfers p WHERE p.launch_command = c.id)
-                  OR EXISTS(SELECT 1 FROM switch_checkout_owners f
-                            WHERE f.switch_command = c.id OR f.switch_command = c.parent_command)
                   OR EXISTS(SELECT 1 FROM git_integration_custody j
                             WHERE j.command_id = c.id AND j.cleaned = 0)),
                 EXISTS(SELECT 1 FROM provider_holds h WHERE h.probe_command = c.id),
@@ -1552,26 +1545,6 @@ fn prune_writes_tx(tx: &Transaction<'_>, batch: WriteRetentionBatch) -> Result<i
 
 const WRITE_AGE: &str = "created_at <= :write_cutoff";
 const WRITE_INCLUDED: &str = "effect_id IS NOT NULL";
-
-// The original writer stored JSON null before applying. A missing intent
-// cannot supply a checkout for this receipt or turn it into a known failure.
-pub(super) const UNKNOWN_RESTORE: &str = "method = 'checkpoint.restore' AND CASE
-    WHEN NOT json_valid(result) THEN 1
-    ELSE json_type(result) = 'null' OR json_extract(result, '$.Err.code') IS 'unknown' END";
-
-pub(super) fn restore_needs_refs(db: &Connection) -> Result<bool> {
-    // The old receipt stores only a digest of the request.
-    // Restoring into another checkout was legal. Preserve candidate refs
-    // without retaining the deleted Agent or blocking unrelated worktrees.
-    db.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM writes WHERE principal='owner' AND {UNKNOWN_RESTORE})"
-        ),
-        [],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
-}
 
 /// Each effect owner exposes the IDs it still needs. A delivery group uses
 /// the admission prefix of every recipient's delivery, including trigger mail.

@@ -242,9 +242,7 @@ impl Router {
                 let Some(command) = store.get_command(&id)? else {
                     continue;
                 };
-                if command.state != CommandState::Accepted
-                    || !is_start_verb(command.verb.as_str())
-                    || !store.recoverable_workspace_start(&id)?
+                if command.state != CommandState::Accepted || !is_start_verb(command.verb.as_str())
                 {
                     continue;
                 }
@@ -671,7 +669,6 @@ impl Router {
                     &candidate.agent,
                     candidate.generation,
                     candidate.turn_id.as_deref(),
-                    &id,
                 )
                 .await?;
             json!({"text": text})

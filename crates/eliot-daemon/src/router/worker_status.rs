@@ -19,7 +19,6 @@ pub(super) const WORKER_NAMES: &[&str] = &[
     "background_wake",
     "catalog_refresh",
     "context_notes",
-    "work_truth",
     "task_exports",
     Router::TASK_CONTROLLER,
     Router::TASK_PUBLICATION,

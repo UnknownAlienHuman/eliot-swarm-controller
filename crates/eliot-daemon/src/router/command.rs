@@ -395,18 +395,6 @@ impl Router {
     /// Returns false after settling a preparation failure.
     async fn prepare_start_workspace(&self, id: &str, command: &Command) -> bool {
         if command.verb == "launch" {
-            let allowed = self
-                .inner
-                .store
-                .read(|snapshot| snapshot.recoverable_workspace_start(id));
-            match allowed {
-                Ok(true) => {}
-                Ok(false) => return false,
-                Err(error) => {
-                    self.abandon_unreadable_command(id, &error).await;
-                    return false;
-                }
-            }
             // Queued and inherited launches can outlive checkout availability.
             // Unregistered children inherit a workspace path as their scope.
             if let Some(project) = command

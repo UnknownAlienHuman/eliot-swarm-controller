@@ -2633,7 +2633,7 @@ impl Store {
             if !observed {
                 update_agent_projection(tx, &next)?;
                 if !resolves_recovered && batch.source == "stream" {
-                    switch::reserve_provider_switch_tx(
+                    switch::queue_provider_switch_tx(
                         tx,
                         &next,
                         native_event,

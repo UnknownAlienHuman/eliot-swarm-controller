@@ -135,22 +135,14 @@ pub(super) fn has_restart_work_on(
 // can recover a planned-update SEND for its exact native binding even when
 // adoption kept its generation. A process-loss SEND still needs an applied
 // Resume admitted after it.
-const RECOVER_ACCEPTED_COMMAND_FILTER: &str =
-    "(((
+const RECOVER_ACCEPTED_COMMAND_FILTER: &str = "(((
        (((state = 'accepted' AND (principal = 'owner' OR verb = 'send'))
           OR (state = 'queued' AND verb = 'send')) AND parent_command IS NULL
         AND selector IS NULL
         AND NOT EXISTS (SELECT 1 FROM workspaces w
             WHERE w.agent = commands.target AND w.start_command_id = commands.id))
        OR (link_kind = 'handoff' AND state IN ('accepted','queued'))
-       OR (verb = 'worktree.remove' AND state = 'queued')
-       OR (link_kind = 'switch' AND ordinal = 0 AND verb = 'launch' AND state = 'accepted'
-           AND EXISTS (SELECT 1 FROM commands p WHERE p.id = commands.parent_command
-                       AND p.method = 'swarm.switch' AND p.state = 'dispatched')
-           AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.agent = commands.target AND w.start_command_id = commands.id))
-       OR (link_kind = 'switch' AND ordinal = 2 AND verb = 'stop' AND state = 'accepted'
-           AND EXISTS (SELECT 1 FROM commands p WHERE p.id = commands.parent_command
-                       AND p.method = 'swarm.switch' AND p.state = 'failed')))
+       OR (verb = 'worktree.remove' AND state = 'queued'))
        AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=commands.id))
        OR (verb = 'send' AND state IN ('accepted', 'queued') AND turn_id IS NULL
            AND EXISTS (SELECT 1 FROM restart_deferred_sends d

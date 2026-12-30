@@ -118,11 +118,13 @@ pub(crate) fn link_handoff_child(
 pub(crate) fn refresh_handoff_parent(
     c: &Connection,
     brief_state: &str,
-    successor_gate: &str,
     updated_at: i64,
     parent: &str,
 ) -> rusqlite::Result<usize> {
-    c.execute("UPDATE commands SET outcome=json_set(outcome,'$.brief_state',?1,'$.successor_gate',?2),updated_at=?3 WHERE id=?4",params![brief_state,successor_gate,updated_at,parent])
+    c.execute(
+        "UPDATE commands SET outcome=json_set(outcome,'$.brief_state',?1),updated_at=?2 WHERE id=?3",
+        params![brief_state, updated_at, parent],
+    )
 }
 
 pub(crate) fn link_selector_child(
@@ -231,93 +233,6 @@ pub(crate) fn prepare_command_deleter<'a>(
     })
 }
 
-pub(crate) fn record_switch_source_stop(
-    c: &Connection,
-    stop_id: &str,
-    switch_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE commands SET args=json_set(args, '$.switch_source_stop_command', ?1)
-                 WHERE id=?2",
-        params![stop_id, switch_id],
-    )
-}
-
-pub(crate) fn link_switch_source_stop(
-    c: &Connection,
-    switch_id: &str,
-    stop_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=3 WHERE id=?2",
-        params![switch_id, stop_id],
-    )
-}
-
-pub(crate) fn set_switch_checkout_args(
-    c: &Connection,
-    args: &str,
-    switch_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE commands SET args=?1 WHERE id=?2",
-        params![args, switch_id],
-    )
-}
-
-pub(crate) fn link_switch_launch(
-    c: &Connection,
-    switch_id: &str,
-    launch_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=0 WHERE id=?2",
-        params![switch_id, launch_id],
-    )
-}
-
-pub(crate) fn link_switch_handoff(
-    c: &Connection,
-    switch_id: &str,
-    handoff_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=1 WHERE id=?2",
-        params![switch_id, handoff_id],
-    )
-}
-
-pub(crate) fn link_switch_disposal(
-    c: &Connection,
-    switch_id: &str,
-    disposal_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE commands SET parent_command=?1,link_kind='switch',ordinal=2 WHERE id=?2",
-        params![switch_id, disposal_id],
-    )
-}
-
-pub(crate) fn refresh_disposal_parent_command(
-    c: &Connection,
-    child: &CommandRecordRaw,
-    updated_at: i64,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE commands SET outcome=json_set(outcome,'$.disposal_state',?2,'$.disposal_reason',
-             json_extract(?4,'$.message')), updated_at=?3
-         WHERE id=?5 AND method='swarm.switch' AND state='failed'
-           AND json_extract(outcome,'$.disposal_command')=?1",
-        params![
-            child.id,
-            child.state,
-            updated_at,
-            child.outcome,
-            child.parent_command
-        ],
-    )
-}
-
 pub(crate) const COMMAND_METHOD: &str = "command.submit";
 
 pub(super) const COMMAND_RECORD_SELECT: &str = command_record_select!();
@@ -328,7 +243,6 @@ pub(crate) struct CommandRecord {
     pub(crate) payload_digest: Vec<u8>,
     pub(crate) parent_command: Option<String>,
     pub(crate) link_kind: Option<String>,
-    pub(crate) ordinal: Option<i64>,
     pub(crate) children_pruned: bool,
     pub(crate) project_binding: Option<String>,
     pub(crate) state: CommandState,
@@ -479,7 +393,6 @@ pub(crate) fn command_from_raw(raw: CommandRecordRaw) -> Result<CommandRecord> {
         payload_digest: raw.payload_digest,
         parent_command: raw.parent_command,
         link_kind: raw.link_kind,
-        ordinal: raw.ordinal,
         children_pruned: raw.children_pruned,
         project_binding: raw.project_binding,
         command: Command {
@@ -935,7 +848,6 @@ pub(crate) fn write_command_state(
     coordination::settle_notice_terminal_tx(tx, &row, state, now)?;
     match row.link_kind.as_deref() {
         Some("handoff") => handoff::refresh_parent_tx(tx, &row, now),
-        Some("switch") => switch::refresh_disposal_parent_tx(tx, &row, state, now),
         _ => Ok(()),
     }
 }

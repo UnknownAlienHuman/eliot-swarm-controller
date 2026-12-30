@@ -91,16 +91,6 @@ fn map_sql_error(
         };
     };
     if matches!(
-        error,
-        rusqlite::Error::SqliteFailure(_, Some(message))
-            if message == "switch_child_id_reserved"
-    ) {
-        return Error::new(
-            ErrorCode::IdConflict,
-            "mutation id is reserved by an unsettled switch",
-        );
-    }
-    if matches!(
         failure.code,
         SqliteCode::DatabaseBusy | SqliteCode::DatabaseLocked
     ) {

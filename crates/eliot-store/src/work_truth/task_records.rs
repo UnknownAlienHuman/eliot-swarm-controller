@@ -9,6 +9,20 @@ pub struct TaskRecordPage {
     pub next_cursor: Option<BindingListCursor>,
 }
 
+const BINDINGS: &str = "WITH bindings(task_command,task_ref,principal) AS (
+    SELECT json_extract(b.value,'$.task_command'),json_extract(b.value,'$.task_ref'),
+           json_extract(b.value,'$.principal')
+    FROM agents a JOIN json_each(a.legacy_work,'$.tasks') b
+    WHERE a.id=?1 AND json_extract(b.value,'$.generation')=?2
+    UNION ALL
+    SELECT c.id,'command:' || c.id,c.principal FROM commands c
+    WHERE c.target=?1 AND c.generation=?2 AND c.verb='send' AND c.state='applied'
+      AND (c.link_kind IS NULL OR c.link_kind IN ('send','handoff'))
+      AND NOT EXISTS(SELECT 1 FROM agents a JOIN json_each(a.legacy_work,'$.tasks') b
+          ON a.id=?1 WHERE json_extract(b.value,'$.generation')=?2
+            AND json_extract(b.value,'$.task_command')=c.id)
+)";
+
 impl Store {
     pub fn task_record_list(&self, request: &BindingListRequest) -> Result<TaskRecordPage> {
         request.validate()?;
@@ -17,8 +31,7 @@ impl Store {
         let agent = parse_agent_id(&request.agent)?;
         let revision: i64 = db
             .query_row(
-                "SELECT COALESCE((SELECT revision FROM git_work_task_revisions
-             WHERE agent=?1 AND generation=?2),0)",
+                &format!("{BINDINGS} SELECT count(*) FROM bindings"),
                 params![agent, request.generation],
                 |row| row.get(0),
             )
@@ -31,11 +44,15 @@ impl Store {
                     "binding.list changed; restart the list",
                 ));
             }
-            let exists = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM git_work_tasks WHERE agent=?1 AND generation=?2 AND task_command=?3)",
-                params![agent, request.generation, cursor.after],
-                |row| row.get::<_, bool>(0),
-            ).map_err(sql_error!())?;
+            let exists = db
+                .query_row(
+                    &format!(
+                        "{BINDINGS} SELECT EXISTS(SELECT 1 FROM bindings WHERE task_command=?3)"
+                    ),
+                    params![agent, request.generation, cursor.after],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sql_error!())?;
             if !exists {
                 return Err(Error::new(
                     ErrorCode::InvalidCursor,
@@ -45,9 +62,7 @@ impl Store {
         }
         let mut statement = db
             .prepare(
-                "SELECT task_command,task_ref,principal FROM git_work_tasks
-             WHERE agent=?1 AND generation=?2 AND task_command>?3
-             ORDER BY task_command LIMIT ?4",
+                &format!("{BINDINGS} SELECT * FROM bindings WHERE task_command>?3 ORDER BY task_command LIMIT ?4"),
             )
             .map_err(sql_error!())?;
         let rows = statement
@@ -101,15 +116,13 @@ impl Store {
         agent: &str,
         generation: i64,
         command: &str,
-    ) -> Result<Option<(String, i64)>> {
+    ) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
         self.connection
             .query_row(
-                "SELECT task_ref, COALESCE((SELECT revision FROM git_work_task_revisions r
-             WHERE r.agent=t.agent AND r.generation=t.generation),0)
-             FROM git_work_tasks t WHERE agent=?1 AND generation=?2 AND task_command=?3",
+                &format!("{BINDINGS} SELECT task_ref FROM bindings WHERE task_command=?3"),
                 params![parse_agent_id(agent)?, generation, command],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sql_error!())

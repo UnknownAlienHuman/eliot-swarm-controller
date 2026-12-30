@@ -106,19 +106,12 @@ impl SwitchLaunch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HandoffReason {
-    /// The Owner or a manager asked for this exact successor.
     Request,
-    /// The Owner or a manager asked routing to choose the successor.
     Routing,
-    /// The source's provider scope is on a quota or rate-limit hold.
     ProviderHold,
-    /// The provider withheld a response from a failed Codex turn.
     ProviderResponseWithheld,
-    /// The provider refused a Codex turn under its structured cyber policy.
     CyberPolicy,
-    /// The source session was lost or failed.
     SessionLost,
-    /// An exact native result established that the retained session is broken.
     SessionBroken,
 }
 
@@ -136,14 +129,8 @@ impl HandoffReason {
     }
 }
 
-/// Router-set launch arg naming the target registration revision the switch
-/// worker verified before preparation. The Store admission transaction
-/// rechecks it, so a revocation between preparation and admission refuses
-/// instead of dispatching under stale authority.
+/// Internal launch fields for Continue in Project.
 pub const SWITCH_PROJECT_REVISION_ARG: &str = "switch_project_revision";
-/// Router-set launch flag admitting the blank source namespace on B when a
-/// switch continues a projectless source. Normal launches can never carry
-/// it: `reject_launch_derived_keys` refuses it from callers.
 pub const SWITCH_BLANK_SCOPE_ARG: &str = "switch_blank_scope";
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -153,7 +140,7 @@ pub struct SwitchRequest {
     pub from: String,
     pub from_generation: i64,
     /// Command stating the task, from any generation of A. Empty, or no longer
-    /// retained, lets Swarm find the task in the Store and the Git task record.
+    /// retained, lets Swarm find the task in the Store.
     #[serde(default)]
     pub task_command: String,
     #[schemars(length(max = super::MAX_HANDOFF_SENDS), extend("uniqueItems" = true))]
@@ -198,53 +185,15 @@ impl SwitchRequest {
                 "switch response binding differs",
             ));
         }
-        if value.warning.as_ref().is_some_and(|warning| {
-            self.launch.profile.as_deref() != Some(warning.profile.as_str())
-                || warning.evidence_seq < 1
-                || warning.expires_at < 0
-        }) {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "switch warning is not bound to its explicit preset or retained evidence",
-            ));
-        }
-        if let Some(handoff) = &value.handoff {
-            let created = value.created.as_ref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "switch handoff has no destination",
-                )
-            })?;
-            let mut expected =
-                self.handoff(&value.handoff_command, &created.agent, created.generation);
-            expected.commands = handoff
-                .transfers
-                .iter()
-                .map(|transfer| transfer.original.clone())
-                .collect();
-            if !expected.commands.starts_with(&self.commands)
-                || super::handoff::validate_send_selection(&expected.commands).is_err()
-            {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "switch reply changed its explicit SEND selection",
-                ));
-            }
-            expected.validate_response(handoff)?;
-        }
-        if value.disposal_command.is_some() != value.disposal_state.is_some()
-            || value.disposal_command.as_ref().is_some_and(|id| {
-                value.state != CommandState::Failed
-                    || value.created.is_none()
-                    || value.handoff.is_some()
-                    || id == &value.launch_command
-                    || id == &value.handoff_command
-                    || crate::validate_command_id(id).is_err()
-            })
+        if let Some(handoff) = &value.handoff
+            && (handoff.id != value.handoff_command
+                || value.created.as_ref().is_none_or(|to| {
+                    to.agent != handoff.to || to.generation != handoff.to_generation
+                }))
         {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
-                "switch successor stop has an invalid binding",
+                "switch destination differs",
             ));
         }
         Ok(())
@@ -274,29 +223,19 @@ pub struct SwitchWarning {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SwitchResponse {
     pub id: String,
     pub from: String,
     pub from_generation: i64,
     pub state: CommandState,
-    /// Frozen before launch preparation or any external work.
     pub launch_command: String,
     pub handoff_command: String,
     pub launch_state: Option<CommandState>,
-    /// Agent allocation is distinct from proven session readiness.
     pub created: Option<SwitchAgent>,
     pub handoff: Option<HandoffResponse>,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_reason: Option<String>,
-    /// The ordinary generation-bound stop admitted for an unused successor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disposal_command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disposal_state: Option<CommandState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disposal_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<Box<crate::RoutingDecision>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

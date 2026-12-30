@@ -56,11 +56,9 @@ impl UpdatePlan {
                     ));
                 }
                 let plan = Self::new(source, candidate, true)?;
-                store.require_legacy_journal_drained()?;
                 Ok(plan)
             })
             .map_err(|error| Error::new(error.code, format!("live Store: {}", error.message)))?;
-        crate::work_truth::legacy_agent_journal_conversion(data.path(), false).await?;
         Ok(plan)
     }
 }

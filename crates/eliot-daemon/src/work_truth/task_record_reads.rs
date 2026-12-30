@@ -8,6 +8,7 @@ use eliot_core::api::{
     TaskSummary, is_git_oid, sha256_hex, task_definition_source_index, task_source_index,
 };
 use eliot_core::{ClaimBlocker, TaskAttempt};
+use serde_json::json;
 
 const MAX_TASK_SECTION_BYTES: usize = 1024 * 1024;
 
@@ -109,6 +110,51 @@ pub(crate) fn task_section_page(
     })
 }
 
+pub(crate) fn message_section(
+    command: &eliot_core::Command,
+    turn: Option<eliot_core::Turn>,
+    request: &BindingGetRequest,
+    policy: &SecretPolicy,
+) -> Result<(String, Option<usize>, String, String)> {
+    let origin = json!({"command_id":command.id,"agent":request.agent,"generation":request.generation,
+        "principal":command.principal,"verb":command.verb,"state":command.state});
+    let text = eliot_store::input_before_owner_rules(command).unwrap_or_default();
+    let journal = turn.and_then(|t| t.final_text).unwrap_or_default();
+    let revision = sha256_hex(json!([origin, text, journal]).to_string().as_bytes());
+    if request.revision.as_ref().is_some_and(|r| r != &revision) {
+        return Err(Error::new(ErrorCode::StaleRevision, "task message changed"));
+    }
+    let section = match request.section.as_str() {
+        "task.md" => text.to_owned(),
+        "journal.md" => journal,
+        "instructions.json" => json!({"original":origin,"corrections":[]}).to_string(),
+        "card.json" => json!({
+            "task_command":command.id, "agent":request.agent,
+            "generation":request.generation, "recorded_at":command.created_at
+        })
+        .to_string(),
+        "manifest" => json!({
+            "original":origin, "task_saved":true, "instructions_saved":true,
+            "corrections_retained":0, "corrections_omitted_at_least":0,
+            "correction_history_incomplete":true, "correction_history_unresolved":false,
+            "sources":[]
+        })
+        .to_string(),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "no saved source for this message",
+            ));
+        }
+    };
+    let (text, next, digest) = text_page(
+        policy.payload_text(&section),
+        request.offset.unwrap_or(0),
+        request.content_digest.as_deref(),
+    )?;
+    Ok((text, next, revision, digest))
+}
+
 pub(crate) async fn read_task_record_section(
     data_root: &Path,
     task_ref: &str,
@@ -174,7 +220,16 @@ pub(crate) async fn read_task_record_section(
             })?;
             read_blob(&git, &root, oid, deadline).await?
         } else {
-            let inputs = task_inputs::read_inputs(&git, &root, &commit, deadline).await?;
+            let inputs: Value = serde_json::from_str(
+                &read_blob(
+                    &git,
+                    &root,
+                    &format!("{commit}:instructions.json"),
+                    deadline,
+                )
+                .await?,
+            )
+            .or_json_error(ErrorCode::SourceIntegrity, "saved instructions malformed")?;
             let referenced = if files.iter().any(|(_, _, _, name)| name == "card.json") {
                 let card: Value = serde_json::from_str(
                     &read_blob(&git, &root, &format!("{commit}:card.json"), deadline).await?,
@@ -200,21 +255,23 @@ pub(crate) async fn read_task_record_section(
             } else {
                 None
             };
-            let omitted = inputs
-                .omitted
-                .values()
-                .copied()
+            let omitted = inputs["omitted"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.values())
+                .filter_map(Value::as_u64)
                 .fold(
-                    inputs.compacted.map_or(0, |omissions| omissions.count),
-                    usize::saturating_add,
+                    inputs["compacted"]["count"].as_u64().unwrap_or(0),
+                    u64::saturating_add,
                 )
-                .max(inputs.compacted_omissions);
+                .max(inputs["compacted_omissions"].as_u64().unwrap_or(0))
+                as usize;
             let manifest = TaskSnapshotManifest {
-                correction_history_incomplete: inputs.history_incomplete
-                    || inputs.original.is_none()
+                correction_history_incomplete: inputs["history_incomplete"] == true
+                    || inputs["original"].is_null()
                     || omitted > 0,
-                correction_history_unresolved: inputs.history_unresolved,
-                corrections_retained: inputs.corrections.len(),
+                correction_history_unresolved: inputs["history_unresolved"] == true,
+                corrections_retained: inputs["corrections"].as_array().map_or(0, Vec::len),
                 corrections_omitted_at_least: omitted,
                 task_saved: files
                     .iter()
@@ -222,14 +279,16 @@ pub(crate) async fn read_task_record_section(
                 instructions_saved: files
                     .iter()
                     .any(|(_, kind, _, name)| kind == "blob" && name == "instructions.json"),
-                original: inputs.original.map(|origin| TaskSnapshotOrigin {
-                    command_id: origin.command_id,
-                    agent: origin.source,
-                    generation: origin.generation,
-                    principal: origin.principal,
-                    verb: origin.verb,
-                    state: origin.state,
-                }),
+                original: if inputs["original"].is_null() {
+                    None
+                } else {
+                    let mut origin = inputs["original"].clone();
+                    origin["agent"] = origin["source"].clone();
+                    Some(
+                        serde_json::from_value::<TaskSnapshotOrigin>(origin)
+                            .or_json_error(ErrorCode::SourceIntegrity, "invalid task origin")?,
+                    )
+                },
                 references_without_saved_content: referenced,
                 sources: sources
                     .iter()

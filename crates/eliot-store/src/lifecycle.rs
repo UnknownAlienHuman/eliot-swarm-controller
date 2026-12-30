@@ -349,22 +349,6 @@ impl Store {
             outcome.as_ref(),
             now,
         )?);
-        if state == CommandState::Rejected && record.command.method == "swarm.switch" {
-            if super::switch::release_rejected_switch_fence_tx(tx, &record.command, now)? {
-                events.push(insert_daemon_command_event(
-                    tx, now, "switch.checkout_released", None, None, id,
-                    json!({"command_id":id,"state":"rejected","reason":"Rejected switch reservation released."}),
-                )?);
-            }
-            if let Some(event) = super::switch::rejected_switch_waiting_tx(
-                tx,
-                &record.command,
-                outcome.as_ref(),
-                now,
-            )? {
-                events.push(event);
-            }
-        }
         if state == CommandState::Applied
             && record.command.is_owner_interrupt()
             && outcome
@@ -1851,9 +1835,8 @@ pub(super) fn transition_lost_tx(
         )?);
     }
     for command_id in pending_command_ids(tx, agent_num, generation)? {
-        if super::handoff::held_successor_tx(tx, &command_id)?
-            || ((reason == core::DAEMON_RESTART_REASON || process_loss)
-                && super::restart_queue::is_parked(tx, &command_id)?)
+        if (reason == core::DAEMON_RESTART_REASON || process_loss)
+            && super::restart_queue::is_parked(tx, &command_id)?
         {
             continue;
         }
