@@ -994,6 +994,10 @@ fn record_cleanup_wait_tx(
             "Swarm will recheck the checkout on a new Task event or daemon restart.",
             "A reserved name or a repository or configuration entry is inside the checkout; rename it or move it out.",
         )),
+        "identity_changed" => Some((
+            "Swarm will recheck the Workspace identity on a new Task event or daemon restart.",
+            "The Workspace has changed since cleanup was planned (project, branch or checkout identity). Let the current attempt finish, or discard the Workspace from the Task.",
+        )),
         _ => None,
     };
     let same = previous.as_deref() == Some(reason);
