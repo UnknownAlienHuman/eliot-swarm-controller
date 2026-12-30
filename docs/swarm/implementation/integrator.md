@@ -185,8 +185,7 @@ when origin readback succeeds or the Task is cancelled.
 ### Публикация: переписать вход, сохранить эффекты
 
 The merge Gate admits a Candidate to integration. It never authorizes a push by itself.
-Project settings refuse the retired `git.publish` grant. Retained legacy
-command and check receipts remain readable.
+Retained legacy command and check receipts remain readable.
 
 Publication uses the admitted Candidate and IntegrationStep. It fetches the configured origin, rebases or merges onto main, runs required local and external CI checks, then pushes with the owner's ordinary Git login. Remote readback settles a lost push reply. PR publication uses the selected GitHub CLI login and exact readback.
 

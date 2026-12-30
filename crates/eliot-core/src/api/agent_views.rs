@@ -674,22 +674,6 @@ pub fn stats_coverage_name(coverage: StatsCoverage) -> &'static str {
     }
 }
 
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DaemonPanicTestResponse {
-    #[serde(deserialize_with = "required_text")]
-    #[schemars(
-        description = "Always \"panicking\": the daemon acknowledges the request before capturing the panic and aborting."
-    )]
-    pub state: String,
-}
-
-impl DaemonPanicTestResponse {
-    pub fn validate(&self) -> Result<()> {
-        text(&self.state)
-    }
-}
-
 /// Metadata-only evidence for shared owner rules, whose text is held in settings.
 #[derive(
     schemars::JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,

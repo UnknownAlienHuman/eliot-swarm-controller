@@ -447,7 +447,14 @@ pub(super) fn authorize_rpc_method(
         Principal::RemoteAccess(grant, _) => {
             return authorize_remote_method(grant, operation, crate::common::now_ms());
         }
-        Principal::Swarm(_) => Role::Swarm,
+        // No method admits a Swarm service principal; refuse it directly
+        // instead of mapping it to a role no method can list.
+        Principal::Swarm(_) => {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Swarm service principals cannot invoke RPC methods",
+            ));
+        }
         Principal::Agent { .. } => Role::Agent,
         Principal::Attempt(..) => Role::Attempt,
     };
@@ -455,7 +462,6 @@ pub(super) fn authorize_rpc_method(
         return Ok(());
     }
     let message = match role {
-        Role::Swarm => "Swarm service principals cannot invoke RPC methods",
         _ if operation.is_some_and(|op| op.principals == [Role::Attempt]) => {
             "method requires an authenticated Task Attempt"
         }
@@ -503,18 +509,6 @@ fn auth_fields_are_exact(auth: &serde_json::Map<String, Value>, kind: &str) -> b
 }
 
 pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitCommand) -> Result<()> {
-    if request.verb == "git.publish" {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "git.publish has retired. Publish the checked Task Candidate through its workflow merge Gate.",
-        ));
-    }
-    if request.verb == "run" {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "Run commands have retired. Use accepted Task or message triggers.",
-        ));
-    }
     if matches!(principal, Principal::Swarm(_)) {
         if request.verb != "send"
             || request.target.is_none()

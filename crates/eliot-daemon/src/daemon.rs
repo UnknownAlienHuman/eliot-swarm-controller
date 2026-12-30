@@ -1757,8 +1757,6 @@ async fn serve_connection_with_write_timeout(
         LinesCodec::new_with_max_length(MAX_RPC_FRAME_BYTES.saturating_sub(1)),
     );
     let mut arm_shutdown = false;
-    #[cfg(debug_assertions)]
-    let mut arm_panic = false;
     let incoming = timeout_at(Instant::now() + REQUEST_READ_TIMEOUT, framed.next()).await;
     let handle_started = Instant::now();
     let mut measured = false;
@@ -1805,11 +1803,6 @@ async fn serve_connection_with_write_timeout(
                         Ok(result) => {
                             arm_shutdown = is_shutdown
                                 || (request.method == "daemon.window" && result["ending"] == true);
-                            #[cfg(debug_assertions)]
-                            {
-                                arm_panic =
-                                    request.method == crate::crash::DAEMON_PANIC_TEST_METHOD;
-                            }
                             RpcResponse::success(request.id, result)
                         }
                         Err(error) => {
@@ -1903,11 +1896,6 @@ async fn serve_connection_with_write_timeout(
     {
         router.record_store_admission(method, admission, encode_started.elapsed());
     }
-    #[cfg(debug_assertions)]
-    let sending_panic_ack = arm_panic
-        && encoded
-            .as_ref()
-            .is_ok_and(|frame| frame.len().saturating_add(1) <= MAX_RPC_FRAME_BYTES);
     let wrote_response = match encoded {
         Ok(frame) if frame.len().saturating_add(1) <= MAX_RPC_FRAME_BYTES => {
             send_response_frame(&mut framed, frame, write_timeout).await
@@ -1944,14 +1932,6 @@ async fn serve_connection_with_write_timeout(
         );
     }
     router.response_finished(arm_shutdown);
-    #[cfg(debug_assertions)]
-    if sending_panic_ack && wrote_response {
-        // The one-call client closes after reading its reply. On Windows a
-        // successful write alone can leave unread bytes in the named pipe.
-        // Give the client a bounded chance to read before dropping the server.
-        let _ = timeout(write_timeout, framed.next()).await;
-        crate::crash::panic_and_abort();
-    }
 }
 
 /// Fallback error when a computed response cannot be framed or delivered:

@@ -267,21 +267,6 @@ impl Router {
         OwnerProcess { pid, image_path }
     }
 
-    #[cfg(debug_assertions)]
-    async fn panic_test(
-        &self,
-        params: RpcParams<'_, eliot_core::api::DaemonPanicTestRequest>,
-    ) -> Result<RpcReply<eliot_core::api::DaemonPanicTestResponse>> {
-        params.decode()?.validate()?;
-        // IPC triggers the panic after sending this acknowledgement.
-        RpcReply::encode_internal(
-            eliot_core::api::DaemonPanicTestResponse {
-                state: "panicking".to_owned(),
-            },
-            "panic acknowledgement could not be encoded",
-        )
-    }
-
     async fn rpc_agent_archive(
         &self,
         params: RpcParams<'_, eliot_core::api::AgentArchiveRequest>,

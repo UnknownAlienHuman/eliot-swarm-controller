@@ -463,26 +463,6 @@ impl DesktopApp {
                     ),
                 ),
                 field_row(
-                    "Check deadline (s)",
-                    number(&fields.deadline_s)
-                        .placeholder_text("Default")
-                        .automation_name(format!("Policy check deadline of {name}"))
-                        .on_text_changed(crate::views::text_edits(context.callback(|text| edit(PolicyEdit::Deadline(text)))))
-                        .into(),
-                ),
-                field_row(
-                    "Timeout retry",
-                    CheckBox::new()
-                        .is_checked(fields.retry_safe)
-                        .automation_name(format!(
-                            "The policy check of {name} is safe to repeat after a timeout"
-                        ))
-                        .on_is_checked_changed(crate::views::check_changes(
-                            context.callback(|on: bool| edit(PolicyEdit::RetrySafe(on))),
-                        ))
-                        .content(controls::body("Safe to repeat after a timeout")).into(),
-                ),
-                field_row(
                     "Rounds",
                     number(&fields.max_rounds)
                         .automation_name(format!("Policy rounds of {name}"))

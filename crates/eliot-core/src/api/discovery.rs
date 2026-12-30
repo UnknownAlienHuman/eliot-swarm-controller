@@ -558,7 +558,6 @@ fn resolve<'a>(root: &'a Value, mut node: &'a Value) -> &'a Value {
 pub enum MethodPrincipal {
     Owner,
     RemoteManager,
-    Swarm,
     Agent,
     Attempt,
 }
@@ -862,10 +861,6 @@ macro_rules! swarm_methods {
             AutonomyGet: "autonomy.get", $crate::api::AutonomyRequest => $crate::api::AutonomyResponse,
                 false, [Owner], false, 30, direct rpc_autonomy(request),
                 "Read windowed Swarm autonomy counts and source coverage.", {};
-            #[cfg(debug_assertions)]
-            DaemonPanicTest: "daemon.panic_test", $crate::api::DaemonPanicTestRequest => $crate::api::DaemonPanicTestResponse,
-                true, [Owner], false, 30, direct panic_test(request),
-                "Debug builds only (Owner): acknowledge, capture a daemon panic, then abort.", {};
             MaintenanceRun: "maintenance.run", $crate::api::MaintenanceRunRequest => $crate::api::MaintenanceRunResponse,
                 true, [Owner], false, 30, direct maintenance_run(request, principal),
                 checked, "Run the bounded retention pass now and report pruned counts.", {};
