@@ -6,7 +6,7 @@ use crate::rpc_latency::StoreChecks as _;
 use crate::workspaces::WorkspaceManager;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::api::{
-    ProjectRegistrationView, RouteDefinition, TaskAdoptRequest, TaskManagerStartRequest,
+    ProjectRegistrationView, RouteDefinition, TaskAdoptRequest, TaskKind, TaskManagerStartRequest,
     TaskManagerStartResponse, TaskStatus,
 };
 use eliot_core::{
@@ -34,6 +34,7 @@ const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in 
 
 struct TaskStartInputs {
     project: ProjectRegistrationView,
+    kind: TaskKind,
     task_md: String,
     resume_session: Option<TaskNativeSession>,
 }
@@ -1112,6 +1113,7 @@ impl Router {
         // specific route refusal before treating it as generic Gate drift.
         let TaskStartInputs {
             project,
+            kind,
             mut task_md,
             resume_session,
         } = match self.task_start_inputs(&intent).await {
@@ -1142,7 +1144,7 @@ impl Router {
         let workspace = match self
             .inner
             .workspaces
-            .prepare_task_workspace(&intent, &project, &mut task_md, shutdown)
+            .prepare_task_workspace(&intent, &project, kind, &mut task_md, shutdown)
             .await
         {
             Ok(workspace) => workspace,
@@ -1375,7 +1377,7 @@ impl Router {
                 .into());
             }
         };
-        let task_md = self.task_card_for_intent(intent).await?;
+        let (kind, task_md) = self.task_card_for_intent(intent).await?;
         let (project, route) = {
             let store = self.inner.store.readers().snapshot()?;
             if intent.adopted_attempt {
@@ -1409,6 +1411,7 @@ impl Router {
         }
         Ok(TaskStartInputs {
             project,
+            kind,
             task_md,
             resume_session,
         })
@@ -1425,7 +1428,7 @@ impl Router {
     /// Render the Store definition fenced by this exact TaskAttempt revision.
     /// Initial start and revision.changed use the same card renderer, while
     /// updates additionally refuse a stale/current-definition mismatch.
-    async fn task_card_for_intent(&self, intent: &TaskRuntimeIntent) -> Result<String> {
+    async fn task_card_for_intent(&self, intent: &TaskRuntimeIntent) -> Result<(TaskKind, String)> {
         let (task, definition, history) = {
             let store = self.inner.store.readers().snapshot()?;
             let (task, definition) = store.task_definition(&intent.scope.task)?;
@@ -1444,13 +1447,14 @@ impl Router {
                 "Task project changed during runtime dispatch",
             ));
         }
-        crate::work_truth::render_task_definition(
+        let card = crate::work_truth::render_task_definition(
             &intent.scope.task,
             intent.scope.rev,
             &definition,
             history.as_ref(),
             &self.secret_policy_snapshot(),
-        )
+        )?;
+        Ok((definition.kind, card))
     }
 
     async fn reconcile_edited_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
@@ -1536,10 +1540,10 @@ impl Router {
                     )
                     .await;
             }
-            let mut card = self.task_card_for_intent(&intent).await?;
+            let (kind, mut card) = self.task_card_for_intent(&intent).await?;
             self.inner
                 .workspaces
-                .refresh_task_workspace_card(&intent, &mut card)
+                .refresh_task_workspace_card(&intent, kind, &mut card)
                 .await?;
             return self
                 .send_task_revision_initial_turn(scope, Some(&card))

@@ -4,7 +4,10 @@ mod wip;
 use super::*;
 use crate::git_actions::task_publication;
 use crate::git_monitor::{GitBinding, GitProbe};
-use eliot_core::{CommandScope, ProcessIdentity, api::ProjectRegistrationView};
+use eliot_core::{
+    CommandScope, ProcessIdentity,
+    api::{ProjectRegistrationView, TaskKind},
+};
 use eliot_store::{
     TaskCheckpointWatch, TaskIntegrationRework, TaskRuntimeIntent, TaskStopProof, TaskWip,
     TaskWorkspaceCustody, TaskWorkspaceHandoff,
@@ -295,7 +298,8 @@ impl WorkspaceManager {
                     listed.push_str(&format!(" and {} more", dirty.len() - MAX_LISTED));
                 }
                 let message = format!(
-                    "Task worktree is dirty: {listed}. Commit or remove these changes and submit task.done again."
+                    "Task worktree is dirty: {listed}. {} Retry `swarm task done` once the worktree is clean.",
+                    crate::work_truth::COMMIT_GUIDANCE.trim()
                 );
                 return Err(problem(ErrorCode::Conflict, &message));
             }
@@ -493,6 +497,7 @@ impl WorkspaceManager {
         &self,
         intent: &TaskRuntimeIntent,
         registration: &ProjectRegistrationView,
+        kind: TaskKind,
         task_md: &mut String,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(PathBuf, Option<TaskWorkspaceHandoff>)> {
@@ -696,7 +701,7 @@ impl WorkspaceManager {
                 Some(&error),
             );
         }
-        write_task_card(&preparation, saved.handoff.as_ref(), role, task_md).await?;
+        write_task_card(&preparation, saved.handoff.as_ref(), role, kind, task_md).await?;
         Ok((PathBuf::from(preparation.worktree_path), saved.handoff))
     }
 
@@ -898,6 +903,7 @@ impl WorkspaceManager {
     pub(crate) async fn refresh_task_workspace_card(
         &self,
         intent: &eliot_store::TaskRuntimeIntent,
+        kind: TaskKind,
         task_md: &mut String,
     ) -> Result<()> {
         intent.scope.validate()?;
@@ -923,6 +929,7 @@ impl WorkspaceManager {
             &preparation,
             workspace.handoff.as_ref(),
             workspace.attempt.role,
+            kind,
             task_md,
         )
         .await
@@ -1302,12 +1309,15 @@ async fn write_task_card(
     preparation: &WorkspacePreparation,
     handoff: Option<&TaskWorkspaceHandoff>,
     role: eliot_core::AttemptRole,
+    kind: TaskKind,
     task_md: &mut String,
 ) -> Result<()> {
     let base = handoff.map_or(preparation.base_oid.as_str(), |handoff| {
         &handoff.comparison_base
     });
-    task_md.push_str(&crate::work_truth::workspace_card_guidance(role, base));
+    task_md.push_str(&crate::work_truth::workspace_card_guidance(
+        role, base, kind,
+    ));
     let path = PathBuf::from(&preparation.worktree_path);
     let contents = task_md.as_bytes().to_vec();
     tokio::task::spawn_blocking(move || copy_task_definition(&path, &contents))

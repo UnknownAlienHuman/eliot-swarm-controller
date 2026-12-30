@@ -20,32 +20,30 @@ pub(crate) use task_inputs::{
     read_handoff_task, record_task_inputs, render_task_definition, render_task_input_context,
 };
 
-// The comparison base belongs to the Workspace, not the exported Task revision.
-pub(crate) fn workspace_card_guidance(role: eliot_core::AttemptRole, base: &str) -> String {
-    if role != eliot_core::AttemptRole::Executor {
-        return String::new();
-    }
-    format!(
-        "\n# Task branch\nFrozen base: `{base}`\n\n\
-         Do not merge newer main into this branch or rebase onto newer main. \
-         The integrator rebuilds the result on fresh main. If the integrator requests \
-         rework, integrate only the exact main commit it specifies.\n\n\
-         Before `swarm task done`, read your unread contract mail with `swarm msg inbox` \
-         and settle any overlap with the named Task via `swarm msg send --to task:<id> --thread contract:<name>`.\n"
-    )
-}
+const CONTRACT_MAIL: &str = "\nBefore `swarm task done`, read your unread contract mail with `swarm msg inbox` \
+    and settle any overlap with the named Task via `swarm msg send --to task:<id> --thread contract:<name>`.\n";
+pub(crate) const COMMIT_GUIDANCE: &str = "\nCommit your changes on this branch before `swarm task done`; \
+    this Task authorizes those commits, but only the integrator may push or merge. \
+    If you need an answer, use `swarm task blocked` because nobody answers dialogs during a Task.\n";
 
-// Cards written before the contract-mail sentence carry the shorter branch
-// section above; cleanup still recognises them as reserved Task cards.
-fn legacy_workspace_card_guidance(role: eliot_core::AttemptRole, base: &str) -> String {
+// The comparison base belongs to the Workspace, not the exported Task revision.
+pub(crate) fn workspace_card_guidance(
+    role: eliot_core::AttemptRole,
+    base: &str,
+    kind: eliot_core::api::TaskKind,
+) -> String {
     if role != eliot_core::AttemptRole::Executor {
         return String::new();
     }
+    let commits = match kind {
+        eliot_core::api::TaskKind::Change => COMMIT_GUIDANCE,
+        eliot_core::api::TaskKind::Report => "",
+    };
     format!(
         "\n# Task branch\nFrozen base: `{base}`\n\n\
          Do not merge newer main into this branch or rebase onto newer main. \
          The integrator rebuilds the result on fresh main. If the integrator requests \
-         rework, integrate only the exact main commit it specifies.\n"
+         rework, integrate only the exact main commit it specifies.\n{CONTRACT_MAIL}{commits}"
     )
 }
 
@@ -70,15 +68,17 @@ pub(crate) fn matches_workspace_card(
         )?;
         if actual == card.as_bytes()
             || workspace.comparison_base().is_some_and(|base| {
-                match actual.strip_prefix(card.as_bytes()) {
-                    Some(suffix) => {
-                        suffix == workspace_card_guidance(workspace.attempt.role, base).as_bytes()
-                            || suffix
-                                == legacy_workspace_card_guidance(workspace.attempt.role, base)
-                                    .as_bytes()
-                    }
-                    None => false,
-                }
+                let Some(suffix) = actual.strip_prefix(card.as_bytes()) else {
+                    return false;
+                };
+                // Reproduce both earlier releases by removing whole generated paragraphs.
+                let current =
+                    workspace_card_guidance(workspace.attempt.role, base, definition.kind);
+                let previous = current.strip_suffix(COMMIT_GUIDANCE).unwrap_or(&current);
+                let legacy = previous.strip_suffix(CONTRACT_MAIL).unwrap_or(previous);
+                [current.as_str(), previous, legacy]
+                    .iter()
+                    .any(|s| suffix == s.as_bytes())
             })
         {
             return Ok(true);
