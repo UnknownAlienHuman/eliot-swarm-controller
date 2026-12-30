@@ -176,6 +176,7 @@ impl CodexPlugin {
             native_client.clone(),
             peer.clone(),
             EventConfig {
+                task_attempt: params.task_attempt,
                 read_hook: plan.task_stop.is_some(),
                 credential: credential.clone(),
                 agent_id: params.agent_id.clone(),

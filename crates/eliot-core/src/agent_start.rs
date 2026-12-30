@@ -273,6 +273,9 @@ pub fn task_revision_digest(bytes: &[u8]) -> String {
 pub struct AgentStartParams {
     pub agent_id: String,
     pub generation: i64,
+    /// Task Agents have no interactive approval channel.
+    #[serde(default)]
+    pub task_attempt: bool,
     /// Foreground daemon's runtime-only Agent MCP bridge URL, if enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_mcp_url: Option<String>,
@@ -342,6 +345,7 @@ impl AgentStartParams {
         Self {
             agent_id: agent_id.into(),
             generation,
+            task_attempt: false,
             agent_mcp_url: None,
             command_id: command_id.into(),
             deadlines: None,

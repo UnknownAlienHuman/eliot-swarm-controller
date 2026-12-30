@@ -176,6 +176,12 @@ impl Store {
             }
             let mut events = Vec::new();
             if kind == TaskFactKind::Done {
+                if let Some(turn) = agent.as_ref().and_then(|a| a.active_turn.as_deref())
+                    && detector::pending_blocker(tx, scope, turn)?.is_some()
+                {
+                    return Err(Error::new(ErrorCode::BadState,
+                        "task.blocked already accepted. End this turn; submit task.done after resuming."));
+                }
                 committed_diff?;
                 events.extend(crate::tasks::supersede_pending_done_tx(
                     tx, &scope.task, &request.id, now,

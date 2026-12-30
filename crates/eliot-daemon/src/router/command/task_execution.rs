@@ -440,6 +440,9 @@ impl Router {
                 ("resume", json!({"text":initial_input}))
             } else {
                 let binding = &attempt.route_binding;
+                let initial_input = format!(
+                    "{initial_input}\nTask permissions are fixed; interactive requests are refused. Use an allowed tool or report the blocker."
+                );
                 let profile = self.task_process_profile(binding).await?;
                 let profile = self.resolve_task_profile(binding, profile).await?;
                 let architecture = attempt.role.requires_reading()

@@ -45,7 +45,7 @@ impl Store {
              AND EXISTS (SELECT 1 FROM json_each(parent.children) member
                  WHERE json_extract(member.value,'$.task_id')=child.id
                  AND (child.status='done' OR {STALE_PLAN_CHILD}))
-             UNION ALL {REPAIRED_TASKS} AND repair.id=?1 AND repair.mode='aggregate'"
+             UNION ALL SELECT t.id {REPAIRED_FROM} AND repair.id=?1 AND repair.mode='aggregate'"
         );
         self.connection
             .prepare_cached(&sql)
@@ -76,7 +76,7 @@ impl Store {
                      WHERE child.id IS NULL OR child.parent<>parent.id
                         OR child.rev<>json_extract(member.value,'$.rev')
                         OR child.status<>'done'
-                 )) UNION ALL {REPAIRED_TASKS} ORDER BY 1"
+                 )) UNION ALL SELECT t.id {REPAIRED_FROM} ORDER BY 1"
         );
         let mut statement = db!(self.connection.prepare_cached(&sql));
         let rows = db!(statement.query_map([], |row| row.get(0)));

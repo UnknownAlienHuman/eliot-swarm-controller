@@ -141,7 +141,8 @@ pub(super) async fn task_review_input(
                 ));
             }
             let paths = git.scope_committed(workspace, base, commit).await?;
-            let decisions = store.read(|snapshot| snapshot.task_review_decisions(scope, &paths))?;
+            let decisions =
+                store.read(|snapshot| snapshot.task_document_decisions(&scope.task, &paths))?;
             if !decisions.is_empty() {
                 prompt.push_str("\n\nCheck the decision ID and revision cited in each changed document. Reject a missing or stale citation or an edit contradicting the Owner's words without a new decision revision. Current decisions (reference only):");
                 for decision in decisions {

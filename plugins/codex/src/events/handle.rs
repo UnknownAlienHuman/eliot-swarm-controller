@@ -18,6 +18,7 @@ pub(crate) struct EventStatus {
 }
 
 pub(crate) struct EventConfig {
+    pub task_attempt: bool,
     pub read_hook: bool,
     pub credential: String,
     pub agent_id: String,

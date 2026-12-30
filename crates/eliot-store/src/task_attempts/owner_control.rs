@@ -482,7 +482,13 @@ pub(super) fn resume_tx(
             ));
         }
         let operation = format!("owner-resume-{}", request.id);
-        let text = "Recheck the reported blocker and continue the Task.";
+        let reply = tasks::repair_reply_on(tx, task)?;
+        let text = reply.map(|answer| {
+            format!("Manager's answer to your blocker:\n{answer}\nContinue the Task.")
+        });
+        let text = text
+            .as_deref()
+            .unwrap_or("Recheck the reported blocker and continue the Task.");
         let definition = current_definition(tx, task, state.rev)?;
         let resume = task_held_resume_on(tx, &state, &definition, operation, text)?
             .filter(|(attempt, _)| {

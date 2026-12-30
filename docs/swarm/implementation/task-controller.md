@@ -6,9 +6,9 @@ Task owns task policy and results; Agent lifecycle owns each Attempt process and
 
 Direct Tasks start with an executor. Aggregate reports start with a manager who plans children. After checks the reviewer sees the frozen Candidate and the current Owner decisions naming changed files, including their IDs, revisions and words. Reject missing or stale citations and contradictions without a new decision revision.
 
-When automatic recovery stops, the [built-in trigger](config.md#триггеры-расписание-и-события) creates one aggregate repair Task for the recorded wait. Its manager reads the failure, event number, recent Attempts and available failed check output in the original request, then submits a child plan. Attempts get no extra read access.
+The [built-in trigger](config.md#триггеры-расписание-и-события) gives each unresolved wait, including `blocked:input`, one aggregate repair. Its manager gets the failure, event number, recent Attempts and failed check output. For questions a report child verifies the manager's answer against architecture, contracts, plan and Owner decisions.
 
-Acceptance wakes the controller to resume only that wait. A blocked repair or child goes to the Inbox, not another repair. Project managers can use `task.resume`; `task.infra_fixed` is Owner-only. Missing programs are rechecked every five seconds.
+Acceptance resumes that wait with direct child reports as next input. A blocked repair or child goes to the Inbox with the manager's proposal for architecture changes, login or extra spending. End the turn after `task.blocked`; `task.done` must wait for resume. Project managers can use `task.resume`; `task.infra_fixed` is Owner-only. Missing programs are rechecked every five seconds.
 
 An Owner stop pauses the Task as **Stopped by you** and must not schedule another Attempt. Other Agent exits follow the existing recovery and scheduling path. Resume clears the owner pause. Project-manager reassignment changes authorization and routing without replacing or renaming existing Agents; concurrent Tasks keep their own Attempt scope.
 

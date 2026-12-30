@@ -322,10 +322,8 @@ impl Session {
         let mut state = events::State::new(
             peer.clone(),
             credential.into(),
-            params.agent_id.clone(),
-            params.generation,
+            params,
             plan.policy().clone(),
-            String::new(),
             plan.launch().cwd.to_string_lossy().into_owned(),
         );
         state.bind_runtime_quota(plan.launch());

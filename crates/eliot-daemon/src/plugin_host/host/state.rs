@@ -127,6 +127,7 @@ pub(super) struct HostState {
 }
 
 pub(super) struct AgentActorConfig {
+    pub(super) task_attempt: bool,
     pub(super) state: Weak<HostState>,
     pub(super) monitoring: Monitoring,
     pub(super) key: AgentKey,

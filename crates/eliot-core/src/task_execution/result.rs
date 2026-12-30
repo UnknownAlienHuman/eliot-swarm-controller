@@ -12,7 +12,7 @@ pub enum TaskBlocker {
 }
 
 impl TaskBlocker {
-    /// Task facts carry text. Untyped explanations need Owner input.
+    /// Untyped explanations are requests for input.
     pub fn parse(text: &str) -> (Self, &str) {
         let text = text.trim();
         let (tag, detail) = text.split_once(':').unwrap_or((text, ""));

@@ -21,6 +21,17 @@ impl EventProcessor {
                 .await;
         };
         self.turn_has_work_or_uncertain_effects = true;
+        if self.task_attempt {
+            let reply = if request.kind == "user_input" {
+                json!({"answers":{}})
+            } else {
+                requests::reply_for(&request, "deny", &json!({}))?
+            };
+            return self
+                .native
+                .reply_server_request(id, reply, Instant::now() + EVENT_DEADLINE)
+                .await;
+        }
         let (kind, details) = requests::public_request_view(&request)?;
         let mut data = json!({"command_id":self.status.active_command_id,"request_id":request.id,"turn_id":turn,"kind":kind,"details":details});
         if request.kind == "command_execution_approval"

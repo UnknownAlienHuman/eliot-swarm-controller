@@ -82,14 +82,14 @@ impl Store {
         Ok((review.subject, review.artifact))
     }
 
-    pub fn task_review_decisions(
+    pub fn task_document_decisions(
         &self,
-        scope: &CommandScope,
+        task: &str,
         documents: &[String],
     ) -> Result<Vec<core::api::ProjectOwnerDecision>> {
         let _snapshot = self.begin_projection()?;
         let mut request = core::api::ProjectOwnerDecisionsCurrent {
-            project: Some(task_summary(&self.connection, &scope.task)?.project_id),
+            project: Some(task_summary(&self.connection, task)?.project_id),
             after: None,
         };
         let mut matches = Vec::new();

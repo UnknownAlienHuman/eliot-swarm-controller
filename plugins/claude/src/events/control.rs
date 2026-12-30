@@ -140,16 +140,15 @@ impl Events {
         let Some(turn) = &self.turn else {
             return self.deny(id, "No active Claude turn").await;
         };
-        let mut data = turn.data();
-        if self.task.is_some() {
+        if self.task_attempt {
             let reason = format!(
                 "Claude Task lacks permission for {tool}; interactive approval is unavailable"
             );
+            let notice = json!({"turn_id":turn.id,"kind":"error","message":reason});
             self.deny(id, &reason).await?;
-            data["code"] = json!("permission_unavailable");
-            data["message"] = json!(reason);
-            return self.emit("turn.notice", id, data).await;
+            return self.emit("turn.notice", id, notice).await;
         }
+        let mut data = turn.data();
         let summary = self
             .client
             .policy

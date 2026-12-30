@@ -361,6 +361,7 @@ async fn run_agent_startup(
             rules.push_str(crate::work_truth::REF_WRITE_REFUSAL);
         }
         let start_params = AgentStartParams {
+            task_attempt: actor.task_attempt,
             agent_id: actor.agent.id.clone(),
             generation: actor.agent.generation,
             agent_mcp_url: actor

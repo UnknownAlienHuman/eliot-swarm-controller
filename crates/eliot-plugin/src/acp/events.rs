@@ -410,6 +410,7 @@ struct AcceptedHook {
 }
 
 pub(crate) struct State {
+    task_attempt: bool,
     host: PeerClient,
     progress: crate::runtime_progress::RuntimeProgressPulse,
     sink: CommitSink,
@@ -552,10 +553,8 @@ impl State {
     pub fn new(
         host: PeerClient,
         credential: String,
-        agent: String,
-        generation: i64,
+        params: &eliot_core::AgentStartParams,
         policy: SecretPolicy,
-        conversation: String,
         workspace: String,
     ) -> Self {
         let (load_tx, _) = watch::channel(None);
@@ -567,12 +566,13 @@ impl State {
             host,
             progress: crate::runtime_progress::RuntimeProgressPulse::default(),
             credential,
-            agent,
-            generation,
+            agent: params.agent_id.clone(),
+            generation: params.generation,
+            task_attempt: params.task_attempt,
             policy,
             runtime_quota: None,
             quota_model: None,
-            conversation,
+            conversation: String::new(),
             workspace,
             pending: None,
             native_stop: OrderedStop::default(),
@@ -1416,12 +1416,7 @@ impl State {
         result
     }
 
-    /// Open one native `session/request_permission` ask as a Swarm
-    /// approval request bound to the exact generation, turn and tool
-    /// call. Never auto-answers: the native outcome is written only by
-    /// an explicit approve/deny reply or a cancelling interrupt/stop, so
-    /// an unanswered ask keeps the turn busy (and waiting) until the
-    /// owner, the manager, or a cancel resolves it.
+    /// Only interactive Agents can wait for a permission decision.
     async fn open_permission_request(
         &mut self,
         client: &AcpChannel,
@@ -1485,23 +1480,21 @@ impl State {
                 )
                 .await;
         }
-        if self.is_task() {
-            // ACP permission prompts have no Task-scoped approval response path.
-            // A refusal settles the native ask without granting tool access.
-            self.associate().await?;
-            self.commit(
-                "turn.notice",
-                &turn_id,
-                &format!("permission-{}", ask.tool_call_id),
-                json!({"turn_id": turn_id, "code": "permission_unavailable", "message": format!("{} Task could not request interactive approval", super::vendor::label())}),
-            ).await?;
-            return client
+        if self.task_attempt {
+            client
                 .respond(
                     native_id,
                     fallback_permission_outcome(&ask),
                     Instant::now() + EVENT_DEADLINE,
                 )
-                .await;
+                .await?;
+            self.associate().await?;
+            return self.commit(
+                "turn.notice",
+                &turn_id,
+                &format!("permission-{}", ask.tool_call_id),
+                json!({"turn_id": turn_id, "kind": "error", "message": "Task permissions are fixed. Use an allowed tool or report the blocker."}),
+            ).await;
         }
         if let Some(entry) = self
             .pending_requests
@@ -1705,13 +1698,13 @@ impl State {
                 "ACP question changed binding",
             ));
         }
-        if self.is_task() {
+        if self.task_attempt {
+            cancel().await?;
             self.associate().await?;
-            self.commit(
+            return self.commit(
                 "turn.notice",&turn,&format!("question-{}",Ulid::generate()),
-                json!({"turn_id":turn,"code":"question_unavailable","message":"Task cannot request an interactive answer"}),
-            ).await?;
-            return cancel().await;
+                json!({"turn_id":turn,"kind":"error","message":"Task cannot request an interactive answer"}),
+            ).await;
         }
         let mut data = json!({"turn_id":turn,"kind":"question"});
         if let Some(command) = &pending.command {

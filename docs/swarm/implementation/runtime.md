@@ -12,6 +12,8 @@
 
 **Инварианты.** Не больше одного активного Runtime на неизменяемый ExecutionScope; смена owner identity не переименовывает старые receipts, а Task rev update не переписывает frozen fences уже начатых эффектов. Новый Runtime только после подтверждённой смерти старого; sending с fsync до нативного ввода; непрочитанный исход не повторяется; недоступная возможность явно отвергается; нет ложного ACK при полном журнале.
 
+For a TaskAttempt, ACP `session/request_permission` is refused immediately: select an offered reject option, or cancel when none exists, and tell the Agent to continue within its existing permissions or explain why it cannot proceed. It never waits for an Owner approval.
+
 **Зависит от.** [core.md](core.md), [store.md](store.md), [daemon.md](daemon.md), [hooks.md](hooks.md), [routing.md](routing.md).
 
 **Статус.** Contract A is the Stage 6 target. The current Task restart path verifies or stops the retained family and can resume the same native session after proven exit. Live adoption and platform restart survival require separate execution evidence. The owner session still uses the harness's native login.

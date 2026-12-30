@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) struct EventProcessor {
+    pub(super) task_attempt: bool,
     pub(super) native: NativeClient,
     pub(super) host: PeerClient,
     preview: eliot_plugin::turn_preview::PreviewSender,
@@ -53,6 +54,7 @@ impl EventProcessor {
             config.generation,
         );
         Self {
+            task_attempt: config.task_attempt,
             native,
             host,
             preview,

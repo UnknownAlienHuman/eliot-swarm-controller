@@ -326,20 +326,20 @@ impl PluginHost {
             &target_environment,
             &instance_dir,
         )?;
-        if HarnessCapabilities::of(&agent.harness).agent_identity_env
-            && let Some(scope) = self.state.store.read(|store| {
-                let Some(scope) = store.agent_task_scope(eliot_core::parse_agent_id(&agent.id)?)?
-                else {
-                    return Ok(None);
-                };
-                Ok(store
-                    .task_execution_projection(&scope.task)?
-                    .0
-                    .filter(|a| a.id == scope.attempt_id && a.role.requires_reading())
-                    .map(|_| scope))
-            })?
+        let scope = self
+            .state
+            .store
+            .read(|store| store.agent_task_scope(eliot_core::parse_agent_id(&agent.id)?))?;
+        if let Some(scope) = &scope
+            && HarnessCapabilities::of(&agent.harness).agent_identity_env
+            && self
+                .state
+                .store
+                .read(|store| store.task_execution_projection(&scope.task))?
+                .0
+                .is_some_and(|a| a.id == scope.attempt_id && a.role.requires_reading())
         {
-            let secret = crate::common::task_stop_secret(&self.state.owner_token, &scope)?;
+            let secret = crate::common::task_stop_secret(&self.state.owner_token, scope)?;
             target_environment["ELIOT_TASK_STOP_SECRET"] = Value::String(secret);
             target_environment[eliot_client::AGENT_DATA_SCOPE_ENV] =
                 Value::String(eliot_client::identity_data_scope(&self.state.data_root));
@@ -504,6 +504,7 @@ impl PluginHost {
         )?;
         let (started_tx, started_rx) = oneshot::channel();
         let actor = AgentActorConfig {
+            task_attempt: scope.is_some(),
             state: Arc::downgrade(&self.state),
             monitoring: self.state.monitoring.clone(),
             key: key.clone(),

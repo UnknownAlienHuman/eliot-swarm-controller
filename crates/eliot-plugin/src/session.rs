@@ -762,6 +762,7 @@ pub struct ResumeSubject {
 /// project the frozen launch fields used by the native session plan.
 pub fn task_launch_params(task: &eliot_core::TaskAttemptStartParams, id: &str) -> AgentStartParams {
     let mut params = AgentStartParams::new(id, task.scope.r#gen, &task.scope.op_id);
+    params.task_attempt = true;
     params.profile = Some(task.profile.clone());
     params.workspace = Some(task.workspace.clone());
     params.target_environment = Some(task.target_environment.clone());
