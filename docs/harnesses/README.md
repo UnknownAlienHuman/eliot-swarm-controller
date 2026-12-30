@@ -62,7 +62,7 @@ executable selection:
 | [Codex](codex.md) | codex-cli 0.167.1 | `minimal`; `mcp_allow` supported (requires `minimal`) | app-server `skills/extraRoots/set` before input |
 | [Claude Code](claude-code.md) | 2.1.325 | `minimal`; non-empty `mcp_allow` is `unsupported` | `--plugin-dir <data-dir>/skills` per spawn |
 | [OpenCode](opencode.md) | 2.2.7 | `minimal`; non-empty `mcp_allow` is `unsupported` | copied into the isolated per-Agent global skills directory |
-| [Muse](muse.md) | 1.4.0 (R4161.1; the 1.4.20 catalogue is empty) | `inherit` only | first-turn system-context fallback (no per-session skill flag) |
+| [Muse](muse.md) | 1.5.5 ACP v1 | `inherit` plus scoped Swarm MCP | skill path in the Agent MCP instructions |
 | [Antigravity](antigravity.md) | agy 1.5.9 | `inherit` only | written into the `--add-dir` hook discovery root |
 
 Every worker carries exactly one generic `swarm` MCP tool (`{ method, params }`); Agents

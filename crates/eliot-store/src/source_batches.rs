@@ -1938,11 +1938,7 @@ impl Store {
 
         let capabilities = core::api::HarnessCapabilities::of(&agent.harness);
         let stream_gate = gap.source == "stream" && capabilities.stream_failure_closes_input;
-        // The host can re-prove an unavailable view on the same generation.
-        let recoverable_view_gap = capabilities
-            .view_projection_recovery
-            .is_some_and(|recovery| gap.reason.starts_with(recovery.unavailable_prefix));
-        let closes_input = block_input && stream_gate && !recoverable_view_gap;
+        let closes_input = block_input && stream_gate;
         let event = insert_daemon_event(
             &tx,
             now,
@@ -2366,44 +2362,6 @@ impl Store {
                 "the last batch id was reused with different content or cursor",
             ));
         }
-        // A live native view can replay an old retry fact after its key leaves
-        // the adapter's bounded cursor cache. The native id is deterministic,
-        // but the last-batch receipt has since advanced. Prove the exact fact
-        // against retained Store content before treating it as a replay.
-        if core::api::HarnessCapabilities::of(&projection.harness).replay_active_retry_notice
-            && !projection.is_terminal()
-            && source.state == "open"
-            && batch.source == "stream"
-            && batch.cursor.is_none()
-            && let [event] = batch.events.as_slice()
-            && event.kind == "turn.notice"
-            && event.data["kind"] == "retrying"
-            && projection.active_turn.as_deref() == event.data["turn_id"].as_str()
-        {
-            let retained: Option<i64> = tx
-                .query_row(
-                    "SELECT e.seq FROM events e
-                     WHERE e.agent=?1 AND e.generation=?2 AND e.source=?3
-                       AND e.native_id=?4 AND e.kind='turn.notice'
-                       AND e.payload_digest=?5 AND e.cursor IS NULL
-                       AND EXISTS (SELECT 1 FROM source_owners o
-                           WHERE o.agent=e.agent AND o.generation=e.generation
-                             AND o.family='turn' AND o.source=e.source)",
-                    params![
-                        agent_num,
-                        batch.generation,
-                        batch.source,
-                        event.native_id,
-                        event_payload_digests[0].as_slice()
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            if let Some(seq) = retained {
-                return Ok(singleton_replay(seq, refused));
-            }
-        }
         if source.state != "open" {
             return Err(Error::new(ErrorCode::SourceIntegrity, "source is closed")
                 .with_where(CLOSED_SOURCE_BATCH_LOCATION));
@@ -2642,19 +2600,6 @@ impl Store {
                 now,
             )? {
                 provider_events.push(event);
-            }
-            // The inserted turn binds the exact admitted revision even if
-            // the Agent has a newer overlay.
-            if !observed
-                && core::api::HarnessCapabilities::of(&next.harness)
-                    .provider_response_model_verification
-                && native_event.kind == "turn.started"
-                && let Some(turn) = next.active_turn.as_deref()
-            {
-                let selected_model = load_turn_record(tx, agent_num, batch.generation, turn)?
-                    .ok_or_else(|| sql_error!(rusqlite::Error::QueryReturnedNoRows))?
-                    .effective_model;
-                next.set_admitted_model(selected_model);
             }
             command_events.extend(effects);
             if resolves_recovered {

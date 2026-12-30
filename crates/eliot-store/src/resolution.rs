@@ -58,44 +58,6 @@ pub struct TurnInactiveProof {
     pub turn_id: String,
 }
 
-/// Exact current Muse session model, read through the owned generation's plugin.
-pub struct ConfigureReadback {
-    pub agent: String,
-    pub operation_id: String,
-    pub generation: i64,
-    pub native_scope: String,
-    pub native_ref: String,
-    pub model: String,
-}
-
-impl Store {
-    pub fn apply_unknown_native_configure(
-        &mut self,
-        proof: &ConfigureReadback,
-        now: i64,
-    ) -> Result<super::AgentConfig> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let record = load_command_record(&tx, &proof.operation_id)?
-                .filter(|record| {
-                    record.state == CommandState::Unknown && record.command.verb == "configure"
-                })
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::BadState, "Native configure is no longer unknown")
-                })?;
-            let config = resolve_configure_overlay(&tx, &record, Some(proof), now)?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(config)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
-    }
-}
-
 /// Bounded Git readback for an initial managed launch that never reached its
 /// native start. A preserved result carries the reason and exact retained
 /// location; a removed result means both the owned worktree and empty branch
@@ -166,7 +128,6 @@ impl WorkspaceLaunchCleanup {
 
 #[derive(Clone, Copy)]
 enum CommandReadback<'a> {
-    Configure(&'a ConfigureReadback),
     WorkspaceLaunch(&'a WorkspacePreparation, &'a WorkspaceLaunchCleanup),
     RemovalAbsent(
         &'a WorkspacePreparation,
@@ -357,19 +318,13 @@ impl Store {
         Ok(Change { value, events })
     }
 
-    pub fn resolve_command_with_readback(
+    pub fn resolve_command(
         &mut self,
         principal: &str,
         request: &CommandResolveRequest,
-        readback: Option<&ConfigureReadback>,
         now: i64,
     ) -> Result<Change<CommandResolveResponse>> {
-        self.resolve_command_with_proof(
-            principal,
-            request,
-            readback.map(CommandReadback::Configure),
-            now,
-        )
+        self.resolve_command_with_proof(principal, request, None, now)
     }
 
     /// `preparation` binds the daemon's Git absence readback to the exact
@@ -683,11 +638,7 @@ impl Store {
             ));
         }
         if record.command.verb == "configure" && request.resolution == CommandResolution::Applied {
-            let configure = match readback {
-                Some(CommandReadback::Configure(proof)) => Some(proof),
-                _ => None,
-            };
-            resolve_configure_overlay(&tx, &record, configure, now)?;
+            super::config_overlay::apply_agent_config_tx(&tx, &record, None, now)?;
         }
         let mut workspace_transition = None;
         let mut workspace_resolution_outcome = None;
@@ -1238,40 +1189,6 @@ fn stored_command_resolution(
         .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
     request.validate_response(&value)?;
     Ok(Some(value))
-}
-
-fn resolve_configure_overlay(
-    tx: &Transaction<'_>,
-    record: &CommandRecord,
-    readback: Option<&ConfigureReadback>,
-    now: i64,
-) -> Result<super::AgentConfig> {
-    let agent = record
-        .target
-        .map(|target| load_agent_by_num(tx, target))
-        .transpose()?
-        .flatten()
-        .ok_or_else(|| Error::new(ErrorCode::BadState, "configure has no retained Agent"))?;
-    let native = if eliot_core::api::configure_uses_native_session(
-        &agent.harness,
-        &record.command.args,
-    ) {
-        let proof = readback.filter(|proof| {
-            eliot_core::api::HarnessCapabilities::of(&agent.harness).configure_resolution_readback
-                && agent.state == eliot_core::AgentState::Idle
-                && proof.agent == agent.id
-                && proof.operation_id == record.command.id
-                && proof.generation == agent.generation
-                && Some(proof.generation) == record.command.generation
-                && agent.native_scope.as_deref() == Some(proof.native_scope.as_str())
-                && agent.native_ref.as_deref() == Some(proof.native_ref.as_str())
-                && record.command.args.get("model").and_then(serde_json::Value::as_str) == Some(proof.model.as_str())
-        }).ok_or_else(|| Error::new(ErrorCode::BadState, "applying an unknown native configure requires exact live configuration readback"))?;
-        Some((Some(proof.model.clone()), None))
-    } else {
-        None
-    };
-    super::config_overlay::apply_agent_config_tx(tx, record, native, now)
 }
 
 /// Digest of one turn-resolution assertion payload, shared by the

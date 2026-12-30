@@ -1,9 +1,9 @@
 //! Durable provider restriction holds and exact SEND probe claims.
 
 use super::{
-    Change, Error, NoticeClaim, ProviderProbeCandidate, Result, Store, canonical,
-    clear_turn_effective_model, command_binding, commit_transaction, decode_json, encode_json,
-    insert_write_tx, load_agent_by_num, require_nonempty, validate_id_age, write_binding,
+    Change, Error, NoticeClaim, ProviderProbeCandidate, Result, Store, canonical, command_binding,
+    commit_transaction, decode_json, encode_json, insert_write_tx, load_agent_by_num,
+    require_nonempty, validate_id_age, write_binding,
 };
 use admin::{clear_hold_tx, get, get_many, list_page};
 use eliot_core::ErrorCode;
@@ -31,7 +31,7 @@ mod writes;
 
 pub(super) use admission::{
     HANDOFF_HOLD_KINDS, admit_send_tx, applicable_holds, applicable_scopes, handoff_provider_holds,
-    launch_probe, model_hold_scopes, model_scope, profile_held, require_automatic_probe_due_tx,
+    launch_probe, model_hold_scopes, profile_held, require_automatic_probe_due_tx,
     require_dispatch_tx, require_model_unheld, require_unheld_tx,
 };
 use admission::{has_model_holds, model_hold, model_route_scope, probe_hold, route_binding};
@@ -47,12 +47,12 @@ use recovery::{RESTORABLE_OUTAGES, UNUSED_ROUTE_HOLD, orphaned_holds, recovery_r
 pub(super) use recovery::{recover_removed_route_holds_tx, release_removed_route_holds_tx};
 pub(super) use task_outcomes::*;
 pub(super) use task_probes::has_actionable as task_probe_work_pending;
-pub(super) use terminal::{command_terminal_tx, model_mismatch_tx, terminal_tx};
+pub(super) use terminal::{command_terminal_tx, terminal_tx};
 use writes::{
-    RestrictionEvidence, TaskHoldEvidence, clear_hold_after_route_success,
-    delete_clearable_hold_tx, pause_unknown_probe_tx, record_restriction_tx, record_task_hold_tx,
-    release_probe_claim_tx, release_retired_holds_tx, reschedule_failed_probe_tx,
-    reschedule_task_probe_tx, settle_task_provider_probe_tx,
+    TaskHoldEvidence, clear_hold_after_route_success, delete_clearable_hold_tx,
+    pause_unknown_probe_tx, record_restriction_tx, record_task_hold_tx, release_probe_claim_tx,
+    release_retired_holds_tx, reschedule_failed_probe_tx, reschedule_task_probe_tx,
+    settle_task_provider_probe_tx,
 };
 pub(super) use writes::{
     arm_task_auth_probes_tx, clear_deleted_probe_claims_tx, delete_verified_auth_holds_tx,

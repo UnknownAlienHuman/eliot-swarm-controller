@@ -21,16 +21,6 @@ pub enum StartPoint {
     TransportLost,
 }
 
-impl StartPoint {
-    pub fn with_transport(self, error: &Error) -> Self {
-        if error.code == ErrorCode::Unknown {
-            Self::TransportLost
-        } else {
-            self
-        }
-    }
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 pub struct StartFailureFact {
     pub phase: String,

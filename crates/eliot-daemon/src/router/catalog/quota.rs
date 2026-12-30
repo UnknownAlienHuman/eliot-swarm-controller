@@ -161,17 +161,12 @@ impl Router {
                 .await?;
             crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;
         }
-        let retained_quota = capabilities.retained_quota;
-        let cache_scope = if retained_quota.is_some() {
-            None
-        } else {
-            model_source_identity(
-                &label,
-                &profile,
-                route.identity.as_deref(),
-                &route.environment,
-            )
-        };
+        let cache_scope = model_source_identity(
+            &label,
+            &profile,
+            route.identity.as_deref(),
+            &route.environment,
+        );
         let cache_key = if let Some(scope) = cache_scope {
             let discovered = capabilities.reader_executable_discovery;
             let selected = capabilities
@@ -248,9 +243,7 @@ impl Router {
                             .quota(profile, route.environment, Some(source), deadline.into())
                             .await;
                         response.fetched_at_ms = now_ms();
-                        router
-                            .project_quota_result(&mut response, raw.map(Some), false)
-                            .await?;
+                        router.project_quota_result(&mut response, raw).await?;
                         request.validate_response(&response)?;
                         Ok(response)
                     },
@@ -261,31 +254,20 @@ impl Router {
                 route_verified,
             });
         }
-        let (route_verified, raw) = if let Some(retained) = retained_quota {
-            let (verified, failure) = self
-                .read_allowance(profile, route, retained, &mut response, deadline.into())
-                .await?;
-            (verified, failure.map_or(Ok(None), Err))
-        } else {
-            let raw = self
-                .inner
-                .plugin_host
-                .quota(profile, route.environment, None, deadline.into())
-                .await;
-            response.fetched_at_ms = now_ms();
-            (route_verified, raw.map(Some))
-        };
-        self.project_quota_result(&mut response, raw, retained_quota.is_some())
-            .await?;
+        let raw = self
+            .inner
+            .plugin_host
+            .quota(profile, route.environment, None, deadline.into())
+            .await;
+        response.fetched_at_ms = now_ms();
+        self.project_quota_result(&mut response, raw).await?;
         request.validate_response(&response)?;
         // A current login is required even if the ordinary source was
         // read without a verified executable and therefore cannot be cached.
-        if retained_quota.is_none() {
-            let mut cache = self.inner.catalog_cache.lock_recover();
-            cache.require_quota_auth_revision(auth_revision)?;
-            if let Some(key) = cache_key {
-                cache.insert_quota(key, response.clone(), auth_revision)?;
-            }
+        let mut cache = self.inner.catalog_cache.lock_recover();
+        cache.require_quota_auth_revision(auth_revision)?;
+        if let Some(key) = cache_key {
+            cache.insert_quota(key, response.clone(), auth_revision)?;
         }
         Ok(catalog::ScopedQuota {
             response,
@@ -296,17 +278,10 @@ impl Router {
     async fn project_quota_result(
         &self,
         response: &mut HarnessQuotaResponse,
-        raw: Result<Option<Value>>,
-        retained: bool,
+        raw: Result<Value>,
     ) -> Result<()> {
-        let allowance_auth_reason = raw
-            .as_ref()
-            .err()
-            .filter(|error| retained && error.code == ErrorCode::AuthRequired)
-            .map(|error| eliot_core::bound_chars(&error.message, 512));
         match raw {
-            Ok(None) => {}
-            Ok(Some(raw)) => {
+            Ok(raw) => {
                 if raw.get("status").and_then(Value::as_str) == Some("unsupported") {
                     response.status = "unsupported".to_owned();
                     response.note = Some(
@@ -342,7 +317,7 @@ impl Router {
             }
             // Reader capacity and unresolved native custody say nothing
             // about provider quota. Neither is a cacheable observation.
-            Err(error) if !retained && ordinary_quota_unsettled(&error.code) => {
+            Err(error) if ordinary_quota_unsettled(&error.code) => {
                 return Err(error);
             }
             Err(error) => {
@@ -350,10 +325,6 @@ impl Router {
                     .await;
                 catalog::quota_read_error(response, error);
             }
-        }
-        if let (Some(reason), Some(details)) = (allowance_auth_reason, response.details.as_mut()) {
-            details["code"] = json!("auth_required");
-            response.note = Some(reason);
         }
         Ok(())
     }

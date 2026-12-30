@@ -341,43 +341,6 @@ impl PluginHost {
             .is_some_and(|(_, binding)| !binding.live_edits)
     }
 
-    /// Ask Muse to prove that its retained native Task turn is still the exact
-    /// idle boundary before the daemon reserves a correction input.
-    pub(crate) async fn task_input_ready(&self, scope: &CommandScope) -> Result<bool> {
-        scope.validate()?;
-        let intent = self
-            .state
-            .store
-            .read(|snapshot| snapshot.task_runtime_intent(scope))?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotFound,
-                    "Task input readiness has no retained Runtime intent",
-                )
-            })?;
-        if !eliot_core::api::HarnessCapabilities::of(&intent.attempt.route_binding.harness)
-            .task_input_readiness_probe
-        {
-            return Ok(true);
-        }
-        let ready = self
-            .retained_task_plugin(scope)?
-            .call(
-                "task.input_ready",
-                serde_json::to_value(scope).or_json_error(
-                    ErrorCode::Internal,
-                    "Task input readiness scope could not be encoded",
-                )?,
-            )
-            .await?;
-        ready.get("ready").and_then(Value::as_bool).ok_or_else(|| {
-            Error::new(
-                ErrorCode::NativeReadback,
-                "Muse Task readiness omitted its exact idle-boundary result",
-            )
-        })
-    }
-
     fn task_plugin(&self, scope: &CommandScope) -> Option<PluginEndpoint> {
         self.state
             .running

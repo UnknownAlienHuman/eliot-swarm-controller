@@ -50,12 +50,6 @@ independent fields in the same `source_state` row. Recording a gap does not clos
 source or transfer family ownership. After exact readback and live-edge recovery, health
 may return to `ok` while the historical gap remains visible.
 
-Muse view-health needs no extra state: the same committed journal signals
-count unavailable-view episodes and their outcomes per agent. Count
-`source.gap` events whose reason starts with the shared unavailable prefix,
-`turn.unknown` events whose reason starts with the shared unknown prefix, and
-`turn.completed` events carrying the fixed `view_recovery: "readback"` marker.
-
 ## Process identity and custody
 
 Windows process identity is `(pid,start_time)` using the exact creation FILETIME from
@@ -855,7 +849,7 @@ CREATE TABLE agent_edits (
 ```
 
 Only an authoritative, generation-matched native completed `fileChange` tool event can
-supply edit hints. Codex and Muse retain bounded path metadata, not patch contents; the daemon
+supply edit hints. Codex retains bounded path metadata, not patch contents; the daemon
 validates each hint against the admitted workspace's filesystem containment. Store
 verifies the exact native cause before publishing `file.changed` and upserting attribution.
 A current dirty-path intersection is not required: native writes reverted before polling
@@ -999,23 +993,13 @@ valid structured Core restriction kind, but the
 Codex 0.161 classifier does not infer it from an unrecognized native variant, HTTP 404
 or message text.
 
-Muse reports typed quota exhaustion or its provider HTTP 429 error envelope
-as a quota hold. The same controlled terminal fact feeds the existing
-provider handoff policy. The model mismatch hold requires a separate
-successful provider response naming a different model.
-
 A hold is `Held` or `Probing`. It blocks new provider-backed launch/send/steer work in
 that scope, including queued dispatch. A launch with linked input must reject before either effect.
 Resume without new text, readback, request replies, interrupt and stop remain available.
 Resume with text is a linked send and remains gated. Steer remains bound to its exact
 active turn and generation.
 
-Muse also records a `model_mismatch` hold from the exact, controlled
-`turn.model_observed` response with both model IDs. Store commits the
-hold with the observation, including when native cancellation is still
-unconfirmed. The scope `model:<profile>` is independent of the account
-or quota hold. It refuses launch, send, steer, resume with or without
-input, restart continuation and probes for that profile.
+Legacy Muse model mismatch holds remain scoped to the profile.
 The hold has no timer or probe budget. One Owner inbox item tracks it
 until the Owner clears it or launch, send, steer or resume preparation
 observes a changed installed Muse build or native settings file. A hold
@@ -1066,7 +1050,7 @@ The ordinary resume and handoff paths then see the released scope. A failed,
 stale or exhausted read keeps the hold and defers the next background check.
 This check needs the refusing generation's verified route and replaces
 automatic model probes for these holds. Unresolved probes remain fenced.
-Passive release is limited to providers that declare `retained_quota`; the
+Passive release requires an account-wide or model-bound quota source; the
 Store repeats that capability check and requires fresh provider evidence newer
 than the exact unchanged hold. Codex sparse account-window observations can
 decorate quota readbacks for routing and display. Store pages the matching

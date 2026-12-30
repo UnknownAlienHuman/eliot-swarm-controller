@@ -878,8 +878,8 @@ impl ProviderHold {
         self.kind == ProviderRestrictionKind::Quota
             && self.source.as_ref().is_some_and(|source| {
                 let capabilities = crate::api::HarnessCapabilities::of(&source.harness);
-                capabilities.retained_quota.is_some()
-                    || (source.quota_model.is_some() && capabilities.quota_readback.is_some())
+                (capabilities.account_wide_quota || source.quota_model.is_some())
+                    && capabilities.quota_readback.is_some()
             })
     }
 

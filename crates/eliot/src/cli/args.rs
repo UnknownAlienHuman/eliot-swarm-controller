@@ -2445,9 +2445,4 @@ pub(crate) enum PluginCommand {
     /// Internal Codex Task Stop command-hook entry point (hidden).
     #[command(name = "codex-stop-hook", hide = true)]
     CodexStopHook,
-    /// Internal Muse adopted-workspace proof entry point (hidden): prints
-    /// its own working directory so a native userShell invocation proves
-    /// the adopted session's effective directory without a shell program.
-    #[command(name = "muse-workspace-proof", hide = true)]
-    MuseWorkspaceProof,
 }

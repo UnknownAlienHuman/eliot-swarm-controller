@@ -23,7 +23,7 @@ use eliot_core::{Error, Result};
 /// Each plugin reports the exact newest native turn id and whether its own
 /// native protocol proves that turn ended.
 pub struct ResumePreflight<'a> {
-    /// Vendor display name used in diagnostics (`"Codex"`, `"Muse"`).
+    /// Vendor display name used in diagnostics.
     pub vendor: &'static str,
     /// Retained object the vendor names in diagnostics (`"thread"`,
     /// `"session"`).

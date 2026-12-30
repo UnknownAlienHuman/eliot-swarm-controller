@@ -60,70 +60,6 @@ pub(super) struct TurnEvidence {
 }
 
 impl PluginHost {
-    pub(crate) async fn probe_external_task_session(
-        &self,
-        profile: Value,
-        workspace: &str,
-        native: &eliot_core::TaskNativeSession,
-        model: &str,
-    ) -> Result<()> {
-        let environment = Value::Object(build_process_environment(&profile)?);
-        let payload = json!({
-            "profile": profile,
-            "target_environment": environment,
-            "workspace": workspace,
-            "native": native,
-            "model": model,
-        });
-        let registration = self.register_metadata_reader()?;
-        self.spawn_metadata_reader(registration, move |host, mut stop| async move {
-            const METHOD: &str = "task.external_probe";
-            let harness = profile["harness"].as_str().unwrap_or_default();
-            let opened = host
-                .open_discovery_reader(
-                    &AgentKey {
-                        id: "task-external-probe".to_owned(),
-                        generation: 0,
-                    },
-                    harness,
-                    &profile,
-                    &environment,
-                )
-                .await;
-            match opened.result {
-                Ok(mut reader) => {
-                    let read = async {
-                        let manifest = reader.initialize(harness).await?;
-                        require_proxy_capability(&profile, &manifest)?;
-                        let expected = json!({"released": true, "native": payload["native"]});
-                        let value = reader.client.call(METHOD, payload).await?;
-                        if value != expected {
-                            return Err(Error::new(
-                                ErrorCode::SourceIntegrity,
-                                "Muse returned an invalid custody response",
-                            ));
-                        }
-                        Ok(())
-                    };
-                    let result = tokio::select! {
-                        result = read => result,
-                        _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "Muse custody probe was cancelled")),
-                    };
-                    let closure = reader
-                        .close_until(&host, metadata_reader_close_deadline(&stop))
-                        .await;
-                    MetadataRead {
-                        result: require_reader_cleanup(result, closure.cleanup.confirmed(), METHOD),
-                        cleanup: closure.cleanup,
-                    }
-                }
-                Err(error) => failed_metadata_open(error, opened.cleanup, METHOD),
-            }
-        })
-            .await
-            .map_err(|_| Error::new(ErrorCode::Unavailable, "Muse custody probe stopped"))?
-    }
-
     pub(crate) async fn historical_turn_evidence(
         &self,
         turn: &eliot_store::HistoricalTurn,
@@ -566,11 +502,7 @@ impl PluginHost {
         params.profile = Some(super::start_wire_profile(&agent));
         params.workspace = agent.workspace.clone();
         params.target_environment = Some(environment.clone());
-        params.mcp_environment = if caps.data_root_only_mcp {
-            Some(super::data_root_only_mcp_environment(&mcp)?)
-        } else {
-            Some(mcp)
-        };
+        params.mcp_environment = Some(mcp);
         params.agent_mcp_url = self.state.agent_mcp_url.clone();
         params.owner_rules = owner_rules;
         params.pass_agent_identity_to_shell = Some(

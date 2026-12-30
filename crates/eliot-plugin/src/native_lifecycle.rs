@@ -164,43 +164,6 @@ impl<T> OrderedStop<T> {
     }
 }
 
-pub enum CancellationProof {
-    Accepted,
-    Unconfirmed,
-}
-
-pub fn cancellation_deadline() -> Instant {
-    Instant::now() + Duration::from_secs(5)
-}
-
-pub fn stop_after_cancel(deadline: Instant, proof: CancellationProof) -> Instant {
-    match proof {
-        CancellationProof::Accepted => deadline,
-        CancellationProof::Unconfirmed => Instant::now(),
-    }
-}
-
-/// Retire the owned host when the live containment deadline expires. A
-/// committed terminal can clear the deadline while the caller waits.
-pub async fn wait_for_containment_stop<S>(
-    mut status: watch::Receiver<S>,
-    stop_at: impl Fn(&S) -> Option<Instant>,
-) {
-    loop {
-        let deadline = stop_at(&status.borrow_and_update());
-        if let Some(deadline) = deadline {
-            match timeout_at(deadline, status.changed()).await {
-                Err(_) if stop_at(&status.borrow()) == Some(deadline) => return,
-                Err(_) | Ok(Ok(())) => continue,
-                Ok(Err(_)) => break,
-            }
-        } else if status.changed().await.is_err() {
-            break;
-        }
-    }
-    pending::<()>().await;
-}
-
 pub fn input_closed(harness: &str) -> Error {
     Error::new(
         ErrorCode::TransportClosed,

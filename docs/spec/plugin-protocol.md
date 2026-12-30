@@ -95,19 +95,7 @@ A successful catalogue read that omits the model adds
 `catalogue_omits_model: true` to effective start settings or the configure
 outcome. The harness receives the requested model and effort and decides whether
 to accept them. A native refusal carries the harness origin and its error
-message. Each adapter defines the evidence for `model_verified`. For Muse,
-each main turn begins unverified. The owned session's raw provider response
-must name the model on that exact turn before it becomes verified. A
-selection acknowledgement, catalogue row, session label or token-usage
-model cannot supply that evidence. The adapter supplies raw and canonical IDs
-for each foreground response. Shared Rust checks the model and owns turn
-containment, including the outcome override and cancellation deadline. Unnamed models leave
-verification false and allow the native turn to settle. The first explicit
-mismatch commits both IDs and a [profile hold](monitoring.md#provider-holds)
-while the adapter translates the exact cancellation and suppresses that turn's response.
-Failed or unconfirmed cancellation falls back to stopping the owned host.
-Native terminal evidence or ordinary loss recovery determines whether
-the turn ended.
+message. Each adapter defines the evidence for `model_verified`. Muse ACP verifies the session selector, not the provider that served a turn.
 
 Maximum encoded frame is 1 MiB including the NDJSON newline. Inline input is at most
 512 KiB; persisted event data/final text 64 KiB; pages at most 1,000 entries and below
@@ -168,11 +156,11 @@ five elapsed minutes and a known closed or failed prior launch.
 | --- | --- | --- | --- |
 | Codex | `login` | `login status` | The Owner's existing native Codex sign-in is used in place. |
 | Claude Code | `auth login` | `auth status --json` | Parse the JSON status even when the vendor command exits nonzero. |
-| Muse | `login` | `usage --json` | Invoke through the installed vendor PowerShell launcher; the public wrapper prepends an incompatible flag. |
+| Muse | `login` | `usage --json` | Invoke the installed Muse CLI directly. |
 | OpenCode | `auth login --standalone` | `auth list --format json --standalone` | The native picker supports browser, API-key and local integrations. Confirmation covers recorded provider connections only. |
 | Antigravity | `unsupported` | `unsupported` | Installed AGY 1.5.16 exposes no auth/login subcommand; return `unsupported` without starting a process or substituting another flow. |
 
-The Muse 1.4.25, OpenCode 2.2.7 and Antigravity 1.5.16 observations above were
+The Muse 1.5.5, OpenCode 2.2.7 and Antigravity 1.5.16 observations above were
 checked on 2026-11-24. Installed versions are diagnostic; requalify command behavior
 when a vendor installation changes. A harness without the listed native operation
 returns `unsupported` before process start. There is no shell fallback, guessed
@@ -236,7 +224,7 @@ quota decisions, routing, and hold settlement.
 | Method | Essential fields | Meaning |
 | --- | --- | --- |
 | `initialize` | protocol, frozen plugin config, private instance directory, optional `store_root` (required by OpenCode) | return actual manifest |
-| `agent.start` | agent/generation, profile, workspace, target environment, note, source plan/state, optional resume subject/linked initial input | establish session; input/result settle separately; Muse and OpenCode return bound [startup failure facts](../../crates/eliot-plugin/src/start_classification.rs) for shared settlement |
+| `agent.start` | agent/generation, profile, workspace, target environment, note, source plan/state, optional resume subject/linked initial input | establish session; input/result settle separately; OpenCode returns bound [startup failure facts](../../crates/eliot-plugin/src/start_classification.rs) for shared settlement |
 | `native.unarchive` | exact [`ArchivedResumeBinding`](../../crates/eliot-plugin/src/protocol.rs) from the typed `native_session_archived` start refusal | translate one native restore on the still-owned plugin, and acknowledge the exact binding only after native confirmation |
 | `agent.start.continue` | the acknowledged archived Resume binding | open the already-prepared subject and return the normal readiness or failure result |
 | `agent.command` | agent/generation, command id, verb/args, exact turn/request where required | applied/rejected/failed/unknown, native mechanism and application point |
@@ -276,8 +264,8 @@ The native command envelope carries the stable verb spelling. Host and adapter
 dispatch use the shared typed verb. The frozen launch model and effort share one
 projection for adapters that apply retained effort overrides at turn time.
 
-Muse and OpenCode report a startup failure with the exact Agent, generation
-and command binding, a named native phase and dispatch evidence. They include
+OpenCode reports a startup failure with the exact Agent, generation
+and command binding, a named native phase and dispatch evidence. It includes
 the native scope and session ID when known and the native PID when observed.
 The daemon uses its verified process custody to retire the generation and
 drain its event source. A proven pre-admission failure settles `failed` after
@@ -375,9 +363,9 @@ Resume, calls `native.unarchive` once, then checks acknowledgement and current
 binding before sending `agent.start.continue` once. An ambiguous result or a
 second archive refusal does not trigger a new write.
 
-Codex and Muse share the retained-turn preflight before adopting a resume. Each
-adapter translates its readback into a resumable runtime state, any active turn,
-and the newest turn's terminal status. The preflight requires a resumable runtime,
+Muse ACP resumes the stored id in a new process. A missing session is a visible refusal.
+
+The Codex preflight requires a resumable runtime,
 no vendor-exposed active turn, and an exact retained terminal turn. A
 retained subject with no turn needs vendor proof that no native turn ran (an empty
 turn page, or a zero turn counter where the vendor exposes one). For a settled
@@ -473,7 +461,7 @@ consumer binding, then applies them in the same transaction as that turn associa
 turn. An `active_turn` inject is dispatched directly as `agent.command` with verb
 `inject`, the captured exact turn, and the original `InjectArgs` payload; the adapter
 applies it through its actual native turn/steer effect on that turn. An applied ack
-carries `context_outcome` with mechanism `codex.turn/steer` or `muse.turn/steer`,
+carries `context_outcome` with mechanism `codex.turn/steer`,
 application point `active_turn`, and the original inject command id as consumer.
 A rejected or unknown native result settles the command unchanged; an uncertain
 effect is never retried or carried into a later turn. The shared `ContextItem` and `ContextOutcome` types are defined in
@@ -690,10 +678,10 @@ retired after the receipt. A definite transaction failure commits neither the
 gaps nor the receipt, so native intake remains open. If the Store reports a
 write fault, the seal outcome is uncertain and intake is fenced.
 
-Codex, Claude, Muse and OpenCode also hold early native facts pending exact
+Codex, Claude and OpenCode also hold early native facts pending exact
 association in the shared [early-event buffer](../../crates/eliot-plugin/src/event_buffer.rs).
 An unassociated head stays in place. Explicit adapter operations such as removing a
-cancelled hook or reading independent Muse session health preserve the order of the
+cancelled hook preserves the order of the
 remaining facts. On overflow the buffer discards the retained queue and incoming
 record and defers a source gap. The earliest pending gap survives the native reader
 drain, including a planned stop.
@@ -784,13 +772,12 @@ of the predecessor's `last_store_seq`. For a gap-backed handoff, `0 < gap_seq < 
 
 `source` is the expected predecessor. `families` is a unique nonempty set; order is not
 significant, and Store sorts it before hashing the canonical operation and forming the
-ACK. Store rechecks the selected harness subset: Codex, Muse and OpenCode support
+ACK. Store rechecks the selected harness subset: Codex and OpenCode support
 `session`, `turn`, `message`, `tool` and `request`; each other native adapter advertises
-only the families its implemented handlers support. Muse `tool` facts are the
-normalized `toolCall`/turn-bound `userShell` item revisions; a completed edit-family `toolCall`
-attaches bounded `changed_paths` from the inline `args` target (`path`), else from one bounded
-`item/readOutput` fetch of the stored `patchRef` headers, with `changed_paths_truncated` on any
-coverage gap. `tool.started` and `tool.completed` may carry `native_at_ms`, the harness's
+only the families its implemented handlers support. Muse ACP tool facts are
+normalized from ACP session updates; exact native tool identity and changed-path
+evidence are qualified by the adapter. `tool.started` and `tool.completed` may
+carry `native_at_ms`, the harness's
 own time for that edge of the call (Codex `startedAtMs`/`completedAtMs`, Claude frame
 `timestamp`). `native_background: true` on `tool.started` marks a call the harness runs as
 its own background task; `tool.background_ended` (`turn_id`, `item_id`) reports that the
@@ -813,12 +800,7 @@ implemented separately through the shared
 [`ChildParams`](../../crates/eliot-plugin/src/protocol.rs) /
 [`ChildRegistration`](../../crates/eliot-core/src/native_child.rs) contract and its
 [observation grant](../../crates/eliot-store/src/native_children.rs): Codex supports
-three observation families (`session`, `turn`, `message`), while Muse workflow-attempt
-observation provides turn-only coverage ([`MUSE_NATIVE_CHILD_FAMILIES`](../../crates/eliot-core/src/native_child.rs))
-for observe-only tokenless agents under normalized Eliot turn keys (no native MSP turn
-identity, child principal, or control), with private history
-([`agent.history`](../../crates/eliot-daemon/src/router.rs)) returning `unsupported`
-at the daemon dispatch boundary. Daemon-owned
+three observation families (`session`, `turn`, `message`). Daemon-owned
 families and reserved `daemon`, `os`, `git` and `workspace_process` sources return
 `not_allowed`. Exactly one
 of `cursor` or `gap` is non-null. A cursor must equal the predecessor's committed
@@ -913,8 +895,7 @@ the retained snapshot for its Agent generation rather than being summed or
 rolled up: a strictly newer `observed_at` replaces, an older or
 equal-timestamp or duplicate snapshot is ignored. Adapters fold their native
 session signals (Codex `thread/tokenUsage/updated` cumulative total plus
-`modelContextWindow`, Muse `session/tokenUsage` cumulative plus cost and
-`session/contextUsage` occupancy, Antigravity `usage_update` occupancy plus
+`modelContextWindow`, Muse ACP `usage_update`, Antigravity `usage_update` occupancy plus
 cost, Claude `result.total_cost_usd`) into the latest merged snapshot and
 commit each changed snapshot when accepted, bound to the exact
 Agent generation with the adapter plus native signal name as `source`.
@@ -950,18 +931,13 @@ receives an ACP `end_turn` response. ACP compaction updates and the vendor's
 `SYSTEM/CHECKPOINT/DONE` rows identify a session and lack a prompt or turn ID.
 The shared Runtime reads back committed facts for the scope. The vendor keeps
 its transcript in the native store.
-Muse 1.4.25's generated MSP schema defines manual `session/compact` as
-admission-only and reports the terminal through `item/completed`, kind
-`compaction`, with stable `itemId`, `outcome`, `trigger` (`manual` or `auto`),
-and optional `turnId`. Muse maps only `outcome=compacted`; a noop, failure or
-cancellation does not queue a task card. Context-usage deltas are not
-compaction proof.
+Muse compaction is not inferred from usage updates. Qualify an ACP terminal
+compaction signal before queuing a task card for Muse.
 Every confirmed compaction fact, manual or automatic, active or idle, queues one
 [task card](automation.md#inject-context-at-the-safe-point) carrying the Owner-set
 Goal when one is set: in the active turn when the fact binds one,
 else for the next input. Codex `contextCompaction` item completion, Claude
-`compact_boundary`, OpenCode `session.compaction.ended`, and Muse terminal
-compaction items produce this fact.
+`compact_boundary` and OpenCode `session.compaction.ended` produce this fact.
 Each uses exact native identity when available and the active turn only when
 bound. Claude exposes the `manual` or `auto` trigger in its boundary metadata
 when supplied. The `compact` verb writes a native Claude `/compact` on the
@@ -1053,9 +1029,8 @@ harness (#941), the adapter translates a confirmed vendor refusal using the nati
 terminal response and any native observations bound to that same turn. It supplies
 the restriction kind and, when available, a bounded vendor code token, HTTP status
 and vendor reset as absolute Unix milliseconds.
-Muse uses its typed `turn/completed.error.quota` when available. When the typed
-quota detail or reset is unavailable, it decodes the exact vendor format from
-`turn/completed.error.message`. An adapter may also use a documented native
+Muse quota is read with `muse usage --json`; ACP error-to-quota mapping is not
+specified here. An adapter may also use a documented native
 provider signal such as
 [Antigravity's ACP quota warning](../harnesses/antigravity.md#facts-and-recovery).
 Free-text terminal reasons, model output, transient notices, and standalone provider events
@@ -1404,13 +1379,7 @@ through that harness's own per-session mechanism ? per-session flags or env
 only, never the user checkout, never global directories. The per-harness
 mechanism is documented in each [harness page](../harnesses/README.md):
 Codex `skills/extraRoots/set`, Claude Code `--plugin-dir`, OpenCode
-per-Agent global skills, Antigravity staged `.agents/skills`, and the Muse
-first-turn fallback below.
-
-Muse `serve` loads the session workspace's skills and rules. Its plugin
-prepends a short pointer to the materialized skill on the first accepted
-turn of the native session. The Agent reads the file when it needs Swarm
-coordination. A missing or unreadable canonical copy fails session start.
+per-Agent global skills, Antigravity staged `.agents/skills`, and a pointer in the scoped stdio MCP instructions for Muse.
 
 Skill content points at the live surface (`api.methods` / `api.help`,
 `swarm <cmd> --help`) and never copies field catalogs. `swarm identity`

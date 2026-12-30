@@ -1397,10 +1397,11 @@ exists, the guarded request remains pending with its refusal and cannot be appro
 The native API has no atomic single-request reject; this does not claim exact behavior
 for a sibling permission created after readback but before the session-wide reject.
 
-Codex, Muse and Antigravity attach command text when the permission request supplies it.
+Codex and Antigravity attach command text when the permission request supplies it.
 The daemon sends a generation- and turn-bound `deny` through the existing
 native reply path and delivers the refusal text through the turn's context delivery.
-An ambiguous Muse refusal offer stays pending with the recorded guard text.
+Muse ACP permission and refusal mapping is defined by its advertised permission
+modes; use only a choice actually offered by the ACP request.
 Codex 0.167.1 provides the standalone `execpolicy check --rules` evaluator. Its
 app-server has no verified per-session rule attachment for `approval_policy = "never"`.
 The existing prohibition on `on.hook` and `hook.decide` applies.

@@ -118,13 +118,6 @@ pub(super) fn model_route_scope(binding: &core::AcceptedRouteBinding) -> Result<
     Ok(core::model_hold_scope(scope.trim_start_matches("route:")))
 }
 
-pub(crate) fn model_scope(connection: &Connection, agent: &Agent) -> Result<String> {
-    match route_binding(connection, agent)? {
-        Some(binding) => model_route_scope(&binding),
-        None => Ok(core::model_hold_scope(&agent.profile)),
-    }
-}
-
 pub(super) fn probe_hold(connection: &Connection, command: &str) -> Result<Option<ProviderHold>> {
     let scope: Option<String> = connection
         .query_row(

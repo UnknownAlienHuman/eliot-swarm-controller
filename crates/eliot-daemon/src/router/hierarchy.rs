@@ -655,7 +655,15 @@ impl Router {
                 .linked_command
                 .as_ref()
                 .map(|command| command.id.clone());
-            self.schedule_command(command_id, linked_id);
+            if admission.command.verb == "interrupt"
+                && let Some(send) = linked_id
+            {
+                // The ordinary send gate opens after the active turn settles.
+                self.schedule_command(command_id, None);
+                self.schedule_command(send, None);
+            } else {
+                self.schedule_command(command_id, linked_id);
+            }
         }
     }
 

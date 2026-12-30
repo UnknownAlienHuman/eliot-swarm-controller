@@ -1,17 +1,18 @@
+//! Muse Code over ACP v1.
 #![forbid(unsafe_code)]
 
-pub(crate) mod allowance;
 pub mod capabilities;
-pub(crate) mod catalog_presentation;
-mod events;
-mod host;
 pub mod install;
 mod instructions;
-mod native;
 mod profile_config;
 mod quota;
+mod vendor;
 
-pub use host::run_muse;
+pub use profile_config::{MUSE_APPROVALS, MUSE_PERMISSIONS};
+
+pub async fn run_muse() -> eliot_core::Result<()> {
+    eliot_plugin::acp::host::run(&vendor::VENDOR).await
+}
 
 #[cfg(any(windows, target_os = "linux"))]
 pub async fn run_attached_muse(
@@ -19,7 +20,6 @@ pub async fn run_attached_muse(
     requests: tokio::sync::mpsc::Receiver<(eliot_plugin::RpcRequest, eliot_plugin::PeerClient)>,
     attachment: eliot_plugin::peer::RuntimeAttachment,
 ) -> eliot_core::Result<()> {
-    host::run_attached(Some(binding), requests, Some(attachment)).await
+    eliot_plugin::acp::host::run_attached_runtime(&vendor::VENDOR, binding, requests, attachment)
+        .await
 }
-
-pub use profile_config::{MUSE_APPROVALS, MUSE_PERMISSIONS};

@@ -94,7 +94,7 @@ pub(crate) fn terminal_tx(
             agent,
             turn_id,
             restriction,
-            RestrictionEvidence::QuotaModel(quota_model),
+            quota_model,
             probe_command,
             now,
         )?
@@ -356,50 +356,6 @@ pub(crate) fn command_terminal_tx(
         }
     }
     Ok(())
-}
-
-pub(crate) fn model_mismatch_tx(
-    tx: &Transaction<'_>,
-    agent: &Agent,
-    event: &core::NativeEvent,
-    now: i64,
-) -> Result<Option<core::Event>> {
-    let Some(evidence) = event.data.get("model_mismatch") else {
-        return Ok(None);
-    };
-    let turn = event.data["turn_id"]
-        .as_str()
-        .filter(|turn| Some(*turn) == agent.active_turn.as_deref());
-    if agent.observe_only
-        || !core::api::HarnessCapabilities::of(&agent.harness).provider_response_model_verification
-        || turn.is_none()
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "model mismatch is not bound to the owned turn",
-        ));
-    }
-    let mismatch: core::ProviderModelMismatch = serde_json::from_value(evidence.clone())
-        .map_err(|_| Error::new(ErrorCode::Invalid, "invalid model mismatch hold evidence"))?;
-    mismatch.validate()?;
-    let turn_id = turn.unwrap_or_default();
-    clear_turn_effective_model(tx, parse_agent_id(&agent.id)?, agent.generation, turn_id)
-        .map_err(sql_error!())?;
-    let restriction = ProviderRestriction {
-        kind: ProviderRestrictionKind::ModelMismatch,
-        retry_after: None,
-        code: Some("model_mismatch".to_owned()),
-        http_status: None,
-    };
-    record_restriction_tx(
-        tx,
-        agent,
-        turn_id,
-        &restriction,
-        RestrictionEvidence::ModelMismatch(mismatch),
-        None,
-        now,
-    )
 }
 
 fn has_intervening_same_scope_restriction_tx(

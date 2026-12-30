@@ -163,8 +163,7 @@ pub use secrets::SecretPolicy;
 pub use source::{
     BatchAck, COMMAND_GUARD_CONTEXT_FIELD, CompactionActivity, CompactionGapBoundary,
     CompactionUsageEcho, NativeEvent, NativeWakeCancellation, PermissionRefusal, SourceBatch,
-    SourceGap, SourceGapAck, SourceHealthUpdate, VIEW_RECOVERY_MARKER_FIELD,
-    VIEW_RECOVERY_READBACK,
+    SourceGap, SourceGapAck, SourceHealthUpdate,
 };
 pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
 pub use task_execution::{

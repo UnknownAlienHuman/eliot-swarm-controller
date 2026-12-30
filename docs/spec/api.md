@@ -1027,20 +1027,9 @@ The Agent `effective` settings are the last
 natively admitted values, never a prediction: the launch `session.ready`
 readback sets them, and a `configure` revision's turn refreshes them when the
 harness proves what its native turn request carried (Codex reports the
-carried model/effort and Muse reports the carried effort through the
-exact-turn association, which acknowledges native admission of those values;
-`effort_verified`/`model_verified` mark that admission). Claude refreshes the verified serving model from a main-thread assistant
-record on the bound turn. Muse exposes the requested selector in `effective.model`
-as unverified at readiness. The `admitted_model` field retains the selector
-from the native session or the turn's bound configuration revision. On a turn
-lacking provider model evidence, including an exact echo, `effective.model`
-shows that selector, `model_verified` is false, and `model_unverified_reason`
-explains the missing evidence. `swarm show` displays the model and the reason
-when present. The turn retains its native outcome. Muse verifies
-the model only on matching foreground provider evidence. An explicit mismatch
-keeps the effective model unset and names both IDs in the profile hold, the
-Owner inbox and `diagnose`
-(`swarm why`). A later verified response clears stale mismatch metadata.
+carried model/effort; `effort_verified`/`model_verified` mark that admission).
+Claude refreshes the verified serving model from a main-thread assistant record
+on the bound turn. Muse verifies the selected ACP model, not the serving provider.
 Values no turn
 re-proves stay at their admission readback; no value is ever presented as
 verified without that admission.
@@ -1464,9 +1453,10 @@ field is `unsupported`, while authority-adjacent fields (`permissions`,
 `approval`, `mcp`, `env`, `route`/`route_binding`, `account` and the
 catalog/provider/billing siblings) are rejected outright as `not_allowed`.
 Only the Owner principal may submit it. Codex carries both values as per-turn
-`turn/start` overrides and Muse carries effort the same way; a Muse `model`
-switch runs live through `session/setModel` (durable for subsequent model
-calls) with `session/read` proof, and a Claude `model` switch runs live
+`turn/start` overrides. Muse model configuration uses ACP `set_config_option`;
+effort is supplied at process launch through `-c reasoning_effort=<JSON>`.
+Changing Muse effort live is unsupported.
+A Claude `model` switch runs live
 through the stream-json `set_model` control request between turns, each
 refusing before any write while a turn is active. Claude `effort` has no
 live switch and stays `unsupported` (`launch_only`). OpenCode switches the
@@ -1479,13 +1469,12 @@ with its echoed current value. On the natively-switching harnesses the
 Router switches the live native session through the owned plugin first and
 stores the overlay only after native proof, then settles `applied` with the
 requested values, the monotonically increasing `config_revision` for the
-generation and `application:"next_turn"`. A Claude or Muse model switch
-reports `accepted_model` as the next-turn selector, with `effective.model`
-null and `model_verified` false in the configure outcome. A Muse effort-only
-configure reports the inherited selector in `effective.model` and leaves
-`requested.model` null. The next bound Claude assistant record or Muse
-provider response updates the Agent's observed serving model. Muse reports
-carried effort at the next turn association.
+generation and `application:"next_turn"`. A Claude model switch reports
+`accepted_model` as the next-turn selector. Muse's model and mode writes use
+ACP `set_config_option`; their values become effective only after ACP
+acknowledgement/readback. Muse effort is launch-time CLI config, not an
+established live setting. Per-turn serving-model evidence remains unverified
+until the adapter associates ACP evidence with that turn.
 OpenCode and Antigravity report verified native values from their readback
 or echo. A proven validation refusal settles `rejected`. An ambiguous
 native effect or a Store commit failure after the effect settles
@@ -2027,7 +2016,8 @@ with no bound send. A `send` to it dispatches at once and binds to that turn, so
 names what started such a turn and is absent for a turn started by a `send`.
 
 Steer is bound to the captured generation and active turn and is checked against provider
-holds before acceptance. On harnesses that deliver `steer` through a direct native RPC,
+holds before acceptance. On Muse the reply names an interrupt and its `linked_command`
+(`ID/send`), an ordinary queued prompt for the same session. On harnesses that deliver `steer` through a direct native RPC,
 submitting to the plugin has a bounded response deadline; if that deadline expires, the
 command settles as `unknown` with a timeout reason and releases the pending call slot
 without repeating the steer or treating timeout as turn completion.
@@ -2115,12 +2105,7 @@ quiescent, the Owner can run `swarm cmd resolve LAUNCH_ID --status failed --reas
 Swarm requires the bound stop to be unknown or terminal. The Owner can
 resolve the unknown stop separately. A workspace-stage
 outcome reports Git dispatch from the workspace's
-retained write marker. An unknown native configure resolves as `applied`
-only when the owned session proves the requested configuration and the
-Store commits its overlay in the resolution transaction. Muse supports
-this with exact idle-session model readback. When the adapter cannot
-prove the requested native setting, the command stays `unknown` unless
-the Owner resolves it as `failed`. The command keeps any committed turn
+retained write marker. An unknown native configure cannot be applied without native proof. The Owner may resolve it as `failed`. The command keeps any committed turn
 association and gains no invented one — including a send whose native turn
 association was lost, which resolves without creating a turn. The outcome
 carries `resolution_source=owner`, as does the emitted `command.resolved`
@@ -2503,16 +2488,15 @@ for explicit paths. Inventory, model discovery, quota and launch resolve one
 `agy` executable. The Antigravity adapter screens it for the vendor CLI module before running
 bounded `acp --help` and version checks. An IDE executable is refused.
 `harness.models` (`HarnessModelsRequest`/`HarnessModelsResponse`) returns the
-harness's own read-only catalogue (Codex native `model/list`, Muse native
-`model/list` plus cached vendor Contributor rows, OpenCode native
+harness's own read-only catalogue (Codex native `model/list`, Muse
+`exec --list-models`, OpenCode native
 `opencode models` provider/model ids verbatim for unscoped reads, Antigravity
 `agy models`; Claude prefers the native `initialize` inventory — selectable
 values with display names and per-model effort levels, no provenance marker —
 and reports the documented aliases and full model ids plus the CLI default,
 each entry carrying `source = "documented_alias"` with `unknown` availability,
 only when the native inventory is unavailable). Each model keeps its native
-`id` and carries an optional `display_name`. Muse labels Contributor choices
-as such. Other vendor display names are preserved when they are non-blank,
+`id` and carries an optional `display_name`. Other vendor display names are preserved when they are non-blank,
 contain no control characters and are at most 512 UTF-8 bytes. Launch and
 configure catalogues display the name when present and the native ID otherwise.
 Selection in both catalogues uses the native ID only.
@@ -2520,9 +2504,8 @@ The `catalogue`
 member is `native` for a live read (including the Claude native `initialize`
 inventory), `aliases` for the Claude documented-alias fallback when the native
 read is unavailable, `empty` when the
-native read ran but listed no models (ad-hoc Muse on a launcher-marked binary
-with an empty `model/list`: the note names that binary and the `--cmd` /
-profile remedy), or `none` when the harness exposes no catalogue. Claude uses
+native read ran but listed no models, or `none` when the
+harness exposes no catalogue. Claude uses
 the alias fallback when the frozen store or provider route cannot be verified.
 The native cache requires a verified opaque route identity, and public scope
 labels omit private route values. An `unknown` read or cleanup outcome,
@@ -2642,7 +2625,8 @@ run concurrently with catalogue reads. A reader retains its verified source
 until cleanup is confirmed. Shutdown remains an environment error. OpenCode's
 native Console operation may refresh its active connection while resolving it.
 
-Muse uses [native `usage --json`](../harnesses/muse.md#subscription-allowance).
+Muse quota is read with `muse usage --json`; ACP `usage_update` is session usage,
+not the subscription allowance.
 The daemon shares one in-flight allowance read per file-backed sign-in. A
 completed read, including a vendor failure or timeout, starts a five-minute
 interval before the next read. Local capacity refusals, cancellation and reader
@@ -2652,7 +2636,7 @@ expires gets the available cached or retained observation, or unavailable while
 the read continues. The cache retains the last good allowance on a read failure.
 A native unavailable reason supersedes older windows and identifies sign-in
 requirements with `details.code: "auth_required"`. `harness.quota` compares the
-reading with MSP `quota.observed` for the verified frozen route and returns the
+reading with the latest native observation for the verified frozen route and returns the
 newer observation in `details.windows`, with `details.tier` when known. A failure
 note accompanies windows only if the failure is newer than those windows.
 `fetched_at_ms` uses the native timestamp or the receipt time when `asOfMs` is

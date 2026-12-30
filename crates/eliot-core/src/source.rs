@@ -175,13 +175,3 @@ pub struct CompactionUsageEcho {
     pub cache_read_tokens: f64,
     pub cache_write_tokens: f64,
 }
-
-/// Bounded machine signal for Muse native view-health episodes. The Muse
-/// plugin authors these exact reason strings and the readback marker; the
-/// three outcomes are exactly countable from the journal (see the Muse
-/// harness page). Prefixes (not full reasons) are matched
-/// so cursor-bearing suffixes stay free to evolve without breaking the count.
-/// Marker key the readback-recovery path attaches to an otherwise unchanged
-/// `turn.completed`; its only legal value is [`VIEW_RECOVERY_READBACK`].
-pub const VIEW_RECOVERY_MARKER_FIELD: &str = "view_recovery";
-pub const VIEW_RECOVERY_READBACK: &str = "readback";

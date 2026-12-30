@@ -1,8 +1,8 @@
 //! Muse native adapter capability declaration.
 
 use eliot_core::api::harness::{
-    AdhocEffort, LaunchDefaultPolicy, ModelReaderOptions, NativeAccessBounds, NativeQuotaReadback,
-    NativeRoute, ProfileCapabilities, ProfileFieldDeclaration, RetainedQuotaReadback,
+    AdhocEffort, ModelReaderOptions, NativeAccessBounds, NativeQuotaReadback, NativeRoute,
+    ProfileCapabilities, ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::{COMMON_EFFORTS, NativeSubagentsPolicy};
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod};
@@ -10,43 +10,14 @@ use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
 use serde_json::Value;
 
-const ALTERNATE_ROUTE: &[&str] = &[
-    "MUSE_AUTH_PATH",
-    "MUSE_CONFIG_DIR",
-    "MUSE_API_KEY",
-    "MUSE_BASE_URL",
-    "META_API_KEY",
-    "META_BASE_URL",
-    "TBH_API_KEY",
-    "TBH_BASE_URL",
-];
 const MUSE_PERMISSION_VALUES: &[&str] = &["workspace-write", "danger-full-access"];
-
-pub(crate) fn route_refusal(profile: &Value, environment: &Value) -> Option<&'static str> {
-    let alternate_route = profile.get("api_key_env").is_some_and(Value::is_string)
-        || eliot_plugin::quota::has_nonempty_env_marker(environment, ALTERNATE_ROUTE)
-        || environment
-            .as_object()
-            .into_iter()
-            .flatten()
-            .any(|(name, value)| {
-                name.eq_ignore_ascii_case("TBH_CREDENTIAL_BACKEND")
-                    && value
-                        .as_str()
-                        .is_some_and(|backend| !matches!(backend, "" | "file"))
-            });
-    alternate_route.then_some("Muse allowance requires the profile's native file-backed sign-in")
-}
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
-        task_input_readiness_probe: true,
+        interrupt_before_steer: true,
         task_external_adoption: cfg!(windows),
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("meta"),
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
-        model_catalogue_presentation: Some(
-            crate::catalog_presentation::model_catalogue_presentation,
-        ),
         native_route: NativeRoute::FixedCredential("ambient"),
         profile: ProfileCapabilities {
             fields: &[
@@ -87,6 +58,7 @@ pub fn declaration() -> HarnessCapabilities {
             budget_seconds: Some(60),
             ..ModelReaderOptions::default()
         },
+        account_wide_quota: true,
         quota_readback: Some(NativeQuotaReadback {
             method: "usage --json",
             unsupported_note: Some(
@@ -95,10 +67,10 @@ pub fn declaration() -> HarnessCapabilities {
             ..quota_readback(
                 crate::quota::quota_evidence,
                 crate::quota::quota_usage_windows,
-                crate::allowance::source_note,
+                |_| "Muse subscription allowance from usage --json",
             )
         }),
-        external_route: Some(route_refusal),
+        external_route: Some(crate::quota::route_refusal),
         adhoc_effort: Some(AdhocEffort::Freeform),
         adhoc_launch: Some(adhoc_launch(
             sandbox_permissions(
@@ -110,42 +82,20 @@ pub fn declaration() -> HarnessCapabilities {
         )),
         documentation_section: Some("docs/harnesses/muse.md#usage-attribution"),
         native_access_bounds: Some(native_access_bounds),
-        data_root_only_mcp: true,
         owner_rules_delivery: OwnerRulesDeliveryMethod::FirstInput,
         project_instruction_read: crate::instructions::PROJECT_READ,
         defer_harness_check: true, // #949
         resume_config: true,
-        resume_previous_turn: true,
+        effort: true,
         compact: true,
-        stream_failure_closes_input: true,
-        replay_active_retry_notice: true,
-        launch_default_policy: LaunchDefaultPolicy::OmitForServerDefault,
-        guard_refusal_point: Some(InjectPoint::ActiveTurn),
-        guard_refusal_choice_error: Some("Muse guarded request offers multiple refusal options"),
-        configure_invalid_effort: Some("Muse effort is not a supported reasoning tier"),
-        allowed_configure_efforts: Some(&crate::native::types::REASONING_EFFORT_TIERS),
-        configure_session_mode: ConfigureSessionMode::WhenModelPresent,
+        compact_prompt: Some("/compact"),
+        guard_refusal_point: Some(InjectPoint::Soonest),
+        configure_session_mode: ConfigureSessionMode::Always,
         configure_requires_idle_turn: true,
-        configure_carries_previous_overlay: true,
-        configure_effort_per_turn_overlay: true,
-        configure_resolution_readback: true,
-        configure_reports_accepted_model: true,
-        provider_response_model_verification: true,
-        configure_reports_effort_verification: true,
-        retained_quota: Some(RetainedQuotaReadback {
-            account_key: crate::allowance::account_key,
-            source: crate::allowance::STREAM_SOURCE,
-            unavailable: crate::allowance::unavailable,
-        }),
-        view_projection_recovery: Some(eliot_core::api::harness::ViewProjectionRecovery {
-            unavailable_prefix: VIEW_UNAVAILABLE_REASON_PREFIX,
-            unresolved_reason: "Muse native view recovery did not prove live delivery after the recorded gap",
-        }),
-        native_child_families: &["turn"],
-        native_child_history_refusal: Some(
-            "native history is unsupported for Muse child observations",
+        configure_effort_refusal: Some(
+            "Muse ACP sets reasoning effort at launch; select the effort in the profile",
         ),
-        turn_history_readback: Some(eliot_core::api::harness::TurnHistoryReadback::HistoryFile),
+        configure_reports_effort_verification: true,
         executable_stems: &["muse"],
         version_prefixes: &["muse-code", "muse"],
         session_input_includes_cache_reads: true,
@@ -167,5 +117,3 @@ fn native_access_bounds(snapshot: &Value) -> Option<NativeAccessBounds> {
         _ => None,
     }
 }
-
-pub(super) const VIEW_UNAVAILABLE_REASON_PREFIX: &str = "Muse native view is unavailable";

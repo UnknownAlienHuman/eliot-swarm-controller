@@ -6,6 +6,33 @@ use eliot_core::api::harness::{QuotaEvidence, QuotaWindowBounds};
 use eliot_plugin::quota;
 use serde_json::Value;
 
+const ALTERNATE_ROUTE: &[&str] = &[
+    "MUSE_AUTH_PATH",
+    "MUSE_CONFIG_DIR",
+    "MUSE_API_KEY",
+    "MUSE_BASE_URL",
+    "META_API_KEY",
+    "META_BASE_URL",
+    "TBH_API_KEY",
+    "TBH_BASE_URL",
+];
+
+pub(crate) fn route_refusal(profile: &Value, environment: &Value) -> Option<&'static str> {
+    let alternate_route = profile.get("api_key_env").is_some_and(Value::is_string)
+        || eliot_plugin::quota::has_nonempty_env_marker(environment, ALTERNATE_ROUTE)
+        || environment
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(name, value)| {
+                name.eq_ignore_ascii_case("TBH_CREDENTIAL_BACKEND")
+                    && value
+                        .as_str()
+                        .is_some_and(|backend| !matches!(backend, "" | "file"))
+            });
+    alternate_route.then_some("Muse allowance requires the profile's native file-backed sign-in")
+}
+
 #[cfg(not(windows))]
 pub(crate) async fn read(_: eliot_plugin::protocol::QuotaReadParams) -> eliot_core::Result<Value> {
     Err(eliot_core::Error::new(
@@ -22,7 +49,7 @@ pub(crate) async fn read(
     use std::time::Duration;
     use tokio::time::Instant;
 
-    if let Some(reason) = crate::capabilities::route_refusal(&params.profile, &params.environment) {
+    if let Some(reason) = route_refusal(&params.profile, &params.environment) {
         return Err(quota::environment(reason));
     }
     let binary = crate::install::verified_quota_binary()?;
@@ -82,7 +109,7 @@ pub(crate) async fn read(
                         .any(|line| line.trim().strip_prefix("muse usage: ") == Some(LOGGED_OUT))
                 }) =>
         {
-            Ok(unavailable(LOGGED_OUT))
+            Err(unavailable(LOGGED_OUT))
         }
         Err(mut error) => {
             error.diagnostics.clear();
@@ -110,7 +137,7 @@ fn project(bytes: &[u8]) -> eliot_core::Result<Value> {
             .as_str()
             .map(str::trim)
             .filter(|text| !text.is_empty());
-        return Ok(unavailable(
+        return Err(unavailable(
             reason.unwrap_or("Muse reported no subscription allowance"),
         ));
     }
@@ -154,21 +181,21 @@ fn project(bytes: &[u8]) -> eliot_core::Result<Value> {
 }
 
 #[cfg(windows)]
-fn unavailable(reason: &str) -> Value {
+fn unavailable(reason: &str) -> eliot_core::Error {
     let normalized = reason.to_ascii_lowercase().replace(['_', '-'], " ");
-    let code = if normalized.starts_with("not logged in")
+    if normalized.starts_with("not logged in")
         || normalized.starts_with("logged out")
         || matches!(
             normalized.as_str(),
             "notloggedin" | "loggedout" | "auth required" | "authrequired"
-        ) {
-        "auth_required"
-    } else {
-        "quota_unavailable"
-    };
+        )
+    {
+        return quota::environment("Muse usage requires native sign-in")
+            .with_code(eliot_core::ErrorCode::AuthRequired);
+    }
     let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
     let reason = eliot_core::bound_chars(&eliot_core::redact_secret_shapes(&reason), 512);
-    serde_json::json!({"details":{"state":"unavailable", "code":code, "reason":reason}})
+    quota::provider("Muse subscription allowance unavailable").with_message(reason)
 }
 
 pub(crate) fn quota_evidence(details: &Value, model: Option<&str>) -> Option<QuotaEvidence> {

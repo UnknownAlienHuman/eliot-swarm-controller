@@ -7,11 +7,10 @@ use super::{
 use crate::rpc_latency::StoreChecks as _;
 use crate::{
     common::{OrJsonError, now_ms},
-    harness_capabilities::HarnessCapabilities,
     monitor::{Monitoring, ObservationFacts},
 };
 use eliot_core::{
-    Agent, AgentOrigin, AgentState, Error, ErrorCode, Result,
+    Agent, AgentState, Error, ErrorCode, Result,
     api::{
         AgentConfigView, AgentEditsRequest, AgentEditsResponse, AgentGetRequest, AgentGetResponse,
         AgentGitRequest, AgentGitResponse, AgentHistoryRequest, AgentListRequest,
@@ -96,13 +95,6 @@ impl Router {
             .as_deref()
             .filter(|native_ref| !native_ref.is_empty())
             .ok_or_else(|| Error::new(ErrorCode::BadState, "Agent has no native reference"))?;
-
-        if agent.origin == AgentOrigin::Native
-            && let Some(message) =
-                HarnessCapabilities::of(&agent.harness).native_child_history_refusal
-        {
-            return Err(Error::new(ErrorCode::Unsupported, message));
-        }
 
         if query.source != "native"
             || query.view != "subject"

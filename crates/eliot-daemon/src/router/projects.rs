@@ -50,33 +50,23 @@ impl Router {
         };
         let turn_id = required_text(&event.data, "turn_id")?.to_owned();
         let request_id = required_text(&event.data, "request_id")?.to_owned();
-        let mut approvals = approval
+        if !approval
             .choices
-            .into_iter()
-            .filter(|choice| choice.decision == ApprovalDecision::Deny);
-        let first = approvals.next().ok_or_else(|| {
-            Error::new(
+            .iter()
+            .any(|choice| choice.decision == ApprovalDecision::Deny)
+        {
+            return Err(Error::new(
                 ErrorCode::Unsupported,
                 "guarded request offers no refusal option",
-            )
-        })?;
-        let choice_id = if let Some(message) =
-            HarnessCapabilities::of(&subject.harness).guard_refusal_choice_error
-        {
-            if approvals.next().is_some() {
-                return Err(Error::new(ErrorCode::Unsupported, message));
-            }
-            Some(first.id)
-        } else {
-            None
-        };
+            ));
+        }
         let mut deny = SubmitCommand::new(ulid::Ulid::generate().to_string(), "deny");
         deny.target = Some(agent.clone());
         deny.expected_generation = Some(generation);
         deny.expected_turn_id = Some(turn_id.clone());
         deny.request_id = Some(request_id);
         deny.args = serde_json::to_value(ApprovalArgs {
-            choice_id,
+            choice_id: None,
             feedback: None,
         })
         .map_err(|_| Error::new(ErrorCode::Internal, "guard reply could not be encoded"))?;

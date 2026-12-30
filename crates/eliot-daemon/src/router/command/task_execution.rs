@@ -1627,34 +1627,6 @@ impl Router {
         {
             return self.defer_task_disk_reserve(scope, detail).await;
         }
-        if card.is_some() {
-            match self.inner.plugin_host.task_input_ready(scope).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return self
-                        .defer_task_intent(
-                            scope,
-                            TaskIntentWork::Dispatch,
-                            "task.revision_input_preflight_pending",
-                            &Error::new(
-                                ErrorCode::Busy,
-                                "Waiting for Muse to prove the exact idle Task session",
-                            ),
-                        )
-                        .await;
-                }
-                Err(error) => {
-                    return self
-                        .defer_task_intent(
-                            scope,
-                            TaskIntentWork::Dispatch,
-                            "task.revision_input_preflight_deferred",
-                            &error,
-                        )
-                        .await;
-                }
-            }
-        }
         let turn_op_id = format!("task-turn-{}", scope.op_id);
         let input = {
             let mut store = self.inner.store.admission().await;
@@ -2207,7 +2179,7 @@ impl Router {
         {
             return Err(Error::new(
                 ErrorCode::Unsupported,
-                "External Task adoption requires a local Muse route",
+                "External Task adoption requires a supported local harness route",
             ));
         }
         self.ensure_disk_reserve_for_new_claim(project_id).await?;
@@ -2222,15 +2194,6 @@ impl Router {
         )?;
         let profile = self.resolve_task_profile(&binding, profile).await?;
         crate::proxy::check_profile_ready(&profile).await?;
-        self.inner
-            .plugin_host
-            .probe_external_task_session(
-                profile,
-                &project.checkout,
-                &request.native,
-                &binding.model,
-            )
-            .await?;
         Ok((
             project,
             TaskClaimInput {

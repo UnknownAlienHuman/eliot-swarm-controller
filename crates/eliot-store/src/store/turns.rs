@@ -440,19 +440,6 @@ pub(crate) fn clear_unknown_turn_placeholder(
     )
 }
 
-pub(crate) fn clear_turn_effective_model(
-    c: &Connection,
-    agent: i64,
-    generation: i64,
-    turn_id: &str,
-) -> rusqlite::Result<usize> {
-    c.execute(
-        "UPDATE turns SET effective_model = NULL
-         WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3",
-        params![agent, generation, turn_id],
-    )
-}
-
 pub(crate) fn resolve_owner_unknown_turn(
     c: &Connection,
     status: &str,

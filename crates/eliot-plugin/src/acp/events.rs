@@ -2521,7 +2521,7 @@ impl State {
                     } else {
                         self.open_permission_request(client, id, &params).await
                     }
-                } else if method == "elicitation/create" && super::vendor::extensions().is_some() {
+                } else if method == "elicitation/create" {
                     if refuse {
                         client
                             .respond(
