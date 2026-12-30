@@ -1111,108 +1111,283 @@ fn heading(key: &str, title: &str, note: &str) -> Row {
     }
 }
 
-/// One Manage models group: a provider of one harness, its group toggle
-/// and one toggle per model.
+/// One way to reach a model: an agent app, the service behind it and the id
+/// the app knows the model by.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ManageGroup {
+pub struct Way {
     pub harness: String,
     pub provider: String,
-    /// `<harness>/<provider>`: the collapse key.
-    pub key: String,
-    pub title: String,
-    /// The group's own toggle (its provider entry).
-    pub visible: bool,
-    pub collapsed: bool,
-    /// Models the search keeps, in catalogue order.
-    pub models: Vec<ManageModel>,
-    /// Every model id of the group (the group toggle clears their choices).
-    pub all: Vec<String>,
-    /// How many of the group's models the picker shows.
-    pub shown: usize,
-}
-
-/// One model of a Manage models group.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ManageModel {
     pub id: String,
-    pub title: String,
+    pub label: String,
     pub visible: bool,
 }
 
-/// The Manage models groups of the catalogue: one per harness and
-/// provider (installed harnesses only), filtered by `query`. A search
-/// opens every group it matches.
-pub fn manage_groups(
-    reply: &ModelsCatalogResponse,
-    inventory: Option<&HarnessListResponse>,
-    prefs: &Preferences,
-    query: &str,
-) -> Vec<ManageGroup> {
-    let query = query.trim();
-    let mut groups: Vec<ManageGroup> = Vec::new();
-    for code in HARNESSES {
-        if !reply
+/// One model with every way to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelRow {
+    pub title: String,
+    pub ways: Vec<Way>,
+}
+
+impl ModelRow {
+    fn version(&self) -> f64 {
+        let mut words = self.title.split(' ').rev();
+        words
+            .find_map(|word| word.parse().ok().filter(|number| *number < 1000.0))
+            .unwrap_or(0.0)
+    }
+}
+
+/// The models of one maker, those of its own app first, the newest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Maker {
+    pub name: String,
+    /// Its own agent app, when installed.
+    pub own_app: Option<String>,
+    /// How many of the models its own app offers.
+    pub own: usize,
+    pub models: Vec<ModelRow>,
+}
+
+/// The makers with an agent app of their own come first.
+const MAKERS: [(&str, &str); 4] = [
+    ("OpenAI", "codex"),
+    ("Anthropic", "claude"),
+    ("Google", "antigravity"),
+    ("Meta", "muse"),
+];
+
+/// Antigravity lists a model once per effort.
+const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// A model id in its words, without the service, the maker's name before the
+/// model's own and what only tells one way from another.
+fn model_words(harness: &str, id: &str) -> Vec<String> {
+    let name = id.rsplit('/').next().unwrap_or(id).trim_start_matches('~');
+    let name = name.split([':', '[']).next().unwrap_or(name);
+    let mut words: Vec<String> = Vec::new();
+    for word in name.split(['-', '_', ' ']).filter(|word| !word.is_empty()) {
+        let short = |word: &str| {
+            word.len() <= 2 && !word.starts_with('0') && word.bytes().all(|b| b.is_ascii_digit())
+        };
+        match words.last_mut() {
+            // `opus-5-6` is version 5.6.
+            Some(last) if short(word) && last.split('.').all(short) => {
+                last.push('.');
+                last.push_str(word);
+            }
+            _ => words.push(word.to_owned()),
+        }
+    }
+    while words.len() > 1
+        && words.last().is_some_and(|last| {
+            matches!(last.as_str(), "free" | "contributor")
+                || (harness == "antigravity" && LEVELS.contains(&last.as_str()))
+        })
+    {
+        words.pop();
+    }
+    if words.len() > 2 && (MODEL_ORGS.contains(&words[0].as_str()) || words[0] == words[1]) {
+        words.remove(0);
+    }
+    if harness == "claude" && words[0] != "claude" {
+        words.insert(0, "claude".to_owned());
+    }
+    words
+}
+
+/// The name people use for a model: "GPT Astra 6.3", "Claude Opus 5.6",
+/// "Muse Spark 1.3".
+pub fn model_title(harness: &str, id: &str) -> String {
+    let mut words = model_words(harness, id);
+    let version = |word: &str| word.starts_with(|c: char| c.is_ascii_digit());
+    if words.len() > 2
+        && matches!(words[0].as_str(), "gpt" | "claude")
+        && version(&words[1])
+        && !version(&words[2])
+    {
+        let number = words.remove(1);
+        words.push(number);
+    }
+    words
+        .iter()
+        .map(|word| match word.to_lowercase().as_str() {
+            "gpt" | "glm" | "oss" | "ai" | "vl" => word.to_uppercase(),
+            "minimax" => "MiniMax".to_owned(),
+            _ if word.ends_with('b') && version(word) => word.to_uppercase(),
+            _ => provider_label(word),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How a model is reached: "Codex", "OpenCode through Kilo, free",
+/// "Antigravity, high".
+pub fn way_label(harness: &str, provider: &str, id: &str) -> String {
+    let mut label = harness_label(harness).to_owned();
+    let own = matches!(
+        (harness, provider),
+        ("codex", "openai") | ("claude" | "antigravity" | "muse", _)
+    );
+    if !own && provider != harness {
+        let service = match provider {
+            "commandcode" | "command-code" => "Command Code".to_owned(),
+            other => provider_label(other),
+        };
+        label.push_str(&format!(" through {service}"));
+    }
+    let name = id.rsplit('/').next().unwrap_or(id);
+    if harness == "antigravity"
+        && let Some((_, level)) = name.rsplit_once('-')
+        && LEVELS.contains(&level)
+    {
+        label.push_str(&format!(", {}", effort_name(level)));
+    }
+    for (mark, words) in [
+        ("[1m]", ", 1M context"),
+        ("free", ", free"),
+        ("contributor", ", contributor"),
+        (":tee", ", private"),
+    ] {
+        if name.ends_with(mark) {
+            label.push_str(words);
+        }
+    }
+    label
+}
+
+fn maker_of(title: &str) -> Option<&'static str> {
+    let first = title.split(' ').next().unwrap_or_default();
+    Some(match first {
+        "GPT" | "Codex" => "OpenAI",
+        "Claude" => "Anthropic",
+        "Gemini" | "Gemma" => "Google",
+        "Muse" | "Llama" => "Meta",
+        "DeepSeek" => "DeepSeek",
+        _ if first.starts_with("Qwen") => "Qwen",
+        _ => return None,
+    })
+}
+
+/// The catalogue as people know it: makers, their models, and the ways to
+/// each. `query` keeps what matches it.
+pub fn makers(reply: &ModelsCatalogResponse, prefs: &Preferences, query: &str) -> Vec<Maker> {
+    let mut found: std::collections::BTreeMap<String, (Option<String>, ModelRow)> =
+        std::collections::BTreeMap::new();
+    let installed = |harness: &str| {
+        reply
             .harnesses
             .iter()
-            .any(|entry| entry.harness == code && entry.installed)
+            .any(|entry| entry.harness == harness && entry.installed)
+    };
+    for model in reply
+        .models
+        .iter()
+        .filter(|model| installed(&model.harness))
+    {
+        let title = model_title(&model.harness, &model.id);
+        let (org, row) = found.entry(title.to_lowercase()).or_insert_with(|| {
+            let ways = Vec::new();
+            (None, ModelRow { title, ways })
+        });
+        if row
+            .ways
+            .iter()
+            .any(|way| way.harness == model.harness && way.id == model.id)
         {
             continue;
         }
-        let mut models: Vec<&ModelsCatalogEntry> = reply
-            .models
-            .iter()
-            .filter(|model| model.harness == code)
-            .collect();
-        models.sort_by(|left, right| left.provider.cmp(&right.provider));
-        for model in models {
-            let group_key = format!("{code}/{}", model.provider);
-            let index = match groups.iter().position(|group| group.key == group_key) {
-                Some(index) => index,
-                None => {
-                    groups.push(ManageGroup {
-                        harness: code.to_owned(),
-                        provider: model.provider.clone(),
-                        title: {
-                            match provider_label_for(inventory, code, &model.id) {
-                                Some(provider) => format!("{} · {provider}", harness_label(code)),
-                                None => harness_label(code).to_owned(),
-                            }
-                        },
-                        visible: prefs.group_visible(code, &model.provider),
-                        collapsed: query.is_empty() && prefs.group_collapsed(&group_key),
-                        key: group_key,
-                        models: Vec::new(),
-                        all: Vec::new(),
-                        shown: 0,
-                    });
-                    groups.len() - 1
-                }
-            };
-            let group = &mut groups[index];
-            // The catalogue can list one model twice (observed live); its
-            // switch is one setting, so it is listed once.
-            if group.all.contains(&model.id) {
-                continue;
-            }
-            let visible = prefs.model_visible(code, &model.provider, &model.id);
-            group.all.push(model.id.clone());
-            group.shown += usize::from(visible);
-            let named = text_matches(&[&group.title, code], query);
-            if query.is_empty() || named || catalog_matches(model, query) {
-                group.models.push(ManageModel {
-                    id: model.id.clone(),
-                    title: if code == "opencode" {
-                        short_model(&model.display_name).to_owned()
-                    } else {
-                        model.display_name.clone()
-                    },
-                    visible,
-                });
-            }
+        // `kilo/aion-labs/aion-3.5`: the service, the maker, the model.
+        let mut path = model.id.rsplit('/').skip(1);
+        if let (Some(maker), Some(_)) = (path.next(), path.next()) {
+            org.get_or_insert_with(|| {
+                let words: Vec<String> = maker.split('-').map(provider_label).collect();
+                words.join(" ")
+            });
+        }
+        row.ways.push(Way {
+            label: way_label(&model.harness, &model.provider, &model.id),
+            visible: prefs.model_visible(&model.harness, &model.provider, &model.id),
+            harness: model.harness.clone(),
+            provider: model.provider.clone(),
+            id: model.id.clone(),
+        });
+    }
+    let mut makers: Vec<Maker> = MAKERS
+        .iter()
+        .map(|(name, harness)| Maker {
+            name: (*name).to_owned(),
+            own_app: installed(harness).then(|| (*harness).to_owned()),
+            own: 0,
+            models: Vec::new(),
+        })
+        .collect();
+    let query = query.trim();
+    for (org, mut row) in found.into_values() {
+        let name = maker_of(&row.title)
+            .map(str::to_owned)
+            .or(org)
+            .unwrap_or_else(|| "Others".to_owned());
+        let ids = row.ways.iter().map(|way| way.id.as_str());
+        let fields: Vec<&str> = ids.chain([name.as_str(), row.title.as_str()]).collect();
+        if !query.is_empty() && !text_matches(&fields, query) {
+            continue;
+        }
+        let own = MAKERS.iter().find(|(maker, _)| *maker == name);
+        row.ways
+            .sort_by_key(|way| own.is_none_or(|(_, harness)| *harness != way.harness));
+        match makers.iter_mut().find(|maker| maker.name == name) {
+            Some(maker) => maker.models.push(row),
+            None => makers.push(Maker {
+                name,
+                own_app: None,
+                own: 0,
+                models: vec![row],
+            }),
         }
     }
-    groups.retain(|group| query.is_empty() || !group.models.is_empty());
-    groups
+    makers.retain(|maker| !maker.models.is_empty());
+    for maker in &mut makers {
+        let app = maker.own_app.as_deref();
+        let own = |row: &ModelRow| app.is_some_and(|app| row.ways[0].harness == app);
+        maker.own = maker.models.iter().filter(|row| own(row)).count();
+        maker.models.sort_by(|a, b| {
+            (own(b).cmp(&own(a)))
+                .then(b.version().total_cmp(&a.version()))
+                .then(a.title.cmp(&b.title))
+        });
+    }
+    let rest = makers
+        .iter()
+        .position(|maker| !MAKERS.iter().any(|(name, _)| *name == maker.name))
+        .unwrap_or(makers.len());
+    makers[rest..].sort_by_key(|maker| (maker.name == "Others", maker.name.to_lowercase()));
+    makers
+}
+
+/// The services models come through: harness, service, name, how many
+/// models and whether they are shown.
+pub fn services(
+    reply: &ModelsCatalogResponse,
+    prefs: &Preferences,
+) -> Vec<(String, String, String, usize, bool)> {
+    let mut services: Vec<(String, String, String, usize, bool)> = Vec::new();
+    for model in &reply.models {
+        match services.iter_mut().find(|(harness, provider, ..)| {
+            *harness == model.harness && *provider == model.provider
+        }) {
+            Some(service) => service.3 += 1,
+            None => services.push((
+                model.harness.clone(),
+                model.provider.clone(),
+                way_label(&model.harness, &model.provider, ""),
+                1,
+                prefs.group_visible(&model.harness, &model.provider),
+            )),
+        }
+    }
+    services.sort_by(|a, b| a.2.cmp(&b.2));
+    services
 }
 
 fn note(key: &str, text: &str) -> Row {

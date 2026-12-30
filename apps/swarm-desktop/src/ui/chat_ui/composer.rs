@@ -468,24 +468,12 @@ impl DesktopApp {
             .enumerate()
             .map(|(index, window)| {
                 let name = window.name();
-                let left = format!("{}% left", window.remaining);
-                let resets = crate::quota::sentence(&window.resets_in(now));
+                let left = window.left(now);
                 KeyedView::new(
-                    format!("{index}:{name}:{left}:{resets}"),
-                    Grid::new()
-                        .columns([GridLength::STAR, GridLength::Auto])
-                        .column_spacing(tokens::spacing::MD)
+                    index,
+                    StackPanel::new()
                         .margin(Thickness::xy(0.0, tokens::spacing::XS))
-                        .automation_name(format!("{name}: {left}, {resets}"))
-                        .children((
-                            StackPanel::new().children((
-                                controls::body(name).text_trimming(TextTrimming::CharacterEllipsis),
-                                controls::secondary(resets),
-                            )),
-                            controls::body(left)
-                                .grid_column(1)
-                                .vertical_alignment(VerticalAlignment::Top),
-                        )),
+                        .children((controls::body(name), controls::secondary(left))),
                 )
             })
             .collect();

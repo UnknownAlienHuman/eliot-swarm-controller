@@ -940,8 +940,17 @@ pub fn setting_row(title: &str, description: &str, control: impl Into<Option<Vie
         .into()
 }
 
-/// Settings rows in one card, a divider between rows.
+/// Settings rows in one card.
 pub fn settings_card(rows: Vec<KeyedView>) -> View {
+    card()
+        .padding(Thickness::xy(spacing::MD, spacing::XS))
+        .vertical_alignment(VerticalAlignment::Top)
+        .content(settings_rows(rows))
+        .into()
+}
+
+/// Settings rows, a divider between them.
+pub fn settings_rows(rows: Vec<KeyedView>) -> StackPanel {
     let mut children = Vec::with_capacity(rows.len() * 2);
     for (index, row) in rows.into_iter().enumerate() {
         if index > 0 {
@@ -949,11 +958,7 @@ pub fn settings_card(rows: Vec<KeyedView>) -> View {
         }
         children.push(row);
     }
-    card()
-        .padding(Thickness::xy(spacing::MD, spacing::XS))
-        .vertical_alignment(VerticalAlignment::Top)
-        .content(StackPanel::new().keyed_children(children))
-        .into()
+    StackPanel::new().keyed_children(children)
 }
 
 /// The content of a link-style button ("Open config.toml ↗"): the label

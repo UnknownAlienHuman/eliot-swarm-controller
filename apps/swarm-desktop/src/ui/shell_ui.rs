@@ -125,7 +125,6 @@ impl Panel {
 
 #[derive(Clone, Debug)]
 pub(super) enum ShellMsg {
-    AutoSettings,
     RepairSettings,
     /// Start the daemon again on the same data directory.
     RetryStartup,
@@ -232,8 +231,6 @@ pub(super) enum ShellMsg {
     /// Open Inbox, Agents or Automations in the main card (the sidebar's
     /// places).
     PlaceOpened(page_ui::Place),
-    /// The Usage popover's Refresh: read the limits and holds again.
-    UsageRefresh,
     /// `provider.holds` for the Usage popover.
     HoldsLoaded(Box<Fallible<eliot_core::api::ProviderHoldsResponse>>),
     /// The Settings navigation's Back row: the conversation again.
@@ -456,10 +453,6 @@ impl DesktopApp {
             return crate::window_place::close();
         }
         match msg {
-            ShellMsg::AutoSettings => {
-                self.close_popover();
-                self.open_settings(Some(Page::Routing), context);
-            }
             ShellMsg::RepairSettings => {
                 self.open_settings(Some(Page::Advanced), context);
             }
@@ -994,7 +987,6 @@ impl DesktopApp {
             ShellMsg::SettingsOpened => self.open_settings(None, context),
             ShellMsg::SettingsPage(page) => self.open_settings(Some(page), context),
             ShellMsg::PlaceOpened(place) => self.open_place(place, context),
-            ShellMsg::UsageRefresh => self.read_usage(context),
             ShellMsg::HoldsLoaded(reply) => self.holds_loaded(*reply),
             ShellMsg::SettingsClosed => {
                 // A preset's picker does not follow the owner out.
@@ -2485,8 +2477,6 @@ impl DesktopApp {
             Some(self.bulk_dialog(dialog, context))
         } else if self.link.confirm_fresh {
             Some(self.fresh_confirmation(context))
-        } else if self.inbox.confirm.is_some() {
-            self.inbox_confirmation(context)
         } else if self.settings.daemon_confirm.is_some() {
             Some(self.daemon_confirmation(context))
         } else if self.menu.renaming.is_some() {
@@ -2495,7 +2485,7 @@ impl DesktopApp {
             Some(dialog)
         } else if self.assignment.dialog.is_some() {
             self.assignment_dialog(context)
-        } else if let Some(dialog) = self.task_decision_dialog(context) {
+        } else if let Some(dialog) = self.decision_dialog(context) {
             Some(dialog)
         } else {
             Some(self.task_dialog(context))

@@ -1970,6 +1970,36 @@ pub struct TaskDetailState {
     pub decisions: Vec<TaskDecisionGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_goal: Option<String>,
+    /// What happened on the Task for a person, the oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<TaskStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+pub struct TaskStep {
+    pub at_ms: i64,
+    pub kind: TaskStepKind,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    /// The agent's own words: its result, its verdict or what stopped it.
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStepKind {
+    Submitted,
+    ChecksFailed,
+    Accepted,
+    ChangesAsked,
+    Analysed,
+    Blocked,
+    Approved,
+    Stopped,
+    Continued,
+    Edited,
+    Merged,
+    Discarded,
 }
 
 /// Bounded committed receipts that identify retained Task and Attempt history.

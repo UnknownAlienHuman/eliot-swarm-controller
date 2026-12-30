@@ -14,12 +14,9 @@ use std::collections::HashMap;
 use super::goal_ui::GoalMsg;
 use super::launch_ui::{ADD_PROJECT, CHAT_PROJECT, OTHER_FOLDER, Pop};
 use super::*;
-use crate::picker::{self, Choice, Item, ItemKind, ManageGroup, Row};
+use crate::picker::{self, Choice, Item, ItemKind, Row};
 use crate::settings::Access;
 use crate::shortcuts::Shortcut;
-
-/// Models a Manage models group lists before it asks for a search.
-const MANAGE_GROUP_ROWS: usize = 150;
 
 impl DesktopApp {
     /// The new task's project, as its chip and the Home line under the
@@ -252,7 +249,6 @@ impl DesktopApp {
             Pop::Model => Some(self.model_popover(context)),
             Pop::Access => Some(self.access_popover(context)),
             Pop::Project => Some(self.project_popover(context)),
-            Pop::Quotas => Some(self.quotas_popover(context)),
             Pop::Effort => self.effort_popover(context),
             Pop::Usage => self.usage_popover(context),
         };
@@ -816,192 +812,6 @@ impl DesktopApp {
             ))
             .into()
     }
-}
-
-impl DesktopApp {
-    /// Manage models (Settings › Models, OpenCode's panel as a pattern): a
-    /// search field, then each provider group (collapsible, with its group
-    /// toggle) and one toggle per model: which models the picker lists.
-    pub(super) fn manage_models(&self, context: &mut ViewContext<Self>) -> View {
-        let harness_ui = self.harness_ui();
-        let groups = match self.launch.catalog.as_ref() {
-            Some(Ok(reply)) => crate::picker::manage_groups(
-                reply,
-                harness_ui.as_deref(),
-                &self.prefs,
-                &self.launch.manage_query,
-            ),
-            _ => Vec::new(),
-        };
-        let mut rows: Vec<KeyedView> = Vec::new();
-        // Auto's order lives with the other picker settings, so the picker
-        // keeps one filter control (only a new task's picker offers Auto).
-        if self.popover_agent().is_none() && self.launch.preset_target().is_none() {
-            rows.push(KeyedView::new(
-                "auto-order",
-                controls::row(false)
-                    .automation_name("Edit Auto order")
-                    .on_click(context.message(Message::Shell(ShellMsg::AutoSettings)))
-                    .content(controls::row_content(
-                        Some(controls::glyph::ROUTING),
-                        "Edit Auto order",
-                        "Settings › Routing",
-                        controls::icon(controls::glyph::CHEVRON_RIGHT),
-                    )),
-            ));
-        }
-        match self.launch.catalog.as_ref() {
-            None => rows.push(KeyedView::new(
-                "loading",
-                controls::secondary("Reading the models…"),
-            )),
-            Some(Err(error)) => rows.push(KeyedView::new(
-                "error",
-                controls::secondary(format!("Models not read: {error}"))
-                    .text_wrapping(TextWrapping::Wrap),
-            )),
-            Some(Ok(_)) if groups.is_empty() => rows.push(KeyedView::new(
-                "none",
-                controls::secondary("No models match. Clear the search to see every model.")
-                    .margin(Thickness::xy(tokens::spacing::INSET, tokens::spacing::XS)),
-            )),
-            Some(Ok(_)) => {}
-        }
-        for group in &groups {
-            rows.push(KeyedView::new(
-                format!(
-                    "group:{}:{}:{}:{}",
-                    group.key, group.collapsed, group.visible, group.shown
-                ),
-                manage_group_row(group, context),
-            ));
-            if group.collapsed {
-                continue;
-            }
-            for model in group.models.iter().take(MANAGE_GROUP_ROWS) {
-                let (harness, provider, id) = (
-                    group.harness.clone(),
-                    group.provider.clone(),
-                    model.id.clone(),
-                );
-                rows.push(KeyedView::new(
-                    format!("model:{}:{}:{}", group.key, model.id, model.visible),
-                    Grid::new()
-                        .columns([
-                            GridLength::Pixel(tokens::layout::CHECK_COLUMN),
-                            GridLength::STAR,
-                            GridLength::Auto,
-                        ])
-                        .min_height(tokens::height::SUB_ROW)
-                        .margin(Thickness::new(tokens::spacing::INSET, 0.0, 0.0, 0.0))
-                        .keyed_children(crate::views::slots([
-                            None,
-                            Some(
-                                controls::body(model.title.clone())
-                                    .grid_column(1)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .text_trimming(TextTrimming::CharacterEllipsis)
-                                    .into(),
-                            ),
-                            Some(
-                                ToggleSwitch::new()
-                                    .grid_column(2)
-                                    .is_on(model.visible)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .automation_name(format!(
-                                        "Show {} in the model selector",
-                                        model.title
-                                    ))
-                                    .on_toggled(context.callback(move |on: bool| {
-                                        Message::Launch(LaunchMsg::ManageModel {
-                                            harness: harness.clone(),
-                                            provider: provider.clone(),
-                                            model: id.clone(),
-                                            visible: on,
-                                        })
-                                    }))
-                                    .into(),
-                            ),
-                        ])),
-                ));
-            }
-            if group.models.len() > MANAGE_GROUP_ROWS {
-                rows.push(KeyedView::new(
-                    format!("more:{}", group.key),
-                    controls::secondary(format!(
-                        "{} more: search to find one.",
-                        group.models.len() - MANAGE_GROUP_ROWS
-                    ))
-                    .margin(Thickness::new(
-                        tokens::spacing::INSET + tokens::layout::CHECK_COLUMN,
-                        tokens::spacing::XS,
-                        0.0,
-                        tokens::spacing::XS,
-                    )),
-                ));
-            }
-        }
-        let search = controls::field()
-            .text(self.launch.manage_query.clone())
-            .placeholder_text("Search models")
-            .automation_name("Search models to manage")
-            .on_text_changed(crate::views::text_edits(
-                context.callback(|text| Message::Launch(LaunchMsg::ManageQuery(text))),
-            ));
-        StackPanel::new()
-            .spacing(tokens::spacing::SM)
-            .children((
-                controls::section_heading("Models in the selector", "", None),
-                search,
-                StackPanel::new()
-                    .automation_name("Model groups")
-                    .keyed_children(rows),
-            ))
-            .into()
-    }
-}
-
-/// A Manage models group row: its chevron and title collapse it; the
-/// switch shows or hides the whole group (OpenCode's Manage models).
-fn manage_group_row(group: &ManageGroup, context: &mut ViewContext<DesktopApp>) -> View {
-    let (glyph, state) = if group.collapsed {
-        (controls::glyph::CHEVRON_RIGHT, "collapsed")
-    } else {
-        (controls::glyph::CHEVRON_DOWN, "expanded")
-    };
-    let count = format!("{} of {} shown", group.shown, group.all.len());
-    let key = group.key.clone();
-    let toggle = controls::row(false)
-        .automation_name(format!("{}, {count}, {state}", group.title))
-        .on_click(context.message(Message::Launch(LaunchMsg::GroupToggled(key.clone()))))
-        .content(
-            Grid::new()
-                .columns([GridLength::Auto, GridLength::STAR])
-                .column_spacing(tokens::spacing::SM)
-                .children((
-                    controls::icon(glyph),
-                    Border::new().grid_column(1).content(controls::row_content(
-                        None,
-                        &group.title,
-                        &count,
-                        None,
-                    )),
-                )),
-        );
-    let group_key = group.key.clone();
-    let check = ToggleSwitch::new()
-        .grid_column(1)
-        .is_on(group.visible)
-        .vertical_alignment(VerticalAlignment::Center)
-        .automation_name(format!("Show every {} model", group.title))
-        .on_toggled(context.callback(move |on: bool| {
-            Message::Launch(LaunchMsg::ManageGroup(group_key.clone(), on))
-        }));
-    Grid::new()
-        .columns([GridLength::STAR, GridLength::Auto])
-        .column_spacing(tokens::spacing::SM)
-        .children((toggle, check))
-        .into()
 }
 
 /// A collapsible picker group: the chevron and title collapse or expand it

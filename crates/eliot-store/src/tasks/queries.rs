@@ -9,6 +9,9 @@ const TASK_SUMMARY_COLUMNS: &str = "
        ORDER BY p.rev LIMIT 1),
     t.project_id";
 
+const MAX_TASK_STEPS: i64 = 50;
+const MAX_TASK_STEP_BYTES: usize = 8 * 1024;
+
 pub(crate) const MISSING_REPORT_STOP: &str = "missing-report-stop-";
 
 // Strip the outer TEXT affinity so events_task_done can seek the JSON string key.
@@ -119,6 +122,65 @@ impl Store {
     pub fn task_definition(&self, task_id: &str) -> Result<(TaskSummary, TaskDefinition)> {
         self.ensure_committed_reads()?;
         task_definition_on(&self.connection, task_id)
+    }
+
+    /// What happened on a Task, the newest [`MAX_TASK_STEPS`], oldest first.
+    pub fn task_steps(
+        &self,
+        task_id: &str,
+        secrets: &core::SecretPolicy,
+    ) -> Result<Vec<core::api::TaskStep>> {
+        use eliot_core::api::TaskStepKind as Kind;
+        self.ensure_committed_reads()?;
+        let mut statement = db!(self.connection.prepare_cached(
+            "SELECT e.ts,e.kind,json_extract(e.data,'$.verdict.request.verdict'),
+                    COALESCE(json_extract(e.data,'$.request.text'),
+                             json_extract(e.data,'$.verdict.request.note'),
+                             json_extract(e.data,'$.verdict.request.finding.substance'),
+                             json_extract(e.data,'$.verdict.request.evidence'),
+                             json_extract(e.data,'$.detail')),
+                    json_extract(a.route_binding_json,'$.harness'),
+                    json_extract(a.route_binding_json,'$.model')
+             FROM tasks t CROSS JOIN events e INDEXED BY events_kind
+             LEFT JOIN task_attempts a ON a.attempt_id=json_extract(e.data,'$.scope.attempt_id')
+             WHERE t.id=?1 AND e.ts>=t.created_at
+               AND e.kind IN ('task.done_submitted','task.checks_red','task.false_done',
+                   'task.step_rejected','task.verdict_recorded','task.blocked_submitted',
+                   'task.gate_approved','task.paused','task.owner_resumed','task.edited',
+                   'task.step_merged','task.cancelled')
+               AND COALESCE(json_extract(e.data,'$.scope.task'),
+                            json_extract(e.data,'$.task_id'))=t.id
+             ORDER BY e.seq DESC LIMIT ?2"
+        ));
+        let mut rows = db!(statement.query(params![task_id, MAX_TASK_STEPS]));
+        let mut steps = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            let kind: String = db!(row.get(1));
+            let verdict: Option<String> = db!(row.get(2));
+            let text: Option<String> = db!(row.get(3));
+            steps.push(core::api::TaskStep {
+                at_ms: db!(row.get(0)),
+                kind: match (kind.as_str(), verdict.as_deref()) {
+                    ("task.done_submitted", _) => Kind::Submitted,
+                    ("task.verdict_recorded", Some("accept")) => Kind::Accepted,
+                    ("task.verdict_recorded", Some("reject")) => Kind::ChangesAsked,
+                    ("task.verdict_recorded", _) => Kind::Analysed,
+                    ("task.blocked_submitted", _) => Kind::Blocked,
+                    ("task.gate_approved", _) => Kind::Approved,
+                    ("task.paused", _) => Kind::Stopped,
+                    ("task.owner_resumed", _) => Kind::Continued,
+                    ("task.edited", _) => Kind::Edited,
+                    ("task.step_merged", _) => Kind::Merged,
+                    ("task.cancelled", _) => Kind::Discarded,
+                    _ => Kind::ChecksFailed,
+                },
+                text: text.map(|text| secrets.redact_bounded(&text, MAX_TASK_STEP_BYTES)),
+                harness: db!(row.get(4)),
+                model: db!(row.get(5)),
+            });
+        }
+        steps.reverse();
+        Ok(steps)
     }
 }
 

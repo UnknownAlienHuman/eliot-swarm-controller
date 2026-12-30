@@ -52,7 +52,7 @@ struct WorkRow {
 }
 
 /// A model in the word people use for it: "Astra", "Opus", "Spark".
-fn model_word(slug: &str) -> String {
+pub(super) fn model_word(slug: &str) -> String {
     let short = crate::picker::model_short(slug);
     let mut words = short
         .split([' ', '-', '_', ':', '('])
@@ -64,7 +64,7 @@ fn model_word(slug: &str) -> String {
     })
 }
 
-fn who(harness: Option<&str>, model: Option<&str>) -> String {
+pub(super) fn who(harness: Option<&str>, model: Option<&str>) -> String {
     match (model, harness) {
         (Some(model), _) => model_word(model),
         (None, Some(harness)) => crate::picker::harness_label(harness).to_owned(),
@@ -205,6 +205,17 @@ impl DesktopApp {
             .find(|task| task.task_id == id)?
             .title
             .as_deref()
+    }
+
+    pub(super) fn task_work(&self, id: &str) -> Option<eliot_core::api::TaskWork> {
+        let tasks = &mut self.now.tasks.iter().flatten();
+        tasks.find(|task| task.task_id == id)?.work.clone()
+    }
+
+    /// A Task's icon and its state in one line: "Gemini reviews · 4 min".
+    pub(super) fn task_line(&self, task: &TaskSummary, now: i64) -> (&'static str, String) {
+        let row = self.task_row(task, now);
+        (row.glyph, row.line)
     }
 
     fn task_row(&self, task: &TaskSummary, now: i64) -> WorkRow {
@@ -470,7 +481,7 @@ fn group(name: &str, count: usize) -> KeyedView {
 }
 
 /// A row: its icon, its text and its buttons.
-fn row(glyph: &str, text: Vec<KeyedView>, buttons: Vec<KeyedView>) -> Grid {
+pub(super) fn row(glyph: &str, text: Vec<KeyedView>, buttons: Vec<KeyedView>) -> Grid {
     Grid::new()
         .margin(Thickness::xy(0.0, tokens::spacing::SM))
         .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
@@ -480,7 +491,10 @@ fn row(glyph: &str, text: Vec<KeyedView>, buttons: Vec<KeyedView>) -> Grid {
                 .glyph(glyph)
                 .font_size(tokens::icon::ROW)
                 .vertical_alignment(VerticalAlignment::Center),
-            StackPanel::new().grid_column(1).keyed_children(text),
+            StackPanel::new()
+                .grid_column(1)
+                .vertical_alignment(VerticalAlignment::Center)
+                .keyed_children(text),
             StackPanel::new()
                 .grid_column(2)
                 .orientation(Orientation::Horizontal)

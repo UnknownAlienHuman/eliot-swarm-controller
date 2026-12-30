@@ -156,53 +156,6 @@ pub(super) fn columns(left: Vec<KeyedView>, left_gap: f64, right: Vec<KeyedView>
         .into()
 }
 
-/// A filter chip with its count (`.chip`, "Working 3"): selected, it
-/// fills with the accent and shows the check.
-pub(super) fn filter_chip(
-    label: &str,
-    count: Option<usize>,
-    selected: bool,
-    tip: Option<String>,
-    on_click: Callback<()>,
-) -> View {
-    let text = match count {
-        Some(count) => format!("{label} {count}"),
-        None => label.to_owned(),
-    };
-    let glyph = selected.then_some(controls::glyph::CHECK);
-    let chip = controls::segment(selected)
-        .automation_name(if selected {
-            format!("{text} (shown)")
-        } else {
-            format!("Show {text}")
-        })
-        .on_click(on_click)
-        .content(controls::chip_content(glyph, &text, false));
-    // A detail line, read by UI Automation too (a tooltip is not its name).
-    match tip {
-        Some(tip) => chip.automation_help_text(&tip).tooltip(tip),
-        None => chip.into(),
-    }
-}
-
-/// A page's filter chips (`.filters`) in one row 6 DIPs apart, the way the
-/// reference apps set a status filter (Codex: All · Active · Paused ·
-/// Completed): it never wraps, and where the page is narrower than the
-/// row, the row scrolls sideways inside the page instead of running past
-/// its edge.
-pub(super) fn chip_strip(chips: Vec<KeyedView>) -> View {
-    ScrollViewer::new()
-        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
-        .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-        .content(
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(tokens::spacing::CHIP_GAP)
-                .keyed_children(chips),
-        )
-        .into()
-}
-
 /// A wrapping row of chips 6 DIPs apart. Reactor 0.101 has no wrap panel,
 /// so the chips sit in rows of at most `per_row`.
 pub(super) fn chip_rows(chips: Vec<KeyedView>, per_row: usize) -> View {

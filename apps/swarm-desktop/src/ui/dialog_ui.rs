@@ -21,7 +21,7 @@ pub(super) struct Focus {
 const GOAL: u8 = 10;
 /// The project page's assignment, transfer or note dialog.
 const PROJECT: u8 = 11;
-const TASK_DECISION: u8 = 12;
+const DECISION: u8 = 12;
 const WINDOW_CLOSE: u8 = 13;
 const RENAME: u8 = 14;
 
@@ -93,8 +93,6 @@ impl DesktopApp {
             6
         } else if self.link.confirm_fresh {
             7
-        } else if self.inbox.confirm.is_some() {
-            8
         } else if self.settings.daemon_confirm.is_some() {
             9
         } else if self.menu.renaming.is_some() {
@@ -103,8 +101,8 @@ impl DesktopApp {
             GOAL
         } else if self.assignment.dialog.is_some() {
             PROJECT
-        } else if self.task.decision_open {
-            TASK_DECISION
+        } else if self.inbox.asking() {
+            DECISION
         } else {
             0
         }
@@ -148,7 +146,7 @@ impl DesktopApp {
                 let _ = later.send(Message::DialogFocusFallback(epoch, tries));
             }
         };
-        let accepted = if matches!(self.dialog.kind, GOAL | TASK_DECISION) {
+        let accepted = if matches!(self.dialog.kind, GOAL | DECISION) {
             self.dialog.field.request_focus_result(fallback)
         } else {
             self.dialog.primary.request_focus_result(fallback)
@@ -196,14 +194,11 @@ impl DesktopApp {
                 self.bulk_update(message, context);
             }
             7 => self.fresh_confirmed(false, context),
-            8 => self.inbox_update(inbox_ui::InboxMsg::BulkConfirmed(false), context),
             9 => self.settings_update(SettingsMsg::DaemonConfirmed(false), context),
             RENAME => self.menu.renaming = None,
             GOAL => self.goal_update(goal_ui::GoalMsg::Closed, context),
             PROJECT => self.assign_update(assignment_ui::AssignMsg::Closed, context),
-            TASK_DECISION => {
-                self.task_update(task_ui::TaskMsg::CloseDecision(self.dialog.epoch), context)
-            }
+            DECISION => self.inbox_update(inbox_ui::InboxMsg::Close(self.dialog.epoch), context),
             WINDOW_CLOSE if !self.close_busy => self.closing = None,
             _ => {}
         }

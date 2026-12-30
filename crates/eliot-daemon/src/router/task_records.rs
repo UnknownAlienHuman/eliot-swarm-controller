@@ -1437,6 +1437,7 @@ impl Router {
                     edit_goal: (definition.goal.len() <= 12 * 1024
                         && !policy.contains_native_secret(&definition.goal))
                     .then(|| definition.goal.clone()),
+                    steps: store.task_steps(&request.task_id, &policy)?,
                 })
             } else {
                 None

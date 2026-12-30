@@ -49,6 +49,7 @@ pub(super) enum Page {
     General,
     Shortcuts,
     Models,
+    Presets,
     Routing,
     Usage,
     OwnerRules,
@@ -70,6 +71,7 @@ const GROUPS: [(&str, &[Page]); 5] = [
         "Agents",
         &[
             Page::Models,
+            Page::Presets,
             Page::Routing,
             Page::Usage,
             Page::OwnerRules,
@@ -105,8 +107,9 @@ const INDEX: &[(Page, &str, &str)] = &[
         "access permission approval full ask auto sandbox",
     ),
     (Page::Shortcuts, "Keyboard shortcuts", "keys ctrl hotkey"),
+    (Page::Models, "Models", "model selector show hide maker"),
     (
-        Page::Models,
+        Page::Presets,
         "Presets",
         "model profile harness effort preset",
     ),
@@ -115,16 +118,11 @@ const INDEX: &[(Page, &str, &str)] = &[
         "Routing order",
         "auto role candidate profile order",
     ),
-    (Page::Usage, "Quota", "usage limit weekly 5-hour tokens"),
+    (Page::Usage, "Limits", "usage quota weekly 5-hour tokens"),
     (
         Page::ExternalSessions,
         "External sessions",
         "native harness discovery session identity activity custody",
-    ),
-    (
-        Page::Usage,
-        "Running Agents and tokens",
-        "usage swarm totals",
     ),
     (
         Page::OwnerRules,
@@ -190,9 +188,10 @@ impl Page {
         match self {
             Self::General => "General",
             Self::Shortcuts => "Keyboard shortcuts",
-            Self::Models => "Models & presets",
+            Self::Models => "Models",
+            Self::Presets => "Presets",
             Self::Routing => "Routing",
-            Self::Usage => "Usage",
+            Self::Usage => "Limits",
             Self::OwnerRules => "Owner rules",
             Self::Projects => "Projects",
             Self::Worktrees => "Worktrees & cleanup",
@@ -211,6 +210,7 @@ impl Page {
             Self::General => controls::glyph::SLIDERS,
             Self::Shortcuts => controls::glyph::KEYBOARD,
             Self::Models => controls::glyph::MODEL,
+            Self::Presets => controls::glyph::STAR,
             Self::Routing => controls::glyph::ROUTING,
             Self::Usage => controls::glyph::USAGE,
             Self::OwnerRules => controls::glyph::GAVEL,
@@ -230,7 +230,7 @@ impl Page {
     fn has_config(self) -> bool {
         matches!(
             self,
-            Self::Models
+            Self::Presets
                 | Self::Routing
                 | Self::OwnerRules
                 | Self::Projects
@@ -249,7 +249,7 @@ fn settings_issue_visible(page: Page, section: Option<Section>) -> bool {
         return true;
     }
     match section {
-        Some(Section::Profiles) => page == Page::Models,
+        Some(Section::Profiles) => page == Page::Presets,
         Some(Section::Routing) => page == Page::Routing,
         Some(Section::Projects) => page == Page::Projects,
         Some(Section::Automation) => false,
@@ -801,7 +801,7 @@ impl SettingsState {
     ) -> Result<BTreeMap<Section, Value>, String> {
         let one = |section: Section, value: Value| Ok(BTreeMap::from([(section, value)]));
         match page {
-            Page::Models => one(
+            Page::Presets => one(
                 Section::Profiles,
                 model::profiles_from_toml(profiles_draft)?,
             ),
@@ -834,9 +834,11 @@ impl SettingsState {
             Page::Accounts => {
                 Err("Accounts and proxies are edited in Settings file & history.".to_owned())
             }
-            Page::Shortcuts | Page::Usage | Page::Worktrees | Page::ExternalSessions => {
-                Err("Nothing to save on this page.".to_owned())
-            }
+            Page::Models
+            | Page::Shortcuts
+            | Page::Usage
+            | Page::Worktrees
+            | Page::ExternalSessions => Err("Nothing to save on this page.".to_owned()),
         }
     }
 
@@ -886,6 +888,7 @@ impl SettingsState {
             | Page::Accounts
             | Page::Shortcuts
             | Page::Models
+            | Page::Presets
             | Page::Usage
             | Page::Worktrees
             | Page::ExternalSessions => false,
@@ -911,6 +914,7 @@ impl SettingsState {
             Page::General
             | Page::Accounts
             | Page::Models
+            | Page::Presets
             | Page::Shortcuts
             | Page::Usage
             | Page::Worktrees
@@ -1245,7 +1249,7 @@ impl DesktopApp {
                             // The read that follows shows these values, maybe
                             // normalised; the drafts that sent them follow it.
                             self.settings.sent.extend(sent);
-                            if page == Page::Models {
+                            if page == Page::Presets {
                                 self.editor.saved(sent_draft, sent_edit);
                             }
                         }
@@ -1274,8 +1278,8 @@ impl DesktopApp {
                     // keep their drafts, and the other pages' changes still
                     // save.
                     Err(error) => {
-                        if !(page == Page::Models && self.editor.raw_dirty) {
-                            if page == Page::Models {
+                        if !(page == Page::Presets && self.editor.raw_dirty) {
+                            if page == Page::Presets {
                                 // A refused form change: its reason goes
                                 // next to the field it names. A refused new
                                 // preset is gone from the draft again, so
@@ -1306,7 +1310,7 @@ impl DesktopApp {
                 self.policy_saved(page, false, &result);
             }
             SettingsMsg::Discard(page) => {
-                if page == Page::Models {
+                if page == Page::Presets {
                     self.discard_profiles();
                 }
                 self.settings.discard(page);
@@ -1524,7 +1528,6 @@ impl DesktopApp {
             SettingsMsg::OpenConfig => self.open_in_data_dir(&["config.toml"], context),
             SettingsMsg::UsageRefresh => {
                 self.read_usage(context);
-                self.load_fleet(context);
             }
             SettingsMsg::QuotaLoaded(harness, reply) => {
                 self.settings.quotas_loading = self.settings.quotas_loading.saturating_sub(1);
@@ -1672,7 +1675,7 @@ impl DesktopApp {
                 if elsewhere {
                     self.settings
                         .notes
-                        .insert(Page::Models, Note::error(CHANGED_ELSEWHERE));
+                        .insert(Page::Presets, Note::error(CHANGED_ELSEWHERE));
                 }
                 editor.base = text;
                 editor.editable = true;
@@ -1841,8 +1844,8 @@ impl DesktopApp {
             return;
         };
         self.settings.sending = Some(sections.clone());
-        self.editor.sending = (page == Page::Models).then(|| self.editor.draft.clone());
-        self.editor.sending_edit = (page == Page::Models).then_some(self.editor.edit);
+        self.editor.sending = (page == Page::Presets).then(|| self.editor.draft.clone());
+        self.editor.sending_edit = (page == Page::Presets).then_some(self.editor.edit);
         let request = SettingsSaveRequest {
             expected_revision: self.settings.revision.clone(),
             sections,
@@ -1898,7 +1901,7 @@ impl DesktopApp {
     /// Whether a page's draft differs from the saved settings.
     fn page_dirty(&self, page: Page) -> bool {
         match page {
-            Page::Models => self.editor.draft != self.editor.base,
+            Page::Presets => self.editor.draft != self.editor.base,
             _ => self.settings.dirty(page),
         }
     }
@@ -2021,7 +2024,8 @@ impl DesktopApp {
         }
         match self.settings_page {
             Page::General => self.settings_update(SettingsMsg::Logon(None), context),
-            Page::Models => {
+            Page::Models => self.load_catalog(context),
+            Page::Presets => {
                 self.load_profile_list(context);
                 // Model names for the presets, not their ids.
                 if self.launch.catalog.is_none() {
@@ -2031,7 +2035,6 @@ impl DesktopApp {
             Page::Routing | Page::Projects => self.load_profile_list(context),
             Page::Usage => {
                 self.read_usage(context);
-                self.load_fleet(context);
             }
             Page::Worktrees => self.load_worktrees(context),
             Page::ExternalSessions => {
@@ -2087,9 +2090,10 @@ impl DesktopApp {
             Some(match page {
                 Page::General => self.general_page(context),
                 Page::Shortcuts => shortcuts_page(),
-                Page::Models => self.models_section(context),
+                Page::Models => self.models_page(context),
+                Page::Presets => self.presets_page(context),
                 Page::Routing => self.routing_section(context),
-                Page::Usage => self.usage_page(context),
+                Page::Usage => self.limits_page(context),
                 Page::OwnerRules => self.owner_rules_page(context),
                 Page::Projects => self.projects_section(context),
                 Page::Worktrees => self.worktrees_page(context),
@@ -2277,7 +2281,7 @@ impl DesktopApp {
             | Page::Attention
             | Page::Daemon
             | Page::Retention => false,
-            Page::Models => !self.editor.source_open && !self.editor.raw_dirty,
+            Page::Presets => !self.editor.source_open && !self.editor.raw_dirty,
             _ => true,
         }
     }

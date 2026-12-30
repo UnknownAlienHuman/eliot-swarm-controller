@@ -43,8 +43,8 @@ pub struct ProfilesData<'a> {
     pub busy: bool,
     pub summaries: &'a [ProfileSummary],
     pub command_issue: Option<&'a ProfileCommandIssue>,
-    /// A saved preset's line: its app, model name and effort.
-    pub detail: &'a dyn Fn(&ProfileSummary) -> String,
+    /// A preset's title and the line under it.
+    pub words: &'a dyn Fn(&str) -> (String, String),
     /// The TOML source editor is shown.
     pub source_open: bool,
     /// The selected profile's enumerated fields, with its harness's values.
@@ -81,7 +81,7 @@ pub struct SubagentsForm {
 /// Callbacks the Models and profiles section emits.
 pub struct ProfilesActions {
     pub draft_changed: Callback<String>,
-    pub select: Callback<Option<usize>>,
+    pub select: Callback<Option<String>>,
     pub duplicate_name_changed: Callback<String>,
     pub duplicate: Callback<()>,
     pub toggle_source: Callback<()>,
@@ -96,6 +96,22 @@ pub struct ProfilesActions {
     pub create: Callback<()>,
 }
 
+/// A setting's value in words.
+fn choice_words(value: &str) -> String {
+    match value {
+        "danger-full-access" | "bypassPermissions" => "Full access".to_owned(),
+        "workspace-write" => "Its own folder".to_owned(),
+        "read-only" => "Read only".to_owned(),
+        "never" => "Never ask".to_owned(),
+        "dontAsk" => "Refuse instead of asking".to_owned(),
+        "on-request" => "Ask when the agent wants to".to_owned(),
+        "on-failure" => "Ask after a failure".to_owned(),
+        "untrusted" => "Ask for unknown commands".to_owned(),
+        "acceptEdits" => "Edit files without asking".to_owned(),
+        value => crate::quota::sentence(&crate::picker::effort_name(value)),
+    }
+}
+
 /// A switch keyed by its state (WinUI keeps a toggled switch's own state
 /// otherwise), as General's and Cloud MCP's.
 fn switch(key: &str, on: bool, enabled: bool, name: String, toggled: Callback<bool>) -> View {
@@ -105,6 +121,9 @@ fn switch(key: &str, on: bool, enabled: bool, name: String, toggled: Callback<bo
             ToggleSwitch::new()
                 .is_on(on)
                 .is_enabled(enabled)
+                .on_content("")
+                .off_content("")
+                .min_width(0.0)
                 .automation_name(name)
                 .on_toggled(toggled),
         )])
@@ -116,6 +135,7 @@ fn switch(key: &str, on: bool, enabled: bool, name: String, toggled: Callback<bo
 /// whether it manages its subagents through Swarm (`control = "tree"`).
 fn subagents_card(
     form: SubagentsForm,
+    words: &dyn Fn(&str) -> (String, String),
     harness: &str,
     error: Option<(&str, &str)>,
     busy: bool,
@@ -154,7 +174,16 @@ fn subagents_card(
                         .min_width(0.0)
                         .automation_name(format!("Can start {child}"))
                         .on_is_checked_changed(crate::views::check_changes(toggled.clone()))
-                        .content(crate::controls::label(&child)),
+                        .content(
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(tokens::spacing::SM)
+                                .children((
+                                    crate::controls::label(&words(&child).0),
+                                    crate::controls::secondary(child.clone())
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                )),
+                        ),
                 ));
             }
         }
@@ -233,7 +262,7 @@ fn subagents_card(
         "control",
         StackPanel::new().keyed_children(control),
     ));
-    crate::controls::settings_card(rows)
+    crate::controls::settings_rows(rows).into()
 }
 
 /// Models and profiles: one 32-DIP row per profile, the selected profile's
@@ -262,6 +291,7 @@ pub fn profiles_screen(data: ProfilesData<'_>, actions: ProfilesActions) -> View
         .map(|(_, form)| {
             subagents_card(
                 form,
+                data.words,
                 data.harness.unwrap_or("The agent app"),
                 data.field_error,
                 data.busy,
@@ -316,41 +346,8 @@ pub fn profiles_screen(data: ProfilesData<'_>, actions: ProfilesActions) -> View
         )];
         crate::controls::settings_card(rows)
     });
-    let mut rows: Vec<KeyedView> = Vec::new();
-    for (index, name) in names.iter().enumerate() {
-        let selected = data.selected == Some(name.as_str());
-        let summary = data.summaries.iter().find(|profile| &profile.name == name);
-        let detail = summary.map_or_else(|| "not saved yet".to_owned(), data.detail);
-        let select = actions.select.clone();
-        rows.push(KeyedView::new(
-            format!("{name}:{selected}"),
-            crate::controls::row(selected)
-                .automation_name(format!("Profile {name}: {detail}"))
-                .on_click(move || {
-                    select.call(Some(index));
-                })
-                .content(crate::controls::row_content(None, name, &detail, None)),
-        ));
-    }
-    if rows.is_empty() {
-        rows.push(KeyedView::new(
-            "none",
-            small(if data.editable {
-                "No presets yet: create one below."
-            } else {
-                "Presets cannot be shown."
-            }),
-        ));
-    }
-
     let mut form: Vec<KeyedView> = Vec::new();
     if let Some(name) = data.selected.filter(|_| data.editable) {
-        form.push(KeyedView::new(
-            "name",
-            crate::controls::section_title(name.to_owned())
-                .min_height(tokens::height::FORM_ROW)
-                .vertical_alignment(VerticalAlignment::Center),
-        ));
         if let Some(error) = data
             .summaries
             .iter()
@@ -433,7 +430,12 @@ pub fn profiles_screen(data: ProfilesData<'_>, actions: ProfilesActions) -> View
                         .keyed_children(vec![KeyedView::new(
                             format!("{}\u{1f}{selected}", choices.join("\u{1f}")),
                             crate::controls::enum_width(ComboBox::new())
-                                .items_source(choices)
+                                .items_source(
+                                    choices
+                                        .iter()
+                                        .map(|value| choice_words(value))
+                                        .collect::<Vec<_>>(),
+                                )
                                 .selected_index(selected)
                                 .is_enabled(!data.busy)
                                 .automation_name(format!("Profile {}", field.label))
@@ -506,18 +508,72 @@ pub fn profiles_screen(data: ProfilesData<'_>, actions: ProfilesActions) -> View
             .on_text_changed(crate::views::text_edits(actions.draft_changed))
             .into()
     });
+    // The open preset holds its form.
+    let mut opened = (!form.is_empty()).then(|| {
+        let mut parts = vec![KeyedView::new("form", crate::controls::settings_rows(form))];
+        if let Some(subagents) = subagents {
+            parts.push(KeyedView::new(
+                "subagents-title",
+                crate::controls::card_title("Subagents"),
+            ));
+            parts.push(KeyedView::new("subagents", subagents));
+        }
+        StackPanel::new()
+            .spacing(tokens::spacing::SM)
+            .keyed_children(parts)
+    });
+    let rows: Vec<KeyedView> = names
+        .iter()
+        .filter(|name| !profiles::test_leftover(name))
+        .map(|name| {
+            let open = data.selected == Some(name.as_str());
+            let (title, line) = (data.words)(name);
+            let select = actions.select.clone();
+            let owner = name.clone();
+            let mut card = Expander::new()
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                .automation_name(format!("{title}, {line}"))
+                .is_expanded(open)
+                .on_is_expanded_changed(move |now: bool| {
+                    // Opening another preset closes this one by itself.
+                    if now != open {
+                        select.call(now.then(|| owner.clone()));
+                    }
+                })
+                .header(
+                    StackPanel::new()
+                        .margin(Thickness::xy(0.0, tokens::spacing::SM))
+                        .children((
+                            crate::controls::body(title),
+                            crate::controls::secondary(line)
+                                .text_trimming(TextTrimming::CharacterEllipsis),
+                        )),
+                );
+            if open && let Some(form) = opened.take() {
+                card = card.content(form);
+            }
+            KeyedView::new(name.clone(), card)
+        })
+        .collect();
     // Only shown parts take a place, so no empty child adds a gap.
-    let mut parts = vec![KeyedView::new("profiles", crate::controls::list(rows))];
-    if !form.is_empty() {
-        parts.push(KeyedView::new("form", crate::controls::settings_card(form)));
-    }
-    if let Some(subagents) = subagents {
-        parts.push(KeyedView::new(
-            "subagents-title",
-            crate::controls::card_title("Subagents"),
-        ));
-        parts.push(KeyedView::new("subagents", subagents));
-    }
+    let mut parts = vec![if rows.is_empty() {
+        KeyedView::new(
+            "none",
+            small(if data.editable {
+                "No presets yet: create one below."
+            } else {
+                "Presets cannot be shown."
+            }),
+        )
+    } else {
+        KeyedView::new(
+            "profiles",
+            StackPanel::new()
+                .spacing(tokens::spacing::XS)
+                .keyed_children(rows),
+        )
+    }];
     if let Some(new_preset) = new_preset {
         parts.push(KeyedView::new("new-preset", new_preset));
     }
