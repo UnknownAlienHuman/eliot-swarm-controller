@@ -48,7 +48,7 @@ impl Router {
             self.task_scope_admission(&task.definition).await?;
         }
         let policy = self.secret_policy_snapshot();
-        let (mut store, _admission) = self.lock_after_task_controls().await?;
+        let mut store = self.inner.store.control_admission().await;
         if !self.background_admission_open() {
             return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
         }
@@ -128,7 +128,7 @@ impl Router {
         if let Some(task) = input.task.as_ref() {
             self.task_scope_admission(&task.definition).await?;
         }
-        let (mut store, _admission) = self.lock_after_task_controls().await?;
+        let mut store = self.inner.store.control_admission().await;
         if !self.background_admission_open() {
             return Err(Error::new(ErrorCode::Busy, "trigger admissions are paused"));
         }

@@ -377,7 +377,6 @@ impl Store {
         disk_blocker: Option<String>,
         now: i64,
     ) -> Result<Change<Option<core::TaskAttemptInitialSendParams>>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &steer.scope.task)?;
             let current = running_attempt(&state, &steer.scope).filter(|attempt| {
@@ -1278,7 +1277,6 @@ pub(super) fn pending_aux_report_on(
 
 impl Store {
     pub fn settle_pending_aux_report(&mut self, task: &str, now: i64) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let Some((scope, turn)) = pending_aux_report_on(tx, task)? else {
                 return Ok(Vec::new());
@@ -2196,26 +2194,6 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
         ErrorCode::NotAllowed,
     );
     assert!(store.task_analysis_admission(&subject).unwrap().is_none());
-    let (busy, _, _): (i64, i64, i64) = store
-        .connection
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .unwrap();
-    assert_eq!(busy, 0);
-    drop(store);
-    let copy = |name: &str| {
-        let sub = root.join(name);
-        std::fs::create_dir(&sub).unwrap();
-        let db = sub.join("eliot.db");
-        std::fs::copy(&path, &db).unwrap();
-        db
-    };
-    let exact_path = copy("exact-replay");
-    let mismatch_path = copy("wrong-replay");
-    let legacy_path = copy("legacy-source");
-    let legacy_replay_path = copy("legacy-replay");
-    let mut store = Store::open(&path).unwrap();
     let applied = store
         .mark_task_infra_fixed("owner", &repair, &secrets, 13)
         .unwrap();
@@ -2232,70 +2210,6 @@ fn detector_steer_keeps_exact_applied_turn_and_rejects_stale_binding() {
             .any(|event| event.kind == "task.analyst_repair_acknowledged"
                 && event.data["stop_id"] == "missing-report-stop-204")
     );
-    let seq = store
-        .pending_task_control(Some(&repair.id))
-        .unwrap()
-        .unwrap();
-    let (_, _, raw) = store.next_task_control(seq - 1).unwrap().unwrap();
-    let mut exact = Store::open(&exact_path).unwrap();
-    exact.replay_task_control(&raw, &secrets).unwrap();
-    assert!(exact.task_analysis_admission(&subject).unwrap().is_some());
-    drop(exact);
-
-    let mut mismatch = Store::open(&mismatch_path).unwrap();
-    mismatch.connection.execute_batch(
-        "UPDATE task_runtime_intents SET reason=json_set(reason,'$.analysis_repair_pending',json('false'))
-           WHERE op_id='missing-report-stop-204';
-         UPDATE task_runtime_intents SET reason=(SELECT json_set(reason,'$.analysis_repair_pending',json('true'))
-                  FROM task_runtime_intents WHERE op_id='missing-report-stop-204')
-           WHERE op_id='missing-report-stop-202';"
-    ).unwrap();
-    assert!(mismatch.replay_task_control(&raw, &secrets).is_err());
-    assert!(
-        mismatch
-            .task_analysis_admission(&subject)
-            .unwrap()
-            .is_none()
-    );
-    drop(mismatch);
-
-    let legacy_store = |path: &std::path::Path| {
-        let store = Store::open(path).unwrap();
-        store.connection.execute_batch(
-            "UPDATE task_runtime_intents SET reason='missing_report' WHERE op_id='missing-report-stop-204';
-             UPDATE tasks SET counters=json_set(counters,'$.aux_restarts',3)
-              WHERE id='01ARZ3NDEKTSV4RRFFQ69G5FAV';"
-        ).unwrap();
-        store
-    };
-    let mut legacy = legacy_store(&legacy_path);
-    let accepted = legacy
-        .mark_task_infra_fixed("owner", &repair, &secrets, 13)
-        .unwrap();
-    assert!(
-        !accepted
-            .events
-            .iter()
-            .any(|event| event.kind == "task.analyst_repair_acknowledged")
-    );
-    let seq = legacy
-        .pending_task_control(Some(&repair.id))
-        .unwrap()
-        .unwrap();
-    let (_, _, old_raw) = legacy.next_task_control(seq - 1).unwrap().unwrap();
-    drop(legacy);
-    let mut restored_legacy = legacy_store(&legacy_replay_path);
-    restored_legacy
-        .replay_task_control(&old_raw, &secrets)
-        .unwrap();
-    assert!(
-        restored_legacy
-            .task_analysis_admission(&subject)
-            .unwrap()
-            .is_some()
-    );
-    drop(restored_legacy);
-
     let replay = store
         .mark_task_infra_fixed("owner", &repair, &secrets, 14)
         .unwrap();

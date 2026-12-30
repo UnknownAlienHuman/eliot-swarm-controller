@@ -211,11 +211,6 @@ impl WorkspaceManager {
                 "Task WIP retention deferred during shutdown",
             ));
         }
-        self.inner
-            .store
-            .admission()
-            .await
-            .ensure_task_control_durable()?;
         let preparation = workspace.git_preparation()?;
         retain_task_wip(&preparation, &wip).await?;
         Ok(Some(wip))
@@ -707,7 +702,6 @@ impl WorkspaceManager {
     ) -> Result<()> {
         let (probe, launch) = {
             let store = self.inner.store.admission().await;
-            store.ensure_task_control_durable()?;
             let Some(probe) = store.due_task_infra_probe(task, now_ms())? else {
                 return Ok(());
             };

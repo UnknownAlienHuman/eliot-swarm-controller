@@ -590,7 +590,7 @@ impl Store {
         turn_admission_on(&self.connection, task_id, op_id)
     }
 
-    /// Recheck dispatch authority after waiting for an admitted control's journal frame.
+    /// Recheck dispatch authority after admission.
     pub fn check_task_turn_dispatch(&self, admission: &TaskTurnAdmission) -> Result<()> {
         self.ensure_writer_healthy()?;
         let scope = &admission.receipt.scope;
@@ -724,8 +724,7 @@ pub(crate) fn validate_turn_control_fact(
         serde_json::from_value(event.data["receipt"].clone()).map_err(|_| invalid_receipt())?;
     let admission =
         turn_admission_on(tx, &source.task, &receipt.scope.op_id)?.ok_or_else(invalid_receipt)?;
-    // An interrupt receipt keeps its own frozen revision while the journal
-    // frame may carry the Runtime start revision; runtime, native id and
+    // An interrupt receipt keeps its own frozen revision while runtime, native id and
     // the decoded source receipt still prove its identity.
     if &admission.runtime != runtime
         || event.native_id != receipt.native_id()
@@ -770,9 +769,7 @@ pub(super) fn retained_correction_on(
     scope: &CommandScope,
     binding: &core::TaskCorrectionBinding,
 ) -> Result<(String, Option<i64>, i64)> {
-    // Order by the admission event both admission paths commit. Remote
-    // admissions skip the Owner control journal, so control_seq is NULL for
-    // them; the event sequence is the shared committed key.
+    // Order admissions by their committed event sequence.
     let (receipt, digest, created_at, event_seq): (String, Vec<u8>, i64, Option<i64>) = db!(conn
         .query_row(
             "SELECT a.receipt,a.digest,a.created_at,

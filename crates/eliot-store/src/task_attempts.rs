@@ -25,7 +25,6 @@ mod intents;
 mod launch;
 mod management;
 mod owner_control;
-pub use owner_control::{OwnerTask, OwnerTaskChange};
 mod projections;
 mod providers;
 mod recovery;

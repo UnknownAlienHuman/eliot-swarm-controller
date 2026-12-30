@@ -605,11 +605,6 @@ pub(crate) fn validate_mutation_admission(connection: &Connection, id: &str) -> 
             "mutation ULID conflicts with a retained noncanonical spelling; use the original stored ID",
         )
     };
-    // Restore recreates previously admitted IDs under the exact journal hash
-    // guard. The original spelling is part of that evidence.
-    if tasks::task_control_replay_active(connection)? {
-        return Ok(());
-    }
     Err(refusal)
 }
 

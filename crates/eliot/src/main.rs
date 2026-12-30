@@ -196,7 +196,8 @@ fn main() -> ExitCode {
                 "store_schema": eliot_daemon::operator::STORE_SCHEMA_VERSION,
                 "backup_update": true,
                 "store_replacement_protocol": eliot_daemon::operator::STORE_REPLACEMENT_PROTOCOL,
-                "control_reader_version": eliot_daemon::operator::CONTROL_READER_VERSION,
+                // Required by the 01511b04 updater.
+                "control_reader_version": 14,
                 // Older updaters require this release field even with no pending journal.
                 "worktree_acl_journal_bytes": 768 * 1024,
                 "update_readiness_v1": true,

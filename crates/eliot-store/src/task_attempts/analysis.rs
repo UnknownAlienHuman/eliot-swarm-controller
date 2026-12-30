@@ -1204,13 +1204,9 @@ fn apply_analysis_proposal_tx(
         (verdict.request.verdict, verdict.edit.as_ref())
     {
         // The authenticated proposal was secret-checked before recording.
-        // Owner gate replay must reproduce the same edit event and control hash.
-        let digest = canonical::digest(&json!(["task.edit", verdict.request.id]))?;
-        let mut entropy = [0; 16];
-        entropy[6..].copy_from_slice(&digest[..10]);
         let principal = format!("attempt:{}:{}", analyst.id, scope.rev);
         let edit = TaskEditRequest {
-            id: Ulid::from_parts(now as u64, u128::from_be_bytes(entropy)).to_string(),
+            id: Ulid::generate().to_string(),
             task_id: scope.task.clone(),
             expected_rev: scope.rev,
             definition: edited_definition_on(tx, scope, proposed)?,

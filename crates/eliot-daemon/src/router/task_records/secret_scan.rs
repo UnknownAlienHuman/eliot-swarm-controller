@@ -51,7 +51,7 @@ impl Router {
         let now = now_ms();
         let receipt = crate::git_integration::PreparedSecretScan::receipt(now)?;
         let work = {
-            let (mut store, _admission) = self.lock_after_task_controls().await?;
+            let mut store = self.inner.store.control_admission().await;
             store.begin_secret_scan(scope, &prepared.key, &receipt, now)?
         };
         let unfinished = || {
@@ -77,7 +77,7 @@ impl Router {
             .run_with_custody(policy, shutdown, Some(lease))
             .await
             .ok_or_else(unfinished)?;
-        let (mut store, _admission) = self.lock_after_task_controls().await?;
+        let mut store = self.inner.store.control_admission().await;
         let (saved, events) =
             store.settle_secret_scan(scope, &prepared.key, &id, outcome.clone(), now_ms())?;
         self.publish_locked(&events);

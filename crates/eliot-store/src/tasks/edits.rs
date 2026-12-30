@@ -29,12 +29,9 @@ pub(crate) fn task_request_history_on(
             |row| row.get(0),
         )
         .optional());
-    // Delegated edits also have an 'owner' receipt for rollback. Only local
-    // Owner controls have a journal position. Match the applied revision, not
-    // a later pending/rejected edit whose response still names the same rev.
+    // Match the applied revision, not a later pending or rejected edit.
     let editor: Option<String> = db!(db.query_row(
         "SELECT CASE
-           WHEN a.control_seq IS NOT NULL THEN 'Owner'
            WHEN a.method='task.plan' AND a.principal GLOB 'attempt:*' THEN 'Manager ' || a.principal
            WHEN a.principal GLOB 'attempt:*' OR a.principal GLOB 'analysis:*' THEN 'Analyst ' || a.principal
            ELSE COALESCE('Project manager ' || m.principal,
@@ -42,7 +39,7 @@ pub(crate) fn task_request_history_on(
               FROM events e WHERE e.kind='remote.mutation'
                 AND e.ts=a.created_at AND json_extract(e.data,'$.request_id')=a.id
                 AND json_extract(e.data,'$.method')=a.method),
-             'Unknown') END
+             CASE WHEN a.principal='owner' THEN 'Owner' ELSE 'Unknown' END) END
          FROM task_admissions a LEFT JOIN task_admissions m
            ON m.id='task-manager-attribution/' || a.id AND m.method=?3 AND m.task_id=a.task_id
          WHERE a.task_id=?1 AND (

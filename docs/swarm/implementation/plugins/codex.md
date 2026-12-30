@@ -46,7 +46,7 @@ In separate candidate fault probes, disabling the bridge produced “Codex did n
 | --- | --- | ---: | --- |
 | 23 in 61 ms | 23 claimed at 4.2 s, 23 running in generation 1 at 12.3 s, 27.4 s and 57.7 s | 23 simultaneous | 0 `task.launch_refused`, 0 `task.launch_unconfirmed`, 0 `task.plugin_exit` |
 
-The control log caught up after transient dispatch deferrals. After cancellation all 23 distinct Tasks logged code 0 and identified the requested stop as the cause.
+After cancellation all 23 distinct Tasks logged code 0 and identified the requested stop as the cause.
 
 Two setup failures on a separate stand exercised refusal reporting. An empty health object yielded 45 “route has not reported ready” records and one “route readiness request failed” across 23 Tasks. After fixing health, a fresh 23-Task batch had two route request failures. Codex returned `readOnly` for a `workspace-write` request on 19 Attempts. Matching by Task and Attempt, all 19 code-0 exits had empty stderr and the same sandbox mismatch cause as `task.launch_unconfirmed` at `plugin.codex.start.sandbox_readback`. The other four starts reported “Task Stop committed during start” on cancellation.
 

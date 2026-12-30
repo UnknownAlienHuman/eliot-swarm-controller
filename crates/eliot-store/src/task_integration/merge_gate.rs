@@ -83,7 +83,6 @@ impl Store {
     /// different Task owns the repository. Old parked pushes never resume
     /// as sends: retire them with their pending controls before requeuing.
     pub fn refresh_merge_gates(&mut self, now: i64) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         let mut events = Vec::new();
         let parked = {
             let mut statement = db!(self.connection.prepare_cached(

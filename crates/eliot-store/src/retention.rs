@@ -1606,14 +1606,14 @@ pub(super) fn write_candidates(plans: &str, recheck: bool) -> String {
                UNION ALL SELECT 1 FROM {plans} p WHERE p.apply_id=writes.effect_id
                UNION ALL SELECT 1 FROM writes w WHERE w.settled_at IS NULL AND w.effect_id=writes.effect_id
                UNION ALL SELECT 1 FROM task_admissions a WHERE a.id=writes.effect_id
-                 AND (a.control_record IS NOT NULL OR EXISTS (
+                 AND EXISTS (
                      SELECT 1 FROM tasks t WHERE t.id=a.task_id AND (
                          t.pending_edit_id=a.id OR EXISTS (
                              SELECT 1 FROM json_each(t.pending) p
                              WHERE p.type='object' AND json_extract(p.value,'$.id')=a.id
                          )
                      )
-                 ))
+                 )
            )
          ORDER BY created_at, id LIMIT :write_limit"
     )

@@ -1911,7 +1911,6 @@ impl PluginHost {
                 {
                     let change = {
                         let mut store = self.state.store.admission().await;
-                        store.ensure_task_control_durable()?;
                         let start = store.task_runtime_intent(runtime)?.ok_or_else(|| {
                             Error::new(ErrorCode::NotFound, "Task Runtime start disappeared")
                         })?;

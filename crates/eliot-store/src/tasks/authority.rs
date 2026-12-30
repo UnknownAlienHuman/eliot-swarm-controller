@@ -573,8 +573,7 @@ impl Store {
     /// Run one synchronous Store mutation as a remote manager. `mutate`
     /// receives the delegated Owner principal; its admitting transaction
     /// applies the fence for the verified Access identity and the Grant
-    /// revision the daemon authorized. The Owner control journal does not
-    /// record fenced mutations.
+    /// revision the daemon authorized.
     pub fn as_remote_manager<T>(
         &mut self,
         remote: &core::RemoteCallContext,
@@ -650,6 +649,11 @@ pub(crate) fn replay<T: serde::de::DeserializeOwned>(
     replay_with(conn, id, principal, method, digest, serde_json::from_value)
 }
 
+pub(crate) fn delegated_receipt_on(conn: &Connection, id: &str, method: &str) -> Result<bool> {
+    Ok(crate::remote_receipt_on(conn, id, method)?
+        || project_manager_receipt_on(conn, id, method, None)?)
+}
+
 pub(crate) fn replay_with<T>(
     conn: &Connection,
     id: &str,
@@ -659,10 +663,7 @@ pub(crate) fn replay_with<T>(
     decode_response: impl FnOnce(Value) -> std::result::Result<T, serde_json::Error>,
 ) -> Result<Option<T>> {
     // A delegated receipt can carry `owner`; exact retry belongs to the delegate.
-    if principal == "owner"
-        && (crate::remote_receipt_on(conn, id, method)?
-            || project_manager_receipt_on(conn, id, method, None)?)
-    {
+    if principal == "owner" && delegated_receipt_on(conn, id, method)? {
         return Err(Error::new(
             ErrorCode::IdConflict,
             "Task operation id is already bound to another principal, method or request",
@@ -763,7 +764,7 @@ pub(crate) fn owner_task_receipt(
     let raw: Option<String> = db!(conn
         .query_row(
             "SELECT receipt FROM task_admissions
-         WHERE id=?1 AND principal='owner' AND method=?2 AND task_id=?3 AND control_record IS NULL",
+         WHERE id=?1 AND principal='owner' AND method=?2 AND task_id=?3",
             params![id, action.method, task],
             |row| row.get(0),
         )

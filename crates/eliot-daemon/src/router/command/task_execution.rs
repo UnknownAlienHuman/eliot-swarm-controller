@@ -7,7 +7,7 @@ use crate::workspaces::WorkspaceManager;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::api::{
     ProjectRegistrationView, RouteDefinition, TaskAdoptRequest, TaskKind, TaskManagerStartRequest,
-    TaskManagerStartResponse, TaskStatus,
+    TaskManagerStartResponse,
 };
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason,
@@ -24,7 +24,6 @@ use eliot_store::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use tokio::sync::{broadcast, watch};
 use ulid::Ulid;
 
@@ -171,12 +170,6 @@ impl Router {
         let claim = admit && self.task_admission_open();
         let task = task_id.to_owned();
         let suppressed = skipped.clone();
-        let journal_failed = self
-            .inner
-            .store
-            .task_control_journal
-            .failed
-            .load(Ordering::Relaxed);
         let (control, action) = self
             .read_snapshot(move |store| {
                 let now = now_ms();
@@ -187,18 +180,6 @@ impl Router {
                             .any(|key| key.0 == "runtime" && key.1 == id)
                     })?
                     .filter(|(_, control, ..)| *control);
-                if store.pending_task_control(None)?.is_some() {
-                    if journal_failed
-                        && let Some((scope, ..)) = &control
-                        && emergency_task_stop(store, scope)?.is_some()
-                    {
-                        return Ok((control, None));
-                    }
-                    return Err(Error::new(
-                        ErrorCode::Unavailable,
-                        "Task control journal acknowledgement is pending",
-                    ));
-                }
                 let action = if control.is_none() {
                     store.task_controller_action(&task, now, claim)?
                 } else {
@@ -215,7 +196,6 @@ impl Router {
                     action @ (Action::Plan | Action::Replan | Action::Infra | Action::AuxReport),
                 ) => {
                     let mut store = self.inner.store.admission().await;
-                    store.ensure_task_control_durable()?;
                     let events = match action {
                         Action::Plan => store.apply_drained_task_plan(task_id, now_ms())?,
                         Action::Replan => store.replan_after_child_change(task_id, now_ms())?,
@@ -434,7 +414,6 @@ impl Router {
     ) -> Result<()> {
         let intent = {
             let store = self.inner.store.admission().await;
-            store.ensure_task_control_durable()?;
             let intent = store.task_runtime_intent(scope)?;
             // A continuation can reuse the Attempt with a new start and process.
             // A planned Stop owns its exit. Never recover a replacement writer.
@@ -563,7 +542,6 @@ impl Router {
         let proof = if intent.process_identity.is_some() {
             let readback = {
                 let mut store = self.inner.store.admission().await;
-                store.ensure_task_control_durable()?;
                 store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
             };
             readback_scope = Some(readback.scope.clone());
@@ -850,28 +828,14 @@ impl Router {
         scope: &CommandScope,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let (intent, journal_pending) = {
-            let store = self.inner.store.admission().await;
-            match store.ensure_task_control_durable() {
-                Ok(()) => {
-                    let Some(intent) = store.task_runtime_intent(scope)? else {
-                        return Ok(());
-                    };
-                    (intent, false)
-                }
-                Err(error)
-                    if self
-                        .inner
-                        .store
-                        .task_control_journal
-                        .failed
-                        .load(Ordering::Relaxed) =>
-                {
-                    let intent = emergency_task_stop(&store, scope)?.ok_or(error)?;
-                    (intent, true)
-                }
-                Err(error) => return Err(error),
-            }
+        let Some(intent) = self
+            .inner
+            .store
+            .admission()
+            .await
+            .task_runtime_intent(scope)?
+        else {
+            return Ok(());
         };
         if intent.intent_kind == TaskIntentKind::Stop
             && let Some(proof) = &intent.recovery_exit
@@ -959,8 +923,7 @@ impl Router {
                 .await
             }
             TaskIntentKind::Stop => {
-                if !journal_pending
-                    && let Some(workspace) = &intent.workspace
+                if let Some(workspace) = &intent.workspace
                     && let Err(error) = self
                         .inner
                         .workspaces
@@ -1182,12 +1145,11 @@ impl Router {
         // between checking the Attempt and waiting for its event. Dropping
         // profile.store closes the caller reply and stops its owned reader.
         let mut events = self.inner.bus.subscribe();
-        let mut stops = store.task_control_journal.stop_committed.subscribe();
         let request = tokio::select! {
             request = self.task_attempt_runtime(
                 intent, workspace, resume_session,
             ) => request,
-            cancelled = self.wait_for_task_start_preparation_end(&scope, &mut events, &mut stops) => {
+            cancelled = self.wait_for_task_start_preparation_end(&scope, &mut events) => {
                 cancelled?;
                 return Ok(());
             },
@@ -1216,7 +1178,6 @@ impl Router {
             }
             let boot = crate::platform::custody::task_sender_boot();
             let mut store = store.admission().await;
-            store.ensure_task_control_durable()?;
             store.begin_task_start(&scope, boot, now_ms())
         };
         match sending {
@@ -1230,7 +1191,7 @@ impl Router {
             }
             Err(error) => return Err(error),
         }
-        let cancelled = self.wait_for_task_send_end(&scope, &mut events, &mut stops);
+        let cancelled = self.wait_for_task_send_end(&scope, &mut events);
         match self.inner.plugin_host.start_task(request, cancelled).await {
             Ok(receipt) if receipt.scope == scope && receipt.state == TaskRuntimeState::Ready => {
                 Ok(())
@@ -1292,26 +1253,12 @@ impl Router {
         &self,
         scope: &CommandScope,
         events: &mut broadcast::Receiver<Event>,
-        stops: &mut watch::Receiver<()>,
     ) -> Result<()> {
         loop {
             if !self.task_start_preparation_active(scope).await? {
                 return Ok(());
             }
-            tokio::select! {
-                event = events.recv() => match event {
-                    Ok(event) if task_event_key(&event) == Some(scope.task.as_str()) => {}
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return Err(Error::new(
-                        ErrorCode::Unavailable,
-                        "Task controller event bus is closed",
-                    )),
-                },
-                signal = stops.changed() => signal.map_err(|_| Error::new(
-                    ErrorCode::Unavailable,
-                    "Task Stop commit signal is closed",
-                ))?,
-            }
+            wait_for_task_event(events, &scope.task).await?;
         }
     }
 
@@ -1330,26 +1277,12 @@ impl Router {
         &self,
         scope: &CommandScope,
         events: &mut broadcast::Receiver<Event>,
-        stops: &mut watch::Receiver<()>,
     ) -> Result<()> {
         loop {
             if !self.task_send_active(scope).await? {
                 return Ok(());
             }
-            tokio::select! {
-                event = events.recv() => match event {
-                    Ok(event) if task_event_key(&event) == Some(scope.task.as_str()) => {}
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return Err(Error::new(
-                        ErrorCode::Unavailable,
-                        "Task controller event bus is closed",
-                    )),
-                },
-                signal = stops.changed() => signal.map_err(|_| Error::new(
-                    ErrorCode::Unavailable,
-                    "Task Stop commit signal is closed",
-                ))?,
-            }
+            wait_for_task_event(events, &scope.task).await?;
         }
     }
 
@@ -1630,7 +1563,6 @@ impl Router {
         let turn_op_id = format!("task-turn-{}", scope.op_id);
         let input = {
             let mut store = self.inner.store.admission().await;
-            store.ensure_task_control_durable()?;
             let prompt = if card.is_some() {
                 format!(
                     "Use Task revision {} below. \
@@ -1654,12 +1586,6 @@ impl Router {
         // between beginning the turn and waiting for its receipt. A hung
         // native send must not hold the task's runtime slot past a Stop.
         let mut events = self.inner.bus.subscribe();
-        let mut stops = self
-            .inner
-            .store
-            .task_control_journal
-            .stop_committed
-            .subscribe();
         let stop_id = card.is_none().then(operation_id);
         let mut send = std::pin::pin!(self.inner.plugin_host.send_task_turn(
             &turn_op_id,
@@ -1668,7 +1594,7 @@ impl Router {
         ));
         let outcome = tokio::select! {
             outcome = &mut send => outcome,
-            _ = self.wait_for_task_send_end(scope, &mut events, &mut stops) => {
+            _ = self.wait_for_task_send_end(scope, &mut events) => {
                 let error = Error::new(
                     ErrorCode::Cancelled,
                     "Task Stop committed during turn send; send outcome unconfirmed",
@@ -1771,7 +1697,6 @@ impl Router {
         }
         let change = {
             let mut store = self.inner.store.admission().await;
-            store.ensure_task_control_durable()?;
             store.settle_task_start_recovery(
                 &start,
                 TaskStartRecovery::HostRebooted { loss },
@@ -2337,7 +2262,6 @@ impl Router {
         let (task, needs_owner) = {
             use crate::rpc_latency::ManagerStart;
             let mut store = self.inner.store.admission().await;
-            store.ensure_task_control_durable()?;
             match store.manager_start(&caller, request)? {
                 ManagerStart::Ready(ready) => ready,
                 ManagerStart::Replay(receipt) => return Ok(*receipt),
@@ -2374,7 +2298,6 @@ impl Router {
             .task_claim_admission()
             .await
             .ok_or_else(|| Error::new(ErrorCode::Unavailable, "Daemon is shutting down"))?;
-        store.ensure_task_control_durable()?;
         let change = store.admit_task_manager(caller.as_ref(), request, &input, now_ms())?;
         self.publish_locked(&change.events);
         Ok(change.value)
@@ -2600,38 +2523,19 @@ fn task_event_key(event: &Event) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-fn emergency_task_stop(
-    store: &impl crate::rpc_latency::StoreChecks,
-    scope: &CommandScope,
-) -> Result<Option<TaskRuntimeIntent>> {
-    if store.is_write_faulted() {
-        return Ok(None);
-    }
-    let Some(intent) = store.task_runtime_intent(scope)? else {
-        return Ok(None);
-    };
-    if intent.intent_kind != TaskIntentKind::Stop
-        || intent.recovery_start.is_some()
-        || intent.process_identity.is_none()
-    {
-        return Ok(None);
-    }
-    // Cancellation and a retained Owner pause can stop the exact current
-    // Runtime while their control records await durability.
-    let (task, _) = store.task_definition(&scope.task)?;
-    let (current, _) = store.task_execution_projection(&scope.task)?;
-    let Some(attempt) = current else {
-        return Ok(None);
-    };
-    let allowed = match task.status {
-        TaskStatus::Cancelled => scope.validate_owner(&attempt).is_ok(),
-        TaskStatus::Held if task.held_reason.as_deref() == Some("blocked:owner_stop") => {
-            scope.validate_for(&attempt).is_ok()
-                && store.retained_owner_pause_for_stop(scope, task.rev)?
+async fn wait_for_task_event(events: &mut broadcast::Receiver<Event>, task: &str) -> Result<()> {
+    loop {
+        match events.recv().await {
+            Ok(event) if task_event_key(&event) != Some(task) => continue,
+            Err(broadcast::error::RecvError::Closed) => {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "Task controller event bus is closed",
+                ));
+            }
+            _ => return Ok(()),
         }
-        _ => false,
-    };
-    Ok(allowed.then_some(intent))
+    }
 }
 
 fn operation_id() -> String {

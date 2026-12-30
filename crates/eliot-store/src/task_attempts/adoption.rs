@@ -63,33 +63,6 @@ impl Store {
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskAdoptResponse>> {
-        self.adopt_external_task_inner(
-            principal,
-            request,
-            claim,
-            accepted_project,
-            scope_admission,
-            secrets,
-            now,
-            None,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Task adoption replay shares the exact admission transaction and fences"
-    )]
-    fn adopt_external_task_inner(
-        &mut self,
-        principal: &str,
-        request: &TaskAdoptRequest,
-        claim: &TaskClaimInput,
-        accepted_project: &ProjectRegistrationView,
-        scope_admission: Result<()>,
-        secrets: &core::SecretPolicy,
-        now: i64,
-        replay_adopt_outcome: Option<&str>,
-    ) -> Result<Change<TaskAdoptResponse>> {
         if principal != "owner" {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
@@ -116,10 +89,6 @@ impl Store {
         self.ensure_committed_reads()?;
         let admission =
             TaskAdmission::prepare(principal, &request.id, "task.adopt", request, secrets, now)?;
-        let admission = match replay_adopt_outcome {
-            Some(outcome) => admission.with_replay_adopt_outcome(outcome),
-            None => admission,
-        };
         let request_digest = canonical::digest_serializable(request)?;
         let claim_digest = canonical::digest_serializable(claim)?;
         self.task_write(|tx| {
@@ -152,11 +121,8 @@ impl Store {
                 let created =
                     super::tasks::create_task_definition_tx(tx, &create, scope_admission, now)?;
                 let candidates = admission_gate::selected_routes_for_task_on(tx, &request.id, &request.definition.project_id)?;
-                let (routes_rev, route) = if replay_adopt_outcome.is_some() {
-                    candidates.into_iter().find(|(_, route)| route.id == request.route_id)
-                } else {
-                    admission_gate::first_available_executor_on(tx, candidates, None)?
-                }.ok_or_else(|| Error::new(ErrorCode::ProfileError, "No Task executor route is selected"))?;
+                let (routes_rev, route) = admission_gate::first_available_executor_on(tx, candidates, None)?
+                    .ok_or_else(|| Error::new(ErrorCode::ProfileError, "No Task executor route is selected"))?;
                 let binding = claim.route_binding.as_ref().ok_or_else(|| {
                     Error::new(ErrorCode::ScopeMismatch, "Task adoption requires a bound route")
                 })?;
@@ -245,8 +211,8 @@ impl Store {
                     "INSERT INTO task_adoption_receipts(
                         task_id,gen,attempt_id,adoption_id,start_op_id,request_digest,native_scope,native_ref,
                         project_id,project_revision,project_checkout,project_common_dir,
-                        claim_input_json,state,created_at,updated_at
-                     ) VALUES (?1,?2,?3,?1,?4,?5,?6,?7,?8,?9,?10,?11,?12,'admitted',?13,?13)",
+                        state,created_at,updated_at
+                     ) VALUES (?1,?2,?3,?1,?4,?5,?6,?7,?8,?9,?10,?11,'admitted',?12,?12)",
                     params![
                         response.task_id,
                         attempt.r#gen,
@@ -259,7 +225,6 @@ impl Store {
                         accepted_project.revision,
                         accepted_project.checkout,
                         accepted_project.repo_common_dir,
-                        encode_json(claim)?,
                         now,
                     ],
                 )
@@ -274,20 +239,7 @@ impl Store {
                 })
                 })?
             };
-            if replay_adopt_outcome.is_some() && change.value.state != TaskAdoptionState::Pending {
-                let (Some(start_id), Some(attempt_id)) =
-                    (change.value.start_id.as_deref(), change.value.attempt_id.as_deref())
-                else {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Restored Task adoption has no bound start intent",
-                    ));
-                };
-                intents::retain_adopted_start_tx(tx, start_id, request, attempt_id, now)?;
-            }
-            if replay_adopt_outcome.is_none() {
-                Self::resolve_adoption_cancellation(tx, &mut change.value)?;
-            }
+            Self::resolve_adoption_cancellation(tx, &mut change.value)?;
             Ok(change)
         })
     }
@@ -308,117 +260,6 @@ impl Store {
             receipt.state = TaskAdoptionState::Cancelled;
         }
         Ok(())
-    }
-
-    /// Reapply a Task adoption control frame without starting another process.
-    /// The original Attempt, session receipt and event transition are restored;
-    /// its start intent is reset to unknown for exact-op readback after boot.
-    pub(crate) fn restore_external_task_adoption(
-        &mut self,
-        request: &TaskAdoptRequest,
-        claim: &TaskClaimInput,
-        secrets: &core::SecretPolicy,
-        now: i64,
-        replay_adopt_outcome: &str,
-    ) -> Result<()> {
-        request.validate()?;
-        self.ensure_committed_reads()?;
-        let project = super::projects::project_registration_tx(
-            &self.connection,
-            &request.definition.project_id,
-        )?
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task Project is not registered"))?;
-        self.adopt_external_task_inner(
-            "owner",
-            request,
-            claim,
-            &project,
-            Ok(()),
-            secrets,
-            now,
-            Some(replay_adopt_outcome),
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn adoption_control_claim_on(
-        connection: &Connection,
-        id: &str,
-    ) -> Result<TaskClaimInput> {
-        let bound: Option<(String, i64, String, String, String)> = connection
-            .query_row(
-                "SELECT task_id,gen,attempt_id,start_op_id,claim_input_json
-                 FROM task_adoption_receipts WHERE adoption_id=?1",
-                [id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        if let Some((task_id, generation, attempt_id, start_op_id, raw)) = bound {
-            let claim: TaskClaimInput = serde_json::from_str(&raw).map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Stored Task adoption claim input is invalid",
-                )
-            })?;
-            validate_ulid(&claim.op_id)?;
-            validate_ulid(&claim.attempt_id)?;
-            if claim.task_id != task_id
-                || claim.task_id != id
-                || claim.expected_rev != 1
-                || generation != 1
-                || claim.attempt_id != attempt_id
-                || claim.op_id != start_op_id
-                || claim.op_id == id
-            {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Stored Task adoption claim input has an invalid start binding",
-                ));
-            }
-            return Ok(claim);
-        }
-        let pending: Option<(String, String)> = connection
-            .query_row(
-                "SELECT task_id,claim_input_json FROM task_adoption_pending WHERE adoption_id=?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        let Some((task_id, raw)) = pending else {
-            return Err(Error::new(
-                ErrorCode::NotFound,
-                "Task adoption claim input is missing",
-            ));
-        };
-        let claim: TaskClaimInput = serde_json::from_str(&raw).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Stored Task adoption claim input is invalid",
-            )
-        })?;
-        validate_ulid(&claim.op_id)?;
-        validate_ulid(&claim.attempt_id)?;
-        if claim.task_id != task_id
-            || claim.task_id != id
-            || claim.expected_rev != 1
-            || claim.op_id == id
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Stored Task adoption claim input has an invalid start binding",
-            ));
-        }
-        Ok(claim)
     }
 
     fn external_adoption_receipt_on(
@@ -542,17 +383,16 @@ impl Store {
                 "INSERT INTO task_adoption_receipts(
                     task_id,gen,attempt_id,adoption_id,start_op_id,request_digest,native_scope,native_ref,
                     project_id,project_revision,project_checkout,project_common_dir,
-                    claim_input_json,state,created_at,updated_at
+                    state,created_at,updated_at
                  ) SELECT ?1,?2,?3,?1,?4,request_digest,native_scope,native_ref,
                          project_id,project_revision,project_checkout,project_common_dir,
-                         ?5,'admitted',?6,?6
+                         'admitted',?5,?5
                    FROM task_adoption_pending WHERE task_id=?1",
                 params![
                     input.task_id,
                     r#gen,
                     input.attempt_id,
                     input.op_id,
-                    encode_json(input)?,
                     now,
                 ],
             )

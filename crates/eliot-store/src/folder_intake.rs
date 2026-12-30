@@ -77,9 +77,6 @@ impl Store {
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
         request.validate()?;
-        if self.folder_intake_receipt(request)?.is_none() {
-            self.ensure_task_control_durable()?;
-        }
         let payload = request.clone();
         self.folder_task_admission_tx(&request.id, &payload, secrets, now, None, |tx, _| {
             if definitions::triggers_revision(tx)? != request.expected_rev {

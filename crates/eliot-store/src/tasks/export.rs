@@ -9,12 +9,6 @@ pub struct TaskExport {
     pub definition: TaskDefinition,
 }
 
-pub enum TaskExportReadiness {
-    AwaitingAck,
-    Ready(Box<TaskExport>),
-    Exhausted,
-}
-
 pub struct TaskExportNotice {
     pub task_id: String,
     pub rev: i64,
@@ -25,15 +19,8 @@ pub struct TaskExportNotice {
 impl Store {
     /// Fetch one oldest pending revision per Task. Advance the cursor even if
     /// one repository operation fails, so it cannot starve other Tasks.
-    pub fn next_task_export(
-        &self,
-        after: &str,
-        retry_blocked: bool,
-    ) -> Result<TaskExportReadiness> {
+    pub fn next_task_export(&self, after: &str, retry_blocked: bool) -> Result<Option<TaskExport>> {
         self.ensure_writer_healthy()?;
-        if self.pending_task_control(None)?.is_some() {
-            return Ok(TaskExportReadiness::AwaitingAck);
-        }
         let row = self.task_export_row(after, retry_blocked, |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -44,26 +31,21 @@ impl Store {
             ))
         })?;
         match row {
-            Some((task_id, rev, parent_rev, parent_oid, definition)) => {
-                Ok(TaskExportReadiness::Ready(Box::new(TaskExport {
-                    history: self.task_request_history(&task_id, rev)?,
-                    task_id,
-                    rev,
-                    parent_rev,
-                    parent_oid,
-                    definition: decode(&definition)?,
-                })))
-            }
-            None => Ok(TaskExportReadiness::Exhausted),
+            Some((task_id, rev, parent_rev, parent_oid, definition)) => Ok(Some(TaskExport {
+                history: self.task_request_history(&task_id, rev)?,
+                task_id,
+                rev,
+                parent_rev,
+                parent_oid,
+                definition: decode(&definition)?,
+            })),
+            None => Ok(None),
         }
     }
 
     /// Fast path only: a false result still needs normal writer admission.
     pub fn task_exports_exhausted(&self, after: &str, retry_blocked: bool) -> Result<bool> {
         let _snapshot = self.begin_projection()?;
-        if self.pending_task_control(None)?.is_some() {
-            return Ok(false);
-        }
         Ok(self
             .task_export_row(after, retry_blocked, |_| Ok(()))?
             .is_none())
@@ -120,10 +102,6 @@ impl Store {
 
     pub fn next_task_export_notice(&self, after: &str) -> Result<Option<TaskExportNotice>> {
         self.ensure_committed_reads()?;
-        // A control can commit after the export pass and before notice delivery.
-        if self.pending_task_control(None)?.is_some() {
-            return Ok(None);
-        }
         self.connection
             .query_row(
                 "SELECT task_id,rev,notice_id,blocked_reason FROM export_pending
@@ -168,7 +146,7 @@ pub(super) fn insert_revision(
 
 #[cfg(test)]
 #[test]
-fn task_export_idle_probe_observes_commit_and_ack() {
+fn task_export_idle_probe_observes_commit() {
     crate::store_regression_tests::register_test_harness_metadata();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -216,7 +194,7 @@ fn task_export_idle_probe_observes_commit_and_ack() {
     assert!(exhausted());
     tx.commit().unwrap();
     assert!(!exhausted());
-    let TaskExportReadiness::Ready(row) = writer.next_task_export("", false).unwrap() else {
+    let Some(row) = writer.next_task_export("", false).unwrap() else {
         panic!("committed revision was not selected");
     };
     assert_eq!(row.definition, definition);
@@ -224,20 +202,6 @@ fn task_export_idle_probe_observes_commit_and_ack() {
         .record_task_export(&task, 1, &"1".repeat(40))
         .unwrap();
     assert!(exhausted());
-    writer
-        .connection
-        .execute(
-            "INSERT INTO task_admissions(id,principal,method,digest,task_id,receipt,created_at,
-                                     control_seq,control_record)
-         VALUES ('fixture-ack','owner','task.edit','fixture',?1,'{}',10,1,'{}')",
-            [&task],
-        )
-        .unwrap();
-    assert!(!exhausted());
-    assert!(matches!(
-        writer.next_task_export("", false).unwrap(),
-        TaskExportReadiness::AwaitingAck
-    ));
     drop(readers);
     drop(writer);
     temp.close().unwrap();

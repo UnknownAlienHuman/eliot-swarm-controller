@@ -28,7 +28,7 @@ impl TaskLaunchBinding {
                 .as_ref()
                 .is_some_and(|branch| branch.trim().is_empty())
         {
-            return Err(control_error("invalid Task launch binding"));
+            return Err(receipt_error("invalid Task launch binding"));
         }
         Ok(())
     }
@@ -65,8 +65,6 @@ impl TaskLaunchBinding {
 }
 
 /// Optional frozen Project-policy check admitted with a managed launch Task.
-/// Kept inside the launch payload and receipt; a previous control reader can
-/// decode the frame, but rollback preflight must reject replay without it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct TaskLaunchCheckBinding {
     pub check_id: String,
@@ -86,7 +84,7 @@ impl TaskLaunchCheckBinding {
                 .iter()
                 .any(|glob| core::api::normalize_claim_glob(glob).is_err())
         {
-            return Err(control_error("invalid Task launch check binding"));
+            return Err(receipt_error("invalid Task launch check binding"));
         }
         Ok(())
     }
@@ -139,8 +137,8 @@ fn validate_task_launch_check_binding(
     Ok(())
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
-pub(super) struct LaunchTaskControl {
+#[derive(serde::Serialize)]
+struct LaunchTaskRequest {
     id: String,
     launch_digest: Vec<u8>,
     definition: TaskDefinition,
@@ -201,7 +199,7 @@ pub(crate) fn task_launch_binding_on(
             let receipt: LaunchTaskReceipt = decode(&raw)?;
             let binding = receipt
                 .binding
-                .ok_or_else(|| control_error("Task launch binding is missing"))?;
+                .ok_or_else(|| receipt_error("Task launch binding is missing"))?;
             binding.validate()?;
             Ok(binding)
         })
@@ -233,7 +231,6 @@ impl Store {
         {
             let receipt: LaunchTaskReceipt = decode(&raw)?;
             if receipt.launch_digest == canonical::digest_serializable(launch)? {
-                self.ensure_task_control_receipt_durable(&launch.id)?;
                 return Ok(Some(receipt.response));
             }
         }
@@ -268,65 +265,42 @@ impl Store {
         } else {
             LAUNCH_TASK_CREATE_METHOD
         };
-        let control = LaunchTaskControl {
+        let launch_request = LaunchTaskRequest {
             id: launch.id.clone(),
             launch_digest: canonical::digest_serializable(launch)?,
             definition,
             binding,
             check_binding,
         };
-        self.admit_launch_task(method, control, Some(expected_revisions), secrets, now)
-    }
-
-    pub fn task_launch_binding(&self, task: &str) -> Result<Option<TaskLaunchBinding>> {
-        self.ensure_committed_reads()?;
-        task_launch_binding_on(&self.connection, task)
-    }
-
-    pub fn task_launch_check_inputs(&self, task: &str) -> Result<Option<Vec<String>>> {
-        self.ensure_committed_reads()?;
-        Ok(task_launch_check_binding_on(&self.connection, task)?
-            .map(|binding| binding.check_inputs))
-    }
-
-    pub(super) fn admit_launch_task(
-        &mut self,
-        method: &str,
-        control: LaunchTaskControl,
-        expected_revisions: Option<(i64, i64)>,
-        secrets: &core::SecretPolicy,
-        now: i64,
-    ) -> Result<Change<TaskMutationResponse>> {
-        if control.binding.is_some() != (method == BOUND_LAUNCH_TASK_CREATE_METHOD) {
-            return Err(control_error(
-                "Task launch binding does not match its control method",
-            ));
-        }
-        let admission =
-            TaskAdmission::prepare("owner", &control.id, method, &control, secrets, now)?;
+        let (expected_workflow, expected_project) = expected_revisions;
+        let admission = TaskAdmission::prepare(
+            "owner",
+            &launch_request.id,
+            method,
+            &launch_request,
+            secrets,
+            now,
+        )?;
         let request = TaskCreateRequest {
-            id: control.id.clone(),
-            definition: control.definition,
+            id: launch_request.id.clone(),
+            definition: launch_request.definition,
         };
         self.task_write(|tx| {
             admission.commit_with(tx, |tx, _| {
                 let (workflow_rev, workflow) = accepted_task_workflow(tx)?;
                 let registration =
                     crate::projects::project_registration_tx(tx, &request.definition.project_id)?;
-                // Boot replay verifies the original control frame. Every fresh
-                // launch depends on both revisions, even without frozen bindings.
-                if let Some((expected_workflow, expected_project)) = expected_revisions
-                    && (workflow_rev != expected_workflow
-                        || registration
-                            .as_ref()
-                            .is_none_or(|p| p.revision != expected_project))
+                if workflow_rev != expected_workflow
+                    || registration
+                        .as_ref()
+                        .is_none_or(|p| p.revision != expected_project)
                 {
                     return Err(Error::new(
                         ErrorCode::StaleSubject,
                         "Goal launch policy changed before admission",
                     ));
                 }
-                if let Some(binding) = &control.binding {
+                if let Some(binding) = &launch_request.binding {
                     binding.validate()?;
                     if registration
                         .as_ref()
@@ -354,7 +328,7 @@ impl Store {
                         }
                     }
                 }
-                if let Some(check_binding) = &control.check_binding {
+                if let Some(check_binding) = &launch_request.check_binding {
                     validate_task_launch_check_binding(
                         &workflow,
                         &request.definition,
@@ -364,9 +338,9 @@ impl Store {
                 let response = create_task_definition_tx(tx, &request, Ok(()), now)?;
                 let receipt = LaunchTaskReceipt {
                     response: response.clone(),
-                    launch_digest: control.launch_digest,
-                    binding: control.binding,
-                    check_binding: control.check_binding,
+                    launch_digest: launch_request.launch_digest,
+                    binding: launch_request.binding,
+                    check_binding: launch_request.check_binding,
                 };
                 Ok(TaskAdmissionOutcome {
                     task_id: response.task_id.clone(),
@@ -378,5 +352,16 @@ impl Store {
                 })
             })
         })
+    }
+
+    pub fn task_launch_binding(&self, task: &str) -> Result<Option<TaskLaunchBinding>> {
+        self.ensure_committed_reads()?;
+        task_launch_binding_on(&self.connection, task)
+    }
+
+    pub fn task_launch_check_inputs(&self, task: &str) -> Result<Option<Vec<String>>> {
+        self.ensure_committed_reads()?;
+        Ok(task_launch_check_binding_on(&self.connection, task)?
+            .map(|binding| binding.check_inputs))
     }
 }

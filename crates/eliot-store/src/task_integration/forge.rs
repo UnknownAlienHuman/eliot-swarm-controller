@@ -2,7 +2,6 @@ use super::*;
 
 impl Store {
     pub fn external_ci_work(&mut self, id: &str, now: i64) -> Result<TaskExternalCiWork> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             let probe = match external_ci_policy_on(tx, &step) {
@@ -44,7 +43,6 @@ impl Store {
         observations: &BTreeMap<String, ExternalCiObservation>,
         now: i64,
     ) -> Result<(Option<i64>, Vec<Event>)> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             let current = match external_ci_policy_on(tx, &step) {
@@ -131,7 +129,6 @@ impl Store {
         sender_boot: &str,
         now: i64,
     ) -> Result<()> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             let task = &step.candidate.author.task;
@@ -188,7 +185,6 @@ impl Store {
         outcome: TaskForgeOutcome,
         now: i64,
     ) -> Result<(Vec<Event>, Option<String>)> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| settle_forge(tx, &read_step(tx, id)?, outcome, now))
     }
 }

@@ -17,7 +17,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Notify, TryLockError, watch};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Notify, TryLockError};
 
 const WINDOW: Duration = Duration::from_secs(RPC_LATENCY_WINDOW_SECONDS);
 
@@ -25,7 +25,7 @@ tokio::task_local! {
     static STORE_TIMING: Cell<RequestTiming>;
 }
 
-// Re-read the caller's Grant after any route or journal work. This loader
+// Re-read the caller's Grant after any route work. This loader
 // exists only in the authenticated RPC task and never reaches the Store.
 tokio::task_local! {
     pub(crate) static REMOTE_GRANT: Box<dyn Fn() -> eliot_core::Result<(eliot_core::RemoteIdentity, eliot_core::RemoteAccessGrant)> + Send + Sync>;
@@ -50,12 +50,10 @@ pub(crate) struct RequestTiming {
 
 #[derive(Clone, Copy)]
 pub(crate) struct StoreAdmissionTiming {
-    ingress: Instant,
     writer_wait: Duration,
     admission_writer_wait: Duration,
     ingress_to_commit: Duration,
     sqlite_commit: Duration,
-    owner_ack: Option<Duration>,
 }
 
 pub(crate) async fn measure_store_wait<F: Future>(
@@ -84,20 +82,6 @@ pub(crate) fn observes_admission() -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn store_wait() -> Duration {
-    STORE_TIMING
-        .try_with(|timing| timing.get().wait)
-        .unwrap_or_default()
-}
-
-pub(crate) fn set_store_wait(wait: Duration) {
-    let _ = STORE_TIMING.try_with(|timing| {
-        let mut sample = timing.get();
-        sample.wait = wait;
-        timing.set(sample);
-    });
-}
-
 pub(crate) fn measure_admission<T>(work: impl FnOnce() -> T) -> T {
     if !observes_admission() {
         return work();
@@ -123,32 +107,20 @@ pub(crate) fn record_admission(
         let mut sample = timing.get();
         if let Some(ingress) = sample.ingress {
             sample.admission = Some(StoreAdmissionTiming {
-                ingress,
                 writer_wait: sample.wait + worker_wait,
                 admission_writer_wait,
                 ingress_to_commit: committed.saturating_duration_since(ingress),
                 sqlite_commit,
-                owner_ack: None,
             });
             timing.set(sample);
         }
     });
 }
 
-pub(crate) fn last_acquire_wait() -> Duration {
+fn last_acquire_wait() -> Duration {
     STORE_TIMING
         .try_with(|timing| timing.get().last_acquire)
         .unwrap_or_default()
-}
-
-pub(crate) fn record_owner_ack() {
-    let _ = STORE_TIMING.try_with(|timing| {
-        let mut sample = timing.get();
-        if let Some(admission) = sample.admission.as_mut() {
-            admission.owner_ack = Some(admission.ingress.elapsed());
-            timing.set(sample);
-        }
-    });
 }
 
 pub(crate) type StoreHandle = Arc<StoreLock>;
@@ -349,7 +321,6 @@ mod writer {
         ($s:ident, ensure_committed_reads) => { $s.statement()?.current().ensure_committed_reads() };
         // Discovery coverage and retained paths live on the writer connection.
         ($s:ident, cleanup_listing_snapshot, $($arg:ident),*) => { $s.statement()?.current().cleanup_listing_snapshot($($arg),*) };
-        ($s:ident, ensure_task_control_durable) => { $s.statement()?.current().ensure_task_control_durable() };
         ($s:ident, projection_revision) => { $s.statement()?.current().projection_revision() };
         ($s:ident, reserve_worktree_cache, $($arg:ident),*) => { $s.statement()?.writer().reserve_worktree_cache($($arg),*) };
         ($s:ident, reserve_worktree_scratch, $($arg:ident),*) => { $s.statement()?.writer().reserve_worktree_scratch($($arg),*) };
@@ -419,7 +390,6 @@ mod writer {
             current_workflow_policy() -> Result<AcceptedWorkflowPolicy>;
             due_task_infra_probe(task: &str, now: i64) -> Result<Option<TaskInfraProbe>>;
             ensure_committed_reads() -> Result<()>;
-            ensure_task_control_durable() -> Result<()>;
             event_bounds() -> Result<eliot_core::api::EventsBoundsResponse>;
             #[cfg(windows)]
             exited_agent_job_namespace(agent: &str, generation: i64) -> Result<Option<String>>;
@@ -455,13 +425,11 @@ mod writer {
             local_secret_scan_retry(task: &str) -> Result<Option<LocalSecretScanRetry>>;
             matches_agent_runtime_start(agent: &str, generation: i64, start_op_id: &str, process: &ProcessIdentity, native_session: (&str, &str)) -> Result<bool>;
             native_child_generation(parent: &str, parent_generation: i64, child: &str) -> Result<Option<i64>>;
-            pending_task_controls() -> Result<Vec<(i64, String, String)>>;
             next_task_done_submission(task: &str, now: i64) -> Result<Option<TaskDoneSubmission>>;
-            next_task_export(after: &str, retry_blocked: bool) -> Result<TaskExportReadiness>;
+            next_task_export(after: &str, retry_blocked: bool) -> Result<Option<TaskExport>>;
             owned_exit_proof(agent: &str, generation: i64) -> Result<OwnedExitProof>;
             owner_task_action_receipt(id: &str, action: &OwnerAction) -> Result<Option<Value>>;
             owns_native_session(artifact: &ArtifactView) -> Result<bool>;
-            pending_task_control(id: Option<&str>) -> Result<Option<i64>>;
             pending_var_write_tail(through: Option<i64>) -> Result<Option<i64>>;
             preflight_workspace_launch_resolution(principal: &str, request: &CommandResolveRequest, preparation: &WorkspacePreparation, now: i64) -> Result<Option<CommandResolveResponse>>;
             process_loss_resume_evidence(agent: &str, generation: i64, event_seq: i64) -> Result<bool>;
@@ -495,7 +463,6 @@ mod writer {
             swarm_mail_thread_exists(thread: &str, recipient: &str) -> Result<bool>;
             task_adoption_receipt(principal: &str, request: &TaskAdoptRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Option<TaskAdoptResponse>>;
             task_check_work(task: &str) -> Result<Option<TaskCheckWork>>;
-            task_control_watermark() -> Result<(i64, String)>;
             task_definition(task_id: &str) -> Result<(TaskSummary, TaskDefinition)>;
             task_request_history(task: &str, rev: i64) -> Result<Option<eliot_store::TaskRequestHistory>>;
             task_execution_projection(task_id: &str) -> Result<(Option<TaskAttempt>, Option<ClaimBlocker>)>;
@@ -678,9 +645,6 @@ mod writer {
         ($s:ident, put_tool_batch_group, $items:ident, $now:ident) => {
             change!($s, put_tool_batch_group, $items, $now; group)
         };
-        ($s:ident, record_owner_submission_group, $items:ident, $now:ident) => {
-            change!($s, record_owner_submission_group, $items, $now; group)
-        };
         ($s:ident, submit_command_group, $items:ident, $now:ident) => {
             change!($s, submit_command_group, $items, $now; group)
         };
@@ -744,12 +708,7 @@ mod writer {
                 secrets: &eliot_core::SecretPolicy,
                 now: i64,
             ) -> Result<Change<TaskMutationResponse>> {
-                // Local Owner creates append their own ordered obligation.
-                // Remote admissions still require a drained Owner journal.
                 self.authorized(caller, |store, principal| {
-                    if matches!(caller, super::AdmissionCaller::Remote { .. }) {
-                        store.ensure_task_control_durable()?;
-                    }
                     store.create_task(principal, request, scope_admission, secrets, now)
                 })
             }
@@ -764,7 +723,6 @@ mod writer {
                 now: i64,
             ) -> Result<Change<TaskClaimOutcome>> {
                 self.change(|store| {
-                    store.ensure_task_control_durable()?;
                     for binding in blocked {
                         if let Some(blocker) = store.task_route_blocker(&binding)? {
                             input.prior_routes.push(binding);
@@ -814,7 +772,6 @@ mod writer {
             }
         }
         compound! {
-            acknowledge_task_controls(records: &[(i64, String)]) -> Result<()>;
             activate_task_manager_provider_wait(task: &str, now: i64) -> Result<bool>;
             activate_task_provider_wait(task: &str, now: i64) -> Result<Vec<Event>>;
             admit_enqueued_launch(principal: &str, original: &LaunchQueueRequest, submission: CommandSubmission, preparation: Option<WorkspacePreparationInput>, context: SubmissionContext<'_>, now: i64) -> Result<(LaunchIntentView, Option<Admission>)>;
@@ -941,8 +898,6 @@ mod writer {
             record_native_reader_unavailable(agent: &str, generation: i64, reason: &str, reader_closed: bool, now: i64) -> Result<Vec<Event>>;
             record_owned_reader_drained(agent: &str, generation: i64, now: i64) -> Result<Vec<Event>>;
             record_owner_submission(method: &str, mutation_id: Option<&str>, process: &OwnerProcess, now: i64) -> Result<Event>;
-            record_owner_submission_group(submissions: &[(String, Option<String>, OwnerProcess)], now: i64) -> Vec<Result<Event>>;
-            commit_owner_tasks(tasks: &[eliot_store::OwnerTask], policy: &eliot_core::SecretPolicy, now: i64) -> Result<Vec<Result<eliot_store::OwnerTaskChange>>>;
             record_rejected_batch_gap(gap: SourceGap, producer: (&str, i64), now: i64) -> Result<Change<SourceGapAck>>;
             record_restart_and_seal(id: &str, principal: &str, semantic_payload: &Value, result: &Value, now: i64, sources: RestartSources<'_>) -> Result<(WriteAdmission, Vec<Event>)>;
             record_restart_capacity_retained(agent: &str, generation: i64, missing: &str, now: i64) -> Result<Vec<Event>>;
@@ -950,7 +905,6 @@ mod writer {
             record_source_handoff(handoff: SourceHandoff, now: i64) -> Result<Change<SourceHandoffAck>>;
             record_swarm_mcp_tool_completed(agent: Option<(&str, i64)>, call_id: &str, status: SwarmMcpToolStatus, now: i64) -> Result<Vec<Event>>;
             record_swarm_mcp_tool_started(agent: Option<(&str, i64)>, call_id: &str, method: &str, now: i64) -> Result<(bool, Option<String>, Vec<Event>)>;
-            record_task_control_notice(message: &str, now: i64) -> Result<()>;
             record_unreplayable_child_gap(producer: (&str, i64), subject: (&str, i64), source: &str, now: i64) -> Result<Vec<Event>>;
             record_write(id: &str, principal: &str, method: &str, semantic_payload: &Value, result: &Value, now: i64) -> Result<WriteAdmission>;
             #[cfg(windows)]
@@ -1051,7 +1005,6 @@ mod writer {
             // Only Store can resolve an Inbox choice (including a recommendation) to a Stop.
             admit_owner_decision(request: &OwnerDecideRequest, action_id: String; confirmed: &StuckStates) -> OwnerDecisionAdmission;
             bind_owner_decision_batch(id: &str, payload: &Value, decisions: &[OwnerDecideRequest];) -> Vec<OwnerDecideRequest>;
-            // The Windows launch callback still holds journal admission.
             record_local_secret_scan_process(launch: &ScanLaunch, key: &SecretScanKey, process: &ProcessIdentity) -> ();
         }
         writes! { ordinary;
@@ -1295,20 +1248,6 @@ mod writer {
         pub(super) user_events: user_events::UserEventQueue,
         pub(super) var_writes: Mutex<variable_writes::VarWriteQueue>,
         pub(super) var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
-        pub(crate) task_control_journal: TaskControlJournal,
-    }
-
-    #[derive(Default)]
-    pub(crate) struct TaskControlJournal {
-        pub(crate) admission: AsyncMutex<()>,
-        /// Separate from the Store writer. Held through the file witnesses and
-        /// the matching Store acknowledgement of their exact prefix.
-        pub(crate) append: Arc<AsyncMutex<()>>,
-        pub(crate) failed: AtomicBool,
-        /// Wake pre-native Task readers after a Stop commits in Store, even while
-        /// its separate file witness is pending. This never authorizes dispatch.
-        pub(crate) stop_committed: watch::Sender<()>,
-        pub(crate) progress: watch::Sender<()>,
     }
 
     // Both dimensions are fixed by the binary. Never key on request data.
@@ -1559,7 +1498,6 @@ mod writer {
                 holds: Mutex::default(),
                 log_holds: std::env::var_os("SWARM_STORE_HOLD_TIMING").is_some_and(|v| v == "1"),
                 user_events: user_events::UserEventQueue::default(),
-                task_control_journal: TaskControlJournal::default(),
                 var_writes: Mutex::default(),
                 var_worker: AsyncMutex::default(),
             }
@@ -1673,9 +1611,7 @@ mod writer {
             }
         }
 
-        // Binding an Inbox choice or acknowledging a committed control does
-        // not act on the caller's behalf. Skip the ordinary availability
-        // probe, but don't reauthorize the action for a journal ACK.
+        // Binding an Inbox choice does not act on the caller's behalf.
         #[track_caller]
         pub(crate) fn control_record(&self) -> impl Future<Output = StoreAdmission<'_>> {
             let site = Location::caller();
@@ -1885,12 +1821,6 @@ impl RpcLatencies {
         method.ingress_to_commit.record(sample.ingress_to_commit);
         method.sqlite_commit.record(sample.sqlite_commit);
         method.response_encode.record(response_encode);
-        if let Some(ack) = sample.owner_ack {
-            method
-                .owner_ack
-                .get_or_insert_with(Histogram::default)
-                .record(ack);
-        }
     }
 
     pub(crate) fn record(&self, method: &'static str, duration: Duration, store_wait: Duration) {
@@ -1975,7 +1905,6 @@ impl RpcLatencies {
                     ingress_to_commit_us: samples.ingress_to_commit.percentiles(),
                     sqlite_commit_us: samples.sqlite_commit.percentiles(),
                     response_encode_us: samples.response_encode.percentiles(),
-                    ingress_to_owner_ack_us: samples.owner_ack.as_ref().map(Histogram::percentiles),
                 })
                 .collect(),
         }
@@ -1999,7 +1928,6 @@ struct AdmissionHistograms {
     ingress_to_commit: Histogram,
     sqlite_commit: Histogram,
     response_encode: Histogram,
-    owner_ack: Option<Histogram>,
 }
 
 // Fixed 100µs buckets through 100ms and 5ms buckets through 10s. A percentile

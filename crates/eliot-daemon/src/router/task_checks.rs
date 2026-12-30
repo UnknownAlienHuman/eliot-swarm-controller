@@ -61,8 +61,6 @@ impl Router {
     pub(super) fn check_process_lease(&self, owner: CheckProcessOwner) -> ProcessLease {
         ProcessLease::Check(CheckProcessLease {
             store: self.inner.store.clone(),
-            data_root: self.inner.data_root.clone(),
-            secrets: self.inner.secrets.clone(),
             owner,
         })
     }
@@ -148,7 +146,7 @@ impl Router {
         };
         let environment_digest = environment.digest();
         {
-            let (mut store, _admission) = self.lock_after_task_controls().await?;
+            let mut store = self.inner.store.control_admission().await;
             match phase {
                 CheckPhase::Initial(task) => {
                     if !store.begin_task_check(

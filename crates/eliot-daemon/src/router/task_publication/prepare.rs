@@ -305,9 +305,10 @@ impl Router {
         {
             return Err(Error::new(ErrorCode::InsufficientDiskSpace, detail));
         }
-        self.lock_after_task_controls()
-            .await?
-            .0
+        self.inner
+            .store
+            .control_admission()
+            .await
             .begin_integration_preparation(&step.id, now_ms())?;
         let mut git = PublicationGit::open(&step.transport, shutdown.clone()).await?;
         let base = git.qualify_target().await?;
@@ -330,9 +331,10 @@ impl Router {
         if members.is_empty() && step.candidate.base == base {
             let next = Ulid::generate().to_string();
             let (events, successor) = self
-                .lock_after_task_controls()
-                .await?
-                .0
+                .inner
+                .store
+                .control_admission()
+                .await
                 .record_integration_current_base(&step.id, &next, &base, now_ms())?;
             self.publish_locked(&events);
             return Ok(successor.map_or(PublicationProgress::Idle, PublicationProgress::NextStep));
@@ -381,7 +383,7 @@ impl Router {
             return Ok(PublicationProgress::Idle);
         };
         {
-            let (mut store, _admission) = self.lock_after_task_controls().await?;
+            let mut store = self.inner.store.control_admission().await;
             if publication_stopping(&shutdown) {
                 return Ok(PublicationProgress::Idle);
             }
@@ -521,9 +523,10 @@ impl Router {
                     }
                     None => {
                         let (events, successor) = self
-                            .lock_after_task_controls()
-                            .await?
-                            .0
+                            .inner
+                            .store
+                            .control_admission()
+                            .await
                             .finish_integration_rebuild(&step.id, &scan, now_ms())?;
                         let rebuilt_ready = events.iter().any(|event| {
                             committed_rebuild_for(

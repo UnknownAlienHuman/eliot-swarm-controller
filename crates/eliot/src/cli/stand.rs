@@ -575,13 +575,7 @@ fn verify_dead_unbound_stand(root: &Path, record: &StandRegistration) -> eliot_c
 /// Windows sharing enforcement makes this exact; on unix an unreadable
 /// /proc entry is skipped and removal errors remain the backstop.
 fn stand_live_files_free(root: &Path) -> eliot_core::Result<()> {
-    for name in [
-        "eliot.db",
-        "eliot.db-wal",
-        "eliot.db-shm",
-        "daemon.log",
-        "control.log",
-    ] {
+    for name in ["eliot.db", "eliot.db-wal", "eliot.db-shm", "daemon.log"] {
         let path = root.join(name);
         if fs::symlink_metadata(&path).is_err() {
             continue;

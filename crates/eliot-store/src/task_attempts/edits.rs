@@ -705,7 +705,6 @@ impl Store {
     pub(crate) fn commit_cancel_tx(
         tx: &Transaction<'_>,
         request: &TaskCancelRequest,
-        policy: &core::SecretPolicy,
         now: i64,
         payload: Value,
         digest: Vec<u8>,
@@ -756,10 +755,6 @@ impl Store {
             "null",
             now,
         )?;
-        let control = match verified_delegation {
-            Some(_) => None,
-            None => super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?,
-        };
         let audit = |value: &TaskMutationResponse, pending: bool| {
             verified_delegation
                     .as_ref()
@@ -800,20 +795,6 @@ impl Store {
             &request.task_id,
             &value,
             now,
-        )?;
-        super::tasks::record_task_control_tx(
-            tx,
-            control,
-            principal,
-            "task.cancel",
-            &digest,
-            payload,
-            policy,
-            &value,
-            &events,
-            now,
-            None,
-            None,
         )?;
         events.extend(audit(&value, value.status != TaskStatus::Cancelled)?);
         Ok(Change { value, events })

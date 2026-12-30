@@ -46,26 +46,6 @@ impl Store {
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
-        self.apply_task_gate_decision(principal, request, secrets, now)
-    }
-
-    pub(crate) fn replay_task_gate_decision(
-        &mut self,
-        request: &TaskGateDecisionRequest,
-        secrets: &core::SecretPolicy,
-        now: i64,
-    ) -> Result<()> {
-        self.apply_task_gate_decision("owner", request, secrets, now)
-            .map(|_| ())
-    }
-
-    fn apply_task_gate_decision(
-        &mut self,
-        principal: &str,
-        request: &TaskGateDecisionRequest,
-        secrets: &core::SecretPolicy,
-        now: i64,
-    ) -> Result<Change<TaskMutationResponse>> {
         request.validate()?;
         if principal != "owner" {
             return Err(Error::new(
@@ -758,16 +738,6 @@ fn class_routes_on(
     let Some(routes) = accepted.definition else {
         return Ok(Vec::new());
     };
-    // A witnessed control replays the original binding under its outcome
-    // hash. Today's routing settings cannot choose a different native session.
-    if tasks::task_control_replay_active(conn)? {
-        return Ok(routes
-            .route
-            .into_iter()
-            .filter(|route| eligible_executor_route(route, &project.profiles))
-            .map(|route| (accepted.routes_rev, route))
-            .collect());
-    }
     let profiles = crate::settings::task_profiles_on(conn, class.role(), after)?;
     Ok(profiles
         .iter()
@@ -830,7 +800,7 @@ fn executor_routes_on(
         Some(ReplacementProposal {
             prior_attempt_id,
             reason: ReplacementReason::Analysis { verdict_id },
-        }) if !tasks::task_control_replay_active(conn)? => {
+        }) => {
             // Replace may use an earlier class member. Restart-clean changes
             // the Workspace, not the set of permitted routes.
             let failed: Option<String> = db!(conn.query_row(
@@ -907,11 +877,8 @@ pub(super) fn executor_choice_current_on(
     let matches = |(revision, route): &(i64, RouteDefinition)| {
         *revision == binding.routes_rev && route.matches_binding(binding)
     };
-    // Restore the witnessed choice. A policy refusal has an additional
-    // native route filter that only the daemon can evaluate.
-    if tasks::task_control_replay_active(conn)?
-        || tasks::task_cyber_policy_wait_on(conn, task)?.is_some()
-    {
+    // A policy refusal has an additional native route filter that only the daemon can evaluate.
+    if tasks::task_cyber_policy_wait_on(conn, task)?.is_some() {
         return Ok(candidates.iter().any(matches));
     }
     Ok(first_available_executor_on(conn, candidates, Some(input))?

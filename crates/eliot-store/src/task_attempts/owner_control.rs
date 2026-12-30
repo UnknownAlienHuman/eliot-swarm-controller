@@ -21,111 +21,7 @@ struct PauseEvidence {
     source_stop_id: Option<String>,
 }
 
-/// Ready local Owner writes only. Delegated and Inbox calls keep their own
-/// authority check at the writer; a group leader cannot stand in for them.
-pub enum OwnerTask {
-    Create(Box<TaskCreateRequest>, Result<i64>),
-    Stop(TaskStopRequest),
-    Cancel(TaskCancelRequest),
-}
-
-pub enum OwnerTaskChange {
-    Mutation(Change<TaskMutationResponse>),
-    Stop(Change<TaskControlResponse>),
-}
-
-impl OwnerTask {
-    fn prepare<'a>(
-        &'a self,
-        policy: &'a core::SecretPolicy,
-        now: i64,
-    ) -> Result<TaskAdmission<'a>> {
-        match self {
-            Self::Create(request, _) => {
-                TaskAdmission::prepare("owner", &request.id, "task.create", request, policy, now)
-            }
-            Self::Stop(request) => {
-                TaskAdmission::prepare("owner", &request.id, "task.stop", request, policy, now)
-            }
-            Self::Cancel(request) => {
-                TaskAdmission::prepare("owner", &request.id, "task.cancel", request, policy, now)
-            }
-        }
-    }
-
-    fn apply(
-        &self,
-        tx: &Transaction<'_>,
-        policy: &core::SecretPolicy,
-        now: i64,
-    ) -> Result<OwnerTaskChange> {
-        let admission = self.prepare(policy, now)?;
-        match self {
-            Self::Create(request, checked) => admission
-                .commit(tx, |tx| {
-                    let scope = checked.clone().and_then(|revision| {
-                        if crate::projects::project_registration_tx(
-                            tx,
-                            &request.definition.project_id,
-                        )?
-                        .is_none_or(|current| current.revision != revision)
-                        {
-                            return Err(Error::new(
-                                ErrorCode::StaleSubject,
-                                "project changed during Task scope inspection",
-                            ));
-                        }
-                        Ok(())
-                    });
-                    crate::tasks::create_task_definition_tx(tx, request, scope, now)
-                })
-                .map(OwnerTaskChange::Mutation),
-            Self::Stop(request) => {
-                request.validate()?;
-                admission
-                    .commit_with(tx, |tx, _| stop_tx(tx, request, now))
-                    .map(OwnerTaskChange::Stop)
-            }
-            Self::Cancel(request) => {
-                request.validate()?;
-                admission.check_cancel()?;
-                admission
-                    .commit_cancel(tx, request)
-                    .map(OwnerTaskChange::Mutation)
-            }
-        }
-    }
-}
-
 impl Store {
-    pub fn commit_owner_tasks(
-        &mut self,
-        tasks: &[OwnerTask],
-        policy: &core::SecretPolicy,
-        now: i64,
-    ) -> Result<Vec<Result<OwnerTaskChange>>> {
-        if self.delegated_task_fence.is_some() {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Task grouping requires the local Owner",
-            ));
-        }
-        let result = self.owner_group(tasks, |tx, task| task.apply(tx, policy, now));
-        if matches!(&result, Err(error) if error.code == ErrorCode::Unknown)
-            && self.is_write_faulted()
-            && self.write_faulted.uncertain_tasks.is_empty()
-        {
-            // Recreate only the bindings on this exceptional path. Inputs
-            // rejected by prepare have no admissible ID/digest to resolve.
-            self.write_faulted.uncertain_tasks = tasks
-                .iter()
-                .filter_map(|task| task.prepare(policy, now).ok())
-                .map(TaskAdmission::into_binding)
-                .collect();
-        }
-        result
-    }
-
     /// Read back the explicit Owner pause that created this Stop.
     pub fn retained_owner_pause_for_stop(&self, scope: &CommandScope, rev: i64) -> Result<bool> {
         self.ensure_committed_reads()?;
@@ -182,31 +78,8 @@ impl Store {
         request.validate()?;
         let admission =
             self.owner_admission(principal, &request.id, "task.resume", request, secrets, now)?;
-        let replaying = super::super::tasks::task_control_replay_active(&self.connection)?;
-        self.commit_resume(admission, request, now, !replaying)
-    }
-
-    pub(crate) fn replay_secret_scan_resume(
-        &mut self,
-        request: &TaskResumeRequest,
-        secrets: &core::SecretPolicy,
-        now: i64,
-    ) -> Result<Change<TaskControlResponse>> {
-        request.validate()?;
-        let admission =
-            self.owner_admission("owner", &request.id, "task.resume", request, secrets, now)?;
-        self.commit_resume(admission, request, now, true)
-    }
-
-    fn commit_resume(
-        &mut self,
-        admission: TaskAdmission<'_>,
-        request: &TaskResumeRequest,
-        now: i64,
-        scan_retry: bool,
-    ) -> Result<Change<TaskControlResponse>> {
         self.apply_owner_task_control(admission, |tx| {
-            let outcome = resume_tx(tx, request, now, scan_retry)?;
+            let outcome = resume_tx(tx, request, now)?;
             supersede_owner_pauses_tx(tx, &request.task_id, &request.id)?;
             Ok(outcome)
         })
@@ -305,8 +178,6 @@ pub(super) fn cancel_tx(
                 json!({"task_id":task,"cancel_id":id}),
             )?]);
         }
-        // Preserve the ordinary cancellation event and stop intents for
-        // immediately applied controls, including exact control-log replay.
         if crate::tasks::task_pending_kind_tx(tx, task, "edit")? {
             return Ok(crate::tasks::settle_deferred_integration_controls_tx(
                 tx, task, false, now,
@@ -397,9 +268,7 @@ fn move_tx(
     {
         return Err(invalid());
     }
-    if let Some(id) = &request.route_id
-        && !tasks::task_control_replay_active(tx)?
-    {
+    if let Some(id) = &request.route_id {
         let project = task_summary(tx, task)?.project_id;
         if id == &attempt.route_binding.route_id
             || admission_gate::project_route_on(tx, &project, id)?.is_none()
@@ -529,7 +398,6 @@ fn resume_tx(
     tx: &Transaction<'_>,
     request: &TaskResumeRequest,
     now: i64,
-    scan_retry: bool,
 ) -> Result<TaskAdmissionOutcome<TaskControlResponse>> {
     let task = &request.task_id;
     let state = current_control_state(tx, task, request.expected_rev)?;
@@ -539,7 +407,7 @@ fn resume_tx(
     if pending.len() != count {
         update_task_pending_tx(tx, task, &pending, now)?;
     }
-    if scan_retry && state.held_reason.as_deref() == Some("blocked:secret_scan") {
+    if state.held_reason.as_deref() == Some("blocked:secret_scan") {
         reserve_local_secret_scan_retry_tx(tx, &state, "blocked:secret_scan", &request.id)?;
         return outcome(
             state,
@@ -887,17 +755,16 @@ fn current_pause_admission_on(
     // resume admitted by an earlier release did not mark its pauses, so an
     // unmarked pause must also be newer than every resume. Admission order is
     // the stamped or retained admission Event sequence; pruned events are a
-    // prefix, so they sort first, by Owner control sequence and then by
-    // admission time, which only approximates order for those older rows.
+    // prefix, and created_at orders legacy rows whose events were pruned.
     // Resolve missing stamps for the whole Task in one event scan. Resumes
     // do not carry a receipt stamp, so a correlated lookup rescans retained
     // events for each earlier resume while holding the writer.
     // Lead the event join with a zero-or-one-row guard so stamped-only Tasks
     // never enter the events scan.
-    type Order = (Option<i64>, Option<i64>, i64);
+    type Order = (Option<i64>, i64);
     let mut statement = db!(conn.prepare(
         "WITH controls AS MATERIALIZED (
-            SELECT id, method, control_seq, created_at,
+            SELECT id, method, created_at,
                 json_extract(receipt,'$.admission_seq') AS admission_seq,
                 CASE WHEN method='task.stop' AND json_type(receipt,'$.pause')='object'
                      AND json_extract(receipt,'$.resumed_by') IS NULL
@@ -913,7 +780,7 @@ fn current_pause_admission_on(
               AND json_extract(data,'$.id') IN (SELECT id FROM controls WHERE admission_seq IS NULL)
             GROUP BY json_extract(data,'$.id')
          )
-         SELECT a.id, a.method, a.pause, COALESCE(a.admission_seq,e.seq), a.control_seq, a.created_at
+         SELECT a.id, a.method, a.pause, COALESCE(a.admission_seq,e.seq), a.created_at
          FROM controls a LEFT JOIN event_order e ON e.id=a.id"
     ));
     let rows = db!(statement.query_map([task], |row| {
@@ -921,7 +788,7 @@ fn current_pause_admission_on(
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
-            (row.get(3)?, row.get(4)?, row.get(5)?),
+            (row.get(3)?, row.get(4)?),
         ))
     }));
     let rows = rows

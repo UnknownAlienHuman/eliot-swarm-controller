@@ -347,7 +347,6 @@ impl Store {
         ) && owner == "owner"
             && principal == owner
         {
-            self.ensure_task_control_receipt_durable(id)?;
             let project = self
                 .connection
                 .query_row("SELECT project_id FROM tasks WHERE id=?1", [id], |row| {

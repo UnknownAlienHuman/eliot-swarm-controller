@@ -551,9 +551,10 @@ impl Router {
             &[],
         );
         let gates = self
-            .lock_after_task_controls()
-            .await?
-            .0
+            .inner
+            .store
+            .control_admission()
+            .await
             .refresh_merge_gates(now_ms())?;
         self.publish_locked(&gates);
         self.read_snapshot(move |store| {
@@ -611,15 +612,7 @@ impl Router {
                 if publication_stopping(&shutdown) {
                     break;
                 }
-                // Drain pending journal ACKs before consuming a recovery hint.
-                let (mut store, admission) = match router.lock_after_task_controls().await {
-                    Ok(guards) => guards,
-                    Err(error) => {
-                        router.publication_error(&repository, error);
-                        failed = true;
-                        break;
-                    }
-                };
+                let mut store = router.inner.store.control_admission().await;
                 let result = match repair {
                     PublicationRepair::Inputs(task) => {
                         store.recheck_publication_inputs(&task, now_ms())
@@ -628,7 +621,7 @@ impl Router {
                         .release_expired_integration_review_reservation(&task, now_ms())
                         .map(|event| event.into_iter().collect()),
                 };
-                drop((store, admission));
+                drop(store);
                 match result {
                     Ok(events) => {
                         router.publish_locked(&events);
@@ -930,7 +923,7 @@ impl Router {
         let transport = task_publication::target(registration)?;
         let id = Ulid::generate().to_string();
         let event = {
-            let (mut store, _admission) = self.lock_after_task_controls().await?;
+            let mut store = self.inner.store.control_admission().await;
             if publication_stopping(shutdown) || !self.task_admission_open() {
                 return Ok(None);
             }
@@ -1047,9 +1040,10 @@ impl Router {
         use IntegrationPhase::*;
         if !step.phase.effect_pending() {
             let events = self
-                .lock_after_task_controls()
-                .await?
-                .0
+                .inner
+                .store
+                .control_admission()
+                .await
                 .cancel_unpublished_integration(&step.id, now_ms())?;
             if let Some((events, released_initial)) = events {
                 self.publish_locked(&events);
@@ -1099,9 +1093,10 @@ impl Router {
             }
             SquashPlanned | SquashSending => {
                 let started = self
-                    .lock_after_task_controls()
-                    .await?
-                    .0
+                    .inner
+                    .store
+                    .control_admission()
+                    .await
                     .begin_integration_preparation(&step.id, now_ms());
                 if let Err(error) = started {
                     return self
@@ -1129,9 +1124,10 @@ impl Router {
                     Ok(new_oid) => {
                         let next = Ulid::generate().to_string();
                         let (events, successor) = self
-                            .lock_after_task_controls()
-                            .await?
-                            .0
+                            .inner
+                            .store
+                            .control_admission()
+                            .await
                             .record_integration_squash(&step.id, &next, &new_oid, now_ms())?;
                         self.publish_locked(&events);
                         return Ok(successor

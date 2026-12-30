@@ -92,9 +92,7 @@ impl Router {
             tree,
             workspace: watch,
         };
-        // Share the existing admission fence with Owner controls and the
-        // integration queue. The Store rechecks the exact Task and head.
-        let (mut store, _admission) = self.lock_after_task_controls().await?;
+        let mut store = self.inner.store.control_admission().await;
         if publication_stopping(shutdown) {
             return Ok(None);
         }

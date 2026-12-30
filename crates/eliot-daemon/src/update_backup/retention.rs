@@ -7,6 +7,7 @@ use crate::{
 use eliot_core::api::OwnerWait;
 use eliot_core::{AttemptStatus, CommandScope, ExecutionScope};
 use serde_json::Value;
+use std::io::Seek;
 
 pub(super) const RETIREMENT_SUFFIX: &str = ".retiring";
 const MAX_PARTS: u64 = 16;
@@ -915,7 +916,7 @@ fn backup_blocker(point: &RuntimeRestorePoint, error: Error) -> Error {
 fn require_receipt_coverage(
     receipt: &RetirementReceipt,
     id: &str,
-    manifest: &BackupControlManifest,
+    manifest: &StoreBackupManifest,
     store: &Store,
 ) -> Result<()> {
     if !receipt.covered_backups.contains_key(id) {
@@ -942,7 +943,7 @@ pub(super) fn verify_restored_retirement(
     name: &str,
     last_part: u64,
     id: &str,
-    manifest: &BackupControlManifest,
+    manifest: &StoreBackupManifest,
     store: &Store,
 ) -> Result<bool> {
     let Some(receipt) = read_receipt(plugins, name)? else {
@@ -1062,7 +1063,8 @@ fn verify_parts(
         {
             Some(lock) => lock,
             None => {
-                opened = File::open(&path).map_err(journal_io)?;
+                opened =
+                    File::open(&path).map_err(|error| io_error("read Runtime journal", error))?;
                 &opened
             }
         };
@@ -1071,7 +1073,9 @@ fn verify_parts(
             validate_runtime_journal(&path)?;
             charge_bytes(&path, budget)?;
             let mut reader = file;
-            reader.rewind().map_err(journal_io)?;
+            reader
+                .rewind()
+                .map_err(|error| io_error("read Runtime journal", error))?;
             if hash_reader(reader, "hash Runtime journal for cleanup")? != *hash {
                 return Err(restore_gap(format!(
                     "Runtime segment {part} changed after retirement proof"

@@ -214,7 +214,6 @@ impl Store {
 
     /// Recheck membership and the committed child outcome before changing the parent.
     pub fn replan_after_child_change(&mut self, task_id: &str, now: i64) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let Some((reason, child, cancelled)) = stale_plan_child_on(tx, task_id)? else {
                 return Ok(Vec::new());

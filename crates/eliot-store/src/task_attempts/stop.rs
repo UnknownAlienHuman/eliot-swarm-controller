@@ -289,7 +289,6 @@ impl Store {
         scope: &CommandScope,
         identity: &ProcessIdentity,
     ) -> Result<(CommandScope, Option<TaskWip>)> {
-        self.require_acknowledged_controls()?;
         let (start, wip) = wip_start_on(&self.connection, scope)?;
         let source = load_task_runtime_intent_on(&self.connection, &start)?;
         let operation = load_task_runtime_intent_on(&self.connection, scope)?;
