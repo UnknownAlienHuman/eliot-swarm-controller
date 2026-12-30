@@ -2957,10 +2957,10 @@ switch-generated SENDs remain refused during quiesce. Other new
 work and non-command RPC mutations are refused during the fence. Stop and
 native request-resolution controls remain available so admitted turns can progress.
 The CLI reports active turn IDs, Agent generations and elapsed age to stderr.
-The writer waits for every controlled turn, start and already-dispatched
-command to settle, plus daemon-owned workers. Queued commands on stopped or
-handed-off Agents and commands queued for an older generation are excluded
-from this gate. A restart refusal names the blocking commands by verb, ID and
+The writer drains starts, dispatched commands, daemon workers and controlled
+turns except detached Windows chat turns, which continue across adoption.
+Queued commands for stopped or handed-off Agents or older generations do not
+block restart. A refusal names the blocking commands by verb, ID and
 state in a bounded list. Unclaimed deferred Swarm notes
 retain their existing restart behavior.
 
@@ -3129,9 +3129,9 @@ undelivered input, or a retained idle session whose owned exit and reader drain
 are proven at restart. Store fences continuation while commands, turns,
 requests, Owner Stops, or restart-affected ancestors remain
 unresolved.
-An independent watchdog bounds exit after restart commit at 110 seconds.
-It closes Windows Job custody through process exit and signals the captured
-Agent process groups on Linux, subject to the platform's custody limits.
+On restart the Windows daemon exits with code 75 without waiting for EOF
+on surviving Runtimes' stderr. If shutdown stalls, the 110-second watchdog
+ends the daemon, closing Windows Job handles or signaling Linux Agent groups.
 If a committed restart outlives its exit deadline on Windows, the operator
 verifies the previous daemon's process identity and retires it before opening
 the Store in a replacement. An unconfirmed exit reports restarting admission.

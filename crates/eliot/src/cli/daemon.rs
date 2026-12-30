@@ -211,7 +211,17 @@ pub(crate) async fn run_daemon(
             );
             daemon
                 .await
-                .map(|restart| if restart { RestartManager::RESTART } else { 0 })
+                .map(|restart| {
+                    if !restart {
+                        return 0;
+                    }
+                    // Shutdown is complete. On Windows, dropping Tokio would wait
+                    // for stderr EOF from the very Runtime we leave running.
+                    #[cfg(windows)]
+                    std::process::exit(RestartManager::RESTART.into());
+                    #[cfg(not(windows))]
+                    RestartManager::RESTART
+                })
                 .map_err(|error| {
                     let exit = match (error.failure_where.as_deref(), &error.code) {
                         (
