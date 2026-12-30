@@ -10,19 +10,12 @@ service launch remains unsupported; the Owner or an external service manager own
 
 [`extensions/local-model`](../../extensions/local-model/README.md) is the Rust `swarm-local`
 Owner extension. Build it with `cargo build --locked --release -p swarm-local`; select its
-JSON configuration with `--config FILE`. The config requires an explicit absolute
-`swarm_data_dir` for `harness opencode --apply`, which uses the client independently of the
-outer CLI. Durable extension state is kept next to the Basalt config.
-
-The extension supports `status`, `up`, `down`, `restart`, `doctor`, `harness opencode`,
-`harness claude`, `harness qwen-code`, and `check`. Doctor reports endpoint health/status,
-ownership, and logs without process-table or GPU scans. Status exits are ready/unloaded=0, loading=5,
-down=3, other=1. `harness opencode --apply` saves the profile through the Swarm client;
-Claude and Qwen commands emit JSON. The extension uses no shell commands.
-
-The direct endpoint `check` does not run a harness. OpenCode observations in
-[PR #2124](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2124) are
-author-reported native runs, not results produced by `check`.
+JSON configuration with `--config FILE`. The whole tool is four commands with one JSON
+answer each: `models`, `up --model ID`, `unload --model ID`, `down`. It starts Basalt with
+`basalt serve --config`, loads and unloads models over Basalt's HTTP API, and stops only a
+Basalt whose PID it recorded in `local-model.json`. When a model does not fit, it restarts
+Basalt with its own copy of the settings at a smaller context and remembers the size that
+worked; the Owner's settings file is never rewritten.
 
 ## Ownership
 

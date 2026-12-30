@@ -2162,16 +2162,10 @@ dependencies = [
 name = "swarm-local"
 version = "0.2.0-dev"
 dependencies = [
- "clap",
- "eliot-client",
- "eliot-core",
- "libc",
  "reqwest",
- "serde",
  "serde_json",
  "tokio",
- "toml",
- "ulid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
