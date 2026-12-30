@@ -6,8 +6,8 @@ use eliot_core::api::{ConfigEditRequest, ConfigGetResponse, ExtensionConfig};
 use eliot_core::api::{
     NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition, RoutesDefinition,
     RoutesEditRequest, RoutesGetResponse, TriggerDefinition, TriggersDefinition,
-    TriggersEditRequest, TriggersEditResponse, TriggersGetResponse, WorkflowDefinition,
-    WorkflowEditRequest, WorkflowGetResponse, default_legacy_account_id,
+    TriggersEditRequest, TriggersEditResponse, TriggersGetResponse, UNVERIFIED_ROUTE_VERSION,
+    WorkflowDefinition, WorkflowEditRequest, WorkflowGetResponse, default_legacy_account_id,
     default_legacy_profile_account_id, seeded_profile_route_id,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -656,7 +656,7 @@ pub(super) fn resolve_route(
         route_id: route.id.clone(),
         routes_rev,
         harness: route.harness.clone(),
-        verified_version: route.verified_version.clone(),
+        verified_version: UNVERIFIED_ROUTE_VERSION.to_owned(),
         model: if route.legacy_profile.is_some() {
             model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL).to_owned()
         } else {

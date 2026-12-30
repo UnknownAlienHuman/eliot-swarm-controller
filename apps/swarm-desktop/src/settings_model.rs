@@ -4,8 +4,8 @@
 //! (`routing`, `projects`, `automation`, `cloud_mcp`), changed in place and
 //! sent back whole by `settings.save`, which is a complete replacement of the
 //! named section. Fields the page does not show (a project's Git remotes or
-//! interpreters, the automation backlog limit and Run grant) ride along
-//! unchanged. Nothing here decides validity: the daemon validates every save,
+//! the automation backlog limit) ride along unchanged. Nothing here decides
+//! validity: the daemon validates every save,
 //! dry run first when asked. Wire shapes: [`eliot_core::api::config_views`];
 //! a project's `policy` block is the canonical `[projects.ID.policy]` shape
 //! of `docs/spec/configuration.md`.
@@ -217,12 +217,6 @@ pub struct PolicyFields {
     /// The check's explicit argv, one argument per entry (never a shell
     /// line: the daemon runs it without a shell).
     pub argv: Vec<String>,
-    /// The check deadline in seconds (`check.deadline_ms` / 1000); empty
-    /// uses the project check default.
-    pub deadline_s: String,
-    /// `check.check_timeout_retry_safe`: the check is safe to repeat after
-    /// a timeout.
-    pub retry_safe: bool,
     pub max_rounds: String,
     /// `budget.max_cost`: an amount in the native unit and that unit.
     pub cost_amount: String,
@@ -251,11 +245,9 @@ impl PolicyFields {
             argv: entries(&self.argv),
             scope: entries(&self.scope),
             check_inputs: entries(&self.check_inputs),
-            deadline_s: self.deadline_s.trim().to_owned(),
             max_rounds: self.max_rounds.trim().to_owned(),
             cost_amount: self.cost_amount.trim().to_owned(),
             cost_unit: self.cost_unit.trim().to_owned(),
-            ..self.clone()
         } == Self::default()
     }
 
@@ -360,15 +352,6 @@ pub fn policy_fields(draft: &Value, id: &str) -> PolicyFields {
         .and_then(|budget| budget.get("max_cost"));
     PolicyFields {
         argv: strings(check.and_then(|check| check.get("argv"))),
-        deadline_s: check
-            .and_then(|check| check.get("deadline_ms"))
-            .and_then(Value::as_i64)
-            .map(|ms| format_fixed(ms, 3))
-            .unwrap_or_default(),
-        retry_safe: check
-            .and_then(|check| check.get("check_timeout_retry_safe"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
         max_rounds: policy
             .get("budget")
             .and_then(|budget| budget.get("max_rounds"))
@@ -391,8 +374,8 @@ pub fn policy_fields(draft: &Value, id: &str) -> PolicyFields {
 }
 
 /// Write the editor's fields as the project's `policy` block (removed when
-/// every field is empty). Only text that has no settings shape at all (a
-/// deadline that is not a number) is refused here; the store judges the rest.
+/// every field is empty). Only text that has no settings shape at all is
+/// refused here; the store judges the rest.
 pub fn set_policy(draft: &mut Value, id: &str, fields: &PolicyFields) -> Result<(), String> {
     let Some(project) = project_mut(draft, id) else {
         return Err("The project is no longer in the settings.".to_owned());
@@ -407,7 +390,7 @@ pub fn set_policy(draft: &mut Value, id: &str, fields: &PolicyFields) -> Result<
         _ => Map::new(),
     };
     let argv = entries(&fields.argv);
-    if argv.is_empty() && fields.deadline_s.trim().is_empty() && !fields.retry_safe {
+    if argv.is_empty() {
         policy.remove("check");
     } else {
         let mut check = match policy.get("check") {
@@ -415,19 +398,6 @@ pub fn set_policy(draft: &mut Value, id: &str, fields: &PolicyFields) -> Result<
             _ => Map::new(),
         };
         check.insert("argv".to_owned(), json!(argv));
-        if fields.deadline_s.trim().is_empty() {
-            check.remove("deadline_ms");
-        } else {
-            check.insert(
-                "deadline_ms".to_owned(),
-                json!(parse_fixed(&fields.deadline_s, 3, "The deadline")?),
-            );
-        }
-        if fields.retry_safe {
-            check.insert("check_timeout_retry_safe".to_owned(), json!(true));
-        } else {
-            check.remove("check_timeout_retry_safe");
-        }
         policy.insert("check".to_owned(), Value::Object(check));
     }
     let mut budget = match policy.get("budget") {

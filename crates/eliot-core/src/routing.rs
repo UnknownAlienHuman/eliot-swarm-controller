@@ -200,7 +200,6 @@ impl AcceptedRouteBinding {
         let identity = (
             &self.route_id,
             &self.harness,
-            &self.verified_version,
             &self.model,
             &self.account_id,
             &self.process_profile_id,

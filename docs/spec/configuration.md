@@ -1834,7 +1834,7 @@ the platform home/profile variables; Windows also carries `SystemRoot`, `SystemD
 `WINDIR`, `PATHEXT` and `COMSPEC`, while Unix carries the user and locale variables.
 Windows still requires `SystemRoot` and `PATHEXT` before spawn. The base does not copy
 arbitrary daemon or Agent variables, profile secrets, or route/account credentials and
-selectors. Legacy automation `run_env` grants are refused at config load.
+selectors.
 
 Mask known secret values in native output and reject them in caller durable text.
 Private routing tokens are handled separately from semantic profile data. Native

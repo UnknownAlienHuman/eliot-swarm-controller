@@ -490,8 +490,14 @@ pub struct RouteDefinition {
     #[serde(default)]
     pub fallback: Vec<String>,
     pub price: serde_json::Value,
-    /// Wire metadata retained for older Stores. Not a launch constraint.
-    #[serde(default = "unverified_version")]
+    /// Retired wire metadata. Older Stores may still carry the field, so it
+    /// stays decodable, but the value is discarded on decode and the field is
+    /// never serialized or read again.
+    #[serde(
+        default = "unverified_version",
+        deserialize_with = "discard_verified_version",
+        skip_serializing
+    )]
     pub verified_version: String,
     /// A migrated profile retains its native model selection until the Owner
     /// replaces this route with a concrete definition.
@@ -528,7 +534,7 @@ impl RouteDefinition {
             route_id: self.id.clone(),
             routes_rev,
             harness: self.harness.clone(),
-            verified_version: self.verified_version.clone(),
+            verified_version: UNVERIFIED_ROUTE_VERSION.to_owned(),
             model: self.model.clone(),
             account_id: self.account.clone(),
             process_profile_id: self.process_profile_id().to_owned(),
@@ -586,6 +592,17 @@ impl RouteDefinition {
 pub const UNVERIFIED_ROUTE_VERSION: &str = "unverified";
 fn unverified_version() -> String {
     UNVERIFIED_ROUTE_VERSION.to_owned()
+}
+
+/// Decode-and-discard for the retired `verified_version` field: any value an
+/// older Store carries is dropped, so it can never influence a comparison or
+/// a binding again.
+fn discard_verified_version<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(UNVERIFIED_ROUTE_VERSION.to_owned())
 }
 pub const NATIVE_DEFAULT_ROUTE_MODEL: &str = "native-default";
 

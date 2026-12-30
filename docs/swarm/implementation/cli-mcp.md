@@ -187,7 +187,7 @@ Launcher передаёт argv prefix и хвост после `--` отдель
 
 Страница `api.methods` с `include_schemas: true` включает JSON Schema запроса и ответа каждого метода. При достижении лимита в 256 КиБ возвращается курсор `next`, как при достижении лимита числа методов. `swarm_search` отмечает такую страницу как `truncated`.
 
-`cleanup.plan` читает текущее состояние, `maintenance.run` применяет retention, а отладочный `daemon.panic_test` останавливает процесс.
+`cleanup.plan` читает текущее состояние, `maintenance.run` применяет retention.
 
 The local daemon endpoint record advertises `supports_rpc_intent`. A bridge
 uses `_rpc_intent: "read"` for `swarm_read` and discovery. The authenticated

@@ -7,9 +7,8 @@ use super::agent_views::{
 };
 use super::{
     AgentEditsResponse, AgentGetResponse, AgentGitResponse, AgentListResponse,
-    AgentPatchDigestResponse, AgentProcessesResponse, AgentStatsResponse, DaemonPanicTestResponse,
-    DaemonStatusResponse, DiagnoseResponse, ProcessPageCursor, ProjectDiscoverResponse,
-    validate_limit,
+    AgentPatchDigestResponse, AgentProcessesResponse, AgentStatsResponse, DaemonStatusResponse,
+    DiagnoseResponse, ProcessPageCursor, ProjectDiscoverResponse, validate_limit,
 };
 use crate::ErrorCode;
 use crate::{Agent, AgentState, Error, Result};
@@ -846,24 +845,6 @@ pub struct DaemonStatusRequest {
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonSidebarRequest {}
-
-/// Debug-only forced daemon panic for crash-capture tests. Compiled out of
-/// release builds together with its router arm.
-#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DaemonPanicTestRequest {}
-
-impl DaemonPanicTestRequest {
-    pub fn validate(&self) -> Result<()> {
-        Ok(())
-    }
-    pub fn validate_response(&self, reply: &DaemonPanicTestResponse) -> Result<()> {
-        if reply.state != "panicking" {
-            return Err(invalid_response());
-        }
-        Ok(())
-    }
-}
 
 impl DaemonStatusRequest {
     pub fn validate(&self) -> Result<()> {

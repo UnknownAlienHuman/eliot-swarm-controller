@@ -8,16 +8,6 @@ use eliot_core::api::AutomaticCleanupPolicy;
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path};
 
-/// Legacy Run grants are parsed only so startup can report an explicit
-/// migration blocker before dispatch starts.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub(crate) struct RunGrantConfig {
-    #[serde(default)]
-    pub(crate) interpreters: BTreeMap<String, toml::Value>,
-    #[serde(default)]
-    pub(crate) run_env: Vec<String>,
-}
-
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct AutomationConfig {
     #[serde(default)]
@@ -29,8 +19,6 @@ pub(crate) struct AutomationConfig {
     #[serde(default)]
     pub(crate) git_base_notices: GitBaseNoticeConfig,
     #[serde(default)]
-    pub(crate) run: RunGrantConfig,
-    #[serde(default)]
     pub(crate) assignments: BTreeMap<String, AssignmentConfig>,
 }
 
@@ -39,8 +27,6 @@ pub(crate) struct AutomationConfig {
 pub(crate) struct AssignmentConfig {
     #[serde(default)]
     pub(crate) cleanup_on_retire: bool,
-    #[serde(default = "default_assignment_enabled")]
-    enabled: bool,
 }
 
 impl Default for AutomationConfig {
@@ -49,7 +35,6 @@ impl Default for AutomationConfig {
             auto_cleanup: None,
             auto_cleanup_after: default_auto_cleanup_after(),
             git_base_notices: GitBaseNoticeConfig::default(),
-            run: RunGrantConfig::default(),
             assignments: BTreeMap::new(),
         }
     }
@@ -74,32 +59,12 @@ impl AutomationConfig {
                 "config.toml: automation.auto_cleanup_after must be a positive duration",
             ));
         }
-        if !self.run.interpreters.is_empty() || !self.run.run_env.is_empty() {
-            return Err(core::Error::new(
-                ErrorCode::Unsupported,
-                "legacy automation Run grants are no longer supported; move the action to an accepted Task or message trigger",
-            ));
-        }
-        for (key, assignment) in &self.assignments {
-            if assignment.enabled {
-                return Err(core::Error::new(
-                    ErrorCode::Unsupported,
-                    format!(
-                        "legacy folder assignment `{key}` is enabled; migrate it to an accepted cron folder trigger before restarting"
-                    ),
-                ));
-            }
-        }
         Ok(self)
     }
 }
 
 fn default_auto_cleanup_after() -> String {
     "7d".to_owned()
-}
-
-fn default_assignment_enabled() -> bool {
-    true
 }
 
 pub(crate) fn load_automation_config(data_root: &Path) -> core::Result<AutomationConfig> {
