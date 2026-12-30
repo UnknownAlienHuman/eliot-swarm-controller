@@ -37,27 +37,15 @@ pub fn is_lowercase_hex(value: &str, length: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// SHA-256 of compact serde_json output after recursively sorting object keys.
-/// Arrays and scalar representations are unchanged. This is not RFC 8785.
+/// SHA-256 of compact serde_json output. No workspace crate enables
+/// serde_json's `preserve_order` feature, so `serde_json::Map` is a
+/// `BTreeMap` and object keys serialize in sorted order: the digest is
+/// stable across key orderings with no pre-pass. Arrays and scalar
+/// representations are unchanged. This is not RFC 8785.
+///
+/// Enabling `preserve_order` anywhere in the workspace would silently
+/// change these digests; do not enable it.
 pub fn canonical_json_sha256(value: &Value) -> Result<[u8; 32], serde_json::Error> {
-    let bytes = serde_json::to_vec(&canonicalize(value))?;
+    let bytes = serde_json::to_vec(value)?;
     Ok(Sha256::digest(bytes).into())
-}
-
-fn canonicalize(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let mut out = serde_json::Map::new();
-            for key in keys {
-                if let Some(inner) = map.get(key) {
-                    out.insert(key.clone(), canonicalize(inner));
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize).collect()),
-        _ => value.clone(),
-    }
 }

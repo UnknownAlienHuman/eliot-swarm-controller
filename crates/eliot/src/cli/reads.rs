@@ -1,8 +1,8 @@
 //! Read-only agent views and their table rendering.
 use super::args::{
     EditsArgs, EventsArgs, GenerationArgs, GitStatusArgs, HeavyArgs, HistoryArgs, ListFilterArgs,
-    LsArgs, OptionalAgent, PageArgs, ProcessesArgs, ReadGenerationArgs, ResultArgs, ShowArgs,
-    StatsArgs, UsageArgs, WatchArgs, WhyArgs,
+    LsArgs, OptionalAgent, PageArgs, ProcessesArgs, ResultArgs, ShowArgs, StatsArgs, UsageArgs,
+    WatchArgs, WhyArgs,
 };
 use super::support::read_and_print;
 use super::support::{
@@ -378,7 +378,7 @@ fn print_project_instructions(instructions: &eliot_core::api::InstructionDeliver
 pub(crate) async fn run_processes(
     ProcessesArgs {
         agent,
-        generation: ReadGenerationArgs { generation },
+        generation: GenerationArgs { generation },
         scope,
         after,
         page: PageArgs { limit },
@@ -400,7 +400,7 @@ pub(crate) async fn run_processes(
 pub(crate) async fn run_stats(
     StatsArgs {
         agent,
-        generation: ReadGenerationArgs { generation },
+        generation: GenerationArgs { generation },
     }: StatsArgs,
     data_dir: PathBuf,
     json_output: bool,
@@ -488,7 +488,7 @@ pub(crate) async fn run_usage(
     UsageArgs {
         agent,
         agent_positional,
-        generation: ReadGenerationArgs { generation },
+        generation: GenerationArgs { generation },
         task,
         project,
         root,
@@ -1087,7 +1087,7 @@ pub(crate) async fn run_heavy(
                 agent: agent_positional,
                 legacy_agent,
             },
-        generation: ReadGenerationArgs { generation },
+        generation: GenerationArgs { generation },
         window_secs,
     }: HeavyArgs,
     data_dir: PathBuf,
@@ -1146,7 +1146,7 @@ pub(crate) fn print_heavy_table(response: &ObserveHeavyResponse) {
 pub(crate) async fn run_git_status(
     GitStatusArgs {
         agent,
-        generation: ReadGenerationArgs { generation },
+        generation: GenerationArgs { generation },
     }: GitStatusArgs,
     data_dir: PathBuf,
     json_output: bool,
@@ -1161,7 +1161,7 @@ pub(crate) async fn run_git_status(
 pub(crate) async fn run_patch_digest(
     GitStatusArgs {
         agent,
-        generation: ReadGenerationArgs { generation },
+        generation: GenerationArgs { generation },
     }: GitStatusArgs,
     data_dir: PathBuf,
     json_output: bool,
@@ -1221,7 +1221,7 @@ pub(crate) async fn run_diff(
 pub(crate) async fn run_edits(
     EditsArgs {
         agent,
-        generation: ReadGenerationArgs { generation },
+        generation: GenerationArgs { generation },
         after,
         page: PageArgs { limit },
     }: EditsArgs,
@@ -1372,7 +1372,7 @@ async fn read_result(
 pub(crate) async fn run_history(
     HistoryArgs {
         agent,
-        generation: ReadGenerationArgs { generation },
+        generation: GenerationArgs { generation },
         source,
         view,
         turn_id,

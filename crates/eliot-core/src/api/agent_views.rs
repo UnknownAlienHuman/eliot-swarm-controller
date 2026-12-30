@@ -2889,7 +2889,7 @@ pub(super) fn valid_identity(identity: &ProcessIdentity) -> bool {
 }
 
 pub(super) fn text(value: &str) -> Result<()> {
-    if value.trim().is_empty() {
+    if super::text_violation(value, usize::MAX, true, super::ControlPolicy::Allow).is_some() {
         return Err(Error::new(ErrorCode::Invalid, "text must be non-empty"));
     }
     Ok(())

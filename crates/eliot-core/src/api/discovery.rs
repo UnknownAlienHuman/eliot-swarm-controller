@@ -4,24 +4,6 @@ use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-/// A custom `nullable` deserializer requires the key while accepting JSON null.
-/// Preserve both facts instead of treating Rust Option as an optional key.
-pub struct RequiredNullable<T>(std::marker::PhantomData<T>);
-
-impl<T: JsonSchema> JsonSchema for RequiredNullable<T> {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        format!("RequiredNullable_{}", T::schema_name()).into()
-    }
-
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        <Option<T>>::json_schema(generator)
-    }
-
-    fn inline_schema() -> bool {
-        true
-    }
-}
-
 pub const MAX_METHOD_PAGE: usize = 50;
 pub const MAX_METHOD_SCHEMA_BYTES: usize = 256 * 1024;
 

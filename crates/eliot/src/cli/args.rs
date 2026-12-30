@@ -10,12 +10,6 @@ pub(crate) struct GenerationArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct ReadGenerationArgs {
-    #[arg(long, value_name = "GENERATION", value_parser = clap::value_parser!(i64).range(0..))]
-    pub(crate) generation: Option<i64>,
-}
-
-#[derive(Args)]
 pub(crate) struct PageArgs {
     #[arg(long, default_value_t = PAGE_SIZE)]
     pub(crate) limit: usize,
@@ -871,7 +865,7 @@ pub(crate) struct ProcessesArgs {
     #[arg(value_name = "AGENT")]
     pub(crate) agent: String,
     #[command(flatten)]
-    pub(crate) generation: ReadGenerationArgs,
+    pub(crate) generation: GenerationArgs,
     #[arg(long, default_value = "agent", value_name = "SCOPE")]
     pub(crate) scope: String,
     #[arg(long, value_name = "CURSOR")]
@@ -885,7 +879,7 @@ pub(crate) struct StatsArgs {
     #[arg(value_name = "AGENT")]
     pub(crate) agent: String,
     #[command(flatten)]
-    pub(crate) generation: ReadGenerationArgs,
+    pub(crate) generation: GenerationArgs,
 }
 
 #[derive(Args)]
@@ -893,7 +887,7 @@ pub(crate) struct HeavyArgs {
     #[command(flatten)]
     pub(crate) agent: OptionalAgent,
     #[command(flatten)]
-    pub(crate) generation: ReadGenerationArgs,
+    pub(crate) generation: GenerationArgs,
     /// Window in seconds; defaults to 3600.
     #[arg(long, value_name = "SECS")]
     pub(crate) window_secs: Option<u64>,
@@ -918,7 +912,7 @@ pub(crate) struct UsageArgs {
     )]
     pub(crate) agent: Option<String>,
     #[command(flatten)]
-    pub(crate) generation: ReadGenerationArgs,
+    pub(crate) generation: GenerationArgs,
     /// Show retained Task Attempt usage.
     #[arg(
         long,
@@ -1271,7 +1265,7 @@ pub(crate) struct GitStatusArgs {
     #[arg(value_name = "AGENT")]
     pub(crate) agent: String,
     #[command(flatten)]
-    pub(crate) generation: ReadGenerationArgs,
+    pub(crate) generation: GenerationArgs,
 }
 
 #[derive(Args)]
@@ -1289,7 +1283,7 @@ pub(crate) struct EditsArgs {
     #[arg(value_name = "AGENT")]
     pub(crate) agent: String,
     #[command(flatten)]
-    pub(crate) generation: ReadGenerationArgs,
+    pub(crate) generation: GenerationArgs,
     #[arg(long, value_name = "PATH")]
     pub(crate) after: Option<String>,
     #[command(flatten)]
@@ -1330,7 +1324,7 @@ pub(crate) struct ResultArgs {
 pub(crate) struct HistoryArgs {
     pub(crate) agent: String,
     #[command(flatten)]
-    pub(crate) generation: ReadGenerationArgs,
+    pub(crate) generation: GenerationArgs,
     #[arg(long, default_value = "native", value_name = "SOURCE", value_parser = ["native", "rollout"])]
     pub(crate) source: String,
     #[arg(long, value_name = "VIEW", value_parser = ["subject", "turns", "items"])]
@@ -2316,7 +2310,7 @@ pub(crate) struct WorktreeRemoveArgs {
     #[arg(value_name = "AGENT")]
     pub(crate) agent: String,
     #[command(flatten)]
-    pub(crate) generation: ReadGenerationArgs,
+    pub(crate) generation: GenerationArgs,
 }
 
 #[derive(Subcommand)]

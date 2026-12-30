@@ -278,7 +278,7 @@ impl AgentHistoryRequest {
 }
 
 fn bounded_text(value: &str, max: usize) -> bool {
-    !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+    super::text_violation(value, max, false, super::ControlPolicy::Reject).is_none()
 }
 
 fn required_text<'de, D: serde::Deserializer<'de>>(

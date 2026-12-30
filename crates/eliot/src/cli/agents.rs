@@ -2,8 +2,8 @@
 use super::args::{
     AnswerArgs, ApproveArgs, AttachArgs, CompactArgs, ConfigureArgs, DenyArgs, DetachArgs,
     DiscoverArgs, GenerationArgs, InjectCliArgs, InterruptArgs, LaunchArgs, LaunchQueueArgs,
-    ModelsArgs, PageArgs, QuotaArgs, ReadGenerationArgs, ResumeArgs, SendArgs, SteerArgs, StopArgs,
-    WaitArgs, WorktreeArgs, WorktreeCommand, WorktreeRemoveArgs,
+    ModelsArgs, PageArgs, QuotaArgs, ResumeArgs, SendArgs, SteerArgs, StopArgs, WaitArgs,
+    WorktreeArgs, WorktreeCommand, WorktreeRemoveArgs,
 };
 use super::render;
 use super::support::read_and_print;
@@ -859,7 +859,7 @@ pub(crate) async fn run_worktree(
     match command {
         WorktreeCommand::Remove(WorktreeRemoveArgs {
             agent,
-            generation: ReadGenerationArgs { generation },
+            generation: GenerationArgs { generation },
         }) => {
             let deadline = wait_deadline(DEFAULT_WAIT_SECONDS)?;
             let mut params = submit_request(id, Some(agent), "worktree.remove", json!({}))?;

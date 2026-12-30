@@ -3,7 +3,7 @@
 use super::*;
 use eliot_core::api::{
     TriggerCheckpointView, TriggerDefinition, TriggersDefinition, TriggersEditResponse,
-    TriggersGetResponse, inference::sha256_hex,
+    TriggersGetResponse, sha256_hex,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
