@@ -238,21 +238,7 @@ async fn run_with_update(
     let startup = crate::platform::windows::acquire_start_removal_event(&path)?;
     let mut removed = repair_startup_data_root(&path)?;
     let data_dir = DataDir::open(&path)?;
-    // A watchdog replacement starts just before its predecessor exits.
-    // The original daemon lock remains the only authority to open the Store.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let daemon_lock = loop {
-        match data_dir.acquire_daemon_lock() {
-            Err(error)
-                if error.code == ErrorCode::DaemonAlreadyRunning
-                    && data_dir.path().join(WRITER_STALL).exists()
-                    && Instant::now() < deadline =>
-            {
-                sleep_until(Instant::now() + Duration::from_millis(50)).await;
-            }
-            result => break result?,
-        }
-    };
+    let daemon_lock = data_dir.acquire_daemon_lock()?;
     #[cfg(windows)]
     drop(startup);
     removed.extend(crate::skill::materialize(data_dir.path())?);
@@ -424,7 +410,7 @@ async fn run_owned(
     Ok(restart)
 }
 
-const WRITER_STALL: &str = "store-writer-stall.json";
+pub const WRITER_STALL: &str = "store-writer-stall.json";
 
 // No Store or Tokio work can be required to detect or durably report a
 // wedged writer. The receiving daemon imports this incident before dispatch.
@@ -501,8 +487,7 @@ fn watch_writer(root: &Path, runtime: &DaemonRuntime) -> Result<std::sync::mpsc:
                         &[("method", method), ("operation", &site.to_string())],
                         result.as_ref().err(),
                     );
-                    // Only a durable handoff lets the child wait for this
-                    // daemon's lock and replay the incident after a crash.
+                    // Leave the incident for offline status and the next start.
                     if result.is_err() {
                         continue;
                     }
@@ -521,15 +506,6 @@ fn watch_writer(root: &Path, runtime: &DaemonRuntime) -> Result<std::sync::mpsc:
                 {
                     continue;
                 }
-                if let Err(error) = restart_after_stall(&root) {
-                    logging::record(
-                        &policy,
-                        "daemon.store_writer_restart_failed",
-                        &[],
-                        Some(&error),
-                    );
-                    continue;
-                }
                 std::process::exit(crate::crash::RestartManager::RESTART.into());
             }
         })
@@ -540,38 +516,6 @@ fn watch_writer(root: &Path, runtime: &DaemonRuntime) -> Result<std::sync::mpsc:
             )
         })?;
     Ok(stop)
-}
-
-fn restart_after_stall(root: &Path) -> Result<()> {
-    if DataDir::open_existing(root)?
-        .try_supervisor_lock()?
-        .is_none()
-    {
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("ELIOT_CONTAINER_SUPERVISOR").is_some()
-        || std::env::var("SYSTEMD_EXEC_PID").is_ok_and(|pid| pid == std::process::id().to_string())
-    {
-        return Ok(());
-    }
-    let failure = |error| {
-        Error::new(
-            ErrorCode::RestartWatchdog,
-            format!("restart stalled daemon: {error}"),
-        )
-    };
-    let executable = std::env::current_exe().map_err(failure)?;
-    #[cfg(windows)]
-    eliot_client::platform::windows::start_background_daemon_executable(
-        &executable,
-        root,
-        "--foreground",
-        DESKTOP.get().is_some_and(|launch| launch.0),
-    )?;
-    #[cfg(not(windows))]
-    eliot_client::start_detached_daemon(&executable, root, "--foreground").map_err(failure)?;
-    Ok(())
 }
 
 /// Validated startup state handed from initialization to the spawn phase.

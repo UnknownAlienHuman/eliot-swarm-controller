@@ -22,7 +22,7 @@
 
 | Участник | Что наблюдает | При отказе |
 | --- | --- | --- |
-| User or container supervisor | Процесс демона | Растущая пауза после сбоя; подтверждённый постоянный отказ ждёт изменения входа |
+| Установленный supervisor, открытое окно без установки или supervisor контейнера | Процесс демона | Один владелец перезапуска на каталог, см. ниже |
 | Демон | Writer, контроллеры, API | Отказ writer закрывает dispatch и завершает демон; прочие акторы перезапускаются независимо |
 | Harness supervisor | Actor и Runtime каждого immutable ExecutionScope | Переподключение либо подтверждение смерти и resume |
 | Интегратор на репозиторий | Очередь и check runner | Сверка незавершённого шага; чужие репозитории продолжают |
@@ -49,9 +49,13 @@ In the supported Linux image, the in-container supervisor starts the foreground 
 
 В локальном профиле Runtime и forge process запускаются отдельными процессами под той же учётной записью; отдельная ОС-учётка не требуется и не заявляется как граница. Git использует обычный вход владельца. macOS не допускается до платформенной квалификации этапа 6.
 
-On Linux install enables and starts the systemd user unit for the user default target. On both platforms only `daemon run-scheduled-daemon` restarts the daemon. It holds `supervisor.lock`, waits out a different daemon holding `daemon.lock`, and checks for a new Owner stop before each launch. While another holder owns the operator transition, the supervisor starts only an open handoff from that transition; a selection made before the transition never starts inside it. Reinstalling a release that is already selected and running keeps its selection; otherwise reinstall writes a new selection, which also releases a Release hold. Installing another release takes effect when the running daemon exits. On demand, CLI and desktop start the installed supervisor detached if its lock is free, never the daemon directly. Runtime only reconnects.
+### Кто запускает демон
 
-Restart or writer stall exits 75 for a live supervisor. Other crashes retry after a growing delay without a start budget. Three consecutive short runs or failed launches produce one notice, not a stop. On Windows the daemon exits 80 if it is inside a Job. The notice includes the OS launch error or exit code when available, never raw child output. A run lasting the startup window resets the delay.
+- **Автозапуск установлен явно.** На Windows запись Run, на Linux пользовательский unit systemd запускают `daemon run-scheduled-daemon`. Только он перезапускает `daemon --foreground`. Окно, обычная команда владельца и `swarm daemon` при необходимости запускают самого сторожа. Он держит `supervisor.lock`, ждёт освобождения `daemon.lock` и перед каждым запуском проверяет остановку владельцем и выбранный образ. Если установка застала работающий демон, сторож ждёт его выхода. Повторная установка уже выбранной и работающей версии не меняет выбор.
+- **Без установки.** Открытое окно после сбоя снова вызывает `open_window`. Общий клиент окна и CLI запускает демон напрямую по требованию, не регистрируя автозапуск. Без окна постоянного сторожа нет: после сбоя `swarm status` не запускает демон, а при зависании writer подсказывает, как запустить его снова. Явный `daemon --foreground` обслуживает один процесс, `stand up` запускает его для нового стенда. Runtime только переподключается.
+- **Обновление и откат.** Пока переход занят, окно и сторож ждут. При установленном автозапуске updater меняет выбор образа и освобождает блокировку для сторожа. Без установки только updater запускает замену (`start_owned`) под блокировкой перехода. В контейнере Linux замену запускает supervisor контейнера.
+
+Restart or a writer stall exits 75. The watchdog records the incident and never starts a process. The installed supervisor restarts immediately on 75. Other crashes retry after a growing delay without a start budget. Three consecutive short runs or failed launches produce one notice, not a stop. On Windows the daemon exits 80 if it is inside a Job. The notice includes the OS launch error or exit code when available, never raw child output. A run lasting the startup window resets the delay.
 
 Configuration refusal (78) and incompatible Store schema (79) wait for a change to the relevant configuration, Store/WAL or release selection. Unverifiable image evidence waits for a new selection. `swarm status` reads the single pending reason and recovery action while offline; recovery shows it in the Owner inbox. Older exhaustion records remain readable. Verify on Stage per backlog 1a.3, including more than four crashes, an unchanged invalid config followed by correction, and an incompatible Store on a disposable root.
 

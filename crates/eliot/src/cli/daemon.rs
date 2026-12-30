@@ -501,6 +501,9 @@ fn print_offline_restart_failures(data_dir: &Path, json_output: bool) -> Result<
     if !daemon_down {
         return Ok(());
     }
+    if data.path().join(eliot_daemon::WRITER_STALL).exists() {
+        diag!("Store writer stalled for at least 60 seconds. Reopen Swarm or run `swarm daemon`.");
+    }
     let failures = eliot_daemon::crash::restart_failures(data.path()).map_err(Failure::for_read)?;
     if failures.is_empty() {
         return Ok(());
