@@ -27,38 +27,55 @@ impl CodexPlugin {
         params.validate()?;
         eliot_plugin::session::validate_start_identity(&params, "Codex")?;
         ensure_fresh_start(
-            self.session.is_some() || self.failed_start.is_some(),
+            self.session.is_some() || self.task_session.is_some(),
             "Codex",
         )?;
         let initialized = self
             .initialized
             .as_ref()
             .ok_or_else(|| not_initialized("Codex"))?;
-        let plan = match validate_start_plan(&params, initialized) {
-            Ok(plan) => plan,
-            // Plan validation precedes native spawn. The host can settle the
-            // refusal after proving this plugin exited.
-            Err(error) if params.resume_from.is_some() => {
-                return eliot_plugin::start_classification::start_failure(
-                    &params,
-                    "codex",
-                    "resume_preflight",
-                    eliot_plugin::start_classification::StartPoint::BeforeSpawn,
-                    error,
-                    None,
-                    None,
-                );
-            }
-            Err(error) => return Err(error),
-        };
-        if let Some((attachment, limits)) = self.attachment.as_ref().zip(params.deadlines) {
-            attachment.deadlines.send_replace(limits);
+        let plan = validate_start_plan(&params, initialized)?;
+        if let Some(limits) = params.deadlines {
+            self.attachment.deadlines.send_replace(limits);
         }
-        let session = self.spawn_owned_session(&plan, &params, peer).await?;
-
-        self.dispatch_thread_start(session, params, plan).await
+        let mut session = self.spawn_owned_session(&plan, &params, peer).await?;
+        let selected = match plan.worker.initialize(&session.native_client).await {
+            Ok(selected) => selected,
+            Err(error) => return self.start_error(session, &params, error).await,
+        };
+        session.native_scope = plan.worker.store.native_scope.clone();
+        session.selected_model = selected.id.clone();
+        session.selected_effort = selected.effort.clone();
+        self.open_prepared_thread(
+            session,
+            PreparedThread {
+                params,
+                plan,
+                selected,
+            },
+        )
+        .await
     }
 
+    async fn start_error(
+        &mut self,
+        mut session: AgentSession,
+        params: &AgentStartParams,
+        error: Error,
+    ) -> Result<Value> {
+        let error = discard_failed_start(&mut session, error).await;
+        if session.phase == SessionPhase::Unknown {
+            self.session = Some(session);
+            return Err(error.with_code(ErrorCode::Unknown));
+        }
+        let error = eliot_plugin::session::classify_start_failure(error, "codex", "prepare");
+        let mut failure = eliot_plugin::session::failed_start_value(params, error);
+        if let Some(thread) = session.thread_id {
+            failure["native_scope"] = json!(session.native_scope);
+            failure["native_ref"] = json!(thread);
+        }
+        Ok(failure)
+    }
     fn pending_resume_binding(&self, raw: &Value) -> Result<ArchivedResumeBinding> {
         let binding: ArchivedResumeBinding =
             decode(raw, "Codex archived Resume binding is invalid")?;
@@ -85,41 +102,16 @@ impl CodexPlugin {
             .session
             .as_ref()
             .expect("validated pending Resume owns a session");
-        let thread_id = &binding.native_ref;
-        let params =
-            serde_json::to_value(NativeThreadUnarchiveParams { thread_id }).map_err(|_| {
-                Error::new(
-                    ErrorCode::NativeNotDispatched,
-                    "Codex unarchive params could not be encoded",
-                )
-            })?;
-        let reply = session
+        session
             .native_client
-            .call("thread/unarchive", params, Instant::now() + RPC_TIMEOUT)
-            .await
-            .map_err(|error| {
-                if error.failure_where.as_deref()
-                    == Some("plugin.codex.native.response.method_not_found")
-                    || native_no_write(error.code.as_str())
-                {
-                    error.with_code(ErrorCode::NativeNotDispatched)
-                } else {
-                    contextual_error(
-                        error,
-                        ErrorCode::Unknown,
-                        "Codex thread/unarchive outcome is unproven",
-                    )
-                }
-            })?;
-        if reply.pointer("/thread/id").and_then(Value::as_str) != Some(thread_id) {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Codex thread/unarchive did not acknowledge the exact thread",
-            ));
-        }
+            .call(
+                "thread/unarchive",
+                json!({"threadId":binding.native_ref}),
+                Instant::now() + RPC_TIMEOUT,
+            )
+            .await?;
         Ok(json!(binding))
     }
-
     pub(super) async fn continue_start(&mut self, raw: &Value) -> Result<Value> {
         self.pending_resume_binding(raw)?;
         let prepared = *self
@@ -132,172 +124,52 @@ impl CodexPlugin {
             .expect("validated pending Resume owns a session");
         self.open_prepared_thread(session, prepared).await
     }
-
-    /// Spawn the owned Codex worker from the validated plan: enumerate the
-    /// launch surface, spawn and register the native process. The returned session
-    /// owns its child; a registration failure retains the settled outcome.
     async fn spawn_owned_session(
         &mut self,
         plan: &ValidatedStartPlan,
         params: &AgentStartParams,
         peer: &PeerClient,
     ) -> Result<AgentSession> {
-        // Both policies enumerate the worker-visible native MCP surface,
-        // then suppress with transport-carrying `enabled=false` overrides.
-        // A bare `enabled=false` breaks the native bootstrap for
-        // project/plugin names (verified on 0.167.1), so each disable
-        // re-emits the enumerated `command`/`url`. Plugin-backed builtin
-        // servers never appear in `mcp_servers`, so each suppressed plugin
-        // takes its own `plugins.<id>.enabled=false` override, and the
-        // ChatGPT-backed Apps runtime (likewise absent from `mcp_servers`)
-        // takes a synthetic transport-carrying disable. Minimal fresh
-        // launches reuse the surface frozen with store selection before
-        // dispatch (allow-listed servers persist there by name only, and
-        // an allow-listed owner-identity entry is rejected at freeze
-        // time); minimal resumes enumerate afresh against the retained
-        // store. Inherit enumerates afresh in both cases and keeps the
-        // additive behavior except owner Swarm entries: every enumerated
-        // entry that carries the owner Swarm identity by transport is
-        // always suppressed, so a worker can never talk to the owner's
-        // daemon with the owner's identity in either policy, whatever the
-        // entry is named. An allow-listed name that matches the identity
-        // is rejected at launch instead of re-admitted.
-        let controller_executable = plan.swarm_executable.to_str();
-        let (mcp_disables, plugin_disables) = if plan.mcp_policy == McpPolicy::Minimal {
-            let surface = if plan.resume_subject.is_none() {
-                crate::discovery::frozen_mcp_surface(&plan.profile, &params.command_id)?
-            } else {
-                let probe = NativeLaunch {
-                    program: plan.program.clone(),
-                    args: plan
-                        .route
-                        .args_with_native_subagents(plan.native_subagents.as_deref())?,
-                    cwd: plan.workspace.clone(),
-                    environment: plan.environment.clone(),
-                };
-                crate::discovery::read_effective_mcp_surface(
-                    &probe,
-                    &plan.frozen_store,
-                    &plan.metadata_secrets,
-                    &plan.secrets,
-                )
-                .await
-                .map_err(|error| {
-                    pre_dispatch_read_error(
-                        error,
-                        ErrorCode::ProfileError,
-                        "Codex minimal MCP server enumeration failed before worker spawn",
-                    )
-                })?
-            };
-            let mut disables = compute_disables(
-                &surface.servers,
-                &plan.mcp_allow,
+        let mut launch = plan.worker.launch(&plan.mcp_server_name).await?;
+        let credential = &self.initialized.as_ref().expect("initialized").credential;
+        launch.args.splice(
+            ..0,
+            crate::route::agent_mcp(
                 &plan.mcp_server_name,
-                &plan.metadata_secrets,
-                controller_executable,
-                plan.mcp_cloud_hostname.as_deref(),
-            )?;
-            if let Some(apps) = synthetic_apps_disable(&plan.mcp_allow) {
-                disables.push(apps);
-            }
-            let plugins = compute_plugin_disables(&surface.plugins, &plan.mcp_allow)?;
-            for stub in synthetic_swarm_owner_disables() {
-                if !disables.iter().any(|kept| kept.name == stub.name) {
-                    disables.push(stub);
-                }
-            }
-            (disables, plugins)
-        } else {
-            let probe = NativeLaunch {
-                program: plan.program.clone(),
-                args: plan
-                    .route
-                    .args_with_native_subagents(plan.native_subagents.as_deref())?,
-                cwd: plan.workspace.clone(),
-                environment: plan.environment.clone(),
-            };
-            let surface = crate::discovery::read_effective_mcp_surface(
-                &probe,
-                &plan.frozen_store,
-                &plan.metadata_secrets,
-                &plan.secrets,
-            )
-            .await
-            .map_err(|error| {
-                pre_dispatch_read_error(
-                    error,
-                    ErrorCode::ProfileError,
-                    "Codex MCP server enumeration failed before worker spawn",
-                )
-            })?;
-            let mut disables = compute_owner_disables(
-                &surface.servers,
-                &plan.mcp_server_name,
-                controller_executable,
-                plan.mcp_cloud_hostname.as_deref(),
-                &plan.metadata_secrets,
-            )?;
-            for stub in synthetic_swarm_owner_disables() {
-                if !disables.iter().any(|kept| kept.name == stub.name) {
-                    disables.push(stub);
-                }
-            }
-            (disables, Vec::new())
-        };
-        let launch = NativeLaunch {
-            program: plan.program.clone(),
-            args: plan.route.args_with_agent_mcp(
-                &plan.mcp_server_name,
-                &plan.swarm_executable,
+                &plan.worker.executable,
                 &plan.data_dir,
-                &plan.mcp_cwd,
+                &plan.worker.workspace,
                 plan.agent_mcp_url.as_deref(),
-                &params.agent_id,
-                params.generation,
-                &mcp_disables,
-                &plugin_disables,
-                plan.native_subagents.as_deref(),
+                params,
                 plan.provider_probe,
-                crate::instructions::project_doc_override(&plan.profile),
             )?,
-            cwd: plan.workspace.clone(),
-            environment: plan.environment.clone(),
-        };
-        let launch = crate::discovery::pinned_launch_for_binding(&launch, &plan.frozen_store)?;
+        );
         // Both stdio and detached Agents have the host's start-bound journal.
         // Establish the source before spawning a process that can emit facts.
-        let journal = self.open_agent_runtime_journal(params).await?;
-        let attachment = self.attachment.clone().ok_or_else(|| {
-            Error::new(
-                ErrorCode::TransportClosed,
-                "Codex daemon connection monitor is missing",
-            )
-        })?;
+        let journal = self.open_journal(Binding::from(params)).await?;
+        let attachment = self.attachment.clone();
         let mut native = NativeProcess::spawn_backpressured(
-            launch.clone(),
-            SecretPolicy::new(plan.secrets.iter().cloned()),
+            launch,
+            SecretPolicy::new(plan.worker.target.secrets.iter().cloned()),
         )
         .await?;
         let frames = native.take_frames()?;
         let stream = native.stream_state();
         let native_client = native.client();
-        let deadlines =
-            self.start_agent_runtime_monitor(params, journal.clone(), attachment.clone());
         let events = events::spawn(
             frames,
             stream,
             native_client.clone(),
             peer.clone(),
             EventConfig {
-                credential: plan.credential.clone(),
+                credential: credential.clone(),
                 agent_id: params.agent_id.clone(),
                 generation: params.generation,
-                secrets: plan.secrets.clone(),
+                secrets: plan.worker.target.secrets.clone(),
                 native_scope: String::new(),
-                codex_home: None,
-                publish_account_quota: matches!(&plan.route, CodexRoute::Direct),
-                deadline_activity: deadlines.as_ref().map(|deadline| deadline.activity.clone()),
+                publish_account_quota: matches!(&plan.worker.route, CodexRoute::Direct),
+                attachment: attachment.clone(),
+                start_id: params.command_id.clone(),
                 runtime_source: (journal, attachment.peer),
             },
         );
@@ -309,25 +181,20 @@ impl CodexPlugin {
             thread_id: None,
             native_scope: String::new(),
             selected_model: String::new(),
-            cyber_access_program: plan.cyber_access_program,
+            cyber_access_program: plan.worker.cyber_access_program,
             selected_effort: None,
             native_effort: None,
-            collaboration_mode: plan.collaboration_mode,
-            secrets: plan.secrets.clone(),
+            collaboration_mode: plan.worker.fields.collaboration_mode,
+            secrets: plan.worker.target.secrets.clone(),
             native,
             native_client,
-            launch,
-            principal: None,
-            restart: None,
             events,
-            deadlines,
-            current_turn: None,
             stop_command_id: None,
         };
 
         if let Err(error) = register_native_process(
             peer,
-            &plan.credential,
+            credential,
             &session.agent_id,
             session.generation,
             session.native.pid(),
@@ -338,127 +205,10 @@ impl CodexPlugin {
         )
         .await
         {
-            session.events.close().await;
-            if session
-                .native
-                .terminate(true, Instant::now() + RPC_TIMEOUT)
-                .await
-                .is_err()
-            {
-                self.session = Some(session);
-                let message = format!(
-                    "{}; owned app-server cleanup is unconfirmed; no thread or input was sent",
-                    error.message
-                );
-                return Err(contextual_error(error, ErrorCode::Unknown, message));
-            }
-            let error = session.native_client.diagnostic_error(error);
-            self.failed_start = Some(FailedStart);
-            return Err(error);
+            return Err(discard_failed_start(&mut session, error).await);
         }
         Ok(session)
     }
-
-    /// Dispatch thread start or resume on the spawned worker: native
-    /// initialize, resume scope and preflight, thread dispatch and exact
-    /// thread-identity readback. Uncertain native effects are kept
-    /// unknown and never replayed.
-    async fn dispatch_thread_start(
-        &mut self,
-        mut session: AgentSession,
-        params: AgentStartParams,
-        plan: ValidatedStartPlan,
-    ) -> Result<Value> {
-        let (selected, native_scope, codex_home) = match Self::initialize_native(
-            &session.native_client,
-            &plan.workspace,
-            plan.requested_model.as_deref(),
-            plan.daemon_model.as_deref(),
-            plan.requested_effort.as_deref(),
-            plan.collaboration_mode.is_some(),
-            NativeStartContext {
-                route: &plan.route,
-                store: &plan.frozen_store,
-                catalogue_digest: plan.catalogue_digest.as_deref(),
-                metadata_secrets: &plan.metadata_secrets,
-                resuming: plan.resume_subject.is_some(),
-                cyber_access_program: plan.cyber_access_program,
-            },
-        )
-        .await
-        {
-            Ok(selected) => selected,
-            Err(error) => {
-                let error = discard_failed_start(&mut session, error).await;
-                return self.settle_pre_dispatch_outcome(
-                    session,
-                    &params,
-                    error,
-                    "owned app-server cleanup is unconfirmed; no thread or input was sent",
-                );
-            }
-        };
-        if let Err(error) = session.events.set_codex_home(codex_home).await {
-            let error = discard_failed_start(&mut session, error).await;
-            return self.settle_pre_dispatch_outcome(
-                session,
-                &params,
-                error,
-                "owned app-server cleanup is unconfirmed; no thread or input was sent",
-            );
-        }
-        session.selected_model = selected.id.clone();
-        session.selected_effort = selected.effort.clone();
-        session.native_scope = native_scope;
-        session.principal = prove_current_principal(&session.native_client, &plan.route)
-            .await
-            .ok()
-            .flatten();
-
-        #[cfg(windows)]
-        if plan.sandbox_mode == NativeSandboxMode::WorkspaceWrite
-            && let Err(error) = verify_windows_sandbox_ready(&session.native_client).await
-        {
-            let error = discard_failed_start(&mut session, error).await;
-            return self.settle_pre_dispatch_outcome(
-                session,
-                &params,
-                error,
-                "owned app-server cleanup is unconfirmed; no thread or input was sent",
-            );
-        }
-
-        if let Some(subject) = &plan.resume_subject {
-            if subject.native_scope != session.native_scope {
-                let error = discard_failed_start(
-                    &mut session,
-                    Error::new(
-                        ErrorCode::ProfileError,
-                        "Codex resume subject is outside the authenticated native scope",
-                    ),
-                )
-                .await;
-                return self.settle_pre_dispatch_outcome(
-                    session,
-                    &params,
-                    error,
-                    "owned app-server cleanup is unconfirmed; no thread/resume or input was sent",
-                );
-            }
-            session.thread_id = Some(subject.native_ref.clone());
-        }
-
-        self.open_prepared_thread(
-            session,
-            PreparedThread {
-                params,
-                plan,
-                selected,
-            },
-        )
-        .await
-    }
-
     async fn open_prepared_thread(
         &mut self,
         mut session: AgentSession,
@@ -469,52 +219,49 @@ impl CodexPlugin {
             plan,
             selected,
         } = prepared;
-        if let Some(subject) = &plan.resume_subject
-            && let Err(error) = verify_resume_preflight(
-                &session.native_client,
-                &subject.native_ref,
-                subject.retained_turn.as_deref(),
-                subject.retained_turn_unknown,
-            )
-            .await
-        {
-            let message = format!(
-                "Codex resume preflight failed before thread/resume dispatch: {}",
-                error.message
-            );
-            // Only prerequisite reads ran; native thread effects were not dispatched.
-            let error = pre_dispatch_read_error(error, ErrorCode::NativeReadback, &message);
-            let error = discard_failed_start(&mut session, error).await;
-            return self.settle_pre_dispatch_outcome(
-                session,
-                &params,
-                error,
-                "owned app-server cleanup is unconfirmed; no thread/resume or input was sent",
-            );
-        }
-        let (thread_method, params_value) = agent_thread_params(
-            &plan,
-            &params,
+
+        let thread = plan.resume_subject.as_ref().map(|s| s.native_ref.as_str());
+        let (method, mut request) = plan.worker.fields.thread_params(
+            &plan.worker.route,
+            &plan.worker.workspace,
             &selected,
-            plan.resume_subject
-                .as_ref()
-                .map(|subject| subject.native_ref.as_str()),
-        )?;
-        let response_value = match session
+            params.owner_rules.as_deref(),
+            thread,
+        );
+        if !params.commit_roots.is_empty() {
+            request["config"]["sandbox_workspace_write.writable_roots"] =
+                json!(params.commit_roots);
+            if thread.is_some() {
+                let mut roots = vec![plan.worker.workspace.to_string_lossy().into_owned()];
+                roots.extend(params.commit_roots.iter().cloned());
+                request["runtimeWorkspaceRoots"] = json!(roots);
+            }
+        }
+        if params.pass_agent_identity_to_shell == Some(false) {
+            request["config"]["shell_environment_policy"] = json!({"filters":{
+                "ELIOT_HOME":"exclude","ELIOT_AGENT_DATA_DIR":"exclude","ELIOT_AGENT_DATA_SCOPE":"exclude",
+                "ELIOT_AGENT_ID":"exclude","ELIOT_AGENT_GENERATION":"exclude","ELIOT_AGENT_TOKEN":"exclude"
+            }});
+        }
+        // thread/resume can emit usage for the retained thread before its reply.
+        // Bind the thread before the event reader consumes those notifications.
+        let state = session.events.state.clone();
+        let mut events = state.lock().await;
+        let response = match session
             .native_client
-            .call(thread_method, params_value, Instant::now() + RPC_TIMEOUT)
+            .call(method, request, Instant::now() + RPC_TIMEOUT)
             .await
         {
             Ok(value) => value,
             Err(error)
-                if let Some(subject) = plan.resume_subject.as_ref()
-                    && is_archive_refusal(&error, &subject.native_ref) =>
+                if let Some(id) = thread
+                    && is_archive_refusal(&error, id) =>
             {
                 let binding = ArchivedResumeBinding {
                     agent_id: params.agent_id.clone(),
                     generation: params.generation,
                     command_id: params.command_id.clone(),
-                    native_ref: subject.native_ref.clone(),
+                    native_ref: id.to_owned(),
                 };
                 self.session = Some(session);
                 self.pending_resume = Some(Box::new(PreparedThread {
@@ -524,322 +271,112 @@ impl CodexPlugin {
                 }));
                 return Ok(json!(AgentStartBlocker::NativeSessionArchived(binding)));
             }
-            Err(error) if error.code == ErrorCode::NativeRejected => {
-                let error = discard_failed_start(&mut session, error).await;
-                self.failed_start = Some(FailedStart);
-                return Err(error);
-            }
-            Err(error) if native_no_write(error.code.as_str()) => {
-                let message = format!("Codex {thread_method} was not dispatched");
-                let code = error.code.clone();
-                let error = contextual_error(error, code, message);
-                let error = discard_failed_start(&mut session, error).await;
-                self.failed_start = Some(FailedStart);
-                return Err(error);
+            Err(error)
+                if error.code == ErrorCode::NativeRejected
+                    || native_no_write(error.code.as_str()) =>
+            {
+                return self.start_error(session, &params, error).await;
             }
             Err(error) => {
                 self.session = Some(session);
-                return Err(contextual_error(
-                    error,
-                    ErrorCode::Unknown,
-                    format!(
-                        "Codex {thread_method} may have changed native state; it will not be repeated"
-                    ),
-                ));
+                return Err(error.with_code(ErrorCode::Unknown));
             }
         };
-        let readback: ThreadStartReadback = match serde_json::from_value::<ThreadStartReadback>(
-            response_value.clone(),
-        ) {
-            Ok(readback)
-                if !readback.thread.id.trim().is_empty()
-                    && plan
-                        .resume_subject
-                        .as_ref()
-                        .is_none_or(|subject| subject.native_ref == readback.thread.id) =>
-            {
-                readback
-            }
-            _ => {
-                if let Some(thread_id) = response_value
-                    .get("thread")
-                    .and_then(|thread| thread.get("id"))
-                    .and_then(Value::as_str)
-                {
-                    session.thread_id = Some(thread_id.to_owned());
-                }
-                self.session = Some(session);
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    format!(
-                        "Codex {thread_method} returned without the exact expected thread identity"
-                    ),
-                ));
-            }
-        };
-        session.thread_id = Some(readback.thread.id.clone());
-        // Remember the actual native selection for collaboration settings
-        // replacement (see send_command); effective reporting uses this
-        // same readback value, never a fabricated effort.
-        session.native_effort = readback.reasoning_effort.clone();
-        if plan.resume_subject.is_some()
-            && response_value
-                .get("thread")
-                .is_none_or(|thread| thread_state(thread) != "idle")
-        {
-            self.session = Some(session);
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Codex thread/resume did not prove the resumed thread idle; no input was sent",
-            ));
-        }
-        self.settle_start_readiness(session, params, plan, readback, selected)
-            .await
-    }
-
-    /// Settle start readiness for the dispatched thread: deliver the
-    /// coordination skill, read back the MCP inventory, verify the
-    /// effective profile against the frozen plan, commit ready and report.
-    async fn settle_start_readiness(
-        &mut self,
-        mut session: AgentSession,
-        params: AgentStartParams,
-        plan: ValidatedStartPlan,
-        readback: ThreadStartReadback,
-        selected: SelectedModel,
-    ) -> Result<Value> {
-        if let Err(error) = verify_sandbox(
-            &readback,
-            &plan.permissions,
-            &plan.workspace,
-            &params.commit_roots,
-        )
-        .and_then(|()| {
-            verify_thread_settings(
-                &readback,
+        let ready = async {
+            let readback = plan.worker.fields.check_thread(
+                &response,
                 &selected,
-                &plan.route,
-                &plan.workspace,
-                &plan.approval_policy,
-            )
-        }) {
-            let error = discard_failed_start(&mut session, error).await;
-            if session.phase == SessionPhase::Unknown {
-                self.session = Some(session);
-                return Err(unconfirmed_start_cleanup_error(
-                    error,
-                    "owned app-server cleanup is unconfirmed; no input was sent",
-                ));
+                &plan.worker.route,
+                &plan.worker.workspace,
+                thread,
+            )?;
+            session.thread_id = Some(readback.thread.id.clone());
+            session.native_effort = readback.reasoning_effort.clone();
+            if !plan.provider_probe {
+                session
+                    .native_client
+                    .call(
+                        "skills/extraRoots/set",
+                        json!({"extraRoots":[skill::skill_root(&plan.data_dir).join("skills")]}),
+                        Instant::now() + RPC_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|e| e.with_code(ErrorCode::SkillUnavailable))?;
             }
-            let mut failure = eliot_plugin::session::failed_start_value(&params, error);
-            failure["native_scope"] = json!(session.native_scope);
-            failure["native_ref"] = json!(readback.thread.id);
-            self.failed_start = Some(FailedStart);
-            return Ok(failure);
-        }
-        let SelectedModel {
-            id: selected_model,
-            effort: selected_effort,
-            catalogue_omits_model,
-        } = selected;
-        // Expose the daemon-materialized coordination skill before any
-        // input is sent: without it the Agent would start believing it has
-        // no skill. The roots replace nothing on disk; a failed delivery
-        // fails the start like any rejected dispatch.
-        if !plan.provider_probe
-            && let Err(error) = deliver_swarm_skill(&session.native_client, &plan.data_dir).await
-        {
-            let error = discard_failed_start(&mut session, error).await;
-            self.failed_start = Some(FailedStart);
-            return Err(error);
-        }
-        // Requested vs observed MCP surface: read the thread-scoped
-        // `mcpServerStatus/list` inventory now that the owned thread is
-        // loaded (pre-thread runtimes are unavailable per the installed
-        // schema, so this read cannot move earlier). Minimal fails closed
-        // here when the surface is unverifiable, shows an enabled
-        // non-allowed server, or omits the Agent-scoped server; inherit
-        // performs no inventory readback and reports the set as unknown
-        // instead of echoing the requested set. No input has been sent: the
-        // thread is empty, and a failed start settles deterministically
-        // like any rejected dispatch.
-        let mcp_readback = if plan.mcp_policy == McpPolicy::Minimal {
-            match Self::read_mcp_status(
-                &session.native_client,
+            let mcp = if plan.worker.mcp_policy == McpPolicy::Minimal {
+                Some(
+                    Self::read_mcp_status(
+                        &session.native_client,
+                        &readback.thread.id,
+                        Some(&plan.worker.mcp_allow),
+                        (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
+                        &[],
+                        &plan.worker.target.metadata_secrets,
+                        None,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let effective = start_effective_readback(StartEffectiveReadback {
+                model: Some(readback.model),
+                model_verified: Some(true),
+                effort: readback.reasoning_effort,
+                effort_verified: plan.worker.route.requires_chatgpt() && selected.effort.is_some(),
+                cwd: Some(Some(readback.cwd)),
+                mcp_servers: Some((json!(mcp), mcp.is_some())),
+                mcp_policy: Some(plan.worker.mcp_policy.as_str().to_owned()),
+                permissions: Some(readback.sandbox),
+                catalogue_omits_model: selected.catalogue_omits_model,
+                context_points: vec![InjectPoint::NextInput, InjectPoint::ActiveTurn],
+                extra: vec![
+                    ("model_provider".into(), json!(readback.model_provider)),
+                    ("approval_policy".into(), readback.approval_policy),
+                ],
+                ..Default::default()
+            });
+            events
+                .ready(
+                    session.native_scope.clone(),
+                    readback.thread.id.clone(),
+                    effective.clone(),
+                )
+                .await?;
+            let requested = start_requested_plan(StartRequestedPlan {
+                model: plan.worker.fields.model,
+                effort: selected.effort,
+                cwd: plan.worker.workspace.to_string_lossy().into_owned(),
+                permissions: Some(plan.worker.fields.permissions.as_str().to_owned()),
+                approval_policy: Some(plan.worker.fields.approval_policy.as_str().to_owned()),
+                mcp_policy: Some(plan.worker.mcp_policy.as_str().to_owned()),
+                mcp_allow: Some(plan.worker.mcp_allow),
+                extra: session
+                    .collaboration_mode
+                    .map(|mode| ("collaboration_mode".to_owned(), json!(mode)))
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            });
+            Ok(start_ready_result(
+                &params,
+                &session.native_scope,
                 &readback.thread.id,
-                Some(&plan.mcp_allow),
-                (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
-                &[],
-                &plan.metadata_secrets,
-                None,
-            )
-            .await
-            {
-                Ok(inventory) => inventory,
-                Err(error) => {
-                    let error = discard_failed_start(&mut session, error).await;
-                    self.failed_start = Some(FailedStart);
-                    return Err(error);
-                }
+                requested,
+                effective,
+            ))
+        }
+        .await;
+        match ready {
+            Ok(value) => {
+                session.phase = SessionPhase::Ready;
+                self.session = Some(session);
+                Ok(value)
             }
-        } else {
-            // Inherit keeps the exact previous startup path: no inventory
-            // RPCs. Each inventory RPC owns up to the whole outer
-            // `agent.start` budget, so even an optional read regresses
-            // default startup; the set stays unknown instead.
-            McpReadback::unverified()
-        };
-        // The thread echoed every explicit effort. A Responses route's echo
-        // alone does not prove provider support for the requested tier.
-        let effort_verified = plan.route.requires_chatgpt() && selected_effort.is_some();
-        // The thread request always names the selected model (the requested
-        // one, or the catalogue default), so its echo proves the native
-        // admission of that model.
-        let model_verified = readback.model == selected_model;
-        // Names only from the native inventory; `None` stays null so an
-        // unobserved surface is never reported as an observed one.
-        let effective = start_effective_readback(StartEffectiveReadback {
-            model: Some(readback.model.clone()),
-            model_verified: Some(model_verified),
-            effort: readback.reasoning_effort.clone(),
-            effort_verified,
-            cwd: Some(Some(readback.cwd.clone())),
-            mcp_servers: Some((
-                mcp_readback
-                    .servers
-                    .map(|servers| Value::Array(servers.into_iter().map(Value::String).collect()))
-                    .unwrap_or(Value::Null),
-                mcp_readback.verified,
-            )),
-            mcp_policy: Some(plan.mcp_policy.as_str().to_owned()),
-            permissions: Some(readback.sandbox.clone()),
-            catalogue_omits_model,
-            context_points: vec![InjectPoint::NextInput, InjectPoint::ActiveTurn],
-            extra: vec![
-                (
-                    "model_provider".to_owned(),
-                    Value::String(readback.model_provider.clone()),
-                ),
-                (
-                    "approval_policy".to_owned(),
-                    readback.approval_policy.clone(),
-                ),
-            ],
-            ..Default::default()
-        });
-        if let Err(error) = session
-            .events
-            .ready(
-                session.native_scope.clone(),
-                readback.thread.id.clone(),
-                effective.clone(),
-            )
-            .await
-        {
-            session.phase = SessionPhase::Unknown;
-            self.session = Some(session);
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                format!(
-                    "Codex thread is known but session.ready was not acknowledged: {}",
-                    error.message
-                ),
-            ));
+            Err(error) => self.start_error(session, &params, error).await,
         }
-        session.phase = SessionPhase::Ready;
-        let requested = start_requested_plan(StartRequestedPlan {
-            model: plan.requested_model.clone(),
-            effort: selected_effort,
-            cwd: plan.workspace.to_string_lossy().into_owned(),
-            permissions: Some(plan.permissions.clone()),
-            approval_policy: Some(plan.approval_policy.clone()),
-            mcp_policy: Some(plan.mcp_policy.as_str().to_owned()),
-            mcp_allow: Some(plan.mcp_allow.clone()),
-            extra: session
-                .collaboration_mode
-                .map(|mode| ("collaboration_mode".to_owned(), json!(mode)))
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        });
-        let result = start_ready_result(
-            &params,
-            &session.native_scope,
-            &readback.thread.id,
-            requested,
-            effective,
-        );
-        session.restart = Some(Box::new(AgentRestart { params, plan }));
-        self.session = Some(session);
-        Ok(result)
-    }
-
-    /// Settle a pre-effect start failure after `discard_failed_start`.
-    /// `session` is the owned post-discard session (phase Stopped or Unknown).
-    /// Unconfirmed cleanup retains the controller with unknown; confirmed
-    /// cleanup returns the authoritative failed-start value for exact replay
-    /// (a residual unclassified pre-dispatch read failure becomes
-    /// native_readback: no thread/resume/input was dispatched, but it is not a
-    /// model refusal).
-    fn settle_pre_dispatch_outcome(
-        &mut self,
-        session: AgentSession,
-        params: &AgentStartParams,
-        error: Error,
-        unconfirmed_context: &str,
-    ) -> Result<Value> {
-        if session.phase == SessionPhase::Unknown {
-            let error = unconfirmed_start_cleanup_error(error, unconfirmed_context);
-            self.session = Some(session);
-            return Err(error);
-        }
-        let error = if error.code == ErrorCode::Unknown {
-            let message = format!(
-                "Codex pre-dispatch metadata read failed before thread dispatch: {}",
-                error.message
-            );
-            pre_dispatch_read_error(error, ErrorCode::NativeReadback, &message)
-        } else {
-            error
-        };
-        let error = eliot_plugin::session::classify_start_failure(error, "codex", "prepare");
-        let value = eliot_plugin::session::failed_start_value(params, error);
-        self.failed_start = Some(FailedStart);
-        Ok(value)
     }
 }
-
-/// Expose the daemon-materialized `eliot-swarm` skill to the owned
-/// app-server process. `skills/extraRoots/set` replaces the process-level
-/// extra roots used to discover standalone skills without persisting them
-/// (installed 0.167.1 app-server schema; connection-wide, after
-/// initialize). The plugin owns one app-server per Agent generation, so
-/// the roots are effectively per-session; the checkout and the global
-/// skill locations stay untouched.
-pub(super) async fn deliver_swarm_skill(
-    native_client: &NativeClient,
-    data_dir: &Path,
-) -> Result<()> {
-    let roots = skill::skill_root(data_dir).join("skills");
-    let roots = roots
-        .to_str()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Codex skill roots path is not UTF-8"))?;
-    native_client
-        .call(
-            "skills/extraRoots/set",
-            json!({ "extraRoots": [roots] }),
-            Instant::now() + RPC_TIMEOUT,
-        )
-        .await
-        .map_err(|error| {
-            Error::new(
-                ErrorCode::SkillUnavailable,
-                format!("Codex skill roots were not delivered: {}", error.message),
-            )
-        })?;
-    Ok(())
-}
-
 fn is_archive_refusal(error: &Error, thread_id: &str) -> bool {
     error.code == ErrorCode::NativeRejected
         && error.failure_where.as_deref() == Some("plugin.codex.native.response")

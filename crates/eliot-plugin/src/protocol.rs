@@ -7,7 +7,7 @@ pub use eliot_core::limits::{
     MAX_COMMAND_ID_BYTES, MAX_CREDENTIAL_BYTES, MAX_EVENT_BYTES, MAX_FRAME_BYTES, MAX_TEXT_BYTES,
 };
 pub use eliot_core::rpc::{RpcError, RpcRequest, RpcResponse};
-pub use eliot_core::{AgentStartParams, NativeStoreBinding, ProfileStoreResult};
+pub use eliot_core::{AgentStartParams, NativeStoreBinding};
 use eliot_core::{ContextItem, Error, SessionUsage};
 
 /// Version 1 of the local adapter connection. The unqualified legacy name

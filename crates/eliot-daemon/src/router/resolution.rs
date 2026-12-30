@@ -222,7 +222,6 @@ impl Router {
     /// `native_readback` or `unavailable` returns `false` after logging, so
     /// it counts as unfinished and never arms the wait.
     pub(super) async fn reconcile_historical_turn(&self, turn: &HistoricalTurn) -> Result<bool> {
-        use eliot_core::api::harness::TurnHistoryReadback;
         use std::sync::atomic::Ordering;
         if self.inner.mode.load(Ordering::SeqCst) != super::MODE_OPEN {
             return Ok(true);
@@ -230,7 +229,7 @@ impl Router {
         let capabilities = eliot_core::api::HarnessCapabilities::of(&turn.agent.harness);
         let (status, finished) = if let Some((_, status)) = turn.retained_terminal {
             (Some(status), true)
-        } else if capabilities.turn_history_readback == Some(TurnHistoryReadback::HistoryFile) {
+        } else if capabilities.turn_history_readback {
             let result = self.inner.plugin_host.historical_turn_evidence(turn).await;
             match self.historical_readback(turn, "native.turn_evidence", result) {
                 Ok(outcome) => (outcome.flatten(), true),

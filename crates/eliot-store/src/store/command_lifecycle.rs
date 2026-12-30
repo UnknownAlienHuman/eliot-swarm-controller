@@ -72,7 +72,7 @@ impl Store {
         id: &str,
         now: i64,
         expected_agent: &Agent,
-        binding: &core::ProfileStoreResult,
+        binding: &core::NativeStoreBinding,
     ) -> Result<Change<Command>> {
         self.ensure_writer_healthy()?;
         let result = self.dispatch_inner(id, now, Some((expected_agent, binding)), None, None);

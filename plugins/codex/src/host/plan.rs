@@ -6,249 +6,163 @@ pub(super) struct TargetEnvironment {
     pub(super) metadata_secrets: Vec<String>,
 }
 
-/// Validated Codex start plan: every frozen-profile, workspace and launch
-/// input the native-effect phases need, checked before any native I/O.
-/// A refusal here is proven-no-effect: no child was spawned.
+pub(super) struct Worker {
+    pub fields: ProfileFields,
+    pub route: CodexRoute,
+    pub store: NativeStoreBinding,
+    pub cyber_access_program: Option<CyberAccessProgram>,
+    pub mcp_policy: McpPolicy,
+    pub mcp_allow: Vec<String>,
+    pub workspace: PathBuf,
+    pub target: TargetEnvironment,
+    pub executable: PathBuf,
+    program: OsString,
+    cloud: Option<String>,
+    doc_limit: Option<u64>,
+}
+impl Worker {
+    pub fn new(
+        profile: &Value,
+        environment: Option<&Value>,
+        workspace: PathBuf,
+        init: &Initialized,
+    ) -> Result<Self> {
+        let fields: ProfileFields = decode(profile, "Invalid Codex profile")?;
+        let route = CodexRoute::from_profile(profile)?;
+        let store = decode(&profile["native_store_binding"], "Missing Codex store")?;
+        let program = OsString::from(profile["cmd"].as_str().unwrap_or("codex"));
+        let profile = profile
+            .as_object()
+            .ok_or_else(|| local_start_plan_profile_error("Missing Codex profile"))?;
+        let (mcp_policy, mcp_allow) = policy_from_profile(profile)?;
+        let mut target = target_environment(environment, profile.get("pass_env"))?;
+        route.capture_client_secret(
+            &target.variables,
+            &mut target.secrets,
+            &mut target.metadata_secrets,
+            true,
+        )?;
+        target.secrets.push(init.credential.clone());
+        Ok(Self {
+            fields,
+            route,
+            store,
+            program,
+            mcp_policy,
+            mcp_allow,
+            workspace,
+            target,
+            cyber_access_program: profile_cyber_access_program(
+                profile.get("cyber_access_program"),
+            )?,
+            executable: std::env::current_exe()
+                .map_err(|e| Error::new(ErrorCode::PlatformIo, e.to_string()))?,
+            cloud: eliot_core::parse_snapshot_cloud_hostname(profile),
+            doc_limit: crate::instructions::project_doc_override(profile),
+        })
+    }
+    pub async fn launch(&self, server: &str) -> Result<NativeLaunch> {
+        let base = NativeLaunch {
+            program: self.program.clone(),
+            args: self
+                .route
+                .args_with_native_subagents(self.fields.native_subagents.as_deref())?,
+            cwd: self.workspace.clone(),
+            environment: self.target.variables.clone(),
+        };
+        let mut launch = crate::discovery::pinned_launch_for_binding(&base, &self.store)?;
+        // Codex validates MCP transports when it reads CLI overrides. Inspect its
+        // effective config before giving the worker its private bridge.
+        let mut reader = launch.clone();
+        self.route.strip_client_key(&mut reader.environment);
+        let probe = crate::discovery::Reader::open(reader, &self.target.secrets).await?;
+        let config = probe.config(&self.workspace).await?;
+        probe.finish().await?;
+        let (servers, plugins) = crate::mcp::worker_disables(
+            &crate::discovery::surface(&config),
+            (self.mcp_policy == McpPolicy::Minimal).then_some(self.mcp_allow.as_slice()),
+            server,
+            &self.target.metadata_secrets,
+            self.executable.to_str(),
+            self.cloud.as_deref(),
+        )?;
+        launch.args.splice(
+            ..0,
+            crate::route::worker_overrides(&servers, &plugins, self.doc_limit)?,
+        );
+        Ok(launch)
+    }
+}
 pub(super) struct ValidatedStartPlan {
-    pub(super) resume_subject: Option<eliot_plugin::session::ResumeSubject>,
-    pub(super) route: CodexRoute,
-    pub(super) frozen_store: NativeStoreBinding,
-    pub(super) catalogue_digest: Option<String>,
-    pub(super) requested_model: Option<String>,
-    pub(super) daemon_model: Option<String>,
-    pub(super) requested_effort: Option<String>,
-    pub(super) cyber_access_program: Option<CyberAccessProgram>,
-    pub(super) collaboration_mode: Option<NativeCollaborationModeKind>,
-    pub(super) permissions: String,
-    pub(super) approval_policy: String,
-    pub(super) sandbox_mode: NativeSandboxMode,
-    pub(super) mcp_policy: McpPolicy,
-    pub(super) mcp_allow: Vec<String>,
-    pub(super) mcp_cloud_hostname: Option<String>,
-    pub(super) workspace: PathBuf,
-    pub(super) program: OsString,
-    pub(super) environment: Vec<(OsString, OsString)>,
-    pub(super) secrets: Vec<String>,
-    pub(super) metadata_secrets: Vec<String>,
-    pub(super) data_dir: PathBuf,
-    pub(super) swarm_executable: PathBuf,
-    pub(super) mcp_cwd: PathBuf,
-    pub(super) mcp_server_name: String,
-    pub(super) agent_mcp_url: Option<String>,
-    pub(super) provider_probe: bool,
-    pub(super) native_subagents: Option<String>,
-    pub(super) credential: String,
-    pub(super) profile: serde_json::Map<String, Value>,
+    pub worker: Worker,
+    pub resume_subject: Option<eliot_plugin::session::ResumeSubject>,
+    pub data_dir: PathBuf,
+    pub mcp_server_name: String,
+    pub agent_mcp_url: Option<String>,
+    pub provider_probe: bool,
 }
-
-pub(super) fn start_fields(profile: &Value) -> Result<ProfileFields> {
-    let mut fields: ProfileFields = serde_json::from_value(profile.clone()).map_err(|error| {
-        local_start_plan_profile_error(format!("Codex frozen profile is invalid: {error}"))
-    })?;
-    for field in [
-        &mut fields.model,
-        &mut fields.daemon_model,
-        &mut fields.effort,
-    ] {
-        if field
-            .as_deref()
-            .is_some_and(|value| value.trim().is_empty())
-        {
-            *field = None;
-        }
-    }
-    // A daemon freeze fills an omitted request. It never replaces one.
-    if let (Some(requested), Some(frozen)) = (&fields.model, &fields.daemon_model)
-        && requested != frozen
-    {
-        return Err(local_start_plan_profile_error(
-            "Codex frozen daemon model does not match the requested model",
-        ));
-    }
-    Ok(fields)
-}
-
-/// Validate the frozen Codex start plan before any native I/O: resume
-/// subject, source plan, profile, route, store binding, workspace, program
-/// and launch environment. No child is spawned on this path.
 pub(super) fn validate_start_plan(
     params: &AgentStartParams,
-    initialized: &Initialized,
+    init: &Initialized,
 ) -> Result<ValidatedStartPlan> {
-    let resume_subject = eliot_plugin::session::stream_start_subject(params, "Codex")?;
-    let frozen_profile = params
-        .profile
+    use eliot_plugin::session::{agent_resume_subject, ensure_no_start_input};
+    ensure_no_start_input(params, "Codex")?;
+    let resume_subject = agent_resume_subject(params, "Codex")?;
+    let profile = frozen_start_profile(params, "Codex", "codex")?;
+    let mut worker = Worker::new(
+        params.profile.as_ref().expect("validated profile"),
+        params.target_environment.as_ref(),
+        frozen_start_workspace(params, "Codex")?,
+        init,
+    )?;
+    if resume_subject
         .as_ref()
-        .ok_or_else(|| local_start_plan_profile_error("Codex requires a frozen profile object"))?;
-    let profile = frozen_start_profile(params, "Codex", "codex").map_err(|error| {
-        error.with_origin(
-            eliot_core::FailureOrigin::Swarm,
-            "local Codex start-plan validation",
-        )
-    })?;
-    let route = CodexRoute::from_profile(frozen_profile)?;
-    let frozen_store = frozen_store_binding(profile)?;
-    let catalogue_digest = profile
-        .get("native_launch_metadata")
-        .and_then(|metadata| metadata.get("catalogue_digest"))
-        .map(|digest| {
-            digest
-                .as_str()
-                .filter(|digest| eliot_core::is_lowercase_hex(digest, 64))
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    local_start_plan_profile_error("Codex frozen catalogue digest is malformed")
-                })
-        })
-        .transpose()?;
-    let fields = start_fields(frozen_profile)?;
-    let native_subagents = fields.native_subagents;
-    let requested_model = fields.model;
-    let daemon_model = fields.daemon_model;
-    let requested_effort = fields.effort;
-    let collaboration_mode = fields.collaboration_mode.map(|mode| match mode {
-        CollaborationMode::Default => NativeCollaborationModeKind::Default,
-        CollaborationMode::Plan => NativeCollaborationModeKind::Plan,
-    });
-    let sandbox_mode = match fields.permissions {
-        SandboxPermissions::ReadOnly => NativeSandboxMode::ReadOnly,
-        SandboxPermissions::WorkspaceWrite => NativeSandboxMode::WorkspaceWrite,
-        SandboxPermissions::DangerFullAccess => NativeSandboxMode::DangerFullAccess,
-    };
-    let permissions = fields.permissions.as_str().to_owned();
-    let approval_policy = fields.approval_policy.as_str().to_owned();
-    let (mcp_policy, mcp_allow) = policy_from_profile(profile)?;
-    let mcp_cloud_hostname = cloud_hostname_from_profile(profile);
-    let provider_probe =
-        profile.get(eliot_core::PROVIDER_PROBE_LAUNCH_ARG) == Some(&Value::Bool(true));
-    if provider_probe
-        && (resume_subject.is_some()
-            || permissions != "read-only"
-            || approval_policy != "never"
-            || native_subagents.as_deref() != Some("deny")
-            || mcp_policy != McpPolicy::Minimal
-            || !mcp_allow.is_empty())
+        .is_some_and(|s| s.native_scope != worker.store.native_scope)
     {
-        return Err(local_start_plan_profile_error(
-            "Codex provider probe permissions are invalid",
+        return Err(Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "Codex thread belongs to another store",
         ));
     }
-    let workspace = frozen_start_workspace(params, "Codex").map_err(|error| {
-        error.with_origin(
-            eliot_core::FailureOrigin::Swarm,
-            "local Codex start-plan validation",
-        )
-    })?;
-    let program = profile
-        .get("cmd")
-        .map(|value| {
-            value
-                .as_str()
-                .filter(|program| !program.trim().is_empty())
-                .map(OsString::from)
-                .ok_or_else(|| {
-                    local_start_plan_profile_error("Codex profile cmd must be one executable path")
-                })
-        })
-        .transpose()?
-        .unwrap_or_else(|| OsString::from("codex"));
-    let TargetEnvironment {
-        variables: mut environment,
-        mut secrets,
-        mut metadata_secrets,
-    } = target_environment(params.target_environment.as_ref(), profile.get("pass_env"))?;
-    let agent_mcp_url = if !provider_probe {
-        let mcp_environment = eliot_plugin::session::agent_mcp_environment(
+    let provider_probe =
+        profile.get(eliot_core::PROVIDER_PROBE_LAUNCH_ARG) == Some(&Value::Bool(true));
+    let agent_mcp_url = if provider_probe {
+        worker.target.variables.retain(|(k, _)| {
+            !k.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("ELIOT_AGENT_")
+        });
+        None
+    } else {
+        let env = eliot_plugin::session::agent_mcp_environment(
             params.mcp_environment.as_ref(),
             &params.agent_id,
             params.generation,
             "Codex",
         )?;
-        secrets.extend(mcp_environment.secrets);
+        worker.target.secrets.extend(env.secrets);
         eliot_plugin::native_cli::shared_agent_mcp_url(
             params.agent_mcp_url.as_deref(),
-            &environment,
+            &worker.target.variables,
         )?
         .map(str::to_owned)
-    } else {
-        None
     };
-    if provider_probe {
-        environment.retain(|(name, _)| {
-            !name
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("ELIOT_AGENT_")
-        });
-    }
-    route.capture_client_secret(&environment, &mut secrets, &mut metadata_secrets, true)?;
-    secrets.push(initialized.credential.clone());
-    metadata_secrets.push(initialized.credential.clone());
-    // Provider probes carry only this root in mcp_environment; managed
-    // Agent credentials are absent from that scoped input.
     let data_dir = params
         .mcp_environment
         .as_ref()
-        .and_then(Value::as_object)
-        .and_then(|environment| environment.get("ELIOT_HOME"))
-        .and_then(Value::as_str)
+        .and_then(|env| env["ELIOT_HOME"].as_str())
         .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_dir())
-        .ok_or_else(|| {
-            local_start_plan_profile_error(
-                "Codex Agent MCP requires an absolute owned Eliot data directory",
-            )
-        })?;
-    let swarm_executable = std::env::current_exe().map_err(|_| {
-        Error::new(
-            ErrorCode::PlatformIo,
-            "active Swarm executable could not be resolved for the Codex Agent MCP",
-        )
-    })?;
-    let mcp_cwd = std::fs::canonicalize(&workspace).map_err(|_| {
-        local_start_plan_profile_error(
-            "Codex Agent workspace could not be resolved for its MCP cwd",
-        )
-    })?;
-    let start_command = ulid::Ulid::from_string(&params.command_id)
-        .map_err(|_| Error::new(ErrorCode::Invalid, "Codex start command id is not a ULID"))?
-        .to_string()
-        .to_ascii_lowercase();
-    let mcp_server_name = format!("eliot_swarm_{start_command}");
+        .ok_or_else(|| local_start_plan_profile_error("Missing Agent data directory"))?;
+    let mcp_server_name = format!("eliot_swarm_{}", params.command_id.to_ascii_lowercase());
     Ok(ValidatedStartPlan {
+        worker,
         resume_subject,
-        route,
-        frozen_store,
-        catalogue_digest,
-        requested_model,
-        daemon_model,
-        requested_effort,
-        cyber_access_program: profile_cyber_access_program(profile.get("cyber_access_program"))?,
-        collaboration_mode,
-        permissions,
-        approval_policy,
-        sandbox_mode,
-        mcp_policy,
-        mcp_allow,
-        mcp_cloud_hostname,
-        workspace,
-        program,
-        environment,
-        secrets,
-        metadata_secrets,
         data_dir,
-        swarm_executable,
-        mcp_cwd,
-
         mcp_server_name,
         agent_mcp_url,
         provider_probe,
-        native_subagents,
-        credential: initialized.credential.clone(),
-        profile: profile.clone(),
     })
 }
-
 pub(super) fn local_start_plan_profile_error(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::ProfileError, message).with_origin(
         eliot_core::FailureOrigin::Swarm,
@@ -300,26 +214,6 @@ pub(super) fn target_environment(
         variables: shared.variables,
         secrets: shared.secrets,
         metadata_secrets,
-    })
-}
-
-pub(super) fn frozen_store_binding(
-    profile: &serde_json::Map<String, Value>,
-) -> Result<NativeStoreBinding> {
-    let binding = profile
-        .get("native_store_binding")
-        .filter(|value| value.is_object())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::NativeScopeUnverified,
-                "Codex controlled start requires its admitted native store binding",
-            )
-        })?;
-    serde_json::from_value(binding.clone()).map_err(|_| {
-        Error::new(
-            ErrorCode::NativeScopeUnverified,
-            "Codex admitted native store binding is malformed",
-        )
     })
 }
 

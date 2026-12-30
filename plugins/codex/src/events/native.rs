@@ -1,15 +1,5 @@
 use super::*;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct NativeItemStarted {
-    #[serde(default)]
-    pub(super) started_at_ms: Option<i64>,
-    pub(super) item: Value,
-    pub(super) thread_id: String,
-    pub(super) turn_id: String,
-}
-
 pub(super) fn turn_activity_notification(method: &str) -> bool {
     (method.starts_with("item/") && !matches!(method, "item/started" | "item/completed"))
         || matches!(method, "turn/diff/updated" | "turn/plan/updated")
@@ -28,34 +18,12 @@ pub(super) fn is_advisory_notification(method: &str) -> bool {
     )
 }
 
-pub(super) fn known_notification(method: &str) -> bool {
-    matches!(
-        method,
-        "turn/started"
-            | "turn/completed"
-            | "item/started"
-            | "item/completed"
-            | "serverRequest/resolved"
-            | "thread/started"
-            | "thread/tokenUsage/updated"
-            | "error"
-            | "mcpServer/startupStatus/updated"
-            | "turn/diff/updated"
-            | "turn/plan/updated"
-            | "item/mcpToolCall/progress"
-            | "item/commandExecution/terminalInteraction"
-            | "item/fileChange/patchUpdated"
-    )
-}
-
-pub(super) fn has_non_user_items(items: &[NativeThreadItem]) -> bool {
-    items
-        .iter()
-        .any(|item| !matches!(item, NativeThreadItem::UserMessage))
+pub(super) fn has_non_user_items(items: &[Value]) -> bool {
+    items.iter().any(|item| item["type"] != "userMessage")
 }
 
 /// One classification of a failed native terminal for live completion, the
-/// Task fact and readback. A policy refusal is its own origin, never an outage.
+/// Task fact and snapshot. A policy refusal is its own origin, never an outage.
 pub(crate) fn failed_turn_origin(
     error: Option<&NativeTurnError>,
     provider_response_withheld: bool,
@@ -171,23 +139,6 @@ pub(super) fn event_id(
     kind: &str,
 ) -> Result<String> {
     shared_event_id(thread_id, turn_id, item_id, kind, "codex", "Codex")
-}
-
-pub(super) fn tool_item(item: &Value) -> Option<(String, String, Option<String>)> {
-    let item_type = item.get("type")?.as_str()?;
-    if !is_tool_type(item_type) {
-        return None;
-    }
-    let item_id = item
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty())?
-        .to_owned();
-    let status = item
-        .get("status")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    Some((item_id, item_type.to_owned(), status))
 }
 
 /// The command a `commandExecution` item runs, as Codex parsed it
@@ -387,22 +338,4 @@ pub(super) fn turn_outcome(status: &NativeTurnStatus) -> &'static str {
         NativeTurnStatus::InProgress => "unknown",
         NativeTurnStatus::Other => "unknown",
     }
-}
-
-pub(super) fn terminal_provider_restriction(
-    status: &EventStatus,
-    notification: &NativeTurnCompletedNotification,
-) -> Option<ProviderRestriction> {
-    if notification.turn.status != NativeTurnStatus::Failed
-        || status.thread_id.as_deref() != Some(notification.thread_id.as_str())
-        || status.active_turn_id.as_deref() != Some(notification.turn.id.as_str())
-        || status.active_command_id.is_none()
-    {
-        return None;
-    }
-    notification
-        .turn
-        .error
-        .as_ref()
-        .and_then(NativeTurnError::provider_restriction)
 }

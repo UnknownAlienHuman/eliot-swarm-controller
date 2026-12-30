@@ -1,79 +1,180 @@
 use super::*;
+use crate::discovery::{self, Reader};
 
 impl CodexPlugin {
-    pub(super) async fn task_turn_evidence(&self, raw: &Value) -> Result<Value> {
+    pub(super) async fn reader(&self, method: &str, raw: &Value) -> Result<Value> {
         ensure_dedicated_reader(
-            self.session.is_some() || self.task_session.is_some() || self.failed_start.is_some(),
+            self.session.is_some() || self.task_session.is_some(),
             "Codex",
-            "task.turn_evidence",
+            method,
         )?;
-        let request: NativeTurnEvidenceRequest =
-            decode(raw, "Codex task.turn_evidence params are invalid")?;
-        let (launch, secrets, metadata_secrets) =
-            self.reader_launch(&request.profile, &request.target_environment)?;
-        crate::history::task_read(request, launch, metadata_secrets, secrets).await
-    }
-
-    pub(super) async fn discover(&self, raw: &Value) -> Result<Value> {
-        if !self.initialized.as_ref().is_some_and(|initialized| {
-            initialized.discovery_only && initialized.credential.is_empty()
-        }) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Codex discovery requires the credentialless read-only bootstrap",
-            ));
+        let initialized = self
+            .initialized
+            .as_ref()
+            .ok_or_else(|| not_initialized("Codex"))?;
+        let profile = &raw["profile"];
+        ensure_reader_harness(profile, "codex", "Codex", method)?;
+        let route = CodexRoute::from_profile(profile)?;
+        let env = raw
+            .get(if method == "quota.read" {
+                "environment"
+            } else {
+                "target_environment"
+            })
+            .filter(|e| e.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let mut target = target_environment(Some(&env), profile.get("pass_env"))?;
+        route.capture_client_secret(
+            &target.variables,
+            &mut target.secrets,
+            &mut target.metadata_secrets,
+            false,
+        )?;
+        route.strip_client_key(&mut target.variables);
+        target.variables.retain(|(k, _)| {
+            !k.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("ELIOT_")
+        });
+        if !initialized.credential.is_empty() {
+            target.secrets.push(initialized.credential.clone());
         }
-        ensure_dedicated_reader(
-            self.session.is_some() || self.failed_start.is_some(),
-            "Codex",
-            "discovery",
-        )?;
-        let params: DiscoverParams = decode(raw, "Codex discover params are invalid")?;
-        let (launch, secrets, metadata_secrets) =
-            self.reader_launch(&params.profile, &params.target_environment)?;
-        crate::discovery::discover(params, launch, secrets, metadata_secrets).await
-    }
-
-    /// Read-only native model catalogue for `harness.models`. A dedicated
-    /// reader plugin instance pages `model/list` with no thread, no input
-    /// and no inference; the default entry is the native `isDefault`.
-    pub(super) async fn model_list(&self, raw: &Value) -> Result<Value> {
-        let occupied = self.session.is_some() || self.failed_start.is_some();
-        let snapshot =
-            eliot_plugin::session::model_catalogue_profile(raw, occupied, "codex", "Codex", false)?;
-        let route = CodexRoute::from_profile(snapshot)?;
-        let program = if raw["qualify_cyber_access_program"] == true {
-            profile_cyber_access_program(snapshot.get("cyber_access_program"))?
-        } else {
-            None
+        let cwd = PathBuf::from(
+            raw["workspace"]
+                .as_str()
+                .unwrap_or(&initialized.instance_dir),
+        );
+        let mut launch = NativeLaunch {
+            program: profile["cmd"].as_str().unwrap_or("codex").into(),
+            args: route.args_with_native_subagents(profile["native_subagents"].as_str())?,
+            cwd: cwd.clone(),
+            environment: target.variables,
         };
-        // Stand catalogues must use the same pinned native store as launch.
-        // Ordinary reads need its selectors, not the full route environment.
-        let mut store_environment = json!({});
-        if program.is_none()
-            && snapshot["stand_native_store"] == true
-            && let Some(target) = raw["target_environment"].as_object()
-        {
-            for (name, value) in target {
-                if crate::capabilities::is_route_selector_env_name(name) {
-                    store_environment[name] = value.clone();
+        let bound = matches!(
+            method,
+            "native.archive"
+                | "native.delete"
+                | "native.session_presence"
+                | "native.turn_evidence"
+                | "task.turn_evidence"
+        );
+        if bound {
+            let store: NativeStoreBinding =
+                decode(&profile["native_store_binding"], "Missing Codex store")?;
+            if raw["native_scope"]
+                .as_str()
+                .is_some_and(|s| s != store.native_scope)
+            {
+                return Err(Error::new(
+                    ErrorCode::NativeScopeUnverified,
+                    "Codex store does not match thread scope",
+                ));
+            }
+            launch = discovery::pinned_launch_for_binding(&launch, &store)?;
+        } else if profile["stand_native_store"] == true {
+            let path = env["CODEX_SQLITE_HOME"]
+                .as_str()
+                .ok_or_else(|| Error::new(ErrorCode::ProfileError, "Missing stand store"))?;
+            launch = discovery::pinned_launch(&launch, Path::new(path))?;
+        }
+        let reader = Reader::open(launch, &target.secrets).await?;
+        let client = &reader.client;
+        let thread = &raw["native_ref"];
+        let mut result = match method {
+            "profile.store" | "discover" => {
+                let config = reader.config(&cwd).await?;
+                let store = reader.store(&config, &env, &cwd)?;
+                if method == "discover" {
+                    let params: DiscoverParams = decode(raw, "Invalid discovery request")?;
+                    discovery::discover(client, params, store.native_scope).await?
+                } else {
+                    json!(store)
                 }
             }
+            "model.list" => {
+                Self::models(client, profile, raw["qualify_cyber_access_program"] == true).await?
+            }
+            "quota.read" => discovery::quota(client).await?,
+            "native.archive" => {
+                client
+                    .call_unbounded("thread/archive", json!({"threadId":thread}))
+                    .await?;
+                json!({"archived":true})
+            }
+            "native.delete" => {
+                match client
+                    .call_unbounded("thread/delete", json!({"threadId":thread}))
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(e)
+                        if e.code == ErrorCode::NativeRejected
+                            && e.message.starts_with("no rollout found") => {}
+                    Err(e) => return Err(e),
+                }
+                json!({"deleted":true})
+            }
+            "native.session_presence" => {
+                let id: String = decode(thread, "Missing Codex thread ID")?;
+                let t = read_owned_thread(client, &id).await?;
+                if t["id"] != id {
+                    return Err(Error::new(
+                        ErrorCode::Unknown,
+                        "Codex did not return this thread",
+                    ));
+                }
+                json!({"native_scope":raw["native_scope"],"native_ref":id,"present":t["archived"]!=true})
+            }
+            _ => {
+                let r: NativeTurnEvidenceRequest =
+                    decode(raw, "Invalid Codex turn evidence request")?;
+                let mut reply = json!({"native_scope":r.native_scope,"native_ref":r.native_ref,"turn_id":r.turn_id,"outcome":null});
+                if let Some(op) = r.detector_op_id {
+                    reply["detector_op_id"] = json!(op);
+                    reply["matched_turn_id"] = json!(
+                        find_task_detector_turn(client, &r.native_ref, &op, &r.turn_id).await?
+                    );
+                } else if let Some(turn) = find_owned_turn(
+                    client,
+                    &r.native_ref,
+                    &r.turn_id,
+                    Instant::now() + RPC_TIMEOUT,
+                )
+                .await?
+                    && matches!(
+                        turn["status"].as_str(),
+                        Some("completed" | "interrupted" | "failed")
+                    )
+                {
+                    reply["outcome"] = turn["status"].clone();
+                }
+                reply
+            }
+        };
+        let mut deleted = reader.finish().await?;
+        if method == "native.delete" {
+            if let Some(id) = thread.as_str()
+                && !deleted.iter().any(|d| d == id)
+            {
+                deleted.push(id.into());
+            }
+            result["deleted_native_refs"] = json!(deleted);
         }
-        let environment = raw
-            .get("target_environment")
-            .filter(|_| program.is_some())
-            .unwrap_or(&store_environment);
-        let (launch, secrets, metadata_secrets) = self.reader_launch(snapshot, environment)?;
-        let entries = crate::discovery::list_models(
-            launch,
-            &route,
-            &metadata_secrets,
-            &secrets,
-            program.is_some(),
-        )
-        .await?;
-        if let Some(program) = program {
+        if SecretPolicy::new(target.metadata_secrets.iter()).contains_value(&result) {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Secret in Codex metadata",
+            ));
+        }
+        Ok(result)
+    }
+    async fn models(client: &NativeClient, snapshot: &Value, qualify: bool) -> Result<Value> {
+        let entries = discover_models(client).await?;
+        if qualify
+            && let Some(program) =
+                profile_cyber_access_program(snapshot.get("cyber_access_program"))?
+        {
             require_cyber_access_program(&entries, snapshot["model"].as_str(), program)?;
         }
         let default = entries
@@ -93,290 +194,5 @@ impl CodexPlugin {
             })
             .collect();
         Ok(json!({"models": models, "default": default}))
-    }
-
-    /// Read-only native account quota for `harness.quota`. A dedicated
-    /// reader plugin instance calls `account/rateLimits/read` (plus
-    /// `account/usage/read` when useful) with no thread, no input and no
-    /// inference. Only quota signals are projected into `details`; account
-    /// identity (including any email) is never read or returned.
-    pub(super) async fn quota_read(&self, raw: &Value) -> Result<Value> {
-        ensure_dedicated_reader(
-            self.session.is_some() || self.failed_start.is_some(),
-            "Codex",
-            "quota.read",
-        )?;
-        let params = eliot_plugin::quota::decode(raw)?;
-        let snapshot = &params.profile;
-        ensure_reader_harness(snapshot, "codex", "Codex", "quota.read")?;
-        let (launch, secrets, metadata_secrets) =
-            self.reader_launch(snapshot, &params.environment)?;
-        let details = crate::discovery::read_quota(launch, &metadata_secrets, &secrets).await?;
-        Ok(json!({"details": details}))
-    }
-
-    /// Archive one thread through the documented `thread/archive` method. A
-    /// dedicated reader plugin instance performs the call with no turn and
-    /// no inference; raw session files are never touched. Used by Swarm
-    /// cleanup for terminal Swarm-created Codex Agents; harnesses without a
-    /// documented archive surface report no native archive and keep their
-    /// sessions.
-    pub(super) async fn native_archive(&self, raw: &Value) -> Result<Value> {
-        ensure_dedicated_reader(
-            self.session.is_some() || self.failed_start.is_some(),
-            "Codex",
-            "native.archive",
-        )?;
-        let params: NativeArchiveParams = decode(raw, "Codex native.archive params are invalid")?;
-        let profile = &params.profile;
-        ensure_reader_harness(profile, "codex", "Codex", "native.archive")?;
-        let environment = params.target_environment.unwrap_or_else(|| json!({}));
-        let (launch, secrets, metadata_secrets) = self.reader_launch(profile, &environment)?;
-        let binding = frozen_store_binding(profile.as_object().ok_or_else(|| {
-            Error::new(ErrorCode::ProfileError, "archive requires a frozen profile")
-        })?)?;
-        crate::discovery::archive_thread(
-            launch,
-            &binding,
-            params.native_ref,
-            &metadata_secrets,
-            &secrets,
-        )
-        .await?;
-        Ok(json!({"archived": true}))
-    }
-
-    /// Prove whether a retained thread still exists in its exact frozen
-    /// Codex store. A successful exact `thread/read` is presence evidence;
-    /// only an explicit archived marker proves retirement. Reader failures
-    /// remain errors because they cannot establish absence.
-    pub(super) async fn native_session_presence(&self, raw: &Value) -> Result<Value> {
-        ensure_dedicated_reader(
-            self.session.is_some() || self.failed_start.is_some(),
-            "Codex",
-            "native.session_presence",
-        )?;
-        let params: NativeArchiveParams =
-            decode(raw, "Codex native.session_presence params are invalid")?;
-        let profile = &params.profile;
-        ensure_reader_harness(profile, "codex", "Codex", "native.session_presence")?;
-        if params.native_ref.is_empty()
-            || params.native_ref.len() > 512
-            || params.native_ref.chars().any(char::is_control)
-        {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Codex thread reference is invalid",
-            ));
-        }
-        let environment = params.target_environment.unwrap_or_else(|| json!({}));
-        let (launch, secrets, metadata_secrets) = self.reader_launch(profile, &environment)?;
-        let binding = frozen_store_binding(profile.as_object().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "presence requires a frozen profile",
-            )
-        })?)?;
-        crate::discovery::verify_archive_scope(&binding)?;
-        if params.native_scope.as_deref() != Some(binding.native_scope.as_str()) {
-            return Err(Error::new(
-                ErrorCode::NativeScopeUnverified,
-                "Codex presence scope differs from the retained store",
-            ));
-        }
-        let cwd = launch.cwd.clone();
-        let launch = crate::discovery::pinned_launch_for_binding(&launch, &binding)?;
-        let (mut probe, drainer, initialized) =
-            crate::discovery::start_initialized_reader(launch, &metadata_secrets, &secrets).await?;
-        let result = async {
-            let client = probe.client();
-            crate::discovery::verify_initialized_store(
-                &client,
-                &initialized,
-                &binding,
-                &cwd,
-                &metadata_secrets,
-            )
-            .await?;
-            let thread = crate::host::read_owned_thread(&client, &params.native_ref).await?;
-            Ok(json!({
-                "native_scope": binding.native_scope,
-                "native_ref": params.native_ref,
-                "present": thread.get("archived").and_then(Value::as_bool) != Some(true),
-            }))
-        }
-        .await;
-        let cleanup = crate::discovery::finish_reader(&mut probe, Some(drainer)).await;
-        let result = result.map_err(|error: Error| probe.client().diagnostic_error(error));
-        drop(probe);
-        cleanup?;
-        result
-    }
-
-    /// Delete from the exact frozen store through a dedicated app-server reader.
-    /// It performs no turn or inference and never opens raw session files to delete them.
-    pub(super) async fn native_delete(&self, raw: &Value) -> Result<Value> {
-        ensure_dedicated_reader(
-            self.session.is_some() || self.failed_start.is_some(),
-            "Codex",
-            "native.delete",
-        )?;
-        let params: NativeDeleteParams = decode(raw, "Codex native.delete params are invalid")?;
-        let profile = &params.profile;
-        ensure_reader_harness(profile, "codex", "Codex", "native.delete")?;
-        let environment = params.target_environment.unwrap_or_else(|| json!({}));
-        let (launch, diagnostic_secrets, metadata_secrets) =
-            self.reader_launch(profile, &environment)?;
-        let binding = frozen_store_binding(profile.as_object().ok_or_else(|| {
-            Error::new(ErrorCode::ProfileError, "delete requires a frozen profile")
-        })?)?;
-        if params.native_scope.as_deref() != Some(binding.native_scope.as_str()) {
-            return Err(Error::new(
-                ErrorCode::NativeDeleteRefused,
-                "Codex delete scope differs from the retained native store",
-            ));
-        }
-        let evidence = crate::discovery::delete_thread(
-            launch,
-            &binding,
-            params.native_ref,
-            &metadata_secrets,
-            &diagnostic_secrets,
-        )
-        .await?;
-        Ok(json!(evidence))
-    }
-
-    fn reader_launch(
-        &self,
-        profile: &Value,
-        environment: &Value,
-    ) -> Result<(NativeLaunch, Vec<String>, Vec<String>)> {
-        let initialized = self
-            .initialized
-            .as_ref()
-            .ok_or_else(|| not_initialized("Codex"))?;
-        let route = CodexRoute::from_profile(profile)?;
-        let profile = profile.as_object().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "Codex discovery requires a frozen profile object",
-            )
-        })?;
-        if profile.get("harness").and_then(Value::as_str) != Some("codex") {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Codex discovery received another harness",
-            ));
-        }
-        let program = match profile.get("cmd") {
-            Some(Value::String(program)) if !program.trim().is_empty() => OsString::from(program),
-            None => OsString::from("codex"),
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    "Codex discovery cmd must name one executable",
-                ));
-            }
-        };
-        let TargetEnvironment {
-            mut variables,
-            mut secrets,
-            mut metadata_secrets,
-        } = target_environment(Some(environment), profile.get("pass_env"))?;
-        route.capture_client_secret(&variables, &mut secrets, &mut metadata_secrets, false)?;
-        route.strip_client_key(&mut variables);
-        if variables.iter().any(|(name, _)| {
-            name.to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("ELIOT_AGENT_")
-        }) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "discovery cannot receive Agent identity or tokens",
-            ));
-        }
-        if !initialized.credential.is_empty() {
-            secrets.push(initialized.credential.clone());
-            metadata_secrets.push(initialized.credential.clone());
-        }
-        let native_subagents = profile.get("native_subagents").and_then(Value::as_str);
-        let launch = NativeLaunch {
-            program,
-            args: route.args_with_native_subagents(native_subagents)?,
-            cwd: PathBuf::from(&initialized.instance_dir),
-            environment: variables,
-        };
-        let launch = if profile.get("stand_native_store") == Some(&Value::Bool(true)) {
-            let root = environment["CODEX_SQLITE_HOME"]
-                .as_str()
-                .map(Path::new)
-                .filter(|root| root.is_absolute())
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::ProfileError,
-                        "stand Codex SQLite root is missing",
-                    )
-                })?;
-            crate::discovery::pinned_launch(&launch, root)?
-        } else {
-            launch
-        };
-        Ok((launch, secrets, metadata_secrets))
-    }
-
-    pub(super) async fn profile_store(&mut self, raw: &Value) -> Result<Value> {
-        if self.session.is_some() || self.failed_start.is_some() {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Codex profile.store requires a dedicated metadata instance",
-            ));
-        }
-        if !raw.is_object() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Codex profile.store params are invalid",
-            ));
-        }
-        let params: ProfileStoreParams = decode(raw, "Codex profile.store params are invalid")?;
-        let workspace = Path::new(&params.workspace);
-        if params.workspace.trim().is_empty() || !workspace.is_dir() {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Codex profile.store requires an existing workspace",
-            ));
-        }
-        let (mut launch, diagnostic_secrets, metadata_secrets) =
-            self.reader_launch(&params.profile, &params.target_environment)?;
-        launch.cwd = workspace.to_path_buf();
-        let profile_object = params.profile.as_object().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "Codex profile.store requires a frozen profile object",
-            )
-        })?;
-        let (mcp_policy, mcp_allow) = policy_from_profile(profile_object)?;
-        let mcp_cloud_hostname = cloud_hostname_from_profile(profile_object);
-        let controller_executable = std::env::current_exe().ok();
-        let controller_executable = controller_executable
-            .as_ref()
-            .and_then(|path| path.to_str());
-        let binding = crate::discovery::profile_store(
-            &launch,
-            &params.target_environment,
-            &metadata_secrets,
-            &diagnostic_secrets,
-            mcp_policy == McpPolicy::Minimal,
-            &mcp_allow,
-            controller_executable,
-            mcp_cloud_hostname.as_deref(),
-        )
-        .await?;
-        serde_json::to_value(binding).map_err(|_| {
-            Error::new(
-                ErrorCode::NativeScopeUnverified,
-                "Codex native store binding could not be encoded",
-            )
-        })
     }
 }

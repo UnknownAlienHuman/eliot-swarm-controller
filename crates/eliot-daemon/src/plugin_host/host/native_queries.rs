@@ -16,7 +16,7 @@ use eliot_core::{
 };
 use eliot_plugin::protocol::{
     ModelCatalogue, ModelListParams, ModelListPart, NativeArchiveParams, NativeDeleteParams,
-    NativeTurnEvidenceRequest, ProfileStoreParams, ProfileStoreResult,
+    NativeStoreBinding, NativeTurnEvidenceRequest, ProfileStoreParams,
 };
 use eliot_plugin::sync::LockExt;
 use serde_json::{Value, json};
@@ -486,7 +486,7 @@ impl PluginHost {
         &self,
         profile: Value,
         workspace: &str,
-    ) -> Result<ProfileStoreResult> {
+    ) -> Result<NativeStoreBinding> {
         if HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default())
             .frozen_store_environment
             .is_none()
@@ -1059,7 +1059,7 @@ impl PluginHost {
         &self,
         params: ProfileStoreParams,
         mut stop: watch::Receiver<Option<Instant>>,
-    ) -> MetadataRead<ProfileStoreResult> {
+    ) -> MetadataRead<NativeStoreBinding> {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
@@ -1117,29 +1117,24 @@ impl PluginHost {
             })?;
             let value = reader.client.call("profile.store", request).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "profile.store")?;
-            let preparation: ProfileStoreResult = serde_json::from_value(value).map_err(|_| {
+            let binding: NativeStoreBinding = serde_json::from_value(value).map_err(|_| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
                     "profile.store binding is malformed",
                 )
             })?;
-            let binding = &preparation.binding;
             if [&binding.home, &binding.root, &binding.native_scope]
                 .into_iter()
                 .any(|value| value.is_empty() || value.chars().any(char::is_control))
                 || !std::path::Path::new(&binding.home).is_absolute()
                 || !std::path::Path::new(&binding.root).is_absolute()
-                || preparation
-                    .catalogue_digest
-                    .as_deref()
-                    .is_some_and(|digest| !eliot_core::is_lowercase_hex(digest, 64))
             {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
                     "profile.store binding is unverified",
                 ));
             }
-            Ok(preparation)
+            Ok(binding)
         };
         let result = tokio::select! {
             result = read => result,

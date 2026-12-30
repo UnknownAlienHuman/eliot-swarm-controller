@@ -235,16 +235,12 @@ quota decisions, routing, and hold settlement.
 | `discover` | frozen profile, target environment without Agent identity, optional exact scope/cursor, `archived` (default `false`), bounded limit | read-only native-subject metadata page |
 | `native.archive` | [`NativeArchiveParams`](../../crates/eliot-plugin/src/protocol.rs) | Codex uses `thread/archive`. OpenCode lists the authorized subtree and removes it via ACP `session/delete`. A partial deletion does not confirm the root. |
 | `native.delete` | [`NativeDeleteParams`](../../crates/eliot-plugin/src/protocol.rs) | Delete a retained session. Codex reports `thread/delete` results as `NativeDeleteEvidence`. Antigravity and Claude acknowledge success with `{"deleted": true}`. |
-| `profile.store` (L3) | shared [`ProfileStoreParams`](../../crates/eliot-plugin/src/protocol.rs) | Return [`ProfileStoreResult`](../../crates/eliot-plugin/src/protocol.rs): the effective `NativeStoreBinding` and optional plugin-owned startup projection, using the caller's actual prepared workspace and one bounded, owned metadata reader. Store freezes both with the exact launch dispatch; success requires confirmed reader cleanup. It creates no model or thread, performs no native control and publishes no Agent events. This is outside the L1/L2 first-harness subset. |
+| `profile.store` (L3) | shared [`ProfileStoreParams`](../../crates/eliot-plugin/src/protocol.rs) | Return the effective [`NativeStoreBinding`](../../crates/eliot-core/src/native_store.rs) for the prepared workspace. Store freezes it at dispatch. |
 | `shutdown` | none | close owned paths, drain, exit; never kill an adopted service |
 
-**Codex cleanup.** The [dedicated reader](../../plugins/codex/src/discovery.rs#L615)
-pins the retained `CODEX_HOME` and SQLite root and verifies both on the same
-app-server connection before calling [`thread/delete`](https://learn.chatgpt.com/docs/app-server#delete-a-thread).
-The reader reports `thread/deleted` IDs in `deleted_native_refs`. If that
-verified store rejects deletion with `no rollout found`, the root is already
-gone: close the reader and report the requested ID without waiting for notices.
-If the reply is lost, use only notifications from the same request.
+**Codex cleanup.** The [reader](../../plugins/codex/src/host/readers.rs)
+pins the retained Codex home and SQLite root. A successful `thread/delete`
+settles the root; `thread/deleted` notifications identify additional deletions.
 
 **OpenCode cleanup.** Delete the session before removing the checkout. If
 cleanup already removed the managed worktree, leave the session in its store.
@@ -342,15 +338,9 @@ second archive refusal does not trigger a new write.
 
 Muse ACP resumes the stored id in a new process. A missing session is a visible refusal.
 
-The Codex preflight requires a resumable runtime,
-no vendor-exposed active turn, and an exact retained terminal turn. A
-retained subject with no turn needs vendor proof that no native turn ran (an empty
-turn page, or a zero turn counter where the vendor exposes one). For a settled
-Codex session, the adapter walks past completed native turns that contain only
-one context-compaction item before checking the retained work turn. An unknown
-retained turn still requires an exact newest-turn match. The preflight proves
-resumability by this new generation, not that the previous host generation is gone;
-Store admission and dispatch guarantee that.
+Codex resumes the exact retained thread via `thread/resume`. The adapter checks
+its identity and idle status before accepting input. It does not replay a
+retained turn.
 
 When OpenCode cannot prove consumption of a steered native input, it translates
 the cancel and readback into a removal fact. The shared settlement returns
@@ -629,9 +619,8 @@ retired after the receipt. A definite transaction failure commits neither the
 gaps nor the receipt, so native intake remains open. If the Store reports a
 write fault, the seal outcome is uncertain and intake is fenced.
 
-Codex holds early native facts pending exact association in the
-[early-event buffer](../../crates/eliot-plugin/src/event_buffer.rs).
-On overflow the buffer discards the retained queue and incoming
+Codex binds the thread and turn before processing early notifications.
+On overflow a buffer of early facts discards the retained queue and incoming
 record and defers a source gap. The earliest pending gap survives the native reader
 drain, including a planned stop.
 
@@ -862,9 +851,9 @@ counters, OpenCode also commits their checked per-call context sum as
 `session.context.compacted` is a session fact. Codex emits it for a confirmed v2
 `item/completed` whose typed item is `contextCompaction`. The fact carries
 `native_turn_id` and includes `turn_id` when the compaction belongs to the exact active
-Swarm turn. Its native identity binds thread, turn and item. The manual compact command
-still settles through the existing native lifecycle. The installed app-server favors
-the item lifecycle over the deprecated `thread/compacted` notification.
+Swarm turn. Manual compaction has a native turn but no Swarm turn. The host
+forwards Owner interrupt without waiting for compact to finish. Codex uses the
+ID from `turn/started` to interrupt it; `turn/completed` settles both commands.
 OpenCode uses the durable `session.compaction.ended` fact for the exact native
 session. The adapter includes `turn_id` when a Swarm turn is active. An idle
 compaction leaves the task card for the next input through the shared note path.
@@ -1197,7 +1186,7 @@ diagnostic. Actual tool starts and completions, session boundaries, and genuinel
 unfamiliar records still follow the ordinary persistence rules.
 
 Store applies one 64-fact cap per exact native session, across turns, generations,
-and both Codex stream and rollout publishers. `native_diagnostics` in the source
+and the Codex stream publisher. `native_diagnostics` in the source
 readback reports the session's admitted and dropped counts. Suppression updates
 the saturating counter in the same transaction as the batch acknowledgement and
 cursor. `dropped_unclassified` counts suppressed facts in that acknowledgement;

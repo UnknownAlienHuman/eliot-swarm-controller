@@ -14,7 +14,5 @@ eliot-plugin.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 ulid.workspace = true
