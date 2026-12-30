@@ -389,7 +389,6 @@ impl Store {
         reason: &str,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| requalify_tx(tx, id, reason, now))
     }
 }
@@ -444,7 +443,6 @@ impl Store {
         reason: &str,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             if step.phase.effect_pending() {
@@ -466,7 +464,6 @@ impl Store {
         observed: &str,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             if !step.origin_wait_expired || !core::api::is_git_oid(observed) {
@@ -513,7 +510,6 @@ impl Store {
         detail: &str,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let head = read_step(tx, head_id)?;
             let source = &candidate.author;
@@ -558,7 +554,6 @@ impl Store {
         now: i64,
     ) -> Result<Option<Event>> {
         transport.validate()?;
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let task = &candidate.author.task;
             let head = queued_publication_ticket_on(tx, task)?;
@@ -580,7 +575,6 @@ impl Store {
     }
 
     pub fn begin_integration_preparation(&mut self, id: &str, now: i64) -> Result<()> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             verify_admission(tx, &step.candidate, &step.transport)?;
@@ -611,7 +605,6 @@ impl Store {
         id: &str,
         now: i64,
     ) -> Result<Option<(Vec<Event>, bool)>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             let initial = step.phase == IntegrationPhase::MergeTestPlanned
@@ -633,7 +626,6 @@ impl Store {
         observed: &str,
         now: i64,
     ) -> Result<(Vec<Event>, Option<String>)> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             if step.phase != IntegrationPhase::MergeTestSending || step.candidate.base != observed {
@@ -675,7 +667,6 @@ impl Store {
         prepared: PreparedIntegrationRebuild,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         let PreparedIntegrationRebuild {
             id,
             transport,
@@ -739,7 +730,6 @@ impl Store {
         receipt: &mut TaskCheckReceipt,
         now: i64,
     ) -> Result<Option<String>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             let rebuild = require_rebuild(&step)?;
@@ -813,7 +803,6 @@ impl Store {
         scan: &SecretScanKey,
         now: i64,
     ) -> Result<(Vec<Event>, Option<String>)> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             let rebuild = require_rebuild(&step)?;
@@ -887,7 +876,6 @@ impl Store {
         new_oid: &str,
         now: i64,
     ) -> Result<(Vec<Event>, Option<String>)> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             if step.phase != IntegrationPhase::SquashSending || !core::api::is_git_oid(new_oid) {
@@ -946,7 +934,6 @@ impl Store {
         ci_observed_at: Option<i64>,
         now: i64,
     ) -> Result<TaskPushAdmission> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             if step.phase != IntegrationPhase::PushPlanned
@@ -1077,7 +1064,6 @@ impl Store {
         detail: Option<&str>,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| settle_integration_tx(tx, id, outcome, observed_oid, detail, now))
     }
 }
@@ -1652,7 +1638,6 @@ impl Store {
         now: i64,
     ) -> Result<bool> {
         input.validate(tip, transport)?;
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let id = &input.scope.op_id;
             if let Some(saved) = checkpoint_step_on(tx, id)? {
@@ -1707,7 +1692,6 @@ impl Store {
     /// record, or close it by supplying the Step ID.
     pub fn arm_checkpoint_pin(&mut self, id: &str, boot: &str, now: i64) -> Result<bool> {
         require_nonempty(boot, "checkpoint sender boot")?;
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let Some(step) = checkpoint_step_on(tx, id)? else {
                 return Ok(false);
@@ -1742,7 +1726,6 @@ impl Store {
         observed_tip: &str,
         now: i64,
     ) -> Result<bool> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             Ok(db!(tx.execute(
                 "UPDATE integration_steps SET state='planned',admissions=?4,sender_boot=NULL,
@@ -1773,7 +1756,6 @@ impl Store {
         closed_process: Option<&ProcessIdentity>,
         now: i64,
     ) -> Result<bool> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             Ok(db!(tx.execute(
                 "UPDATE integration_steps SET state='failed',admissions=?4,outcome=?5,
@@ -1808,7 +1790,6 @@ impl Store {
         limits: core::api::MailLimits,
         now: i64,
     ) -> Result<Option<Change<core::api::MailSendResponse>>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let Some(step) = checkpoint_step_on(tx, id)? else { return Ok(None); };
             if step.phase != TaskCheckpointPhase::Pinned
@@ -1875,7 +1856,6 @@ impl Store {
         now: i64,
     ) -> Result<bool> {
         require_nonempty(boot, "checkpoint sender boot")?;
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let Some(step) = checkpoint_step_on(tx, id)? else {
                 return Ok(false);
@@ -1943,7 +1923,6 @@ impl Store {
         expected: &TaskCheckpointStep,
         now: i64,
     ) -> Result<bool> {
-        self.ensure_task_control_durable()?;
         if !matches!(expected.phase, TaskCheckpointPhase::Send { .. })
             || !expected.sender_armed
             || expected.sender_process.is_none()
@@ -1970,7 +1949,6 @@ impl Store {
         prefix: &str,
         now: i64,
     ) -> Result<bool> {
-        self.ensure_task_control_durable()?;
         let mut phase = expected.phase.clone();
         let TaskCheckpointPhase::Send { expected_old, .. } = &mut phase else {
             return Ok(false);
@@ -2007,7 +1985,6 @@ impl Store {
         already_present: bool,
         now: i64,
     ) -> Result<bool> {
-        self.ensure_task_control_durable()?;
         let eligible = match expected.phase {
             TaskCheckpointPhase::Send { .. } if expected.lease_rejected => {
                 already_present && !expected.sender_started
@@ -2032,7 +2009,6 @@ impl Store {
     /// After remote readback, this lease may only remove the exact local pin.
     pub fn arm_task_checkpoint_release(&mut self, id: &str, boot: &str, now: i64) -> Result<bool> {
         require_nonempty(boot, "checkpoint release boot")?;
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let Some(step) = checkpoint_step_on(tx, id)? else {
                 return Ok(false);
@@ -2085,7 +2061,6 @@ impl Store {
         process: &ProcessIdentity,
         now: i64,
     ) -> Result<bool> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let Some(step) = checkpoint_step_on(tx, id)? else { return Ok(false); };
             let TaskCheckpointPhase::Release { observed_tip } = &step.phase else { return Ok(false); };
@@ -2112,7 +2087,6 @@ impl Store {
         reason: TaskCheckpointDisposition,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         let custody_closed = if expected.sender_armed {
             closed_sender.is_some() && expected.sender_process.as_ref() == closed_sender
         } else {

@@ -477,8 +477,6 @@ pub(crate) enum ProcessLease {
 #[derive(Clone)]
 pub(crate) struct CheckProcessLease {
     pub(crate) store: crate::rpc_latency::StoreHandle,
-    pub(crate) data_root: std::path::PathBuf,
-    pub(crate) secrets: crate::redaction::SecretSet,
     pub(crate) owner: CheckProcessOwner,
 }
 
@@ -530,21 +528,10 @@ impl ProcessLease {
             #[cfg(any(windows, target_os = "linux"))]
             Self::DetachedCheck { .. } => spawn_process(command),
             Self::Check(lease) => {
-                // Checkout preparation can outlive the previous control fence.
-                // Drain intervening journal writes before rechecking authority.
-                let _admission = {
-                    let (mut store, admission) = lease
-                        .store
-                        .lock_after_task_controls(&lease.data_root, &lease.secrets)
-                        .await
-                        .map_err(AgentSpawnError::NotSpawned)?;
-                    lease
-                        .owner
-                        .arm(&mut store)
-                        .map_err(AgentSpawnError::NotSpawned)?;
-                    // Only control admission survives through launch.
-                    admission
-                };
+                lease
+                    .owner
+                    .arm(&mut lease.store.control_admission().await)
+                    .map_err(AgentSpawnError::NotSpawned)?;
                 #[cfg(windows)]
                 return OwnedChild::spawn_integration(
                     command,

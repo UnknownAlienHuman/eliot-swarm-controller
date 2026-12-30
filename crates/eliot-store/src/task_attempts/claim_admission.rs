@@ -729,7 +729,6 @@ impl Store {
         start_op_id: &str,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let Some((current, result)) =
                 crate::tasks::task_aggregate_review_on(tx, &candidate.task_id)?
@@ -847,7 +846,6 @@ impl Store {
     pub fn apply_drained_task_plan(&mut self, task_id: &str, now: i64) -> Result<Vec<Event>> {
         use eliot_core::api::TaskPlanStatus;
 
-        self.ensure_task_control_durable()?;
         if pending_task_plan_on(&self.connection, task_id)?.is_none() {
             return Ok(Vec::new());
         }

@@ -41,8 +41,6 @@ pub struct RpcStoreAdmissionLatency {
     pub ingress_to_commit_us: RpcAdmissionPercentiles,
     pub sqlite_commit_us: RpcAdmissionPercentiles,
     pub response_encode_us: RpcAdmissionPercentiles,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ingress_to_owner_ack_us: Option<RpcAdmissionPercentiles>,
 }
 
 /// Percentiles from every observed sample. Values are upper bucket bounds.

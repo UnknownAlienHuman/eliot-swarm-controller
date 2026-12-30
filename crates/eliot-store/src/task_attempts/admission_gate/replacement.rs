@@ -105,7 +105,7 @@ pub(super) fn replacement_context_on(
                     "SELECT id,json_extract(receipt,'$.prior_attempt_id'),json_extract(receipt,'$.route_id')
                      FROM task_admissions WHERE task_id=?1 AND method='task.move'
                        AND json_extract(receipt,'$.response.rev')=?2 AND json_extract(receipt,'$.gen')=?3
-                     ORDER BY control_seq DESC LIMIT 1",
+                     ORDER BY created_at DESC, id DESC LIMIT 1",
                     params![task, summary.rev, summary.r#gen],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 ).optional())
@@ -629,7 +629,6 @@ impl Store {
         input: &TaskClaimInput,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let mut task = super::super::tasks::task_summary(tx, &input.task_id)?;
             if task.rev != input.expected_rev || task.status != TaskStatus::Held {

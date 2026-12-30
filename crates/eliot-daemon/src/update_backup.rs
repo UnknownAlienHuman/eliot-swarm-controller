@@ -1,20 +1,20 @@
 //! Own the private temporary Store copy and the rollback/admission boundary.
 use crate::platform::data_dir::{
     DaemonLock, DataDir, MAX_CONFIG_BYTES, create_new_private_file, ensure_private_root,
-    open_private_log_file, read_private_bytes, replace_file, replace_file_atomically,
-    sync_directory, validate_private_file,
+    read_private_bytes, replace_file, replace_file_atomically, sync_directory,
+    validate_private_file,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::file_identity;
 use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord, SourceReceipt};
-use eliot_store::{
-    ProjectionReaders, RuntimeSourceWatermark, Store, TaskControlReader, read_task_control_store,
-};
+use eliot_store::{ProjectionReaders, RuntimeSourceWatermark, Store};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -27,14 +27,9 @@ pub(crate) use retention::{
     sweep_runtime_retention,
 };
 
-const CONTROL_LOG: &str = "control.log";
-const CONTROL_HEAD: &str = "control.head";
 const STORE_REPLACEMENT: &str = "store-replacement";
 const DIRECT_CONVERSION: &str = "store-conversion";
 pub const STORE_REPLACEMENT_PROTOCOL: u8 = 1;
-/// Every release that can open Store 238 supports control reader 14,
-/// including bound launches, Task moves and detached CheckRun receipts.
-pub const CONTROL_READER_VERSION: u8 = 14;
 const RUNTIME_RESTORE: &str = "runtime-restore";
 const UPDATE_CANDIDATE_ATTEMPT: &str = "update-candidate-attempt.json";
 const UPDATE_ACCEPTED_CANDIDATE: &str = "update-accepted-candidate.json";
@@ -380,443 +375,6 @@ const CONFIG_FILE: &str = "config.toml";
 const CONFIG_BACKUP_PREFIX: &str = "config.toml.update-";
 const MAX_CONFIG_BACKUP_BYTES: usize = MAX_CONFIG_BYTES * 6 + 1024;
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ControlHead {
-    version: u8,
-    seq: i64,
-    hash: String,
-    end: u64,
-}
-
-impl ControlHead {
-    fn empty() -> Self {
-        Self {
-            version: 1,
-            seq: 0,
-            hash: String::new(),
-            end: 0,
-        }
-    }
-
-    fn identifies(&self, position: &(i64, String)) -> bool {
-        self.seq == position.0 && self.hash == position.1
-    }
-}
-
-fn control_gap(message: impl std::fmt::Display) -> Error {
-    Error::new(
-        ErrorCode::SourceIntegrity,
-        format!("Owner control journal: {message}"),
-    )
-}
-
-fn read_control_head(root: &Path) -> Result<Option<ControlHead>> {
-    let path = root.join(CONTROL_HEAD);
-    if !existing_store_file(&path)? {
-        return Ok(None);
-    }
-    validate_private_file(&path)?;
-    let mut raw = Vec::new();
-    File::open(&path)
-        .and_then(|file| file.take(1024).read_to_end(&mut raw))
-        .map_err(|error| io_error("read control.head", error))?;
-    let head: ControlHead =
-        serde_json::from_slice(&raw).map_err(|_| control_gap("control.head is unreadable"))?;
-    if head.version != 1
-        || head.seq < 0
-        || (head.seq == 0 && (head.end != 0 || !head.hash.is_empty()))
-        || (head.seq > 0 && (head.end == 0 || head.hash.len() != 64))
-    {
-        return Err(control_gap("control.head has an invalid endpoint"));
-    }
-    Ok(Some(head))
-}
-
-fn write_control_head(root: &Path, head: &ControlHead) -> Result<()> {
-    let raw = serde_json::to_vec(head).map_err(|_| control_gap("could not encode control.head"))?;
-    replace_file_atomically(root, CONTROL_HEAD, &raw, true)
-}
-
-fn journal_io(error: std::io::Error) -> Error {
-    io_error("access control.log", error)
-}
-
-/// One checked frame is buffered at a time. The separately synced head binds
-/// the full prefix, including its endpoint, through the previous-frame hashes.
-fn read_control_frame(
-    reader: &mut BufReader<&mut File>,
-    raw: &mut Vec<u8>,
-    end: u64,
-) -> Result<()> {
-    let remaining = end.saturating_sub(reader.stream_position().map_err(journal_io)?);
-    raw.clear();
-    reader
-        .take(remaining.min(eliot_core::limits::MAX_FRAME_BYTES as u64 + 1))
-        .read_until(b'\n', raw)
-        .map_err(journal_io)?;
-    if raw.pop() != Some(b'\n') {
-        return Err(control_gap(
-            "control.log ends before the witnessed frame boundary",
-        ));
-    }
-    Ok(())
-}
-
-fn control_text(raw: &[u8]) -> Result<&str> {
-    std::str::from_utf8(raw).map_err(|_| control_gap("control.log contains a non-UTF-8 frame"))
-}
-
-fn check_control_suffix(file: &mut File, start: u64, expected: &[u8]) -> Result<usize> {
-    let end = file.metadata().map_err(journal_io)?.len();
-    let written = end
-        .checked_sub(start)
-        .and_then(|bytes| usize::try_from(bytes).ok())
-        .filter(|bytes| *bytes <= expected.len())
-        .ok_or_else(|| control_gap("control.log length differs from the pending frame boundary"))?;
-    file.seek(SeekFrom::Start(start)).map_err(journal_io)?;
-    let mut prefix = vec![0; written];
-    file.read_exact(&mut prefix).map_err(journal_io)?;
-    if prefix != expected[..written] {
-        return Err(control_gap(
-            "unwitnessed bytes differ from the committed pending frame",
-        ));
-    }
-    Ok(written)
-}
-
-#[derive(Default)]
-struct ControlCursor {
-    seq: i64,
-    hash: String,
-    end: u64,
-    last_event: i64,
-}
-
-impl ControlCursor {
-    fn read(
-        &mut self,
-        reader: &mut BufReader<&mut File>,
-        raw: &mut Vec<u8>,
-        end: u64,
-        control_reader: Option<u8>,
-    ) -> Result<(i64, i64)> {
-        read_control_frame(reader, raw, end)?;
-        let text = control_text(raw)?;
-        let (seq, previous, first_boundary, before, after) =
-            control_coordinates(text, control_reader)?;
-        let expected = self.seq + 1;
-        if seq != expected || previous != self.hash || first_boundary < self.last_event {
-            return Err(control_gap(format!(
-                "record {expected} breaks journal or Store event order"
-            )));
-        }
-        self.seq = seq;
-        self.hash = eliot_core::task_revision_digest(raw);
-        self.end = reader.stream_position().map_err(journal_io)?;
-        self.last_event = after;
-        Ok((first_boundary, before))
-    }
-
-    fn check_head(&self, head: &ControlHead) -> Result<()> {
-        if self.seq != head.seq || self.hash != head.hash || self.end != head.end {
-            return Err(control_gap(format!(
-                "control.log does not match the independent endpoint at record {}",
-                head.seq
-            )));
-        }
-        Ok(())
-    }
-
-    fn check_watermark(&self, watermark: &(i64, String)) -> Result<()> {
-        if self.seq == watermark.0 && self.hash != watermark.1 {
-            return Err(control_gap(format!(
-                "Store watermark differs at record {}",
-                self.seq
-            )));
-        }
-        Ok(())
-    }
-}
-
-fn control_coordinates(raw: &str, reader: Option<u8>) -> Result<(i64, String, i64, i64, i64)> {
-    if let Some(reader) = reader
-        && !control_reader_reads(reader, raw)
-    {
-        return Err(unreadable_control(reader, raw));
-    }
-    Store::task_control_coordinates(raw)
-}
-
-/// Boot and both rollback checks read from genesis. The rollback checkpoint
-/// binds the previously observed endpoint to the bytes just read.
-fn validate_control_journal(
-    file: Option<&mut File>,
-    head: &ControlHead,
-    checkpoint: &ControlCursor,
-    store: TaskControlReader<'_>,
-    control_reader: Option<u8>,
-) -> Result<Option<u64>> {
-    let watermark = store.watermark()?;
-    if head.seq < watermark.0 || watermark.0 < checkpoint.seq || head.end < checkpoint.end {
-        return Err(control_gap(format!(
-            "witnessed record {}, Store watermark {}, and checked prefix {} disagree",
-            head.seq, watermark.0, checkpoint.seq
-        )));
-    }
-    let mut cursor = ControlCursor::default();
-    cursor.check_watermark(&watermark)?;
-    let mut pending = store.next_pending(0)?;
-    let mut replay_event = store.high_water()?;
-    let mut replay_from = None;
-    if let Some(file) = file {
-        let length = file.metadata().map_err(journal_io)?.len();
-        if length < head.end {
-            return Err(control_gap(format!(
-                "control.log is truncated before witnessed record {}",
-                head.seq
-            )));
-        }
-        file.rewind().map_err(journal_io)?;
-        let mut reader = BufReader::new(file);
-        let mut raw = Vec::new();
-        while cursor.seq < head.seq {
-            let offset = cursor.end;
-            let (first_boundary, before) =
-                cursor.read(&mut reader, &mut raw, head.end, control_reader)?;
-            if cursor.seq == checkpoint.seq
-                && (cursor.hash != checkpoint.hash || cursor.end != checkpoint.end)
-            {
-                return Err(control_gap(format!(
-                    "previously checked prefix changed at record {}",
-                    cursor.seq
-                )));
-            }
-            cursor.check_watermark(&watermark)?;
-            let seq = cursor.seq;
-            if seq <= watermark.0 {
-                continue;
-            }
-            if let Some((pending_seq, pending_hash, _)) = &pending {
-                if *pending_seq != seq || pending_hash != &cursor.hash {
-                    return Err(control_gap(format!(
-                        "witnessed record {seq} differs from the Store obligation"
-                    )));
-                }
-                pending = store.next_pending(seq)?;
-            } else {
-                if replay_event != first_boundary && replay_event != before {
-                    return Err(control_gap(format!(
-                        "record {seq} needs Store events through {before}; ordered evidence ends at {replay_event}"
-                    )));
-                }
-                replay_event = cursor.last_event;
-                replay_from.get_or_insert(offset);
-            }
-        }
-        cursor.check_head(head)?;
-        if length > head.end {
-            let Some((seq, _, raw)) = &pending else {
-                return Err(control_gap(format!(
-                    "bytes after witnessed record {} have no committed Store obligation",
-                    head.seq
-                )));
-            };
-            if Some(*seq) != head.seq.checked_add(1) {
-                return Err(control_gap(format!(
-                    "missing pending record after witnessed record {}",
-                    head.seq
-                )));
-            }
-            let mut expected = raw.as_bytes().to_vec();
-            expected.push(b'\n');
-            // A crash before head replacement may leave complete frames and
-            // part of the next one. A rollback reader from before grouping
-            // accepts only the first frame; require recovery before downgrade.
-            let mut after = *seq;
-            while control_reader.is_none()
-                && after - head.seq < eliot_store::MAX_OWNER_SUBMISSION_GROUP as i64
-                && (expected.len() as u64) < length - head.end
-            {
-                let Some((next, _, raw)) = store.next_pending(after)? else {
-                    break;
-                };
-                if Some(next) != after.checked_add(1) {
-                    return Err(control_gap("missing pending record in unwitnessed suffix"));
-                }
-                expected.extend_from_slice(raw.as_bytes());
-                expected.push(b'\n');
-                after = next;
-            }
-            check_control_suffix(reader.get_mut(), head.end, &expected)?;
-        }
-    } else {
-        cursor.check_head(head)?;
-    }
-    if let Some(reader) = control_reader {
-        while let Some((seq, hash, raw)) = pending {
-            let (frame_seq, previous, first_boundary, _, after) =
-                control_coordinates(&raw, Some(reader))?;
-            if Some(seq) != cursor.seq.checked_add(1)
-                || frame_seq != seq
-                || previous != cursor.hash
-                || first_boundary < cursor.last_event
-                || eliot_core::task_revision_digest(raw.as_bytes()) != hash
-            {
-                return Err(control_gap(format!(
-                    "pending record {seq} is out of Store order"
-                )));
-            }
-            cursor.seq = seq;
-            cursor.hash = hash;
-            cursor.last_event = after;
-            pending = store.next_pending(seq)?;
-        }
-    }
-    Ok(replay_from)
-}
-
-/// The head may have reached disk while the matching Store acknowledgement
-/// was interrupted. Verify those bytes too, then complete any partial suffix.
-pub(crate) fn witness_task_controls(
-    root: &Path,
-    watermark: (i64, String),
-    pending: Vec<(i64, String, String)>,
-) -> Result<Vec<(i64, String)>> {
-    if pending.is_empty() {
-        return Err(control_gap("missing pending prefix"));
-    }
-    let head = read_control_head(root)?
-        .ok_or_else(|| control_gap("control.head is missing before append"))?;
-    let mut covered = head.identifies(&watermark).then_some(0);
-    let mut receipts = Vec::with_capacity(pending.len());
-    let mut frames = Vec::new();
-    for (seq, hash, raw) in pending {
-        let prior = receipts.last().unwrap_or(&watermark);
-        let (frame_seq, previous, _, _, _) = Store::task_control_coordinates(&raw)?;
-        if Some(seq) != prior.0.checked_add(1)
-            || frame_seq != seq
-            || previous != prior.1
-            || eliot_core::task_revision_digest(raw.as_bytes()) != hash
-        {
-            return Err(control_gap(format!(
-                "pending record {seq} is out of Store order"
-            )));
-        }
-        frames.extend_from_slice(raw.as_bytes());
-        frames.push(b'\n');
-        if seq == head.seq && hash == head.hash {
-            covered = Some(frames.len());
-        }
-        receipts.push((seq, hash));
-    }
-    let covered =
-        covered.ok_or_else(|| control_gap("control.head differs from the pending prefix"))?;
-    let start = head
-        .end
-        .checked_sub(covered as u64)
-        .ok_or_else(|| control_gap("invalid witnessed pending prefix boundary"))?;
-    let mut file = open_private_log_file(&root.join(CONTROL_LOG))?;
-    let written = check_control_suffix(&mut file, start, &frames)?;
-    if written < covered {
-        return Err(control_gap("control.log ends before the witnessed prefix"));
-    }
-    file.write_all(&frames[written..]).map_err(journal_io)?;
-    file.sync_all().map_err(journal_io)?;
-    let (seq, hash) = receipts.last().expect("non-empty pending prefix");
-    write_control_head(
-        root,
-        &ControlHead {
-            version: 1,
-            seq: *seq,
-            hash: hash.clone(),
-            end: file.stream_position().map_err(journal_io)?,
-        },
-    )?;
-    Ok(receipts)
-}
-
-/// Boot holds the daemon lock and has admitted no work. Validate the complete
-/// witnessed prefix and its relation to the snapshot before replaying anything.
-pub(crate) fn recover_task_controls(
-    root: &Path,
-    store: &mut Store,
-    secrets: &eliot_core::SecretPolicy,
-) -> Result<()> {
-    let watermark = store.task_control_watermark()?;
-    let path = root.join(CONTROL_LOG);
-    let file_exists = existing_store_file(&path)?;
-    let head = match read_control_head(root)? {
-        Some(head) => head,
-        None if watermark.0 == 0
-            && (!file_exists || fs::metadata(&path).map_err(journal_io)?.len() == 0) =>
-        {
-            let head = ControlHead::empty();
-            write_control_head(root, &head)?;
-            head
-        }
-        None => {
-            return Err(control_gap(
-                "control.head is missing, so the tail endpoint is unknown",
-            ));
-        }
-    };
-    if head.seq < watermark.0 || (head.end > 0 && !file_exists) {
-        return Err(control_gap(format!(
-            "control.log does not reach Store record {} or witnessed record {}",
-            watermark.0, head.seq
-        )));
-    }
-    let mut file = open_private_log_file(&path)?;
-    let replay_from = validate_control_journal(
-        Some(&mut file),
-        &head,
-        &ControlCursor::default(),
-        store.task_control_reader()?,
-        None,
-    )?;
-    file.sync_all().map_err(journal_io)?;
-    sync_directory(root)?;
-
-    // Settle frames already covered by the independent head without appending
-    // them again. A crash during replay leaves an ordinary pending obligation.
-    while let Some((seq, hash, _)) = store.next_task_control(0)? {
-        if seq > head.seq {
-            break;
-        }
-        store.acknowledge_task_controls(&[(seq, hash)])?;
-    }
-    if let Some(offset) = replay_from {
-        let mut reader = BufReader::new(&mut file);
-        let mut raw = Vec::new();
-        reader.seek(SeekFrom::Start(offset)).map_err(journal_io)?;
-        while reader.stream_position().map_err(journal_io)? < head.end {
-            read_control_frame(&mut reader, &mut raw, head.end)?;
-            let raw = control_text(&raw)?;
-            let (seq, _, _, _, _) = Store::task_control_coordinates(raw)?;
-            store.replay_task_control(raw, secrets).map_err(|error| {
-                control_gap(format!(
-                    "replay of record {seq} stopped ({})",
-                    error.code.as_str()
-                ))
-            })?;
-            store.acknowledge_task_controls(&[(
-                seq,
-                eliot_core::task_revision_digest(raw.as_bytes()),
-            )])?;
-        }
-    }
-    loop {
-        let pending = store.pending_task_controls()?;
-        if pending.is_empty() {
-            break;
-        }
-        let records = witness_task_controls(root, store.task_control_watermark()?, pending)?;
-        store.acknowledge_task_controls(&records)?;
-    }
-    Ok(())
-}
-
 pub fn update_backup_path(root: &Path, id: &str) -> Result<PathBuf> {
     let ulid: ulid::Ulid = id
         .parse()
@@ -828,10 +386,6 @@ pub fn update_backup_path(root: &Path, id: &str) -> Result<PathBuf> {
         ));
     }
     Ok(root.join(format!(".eliot.db.update-{id}.tmp")))
-}
-
-pub fn copy_store_for_update_check(root: &Path, id: &str) -> Result<PathBuf> {
-    copy_store_to_private_root(root, root, id)
 }
 
 pub fn copy_rollback_store_for_update_check(
@@ -864,12 +418,12 @@ pub(crate) fn copy_store_to_private_root(
     update_backup_path(target.path(), id)
 }
 
-/// A replacement can roll back before publication even at the same schema.
+/// A replacement needs a rollback snapshot even at the same schema.
 /// A direct start only needs a new snapshot for an existing Store conversion.
 pub enum UpdatePlan {
     Start,
     Convert,
-    Replace { schema_conversion: bool },
+    Replace,
 }
 
 impl UpdatePlan {
@@ -889,22 +443,12 @@ impl UpdatePlan {
                     "update candidate cannot initialize an empty Store",
                 ));
             }
-            Self::Replace { schema_conversion }
+            Self::Replace
         } else if schema_conversion {
             Self::Convert
         } else {
             Self::Start
         })
-    }
-
-    pub fn schema_conversion(&self) -> bool {
-        matches!(
-            self,
-            Self::Convert
-                | Self::Replace {
-                    schema_conversion: true
-                }
-        )
     }
 
     pub fn needs_backup(&self) -> bool {
@@ -922,7 +466,7 @@ impl UpdatePlan {
         if pending.is_none() && !matches!(self, Self::Convert) {
             return Ok(None);
         }
-        if matches!(self, Self::Replace { .. }) {
+        if matches!(self, Self::Replace) {
             return Err(restore_gap(
                 "finish the pending direct Store conversion before updating",
             ));
@@ -957,7 +501,7 @@ impl UpdatePlan {
         let id = ulid::Ulid::generate().to_string();
         create(root, &id, store)?;
         let backup_hash =
-            BackupControlManifest::read(&root.join(backup_manifest_name(&id)))?.backup_hash;
+            StoreBackupManifest::read(&root.join(backup_manifest_name(&id)))?.backup_hash;
         let binding = DirectConversion {
             live,
             target: Store::SCHEMA_VERSION,
@@ -1053,15 +597,6 @@ pub(crate) fn check_store_readback(store: &Store) -> Result<()> {
     Ok(())
 }
 
-pub fn verify_update_unpublished(
-    root: &Path,
-    previous: &DaemonInfo,
-    lock: &DaemonLock,
-) -> Result<()> {
-    DataDir::open_existing(root)?.check_lock(lock)?;
-    require_unpublished_candidate(root, previous)
-}
-
 pub fn check_update_store_copy(path: &Path) -> Result<()> {
     let id = path
         .file_name()
@@ -1078,8 +613,10 @@ pub fn check_update_store_copy(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn require_legacy_journal_backups_drained(root: &Path) -> Result<()> {
-    for entry in fs::read_dir(root).map_err(journal_io)? {
-        let entry = entry.map_err(journal_io)?;
+    for entry in
+        fs::read_dir(root).map_err(|error| io_error("list retained update backups", error))?
+    {
+        let entry = entry.map_err(|error| io_error("read retained update backup entry", error))?;
         let name = entry.file_name();
         let Some(id) = name.to_str().and_then(update_backup_id) else {
             continue;
@@ -1102,9 +639,9 @@ pub(crate) fn create(root: &Path, id: &str, store: &Store) -> Result<()> {
     copy_database(root, id, store)?;
     let result = (|| {
         let path = update_backup_path(root, id)?;
-        let manifest = BackupControlManifest::read_snapshot(&path)?;
+        let manifest = StoreBackupManifest::read_snapshot(&path)?;
         let raw = serde_json::to_vec(&manifest)
-            .map_err(|_| control_gap("could not encode backup manifest"))?;
+            .map_err(|_| restore_gap("could not encode backup manifest"))?;
         if raw.len() as u64 > MAX_BACKUP_MANIFEST_BYTES {
             return Err(Error::new(
                 ErrorCode::BackupIntegrity,
@@ -1128,17 +665,14 @@ pub(crate) fn create(root: &Path, id: &str, store: &Store) -> Result<()> {
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BackupControlManifest {
+struct StoreBackupManifest {
     version: u8,
     backup_hash: String,
     event_high_water: i64,
-    control_seq: i64,
-    control_hash: String,
     runtime_sources: Vec<RuntimeSourceWatermark>,
 }
 
-impl BackupControlManifest {
+impl StoreBackupManifest {
     fn read(path: &Path) -> Result<Self> {
         validate_private_file(path)?;
         let mut raw = Vec::new();
@@ -1164,8 +698,6 @@ impl BackupControlManifest {
             version: BACKUP_MANIFEST_VERSION,
             backup_hash: hash_file(path, "hash Store backup")?,
             event_high_water: boundary.event_high_water,
-            control_seq: boundary.control_seq,
-            control_hash: boundary.control_hash,
             runtime_sources: boundary.runtime_sources,
         })
     }
@@ -1287,9 +819,10 @@ impl ConfigBackup {
     }
 }
 
-fn verified_backup_manifest(root: &Path, id: &str, backup: &Path) -> Result<BackupControlManifest> {
-    let manifest = BackupControlManifest::read(&root.join(backup_manifest_name(id)))?;
-    if manifest != BackupControlManifest::read_snapshot(backup)? {
+fn verified_backup_manifest(root: &Path, id: &str, backup: &Path) -> Result<StoreBackupManifest> {
+    let manifest = StoreBackupManifest::read(&root.join(backup_manifest_name(id)))?;
+    let snapshot = StoreBackupManifest::read_snapshot(backup)?;
+    if manifest != snapshot {
         return Err(Error::new(
             ErrorCode::BackupIntegrity,
             "Store backup differs from its manifest",
@@ -1301,7 +834,7 @@ fn verified_backup_manifest(root: &Path, id: &str, backup: &Path) -> Result<Back
 struct RuntimeRestorePoint {
     id: String,
     store: Store,
-    manifest: BackupControlManifest,
+    manifest: StoreBackupManifest,
 }
 
 impl RuntimeRestorePoint {
@@ -1321,14 +854,14 @@ impl RuntimeRestorePoint {
     // exact restore points through open before repairing or retiring a journal.
     fn open_unverified(root: &Path, id: String) -> Result<Self> {
         Self::open_with_manifest(root, id, |root, id, _| {
-            BackupControlManifest::read(&root.join(backup_manifest_name(id)))
+            StoreBackupManifest::read(&root.join(backup_manifest_name(id)))
         })
     }
 
     fn open_with_manifest(
         root: &Path,
         id: String,
-        read_manifest: impl FnOnce(&Path, &str, &Path) -> Result<BackupControlManifest>,
+        read_manifest: impl FnOnce(&Path, &str, &Path) -> Result<StoreBackupManifest>,
     ) -> Result<Self> {
         let read_point = || -> Result<_> {
             let path = update_backup_path(root, &id)?;
@@ -1399,8 +932,7 @@ pub(crate) fn recover_runtime_restore(
             ));
         }
     };
-    // Fence retries already inside the restored image before clearing
-    // the startup guard. Journal replay only sees admissions after its cut.
+    // The snapshot cannot tell whether a reserved scan started after the backup.
     store.quarantine_restored_local_scans()?;
     store.sync_runtime_restore_wait(None, crate::common::now_ms())?;
     fs::remove_file(marker).map_err(|error| io_error("finish Runtime restore", error))?;
@@ -1415,14 +947,11 @@ fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> R
             "Store replacement for the Runtime restore did not complete",
         ));
     }
-    let manifest = BackupControlManifest::read(&root.join(backup_manifest_name(&id)))?;
+    let manifest = StoreBackupManifest::read(&root.join(backup_manifest_name(&id)))?;
     let sources = store.runtime_source_watermarks()?;
-    let (control_seq, control_hash) = store.task_control_watermark()?;
     if manifest.version != BACKUP_MANIFEST_VERSION
         || manifest.runtime_sources != sources
         || store.high_water()? != manifest.event_high_water
-        || control_seq != manifest.control_seq
-        || control_hash != manifest.control_hash
     {
         return Err(restore_gap(
             "restored Store does not match the Runtime source backup boundary",
@@ -2213,200 +1742,6 @@ fn copy_database(root: &Path, id: &str, store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// Reader 14 replays these v1 methods, including retired budget controls.
-const CONTROL_V1_METHODS: &[&str] = &[
-    "task.adopt",
-    eliot_store::BOUND_LAUNCH_TASK_CREATE_METHOD,
-    "task.budget.approve",
-    "task.cancel",
-    "task.create",
-    "task.create_from_launch",
-    "task.edit",
-    "task.gate.decide",
-    "task.infra_fixed",
-    "task.interrupt",
-    "task.move",
-    "task.resume",
-    "task.steer",
-    "task.stop",
-];
-
-/// Frozen rollback shape. Store validates nested evidence and identity.
-#[allow(
-    dead_code,
-    reason = "frozen frame shape: only the decode path is exercised"
-)]
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FrozenControlRecord {
-    version: u8,
-    seq: i64,
-    previous: String,
-    id: String,
-    principal: String,
-    method: String,
-    digest: Vec<u8>,
-    payload: serde_json::Value,
-    at: i64,
-    before: i64,
-    after: i64,
-    context: String,
-    outcome: String,
-    #[serde(default)]
-    dependency_gate: bool,
-    #[serde(default)]
-    submission: Option<FrozenControlSubmission>,
-    #[serde(default)]
-    adoption_claim: Option<serde_json::Value>,
-}
-
-#[allow(
-    dead_code,
-    reason = "frozen submission shape: only the decode path is exercised"
-)]
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FrozenControlSubmission {
-    at: i64,
-    data: serde_json::Value,
-}
-
-fn control_reader_reads(reader: u8, raw: &str) -> bool {
-    reader == CONTROL_READER_VERSION
-        && match serde_json::from_str::<FrozenControlRecord>(raw) {
-            Ok(record) => match record.version {
-                1 => CONTROL_V1_METHODS.contains(&record.method.as_str()),
-                3 => matches!(record.method.as_str(), "task.resume" | "task.infra_fixed"),
-                _ => false,
-            },
-            Err(_) => field_edit_control_v2(raw),
-        }
-}
-
-fn field_edit_control_v2(raw: &str) -> bool {
-    // Freeze the v2 delta: the same top-level shape plus exactly one
-    // fingerprint on task.edit. Store checks its validity after this gate.
-    let Ok(serde_json::Value::Object(mut frame)) = serde_json::from_str(raw) else {
-        return false;
-    };
-    if frame.get("version").and_then(serde_json::Value::as_u64) != Some(2)
-        || frame.get("method").and_then(serde_json::Value::as_str) != Some("task.edit")
-        || !frame
-            .remove("field_intent_v1")
-            .is_some_and(|value| value.is_string())
-    {
-        return false;
-    }
-    serde_json::from_value::<FrozenControlRecord>(serde_json::Value::Object(frame)).is_ok()
-}
-
-fn unreadable_control(reader: u8, raw: &str) -> Error {
-    let frame = serde_json::from_str::<serde_json::Value>(raw).unwrap_or_default();
-    Error::new(
-        ErrorCode::RollbackHeld,
-        format!(
-            "the previous release (control reader {reader}) cannot read control record {} ({}); rollback would stop its boot",
-            frame["seq"],
-            frame["method"].as_str().unwrap_or("undecodable"),
-        ),
-    )
-}
-
-fn open_rollback_control_journal(root: &Path) -> Result<(ControlHead, Option<File>)> {
-    let path = root.join(CONTROL_LOG);
-    let head = read_control_head(root)?;
-    let file = if existing_store_file(&path)? {
-        validate_private_file(&path)?;
-        Some(File::open(&path).map_err(journal_io)?)
-    } else {
-        None
-    };
-    let length = file
-        .as_ref()
-        .map_or(Ok(0), |file| file.metadata().map(|m| m.len()))
-        .map_err(journal_io)?;
-    match head {
-        Some(head) if head.end <= length => Ok((head, file)),
-        Some(head) => Err(control_gap(format!(
-            "control.log is truncated before witnessed record {}",
-            head.seq
-        ))),
-        None if length == 0 => Ok((ControlHead::empty(), file)),
-        None => Err(control_gap(
-            "control.head is missing, so the tail endpoint is unknown",
-        )),
-    }
-}
-
-/// A prefix verified before taking the restart lease, bound to its open file.
-/// The settled checks re-read it to detect in-place changes since the pre-scan.
-pub struct RollbackReaderCheck {
-    cursor: ControlCursor,
-    file: Option<File>,
-}
-
-impl RollbackReaderCheck {
-    pub fn scan(root: &Path, store: &Path) -> Result<Self> {
-        let (head, mut file) = open_rollback_control_journal(root)?;
-        // While the daemon is live, acknowledgment can advance past the head
-        // we opened. Only the settled checks compare a simultaneous boundary.
-        let watermark = read_task_control_store(store, |store| store.watermark())?;
-        let mut cursor = ControlCursor::default();
-        if let Some(file) = &mut file {
-            let mut journal = BufReader::new(file);
-            let mut raw = Vec::new();
-            while cursor.seq < head.seq.min(watermark.0) {
-                cursor.read(
-                    &mut journal,
-                    &mut raw,
-                    head.end,
-                    Some(CONTROL_READER_VERSION),
-                )?;
-            }
-        }
-        cursor.check_watermark(&watermark)?;
-        if cursor.seq == head.seq {
-            cursor.check_head(&head)?;
-        }
-        Ok(Self { cursor, file })
-    }
-
-    pub fn recheck(&self, root: &Path, store: &Path) -> Result<()> {
-        let (head, mut file) = open_rollback_control_journal(root)?;
-        if let Some(original) = &self.file {
-            let identity = file
-                .as_ref()
-                .map(file_identity)
-                .transpose()
-                .map_err(journal_io)?;
-            if identity != Some(file_identity(original).map_err(journal_io)?) {
-                return Err(control_gap(
-                    "control.log was replaced after the rollback scan",
-                ));
-            }
-        }
-        read_task_control_store(store, |store| {
-            validate_control_journal(
-                file.as_mut(),
-                &head,
-                &self.cursor,
-                store,
-                Some(CONTROL_READER_VERSION),
-            )
-            .map(|_| ())
-        })
-    }
-}
-
-/// Validate a settled journal against the Store the previous release will open.
-pub fn check_rollback_readers(root: &Path, store: &Path) -> Result<()> {
-    RollbackReaderCheck {
-        cursor: ControlCursor::default(),
-        file: None,
-    }
-    .recheck(root, store)
-}
-
 /// The replacement holds this lock only while publishing its admission
 /// witness. A timed-out launcher uses the same lock before terminating an
 /// unadmitted candidate, so publication and termination cannot cross.
@@ -2428,12 +1763,12 @@ pub fn lock_update_publication(root: &Path, id: &str) -> Result<File> {
 }
 
 /// Preserve the sealed bytes under a private namespace that has no restore
-/// authority. Each verified leaf is published atomically; replay may reuse a
+/// authority. Each verified leaf is published atomically; retry may reuse a
 /// complete prefix from an interrupted copy but never replaces mismatched evidence.
 fn archive_update_evidence(
     root: &Path,
     id: &str,
-    manifest: &BackupControlManifest,
+    manifest: &StoreBackupManifest,
     config_hash: &str,
 ) -> Result<PathBuf> {
     let backup_hash = manifest.backup_hash.as_str();
@@ -2442,7 +1777,7 @@ fn archive_update_evidence(
     let config_name = config_backup_name(id);
     let manifest_bound = MAX_BACKUP_MANIFEST_BYTES as usize;
     let manifest_raw = read_private_bytes(&root.join(&manifest_name), manifest_bound)?;
-    let observed: BackupControlManifest = serde_json::from_slice(&manifest_raw)
+    let observed: StoreBackupManifest = serde_json::from_slice(&manifest_raw)
         .map_err(|_| restore_gap("invalid rollback evidence manifest"))?;
     let config_raw = read_private_bytes(&root.join(&config_name), MAX_CONFIG_BACKUP_BYTES)?;
     let (_, observed_config_hash) = ConfigBackup::decode(&config_raw, backup_hash)?;
@@ -2501,7 +1836,7 @@ fn archive_update_evidence(
             replace_file_atomically(&directory, name, &raw, true)?;
         }
     }
-    let archived = BackupControlManifest::read(&directory.join(manifest_name))?;
+    let archived = StoreBackupManifest::read(&directory.join(manifest_name))?;
     let (_, archived_config_hash) =
         ConfigBackup::read_for_store(&directory.join(config_name), backup_hash)?;
     if &archived != manifest || archived_config_hash != config_hash {
@@ -2545,7 +1880,8 @@ pub fn restore_update_backup(
     previous_release_sha256: &str,
     lock: &DaemonLock,
 ) -> Result<PathBuf> {
-    verify_update_unpublished(root, previous, lock)?;
+    DataDir::open_existing(root)?.check_lock(lock)?;
+    require_rollback_source(root, previous)?;
     if !eliot_core::is_lowercase_hex(previous_release_sha256, 64) {
         return Err(restore_gap("previous release identity cannot be verified"));
     }
@@ -2639,9 +1975,9 @@ pub(crate) fn resume_store_replacement(
     Ok(())
 }
 
-fn require_unpublished_candidate(root: &Path, previous: &DaemonInfo) -> Result<()> {
-    // Publication precedes dispatch. Holding the daemon lock keeps this
-    // witness stable through the replacement and any replay of it.
+fn require_rollback_source(root: &Path, previous: &DaemonInfo) -> Result<()> {
+    // Holding the daemon lock keeps the last published daemon identity
+    // stable through the replacement and any replay of it.
     if eliot_client::DataDir::open_existing(root)?
         .read_daemon_info()?
         .as_ref()
@@ -2649,16 +1985,16 @@ fn require_unpublished_candidate(root: &Path, previous: &DaemonInfo) -> Result<(
     {
         return Err(Error::new(
             ErrorCode::AdmissionUnknown,
-            "replacement admission cannot be ruled out; Store backup retained",
+            "daemon identity changed before rollback; Store backup retained",
         ));
     }
     Ok(())
 }
 
 fn finish_store_replacement(root: &Path, intent: &StoreReplacement) -> Result<()> {
-    require_unpublished_candidate(root, &intent.previous)?;
+    require_rollback_source(root, &intent.previous)?;
     let backup = update_backup_path(root, &intent.id)?;
-    let manifest = BackupControlManifest::read(&root.join(backup_manifest_name(&intent.id)))?;
+    let manifest = StoreBackupManifest::read(&root.join(backup_manifest_name(&intent.id)))?;
     if manifest.version != BACKUP_MANIFEST_VERSION || manifest.backup_hash != intent.backup_hash {
         return Err(restore_gap(
             "Store replacement backup no longer matches its recorded evidence",
@@ -3205,12 +2541,10 @@ mod backup_config_tests {
             .write_all(sealed)
             .unwrap();
         let backup_hash = hash_file(&source, "fingerprint test file").unwrap();
-        let mut manifest = BackupControlManifest {
+        let mut manifest = StoreBackupManifest {
             version: BACKUP_MANIFEST_VERSION,
             backup_hash,
             event_high_water: 5,
-            control_seq: 4,
-            control_hash: "control-boundary".into(),
             runtime_sources: Vec::new(),
         };
         let manifest_name = backup_manifest_name(&id);
@@ -3242,7 +2576,7 @@ mod backup_config_tests {
         );
         assert_eq!(fs::read(directory.join(&manifest_name)).unwrap(), raw);
 
-        manifest.control_seq += 1;
+        manifest.event_high_water += 1;
         let changed = serde_json::to_vec(&manifest).unwrap();
         replace_file_atomically(root, &manifest_name, &changed, true).unwrap();
         assert!(archive_update_evidence(root, &id, &manifest, &config_hash).is_err());

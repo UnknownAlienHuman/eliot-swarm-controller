@@ -201,7 +201,7 @@ impl Router {
         };
         let mut stdin = child.stdin.take().ok_or_else(invalid_evidence)?;
         {
-            let (mut store, _admission) = self.lock_after_task_controls().await?;
+            let mut store = self.inner.store.control_admission().await;
             if *shutdown.borrow() {
                 return Err(Error::new(
                     ErrorCode::Unavailable,

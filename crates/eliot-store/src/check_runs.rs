@@ -42,12 +42,13 @@ const LOCAL_SCAN_RETRY: &str = "
       AND t.status='held' AND t.held_reason=r.reason AND t.rev=r.rev AND t.gen=r.gen
       AND t.current_attempt_id=r.attempt_id AND t.pending_edit_id IS NULL
       AND json_type(t.pending)='array' AND json_array_length(t.pending)=0
-      AND a.principal='owner' AND a.control_seq>0 AND a.control_record IS NULL
-      AND length(a.control_hash)=64 AND a.control_hash NOT GLOB '*[^0-9a-f]*'
+      AND a.principal='owner'
+      AND NOT EXISTS (SELECT 1 FROM task_admissions m WHERE m.id='task-manager-attribution/'||a.id)
+      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind='remote.mutation' AND json_extract(e.data,'$.request_id')=a.id)
       AND ((a.method='task.resume' AND r.reason='blocked:secret_scan')
            OR (a.method='task.infra_fixed' AND r.reason='infra:secret_scan'))
       AND NOT EXISTS (
-          SELECT 1 FROM task_admissions later WHERE later.task_id=t.id AND later.control_seq>a.control_seq
+          SELECT 1 FROM task_admissions later WHERE later.task_id=t.id AND (later.created_at,later.id)>(a.created_at,a.id)
             AND later.method IN ('task.stop','task.cancel','task.edit')
       )";
 
@@ -364,7 +365,7 @@ impl Store {
     }
 
     pub fn local_secret_scan_retry(&self, task: &str) -> Result<Option<LocalSecretScanRetry>> {
-        self.ensure_task_control_durable()?;
+        self.ensure_committed_reads()?;
         read_local_secret_scan_retry_on(&self.connection, task)
     }
 
@@ -375,7 +376,6 @@ impl Store {
         receipt: &TaskCheckReceipt,
         now: i64,
     ) -> Result<bool> {
-        self.ensure_task_control_durable()?;
         let (scope, base, tree, commit) = local_retry_range(retry)?;
         if (&key.base, &key.tree, &key.tip) != (base, tree, commit) {
             return Err(Error::new(
@@ -408,8 +408,6 @@ impl Store {
         retry: &LocalSecretScanRetry,
         key: &SecretScanKey,
     ) -> Result<bool> {
-        // This is a revocation probe, not dispatch. An unrelated Owner
-        // record awaiting its journal ACK cannot revoke this exact scan.
         self.ensure_committed_reads()?;
         local_scan_retry_is_current_on(&self.connection, retry, key)
     }
@@ -420,7 +418,6 @@ impl Store {
         key: &SecretScanKey,
         publication: Option<&TaskCheckReceipt>,
     ) -> Result<()> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             require_scan_authority(tx, launch, key, publication.is_some())?;
             write_check_receipt_tx(tx, launch.id(), &secret_scan_subject_key(key)?, |receipt| {
@@ -448,8 +445,6 @@ impl Store {
         key: &SecretScanKey,
         process: &ProcessIdentity,
     ) -> Result<()> {
-        #[cfg(windows)]
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             #[cfg(windows)]
             require_scan_authority(tx, launch, key, false)?;
@@ -460,7 +455,7 @@ impl Store {
     }
 
     pub fn retained_local_scan_writer(&self, task: &str) -> Result<Option<LocalScanWriter>> {
-        self.ensure_task_control_durable()?;
+        self.ensure_committed_reads()?;
         let row: Option<(String, String, String, bool)> = db!(self
             .connection
             .query_row(
@@ -492,7 +487,6 @@ impl Store {
         writer: &LocalScanWriter,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             match db!(tx.execute(
                 "UPDATE check_runs SET status=CASE WHEN status='running' THEN 'error' ELSE status END,
@@ -534,7 +528,6 @@ impl Store {
         diagnostic: Option<(&str, &str)>,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         let (scope, base, tree, commit) = local_retry_range(retry)?;
         let malformed = match key {
             Some(key) => (&key.base, &key.tree, &key.tip) != (base, tree, commit),
@@ -702,7 +695,6 @@ impl Store {
         observation: TaskDoneObservation,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let scope = &submission.scope;
             let Some(current) = read_submission(tx, &scope.task, now)? else {
@@ -860,7 +852,6 @@ impl Store {
         mut receipt: TaskCheckReceipt,
         now: i64,
     ) -> Result<bool> {
-        self.ensure_task_control_durable()?;
         let binding = self.task_write(|tx| {
             let Some(TaskCheckWork {
                 step: TaskCheckStep::Run(current),
@@ -927,7 +918,6 @@ impl Store {
         run: &TaskCheckRun,
         process: &ProcessIdentity,
     ) -> Result<()> {
-        self.ensure_task_control_durable()?;
         if !self.task_check_is_current(run)? {
             return Err(Error::new(
                 ErrorCode::StaleSubject,
@@ -1269,7 +1259,6 @@ impl Store {
         receipt: &TaskCheckReceipt,
         now: i64,
     ) -> Result<Option<SecretScanWork>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &scope.task)?;
             if !scan_scope_is_ready_on(tx, &state, scope, key)? {
@@ -1323,7 +1312,6 @@ impl Store {
         outcome: SecretScanOutcome,
         now: i64,
     ) -> Result<(bool, Vec<Event>)> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &scope.task)?;
             if !scan_scope_is_ready_on(tx, &state, scope, key)? {
@@ -2829,10 +2817,10 @@ fn local_scan_retry_authorized_on(
 ) -> Result<bool> {
     Ok(local_secret_scan_hold_on(conn, state, &retry.reason)?
         .is_some_and(|(result, input)| result == retry.result && input == retry.input)
-        && local_scan_retry_ack_current_on(conn, retry, scope)?)
+        && local_scan_retry_admission_on(conn, retry, scope)?)
 }
 
-fn local_scan_retry_ack_current_on(
+fn local_scan_retry_admission_on(
     conn: &Connection,
     retry: &LocalSecretScanRetry,
     scope: &CommandScope,
@@ -2845,8 +2833,7 @@ fn local_scan_retry_ack_current_on(
     )))
 }
 
-/// An Owner admission reserves one existing CheckRun; no hold is cleared
-/// here and no scanner may run before the admission is acknowledged.
+/// Reserve the scan in the Owner's transaction without clearing the hold.
 pub(crate) fn reserve_local_secret_scan_retry_tx(
     tx: &Transaction<'_>,
     state: &core::TaskExecutionState,
@@ -2866,7 +2853,6 @@ pub(crate) fn reserve_local_secret_scan_retry_tx(
         ));
     };
     let frozen = encode_json(&result)?;
-    let restoring = super::tasks::task_control_replay_active(tx)?;
     // A later control can invalidate an unstarted reservation without
     // converting an earlier running scanner into confirmed process exit.
     db!(tx.execute(
@@ -2876,7 +2862,7 @@ pub(crate) fn reserve_local_secret_scan_retry_tx(
            AND stale.status='queued'
            AND (stale.command<>?5 OR stale.reason<>?6 OR EXISTS (
                SELECT 1 FROM task_admissions old JOIN task_admissions later
-                  ON later.task_id=old.task_id AND later.control_seq>old.control_seq
+                  ON later.task_id=old.task_id AND (later.created_at,later.id)>(old.created_at,old.id)
                WHERE old.task_id=stale.task_id AND stale.id='secret-scan-retry-'||old.id
                  AND later.method IN ('task.stop','task.cancel','task.edit')
            ))",
@@ -2892,21 +2878,14 @@ pub(crate) fn reserve_local_secret_scan_retry_tx(
     let unsettled = db!(tx.query_row(
         "SELECT EXISTS (
            SELECT 1 FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4 AND
-             ((check_id='secret_scan' AND status IN ('queued','running')
-                 AND NOT (?5 AND reason IS 'restore_custody_unknown'))
+             ((check_id='secret_scan' AND status IN ('queued','running'))
               OR (local_receipt IS NOT NULL AND (
                     json_extract(local_receipt,'$.cleanup_pending')=1
                     OR (json_extract(local_receipt,'$.armed')=1
                         AND json_type(local_receipt,'$.completed') IS NOT 'object')
               )))
          )",
-        params![
-            scope.task,
-            scope.rev,
-            scope.r#gen,
-            scope.attempt_id,
-            restoring
-        ],
+        params![scope.task, scope.rev, scope.r#gen, scope.attempt_id,],
         |row| row.get::<_, bool>(0),
     ));
     if unsettled {
@@ -2918,18 +2897,11 @@ pub(crate) fn reserve_local_secret_scan_retry_tx(
     let subject =
         core::task_revision_digest(format!("owner-secret-scan-retry/v1\n{frozen}").as_bytes());
     let run = format!("secret-scan-retry-{owner_operation}");
-    // Replaying an admitted command cannot establish whether its former
-    // scanner started or ended after the restored SQLite image.
-    let (status, recorded_reason) = if restoring {
-        ("running", "restore_custody_unknown")
-    } else {
-        ("queued", reason)
-    };
     db!(tx.execute(
         "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,reason)
-         SELECT ?1,?2,?3,?4,?5,?6,'secret_scan',COALESCE(MAX(attempt_n),0)+1,?9,?7,?8
+         SELECT ?1,?2,?3,?4,?5,?6,'secret_scan',COALESCE(MAX(attempt_n),0)+1,'queued',?7,?8
          FROM check_runs WHERE task_id=?2 AND rev=?3 AND gen=?4 AND subject_key=?6 AND check_id='secret_scan'",
-        params![run,scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject,frozen,recorded_reason,status],
+        params![run,scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject,frozen,reason],
     ));
     Ok(())
 }

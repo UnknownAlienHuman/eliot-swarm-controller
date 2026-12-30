@@ -9,7 +9,6 @@ impl Store {
         error: &Error,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| hold_publication_tx(tx, &read_step(tx, id)?, reason, error, now))
     }
 
@@ -22,7 +21,6 @@ impl Store {
         error: &Error,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let row = db!(tx.query_row(
                 "SELECT s.task_id,
@@ -69,7 +67,6 @@ impl Store {
         error: &Error,
         now: i64,
     ) -> Result<Option<Vec<Event>>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let Some(head) = queued_publication_ticket_on(tx, task)? else {
                 return Ok(Some(Vec::new()));

@@ -251,10 +251,11 @@ pub(crate) fn task_owner_wait_on(
                ON r.task_id=t.id AND r.rev=t.rev AND r.gen=t.gen AND r.attempt_id=t.current_attempt_id
              JOIN task_admissions a ON a.task_id=t.id AND r.id='secret-scan-retry-'||a.id
              WHERE t.id=?1 AND r.check_id='secret_scan' AND a.method=?2 AND a.principal='owner'
-               AND a.control_seq>0 AND a.control_record IS NULL
+               AND NOT EXISTS (SELECT 1 FROM task_admissions m WHERE m.id='task-manager-attribution/'||a.id)
+               AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind='remote.mutation' AND json_extract(e.data,'$.request_id')=a.id)
                AND NOT EXISTS (SELECT 1 FROM task_admissions later WHERE later.task_id=t.id
-                   AND later.control_seq>a.control_seq AND later.method IN ('task.stop','task.cancel','task.edit'))
-             ORDER BY a.control_seq DESC LIMIT 1",
+                   AND (later.created_at,later.id)>(a.created_at,a.id) AND later.method IN ('task.stop','task.cancel','task.edit'))
+             ORDER BY r.attempt_n DESC LIMIT 1",
             params![task,method], |row| Ok((row.get(0)?,row.get(1)?)),
         ).optional());
         match retry

@@ -764,23 +764,6 @@ async fn initialize_runtime(
             "Runtime restore worker did not complete",
         )
     })??;
-    if let Err(error) =
-        crate::update_backup::recover_task_controls(data_dir.path(), &mut store, &policy)
-    {
-        let message = format!(
-            "{}. Dispatch is closed. Restore an unmodified matching Store backup or WAL and the complete control.log and control.head, then restart the daemon.",
-            error.message,
-        );
-        if let Err(notice) = store.record_task_control_notice(&message, now_ms()) {
-            logging::record(
-                &policy,
-                "daemon.task_control_notice_failed",
-                &[],
-                Some(&notice),
-            );
-        }
-        return Err(Error::new(error.code, message));
-    }
     store.require_legacy_journal_drained()?;
     let converted =
         crate::work_truth::legacy_agent_journal_conversion(data_dir.path(), true).await?;
@@ -1881,12 +1864,6 @@ async fn shutdown_supervision(
         );
     }
     monitoring.finish_git().await;
-    // RPC and worker producers are gone, but a cancelled control request may
-    // have detached its blocking witness (or its successor ACK). The append
-    // guard stays with that work through control.head publication and ACK.
-    // Join it before run_owned returns and releases the daemon lock: a new
-    // daemon must never recover while the old writer can still replace head.
-    let _control_journal = store.task_control_journal.append.lock().await;
     outcome
 }
 

@@ -132,28 +132,6 @@ impl Store {
                 "Infrastructure recovery requires the Owner",
             ));
         }
-        let replaying = super::super::tasks::task_control_replay_active(&self.connection)?;
-        self.commit_infra_fixed(principal, request, secrets, now, !replaying)
-    }
-
-    pub(crate) fn replay_secret_scan_infra_fixed(
-        &mut self,
-        request: &TaskInfraFixedRequest,
-        secrets: &core::SecretPolicy,
-        now: i64,
-    ) -> Result<Change<TaskMutationResponse>> {
-        request.validate()?;
-        self.commit_infra_fixed("owner", request, secrets, now, true)
-    }
-
-    fn commit_infra_fixed(
-        &mut self,
-        principal: &str,
-        request: &TaskInfraFixedRequest,
-        secrets: &core::SecretPolicy,
-        now: i64,
-        scan_retry: bool,
-    ) -> Result<Change<TaskMutationResponse>> {
         let admission = self.task_admission(
             principal,
             &request.id,
@@ -169,30 +147,24 @@ impl Store {
         self.task_write(|tx| {
             admission.commit_with(tx, |tx, _| {
                 let mut event_kind = TASK_INFRA_FIXED_METHOD;
-                // Owner journal replay hashes the complete outcome, including
-                // events. Freeze the exact Stop in that hash without changing
-                // the public request or historical repair frame shape.
+                // Freeze the exact Stop before resolving the infrastructure repair.
                 let analyst_stop = crate::tasks::analyst_report_repair_on(tx, &request.task_id)?;
-                let response = if scan_retry {
-                    let state = load_task_execution_state_on(tx, &request.task_id)?;
-                    if state.held_reason.as_deref() == Some("infra:secret_scan") {
-                        if state.rev != request.expected_rev {
-                            return Err(Error::new(
-                                ErrorCode::StaleRevision,
-                                "Task revision changed before scan retry",
-                            ));
-                        }
-                        super::super::check_runs::reserve_local_secret_scan_retry_tx(
-                            tx,
-                            &state,
-                            "infra:secret_scan",
-                            &request.id,
-                        )?;
-                        event_kind = "task.secret_scan_retry_requested";
-                        task_infra_response(tx, request)?
-                    } else {
-                        recover_task_infra_tx(tx, request, None, now)?
+                let state = load_task_execution_state_on(tx, &request.task_id)?;
+                let response = if state.held_reason.as_deref() == Some("infra:secret_scan") {
+                    if state.rev != request.expected_rev {
+                        return Err(Error::new(
+                            ErrorCode::StaleRevision,
+                            "Task revision changed before scan retry",
+                        ));
                     }
+                    super::super::check_runs::reserve_local_secret_scan_retry_tx(
+                        tx,
+                        &state,
+                        "infra:secret_scan",
+                        &request.id,
+                    )?;
+                    event_kind = "task.secret_scan_retry_requested";
+                    task_infra_response(tx, request)?
                 } else {
                     recover_task_infra_tx(tx, request, None, now)?
                 };
@@ -219,8 +191,6 @@ impl Store {
         })
     }
 
-    /// Selection runs on a pinned snapshot. Dispatch must recheck control
-    /// durability and the due probe together on the writer.
     pub fn due_task_infra_probe(&self, task: &str, now: i64) -> Result<Option<TaskInfraProbe>> {
         self.ensure_committed_reads()?;
         due_probe(&self.connection, task, now)
@@ -232,7 +202,6 @@ impl Store {
         failure: Option<&str>,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let Some(current) = due_probe(tx, &probe.scope.task, now)? else { return Ok(Vec::new()) };
             if current.scope != probe.scope || current.deadline != probe.deadline || current.reason != probe.reason
@@ -262,7 +231,6 @@ impl Store {
     }
 
     pub fn advance_task_infra_retry(&mut self, task: &str, now: i64) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, task)?;
             if let Some(event) = super::analysis::record_analyst_exit_tx(tx, &state, now)? {

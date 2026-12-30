@@ -111,9 +111,9 @@ use plugin_host::PluginHost;
 use projects::{is_auto_project_id, project_logical_name, workspace_folder_name};
 use recovery::{validate_retained_resume_agent, validate_retained_resume_subject};
 use rpc::{
-    DispatchTarget, OwnerSubmissionQueue, Principal, RpcParams, RpcReply,
-    contains_known_secret_including_keys, diagnostic_principal, error_from_wire_code,
-    optional_text, principal_name, reject_unknown_keys, require_owner, required_text,
+    DispatchTarget, Principal, RpcParams, RpcReply, contains_known_secret_including_keys,
+    diagnostic_principal, error_from_wire_code, optional_text, principal_name, reject_unknown_keys,
+    require_owner, required_text,
 };
 use settlement::{attention_inject_point, command_needs_worker};
 use state::STATUS_BLOCKER_MAX;
@@ -155,7 +155,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, Semaphore, broadcast, oneshot, watch},
+    sync::{Mutex as AsyncMutex, broadcast, oneshot, watch},
     time::{Instant, timeout_at},
 };
 

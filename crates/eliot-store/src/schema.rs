@@ -79,6 +79,13 @@ const UPGRADES: &[&str] = &[
      DROP TABLE inference_calls;
      DROP TABLE inference_clients;
      ALTER TABLE writes DROP COLUMN inference_seq;",
+    // 243: Task commands and their receipts are committed together in SQLite.
+    "DROP INDEX task_admissions_control_pending;
+     DROP INDEX task_admissions_control_seq;
+     ALTER TABLE task_admissions DROP COLUMN control_record;
+     ALTER TABLE task_admissions DROP COLUMN control_hash;
+     ALTER TABLE task_admissions DROP COLUMN control_seq;
+     ALTER TABLE task_adoption_receipts DROP COLUMN claim_input_json;",
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {

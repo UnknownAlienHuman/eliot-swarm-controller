@@ -166,8 +166,7 @@ Local stdio authenticated as Owner additionally exposes `swarm_task_edit` with
 the existing complete `task.edit` request. It is absent from Agent, Task Attempt and remote HTTP
 tool lists. Its Owner receipt lookup uses `task.edit.get` before rebuilding a
 request. Keep the original ID, optional revision and field arguments together.
-The receipt must match the original field intent and its control journal
-acknowledgment. A different patch under the same ID is a conflict. An older
+The SQLite receipt must match the original field intent. A different patch under the same ID is a conflict. An older
 receipt without the original intent can be read without that intent, but cannot
 prove the patch is a repeat and must not cause another edit.
 
@@ -275,7 +274,7 @@ expiry and RPC call-id binding, then reloads the current `[[cloud_mcp.grants]]`
 entry for its issuer and subject. A remote call is authorized as `RemoteManager`
 only when its registered METHOD has `remote=true`, the Grant permits the method,
 and any required Project scope is allowed. Remote mutations are fenced and audited by Store as
-`remote.mutation`, outside the local Owner control journal. Router echoes the
+`remote.mutation`, in the same Store transaction as the mutation. Router echoes the
 context only in its internal daemon reply so the client can verify the binding;
 `eliot-client` removes that wrapper before the MCP handler returns
 `structuredContent`. The remote MCP result contains the method result and any
@@ -3262,10 +3261,8 @@ unacknowledged. A definite failure before seal rolls back both gaps and receipt,
 leaves native intake open, and uses the existing backup cleanup path. Only a
 committed seal sets the planned restart cutoff. An uncertain Store commit
 still fences the writer and reports a Store failure without replaying effects.
-The backup may
-be restored only before a replacement can admit writes; after admission, rollback
-uses the current Store and retains its writes rather than restoring the older
-backup over them.
+Rollback restores the pre-update snapshot. Commands issued after the update
+are not included in it.
 
 The Owner-only [update methods](../../crates/eliot-core/src/api/discovery.rs#L857)
 separate snapshots from adapter work. `daemon.update.health` is read-only.
@@ -3327,9 +3324,7 @@ A deterministic Swarm validation refusal for a previously accepted matching
 subject requests rollback only when boot evidence is complete and all attempts
 have settled. A published candidate must pass the lossless restart drain before
 exiting. If in-flight work outlasts the rollback drain, cancellation leaves the
-candidate serving and the original backup retained. A same-schema rollback uses
-the current Store. If the replacement advanced the schema, the current Store and
-backup remain available for compatible recovery. Provider, transient and uncertain
+candidate serving and the original backup retained. Provider, transient and uncertain
 outcomes leave the release running.
 
 The CLI records the startup evidence and decision in the private data directory
@@ -3365,14 +3360,11 @@ the Stop and Resume outcomes. Boot recovery can still be settling when
 Agent state is read.
 
 The replacement publishes its endpoint before admitting RPC or background
-work. A failure before publication restores the backup under the exclusive
-daemon lock and restarts the previous executable. Restore retains the
-original SQLite sidecars until database replacement succeeds. Once publication is
-recorded, a failed health check with equal Store schemas retires the exact
-candidate and starts the previous executable on the current Store, preserving
-admitted writes and removing the backup after rollback. A candidate with a
-published newer schema may still be serving. Update to a healthy release that
-supports that schema. The backup and current Store are retained for that case.
+work. Rollback probes the previous executable against a copy of the backup,
+drains any published replacement and restores the backup under the exclusive
+daemon lock before restarting the previous executable. Restore retains the
+original SQLite sidecars until replacement succeeds. When `store_restored`
+is true, `rollback_warning` identifies the cutoff for commands.
 Healthy open admission throughout a short health check removes the temporary
 backup. On Windows the restart preserves the running daemon's
 explicit absolute directory spelling and starts an included companion
@@ -3420,13 +3412,7 @@ be read or its hash differs, the
 updater does not apply the staged release's Store schema to rollback decisions.
 It first attempts the ordinary lossless drain and waits for confirmed
 candidate exit. If drain or exit is unconfirmed, the unconfirmed candidate is
-held for settlement and the current Store and backup remain intact. After confirmed exit,
-it checks the previous executable against a copy of the current Store. Only a
-successful compatibility check permits that executable to restart on the
-current Store; this path never replaces the Store with the older backup.
-Proven incompatibility leaves the current Store and backup intact, keeps
-interrupted Agents held, and reports the candidate PID and recovery error for
-Owner action.
+held for settlement and the current Store and backup remain intact.
 
 **Private stand (#837).** `stand up` creates a fresh private daemon directory
 and a scratch Git repository inside it. Repeat `--profile NAME` to import

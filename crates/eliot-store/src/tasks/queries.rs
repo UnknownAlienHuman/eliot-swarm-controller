@@ -198,7 +198,7 @@ pub(crate) fn require_task_definition_project_on(
     conn: &Connection,
     definition: &TaskDefinition,
 ) -> Result<()> {
-    if definition.kind != TaskKind::Change || task_control_replay_active(conn)? {
+    if definition.kind != TaskKind::Change {
         return require_registered_task_project(conn, &definition.project_id);
     }
     require_nonempty(&definition.project_id, "Task Project ID")?;

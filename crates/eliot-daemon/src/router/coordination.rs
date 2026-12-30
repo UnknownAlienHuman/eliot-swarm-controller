@@ -296,7 +296,7 @@ impl Router {
                     .get("id")
                     .and_then(Value::as_str)
                     .filter(|id| ulid::Ulid::from_string(id).is_ok());
-                self.audit_unqueued_var_set(mutation_id, owner_process)
+                self.audit_owner_submission("var.set", mutation_id, owner_process, false)
                     .await;
                 return Err(error);
             }
@@ -319,7 +319,7 @@ impl Router {
         if !matches!(&queued, Ok((_, true)))
             && !matches!(&queued, Err(error) if error.code == ErrorCode::Unknown)
         {
-            self.audit_unqueued_var_set(mutation_id.as_deref(), owner_process)
+            self.audit_owner_submission("var.set", mutation_id.as_deref(), owner_process, false)
                 .await;
         }
         let (received, _) = queued?;
@@ -339,34 +339,6 @@ impl Router {
             );
         }
         RpcReply::encode_internal(response.value, "variable write could not be encoded")
-    }
-
-    /// Record a refusal or a replay separately from the original intent.
-    async fn audit_unqueued_var_set(
-        &self,
-        mutation_id: Option<&str>,
-        owner_process: Option<&OwnerProcess>,
-    ) {
-        let Some(process) = owner_process else {
-            return;
-        };
-        if let Err(error) = self
-            .record_ready_owner_submission("var.set", mutation_id, process)
-            .await
-        {
-            let pid = process.pid.map(|pid| pid.to_string()).unwrap_or_default();
-            crate::logging::record(
-                &self.secret_policy_snapshot(),
-                "owner.submission_record_failed",
-                &[
-                    ("method", "var.set"),
-                    ("command_id", mutation_id.unwrap_or_default()),
-                    ("pid", &pid),
-                    ("path", process.image_path.as_deref().unwrap_or_default()),
-                ],
-                Some(&error),
-            );
-        }
     }
 
     pub(super) async fn var_list(

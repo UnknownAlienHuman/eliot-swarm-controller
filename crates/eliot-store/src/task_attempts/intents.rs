@@ -1350,7 +1350,6 @@ impl Store {
         identity: &ProcessIdentity,
         plan: TaskWipPlan<'_>,
     ) -> Result<()> {
-        self.ensure_task_control_durable()?;
         let TaskWipPlan { wip, encoded } = plan;
         self.task_write(|tx| {
             let (latest, retained) = wip_start_on(tx, start)?;
@@ -1448,29 +1447,5 @@ pub(super) fn supersede_recovered_revisions_tx(
         "task_id=?2 AND gen=?3 AND attempt_id=?4 AND kind='revision_changed'",
         params![now, start.task, start.r#gen, start.attempt_id],
     )?;
-    Ok(())
-}
-
-pub(super) fn retain_adopted_start_tx(
-    tx: &Transaction<'_>,
-    start_id: &str,
-    request: &TaskAdoptRequest,
-    attempt_id: &str,
-    now: i64,
-) -> Result<()> {
-    let changed = advance(
-        tx,
-        RECOVERABLE,
-        Unknown,
-        "updated_at=?1",
-        "op_id=?2 AND task_id=?3 AND gen=?4 AND attempt_id=?5 AND kind='start'",
-        params![now, start_id, request.id, 1, attempt_id],
-    )?;
-    if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Restored Task adoption has no original start intent",
-        ));
-    }
     Ok(())
 }

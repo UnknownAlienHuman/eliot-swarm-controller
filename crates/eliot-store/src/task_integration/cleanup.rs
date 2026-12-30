@@ -144,7 +144,6 @@ impl Store {
         update_accepted: bool,
         cleanup_root: &str,
     ) -> Result<Option<String>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let task = &candidate.task;
             let mut due = db!(tx.prepare_cached(&format!(
@@ -268,7 +267,6 @@ impl Store {
     /// Freeze the scanned WIP before creating its write-once ref. This is
     /// still a planned removal and grants no permission to delete anything.
     pub fn plan_task_cleanup_wip(&mut self, id: &str, wip: TaskWip) -> Result<()> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let mut step = read_cleanup(tx, id)?;
             let workspace = &step.workspace;
@@ -300,7 +298,6 @@ impl Store {
         now: i64,
         update_accepted: bool,
     ) -> Result<Change<bool>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let Some(mut step) = read_active_cleanup(tx, id)? else {
                 return Ok(Change::without_events(false));
@@ -412,7 +409,6 @@ impl Store {
     }
 
     pub fn require_task_cleanup_effect(&mut self, id: &str) -> Result<()> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| require_cleanup_sender_tx(tx, id))
     }
 
@@ -422,7 +418,6 @@ impl Store {
         applied: bool,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let mut step = read_cleanup(tx, id)?;
             if !step.reconciling() {

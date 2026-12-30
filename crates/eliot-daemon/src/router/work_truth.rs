@@ -6,9 +6,7 @@ use crate::rpc_latency::StoreChecks as _;
 use crate::work_truth::{self, TaskRecord, TaskSource};
 use eliot_core::ErrorCode;
 use eliot_core::api::HandoffReason;
-use eliot_store::{
-    AutomaticHandoff, BriefFacts, JournalTurn, TaskExportReadiness, TaskInputs, TaskInstruction,
-};
+use eliot_store::{AutomaticHandoff, BriefFacts, JournalTurn, TaskInputs, TaskInstruction};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -105,19 +103,15 @@ pub(crate) async fn run_task_exports(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut events = router.inner.bus.subscribe();
-    let mut journal = router.inner.store.task_control_journal.progress.subscribe();
     let mut retry = tokio::time::interval(Duration::from_secs(2));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     router.note_worker_task_running("task_exports");
     // At startup recheck a blocked ref once, in case the Owner restored its parent.
     let mut retry_blocked = true;
-    let mut after = String::new();
-    let mut waiting_for_ack = false;
     loop {
         tokio::select! {
             _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
             _ = retry.tick() => {},
-            Ok(()) = journal.changed(), if waiting_for_ack => {},
             event = events.recv() => match event {
                 Ok(event) if matches!(event.kind.as_str(), "task.created" | "task.edited") => {},
                 Ok(_) => continue,
@@ -127,39 +121,32 @@ pub(crate) async fn run_task_exports(
                 )),
             }
         }
-        waiting_for_ack = tokio::select! {
+        tokio::select! {
             _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
-            result = router.drain_task_exports(&mut after, retry_blocked) => result?,
+            result = router.drain_task_exports(retry_blocked) => result?,
         };
-        if !waiting_for_ack {
-            after.clear();
-            retry_blocked = false;
-        }
+        retry_blocked = false;
     }
 }
 
 impl Router {
-    /// Return whether the current pass is waiting for the journal to be acknowledged.
-    async fn drain_task_exports(&self, after: &mut String, retry_blocked: bool) -> Result<bool> {
+    async fn drain_task_exports(&self, retry_blocked: bool) -> Result<()> {
+        let mut after = String::new();
         loop {
             let store = &self.inner.store;
             if !store.last_write_faulted()
                 && store
-                    .read(|snapshot| snapshot.task_exports_exhausted(after, retry_blocked))
+                    .read(|snapshot| snapshot.task_exports_exhausted(&after, retry_blocked))
                     .is_ok_and(|exhausted| exhausted)
             {
                 break;
             }
-            let selection = self
-                .inner
-                .store
+            let Some(pending) = store
                 .admission()
                 .await
-                .next_task_export(after, retry_blocked)?;
-            let pending = match selection {
-                TaskExportReadiness::AwaitingAck => return Ok(true),
-                TaskExportReadiness::Ready(pending) => pending,
-                TaskExportReadiness::Exhausted => break,
+                .next_task_export(&after, retry_blocked)?
+            else {
+                break;
             };
             let result = match work_truth::render_task_definition(
                 &pending.task_id,
@@ -207,10 +194,9 @@ impl Router {
                     );
                 }
             }
-            *after = pending.task_id;
+            after = pending.task_id;
         }
-        self.deliver_task_export_notices().await?;
-        Ok(false)
+        self.deliver_task_export_notices().await
     }
 
     async fn deliver_task_export_notices(&self) -> Result<()> {

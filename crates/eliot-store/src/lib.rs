@@ -188,14 +188,13 @@ pub(crate) mod task_attempts;
 mod task_integration;
 mod tasks;
 pub use task_attempts::{
-    OwnerTask, OwnerTaskChange, PreparedTaskStop, TASK_ADOPTION_PROJECT_DRIFT,
-    TaskAnalysisAdmission, TaskAnalysisRoute, TaskCheckpointWatch, TaskClaimBlockerTransition,
-    TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome, TaskControllerAction,
-    TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState, TaskInfraProbe,
-    TaskInstanceBinding, TaskIntegrationRework, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal,
-    TaskRuntimeIntent, TaskStartRecovery, TaskStopCallback, TaskStopDecision, TaskStopProof,
-    TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture, TaskWip, TaskWipPlan,
-    TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    PreparedTaskStop, TASK_ADOPTION_PROJECT_DRIFT, TaskAnalysisAdmission, TaskAnalysisRoute,
+    TaskCheckpointWatch, TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput,
+    TaskClaimOutcome, TaskControllerAction, TaskCorrectionReadback, TaskDetectorSteer,
+    TaskDispatchState, TaskInfraProbe, TaskInstanceBinding, TaskIntegrationRework, TaskIntentKind,
+    TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent, TaskStartRecovery, TaskStopCallback,
+    TaskStopDecision, TaskStopProof, TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture,
+    TaskWip, TaskWipPlan, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
     verdict_assignment_unavailable,
 };
 pub use task_integration::{
@@ -208,9 +207,8 @@ pub use task_integration::{
 };
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,
-    TaskControlReader, TaskCyberPolicyRefusal, TaskEditReceipt, TaskExport, TaskExportNotice,
-    TaskExportReadiness, TaskLaunchBinding, TaskLaunchCheckBinding, TaskRequestHistory,
-    read_task_control_store,
+    TaskCyberPolicyRefusal, TaskEditReceipt, TaskExport, TaskExportNotice, TaskLaunchBinding,
+    TaskLaunchCheckBinding, TaskRequestHistory,
 };
 mod work_truth;
 pub use work_truth::{HandoffTaskBinding, JournalTurn};

@@ -13,7 +13,6 @@ pub fn input_before_owner_rules(command: &Command) -> Option<&str> {
     }
 }
 
-pub const MAX_OWNER_SUBMISSION_GROUP: usize = MAX_VAR_WRITE_GROUP;
 /// Bounded so one grouped admission hold stays near a single admission hold:
 /// a command item costs roughly a millisecond of preflight and transaction
 /// body, and rare single-acquisition operations must not wait behind a long
@@ -463,65 +462,6 @@ impl Store {
         now: i64,
     ) -> Result<Event> {
         self.task_write(|tx| owner_submission_event_tx(tx, method, mutation_id, process, now))
-    }
-
-    /// Commit a bounded group of already-authenticated Owner RPC audit facts.
-    /// Each known item refusal is isolated by a savepoint and returned after
-    /// the common FULL-WAL commit. An unconfirmed outer commit fails every item.
-    pub fn record_owner_submission_group(
-        &mut self,
-        submissions: &[(String, Option<String>, OwnerProcess)],
-        now: i64,
-    ) -> Vec<Result<Event>> {
-        self.owner_group(submissions, |tx, (method, id, process)| {
-            owner_submission_event_tx(tx, method, id.as_deref(), process, now)
-        })
-        .unwrap_or_else(|error| submissions.iter().map(|_| Err(error.clone())).collect())
-    }
-
-    pub(crate) fn owner_group<I, T>(
-        &mut self,
-        submissions: &[I],
-        mut apply: impl FnMut(&Transaction<'_>, &I) -> Result<T>,
-    ) -> Result<Vec<Result<T>>> {
-        if let [only] = submissions {
-            return self
-                .task_write(|tx| apply(tx, only))
-                .map(|value| vec![Ok(value)]);
-        }
-        if submissions.is_empty() {
-            return Ok(Vec::new());
-        }
-        if submissions.len() > MAX_OWNER_SUBMISSION_GROUP {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Owner submission group exceeds bound",
-            ));
-        }
-
-        self.task_write(|tx| {
-            let mut outcomes = Vec::with_capacity(submissions.len());
-            for input in submissions {
-                tx.execute_batch("SAVEPOINT owner_submission")
-                    .map_err(sql_error!(@ "SAVEPOINT owner_submission"))?;
-                let outcome = apply(tx, input);
-                if let Err(error) = &outcome {
-                    if matches!(
-                        error.code,
-                        ErrorCode::Busy | ErrorCode::Internal | ErrorCode::Unknown
-                    ) || error.is_persistence_failure()
-                    {
-                        return Err(error.clone());
-                    }
-                    tx.execute_batch("ROLLBACK TO owner_submission")
-                        .map_err(sql_error!(@ "ROLLBACK TO owner_submission"))?;
-                }
-                tx.execute_batch("RELEASE owner_submission")
-                    .map_err(sql_error!(@ "RELEASE owner_submission"))?;
-                outcomes.push(outcome);
-            }
-            Ok(outcomes)
-        })
     }
 }
 

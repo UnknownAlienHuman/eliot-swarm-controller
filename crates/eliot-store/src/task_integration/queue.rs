@@ -73,7 +73,6 @@ impl Store {
     }
 
     pub fn recheck_publication_inputs(&mut self, task: &str, now: i64) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             // A resume, a new verdict or another readmission can overtake discovery.
             let mut statement =
@@ -611,13 +610,12 @@ impl PublicationWake {
                 && publication_review_on(conn, candidate)?
                     .is_some_and(|evidence| evidence.subject == *subject)),
             Self::OwnerResume(response) => {
-                // Delegated receipts may also name "owner", but only local
-                // Owner controls retain an acknowledged journal frame here.
+                if crate::tasks::delegated_receipt_on(conn, &response.id, "task.resume")? {
+                    return Ok(false);
+                }
                 let receipt: Option<String> = db!(conn.query_row(
                     "SELECT a.receipt FROM task_admissions a JOIN tasks t ON t.id=a.task_id
                      WHERE a.id=?1 AND a.task_id=?2 AND a.principal='owner' AND a.method='task.resume'
-                       AND a.control_seq>0 AND a.control_record IS NULL
-                       AND length(a.control_hash)=64 AND a.control_hash NOT GLOB '*[^0-9a-f]*'
                        AND t.rev=?3 AND t.gen=?4 AND t.held_reason IS NULL
                        AND t.pending_edit_id IS NULL AND json_type(t.pending)='array'
                        AND json_array_length(t.pending)=0",

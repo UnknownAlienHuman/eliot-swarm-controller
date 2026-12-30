@@ -30,8 +30,6 @@ pub struct RuntimeSourceWatermark {
 
 pub struct BackupBoundary {
     pub event_high_water: i64,
-    pub control_seq: i64,
-    pub control_hash: String,
     pub runtime_sources: Vec<RuntimeSourceWatermark>,
 }
 
@@ -250,11 +248,8 @@ impl Store {
         let backup = Connection::open_with_flags(destination, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sql_error!())?;
         schema::validate_read_only_schema(&backup)?;
-        let (control_seq, control_hash) = super::tasks::control_position(&backup, true)?;
         Ok(BackupBoundary {
             event_high_water: super::event_high_water(&backup)?,
-            control_seq,
-            control_hash,
             runtime_sources: runtime_source_watermarks(&backup)?,
         })
     }

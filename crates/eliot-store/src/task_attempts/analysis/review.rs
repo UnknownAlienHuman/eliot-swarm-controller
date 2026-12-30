@@ -39,7 +39,6 @@ impl Store {
         choices: &[TaskAnalysisRoute],
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &scope.task)?;
             // A live reviewer whose turn ended unknown is stopped through
@@ -191,7 +190,7 @@ impl Store {
                AND json_extract(receipt,'$.verdict.request.kind')='review'
                AND json_extract(receipt,'$.verdict.request.subject.rev')=?2
                AND json_extract(receipt,'$.verdict.request.subject.gen')<?3
-             ORDER BY control_seq DESC,created_at DESC,id DESC LIMIT 1",
+             ORDER BY created_at DESC,id DESC LIMIT 1",
                 params![scope.task, scope.rev, scope.r#gen],
                 |row| row.get(0),
             )

@@ -23,13 +23,10 @@ mod waits;
 
 pub(super) use admission::{
     TaskAdmission, TaskAdmissionOutcome, admission_response, approve_deferred_dependency_edit_tx,
-    control_position, create_folder_task_tx, folder_task_create_receipt_on,
-    insert_task_admission_tx, record_review_owner_approval_tx, record_task_control_tx,
-    supersede_owner_pauses_tx, task_control_context, task_control_replay_active,
-    write_task_plan_receipt_tx,
+    create_folder_task_tx, folder_task_create_receipt_on, insert_task_admission_tx,
+    record_review_owner_approval_tx, supersede_owner_pauses_tx, write_task_plan_receipt_tx,
 };
-pub use admission::{TaskControlReader, read_task_control_store};
-use admission::{control_error, finish_task_edit_receipt_tx, record_project_manager_receipt_tx};
+use admission::{finish_task_edit_receipt_tx, receipt_error, record_project_manager_receipt_tx};
 pub use aggregate::*;
 pub(super) use authority::*;
 pub use edits::*;

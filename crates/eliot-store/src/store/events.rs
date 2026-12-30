@@ -306,25 +306,6 @@ pub(crate) fn insert_daemon_event_input(
     )
 }
 
-pub(crate) fn record_retired_task_control_boundary_tx(
-    tx: &Transaction<'_>,
-    seq: i64,
-    at: i64,
-    task: &str,
-    operation: &str,
-) -> Result<()> {
-    db!(tx.execute(
-        "INSERT INTO events(seq,ts,kind,family,source,data)
-         VALUES (?1,?2,'task.budget_control_retired','task','daemon',?3)",
-        params![
-            seq,
-            at,
-            encode_json(&json!({"task_id":task,"operation_id":operation}))?
-        ],
-    ));
-    Ok(())
-}
-
 // Keep event-table mutations in the table owner. Callers retain their existing
 // transactions, coverage writes, and affected-row handling.
 pub(crate) fn delete_agent_tree_events_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {

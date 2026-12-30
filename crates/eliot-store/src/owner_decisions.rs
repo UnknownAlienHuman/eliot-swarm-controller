@@ -830,7 +830,6 @@ impl Store {
             OwnerDecisionAdmission::Action { id, action } => {
                 let receipt =
                     if action.method.starts_with("task.") {
-                        self.ensure_task_control_receipt_durable(&id)?;
                         self.owner_task_action_receipt(&id, &action)?
                     } else if action.method == "command.submit" {
                         self.get_command(&id)?.map(|command| json!({
