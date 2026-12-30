@@ -3353,11 +3353,10 @@ fn validated_control<'a>(
 /// Validate the worker MCP inheritance policy and freeze it with the profile
 /// snapshot. `minimal`/`allow` name whether the harness plugin implements an
 /// isolation mechanism for `minimal` and selective
-/// inclusion of named native servers (Codex, Antigravity and Claude map an
-/// explicit allow list onto their per-run MCP surface; OpenCode
+/// inclusion of named native servers (Codex, Antigravity, Claude and Muse map
+/// an explicit allow list onto their per-run MCP surface; OpenCode
 /// minimal is the Eliot-only server surface with no allow mapping, so a
-/// non-empty allow list would be silently dropped); Muse
-/// keep `inherit` only and reject `minimal` as unsupported.
+/// non-empty allow list would be silently dropped).
 /// A non-empty allow list always requires `minimal`, so an allowed set
 /// cannot silently ride on the default.
 fn freeze_mcp_policy(
@@ -3369,8 +3368,8 @@ fn freeze_mcp_policy(
     supports_allow: bool,
 ) -> core::Result<()> {
     // An unset `mcp` takes the default `minimal` only where the harness maps
-    // it; Muse has no minimal mapping, so its profiles
-    // keep loading as `inherit` instead of failing after the default change.
+    // it; a harness without a minimal mapping keeps loading as `inherit`
+    // instead of failing after the default change.
     let policy = match entry.mcp.as_deref() {
         None if !supports_minimal => core::McpPolicy::Inherit,
         raw => core::McpPolicy::parse(raw)

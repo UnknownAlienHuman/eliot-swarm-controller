@@ -1,11 +1,17 @@
-use std::{ffi::OsString, path::PathBuf, time::Duration};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
+use eliot_core::{Error, ErrorCode, McpPolicy, Result, SecretPolicy};
 use eliot_plugin::{
     acp::{
         InitializeResult, SessionResult,
         mcp::SwarmMcp,
-        vendor::{AcpPlan, AcpVendor, BoxFuture, ConfigureTarget, FutureExt, PlanInput},
+        vendor::{
+            AcpPlan, AcpVendor, BoxFuture, ConfigureTarget, FutureExt, OwnedNativeConfig, PlanInput,
+        },
     },
     native_cli::{BoundedReadLabels, run_bounded_utf8, unique_environment_value, valid_model_id},
     native_transport::{NativeLabels, NativeLaunch},
@@ -87,10 +93,43 @@ struct Plan {
     scope: String,
     resume: Option<String>,
     mcp: SwarmMcp,
+    mcp_policy: McpPolicy,
+    mcp_allow: Vec<String>,
+    mcp_config: Option<McpConfigPlan>,
     model: Option<String>,
     effort: Option<String>,
     approval: Option<String>,
     permissions: String,
+}
+
+struct McpConfigPlan {
+    path: PathBuf,
+    disabled: Vec<String>,
+    replace: bool,
+}
+
+struct OwnedMcpConfig(Option<PathBuf>);
+
+impl OwnedNativeConfig for OwnedMcpConfig {
+    fn session_opened(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn release(mut self: Box<Self>, process_exit_observed: bool) {
+        if !process_exit_observed {
+            self.0 = None;
+        }
+    }
+}
+
+impl Drop for OwnedMcpConfig {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 // Same data directory and scope as existing Muse sessions, without opening a session.
@@ -128,6 +167,8 @@ fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
     let approval = field("approval")?;
     let permissions =
         field("permissions")?.unwrap_or_else(|| settings.launch.default_permissions.clone());
+    let mcp_policy = McpPolicy::parse_snapshot(profile)?;
+    let mcp_allow = eliot_core::parse_snapshot_allow_list(profile)?;
     let (mut env, mcp) = input.environment(profile.get("pass_env"))?;
     let path = home(&env.variables)?.to_string_lossy().into_owned();
     let path = if cfg!(windows) {
@@ -194,25 +235,122 @@ fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
     if permissions == settings.launch.full_access_permissions {
         args.push(settings.launch.disable_sandbox_flag.clone().into());
     }
+    let cwd = eliot_plugin::acp::env::without_verbatim_prefix(&frozen_start_workspace(
+        input.params,
+        "Muse",
+    )?);
+    let mcp_config = if mcp_policy == McpPolicy::Minimal {
+        Some(plan_mcp_config(
+            &cwd,
+            &env.variables,
+            &settings,
+            &mcp_allow,
+        )?)
+    } else {
+        None
+    };
     Ok(Box::new(Plan {
         launch: NativeLaunch {
             program: frozen_start_program(profile, "Muse")?,
             args,
-            cwd: eliot_plugin::acp::env::without_verbatim_prefix(&frozen_start_workspace(
-                input.params,
-                "Muse",
-            )?),
+            cwd,
             environment: env.variables,
         },
         policy: SecretPolicy::new(env.secrets),
         scope,
         resume: resume.map(|r| r.native_ref),
         mcp,
+        mcp_policy,
+        mcp_allow,
+        mcp_config,
         model,
         effort,
         approval,
         permissions,
     }))
+}
+
+fn plan_mcp_config(
+    cwd: &Path,
+    environment: &[(OsString, OsString)],
+    settings: &crate::settings::MuseSettings,
+    allow: &[String],
+) -> Result<McpConfigPlan> {
+    let path = cwd.join(&settings.mcp.file);
+    let replace = match std::fs::read(&path) {
+        Ok(bytes) => {
+            if !is_owned_mcp_file(&bytes, &settings.mcp.owner_key) {
+                return Err(Error::new(
+                    ErrorCode::ProfileError,
+                    format!(
+                        "Muse minimal cannot replace the project file {}; set mcp = \"inherit\" in the profile",
+                        path.display()
+                    ),
+                ));
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                format!(
+                    "Muse minimal cannot read {}; set mcp = \"inherit\" in the profile",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    let disabled = disabled_servers(environment, settings, allow)?;
+    Ok(McpConfigPlan {
+        path,
+        disabled,
+        replace,
+    })
+}
+
+fn is_owned_mcp_file(bytes: &[u8], owner_key: &str) -> bool {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|document| document.get(owner_key).and_then(Value::as_bool))
+        == Some(true)
+}
+
+fn disabled_servers(
+    environment: &[(OsString, OsString)],
+    settings: &crate::settings::MuseSettings,
+    allow: &[String],
+) -> Result<Vec<String>> {
+    let Some(path) = crate::install::settings_path_for_vars(environment) else {
+        return Ok(Vec::new());
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                format!("Muse settings file {} is unreadable", path.display()),
+            ));
+        }
+    };
+    let document: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        Error::new(
+            ErrorCode::ProfileError,
+            format!("Muse settings file {} is not valid JSON", path.display()),
+        )
+    })?;
+    let Some(servers) = document
+        .get(&settings.mcp.servers_key)
+        .and_then(Value::as_object)
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(servers
+        .keys()
+        .filter(|name| !allow.iter().any(|allowed| allowed == *name))
+        .cloned()
+        .collect())
 }
 
 impl AcpPlan for Plan {
@@ -234,12 +372,55 @@ impl AcpPlan for Plan {
     fn mcp_server_entry(&self) -> Result<Value> {
         self.mcp.entry()
     }
+    fn install_native_config(
+        &self,
+        _instance: &Path,
+    ) -> Result<Option<Box<dyn OwnedNativeConfig>>> {
+        let Some(mcp) = &self.mcp_config else {
+            return Ok(None);
+        };
+        if mcp.disabled.is_empty() {
+            if mcp.replace {
+                std::fs::remove_file(&mcp.path).map_err(|_| {
+                    Error::new(
+                        ErrorCode::PlatformIo,
+                        "could not remove the Swarm Muse MCP file",
+                    )
+                })?;
+            }
+            return Ok(None);
+        }
+        let settings = crate::settings::load()?;
+        let mut servers = serde_json::Map::new();
+        for name in &mcp.disabled {
+            let mut entry = serde_json::Map::new();
+            entry.insert(settings.mcp.enabled_key.clone(), Value::Bool(false));
+            servers.insert(name.clone(), Value::Object(entry));
+        }
+        let mut document = serde_json::Map::new();
+        document.insert(settings.mcp.owner_key.clone(), Value::Bool(true));
+        document.insert(settings.mcp.servers_key.clone(), Value::Object(servers));
+        let bytes = serde_json::to_vec(&Value::Object(document)).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "could not encode the Swarm Muse MCP file",
+            )
+        })?;
+        std::fs::write(&mcp.path, bytes).map_err(|_| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                "could not write the Swarm Muse MCP file",
+            )
+        })?;
+        Ok(Some(Box::new(OwnedMcpConfig(Some(mcp.path.clone())))))
+    }
     fn effective_target(&self) -> (String, Option<String>) {
         (self.model.clone().unwrap_or_default(), self.effort.clone())
     }
     fn requested(&self) -> Value {
         json!({"model":self.model,"effort":self.effort,"approval":self.approval,
-               "permissions":self.permissions,"cwd":self.launch.cwd,"transport":"acp","mcp":"inherit"})
+               "permissions":self.permissions,"cwd":self.launch.cwd,"transport":"acp",
+               "mcp":self.mcp_policy.as_str(),"mcp_allow":self.mcp_allow})
     }
     fn check_session(&self, init: &InitializeResult, session: &SessionResult) -> Result<Value> {
         let model = session
@@ -254,7 +435,7 @@ impl AcpPlan for Plan {
             "mode":session.modes.as_ref().map(|m| &m.current_mode_id),
             "permissions":self.permissions, "cwd":self.launch.cwd,
             "native_version":init.agent_info.as_ref().and_then(|i| i.get("version")),
-            "swarm_mcp_offered":true,"mcp":"inherit"
+            "swarm_mcp_offered":true,"mcp":self.mcp_policy.as_str(),"mcp_allow":self.mcp_allow
         }))
     }
     fn config_writes(&self) -> Vec<(String, String)> {

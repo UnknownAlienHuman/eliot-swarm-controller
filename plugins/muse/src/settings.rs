@@ -17,6 +17,7 @@ pub struct MuseSettings {
     pub launch: Launch,
     pub dictionaries: Dictionaries,
     pub files: Files,
+    pub mcp: Mcp,
     pub models: Models,
     pub quota: Quota,
     pub env: Env,
@@ -73,6 +74,14 @@ pub struct Files {
     pub muse_dir: String,
     pub settings_file: String,
     pub max_settings_bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Mcp {
+    pub file: String,
+    pub servers_key: String,
+    pub enabled_key: String,
+    pub owner_key: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]

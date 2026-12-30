@@ -50,6 +50,12 @@ muse_dir = "muse"
 settings_file = "settings.json"
 max_settings_bytes = 1048576
 
+[mcp]
+file = ".mcp.json"
+servers_key = "mcpServers"
+enabled_key = "enabled"
+owner_key = "eliot"
+
 [models]
 args = ["exec", "--list-models"]
 timeout_secs = 15

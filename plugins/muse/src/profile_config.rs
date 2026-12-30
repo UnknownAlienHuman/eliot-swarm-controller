@@ -14,8 +14,8 @@ pub(super) const MAPPING: NativeProfileMapping = NativeProfileMapping {
     effort: ProfileEffort::Freeform,
     fields,
     route: None,
-    mcp_minimal: false,
-    mcp_allow: false,
+    mcp_minimal: true,
+    mcp_allow: true,
     control_before_mcp: false,
 };
 

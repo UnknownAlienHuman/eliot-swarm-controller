@@ -599,6 +599,9 @@ impl Session {
                 )
             })?
         };
+        if let Some(config) = self.mcp_config.as_mut() {
+            config.session_opened();
+        }
         plan.verify_mcp(start_deadline).await?;
         let deadline = (Instant::now() + TIMEOUT).min(start_deadline);
         let mut effective = plan.check_session(&init, &session)?;

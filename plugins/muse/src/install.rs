@@ -13,6 +13,7 @@ use eliot_plugin::install::{
     unix_candidate_locations,
 };
 use std::{
+    ffi::OsString,
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
@@ -47,7 +48,7 @@ pub(crate) fn model_hold_revision(
 pub(crate) fn model_hold_settings_path(
     environment: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<PathBuf> {
-    let lookup = |name: &str| {
+    settings_path_for(|name| {
         environment
             .iter()
             .find(|(key, _)| {
@@ -59,12 +60,25 @@ pub(crate) fn model_hold_settings_path(
             })
             .and_then(|(_, value)| value.as_str())
             .filter(|value| !value.is_empty())
-    };
+            .map(PathBuf::from)
+    })
+}
+
+pub(crate) fn settings_path_for_vars(environment: &[(OsString, OsString)]) -> Option<PathBuf> {
+    settings_path_for(|name| {
+        eliot_plugin::native_cli::unique_environment_value(environment, name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn settings_path_for(lookup: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
     let files = &crate::settings::load_or_defaults().files;
     let directory = if let Some(path) = lookup(&files.config_home_env) {
-        PathBuf::from(path)
+        path
     } else {
-        Path::new(lookup(&files.home_env).or_else(|| lookup(&files.userprofile_env))?)
+        lookup(&files.home_env)
+            .or_else(|| lookup(&files.userprofile_env))?
             .join(&files.config_fallback_dir)
     };
     directory

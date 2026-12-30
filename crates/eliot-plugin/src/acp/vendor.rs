@@ -28,6 +28,9 @@ pub const CANCEL_TURN_REFUSAL: &str = "cancel does not match a healthy exact nat
 /// Native files the plugin installed for one generation. Dropping the box
 /// before the native process starts removes them.
 pub trait OwnedNativeConfig: Send + Sync {
+    /// Remove the owned files once the native session has read them.
+    fn session_opened(&mut self) {}
+
     /// Remove the owned files when the native process exit is confirmed;
     /// otherwise leave them, because the native process may still read them.
     fn release(self: Box<Self>, process_exit_observed: bool);
