@@ -8,13 +8,6 @@ use std::{
 };
 use tokio::time::{Instant, timeout_at};
 const UNTRACKED_ARGS: &[&str] = &["ls-files", "--others", "--exclude-standard", "-z"];
-const IGNORED_ARGS: &[&str] = &[
-    "ls-files",
-    "--others",
-    "--ignored",
-    "--exclude-standard",
-    "-z",
-];
 
 impl WorkspaceGit {
     /// Capture only work that belongs in the stopped writer's WIP. Use the
@@ -89,42 +82,30 @@ impl WorkspaceGit {
         &self,
         subject: &Subject,
         deadline: Option<Instant>,
-        resume: bool,
     ) -> Result<()> {
         self.require_tracked_clean(subject, deadline).await?;
-        if self
-            .has_extra_files(&subject.target.root, deadline, resume)
-            .await?
-        {
+        if self.has_extra_files(&subject.target.root, deadline).await? {
             return Err(problem(
                 ErrorCode::Dirty,
-                "workspace contains untracked or ignored files after scratch cleanup",
+                "workspace contains untracked files after scratch cleanup",
             ));
         }
         Ok(())
     }
 
-    async fn has_extra_files(
-        &self,
-        root: &Path,
-        deadline: Option<Instant>,
-        resume: bool,
-    ) -> Result<bool> {
-        for args in [UNTRACKED_ARGS, IGNORED_ARGS] {
-            // Only presence matters. An ignored build directory does not need
-            // a path record for every file to keep the checkout.
-            let mut args = args.to_vec();
-            args.extend(["--directory", "--no-empty-directory"]);
-            let output = self.git.workspace_command(root, &args, deadline).await?;
-            if output.code != 0 {
-                return Err(problem(ErrorCode::Unavailable, "Git path listing failed"));
-            }
-            if output.stdout.split(|byte| *byte == 0).any(|path| {
-                !path.is_empty() && !(resume && args.contains(&"--ignored") && path == b"target/")
-            }) {
-                return Ok(true);
-            }
+    async fn has_extra_files(&self, root: &Path, deadline: Option<Instant>) -> Result<bool> {
+        // Work is changed and untracked files. Ignored files (a build
+        // directory, say) are not work by definition and never keep the
+        // checkout. Only presence matters, so collapse directories.
+        let mut args = UNTRACKED_ARGS.to_vec();
+        args.extend(["--directory", "--no-empty-directory"]);
+        let output = self.git.workspace_command(root, &args, deadline).await?;
+        if output.code != 0 {
+            return Err(problem(ErrorCode::Unavailable, "Git path listing failed"));
         }
-        Ok(false)
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .any(|path| !path.is_empty()))
     }
 }

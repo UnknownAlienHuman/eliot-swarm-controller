@@ -391,7 +391,7 @@ impl WorkspaceGit {
                 drift
             };
             if branch_drift.is_some() {
-                self.require_workspace_clean(&subject, None, true)
+                self.require_workspace_clean(&subject, None)
                     .await
                     .map_err(|mut error| {
                         error.message = format!(
@@ -615,7 +615,7 @@ impl WorkspaceGit {
             })?
         };
 
-        self.require_workspace_clean(subject, None, true)
+        self.require_workspace_clean(subject, None)
             .await
             .map_err(|mut error| {
                 error.message = format!(
