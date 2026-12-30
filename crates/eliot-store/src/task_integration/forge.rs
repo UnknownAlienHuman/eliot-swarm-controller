@@ -808,7 +808,11 @@ fn settle_forge(
                 "task.pr_published",
             )
         }
-        (NotSent, Some(_)) if kind == "push_branch" || !step.sender_started => {
+        (NotSent, Some(_))
+            if kind == "push_branch"
+                || !step.sender_started
+                || (!step.sender_armed && step.sender_process.is_none()) =>
+        {
             ("failed", "not_sent", None, "task.forge_not_sent")
         }
         (LeaseLost, _) if kind == "push_branch" => {

@@ -729,6 +729,7 @@ impl Router {
         let key = task.clone();
         let prior = dispatch.clone();
         let transient = matches!(&result, Err(error) if error.code.is_transient());
+        let stop_sent = result.is_ok() && dispatch.control();
         let cleanup_root = crate::workspaces::task_cleanup_root_key(&self.inner.data_root);
         let readback = self
             .read_snapshot(move |store| {
@@ -738,6 +739,14 @@ impl Router {
                     && store
                         .next_task_done_submission(&key, now_ms())?
                         .is_some_and(|submission| submission.scope.op_id == *id)
+                {
+                    return Ok(None);
+                }
+                // The Agent can end before this read. Its last event is then
+                // already behind `through`, and no later one wakes the Task.
+                if stop_sent
+                    && let TaskDispatch::Agent(scope, _) = &prior
+                    && store.task_writer_stopped(&scope.attempt_id)?
                 {
                     return Ok(None);
                 }
@@ -802,7 +811,12 @@ impl Router {
             Ok(None) => match result {
                 Ok(progress) => match dispatch {
                     TaskDispatch::Analysis(_) => wakes.check_intents.push(task),
-                    TaskDispatch::Agent(..) => wakes.check_results.push(task),
+                    TaskDispatch::Agent(..) => {
+                        if stop_sent {
+                            queue.ready.insert(task.clone());
+                        }
+                        wakes.check_results.push(task);
+                    }
                     TaskDispatch::Cleanup(..) if !progress => {
                         queue.deferred.insert(task);
                     }

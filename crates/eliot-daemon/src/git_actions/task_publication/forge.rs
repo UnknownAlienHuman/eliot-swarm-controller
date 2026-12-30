@@ -750,9 +750,17 @@ async fn send_pr_request(
         {
             Ok(())
         }
-        _ => Err(Error::new(
+        ProcessOutcome::Completed(capture)
+        | ProcessOutcome::Failed {
+            capture: Some(capture),
+            ..
+        } => Err(Error::new(
             ErrorCode::Unavailable,
-            "GitHub PR mutation failed",
+            format!("GitHub PR mutation failed: {}", capture.stderr.text.trim()),
+        )),
+        outcome => Err(Error::new(
+            ErrorCode::Unavailable,
+            format!("GitHub PR mutation failed: {outcome:?}"),
         )),
     }
 }
