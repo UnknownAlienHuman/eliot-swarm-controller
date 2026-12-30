@@ -71,6 +71,10 @@ impl ClaudeMcpConfigFile {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    pub fn owner_rules_path(&self) -> PathBuf {
+        self.path.with_file_name("owner-rules.md")
+    }
 }
 
 fn validate_agent_mcp_url(url: &str) -> Result<()> {
@@ -90,6 +94,7 @@ fn validate_agent_mcp_url(url: &str) -> Result<()> {
 
 impl Drop for ClaudeMcpConfigFile {
     fn drop(&mut self) {
+        let _ = fs::remove_file(self.owner_rules_path());
         let _ = fs::remove_file(&self.path);
     }
 }

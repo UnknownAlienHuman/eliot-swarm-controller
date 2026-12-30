@@ -73,12 +73,39 @@ pub(crate) fn sweep(root: &Path, policy: &SecretPolicy) -> Result<()> {
             }
             continue;
         }
-        if let Some(owner) = name.strip_prefix("temp-")
-            && expired(&path, fs::Metadata::is_dir)
-            && matches!(
-                readers.read(|store| store.runtime_temp_unused(owner)),
-                Ok(true)
-            )
+        let old = expired(&path, fs::Metadata::is_dir);
+        let unused = if let Some(owner) = name.strip_prefix("temp-") {
+            if !old {
+                continue;
+            }
+            readers.read(|s| s.runtime_temp_unused(owner))
+        } else if let Some((owner, tail)) = name.split_once("-g")
+            && let Some((generation, suffix)) = tail.split_once('-')
+            && let Ok(generation) = generation.parse::<i64>()
+        {
+            if suffix != "agy" {
+                // Other plugins may keep files here. Retire only Claude's launch file.
+                let rules = path.join("owner-rules.md");
+                if old
+                    && eliot_core::parse_mutation_id(suffix).is_ok()
+                    && rules.is_file()
+                    && matches!(
+                        readers.read(|s| s.runtime_generation_unused(owner, generation)),
+                        Ok(true)
+                    )
+                {
+                    if let Err(error) = fs::remove_file(rules) {
+                        log_failure(policy, &path, error);
+                    }
+                    let _ = fs::remove_dir(path);
+                }
+                continue;
+            }
+            readers.read(|s| s.runtime_session_unused(owner, generation, old))
+        } else {
+            continue;
+        };
+        if matches!(unused, Ok(true))
             && let Err(error) =
                 crate::platform::script_file::cleanup::remove_dir_all(&plugins, &path)
         {

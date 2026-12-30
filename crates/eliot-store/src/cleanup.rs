@@ -25,7 +25,7 @@ impl Store {
         Ok(settled && self.task_writer_stopped(id)?)
     }
 
-    fn runtime_generation_unused(&self, id: &str, generation: i64) -> Result<bool> {
+    pub fn runtime_generation_unused(&self, id: &str, generation: i64) -> Result<bool> {
         let num = parse_agent_id(id)?;
         let finished: bool = db!(self.connection.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM agents a
@@ -39,6 +39,37 @@ impl Store {
         Ok(finished
             && crate::agent_custody::custody_blocker_tx(&self.connection, num, false, None)?
                 .is_none())
+    }
+
+    pub fn runtime_session_unused(
+        &self,
+        owner: &str,
+        generation: i64,
+        expired: bool,
+    ) -> Result<bool> {
+        // Older Task runtimes named the session directory after the Attempt.
+        let attempt = if core::parse_mutation_id(owner).is_ok() {
+            if !expired {
+                return Ok(false);
+            }
+            owner.to_owned()
+        } else if let Some(scope) = self.agent_task_scope(parse_agent_id(owner)?)? {
+            scope.attempt_id
+        } else {
+            // Continue can use the original directory across several generations.
+            return Ok(expired
+                && self.runtime_generation_unused(owner, generation)?
+                && self
+                    .get_agent(owner)?
+                    .is_none_or(|a| a.native_scope.is_none()));
+        };
+        let finished: bool = db!(self.connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM task_attempts a JOIN tasks t ON t.id=a.task_id
+             WHERE a.attempt_id=?1 AND t.status NOT IN ('done','cancelled'))",
+            [&attempt],
+            |row| row.get(0)
+        ));
+        Ok(finished && self.task_runtime_unused(&attempt)?)
     }
 
     pub fn runtime_temp_unused(&self, owner: &str) -> Result<bool> {

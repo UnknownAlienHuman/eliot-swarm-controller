@@ -196,7 +196,7 @@ pub(super) fn prepare(
             file.path().into(),
         ]);
         if let Some(rules) = &params.owner_rules {
-            let path = instance.join("owner-rules.md");
+            let path = file.owner_rules_path();
             std::fs::write(&path, rules).map_err(|_| {
                 Error::new(ErrorCode::PlatformIo, "Cannot write Claude owner rules")
             })?;
