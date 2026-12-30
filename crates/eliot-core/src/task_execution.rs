@@ -301,6 +301,10 @@ pub enum AttemptRole {
 }
 
 impl AttemptRole {
+    pub fn requires_reading(self) -> bool {
+        matches!(self, Self::Executor | Self::Manager)
+    }
+
     pub fn matches_task(self, status: TaskStatus, held_reason: Option<&str>) -> bool {
         match self {
             Self::Executor => matches!(status, TaskStatus::Claimed | TaskStatus::Running),
@@ -1764,7 +1768,10 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::EnterAnalysis { scope, stop_op_id } => {
             let attempt = current_attempt_mut(&mut state, scope)?;
             match (attempt.role, attempt.status) {
-                (AttemptRole::Executor, AttemptStatus::Running | AttemptStatus::Starting) => {
+                (role, AttemptStatus::Running | AttemptStatus::Starting)
+                    if role == AttemptRole::Executor
+                        || (role == AttemptRole::Manager && hold == Some("children")) =>
+                {
                     intents.push(request_stop(attempt, stop_op_id, "analysis")?);
                 }
                 (AttemptRole::Executor, AttemptStatus::Parked | AttemptStatus::Stopping) => {}

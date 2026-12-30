@@ -1,4 +1,4 @@
-//! The executor must read its sources and report the assigned result.
+//! Required reading and missing reports.
 use super::*;
 use crate::tasks::{MISSING_REPORT_STOP, PENDING_TASK_DONE};
 use eliot_core::{
@@ -121,10 +121,13 @@ pub(super) fn document_stop_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
     agent: &Agent,
-    turn: &str,
-    steer: bool,
+    role: AttemptRole,
+    ended_turn: Option<&str>,
     now: i64,
 ) -> Result<Option<Change<TaskStopCallbackResponse>>> {
+    if !role.requires_reading() {
+        return Ok(None);
+    }
     let (compacted, unread) = unread_documents(tx, scope, agent)?;
     let mut counters = read_detector_counters(tx, &scope.task)?;
     if unread.is_empty() {
@@ -147,17 +150,20 @@ pub(super) fn document_stop_tx(
     tasks::set_task_detector_counters_tx(tx, scope, counters)?;
     let action = if !block {
         "analysis"
-    } else if steer {
+    } else if ended_turn.is_some() {
         "steer"
     } else {
         "block"
     };
+    let turn = ended_turn
+        .or(agent.active_turn.as_deref())
+        .unwrap_or_default();
     let stop = insert_task_event(
         tx,
         now,
         "task.stop",
         &scope.task,
-        json!({"scope":scope,"turn_id":turn,"role":"executor","reason":"unread_documents",
+        json!({"scope":scope,"turn_id":turn,"role":role,"reason":"unread_documents",
             "unread":unread,"action":action,"stop_blocks":counters.stop_blocks}),
     )?;
     let mut events = vec![stop];
@@ -166,7 +172,7 @@ pub(super) fn document_stop_tx(
             "Read each of these documents in full before submitting: {}. For large files, use consecutive Read pages, Get-Content -Encoding utf8 FILE | Select-Object -Skip N -First M (start at 0, omit -First on the last page), or sed -n '1,100p' FILE then sed -n '101,$p' FILE.",
             unread.join(", ")
         );
-        if steer {
+        if ended_turn.is_some() {
             transitions::request_input_tx(tx, &scope.attempt_id, &reason)?;
         }
         TaskStopCallbackResponse::Block { reason }
@@ -321,8 +327,9 @@ pub(crate) fn settle_observed_report_tx(
             if earliest_pending_send(tx, parse_agent_id(&agent.id)?, agent.generation)?.is_some() {
                 return Ok(Vec::new());
             }
-            if attempt.role == AttemptRole::Executor
-                && let Some(stop) = document_stop_tx(tx, scope, &agent, turn_id, true, now)?
+            if outcome == core::TurnOutcome::Success
+                && let Some(stop) =
+                    document_stop_tx(tx, scope, &agent, attempt.role, Some(turn_id), now)?
             {
                 return Ok(stop.events);
             }

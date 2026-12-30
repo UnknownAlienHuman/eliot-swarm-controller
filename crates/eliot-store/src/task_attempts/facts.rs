@@ -165,10 +165,8 @@ impl Store {
             if let Some(agent) = &agent
                 && (kind == TaskFactKind::Done || !detector::pending_done(tx, &scope.task)?)
                 && let Some(attempt) = load_task_execution_state_on(tx, &scope.task)?.current_attempt
-                && attempt.role == AttemptRole::Executor && attempt.status == AttemptStatus::Running
-                && let Some(stop) = detector::document_stop_tx(
-                    tx, scope, agent, agent.active_turn.as_deref().unwrap_or_default(), false, now,
-                )?
+                && attempt.status == AttemptStatus::Running
+                && let Some(stop) = detector::document_stop_tx(tx, scope, agent, attempt.role, None, now)?
             {
                 let value = TaskFactReceipt { scope: receipt_scope, seq: stop.events[0].seq, stop: Some(stop.value) };
                 insert_task_admission_tx(tx, &request.id, "task-runtime", method, &digest, &scope.task, &value, now)?;

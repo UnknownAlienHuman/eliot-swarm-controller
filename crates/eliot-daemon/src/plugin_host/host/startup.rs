@@ -335,9 +335,7 @@ impl PluginHost {
                 Ok(store
                     .task_execution_projection(&scope.task)?
                     .0
-                    .filter(|a| {
-                        a.id == scope.attempt_id && a.role == eliot_core::AttemptRole::Executor
-                    })
+                    .filter(|a| a.id == scope.attempt_id && a.role.requires_reading())
                     .map(|_| scope))
             })?
         {

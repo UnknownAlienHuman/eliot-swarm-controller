@@ -381,7 +381,8 @@ impl Router {
                     .read(|snapshot| snapshot.task_manager_plan_context(scope))?;
                 crate::work_truth::check_record(&context, &self.secret_policy_snapshot())?;
                 format!(
-                    "Read the Task definition below, including the original request and goal, and plan without editing project files. \
+                    "First read each file listed in definition.required_sources and docs/swarm/ARCHITECTURE.md (if present) in full, using a separate Read, cat or Get-Content -Raw call per file. \
+                 Plan from the original request and goal below without editing project files. \
                  Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
                  Use task_id {}, rev {}, gen {}, and attempt_id {}. \
                  Include the original criterion IDs each child covers. \
@@ -441,7 +442,7 @@ impl Router {
                 let binding = &attempt.route_binding;
                 let profile = self.task_process_profile(binding).await?;
                 let profile = self.resolve_task_profile(binding, profile).await?;
-                let architecture = attempt.role == AttemptRole::Executor
+                let architecture = attempt.role.requires_reading()
                     && Path::new(&workspace)
                         .join(eliot_core::api::TaskDefinition::ARCHITECTURE)
                         .is_file();

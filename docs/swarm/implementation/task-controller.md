@@ -14,7 +14,7 @@ Project managers can use `task.resume`, not the Owner-only `task.infra_fixed`. R
 
 An Owner stop pauses the Task as **Stopped by you** and must not schedule another Attempt. Other Agent exits follow the existing recovery and scheduling path. Resume clears the owner pause. Project-manager reassignment changes authorization and routing without replacing or renaming existing Agents; concurrent Tasks keep their own Attempt scope.
 
-The [required reading check](hooks.md) runs before accepting executor output and before asking for a missing report. After a failed or interrupted turn, an idle executor continues once unless stopped or another input is pending. A second failure, a lost or refused input with no turn, or a provider limit uses [route fallback and retry deadlines](routing.md).
+Store [checks reading](hooks.md) before accepting or requesting a manager's plan or executor's result. After a failed or interrupted turn, an idle executor continues once unless stopped or another input is pending. A second failure, a lost or refused input with no turn, or a provider limit uses [route fallback and retry deadlines](routing.md).
 
 ## Steering
 

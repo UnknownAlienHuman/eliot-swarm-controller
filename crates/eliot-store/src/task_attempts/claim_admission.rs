@@ -322,11 +322,12 @@ pub(super) fn accepted_task_plan_reply(id: &str) -> TaskPlanResponse {
     }
 }
 
-pub(super) fn admit_task_plan_tx(
+pub(super) fn record_task_plan_tx(
     tx: &Transaction<'_>,
     request: &TaskPlanRequest,
     principal: &str,
     analysis: Option<AnalysisSplitPlan>,
+    rejection: Option<String>,
     now: i64,
 ) -> Result<TaskPlanResponse> {
     if crate::command_binding(tx, &request.id)?.is_some() || crate::write_exists(tx, &request.id)? {
@@ -336,9 +337,14 @@ pub(super) fn admit_task_plan_tx(
         ));
     }
     validate_id_age(&request.id, now)?;
-    validate_task_plan_children(tx, request)?;
-    crate::tasks::write_task_plan_pending_tx(tx, request, analysis.is_some())?;
-    let receipt = accepted_task_plan_reply(&request.id);
+    let mut receipt = accepted_task_plan_reply(&request.id);
+    if let Some(reason) = rejection {
+        receipt.status = TaskPlanStatus::Rejected;
+        receipt.reason = Some(reason);
+    } else {
+        validate_task_plan_children(tx, request)?;
+        crate::tasks::write_task_plan_pending_tx(tx, request, analysis.is_some())?;
+    }
     let payload = serde_json::to_value(request)
         .map_err(|_| Error::new(ErrorCode::Internal, "Task plan could not be encoded"))?;
     crate::tasks::insert_task_admission_tx(

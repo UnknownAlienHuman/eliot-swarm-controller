@@ -85,7 +85,19 @@ impl Store {
                 },
             )?;
             require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
-            let receipt = admit_task_plan_tx(tx, request, &principal, None, now)?;
+            if let Some(agent) = task_agent_on(tx, &scope.attempt_id)?
+                && let Some(stop) = detector::document_stop_tx(tx, scope, &agent, AttemptRole::Manager, None, now)?
+            {
+                let reason = match stop.value {
+                    core::TaskStopCallbackResponse::Block { reason } =>
+                        format!("{reason} Resubmit task.plan with a new id."),
+                    core::TaskStopCallbackResponse::Continue =>
+                        format!("Task sent for independent analysis. Unread: {}", stop.events[0].data["unread"]),
+                };
+                let value = record_task_plan_tx(tx, request, &principal, None, Some(reason), now)?;
+                return Ok(Change { value, events: stop.events });
+            }
+            let receipt = record_task_plan_tx(tx, request, &principal, None, None, now)?;
             let mut events = persist_task_execution_transition_tx(tx, &transition, now)?;
             events.push(insert_task_event(
                 tx, now, "task.plan_pending", &scope.task, json!({"task_id":scope.task,"scope":scope,"plan_pending_id":receipt.plan_pending_id}),
@@ -156,17 +168,24 @@ impl Store {
                 Ok(json!({"proposals":proposals,"next_after":null}))
             }
             TaskPlanSection::Proposal { id, after } => {
-                let proposal: Option<(String, i64)> =
+                // An admitted manager plan stops its author with the proposal ID.
+                let proposal: Option<(String, i64, bool)> =
                     db!(self.connection.query_row(
-                    "SELECT json_extract(receipt,'$.receipt'), created_at FROM task_admissions
-                     WHERE id=?1 AND method='task.plan' AND task_id=?2",
-                    params![id, task_id], |row| Ok((row.get(0)?, row.get(1)?)),
+                    "SELECT p.receipt->'receipt', p.created_at, a.attempt_id IS NULL OR a.stop_op_id IS p.id
+                     FROM task_admissions p LEFT JOIN task_attempts a
+                       ON a.attempt_id=p.receipt->'request'->>'attempt_id' AND a.role='manager'
+                     WHERE p.id=?1 AND p.method='task.plan' AND p.task_id=?2",
+                    params![id, task_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 ).optional());
-                let (raw, created_at) = proposal.ok_or_else(|| {
+                let (raw, created_at, admitted) = proposal.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Task plan proposal not found")
                 })?;
                 let current = decode_task_plan_reply(&raw, id)?;
-                let initial = accepted_task_plan_reply(id);
+                let initial = if !admitted && current.status == TaskPlanStatus::Rejected {
+                    current.clone()
+                } else {
+                    accepted_task_plan_reply(id)
+                };
                 let mut query = db!(self.connection.prepare_cached(
                     "SELECT seq,ts,json_extract(data,'$.receipt') FROM events
                      WHERE kind='task.plan_replayed' AND seq>?1

@@ -380,7 +380,7 @@ fn admit_analysis_split_tx(
         full_next_child_set: body,
     };
     request.validate()?;
-    let receipt = admit_task_plan_tx(
+    let receipt = record_task_plan_tx(
         tx,
         &request,
         &format!("analysis:{}", scope.attempt_id),
@@ -390,6 +390,7 @@ fn admit_analysis_split_tx(
             source_attempt_id,
             approval: None,
         }),
+        None,
         now,
     )?;
     Ok(receipt.plan_pending_id)
