@@ -4,7 +4,7 @@ use crate::projects::verify_publication_target;
 use crate::{Connection, Error, ErrorCode, OptionalExtension, Result, core};
 use eliot_core::{
     CommandScope, ProcessIdentity,
-    api::{PublicationTarget, SecretScanKey, TaskPublicationMode},
+    api::{PublicationTarget, TaskPublicationMode},
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,15 +17,13 @@ pub struct TaskCheckpointInput {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "phase", rename_all = "snake_case")]
 pub enum TaskCheckpointPhase {
     Pin,
     Pinned,
     PinFailed,
     Send {
         expected_old: Option<String>,
-        scan_key: SecretScanKey,
-        scan_receipt: String,
     },
     Release {
         observed_tip: String,
@@ -37,7 +35,7 @@ pub enum TaskCheckpointPhase {
         reason: TaskCheckpointDisposition,
     },
     Retained {
-        reason: TaskCheckpointDisposition,
+        reason: String,
     },
     PublishedRetained {
         observed_tip: String,
@@ -50,9 +48,6 @@ pub enum TaskCheckpointPhase {
 pub enum TaskCheckpointDisposition {
     ScopeChanged,
     ScopeDenied,
-    ScanFinding,
-    ScanUnavailable,
-    ScanChanged,
     SendAdmissionChanged,
     LeaseRejected,
     RemoteRejected,
@@ -117,26 +112,6 @@ impl TaskCheckpointInput {
 
 /// If this operation names a checkpoint, never fall back to ordinary
 /// Candidate authority, even after revocation or phase advancement.
-pub(crate) fn checkpoint_scan_authorized_on(
-    conn: &Connection,
-    scope: &CommandScope,
-    key: &SecretScanKey,
-) -> Result<Option<bool>> {
-    let Some(step) = checkpoint_step_on(conn, &scope.op_id)? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        step.input.scope == *scope
-            && step.phase == TaskCheckpointPhase::Pinned
-            && !step.sender_armed
-            && step.sender_process.is_none()
-            && key.base == step.input.workspace.comparison_base
-            && key.tree == step.input.tree
-            && key.tip == step.tip
-            && checkpoint_authorized(conn, &step.input, &step.transport)?,
-    ))
-}
-
 pub(crate) fn checkpoint_authorized(
     conn: &Connection,
     input: &TaskCheckpointInput,

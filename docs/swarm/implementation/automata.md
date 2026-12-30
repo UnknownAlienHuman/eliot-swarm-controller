@@ -19,7 +19,6 @@
 
 **Статус.** Целевые переходы обновлены 02.12.2026.
 
-**Неподключённый переход, сверка 09.12.2026.** Строки unblocked ниже остаются целевыми: действующего wire-метода task.unblock и соответствующего входа reducer нет. Owner pause, infra и Gate уже имеют свои способы продолжения. Для подтверждённого локального результата blocked:secret_scan и infra:secret_scan повторная проверка идёт через существующие Task control и CheckRun. Она не открывает текущий результат до подтверждённой чистой квитанции. Analyst, cloud import, publication Gate и потерянная custody не переходят на этот путь; [P9g](../backlog.md#p9-точный-вход-и-восстановление) остаётся открытым.
 
 ---
 
@@ -127,11 +126,8 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `continue_false_done` | task controller receives custody proof after a false done | running |
 | `report_missing` | The same-session report request ended without a result or was proven undeliverable | running, review |
 | `check_outcome_unknown` | check runner lacks proof of a CheckRun outcome | checking |
-| `cloud_result` | cloud plugin: terminal status всегда закрывает Attempt; immutable result import/SecretScan может быть retried из held(infra) по тому же provider terminal id | running, held |
+| `cloud_result` | cloud plugin: terminal status всегда закрывает Attempt; immutable result import may be retried из held(infra) по тому же provider terminal id | running, held |
 | `checks_red` | project check runner or Task result scope verification | checking |
-| `secret_scan_finding` | Betterleaks reports a finding for the frozen Git range | checking, held |
-| `secret_scan_recovered` | A durable Owner-requested scan passed for that exact local result | held |
-| `secret_scan_unavailable` | Betterleaks cannot provide a settled result for the frozen Git range | checking, held |
 | `checks_green` | task controller: все configured required checks passed либо набор явно пуст в текущем workflow | checking |
 | `check_infra` | раннер упал | checking |
 | `review_accept` | ревьюер | review |

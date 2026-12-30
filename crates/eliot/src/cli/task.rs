@@ -699,17 +699,10 @@ fn print_task_detail(response: &TaskGetResponse, detail: &eliot_core::api::TaskD
         }
         for wip in &attempt.stop_wips {
             outln!(
-                "    Stop WIP {:?} proof {:?} at {} parent {} commit {} ref {} scope {:?}",
-                wip.status,
-                wip.proof_kind,
-                wip.settled_at_ms,
+                "    Stop WIP parent {} commit {}",
                 wip.parent_oid,
                 wip.commit_oid,
-                wip.reference,
-                wip.scope,
             );
-            let scan = serde_json::to_string(&wip.scan).unwrap_or_else(|_| "unknown".to_owned());
-            outln!("      Secret scan {scan}");
         }
         if attempt.turns_truncated {
             outln!("    Earlier turn receipts are omitted.");

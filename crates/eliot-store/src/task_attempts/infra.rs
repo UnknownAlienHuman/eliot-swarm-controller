@@ -146,28 +146,9 @@ impl Store {
         }
         self.task_write(|tx| {
             admission.commit_with(tx, |tx, _| {
-                let mut event_kind = TASK_INFRA_FIXED_METHOD;
                 // Freeze the exact Stop before resolving the infrastructure repair.
                 let analyst_stop = crate::tasks::analyst_report_repair_on(tx, &request.task_id)?;
-                let state = load_task_execution_state_on(tx, &request.task_id)?;
-                let response = if state.held_reason.as_deref() == Some("infra:secret_scan") {
-                    if state.rev != request.expected_rev {
-                        return Err(Error::new(
-                            ErrorCode::StaleRevision,
-                            "Task revision changed before scan retry",
-                        ));
-                    }
-                    super::super::check_runs::reserve_local_secret_scan_retry_tx(
-                        tx,
-                        &state,
-                        "infra:secret_scan",
-                        &request.id,
-                    )?;
-                    event_kind = "task.secret_scan_retry_requested";
-                    task_infra_response(tx, request)?
-                } else {
-                    recover_task_infra_tx(tx, request, None, now)?
-                };
+                let response = recover_task_infra_tx(tx, request, None, now)?;
                 let mut events = Vec::new();
                 if let Some(stop_id) = analyst_stop {
                     events.push(insert_task_event(
@@ -184,7 +165,7 @@ impl Store {
                     receipt: admission_response(&response)?,
                     requeue: response.status == TaskStatus::Queued,
                     response,
-                    event_kind,
+                    event_kind: TASK_INFRA_FIXED_METHOD,
                     events,
                 })
             })

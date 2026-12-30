@@ -252,17 +252,6 @@ impl Store {
                         "Task Workspace must retain the exact rejected Candidate and comparison base"));
                 }
             }
-            // An edit changes the revision, not the contents of the handed-off tip.
-            if let Some(handoff) = handoff
-                && let Some(detail) = db!(tx.query_row(
-                    "SELECT coalesce(findings,'Secret detected in the saved commit.') FROM check_runs
-                     WHERE task_id=?1 AND check_id='secret_scan' AND status='failed' AND reason='secret_found'
-                       AND json_extract(command,'$.tip')=?2 ORDER BY finished_at DESC LIMIT 1",
-                    params![scope.task, handoff.tip], |row| row.get::<_, String>(0),
-                ).optional())
-            {
-                return Err(Error::new(ErrorCode::NotAllowed, format!("{} {detail}", tasks::HANDOFF_WITHHELD)));
-            }
             let worktree_identity = copy_from.map(|prior| {
                 let source = &prior.scope;
                 let cleanup_open: bool = tx.query_row(
@@ -443,8 +432,7 @@ pub(crate) fn task_cleanup_workspace_on(
         && (custody.attempt.status != AttemptStatus::Lost
             || custody.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
         && workspace_writer_stopped(&custody, intent.process_identity.as_ref())
-        && !unresolved
-        && !super::super::check_runs::local_scan_custody_open_on(conn, scope)?;
+        && !unresolved;
     Ok((custody, archive, quiescent))
 }
 
@@ -598,9 +586,6 @@ fn workspace_predecessor(
             return Err(unproven());
         }
         return Ok(None);
-    }
-    if super::super::check_runs::local_scan_custody_open_on(conn, &prior)? {
-        return Err(unproven());
     }
     let source = load_task_runtime_intent_on(conn, &prior)?.ok_or_else(unproven)?;
     let workspace = source.workspace.ok_or_else(unproven)?;

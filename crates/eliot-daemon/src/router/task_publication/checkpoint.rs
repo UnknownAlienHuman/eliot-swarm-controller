@@ -1,9 +1,6 @@
 //! Checkpoint preparation inside the existing Task publication owner.
 use super::*;
-use eliot_core::api::SecretScanKey;
-use eliot_store::{
-    SecretScanOutcome, TaskCheckpointDisposition, TaskCheckpointPhase, TaskCheckpointStep,
-};
+use eliot_store::{TaskCheckpointDisposition, TaskCheckpointPhase, TaskCheckpointStep};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CheckpointProgress {
@@ -109,12 +106,8 @@ impl Router {
                 // Without a committed no-effect reply, recovery is read-only.
                 self.read_checkpoint_origin(&step, shutdown).await
             }
-            TaskCheckpointPhase::Send {
-                expected_old,
-                scan_key,
-                ..
-            } => {
-                self.send_prepared_checkpoint(&step, expected_old.as_deref(), scan_key, shutdown)
+            TaskCheckpointPhase::Send { expected_old } => {
+                self.send_prepared_checkpoint(&step, expected_old.as_deref(), shutdown)
                     .await
             }
             TaskCheckpointPhase::PinFailed
@@ -158,11 +151,6 @@ impl Router {
                 TaskCheckpointDisposition::ScopeDenied
             }
             ErrorCode::Conflict => TaskCheckpointDisposition::UnrecognizedRemoteTip,
-            ErrorCode::Unavailable
-                if error.failure_where.as_deref() == Some("task.checkpoint.scan_prepare") =>
-            {
-                TaskCheckpointDisposition::ScanUnavailable
-            }
             _ => return Err(error),
         };
         self.retain_checkpoint(step, None, reason).await
@@ -199,36 +187,15 @@ impl Router {
     ) -> Result<CheckpointProgress> {
         self.checkpoint_current_workspace(step).await?;
         let id = &step.input.scope.op_id;
-        let Some((key, outcome)) = self
-            .scan_pinned_task_checkpoint(id.clone(), shutdown.clone())
-            .await?
-        else {
-            return Ok(CheckpointProgress::Waiting);
-        };
-        let (old, paths) = match outcome {
-            SecretScanOutcome::Passed => {
-                // The executor can push while the scan runs. Observe origin
-                // only when we are ready to freeze the lease.
-                let git = PublicationGit::open(&step.transport, shutdown).await?;
-                let old = git.branch_tip(&step.input.workspace.head_ref).await?;
-                self.checkpoint_fast_forward(step, &git, old.as_deref())
-                    .await?;
-                let base = &step.input.workspace.comparison_base;
-                let main = git.checkpoint_main(base, old.is_none()).await?;
-                let mut paths = git.checkpoint_history_paths(base, &step.tip, &main).await?;
-                let policy = self.secret_policy_snapshot();
-                paths.retain(|path| !policy.contains_sensitive_output(path));
-                (old, paths)
-            }
-            // Store checks the failed receipt for this exact key and retains
-            // the pin together with the notification to the live executor.
-            SecretScanOutcome::Finding(_) => (None, Vec::new()),
-            SecretScanOutcome::Unavailable => {
-                return self
-                    .retain_checkpoint(step, None, TaskCheckpointDisposition::ScanUnavailable)
-                    .await;
-            }
-        };
+        let git = PublicationGit::open(&step.transport, shutdown).await?;
+        let old = git.branch_tip(&step.input.workspace.head_ref).await?;
+        self.checkpoint_fast_forward(step, &git, old.as_deref())
+            .await?;
+        let base = &step.input.workspace.comparison_base;
+        let main = git.checkpoint_main(base, old.is_none()).await?;
+        let mut paths = git.checkpoint_history_paths(base, &step.tip, &main).await?;
+        let policy = self.secret_policy_snapshot();
+        paths.retain(|path| !policy.contains_sensitive_output(path));
         let mail = self
             .inner
             .store
@@ -237,29 +204,34 @@ impl Router {
             .prepare_task_checkpoint_send(
                 id,
                 old.as_deref(),
-                &key,
                 &paths,
                 self.inner.mail.limits(),
                 now_ms(),
             )?;
         if let Some(mail) = mail {
-            if !mail.events.is_empty() {
-                self.publish_locked(&mail.events);
-                self.signal_progress();
-                let router = self.clone();
-                tokio::spawn(async move { router.wake_recipients(&mail.value).await });
-            }
+            self.publish_checkpoint_mail(mail);
             return Ok(CheckpointProgress::Advanced);
         }
         self.retain_checkpoint(step, None, TaskCheckpointDisposition::SendAdmissionChanged)
             .await
     }
 
+    fn publish_checkpoint_mail(
+        &self,
+        mail: eliot_store::Change<eliot_core::api::MailSendResponse>,
+    ) {
+        if !mail.events.is_empty() {
+            self.publish_locked(&mail.events);
+            self.signal_progress();
+            let router = self.clone();
+            tokio::spawn(async move { router.wake_recipients(&mail.value).await });
+        }
+    }
+
     async fn send_prepared_checkpoint(
         &self,
         step: &TaskCheckpointStep,
         expected_old: Option<&str>,
-        scan_key: &SecretScanKey,
         shutdown: watch::Receiver<bool>,
     ) -> Result<CheckpointProgress> {
         self.checkpoint_current_workspace(step).await?;
@@ -286,22 +258,37 @@ impl Router {
         self.checkpoint_fast_forward(step, &git, expected_old)
             .await?;
         require_exact_pin(step).await?;
-        let prepared = prepare_checkpoint_scan(step).await?;
+        let main = git
+            .checkpoint_main(
+                &step.input.workspace.comparison_base,
+                expected_old.is_none(),
+            )
+            .await?;
+        let scan = git
+            .scan_outgoing(
+                &step.transport.common_dir,
+                &main,
+                Some((&step.tip, expected_old)),
+                None,
+                self.secret_policy_snapshot(),
+            )
+            .await;
         if publication_stopping(&shutdown) {
             return Ok(CheckpointProgress::Waiting);
         }
-        if prepared.key != *scan_key {
-            return self
-                .retain_checkpoint(step, None, TaskCheckpointDisposition::ScanChanged)
-                .await;
+        if let Err(error) = scan {
+            let mail = self.inner.store.admission().await.reject_task_checkpoint(
+                step,
+                &error.message,
+                self.inner.mail.limits(),
+                now_ms(),
+            )?;
+            self.publish_checkpoint_mail(mail);
+            return Ok(CheckpointProgress::Terminal);
         }
         let scope = &step.input.scope;
-        let lease = IntegrationLease::for_checkpoint_send(
-            &self.inner.store,
-            &scope.op_id,
-            boot_id()?,
-            prepared.key,
-        );
+        let lease =
+            IntegrationLease::for_checkpoint_send(&self.inner.store, &scope.op_id, boot_id()?);
         // Only the exact, native zero-effect rejection can settle without
         // readback. Success and uncertain replies still need the frozen origin.
         let sent = git
@@ -464,73 +451,6 @@ impl Router {
         }
         Ok(())
     }
-
-    pub(super) async fn scan_pinned_task_checkpoint(
-        &self,
-        id: String,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Option<(SecretScanKey, SecretScanOutcome)>> {
-        if publication_stopping(&shutdown) {
-            return Ok(None);
-        }
-        let read = async || {
-            self.read_snapshot({
-                let id = id.clone();
-                move |store| store.task_checkpoint_step(&id)
-            })
-            .await
-        };
-        let Some(step) = read().await? else {
-            return Ok(None);
-        };
-        if step.phase != TaskCheckpointPhase::Pinned {
-            return Ok(None);
-        }
-        let lock = self.inner.workspaces.check_lock(&step.transport.common_dir);
-        let _scan = lock.lock().await;
-        if publication_stopping(&shutdown) || read().await?.as_ref() != Some(&step) {
-            return Ok(None);
-        }
-        require_exact_pin(&step).await?;
-        let prepared = prepare_checkpoint_scan(&step).await?;
-        let outcome = self
-            .run_task_scan(
-                &step.input.scope,
-                &prepared,
-                self.secret_policy_snapshot(),
-                shutdown,
-            )
-            .await?;
-        if outcome == Some(SecretScanOutcome::Passed) {
-            require_exact_pin(&step).await?;
-        }
-        Ok(outcome.map(|outcome| (prepared.key, outcome)))
-    }
-}
-
-async fn prepare_checkpoint_scan(step: &TaskCheckpointStep) -> Result<PreparedSecretScan> {
-    PreparedSecretScan::for_publication(
-        &step.transport.canonical_checkout,
-        &step.transport.common_dir,
-        [
-            &step.input.workspace.comparison_base,
-            &step.input.tree,
-            &step.tip,
-        ],
-        None,
-        None,
-    )
-    .await
-    .map_err(|error| {
-        if error.code == ErrorCode::Unavailable {
-            // No scanner has been admitted by preparation. Retain the exact
-            // pin rather than occupying the repository slot with an unsendable
-            // checkpoint. Scanner and sender custody are rechecked in Store.
-            error.with_where("task.checkpoint.scan_prepare")
-        } else {
-            error
-        }
-    })
 }
 
 async fn require_exact_pin(step: &TaskCheckpointStep) -> Result<()> {

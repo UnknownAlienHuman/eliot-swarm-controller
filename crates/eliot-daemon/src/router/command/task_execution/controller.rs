@@ -1385,9 +1385,7 @@ impl Router {
                 .await
                 .map(|_| true),
             TaskDispatch::Result(..) => self.drive_task_result(task, shutdown).await,
-            TaskDispatch::Analysis(_) => {
-                self.claim_task_analyst(task, shutdown).await.map(|_| true)
-            }
+            TaskDispatch::Analysis(_) => self.claim_task_analyst(task).await.map(|_| true),
             TaskDispatch::Cleanup(scope, ..) => {
                 workspaces.cleanup_task_workspace(&scope, shutdown).await
             }

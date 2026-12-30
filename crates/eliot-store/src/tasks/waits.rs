@@ -319,18 +319,6 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will keep the Task held until the recorded infrastructure failure is resolved.",
             None,
         ),
-        "infra:secret_scan" => (
-            "The Task stays held until its frozen range can be scanned.",
-            Some(
-                "Install Betterleaks v2 on the daemon's PATH if missing, or repair the installation and frozen base configuration.",
-            ),
-        ),
-        "blocked:secret_scan" => (
-            "The affected range is held before review, analysis, or publication.",
-            Some(
-                "Remove the secret from the candidate commit range and rotate the exposed credential.",
-            ),
-        ),
         "children" => ("Recheck after child planning or a child outcome.", None),
         "dependency" => ("Recheck when the dependency changes.", None),
         "analysis" => (
@@ -394,10 +382,6 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         ),
         "review_independent_route" => (
             "Swarm will retry reviewer admission when another family has capacity.",
-            None,
-        ),
-        "review_scan_pending" => (
-            "Swarm will admit a reviewer after the frozen Candidate has an exact clean secret scan.",
             None,
         ),
         "gate:dependency" => (

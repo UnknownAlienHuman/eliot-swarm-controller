@@ -473,7 +473,7 @@ fn task_stop_wip_receipts(
     };
 
     let mut query = db!(conn.prepare_cached(
-        "SELECT scope_json,state,updated_at,wip_json FROM task_runtime_intents
+        "SELECT scope_json,state,updated_at,wip_json,json_extract(wip_json,'$.scan') FROM task_runtime_intents
          WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='stop' AND wip_json IS NOT NULL
          ORDER BY updated_at DESC,op_id DESC LIMIT ?4"
     ));
@@ -502,7 +502,11 @@ fn task_stop_wip_receipts(
             reference: wip.reference(),
             parent_oid: wip.parent,
             commit_oid: wip.commit,
-            scan: wip.scan,
+            scan: db!(row.get::<_, Option<String>>(4))
+                .as_deref()
+                .map(runtime::decode_runtime_json)
+                .transpose()?
+                .unwrap_or_default(),
         });
     }
     Ok((receipts, false))

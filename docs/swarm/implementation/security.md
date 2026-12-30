@@ -2,7 +2,7 @@
 
 **Зачем.** Описать, что именно защищает Swarm на локальной машине одного владельца и какие дополнительные меры можно включить для более строгого deployment.
 
-**Владеет.** Ссылками на секреты, профилями процессов, правилами сети и MCP, защитой проекта и каталога данных, сканированием коммитов и текстовых записей.
+**Владеет.** Ссылками на секреты, профилями процессов, правилами сети и MCP, защитой проекта и каталога данных, проверкой исходящих коммитов перед push.
 
 **Вход.** Role, Attempt, зарегистрированный Project, закреплённый Route, конфигурация и Candidate.
 
@@ -36,7 +36,7 @@ Git runs in the registered checkout with the owner's normal Git login. Swarm doe
 - Attempt-scoped credential у runtime и проверка ОС identity нужны для адресации и защиты от старых/случайных запросов. Если тот же пользователь владеет агентским shell, это не защита от произвольного кода этого shell.
 - Remote MCP — доступ внешнего клиента к Swarm — по умолчанию выключен; его можно включить отдельно от local Project. Это не меняет настройки native MCP-серверов, tools, subagents и permission mode, выбранные владельцем в харнессе. Swarm не отключает их молча и не добавляет второе approval к действию, уже разрешённому выбранной native policy. Их использование агентом остаётся в пределах доверия к same-user процессу.
 - Если запрос выходит за явно выбранные владельцем полномочия Swarm, он показывается владельцу через поддерживаемый UI/путь харнесса и не auto-approve-ится или расширяется Swarm. Здесь не вводится новая глобальная permission policy; локальная shell-команда всё равно исполняется в пределах доступа пользователя.
-- SecretScan проверяет коммиты до reviewer и публикации, Note и journal перед записью, а облачную ветку после fetch и до Candidate. Он не защищает секрет, уже попавший в контекст агента, лог до первого сканирования или данные, отправленные внешнему провайдеру.
+- Проверка перед публикацией не защищает секреты, уже попавшие в контекст агента или к внешнему провайдеру.
 - Секреты и персональные данные редактируются перед логированием. Редактирование — дополнительная мера, не граница хранения.
 
 ## Платформенные границы
@@ -44,7 +44,7 @@ Git runs in the registered checkout with the owner's normal Git login. Swarm doe
 - Unix data directory создаётся с правами 0700; ссылки в каталоге и пути к нему запрещены.
 - Windows data directory использует DACL для пользователя-владельца; reparse points запрещены. Допустимый владелец — текущий пользователь или BUILTIN\\Administrators, если token текущего пользователя содержит группу как enabled либо UAC deny-only; это сохраняет доступ того же администратора из обычного и повышенного CLI. Чужой владелец приводит к отказу с адресной инструкцией восстановления.
 - Windows и Unix проверяют права каталога базы, журналов и временных рабочих каталогов. Родительская DACL/права каталога остаются защитой от других ОС-учёток, но не от процессов того же пользователя.
-- SecretScan uses Betterleaks v2 for local Git detection and disables provider validation and analysis. Detection covers the selected rules and Git range. [Betterleaks v2.0.0-rc.16 scanning guide](https://github.com/betterleaks/betterleaks/blob/v2.0.0-rc.16/docs/scanning.md)
+- [Интегратор](integrator.md) проверяет исходящие коммиты и текст публикации локально через Betterleaks v2 без обращения к провайдерам. При ошибке или находке отправки нет. Из находки видны только файл, строка и правило.
 - Swarm does not enforce shell credential isolation. An explicit request is rejected when saving the profile, never downgraded to ordinary local mode. [Profile requirements](config.md).
 
 ## Отказы и диагностика
@@ -64,7 +64,6 @@ Git runs in the registered checkout with the owner's normal Git login. Swarm doe
 ## Приёмка
 
 - Проверки и публикация работают под учётной записью владельца без отдельной службы.
-- В приемочном сценарии SecretScan не записывает найденное значение в Store, task.md, events, hook output, command output, Note и публикацию. Это не заявляется как защита до первого сканирования или против кода, уже имеющего same-user доступ.
 
 **Зависит от.** [plugins/README.md](plugins/README.md), [plugins/github.md](plugins/github.md), [plugins/cloud-agents.md](plugins/cloud-agents.md), [plugins/checks.md](plugins/checks.md), [hooks.md](hooks.md), [config.md](config.md).
 

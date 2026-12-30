@@ -299,7 +299,6 @@ pub fn reason_words(code: &str) -> String {
         "blocked:owner_stop" => "Paused by you",
         "blocked:route_missing" => "No route is set for this Task",
         "blocked:unclear" => "The Task needs clarification",
-        "blocked:secret_scan" => "A secret was found in the result",
         "blocked:permission" => "A permission is missing",
         "task_claim_blocked_definition" => {
             "The Task definition or its project binding blocks the start"

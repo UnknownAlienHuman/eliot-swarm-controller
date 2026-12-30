@@ -113,35 +113,14 @@ pub(super) fn analysis_admission_on(
         review_author_route(conn, &author)?
     };
     let executor_family = analysis_author_family_on(conn, &executor)?;
-    let workspace = match check_runs::task_scope_workspace_on(conn, &author) {
-        Ok(workspace) => workspace,
-        Err(error)
-            if source_role == AttemptRole::Manager && error.code == ErrorCode::Unavailable =>
-        {
-            // This is a parked diagnosis, not authorization for another Manager.
+    if source_role == AttemptRole::Manager
+        && let Err(error) = check_runs::task_scope_workspace_on(conn, &author)
+    {
+        if error.code == ErrorCode::Unavailable {
             return Ok(None);
         }
-        Err(error) => return Err(error),
-    };
-    let frozen_range = if prior.role == AttemptRole::Reviewer {
-        match tasks::task_result_on(conn, &subject.task_id)? {
-            Some(TaskResult::Change {
-                base, tree, commit, ..
-            }) if base == workspace.base_oid => Some((tree, commit)),
-            Some(TaskResult::NoChange { base_oid, tree, .. }) if base_oid == workspace.base_oid => {
-                Some((tree, base_oid))
-            }
-            Some(TaskResult::Report { .. }) => None,
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Reviewed result does not match the analysis Workspace",
-                ));
-            }
-        }
-    } else {
-        None
-    };
+        return Err(error);
+    }
     Ok(Some(TaskAnalysisAdmission {
         route: TaskRoleAdmission {
             subject: subject.clone(),
@@ -151,15 +130,6 @@ pub(super) fn analysis_admission_on(
         },
         source_scope: author,
         source_role,
-        scan_scope: CommandScope {
-            op_id: prior.id.clone(),
-            task: subject.task_id.clone(),
-            rev: subject.rev,
-            r#gen: prior.r#gen,
-            attempt_id: prior.id.clone(),
-        },
-        workspace,
-        frozen_range,
     }))
 }
 

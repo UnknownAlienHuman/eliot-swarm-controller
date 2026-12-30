@@ -362,7 +362,7 @@ impl WorkspaceManager {
                         && step.can_capture_removal_wip()
                         && git.workspace.detached_cleanup().is_none() =>
                 {
-                    let Some(wip) = self.prepare_workspace_wip(workspace, shutdown).await? else {
+                    let Some(wip) = self.prepare_workspace_wip(workspace).await? else {
                         return Err(error);
                     };
                     if wip.parent != branch_tip {

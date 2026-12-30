@@ -8,14 +8,13 @@ use crate::git_integration::{boot_id, sender_closed};
 pub(crate) mod worker;
 use crate::rpc_latency::StoreChecks as _;
 use crate::scripts::process::{
-    CheckProcessLease, CheckProcessOwner, ProcessCapture, ProcessFailure, ProcessLease,
-    ProcessOutcome, run_check_process,
+    ProcessCapture, ProcessFailure, ProcessLease, ProcessOutcome, run_check_process,
 };
 use eliot_core::api::CheckEvidence;
 use eliot_core::{Error, ErrorCode, Result};
 #[cfg(any(windows, target_os = "linux"))]
 use eliot_plugin::sync::LockExt;
-use eliot_store::{Store, TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun};
+use eliot_store::{TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun};
 use sha2::{Digest, Sha256};
 use std::{num::NonZeroU64, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{OwnedMutexGuard, watch};
@@ -58,13 +57,6 @@ impl CargoCheckTarget {
 }
 
 impl Router {
-    pub(super) fn check_process_lease(&self, owner: CheckProcessOwner) -> ProcessLease {
-        ProcessLease::Check(CheckProcessLease {
-            store: self.inner.store.clone(),
-            owner,
-        })
-    }
-
     pub(super) async fn execute_frozen_check(
         &self,
         phase: CheckPhase<'_>,
@@ -301,30 +293,6 @@ impl Router {
             }
         }
         Ok(())
-    }
-
-    pub(super) async fn watch_check_authority(
-        &self,
-        mut shutdown: watch::Receiver<bool>,
-        current: impl Fn(&Store) -> Result<bool>,
-    ) {
-        let mut events = self.inner.bus.subscribe();
-        let mut probes = tokio::time::interval(Duration::from_secs(1));
-        probes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = shutdown.wait_for(|stop| *stop) => return,
-                event = events.recv() => {
-                    if event.is_ok_and(|event| !event.kind.starts_with("task.")) {
-                        continue;
-                    }
-                }
-                _ = probes.tick() => {}
-            }
-            if !matches!(self.inner.store.read(&current), Ok(true)) {
-                return;
-            }
-        }
     }
 
     pub(super) async fn recover_frozen_check(

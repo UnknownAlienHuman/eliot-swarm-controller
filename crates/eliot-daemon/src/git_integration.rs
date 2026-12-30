@@ -9,8 +9,6 @@ pub(crate) use crate::scripts::process::IntegrationLease;
 use crate::{
     git_monitor::{GitProbe, git_path_argument},
     scripts::process::{
-        CheckProcessLease, CheckProcessOwner, LocalProcessEnvironment, ProcessFailure,
-        ProcessLease, ProcessOutcome,
         retained::{CheckOutcome, run_retained_check},
         run_integration_process_with_input,
     },
@@ -26,24 +24,14 @@ use eliot_core::{
         GitIntegrateCheckClassification, GitIntegrateCheckFailure, GitIntegrateDefinitionArgs,
         GitIntegrateOutcome, GitIntegrateRefUpdate, GitIntegrateStatus,
         MAX_GIT_INTEGRATE_CHECK_TAIL_BYTES, MAX_GIT_INTEGRATE_CONFLICT_PATHS,
-        ProjectRegistrationView, SecretScanKey, is_git_oid, sha256_hex,
+        ProjectRegistrationView, is_git_oid,
     },
 };
 use serde_json::json;
-use std::{
-    ffi::OsStr,
-    fs,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{fs, path::Path, sync::Arc};
 use tokio::sync::watch;
 
 const MAX_CONFLICT_PATH_BYTES: usize = 4 * 1024;
-mod secret_scan;
-pub(crate) use secret_scan::{
-    PreparedSecretScan, prepare_secret_scan, prepare_secret_scan_bound, secret_scan_repository,
-};
-
 pub(crate) struct GitIntegrateExecution {
     pub state: CommandState,
     pub outcome: GitIntegrateOutcome,

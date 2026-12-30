@@ -11,20 +11,10 @@ fn edit_task_execution_tx(
     let active = matches!(state.status, TaskStatus::Claimed | TaskStatus::Running);
     let runtime = if state.status == TaskStatus::Held {
         let aggregate = definition.mode == TaskMode::Aggregate;
-        let mut text = "Read the revised Task definition before continuing.".to_owned();
-        // Read the exact result before the edit clears it. A rescan of an
-        // unchanged revision remains an Owner retry, not an executor turn.
+        let text = "Read the revised Task definition before continuing.".to_owned();
         let result_rework = match state.held_reason.as_deref() {
             Some("infra") if !aggregate => {
                 tasks::legacy_task_scope_repaired_on(tx, task_id, &definition.scope)?
-            }
-            Some(reason @ "blocked:secret_scan")
-                if !aggregate
-                    && check_runs::local_secret_scan_hold_on(tx, &state, reason)?.is_some()
-                    && let Some(detail) = tasks::blocked_scan_finding_on(tx, task_id)? =>
-            {
-                text.push_str(&format!("\n{}", core::fence_untrusted_text(&detail)));
-                true
             }
             _ => false,
         };

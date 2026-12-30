@@ -1531,7 +1531,6 @@ fn require_move_quiescent(
                     && p.repo_common_dir == project.repo_common_dir
                     && p.project == project.id
             })
-            && !check_runs::local_scan_custody_open_on(db, &scope)?
         {
             let starts = task_attempts::cancelled_move_starts_on(db, &scope, &project.id, through)?;
             if starts.first() == Some(&scope)

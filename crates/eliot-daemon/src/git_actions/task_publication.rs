@@ -237,6 +237,7 @@ fn publication_trailers(step: &TaskIntegrationStep) -> String {
     format!("Swarm-Task: {}\nSwarm-Gen: {}", author.task, author.r#gen)
 }
 
+mod secret_scan;
 mod stack;
 pub(crate) use stack::Merge;
 

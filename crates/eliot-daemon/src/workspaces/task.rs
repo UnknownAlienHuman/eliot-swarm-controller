@@ -14,17 +14,11 @@ use eliot_store::{
 };
 
 pub(crate) struct TaskWorkspaceResult {
+    pub base: String,
     pub commit: String,
     pub tree: String,
     pub paths: Vec<String>,
     pub tracked_dirty: bool,
-    pub rework_complete: bool,
-}
-
-pub(crate) struct NewerMainCommits {
-    /// One proven common commit at most per main ref, independent of listing success.
-    pub tips: Vec<String>,
-    pub history: Option<String>,
 }
 
 impl WorkspaceManager {
@@ -194,15 +188,11 @@ impl WorkspaceManager {
         let wip = if let Some(wip) = retained {
             wip
         } else {
-            let Some(mut wip) = self
-                .prepare_workspace_wip(workspace, shutdown.clone())
-                .await?
-            else {
+            let Some(wip) = self.prepare_workspace_wip(workspace).await? else {
                 return Ok(None);
             };
             let plan = wip.prepare_plan()?;
             self.inner.store.apply((&start, identity, plan)).await?;
-            wip.finding = None;
             wip
         };
         if *shutdown.borrow() {
@@ -219,16 +209,12 @@ impl WorkspaceManager {
     async fn prepare_workspace_wip(
         &self,
         workspace: &TaskWorkspaceCustody,
-        shutdown: watch::Receiver<bool>,
     ) -> Result<Option<TaskWip>> {
-        let secrets: Vec<_> = self.inner.secrets.lock_recover().iter().cloned().collect();
         wip::prepare_task_wip(
             workspace,
             self.task_workspace_branch(&workspace.scope, workspace.attempt.role)
                 .await?,
             &self.inner.data_root,
-            Arc::new(SecretPolicy::new(secrets)),
-            shutdown,
         )
         .await
     }
@@ -310,43 +296,65 @@ impl WorkspaceManager {
                 "Task result tree could not be resolved",
             ));
         }
-        let rework_complete = if let Some(rework) = rework {
-            if input.base_oid != rework.required_base {
+        let mut base = input.base_oid.clone();
+        if require_clean {
+            let ancestry = git
+                .workspace_command(
+                    &state.root,
+                    &["merge-base", "--is-ancestor", &base, commit],
+                    None,
+                )
+                .await?;
+            if ancestry.code == 1 || rework.is_some_and(|r| commit == r.rejected_commit) {
                 return Err(problem(
-                    ErrorCode::IdentityChanged,
-                    "Task result comparison base differs from the rejected merge test",
+                    ErrorCode::Conflict,
+                    &format!(
+                        "Merge {base} into this branch, correct the result and submit task.done again."
+                    ),
                 ));
             }
-            if commit == rework.rejected_commit {
-                false
-            } else {
-                let ancestry = git
-                    .workspace_command(
-                        &state.root,
-                        &["merge-base", "--is-ancestor", &input.base_oid, commit],
-                        None,
-                    )
-                    .await?;
-                match ancestry.code {
-                    0 => true,
-                    1 => false,
-                    _ => {
-                        return Err(problem(
-                            ErrorCode::Unavailable,
-                            "Git could not verify that the Task includes the required publication base",
-                        ));
-                    }
-                }
+            if ancestry.code != 0 {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "Git could not verify the Task result base",
+                ));
             }
-        } else {
-            true
-        };
-        let paths = if rework_complete {
-            git.scope_committed(&state.root, &input.base_oid, commit)
-                .await?
-        } else {
-            Vec::new()
-        };
+            // The frozen base may itself be ahead of either local main ref.
+            // Git compares HEAD with the combined history of all three.
+            let refs = git
+                .workspace_command(
+                    &state.root,
+                    &[
+                        "for-each-ref",
+                        "--format=%(objectname)",
+                        "refs/remotes/origin/main",
+                        "refs/heads/main",
+                    ],
+                    None,
+                )
+                .await?;
+            if refs.code != 0 {
+                return Err(problem(ErrorCode::Unavailable, "Git could not read main"));
+            }
+            let mut args = vec!["merge-base", commit, &base];
+            args.extend(
+                std::str::from_utf8(&refs.stdout)
+                    .unwrap_or_default()
+                    .lines(),
+            );
+            let common = git.workspace_command(&state.root, &args, None).await?;
+            base = std::str::from_utf8(&common.stdout)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if common.code != 0 || !eliot_core::api::is_git_oid(&base) {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "Git could not resolve the Task merge base with main",
+                ));
+            }
+        }
+        let paths = git.scope_committed(&state.root, &base, commit).await?;
         // A replacement can carry a copy of the original .git pointer.
         #[cfg(windows)]
         let creation_identity = {
@@ -371,97 +379,8 @@ impl WorkspaceManager {
             tree: tree_oid.to_owned(),
             paths,
             tracked_dirty: state.tracked_dirty,
-            rework_complete,
+            base,
         })
-    }
-
-    /// An ordinary Task result must not carry commits from main after its frozen base.
-    /// Integration rework has a separate, explicitly recorded publication base.
-    /// Local submission inspects the executor worktree holding the result commit.
-    pub(crate) async fn task_result_newer_main_commits(
-        &self,
-        root: &Path,
-        base_oid: &str,
-        commit: &str,
-    ) -> Result<Option<NewerMainCommits>> {
-        let git = GitProbe::new()?;
-        let probe = async |reference: &str| {
-            let main = git
-                .workspace_command(root, &["rev-parse", "--verify", reference], None)
-                .await?;
-            if main.code != 0 {
-                return Ok(None);
-            }
-            let main = std::str::from_utf8(&main.stdout).unwrap_or_default().trim();
-            if !eliot_core::api::is_git_oid(main) {
-                return Err(problem(
-                    ErrorCode::Unavailable,
-                    "Task result main ref could not be verified",
-                ));
-            }
-            let common = git
-                .workspace_command(root, &["merge-base", commit, main], None)
-                .await?;
-            if common.code == 1 {
-                return Ok(None);
-            }
-            if common.code != 0 {
-                return Err(problem(
-                    ErrorCode::Unavailable,
-                    "Task result main ancestry could not be verified",
-                ));
-            }
-            let common = std::str::from_utf8(&common.stdout)
-                .unwrap_or_default()
-                .trim();
-            if !eliot_core::api::is_git_oid(common) {
-                return Err(problem(
-                    ErrorCode::Unavailable,
-                    "Task result main ancestry is unavailable",
-                ));
-            }
-            if common == base_oid {
-                return Ok(None);
-            }
-            let newer = git
-                .workspace_command(
-                    root,
-                    &["merge-base", "--is-ancestor", base_oid, common],
-                    None,
-                )
-                .await?;
-            match newer.code {
-                0 => Ok(Some(common.to_owned())),
-                1 => Ok(None),
-                _ => Err(problem(
-                    ErrorCode::Unavailable,
-                    "Task result frozen-base ancestry could not be verified",
-                )),
-            }
-        };
-        let mut tips = Vec::new();
-        for reference in ["refs/remotes/origin/main", "refs/heads/main"] {
-            match probe(reference).await {
-                Ok(Some(tip)) => tips.push(tip),
-                Ok(None) => {}
-                Err(error) if tips.is_empty() => return Err(error),
-                // A later failure makes the list incomplete but cannot undo a proven rejection.
-                Err(_) => {
-                    return Ok(Some(NewerMainCommits {
-                        tips,
-                        history: None,
-                    }));
-                }
-            }
-        }
-        if tips.is_empty() {
-            return Ok(None);
-        }
-        // Local and remote main can differ. Walk the union once, excluding the
-        // frozen history, so neither Task-only commits nor later main tips appear.
-        tips.dedup();
-        let history = newer_main_history(&git, root, base_oid, &tips).await;
-        Ok(Some(NewerMainCommits { tips, history }))
     }
 
     pub(crate) async fn reconcile_revoked_task_workspace(
@@ -1026,16 +945,15 @@ async fn require_task_wip(
         &[
             "show",
             "-s",
-            "--format=%P %T",
+            "--format=%P",
             "--no-show-signature",
             &wip.commit,
             "--",
         ],
     )
     .await?;
-    let expected = format!("{} {}", wip.parent, wip.scan.tree);
     if output.code != 0
-        || !matches!(std::str::from_utf8(&output.stdout), Ok(fields) if fields.trim() == expected)
+        || !matches!(std::str::from_utf8(&output.stdout), Ok(fields) if fields.trim() == wip.parent)
     {
         return Err(wip_identity_changed());
     }
@@ -1194,57 +1112,6 @@ async fn prove_task_workspace_mutator_exit(
         ErrorCode::Unknown,
         "Task workspace Git custody needs readback",
     ))
-}
-
-async fn newer_main_history(
-    git: &GitProbe,
-    root: &Path,
-    base: &str,
-    tips: &[String],
-) -> Option<String> {
-    // Bound each Git capture even for SHA-256 repositories. Page over the same
-    // immutable tips, never over moving main refs.
-    const PAGE: usize = 8192;
-    let limit = format!("--max-count={PAGE}");
-    let mut history = String::new();
-    let mut count = 0;
-    loop {
-        let skip = format!("--skip={count}");
-        let mut page = None;
-        for command in [
-            &["rev-list"][..],
-            &[
-                "log",
-                "--format=%H",
-                "--no-notes",
-                "--no-show-signature",
-                "--no-color",
-            ],
-        ] {
-            let mut args = command.to_vec();
-            args.extend([limit.as_str(), skip.as_str()]);
-            args.extend(tips.iter().map(String::as_str));
-            args.extend(["--not", base, "--"]);
-            if let Ok(output) = git.workspace_command(root, &args, None).await
-                && output.code == 0
-                && let Ok(text) = String::from_utf8(output.stdout)
-                && (count > 0 || !text.is_empty())
-                && text
-                    .lines()
-                    .all(|oid| oid.len() == base.len() && eliot_core::api::is_git_oid(oid))
-            {
-                page = Some(text);
-                break;
-            }
-        }
-        let page = page?;
-        let rows = page.lines().count();
-        history.push_str(&page);
-        count += rows;
-        if rows < PAGE {
-            return Some(history);
-        }
-    }
 }
 
 /// The generated card is reserved by the Task Workspace contract. Extend

@@ -104,13 +104,6 @@ impl LocalProcessEnvironment {
         }
     }
 
-    pub(crate) fn get(&self, name: &str) -> Option<&OsStr> {
-        self.entries
-            .iter()
-            .find(|(key, _)| env_key_eq(key, OsStr::new(name)))
-            .map(|(_, value)| value.as_os_str())
-    }
-
     pub(crate) fn digest(&self) -> String {
         let mut entries: Vec<_> = self.entries.iter().collect();
         entries.sort_by_cached_key(|(name, _)| os_bytes(name));
@@ -276,10 +269,7 @@ enum IntegrationOwner {
     Command,
     Task,
     Resource,
-    CheckpointSend {
-        boot: String,
-        installed_scan: Box<eliot_core::api::SecretScanKey>,
-    },
+    CheckpointSend { boot: String },
 }
 
 #[derive(Clone)]
@@ -319,13 +309,9 @@ impl IntegrationLease {
         store: &crate::rpc_latency::StoreHandle,
         id: &str,
         boot: String,
-        installed_scan: eliot_core::api::SecretScanKey,
     ) -> Self {
         Self {
-            owner: IntegrationOwner::CheckpointSend {
-                boot,
-                installed_scan: Box::new(installed_scan),
-            },
+            owner: IntegrationOwner::CheckpointSend { boot },
             ..Self::for_task_step(store, id)
         }
     }
@@ -353,12 +339,9 @@ impl IntegrationLease {
                     .await
             }
             IntegrationOwner::Command => self.store.arm_integration_process(&self.command_id).await,
-            IntegrationOwner::CheckpointSend {
-                boot,
-                installed_scan,
-            } => self
+            IntegrationOwner::CheckpointSend { boot } => self
                 .store
-                .arm_task_checkpoint_send(&self.command_id, boot, installed_scan)
+                .arm_task_checkpoint_send(&self.command_id, boot)
                 .await
                 .and_then(|armed| {
                     armed.then_some(()).ok_or_else(|| {
@@ -466,7 +449,6 @@ impl IntegrationLease {
 #[derive(Clone)]
 pub(crate) enum ProcessLease {
     Integration(IntegrationLease),
-    Check(CheckProcessLease),
     #[cfg(any(windows, target_os = "linux"))]
     DetachedCheck {
         output_limit: u64,
@@ -474,47 +456,12 @@ pub(crate) enum ProcessLease {
     },
 }
 
-#[derive(Clone)]
-pub(crate) struct CheckProcessLease {
-    pub(crate) store: crate::rpc_latency::StoreHandle,
-    pub(crate) owner: CheckProcessOwner,
-}
-
-#[derive(Clone)]
-pub(crate) struct CheckProcessOwner {
-    pub(crate) launch: Arc<eliot_store::ScanLaunch>,
-    pub(crate) key: Arc<eliot_core::api::SecretScanKey>,
-    pub(crate) receipt: Arc<eliot_store::TaskCheckReceipt>,
-    pub(crate) publication: bool,
-}
-
-impl CheckProcessOwner {
-    fn arm(&self, store: &mut crate::rpc_latency::StoreAdmission<'_>) -> eliot_core::Result<()> {
-        store.arm_local_secret_scan(
-            &self.launch,
-            &self.key,
-            self.publication.then_some(self.receipt.as_ref()),
-        )
-    }
-
-    #[cfg(any(windows, target_os = "linux"))]
-    async fn record_process(
-        &self,
-        store: &crate::rpc_latency::StoreHandle,
-        process: &eliot_core::ProcessIdentity,
-    ) -> eliot_core::Result<()> {
-        store
-            .record_local_secret_scan_process(&self.launch, &self.key, process)
-            .await
-    }
-}
-
 impl ProcessLease {
     fn policy_output_limit(&self) -> Option<u64> {
         match self {
             #[cfg(any(windows, target_os = "linux"))]
             Self::DetachedCheck { output_limit, .. } => Some(*output_limit),
-            Self::Integration(_) | Self::Check(_) => None,
+            Self::Integration(_) => None,
         }
     }
 
@@ -527,21 +474,6 @@ impl ProcessLease {
             Self::Integration(lease) => lease.spawn(command).await,
             #[cfg(any(windows, target_os = "linux"))]
             Self::DetachedCheck { .. } => spawn_process(command),
-            Self::Check(lease) => {
-                lease
-                    .owner
-                    .arm(&mut lease.store.control_admission().await)
-                    .map_err(AgentSpawnError::NotSpawned)?;
-                #[cfg(windows)]
-                return OwnedChild::spawn_integration(
-                    command,
-                    &lease.owner.receipt.job_id,
-                    async |identity| lease.owner.record_process(&lease.store, identity).await,
-                )
-                .await;
-                #[cfg(not(windows))]
-                spawn_process(command)
-            }
         }
     }
 
@@ -552,7 +484,6 @@ impl ProcessLease {
     ) -> eliot_core::Result<()> {
         match self {
             Self::Integration(lease) => lease.record_process(process).await,
-            Self::Check(lease) => lease.owner.record_process(&lease.store, process).await,
             // The worker's process group was committed before bootstrap.
             Self::DetachedCheck { .. } => Ok(()),
         }

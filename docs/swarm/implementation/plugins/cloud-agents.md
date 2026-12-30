@@ -27,10 +27,10 @@ Muse Agent/ChatGPT Dot, которые сами вызывают Swarm как Al
 - When a provider create receipt supplies only the provider Task ID, the original Start stays unknown and retains its account slot; polling reads back the exact LaunchMarker until a unique session binds both IDs in one transaction. Later polls require the bound session ID.
 - follow_up с потерянным ответом тоже даёт unknown, но наличие session по LaunchMarker не доказывает применение сообщения. Нужен provider command id/receipt или readback конкретного сообщения с тем же Envelope.id. Если API не даёт проверяемого readback/deduplication — Delivery остаётся unknown и автоматически не отправляется повторно.
 - A proved `waiting_input` observation holds the current Task as `blocked:owner` and opens its normal Owner Inbox wait in the same transaction. The Attempt keeps its reserved account slot and Swarm polls its original session. The Owner can answer in the provider session or cancel the Task. A Task edit supersedes the wait and uses the existing scoped Stop. Exact active or terminal readback lifts only this input hold. An unconfirmed or unmapped state preserves it. Terminal evidence closes that Attempt and frees its slot independently of result import. Provider failure or cancellation alone never marks the Task done. An orphan's terminal receipt releases only its original reservation.
-- Результат получают fetch ветки/PR провайдера в refs/swarm/cloud/<task-id>-g<generation>, немедленно запускают SecretScan, затем замораживают Candidate по OID. Проверки, review и merge выполняет наша система на этом OID.
+- Результат получают fetch ветки/PR провайдера в refs/swarm/cloud/<task-id>-g<generation>, затем замораживают Candidate по OID. Проверки, review и merge выполняет наша система на этом OID.
 - Пока сессия не terminal, изменения ветки — наблюдения для диагностики; первый допущенный Candidate создаётся после terminal и успешного импорта. Это не дополнительный автомат промежуточных кандидатов. Push после terminal не меняет уже замороженный OID и не принимается как новая работа текущего Attempt.
 - В terminal Attempt сообщения не отправляются. Первый cloud slice не реактивирует terminal session: terminal без commit/no_change сразу идёт на анализ один раз по terminal id. Следующий запуск использует обычный analysis/Gate/claim и новый Attempt. Возможность реактивации прежней terminal session отложена до отдельной квалификации provider receipt/readback; nonterminal follow_up сохраняется. Ссылка на прежнюю сессию остаётся в пакете передачи, но не доказывает приём нового prompt.
-- Ошибка fetch/readback либо SecretScan имеет отдельный результат импорта в существующем cloud_result/held протоколе [automata.md](../automata.md). Она не оставляет running без исполнителя и не означает успешный Candidate. Повтор импорта читает уже известную terminal session; новый remote job из-за сетевой ошибки не создаётся.
+- Ошибка fetch/readback имеет отдельный результат импорта в существующем cloud_result/held протоколе [automata.md](../automata.md). Она не оставляет running без исполнителя и не означает успешный Candidate. Повтор импорта читает уже известную terminal session; новый remote job из-за сетевой ошибки не создаётся.
 
 ## Инварианты
 
@@ -38,7 +38,7 @@ Muse Agent/ChatGPT Dot, которые сами вызывают Swarm как Al
 - Task cancel фиксирует отмену немедленно. Если у API нет операции остановки, внешний runtime остаётся orphan, его ветки не принимаются, владелец получает уведомление о возможном продолжающемся расходе квоты.
 - Отмена, отзыв gen и состояние orphan не освобождают сессионную ёмкость аккаунта. max_live и reserve общие для всех Route с одним account; parked, waiting_input и orphan занимают слот, пока провайдер не подтвердит, что сессия больше не удерживается.
 - Квотный Hold появляется только по структурированному ответу (например, HTTP 429 и retry-after). Текст ошибки создаёт Stop reason = provider_hint; он не ставит Hold и не меняет аккаунт.
-- Облачный агент недоверенный. Его ветка проходит Betterleaks, локальные обязательные проверки и review; только интегратор может изменить main.
+- Облачный агент недоверенный. Его результат проходит локальные проверки и review. Только интегратор может обновить main.
 - Local mode допускает явно выбранного облачного исполнителя с настроенным владельцем доступом и предупреждением о фактических правах внешней среды; App/ruleset не являются общим prerequisite. Swarm импортирует результат в свой обычный Candidate/check/review путь и сам не выдаёт cloud adapter токен публикации main. Stage 11 qualifies a repository route only after proving the repository denies direct provider writes to main.
 - Квалификация и запуск не создают задачи провайдера против production-репозитория в качестве пробы; проверки провайдера не обходят утверждённые actor, repository ID, publication base и точный Task marker/readback.
 
@@ -46,7 +46,6 @@ Muse Agent/ChatGPT Dot, которые сами вызывают Swarm как Al
 
 - unreachable_polls стартует с 3 как гипотеза настройки, не внешний факт. Remote-сессия заканчивается только по авторитетному terminal state провайдера; предполагаемый или документированный provider hard limit не превращается в локальный Swarm timer.
 - При неизвестном state плагин не принимает Candidate и продолжает polling. Только авторитетный provider terminal state завершает удалённую сессию; отсутствие изменения само по себе не является terminal evidence.
-- SecretScan finding: Candidate не допускается, результат помещается в карантин, владелец получает уведомление без значения секрета и указание проверить/отозвать затронутый ключ. Удаление remote-ветки — только если это подтверждённая собственная ветка Swarm и пройден gate cleanup; чужая ветка/PR не удаляется автоматически.
 - Неоднозначный fetch, потерянный API ответ или отмена без подтверждения остаются unknown/orphan; положительный ответ без OID не считается Candidate.
 
 ## Провайдеры и проверенность
@@ -87,7 +86,7 @@ Muse Agent/ChatGPT Dot, которые сами вызывают Swarm как Al
 
 - На выбранном API потерянный ответ create восстанавливается без дубля только после испытания точного поиска по marker с проверкой полноты; при неоднозначном результате повторный create запрещён.
 - Отображение состояний сверено с официальной текущей схемой; неизвестное состояние удерживает Candidate, а COMPLETED само по себе не принимается без импорта и OID snapshot результата.
-- Provider ветка получает secret scan до review и Candidate checks; Candidate фиксирует OID, а не mutable branch name.
+- Candidate фиксирует OID, а не имя ветки. Перед push действуют [общие правила публикации](../integrator.md).
 - При отмене без API stop внешняя сессия остаётся занятым orphan слотом до provider terminal confirmation; Task cancel при этом немедленно записана.
 - Первый срез квалифицирует один выбранный доступный адаптер с его способом входа и immutable OID; остальные не блокируют его выпуск.
 
