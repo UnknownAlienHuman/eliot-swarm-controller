@@ -40,7 +40,6 @@ use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
 use tokio_util::sync::CancellationToken;
 
 const MANAGED_ACL_DIRECTORIES: [&str; 3] = ["logs", "plugins", "worktrees"];
-const MONITOR_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 
 #[derive(Serialize, Deserialize)]
 struct HandleTiming {
@@ -52,11 +51,6 @@ fn nanos(duration: Duration) -> u64 {
 }
 
 const ACCEPT_FAILURE_LIMIT: u32 = 20;
-const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(35);
-/// Bound for one server-side response write. A peer that stops reading must
-/// not hold its connection task past this deadline: the task ends and finishes
-/// response bookkeeping while the committed result stays readable by retry.
-const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Disk-space estimate reported immediately before a Store VACUUM rewrite.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1642,25 +1636,28 @@ async fn shutdown_supervision(
     connections.abort_all();
     while connections.join_next().await.is_some() {}
     monitor_stop.send_replace(true);
-    let shutdown = timeout(MONITOR_SHUTDOWN_GRACE, async {
-        while let Some(joined) = monitor_tasks.join_next().await {
-            if joined.is_err() {
-                let error = Error::new(
-                    ErrorCode::MonitorSupervisorFailed,
-                    "monitor supervisor observed a panicked or cancelled task",
-                );
-                logging::record(
-                    &policy,
-                    "daemon.monitor_supervisor_failed",
-                    &[
-                        ("producer", "daemon.monitor_supervisor"),
-                        ("method", "monitor.join"),
-                    ],
-                    Some(&error),
-                );
+    let shutdown = timeout(
+        Duration::from_secs(crate::config::external_timings().monitor_shutdown_grace_secs),
+        async {
+            while let Some(joined) = monitor_tasks.join_next().await {
+                if joined.is_err() {
+                    let error = Error::new(
+                        ErrorCode::MonitorSupervisorFailed,
+                        "monitor supervisor observed a panicked or cancelled task",
+                    );
+                    logging::record(
+                        &policy,
+                        "daemon.monitor_supervisor_failed",
+                        &[
+                            ("producer", "daemon.monitor_supervisor"),
+                            ("method", "monitor.join"),
+                        ],
+                        Some(&error),
+                    );
+                }
             }
-        }
-    })
+        },
+    )
     .await;
     if shutdown.is_err() {
         monitor_tasks.shutdown().await;
@@ -1691,7 +1688,7 @@ async fn serve_connection(
         router,
         policy,
         accepted_at,
-        RESPONSE_WRITE_TIMEOUT,
+        Duration::from_secs(crate::config::external_timings().ipc_write_secs),
     )
     .await;
 }
@@ -1757,7 +1754,11 @@ async fn serve_connection_with_write_timeout(
         LinesCodec::new_with_max_length(MAX_RPC_FRAME_BYTES.saturating_sub(1)),
     );
     let mut arm_shutdown = false;
-    let incoming = timeout_at(Instant::now() + REQUEST_READ_TIMEOUT, framed.next()).await;
+    let incoming = timeout_at(
+        Instant::now() + Duration::from_secs(crate::config::external_timings().ipc_read_secs),
+        framed.next(),
+    )
+    .await;
     let handle_started = Instant::now();
     let mut measured = false;
     let mut rpc_context = None;

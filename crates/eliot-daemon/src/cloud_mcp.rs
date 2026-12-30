@@ -39,12 +39,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const READY_TIMEOUT: Duration = Duration::from_secs(30);
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-const REAP_TIMEOUT: Duration = Duration::from_secs(10);
 const MCP_HTTP_PATH: &str = "/mcp";
-#[cfg(windows)]
-const WINDOWS_JOB_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The narrow process and Cloudflare settings used by this runtime.
 ///
@@ -61,6 +56,15 @@ pub struct CloudMcpConfig {
     pub access_audience_tag: String,
     /// Port zero lets the origin select an available loopback port.
     pub origin_port: u16,
+    /// How long the supervised children (the HTTP MCP child and
+    /// cloudflared) may take to report ready; from `[cloud_mcp]`.
+    pub ready_timeout: Duration,
+    /// Grace for a supervised child to exit on shutdown before reaping.
+    pub shutdown_grace: Duration,
+    /// How long reaping a terminated child may take.
+    pub reap_timeout: Duration,
+    /// How long the Windows Job of a supervised child may take to drain.
+    pub job_drain_timeout: Duration,
 }
 
 /// Core's typed daemon-status view is also this module's current snapshot.
@@ -144,7 +148,7 @@ async fn supervise(
     let mut http = spawn_http(&config, &data_root, credential)?;
     status.set_custody(map_custody(http.guarantee()));
     let Some(http_stderr) = take_capture(&mut http, &policy) else {
-        settle_child(&mut http, None, false, false).await?;
+        settle_child(&config, &mut http, None, false, false).await?;
         return Err(Error::new(
             ErrorCode::CloudMcpSpawn,
             "managed MCP stderr pipe is unavailable",
@@ -152,7 +156,7 @@ async fn supervise(
     };
     current_slot().lock_recover().http_stderr = Some(http_stderr.view());
     let Some(http_stdin) = http.take_stdin() else {
-        settle_child(&mut http, None, false, false).await?;
+        settle_child(&config, &mut http, None, false, false).await?;
         let tail = http_stderr.view().snapshot();
         status.set_http_stderr(tail.clone());
         return Err(Error::new(
@@ -162,7 +166,7 @@ async fn supervise(
         .with_stderr(StderrSource::Harness, tail));
     };
     let Some(mut http_stdout) = http.take_stdout() else {
-        settle_child(&mut http, Some(http_stdin), false, false).await?;
+        settle_child(&config, &mut http, Some(http_stdin), false, false).await?;
         let tail = http_stderr.view().snapshot();
         status.set_http_stderr(tail.clone());
         return Err(Error::new(
@@ -180,7 +184,7 @@ async fn supervise(
 
     let startup = tokio::select! {
         _ = shutdown.cancelled() => Startup::Shutdown,
-        result = timeout(READY_TIMEOUT, read_ready(&mut http_stdout, config.origin_port)) => {
+        result = timeout(config.ready_timeout, read_ready(&mut http_stdout, config.origin_port)) => {
             Startup::Ready(match result {
                 Ok(result) => result,
                 Err(_) => Err(Error::new(ErrorCode::CloudMcpReadyTimeout, "managed MCP readiness timed out")),
@@ -194,13 +198,13 @@ async fn supervise(
         Startup::Ready(Ok(ready)) => ready,
         Startup::Shutdown => {
             status.set(CloudMcpHealth::Stopping);
-            settle_child(&mut http, Some(http_stdin), false, true).await?;
+            settle_child(&config, &mut http, Some(http_stdin), false, true).await?;
             status.set_http_stderr(http_stderr.view().snapshot());
             return Ok(());
         }
         Startup::HttpExited(result) => {
             status.set(CloudMcpHealth::Stopping);
-            settle_child(&mut http, Some(http_stdin), result.is_ok(), false).await?;
+            settle_child(&config, &mut http, Some(http_stdin), result.is_ok(), false).await?;
             let tail = http_stderr.view().snapshot();
             status.set_http_stderr(tail.clone());
             return Err(Error::new(
@@ -211,7 +215,7 @@ async fn supervise(
         }
         Startup::Ready(Err(error)) => {
             status.set(CloudMcpHealth::Stopping);
-            settle_child(&mut http, Some(http_stdin), false, false).await?;
+            settle_child(&config, &mut http, Some(http_stdin), false, false).await?;
             let tail = http_stderr.view().snapshot();
             status.set_http_stderr(tail.clone());
             return Err(error.with_stderr(StderrSource::Harness, tail));
@@ -223,7 +227,7 @@ async fn supervise(
         Ok(config) => config,
         Err(error) => {
             status.set(CloudMcpHealth::Stopping);
-            settle_child(&mut http, Some(http_stdin), false, false).await?;
+            settle_child(&config, &mut http, Some(http_stdin), false, false).await?;
             return Err(error);
         }
     };
@@ -231,7 +235,7 @@ async fn supervise(
         Ok(tunnel) => tunnel,
         Err(error) => {
             status.set(CloudMcpHealth::Stopping);
-            settle_child(&mut http, Some(http_stdin), false, false).await?;
+            settle_child(&config, &mut http, Some(http_stdin), false, false).await?;
             let tail = http_stderr.view().snapshot();
             status.set_http_stderr(tail.clone());
             return Err(error.with_stderr(StderrSource::Harness, tail));
@@ -255,15 +259,15 @@ async fn supervise(
 
     match event {
         Supervision::Shutdown => {
-            let tunnel_result = settle_child(&mut tunnel, None, false, false).await;
-            let http_result = settle_child(&mut http, Some(http_stdin), false, true).await;
+            let tunnel_result = settle_child(&config, &mut tunnel, None, false, false).await;
+            let http_result = settle_child(&config, &mut http, Some(http_stdin), false, true).await;
             status.set_http_stderr(http_stderr.view().snapshot());
             combine_cleanup(tunnel_result, http_result)
         }
         Supervision::HttpExited(result) => {
             let http_result =
-                settle_child(&mut http, Some(http_stdin), result.is_ok(), false).await;
-            let tunnel_result = settle_child(&mut tunnel, None, false, false).await;
+                settle_child(&config, &mut http, Some(http_stdin), result.is_ok(), false).await;
+            let tunnel_result = settle_child(&config, &mut tunnel, None, false, false).await;
             combine_cleanup(http_result, tunnel_result)?;
             let tail = http_stderr.view().snapshot();
             status.set_http_stderr(tail.clone());
@@ -274,8 +278,9 @@ async fn supervise(
             .with_stderr(StderrSource::Harness, tail))
         }
         Supervision::TunnelExited(result) => {
-            let tunnel_result = settle_child(&mut tunnel, None, result.is_ok(), false).await;
-            let http_result = settle_child(&mut http, Some(http_stdin), false, true).await;
+            let tunnel_result =
+                settle_child(&config, &mut tunnel, None, result.is_ok(), false).await;
+            let http_result = settle_child(&config, &mut http, Some(http_stdin), false, true).await;
             combine_cleanup(tunnel_result, http_result)?;
             status.set_http_stderr(http_stderr.view().snapshot());
             Err(Error::new(
@@ -640,6 +645,7 @@ fn platform_custody() -> CloudMcpCustody {
 }
 
 async fn settle_child(
+    config: &CloudMcpConfig,
     child: &mut OwnedChild,
     stdin: Option<ChildStdin>,
     already_reaped: bool,
@@ -650,7 +656,7 @@ async fn settle_child(
     let mut wait_error = None;
 
     if !reaped && graceful {
-        match timeout(SHUTDOWN_GRACE, child.wait()).await {
+        match timeout(config.shutdown_grace, child.wait()).await {
             Ok(Ok(_)) => reaped = true,
             Ok(Err(error)) => wait_error = Some(error),
             Err(_) => {}
@@ -659,7 +665,7 @@ async fn settle_child(
 
     if !reaped {
         let terminate_error = child.terminate().err();
-        match timeout(REAP_TIMEOUT, child.wait()).await {
+        match timeout(config.reap_timeout, child.wait()).await {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => return Err(error),
             Err(_) => {
@@ -674,7 +680,7 @@ async fn settle_child(
     }
 
     #[cfg(windows)]
-    if !child.wait_family_empty(WINDOWS_JOB_DRAIN_TIMEOUT).await? {
+    if !child.wait_family_empty(config.job_drain_timeout).await? {
         return Err(Error::new(
             ErrorCode::ProcessCustodyUnknown,
             "managed child Job did not become empty before the cleanup deadline",

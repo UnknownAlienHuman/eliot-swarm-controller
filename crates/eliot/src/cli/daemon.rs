@@ -3,7 +3,7 @@
 use super::args::{DaemonAction, DaemonArgs, MaintenanceArgs, MaintenanceCommand, McpArgs};
 use super::support::{Failure, mutate_and_print, mutation_id, print_value, response_exit_code};
 use crate::mcp;
-use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
+use eliot_client::startup::daemon_now_ms;
 use eliot_core::ErrorCode;
 use eliot_core::ProviderHold;
 use eliot_core::api::{
@@ -944,7 +944,10 @@ pub(crate) async fn wait_for_daemon_ready(
     start_ms: u128,
     json_output: bool,
 ) -> Result<u8, Failure> {
-    let deadline = Instant::now() + STARTUP_WAIT;
+    let deadline = Instant::now()
+        + eliot_client::startup::startup_wait(data_dir).map_err(Failure::for_read)?;
+    let probe_timeout = eliot_client::startup::startup_rpc_timeout(data_dir)
+        .unwrap_or(eliot_client::startup::STARTUP_RPC_TIMEOUT);
     let mut last_probe: Option<String>;
     loop {
         if let Some(failure) = eliot_client::daemon_failure_since(data_dir, start_ms)
@@ -1014,7 +1017,7 @@ pub(crate) async fn wait_for_daemon_ready(
             Err(_) => {
                 last_probe = Some(format!(
                     "probe timed out after {}s",
-                    eliot_client::startup::STARTUP_RPC_TIMEOUT.as_secs()
+                    probe_timeout.as_secs()
                 ));
             }
         }

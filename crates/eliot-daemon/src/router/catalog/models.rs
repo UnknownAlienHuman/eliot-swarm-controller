@@ -53,9 +53,23 @@ async fn live_catalogue_until(
 }
 
 // Allow a complete discovery pass and one scheduler tick before expiry.
-pub(super) const CATALOG_REFRESH_LEAD_MS: u64 = 105_000;
-pub(super) const NATIVE_CATALOG_TTL_MS: u64 = 90_000;
-const WORKSPACE_MODEL_TTL_MS: u64 = 30_000;
+/// How far ahead of expiry a native catalog refresh starts; the owner
+/// overrides it as `[daemon.external] catalog_refresh_lead_secs`.
+pub(super) fn catalog_refresh_lead_ms() -> u64 {
+    crate::config::external_timings().catalog_refresh_lead_secs * 1_000
+}
+
+/// Freshness of a native harness model catalog read
+/// (`catalog_native_ttl_secs`).
+pub(super) fn native_catalog_ttl_ms() -> u64 {
+    crate::config::external_timings().catalog_native_ttl_secs * 1_000
+}
+
+/// Freshness of a workspace model catalog read
+/// (`catalog_workspace_ttl_secs`).
+fn workspace_model_ttl_ms() -> u64 {
+    crate::config::external_timings().catalog_workspace_ttl_secs * 1_000
+}
 
 impl Router {
     /// The route an existing Agent's `configure` draws from: its frozen
@@ -93,7 +107,7 @@ impl Router {
         params: RpcParams<'_, eliot_core::api::HarnessModelsRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<eliot_core::api::HarnessModelsResponse>> {
-        let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let deadline = Instant::now() + crate::adhoc::discovery_budget();
         require_owner(principal)?;
         let request: HarnessModelsRequest = params.decode()?;
         let mode = if request.workspace.is_some() {
@@ -427,9 +441,9 @@ impl Router {
                     .await?;
                 let mut response = native_models_response(&harness, &cmd, scope, credential, raw)?;
                 if source == "workspace" {
-                    response.ttl_ms = WORKSPACE_MODEL_TTL_MS;
+                    response.ttl_ms = workspace_model_ttl_ms();
                 } else if !route_pinned {
-                    response.ttl_ms = NATIVE_CATALOG_TTL_MS;
+                    response.ttl_ms = native_catalog_ttl_ms();
                 }
                 response.validate()?;
                 Ok(response)
@@ -470,8 +484,8 @@ impl Router {
             let cached = cache.models.get(&key);
             let tracked = key.scope.pinned_route;
             let lead = match mode {
-                ModelReadMode::Refresh if tracked => CATALOG_REFRESH_LEAD_MS,
-                ModelReadMode::Refresh => NATIVE_CATALOG_TTL_MS / 3,
+                ModelReadMode::Refresh if tracked => catalog_refresh_lead_ms(),
+                ModelReadMode::Refresh => native_catalog_ttl_ms() / 3,
                 _ => 0,
             };
             let failure = cache
@@ -525,7 +539,7 @@ impl Router {
                         },
                     );
                     let router = self.clone();
-                    let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+                    let deadline = Instant::now() + crate::adhoc::discovery_budget();
                     let read = read(deadline, reader_key);
                     // Own the read through native cleanup even if any caller drops
                     // its wait. The plugin host still tracks it for daemon shutdown.

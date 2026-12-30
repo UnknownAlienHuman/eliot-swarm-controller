@@ -25,7 +25,7 @@ impl Router {
         let request: eliot_core::api::HarnessListRequest = params.decode()?;
         request.validate()?;
         let response = self
-            .harness_inventory(Instant::now() + crate::adhoc::DISCOVERY_BUDGET)
+            .harness_inventory(Instant::now() + crate::adhoc::discovery_budget())
             .await?;
         RpcReply::encode_internal(response, "harness list could not be encoded")
     }

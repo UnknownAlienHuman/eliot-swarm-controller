@@ -245,12 +245,25 @@ pub(super) fn open_terminal(folder: &str) -> Result<(), String> {
                 .to_owned(),
         );
     }
-    let local = std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| "Windows Terminal was not found: LOCALAPPDATA is not set.".to_owned())?;
-    let wt = Path::new(&local)
-        .join("Microsoft")
-        .join("WindowsApps")
-        .join("wt.exe");
+    // `[desktop] terminal_path` names the terminal when it does not
+    // live at the app execution alias; anything unreadable keeps the
+    // alias, as the window's other pre-daemon reads do.
+    let configured = eliot_client::resolve_data_dir(None)
+        .map(|root| crate::settings::external_timings_or_default(&root).terminal_path)
+        .ok()
+        .flatten();
+    let wt = match configured {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
+                "Windows Terminal was not found: LOCALAPPDATA is not set.".to_owned()
+            })?;
+            Path::new(&local)
+                .join("Microsoft")
+                .join("WindowsApps")
+                .join("wt.exe")
+        }
+    };
     if !wt.is_absolute() || std::fs::symlink_metadata(&wt).is_err() {
         return Err("Windows Terminal is not installed (wt.exe was not found).".to_owned());
     }

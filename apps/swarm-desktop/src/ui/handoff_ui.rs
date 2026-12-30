@@ -19,8 +19,6 @@ use eliot_core::api::{
 
 /// Same-ID readbacks of an orchestrating switch: one every two seconds for
 /// at most five minutes, then "Refresh the result" reads again on request.
-const SWITCH_POLL_MS: u64 = 2_000;
-const SWITCH_POLLS: u32 = 150;
 const HARNESS_DEFAULT: &str = "Harness default";
 
 /// The destination picked in the dialog's radio group.
@@ -396,9 +394,16 @@ impl DesktopApp {
                         if let Some(id) = handoff_id {
                             self.load_handoff_children(&id, context);
                         }
-                        if pending && self.handoff.open && self.handoff.polls < SWITCH_POLLS {
+                        if pending
+                            && self.handoff.open
+                            && self.handoff.polls < self.link_timings().switch_polls
+                        {
                             self.handoff.polls += 1;
-                            self.handoff_readback(SWITCH_POLL_MS, false, context);
+                            self.handoff_readback(
+                                self.link_timings().switch_poll_ms,
+                                false,
+                                context,
+                            );
                         } else if pending {
                             self.handoff.status = "The switch is still orchestrating; Refresh the result reads it again with the same id.".to_owned();
                         }

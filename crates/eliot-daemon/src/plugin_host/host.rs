@@ -23,7 +23,7 @@ mod startup;
 mod state;
 mod stop;
 
-pub(crate) use dispatch::{OWNER_INTERRUPT_TIMEOUT, PendingCommand};
+pub(crate) use dispatch::{PendingCommand, owner_interrupt_timeout};
 pub(crate) use process_exit::forget_revoked_agent_token;
 pub(crate) use startup::StartError;
 pub(crate) use state::{AgentCredentials, PluginHost, PluginHostOptions};

@@ -1,8 +1,20 @@
 use super::*;
 
-pub(super) const RPC_DEADLINE: Duration = Duration::from_secs(30);
-pub(crate) const OWNER_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
-pub(super) const RPC_GRACE: Duration = Duration::from_secs(2);
+/// One RPC to a plugin host process; the owner overrides it as
+/// `[daemon.external] plugin_rpc_deadline_secs`.
+pub(super) fn rpc_deadline() -> Duration {
+    Duration::from_secs(crate::config::external_timings().plugin_rpc_deadline_secs)
+}
+
+/// Owner interrupt of a plugin RPC (`plugin_rpc_interrupt_secs`).
+pub(crate) fn owner_interrupt_timeout() -> Duration {
+    Duration::from_secs(crate::config::external_timings().plugin_rpc_interrupt_secs)
+}
+
+/// Grace after a plugin RPC deadline (`plugin_rpc_grace_secs`).
+pub(super) fn rpc_grace() -> Duration {
+    Duration::from_secs(crate::config::external_timings().plugin_rpc_grace_secs)
+}
 
 /// Dropping queued work or cancelling journal preparation proves this
 /// request never reached transport. After handoff a lost reply is Unknown.
@@ -165,7 +177,7 @@ impl PluginHost {
         let (reply, response) = oneshot::channel();
         let interrupt_deadline = command
             .is_owner_interrupt()
-            .then(|| Instant::now() + OWNER_INTERRUPT_TIMEOUT);
+            .then(|| Instant::now() + owner_interrupt_timeout());
         sender
             .try_send(RuntimeMessage::Command {
                 command: Box::new(command),
@@ -425,7 +437,7 @@ impl PluginHost {
 }
 
 pub(super) fn deadline() -> Instant {
-    Instant::now() + RPC_DEADLINE
+    Instant::now() + rpc_deadline()
 }
 
 #[cfg(test)]

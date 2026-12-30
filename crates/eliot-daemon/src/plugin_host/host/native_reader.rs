@@ -1,7 +1,7 @@
 //! Owned read-only native query transport for discovery and retained evidence.
 use super::{
-    AgentKey, PluginClient, PluginConnection, PluginHost, RPC_GRACE, STOP_GRACE,
-    metadata_secret_snapshot, source_secret_snapshot,
+    AgentKey, PluginClient, PluginConnection, PluginHost, STOP_GRACE, metadata_secret_snapshot,
+    rpc_grace, source_secret_snapshot,
 };
 #[cfg(unix)]
 use crate::platform::CustodyObserver;
@@ -350,13 +350,17 @@ impl ReaderTransport {
         host: &PluginHost,
         close_until: Instant,
     ) -> ReaderClose {
-        let shutdown = bounded_deadline(close_until, RPC_GRACE);
+        let shutdown = bounded_deadline(close_until, rpc_grace());
         let _ = tokio::time::timeout_at(shutdown, self.client.call("shutdown", json!({}))).await;
         let _ = self.client.close_input(shutdown).await;
         #[cfg(unix)]
         let _ = self.child.terminate();
         let mut reaped = matches!(
-            timeout_at(bounded_deadline(close_until, RPC_GRACE), self.child.wait()).await,
+            timeout_at(
+                bounded_deadline(close_until, rpc_grace()),
+                self.child.wait()
+            )
+            .await,
             Ok(Ok(_))
         );
         if !reaped {
@@ -370,7 +374,7 @@ impl ReaderTransport {
         let empty = {
             let mut empty = matches!(
                 self.child
-                    .wait_family_empty(remaining(bounded_deadline(close_until, RPC_GRACE)))
+                    .wait_family_empty(remaining(bounded_deadline(close_until, rpc_grace())))
                     .await,
                 Ok(true)
             );
@@ -408,7 +412,11 @@ impl ReaderTransport {
         #[cfg(not(any(unix, windows)))]
         let empty = false;
         let drained = matches!(
-            timeout_at(bounded_deadline(close_until, RPC_GRACE), &mut self.requests).await,
+            timeout_at(
+                bounded_deadline(close_until, rpc_grace()),
+                &mut self.requests
+            )
+            .await,
             Ok(Ok(()))
         );
         self.requests.abort();
@@ -417,7 +425,7 @@ impl ReaderTransport {
         }
         let stderr = self
             .stderr
-            .finish(bounded_deadline(close_until, RPC_GRACE))
+            .finish(bounded_deadline(close_until, rpc_grace()))
             .await;
         if !self.credential.is_empty() {
             host.remove_plugin_secret(&self.credential);

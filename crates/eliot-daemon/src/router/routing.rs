@@ -201,7 +201,7 @@ impl Router {
                 .quota_reserve_wait(
                     route.process_profile_id(),
                     &profile,
-                    std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+                    std::time::Instant::now() + crate::adhoc::discovery_budget(),
                 )
                 .await
                 .and_then(|error| error.launch_wait()?.retry_at);
@@ -689,7 +689,7 @@ impl Router {
         mut decision: RoutingDecision,
         mut preflight: RoutePreflight,
     ) -> Result<(AvailableRoute, RoutingDecision)> {
-        let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let deadline = std::time::Instant::now() + crate::adhoc::discovery_budget();
         for name in candidates {
             match self
                 .routing_candidate(&name, child, &mut preflight, deadline)

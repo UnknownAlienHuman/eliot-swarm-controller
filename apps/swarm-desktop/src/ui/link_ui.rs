@@ -14,16 +14,11 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-/// Restart attempts before the failure view. The pauses before attempts
-/// 2 to 5 grow as [`live::backoff_ms`]: 1, 2, 4 and 8 s.
-const RESTART_ATTEMPTS: u32 = 5;
-/// A restarted daemon that stops again sooner than this after it answered
-/// continues the same restart chain (the next attempt, its pause, the cap);
-/// one that stayed up this long failed anew and starts at attempt 1.
-const STABLE_UP: std::time::Duration = std::time::Duration::from_secs(60);
-/// A probe with no answer this soon leaves the daemon to its readers: it
-/// is busy, not gone.
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+// The probe timeout, the restart attempt cap and the stable-up window
+// are the owner's `[desktop]` timings (`probe_timeout_secs`,
+// `restart_attempts`, `stable_up_secs` in crate::settings::DesktopTimings);
+// the pauses before attempts 2 to 5 grow as [`live::backoff_ms`]:
+// 1, 2, 4 and 8 s.
 
 /// What a `daemon.status` probe found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +145,15 @@ impl DesktopApp {
                 .is_some_and(|error| eliot_client::startup::retryable(error.code.as_str()))
     }
 
+    /// The owner's `[desktop]` timings for this window's data
+    /// directory, or the original values when either cannot be read.
+    pub(super) fn link_timings(&self) -> crate::settings::DesktopTimings {
+        match self.data_dir.clone() {
+            Ok(root) => crate::settings::external_timings_or_default(&root),
+            Err(_) => crate::settings::DesktopTimings::default(),
+        }
+    }
+
     fn spawn_probe(&mut self, context: &ComponentContext<Self>) {
         let Ok(data_dir) = self.data_dir.clone() else {
             return;
@@ -157,8 +161,13 @@ impl DesktopApp {
         self.link.probing = true;
         let _task = context.spawn_background(move |_| {
             let reachable = client::block_on(async {
-                tokio::time::timeout(PROBE_TIMEOUT, eliot_client::startup::reachable(&data_dir))
-                    .await
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(
+                        crate::settings::external_timings_or_default(&data_dir).probe_timeout_secs,
+                    ),
+                    eliot_client::startup::reachable(&data_dir),
+                )
+                .await
             });
             let probe = match reachable {
                 Ok(Ok(false)) if eliot_client::owner_stopped(&data_dir) => Probe::OwnerStopped,
@@ -193,12 +202,15 @@ impl DesktopApp {
             Probe::Gone => match self.link.recent.take() {
                 // It died again soon after a restart brought it up: the
                 // same chain goes on, or ends at the cap.
-                Some((attempt, up)) if up.elapsed() < STABLE_UP => {
+                Some((attempt, up))
+                    if up.elapsed()
+                        < std::time::Duration::from_secs(self.link_timings().stable_up_secs) =>
+                {
                     let reason = format!(
                         "Swarm stopped again {} s after it started",
                         up.elapsed().as_secs()
                     );
-                    if attempt < RESTART_ATTEMPTS {
+                    if attempt < self.link_timings().restart_attempts {
                         self.restart_daemon(attempt + 1, Some(reason), context);
                     } else {
                         self.link.gave_up = true;
@@ -206,8 +218,9 @@ impl DesktopApp {
                         self.startup_error = Some(eliot_core::Error::new(
                             ErrorCode::Stopped,
                             format!(
-                                "{reason}, the {RESTART_ATTEMPTS}th restart in a row. Its log \
-                                 may say why."
+                                "{reason}, the {}th restart in a row. Its log \
+                                 may say why.",
+                                self.link_timings().restart_attempts
                             ),
                         ));
                         self.park_reads("Swarm is not running", context);
@@ -317,7 +330,7 @@ impl DesktopApp {
         self.link.task = None;
         match self.link.restarting.take() {
             Some((attempt, _))
-                if attempt < RESTART_ATTEMPTS
+                if attempt < self.link_timings().restart_attempts
                     && eliot_client::startup::retryable(error.code.as_str()) =>
             {
                 self.restart_daemon(attempt + 1, Some(error.user_message()), context);
@@ -473,7 +486,10 @@ impl DesktopApp {
     /// in-flight spinner while the restart runs.
     pub(super) fn reconnect_notice(&self) -> Option<View> {
         let (attempt, reason) = self.link.restarting.as_ref()?;
-        let text = format!("Swarm stopped. Reconnecting… attempt {attempt} of {RESTART_ATTEMPTS}");
+        let text = format!(
+            "Swarm stopped. Reconnecting… attempt {attempt} of {}",
+            self.link_timings().restart_attempts
+        );
         let reason = reason.clone().unwrap_or_default();
         Some(
             Border::new()

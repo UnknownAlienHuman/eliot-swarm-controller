@@ -90,7 +90,7 @@ impl Image {
         let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
         let mut reply = String::new();
         tokio::time::timeout(
-            eliot_client::startup::STARTUP_WAIT,
+            eliot_client::startup::startup_wait(root).map_err(|error| error.user_message())?,
             output.read_line(&mut reply),
         )
         .await

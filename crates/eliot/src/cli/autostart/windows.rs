@@ -4,7 +4,7 @@
 use super::super::support::{Failure, print_value};
 use super::{canonical_data_dir, canonical_path, io_failure};
 use eliot_client::platform::windows::{current_user_sid_string, windows_command_line};
-use eliot_client::startup::{STARTUP_RPC_TIMEOUT, pause_before_probe};
+use eliot_client::startup::pause_before_probe;
 use eliot_core::api::LogonChange;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -191,7 +191,8 @@ async fn register(
             selection_changed = super::select_installed_image(&root)?;
             let data = eliot_daemon::DataDir::open_existing(&root).map_err(Failure::for_read)?;
             // schtasks /End can return before the old supervisor releases its lock.
-            let deadline = Instant::now() + STARTUP_RPC_TIMEOUT;
+            let deadline = Instant::now()
+                + eliot_client::startup::startup_rpc_timeout(&root).map_err(Failure::for_read)?;
             let start = loop {
                 let free = data
                     .try_supervisor_lock()
@@ -404,7 +405,7 @@ async fn remove_legacy(
             &args,
             None,
             eliot_client::MAX_RPC_FRAME_BYTES,
-            std::time::Duration::from_secs(30),
+            crate::cli::local_settings::load_cli_settings_default_dir()?.external_tool_timeout(),
         )
         .await
         .map_err(Failure::for_mutation)?;

@@ -237,7 +237,11 @@ async fn drain(data: &Path, id: Option<String>) -> Result<(), Failure> {
     {
         let request = DaemonShutdownRequest::new(mutation_id(id)?, ShutdownMode::Drain);
         super::daemon::shutdown_daemon(data, &request).await?;
-        super::operator::wait_for_exit(&info, eliot_client::startup::STARTUP_WAIT).await?;
+        super::operator::wait_for_exit(
+            &info,
+            eliot_client::startup::startup_wait(data).map_err(Failure::for_read)?,
+        )
+        .await?;
     }
     Ok(())
 }

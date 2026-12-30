@@ -60,10 +60,10 @@ impl PluginClient {
     /// absence, process exit, or terminal turn receipt.
     pub(super) async fn runtime_call(&self, method: &str, params: Value) -> Result<Value> {
         let budget = match method {
-            "agent.start" | "agent.start.continue" | "task.start" => RPC_DEADLINE * 3,
+            "agent.start" | "agent.start.continue" | "task.start" => rpc_deadline() * 3,
             "agent.stop" | "shutdown" => return self.call(method, params).await, // Stop owns its drain budget.
             "agent.command" if params["verb"] != "send" => return self.call(method, params).await,
-            _ => RPC_DEADLINE,
+            _ => rpc_deadline(),
         };
         let until = Instant::now() + budget;
         let expired = || {

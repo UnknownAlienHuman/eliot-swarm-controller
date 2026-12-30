@@ -32,11 +32,28 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const ADHOC_PROFILE_PREFIX: &str = "adhoc-";
 
-pub(crate) const DISCOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
 use std::time::{Duration, Instant};
 
-pub(crate) const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-pub(crate) const DISCOVERY_RETRY_MAX: Duration = Duration::from_secs(15 * 60);
+/// Whole budget for discovering installed harness programs; the owner
+/// overrides it as `[daemon.external] discovery_budget_secs`.
+pub(crate) fn discovery_budget() -> Duration {
+    Duration::from_secs(crate::config::external_timings().discovery_budget_secs)
+}
+
+/// Base delay between discovery retries (`discovery_retry_secs`).
+pub(crate) fn discovery_retry_interval() -> Duration {
+    Duration::from_secs(crate::config::external_timings().discovery_retry_secs)
+}
+
+/// Cap on the discovery retry delay (`discovery_retry_max_secs`).
+pub(crate) fn discovery_retry_max() -> Duration {
+    Duration::from_secs(crate::config::external_timings().discovery_retry_max_secs)
+}
+
+/// One `<program> --version` probe during discovery (`version_probe_secs`).
+fn version_probe_timeout() -> Duration {
+    Duration::from_secs(crate::config::external_timings().version_probe_secs)
+}
 
 #[derive(Clone)]
 pub(crate) struct DiscoveryFailure {
@@ -50,7 +67,7 @@ impl DiscoveryFailure {
         let exponent = previous.map_or(0, |failure| failure.exponent.saturating_add(1).min(5));
         Self {
             until: Instant::now()
-                + (DISCOVERY_RETRY_INTERVAL * (1 << exponent)).min(DISCOVERY_RETRY_MAX),
+                + (discovery_retry_interval() * (1 << exponent)).min(discovery_retry_max()),
             exponent,
             error,
         }
@@ -504,7 +521,7 @@ pub(crate) async fn resolve_profile_command(
     harness: &str,
     cmd: Option<&str>,
 ) -> core::Result<core::api::HarnessCandidate> {
-    resolve_profile_command_until(profile, harness, cmd, Instant::now() + DISCOVERY_BUDGET).await
+    resolve_profile_command_until(profile, harness, cmd, Instant::now() + discovery_budget()).await
 }
 
 /// A confined launch keeps the executable authority of the source generation.
@@ -709,7 +726,7 @@ fn resolved_reader_version(
 /// discovery, instead of stalling the handler.
 pub(crate) async fn harness_installation_async(harness: &str) -> Value {
     let owned = harness.to_owned();
-    let deadline = Instant::now() + DISCOVERY_BUDGET;
+    let deadline = Instant::now() + discovery_budget();
     blocking_discovery(deadline, move || harness_installation(&owned, deadline))
         .await
         .unwrap_or_else(|error| installation_error(harness, error))
@@ -772,10 +789,6 @@ pub(crate) fn installation_fingerprint(
         metadata_version,
     })
 }
-
-/// Bound on one `<exe> --version` probe: a hung native executable must not
-/// stall `harness.list` for every harness.
-const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Memoized `<exe> --version` first lines: one passive discovery pass
 /// (harness list, catalogue pages, routing checks) reuses the same
@@ -955,7 +968,7 @@ fn probe_version_uncached(key: &VersionKey, deadline: Instant) -> VersionResult 
         program,
         &["--version"],
         Some(&cwd),
-        deadline.min(Instant::now() + VERSION_PROBE_TIMEOUT),
+        deadline.min(Instant::now() + version_probe_timeout()),
     )?
     .filter(|capture| capture.status.success() && capture.stdout_complete)
     .map(|capture| capture.stdout);

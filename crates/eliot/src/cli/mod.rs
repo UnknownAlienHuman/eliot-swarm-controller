@@ -17,6 +17,7 @@ mod daemon;
 mod definitions;
 pub(crate) mod extension;
 mod git;
+mod local_settings;
 mod operator;
 mod organization;
 mod project_assignment;

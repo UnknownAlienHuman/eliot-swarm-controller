@@ -216,7 +216,7 @@ pub(super) async fn shutdown_and_wait_child(
 ) -> (bool, bool) {
     let shutdown = if Instant::now() < deadlines.rpc_until {
         match tokio::time::timeout_at(
-            deadlines.rpc_deadline(RPC_DEADLINE),
+            deadlines.rpc_deadline(rpc_deadline()),
             client.call("shutdown", json!({})),
         )
         .await

@@ -19,8 +19,6 @@ use std::{
 use tokio::process::Command;
 use tokio::time::timeout;
 
-const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(30);
-
 struct UnitPlan {
     data_dir: PathBuf,
     executable: PathBuf,
@@ -353,15 +351,18 @@ async fn run_systemctl(arguments: &[&str]) -> Result<(), Failure> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let output = timeout(SYSTEMCTL_TIMEOUT, command.output())
-        .await
-        .map_err(|_| {
-            Failure::new(
-                1,
-                "systemd user manager did not finish within 30 seconds; unit state may be unknown",
-            )
-        })?
-        .map_err(|error| io_failure("start systemctl for the current user", error))?;
+    let output = timeout(
+        crate::cli::local_settings::load_cli_settings_default_dir()?.external_tool_timeout(),
+        command.output(),
+    )
+    .await
+    .map_err(|_| {
+        Failure::new(
+            1,
+            "systemd user manager did not finish within 30 seconds; unit state may be unknown",
+        )
+    })?
+    .map_err(|error| io_failure("start systemctl for the current user", error))?;
     if output.stdout.len() > MAX_OUTPUT_BYTES || output.stderr.len() > MAX_OUTPUT_BYTES {
         return Err(Failure::new(
             1,

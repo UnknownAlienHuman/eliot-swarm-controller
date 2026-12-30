@@ -493,7 +493,7 @@ impl Router {
             &binding.process_profile_id,
             &binding.harness,
             &mut profile,
-            std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+            std::time::Instant::now() + crate::adhoc::discovery_budget(),
         )
         .await
         .map_err(|error| error.with_code(ErrorCode::NativeSpawnRefused))?;
@@ -527,7 +527,7 @@ impl Router {
                     &binding.process_profile_id,
                     &mut profile,
                     &selection,
-                    std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+                    std::time::Instant::now() + crate::adhoc::discovery_budget(),
                 )
                 .await?;
             }
@@ -909,7 +909,7 @@ impl Router {
             .quota_reserve_wait(
                 route.process_profile_id(),
                 &profile,
-                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+                std::time::Instant::now() + crate::adhoc::discovery_budget(),
             )
             .await
         {
