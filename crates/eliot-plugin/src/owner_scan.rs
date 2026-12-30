@@ -15,11 +15,10 @@
 //! `mcp_servers` tables, so there is no third file spelling to share.
 
 use eliot_core::ErrorCode;
-use std::{fmt, fs::File, io::BufReader, path::Path};
+use std::path::Path;
 
 use eliot_core::{Error, Result};
-use serde::de::{IgnoredAny, MapAccess, Visitor};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::bounded_file::{BoundedFileError, read_regular_file};
 
@@ -72,81 +71,6 @@ pub fn read_jsonc_document(path: &Path, label: &str, max_bytes: usize) -> Result
         )
     })?;
     Ok(Some(document))
-}
-
-/// Read one machine-managed JSON state file and extract only the named
-/// top-level tables, skipping every other value without buffering it.
-/// Memory stays proportional to the extracted tables, so the native state
-/// caches beside them never trip the document bound. Strict JSON: settings
-/// files that owners hand-edit stay on the JSONC-tolerant path. Absent
-/// files contribute nothing (`Ok(None)`); anything else must read and
-/// parse, or the start fails closed with `label` named.
-pub fn read_json_tables(
-    path: &Path,
-    label: &str,
-    wanted: &[&str],
-) -> Result<Option<Map<String, Value>>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                format!("{label} could not be read"),
-            ));
-        }
-    };
-    if !file
-        .metadata()
-        .map(|metadata| metadata.is_file())
-        .unwrap_or(false)
-    {
-        return Err(Error::new(
-            ErrorCode::ProfileError,
-            format!("{label} could not be read"),
-        ));
-    }
-    let mut tables = Map::new();
-    let mut de = serde_json::Deserializer::from_reader(BufReader::new(file));
-    serde::de::Deserializer::deserialize_map(
-        &mut de,
-        TableExtractor {
-            wanted,
-            tables: &mut tables,
-        },
-    )
-    .map_err(|_| {
-        Error::new(
-            ErrorCode::ProfileError,
-            format!("{label} could not be parsed"),
-        )
-    })?;
-    Ok(Some(tables))
-}
-
-/// Top-level object walk that keeps only the wanted tables.
-struct TableExtractor<'a, 'b> {
-    wanted: &'a [&'a str],
-    tables: &'b mut Map<String, Value>,
-}
-
-impl<'de, 'a, 'b> Visitor<'de> for TableExtractor<'a, 'b> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("an object of owner tables")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> std::result::Result<(), A::Error> {
-        while let Some(key) = access.next_key::<String>()? {
-            if self.wanted.contains(&key.as_str()) {
-                self.tables.insert(key, access.next_value()?);
-            } else {
-                access.next_value::<IgnoredAny>()?;
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Project the server table of one owner source document. An absent or null

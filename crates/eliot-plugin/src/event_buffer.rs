@@ -84,16 +84,6 @@ impl<T> EarlyEventBuffer<T> {
         Some(event)
     }
 
-    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        self.events.retain(|(event, size)| {
-            if keep(event) {
-                return true;
-            }
-            self.bytes -= size;
-            false
-        });
-    }
-
     pub fn clear(&mut self) {
         self.events.clear();
         self.bytes = 0;

@@ -1,6 +1,4 @@
-//! Claude install discovery: enumerate native CLI installations across
-//! versioned roots and PATH. Shared install code probes the enumerated
-//! candidates and selects the newest verified `--version`.
+//! Claude CLI discovery across native versioned installs and PATH.
 
 use eliot_core as core;
 use eliot_core::ErrorCode;
@@ -8,9 +6,8 @@ use eliot_plugin::install::{
     InstallDiscovery, InstallStrategy, is_native_executable, local_roots, native_exe_name,
     parse_cli_version, path_search_dirs, roaming_roots, user_profile,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-/// The Claude install declaration read by shared install code.
 pub fn discovery() -> InstallDiscovery {
     InstallDiscovery {
         name: "claude",
@@ -27,241 +24,111 @@ pub fn discovery() -> InstallDiscovery {
 }
 
 pub(crate) fn candidate_paths() -> core::Result<Vec<PathBuf>> {
-    Ok(enumerate_candidate_paths())
-}
-
-type VersionedCliPath = (PathBuf, Option<(u64, u64, u64)>);
-
-fn versioned_paths(root: &Path, executable: &str, nested_hash: bool) -> Vec<VersionedCliPath> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
+    let exe = native_exe_name("claude");
+    let entries = |path: PathBuf| {
+        std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|f| f.path())
     };
-    let mut versions = entries
-        .filter_map(|entry| {
-            let path = entry.ok()?.path();
-            (path.is_dir() || (!nested_hash && is_native_executable(&path))).then(|| {
-                let version = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(parse_cli_version);
-                (path, version)
-            })
-        })
-        .collect::<Vec<_>>();
-    versions.sort_by(|(left_path, left_version), (right_path, right_version)| {
-        right_version
-            .cmp(left_version)
-            .then_with(|| left_path.cmp(right_path))
-    });
-
-    let mut candidates = Vec::new();
-    for (version_path, version) in versions {
-        if nested_hash {
-            let Ok(hash_entries) = std::fs::read_dir(&version_path) else {
-                continue;
-            };
-            let mut hash_dirs = hash_entries
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|path| path.is_dir())
-                .collect::<Vec<_>>();
-            hash_dirs.sort();
-            for hash_dir in hash_dirs {
-                let path = hash_dir.join(executable);
-                if is_native_executable(&path) {
-                    candidates.push((path, version));
+    let mut versions = Vec::new();
+    if cfg!(windows) {
+        for root in roaming_roots() {
+            for version in entries(root.join("Claude/claude-code")) {
+                for hash in entries(version.clone()) {
+                    versions.push((version.clone(), hash.join(&exe)));
                 }
-            }
-        } else {
-            let path = if version_path.is_file() {
-                version_path
-            } else {
-                version_path.join(executable)
-            };
-            if is_native_executable(&path) {
-                candidates.push((path, version));
             }
         }
     }
-    candidates
-}
-
-/// Native versioned roots precede PATH so semver candidates are probed first.
-/// Standard user locations follow. Unix layouts follow vendor installers.
-fn enumerate_candidate_paths() -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut push = |path: PathBuf| {
-        if !paths.contains(&path) {
+    if let Some(home) = user_profile() {
+        for version in entries(home.join(".local/share/claude/versions")) {
+            let cli = if version.is_file() {
+                version.clone()
+            } else {
+                version.join(&exe)
+            };
+            versions.push((version, cli));
+        }
+    }
+    versions.sort_by_cached_key(|(version, path)| {
+        (
+            std::cmp::Reverse(
+                version
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .and_then(parse_cli_version),
+            ),
+            path.clone(),
+        )
+    });
+    let mut paths = Vec::new();
+    let mut add = |path: PathBuf| {
+        if path.is_absolute() && is_native_executable(&path) && !paths.contains(&path) {
             paths.push(path);
         }
     };
-    let executable = native_exe_name("claude");
-    let mut versioned = Vec::new();
-    if cfg!(windows) {
-        for roaming in roaming_roots() {
-            versioned.extend(versioned_paths(
-                &roaming.join("Claude").join("claude-code"),
-                &executable,
-                true,
-            ));
-        }
+    for (_, path) in versions {
+        add(path);
+    }
+    for dir in path_search_dirs() {
+        add(dir.join(&exe));
     }
     if let Some(home) = user_profile() {
-        versioned.extend(versioned_paths(
-            &home
-                .join(".local")
-                .join("share")
-                .join("claude")
-                .join("versions"),
-            &executable,
-            false,
-        ));
-    }
-    versioned.sort_by(|(left_path, left_version), (right_path, right_version)| {
-        right_version
-            .cmp(left_version)
-            .then_with(|| left_path.cmp(right_path))
-    });
-    for (path, _) in versioned {
-        push(path);
+        add(home.join(".local/bin").join(&exe));
     }
     if cfg!(windows) {
-        for dir in path_search_dirs() {
-            if !dir.is_absolute() {
-                continue;
-            }
-            let exe = dir.join(native_exe_name("claude"));
-            if exe.is_file() {
-                push(exe);
-            }
+        for root in roaming_roots() {
+            add(root.join("npm").join(&exe));
         }
-        if let Some(home) = user_profile() {
-            push(
-                home.join(".local")
-                    .join("bin")
-                    .join(native_exe_name("claude")),
-            );
-        }
-        for roaming in roaming_roots() {
-            push(roaming.join("npm").join(native_exe_name("claude")));
-        }
-        for local in local_roots() {
-            push(
-                local
-                    .join("Programs")
-                    .join("claude")
-                    .join(native_exe_name("claude")),
-            );
+        for root in local_roots() {
+            add(root.join("Programs/claude").join(&exe));
         }
     } else {
-        for dir in path_search_dirs() {
-            // Absolute native payloads only: a relative PATH entry is never
-            // probed, and an extensionless script never counts as native.
-            if !dir.is_absolute() {
-                continue;
-            }
-            let exe = dir.join("claude");
-            if is_native_executable(&exe) {
-                push(exe);
-            }
-        }
-        let fixed = Path::new("/usr/local/bin/claude");
-        if is_native_executable(fixed) {
-            push(fixed.to_path_buf());
-        }
-        if let Some(home) = user_profile() {
-            push(home.join(".local").join("bin").join("claude"));
-        }
+        add("/usr/local/bin/claude".into());
     }
-    paths
+    Ok(paths)
 }
 
 fn searched_locations() -> Vec<String> {
-    if cfg!(not(windows)) {
-        let mut searched = vec![
-            "claude on PATH".to_owned(),
-            "/usr/local/bin/claude".to_owned(),
-        ];
-        if let Some(home) = user_profile() {
-            searched.push(
-                home.join(".local")
-                    .join("bin")
-                    .join("claude")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-            searched.push(
-                home.join(".local")
-                    .join("share")
-                    .join("claude")
-                    .join("versions")
-                    .join("<version>")
-                    .join("claude")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-        searched.dedup();
-        return searched;
+    if !cfg!(windows) {
+        let mut locations = eliot_plugin::install::unix_candidate_locations("claude", &[]);
+        locations.push("~/.local/share/claude/versions/<version>".into());
+        return locations;
     }
-    let mut searched = vec!["claude.exe on PATH".to_owned()];
+    let mut locations = vec!["claude.exe on PATH".to_owned()];
     if let Some(home) = user_profile() {
-        searched.push(
-            home.join(".local")
-                .join("bin")
-                .join("claude.exe")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        searched.push(
-            home.join(".local")
-                .join("share")
-                .join("claude")
-                .join("versions")
-                .join("<version>")
-                .join("claude.exe")
-                .to_string_lossy()
-                .into_owned(),
+        locations.push(home.join(".local/bin/claude.exe").display().to_string());
+        locations.push(
+            home.join(".local/share/claude/versions/<version>/claude.exe")
+                .display()
+                .to_string(),
         );
     }
-    for roaming in roaming_roots() {
-        searched.push(
-            roaming
-                .join("Claude")
-                .join("claude-code")
-                .join("<version>")
-                .join("<hash>")
-                .join("claude.exe")
-                .to_string_lossy()
-                .into_owned(),
+    for root in roaming_roots() {
+        locations.push(
+            root.join("Claude/claude-code/<version>/<hash>/claude.exe")
+                .display()
+                .to_string(),
         );
-        searched.push(
-            roaming
-                .join("npm")
-                .join("claude.exe")
-                .to_string_lossy()
-                .into_owned(),
+        locations.push(root.join("npm/claude.exe").display().to_string());
+    }
+    for root in local_roots() {
+        locations.push(
+            root.join("Programs/claude/claude.exe")
+                .display()
+                .to_string(),
         );
     }
-    for local in local_roots() {
-        searched.push(
-            local
-                .join("Programs")
-                .join("claude")
-                .join("claude.exe")
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
-    searched.dedup();
-    searched
+    locations
 }
 
 fn not_found_error(_any_candidates: bool, searched: &[String]) -> core::Error {
-    let detail = "Standalone Claude CLI was not found";
     core::Error::new(
         ErrorCode::ProfileError,
         format!(
-            "{detail}; searched {}. Install Claude Code or select a native executable explicitly with --cmd",
+            "Standalone Claude CLI was not found; searched {}. Install Claude Code or select a native executable explicitly with --cmd",
             searched.join(", ")
         ),
     )

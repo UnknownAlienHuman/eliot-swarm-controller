@@ -127,7 +127,6 @@ pub fn declaration() -> HarnessCapabilities {
             )
         }),
         documentation_section: Some("docs/harnesses/claude-code.md#sources-and-unresolved-facts"),
-        turn_history_readback: Some(eliot_core::api::harness::TurnHistoryReadback::HistoryFile),
         native_delete: true,
         turn_completed_reports_effective_model: true,
         configure_effort_refusal: Some(
@@ -146,7 +145,7 @@ pub fn declaration() -> HarnessCapabilities {
         configure_requires_idle_turn: true,
         executable_stems: &["claude"],
         version_prefixes: &["claude-code", "claude"],
-        legacy_result_status: Some(legacy_result_outcome),
+        legacy_result_status: Some(terminal_outcome),
         input_token_accounting: InputTokenAccounting::ExcludesCacheWrites,
         ..HarnessCapabilities::default()
     }
@@ -170,11 +169,13 @@ fn native_access_bounds(snapshot: &Value) -> Option<NativeAccessBounds> {
     }
 }
 
-fn legacy_result_outcome(status: Option<&str>) -> eliot_core::TurnOutcome {
+pub(crate) fn terminal_outcome(status: Option<&str>) -> eliot_core::TurnOutcome {
     use eliot_core::TurnOutcome;
     match status.map(str::trim) {
         Some("success" | "completed") => TurnOutcome::Success,
-        Some("cancelled" | "interrupted") => TurnOutcome::Interrupted,
+        Some("cancelled" | "interrupted" | "aborted_streaming" | "aborted_tools") => {
+            TurnOutcome::Interrupted
+        }
         Some("error" | "failed" | "failure") => TurnOutcome::Failure,
         Some(reason)
             if {
