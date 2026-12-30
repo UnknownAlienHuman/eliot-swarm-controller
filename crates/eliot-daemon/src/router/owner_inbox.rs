@@ -367,10 +367,7 @@ impl Router {
             else {
                 return Ok(());
             };
-            let key = Sha256::digest(format!("{reason}:{id}"))
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
+            let key = eliot_core::hex_digest(&Sha256::digest(format!("{reason}:{id}")));
             let thread = format!("{LIVENESS_MAIL_THREAD_PREFIX}{key}");
             if store.swarm_mail_thread_exists(&thread, issuer)?
                 || !store.command_still_stuck(subject, reason, super::now_ms())?

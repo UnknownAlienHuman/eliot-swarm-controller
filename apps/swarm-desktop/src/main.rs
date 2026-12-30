@@ -20,7 +20,6 @@
 #[cfg(windows)]
 mod app_window;
 #[cfg(windows)]
-#[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
 mod config_view;

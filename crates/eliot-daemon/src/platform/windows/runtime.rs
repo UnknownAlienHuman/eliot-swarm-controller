@@ -5,6 +5,7 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::super::io_error;
 use eliot_client::platform::windows::ProcessHandle;
 use eliot_core::{Error, ErrorCode, ProcessIdentity, Result};
 use eliot_plugin::sync::LockExt;
@@ -70,10 +71,6 @@ pub(super) async fn wait_process(handle: Arc<Mutex<ProcessHandle>>) -> Result<()
 }
 
 const POLL: Duration = Duration::from_millis(50);
-
-fn io_error(action: &str, error: io::Error) -> Error {
-    Error::new(ErrorCode::PlatformIo, format!("{action}: {error}"))
-}
 
 fn custody_error(code: ErrorCode, message: impl Into<String>) -> Error {
     Error::new(code, message.into())

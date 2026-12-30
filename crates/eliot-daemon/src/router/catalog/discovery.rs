@@ -411,7 +411,7 @@ pub(crate) fn canonical_cache_identity(
         "model_pins": model_pins,
     });
     let digest = eliot_core::canonical_json_sha256(&route).ok()?;
-    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    Some(eliot_core::hex_digest(&digest))
 }
 
 /// Strip a provider base URL to its authority (host with port, no userinfo

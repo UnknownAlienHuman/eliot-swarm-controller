@@ -311,11 +311,7 @@ pub(crate) fn capture_file(
         .filter(|path| path.len() <= MAX_TEXT_BYTES)
         .ok_or_else(|| invalid("setup canonical path must be bounded Unicode"))?
         .to_owned();
-    let sha256 = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let sha256 = eliot_core::hex_digest(&hasher.finalize());
     Ok(FrozenSetupFile {
         canonical_path,
         size,

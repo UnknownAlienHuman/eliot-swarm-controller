@@ -6,6 +6,7 @@
 )]
 
 use super::super::data_dir::RestartManager;
+use super::super::io_error;
 use super::super::runtime_protocol::{Bootstrap, read_record, write_record};
 use eliot_client::data_dir::{DaemonInfo, OWNER_STOP_FILE, read_existing_owner_token};
 use eliot_core::{Error, ErrorCode, ProcessIdentity, Result, task_revision_digest};
@@ -984,8 +985,4 @@ fn signal_daemon(daemon: &mut Option<Child>, signal: i32) {
 fn owner_stop_marker(root: &Path) -> Option<(u64, i64, i64)> {
     let marker = fs::metadata(root.join(OWNER_STOP_FILE)).ok()?;
     Some((marker.ino(), marker.mtime(), marker.mtime_nsec()))
-}
-
-fn io_error(action: &str, error: std::io::Error) -> Error {
-    Error::new(ErrorCode::PlatformIo, format!("{action}: {error}"))
 }

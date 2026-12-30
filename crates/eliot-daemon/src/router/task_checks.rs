@@ -639,13 +639,7 @@ fn retain_check_output(
         digest.update((stream.len() as u64).to_le_bytes());
         digest.update(stream.as_bytes());
     }
-    let output_digest = Some(
-        digest
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-    );
+    let output_digest = Some(eliot_core::hex_digest(&digest.finalize()));
     Ok(match capture.status.code() {
         Some(0) => {
             let cargo_tests_passed = match run.evidence {

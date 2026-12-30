@@ -187,7 +187,7 @@ fn route_digest(value: &Value) -> core::Result<String> {
             "native route identity could not be encoded",
         )
     })?;
-    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(eliot_core::hex_digest(&digest))
 }
 
 pub(crate) fn native_route_fingerprints(
@@ -1593,17 +1593,6 @@ pub(crate) fn insert_environment(
         return;
     }
     environment.insert(name.to_owned(), Value::String(value));
-}
-
-fn valid_environment_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > MAX_ENV_NAME_LEN {
-        return false;
-    }
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|character| character.is_ascii_alphabetic() || character == '_')
-        && chars.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
 /// Validated profile snapshot cache keyed by file content revision.
@@ -3025,7 +3014,7 @@ fn validate_pass_env(
     let mut out = Vec::with_capacity(names.len());
     for raw in names {
         let name = raw.trim();
-        if !valid_environment_name(name) {
+        if name.len() > MAX_ENV_NAME_LEN || !crate::common::valid_environment_name(name) {
             return Err(profile_field_error(
                 source,
                 offset,
