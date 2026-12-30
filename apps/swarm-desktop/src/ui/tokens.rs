@@ -31,18 +31,12 @@ pub mod height {
     pub const SUB_ROW: f64 = CONTROL;
     /// A chip.
     pub const CHIP: f64 = 32.0;
-    /// The New task button.
-    pub const NEW_TASK: f64 = 40.0;
     /// The conversation header.
     pub const HEADER: f64 = 52.0;
-    /// A page's title row.
-    pub const TITLE_ROW: f64 = 40.0;
     /// A labelled form row.
     pub const FORM_ROW: f64 = 40.0;
     /// A two-line list row.
     pub const TWO_LINE_ROW: f64 = 48.0;
-    /// A suggestion card on Home.
-    pub const SUGGESTION: f64 = 40.0;
 }
 
 /// The WinUI type ramp (§4.3) in the roles the views use; the font is the
@@ -136,10 +130,6 @@ pub mod icon {
 
 /// Opacity the layout uses for a non-interactive overlay state.
 pub mod state {
-    /// The sidebar's last list while the daemon is not reachable.
-    pub const DISABLED_CONTENT: f64 = 0.38;
-    /// A shortcut hint beside a label.
-    pub const SHORTCUT: f64 = 0.7;
     /// The stub bar of an unknown chart sample.
     pub const PLOT_STUB_OPACITY: f64 = 0.38;
 }
@@ -156,7 +146,6 @@ pub mod layout {
     pub const RAIL_WIDTH: f64 = super::height::CONTROL + 2.0 * SIDEBAR_GUTTER;
     /// The sidebar's side gutter.
     pub const SIDEBAR_GUTTER: f64 = 8.0;
-    pub const SIDEBAR_PADDING: f64 = 12.0;
     /// The right pane at its default width; its handle keeps it between the
     /// bounds, and at the wide width (its maximum) its content takes the
     /// wide layout, as in Full view.
@@ -169,7 +158,7 @@ pub mod layout {
     pub const SPLIT_STEP: f64 = 10.0;
     /// The §6.2 size classes by client width: Medium from 900, Wide from
     /// 1280, Wider from 1520.
-    pub const MEDIUM_FROM: f64 = 900.0;
+    pub const MEDIUM_FROM: f64 = 1008.0;
     pub const WIDE_FROM: f64 = 1280.0;
     pub const WIDER_FROM: f64 = 1520.0;
     /// §6.2 docking: the pane docks when the window holds the sidebar,
@@ -179,10 +168,9 @@ pub mod layout {
     pub const FILTER_WIDTH: f64 = 168.0;
     /// The conversation and composer column.
     pub const READING_WIDTH: f64 = 720.0;
-    pub const HOME_WIDTH: f64 = 760.0;
-    /// What Home's full-width composer leaves its chips on the line beside
-    /// "+" and Start task with its menu (measured at 100% text size).
-    pub const HOME_CHIP_ROOM: f64 = 520.0;
+    /// The title bar's search box.
+    pub const SEARCH_WIDTH: f64 = 360.0;
+    pub const HOME_WIDTH: f64 = 880.0;
     pub const HOME_TOP: f64 = 168.0;
     /// The main card's distance from the window's edges.
     pub const CARD_GAP: f64 = super::spacing::SM;
@@ -195,8 +183,6 @@ pub mod layout {
     /// A row's state-mark slot.
     pub const MARK_SLOT: f64 = 16.0;
     pub const DOT_WAIT: f64 = 8.0;
-    /// A worker row's indent past its manager's mark.
-    pub const KID_INDENT: f64 = MARK_SLOT + super::spacing::SM;
     pub const LABEL_WIDTH: f64 = 200.0;
     /// Help under a form row's control starts here.
     pub const FIELD_INDENT: f64 = LABEL_WIDTH + super::spacing::SM;
@@ -282,17 +268,6 @@ pub mod page {
     pub const SETTINGS_CONTROL: f64 = 220.0;
     /// The key column of a key-value line in a card.
     pub const KEY_COLUMN: f64 = 120.0;
-    /// A page's search field (Agents).
-    pub const SEARCH: f64 = 240.0;
-    /// The Agents tree's star shares of a row's width: the task (its
-    /// title is the text that matters) and each of Model and Activity.
-    pub const FLEET_TASK_SHARE: f64 = 3.0;
-    pub const FLEET_TEXT_SHARE: f64 = 2.0;
-    /// Activity's share in a narrow main area (no Model column): half the
-    /// task's, enough for a short status ("Working · 4 min").
-    pub const FLEET_NARROW_ACTIVITY_SHARE: f64 = 1.5;
-    /// The Agents tree's CPU and Memory columns (fixed content).
-    pub const FLEET_NUMBER: f64 = 60.0;
     /// A branch's preparation state on the project page.
     pub const BRANCH_STATE: f64 = 96.0;
 
@@ -300,6 +275,5 @@ pub mod page {
     /// number, an age.
     pub const TITLE: TypeStyle = super::text::PAGE;
     pub const HEADING: TypeStyle = super::text::SMALL_TITLE;
-    pub const STAT: TypeStyle = super::text::HEADER;
     pub const AGE: TypeStyle = super::text::CAPTION;
 }

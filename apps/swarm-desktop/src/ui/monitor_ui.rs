@@ -3,14 +3,9 @@
 //! subagents nested under it). The open Agent's Details ride the
 //! conversation subscription. Fleet and tree reads run only while shown.
 
-use std::collections::BTreeMap;
-
 use super::*;
-use crate::monitor::{Filter, MonitorRow, ProjectRef, Tree};
-use crate::nav::Checkout;
+use crate::monitor::MonitorRow;
 use crate::ui::chat_ui::DraftAction;
-use eliot_core::AgentState;
-use eliot_core::api::AutonomyRequest;
 
 #[derive(Clone, Debug)]
 pub(super) enum MonitorMsg {
@@ -22,41 +17,9 @@ pub(super) enum MonitorMsg {
     ResumeRequested(String, i64),
     /// A live row's Stop, bound to the generation shown.
     StopRequested(String, i64),
-    /// Show or hide the children (workers and subagents) of one row.
-    ChildrenToggled(String),
-    /// Show or hide Recently stopped.
-    StoppedToggled,
     /// A pane tab or the header's details button: select that tab, never
     /// close the pane.
     PanelChosen(Panel),
-    /// The search field's text.
-    SearchChanged(String),
-    /// A filter chip of the Agents page.
-    FleetChosen(FleetFilter),
-    /// Group the tree by project (true) or by state.
-    GroupBy(bool),
-    /// The swarm's wait classes (`daemon.status` `liveness`): the read's
-    /// sequence and what it found.
-    LivenessLoaded(u64, Box<Fallible<eliot_core::api::SwarmLiveness>>),
-    /// Show or hide Autonomy's lines by source.
-    AutonomyToggled,
-    /// Swarm autonomy's window: the last 7 days (true) or 24 hours.
-    AutonomyWindow(bool),
-    /// Read Swarm autonomy again now.
-    AutonomyRefresh,
-    /// A Swarm autonomy read (its sequence, for the window it was asked for).
-    AutonomyLoaded(u64, Box<Fallible<eliot_core::api::AutonomyResponse>>),
-}
-
-/// Swarm autonomy in the Monitor ([`crate::autonomy_view`]).
-#[derive(Default)]
-pub(super) struct AutonomyState {
-    pub(super) open: bool,
-    pub(super) week: bool,
-    /// Tags reads: a reply for an older request is dropped.
-    seq: u64,
-    reading: bool,
-    pub(super) report: Option<crate::autonomy_view::Report>,
 }
 
 /// The panel's refresh chain and the Agent whose details it reads.
@@ -71,169 +34,20 @@ pub(super) struct MonitorState {
     pace: live::Pace,
     /// The Agent whose details (and usage) each refresh reads.
     pub(super) selected: Option<String>,
-    /// Rows whose children are shown (collapsed by default).
-    pub(super) expanded: HashSet<String>,
-    /// Recently stopped is open (collapsed by default).
-    pub(super) stopped_open: bool,
-    /// What the list is narrowed to (a group, a project, or both).
-    pub(super) filter: Filter,
     /// Read the selected Agent's usage and diagnosis at the next read.
     pub(super) detail_due: bool,
-    /// The Agents page's filter chip and grouping.
-    pub(super) fleet: FleetFilter,
-    pub(super) by_project: bool,
-    /// The wait classes as last read (`None` until read).
-    pub(super) liveness: Option<Fallible<eliot_core::api::SwarmLiveness>>,
-    /// Tags wait-class reads; an older reply is dropped.
-    pub(super) liveness_seq: u64,
     /// The app-level attention read; separate from the panel refresh.
     pub(super) attention_task: Option<ComponentTask>,
     /// Survives a store switch so a cancelled read cannot settle its successor.
     pub(super) attention_request: u64,
     pub(super) last_snapshot: Option<std::time::Instant>,
     pub(super) replaying: bool,
-    pub(super) autonomy: AutonomyState,
     /// The hierarchy root the chain last planned the Agents tab's tree
     /// for (`None`: no tree planned).
     pub(super) tree_requested: Option<String>,
     /// When the last tree read started (or is planned to): the next waits
     /// [`monitor::LIST_PERIOD_MS`] after it, as the Agents page's reads do.
     tree_started_ms: Option<i64>,
-}
-
-/// The Agents page's filter chips (`Agents.dc.html`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum FleetFilter {
-    #[default]
-    All,
-    Working,
-    Waiting,
-    /// An open attention report (no progress, no code progress…). Not the
-    /// sidebar's "need attention", which counts the waiting and failed
-    /// states.
-    Attention,
-    Failed,
-    Chats,
-}
-
-impl FleetFilter {
-    const ALL: [Self; 6] = [
-        Self::All,
-        Self::Working,
-        Self::Waiting,
-        Self::Attention,
-        Self::Failed,
-        Self::Chats,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Working => "Working",
-            Self::Waiting => "Waiting for you",
-            Self::Attention => "Attention reports",
-            Self::Failed => "Failed or lost",
-            Self::Chats => "Chats",
-        }
-    }
-
-    /// The states whose daemon totals count this filter; `None` where
-    /// only the loaded rows can be counted.
-    fn states(self) -> Option<&'static [AgentState]> {
-        match self {
-            Self::All => Some(&crate::monitor::ROW_STATES),
-            Self::Working => Some(FleetGroup::Working.states()),
-            Self::Waiting => Some(FleetGroup::Waiting.states()),
-            Self::Failed => Some(FleetGroup::Failed.states()),
-            Self::Attention | Self::Chats => None,
-        }
-    }
-
-    /// Whether `row` (with an open attention report or not) is listed.
-    fn keeps(self, row: &MonitorRow, incident: bool) -> bool {
-        match self {
-            Self::All => true,
-            Self::Working => FleetGroup::of(row.state) == FleetGroup::Working,
-            Self::Waiting => row.state == AgentState::Waiting,
-            Self::Attention => incident,
-            Self::Failed => FleetGroup::of(row.state) == FleetGroup::Failed,
-            Self::Chats => row.chat,
-        }
-    }
-}
-
-/// The tree's groups by state, in order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FleetGroup {
-    Working,
-    Waiting,
-    /// Held by its provider, whatever its state.
-    Held,
-    Ready,
-    Failed,
-    /// Native subagents whose parent is not shown (observed, not
-    /// controlled).
-    Unparented,
-    Stopped,
-}
-
-impl FleetGroup {
-    const ALL: [Self; 7] = [
-        Self::Working,
-        Self::Waiting,
-        Self::Held,
-        Self::Ready,
-        Self::Failed,
-        Self::Unparented,
-        Self::Stopped,
-    ];
-
-    fn of(state: AgentState) -> Self {
-        match eliot_core::agent_verdict(state, None).class {
-            eliot_core::AgentClass::Working => Self::Working,
-            eliot_core::AgentClass::Waiting => Self::Waiting,
-            eliot_core::AgentClass::Ready => Self::Ready,
-            eliot_core::AgentClass::Failed
-            | eliot_core::AgentClass::Lost
-            | eliot_core::AgentClass::Unknown => Self::Failed,
-            eliot_core::AgentClass::Stopped => Self::Stopped,
-        }
-    }
-
-    /// A top-level row's group: a native subagent without its parent, a
-    /// provider hold, else its state's.
-    fn of_row(row: &MonitorRow) -> Self {
-        if row.native_child && row.state != AgentState::Stopped {
-            Self::Unparented
-        } else if page_ui::held(row.status_line.as_deref()) {
-            Self::Held
-        } else {
-            Self::of(row.state)
-        }
-    }
-
-    fn states(self) -> &'static [AgentState] {
-        match self {
-            Self::Held | Self::Unparented => &[],
-            Self::Working => &[AgentState::Busy, AgentState::Starting, AgentState::Created],
-            Self::Waiting => &[AgentState::Waiting],
-            Self::Ready => &[AgentState::Idle],
-            Self::Failed => &[AgentState::Failed, AgentState::Lost, AgentState::Unknown],
-            Self::Stopped => &[AgentState::Stopped],
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Working => "Working",
-            Self::Waiting => "Waiting for you",
-            Self::Held => "On provider hold",
-            Self::Ready => "Ready",
-            Self::Failed => "Failed or lost",
-            Self::Unparented => "Subagents without a visible parent",
-            Self::Stopped => "Recently stopped",
-        }
-    }
 }
 
 impl DesktopApp {
@@ -253,14 +67,7 @@ impl DesktopApp {
                     // daemon runs (itself paced) and waits longer before the
                     // next, with the same growing pauses as every retry.
                     let failed = snapshot.failed();
-                    let rows = monitor::sidebar_rows(&snapshot);
                     self.monitor.data.apply(*snapshot);
-                    if let Some(rows) = rows {
-                        // The fleet read stands in for the sidebar's own: a
-                        // clean one is a clean sidebar round too.
-                        self.nav.pace.reset();
-                        self.take_fleet_rows(rows);
-                    }
                     // Fleet samples and counts have no journal event.
                     let delay = self.monitor.pace.next(!failed, monitor::LIST_PERIOD_MS);
                     if failed {
@@ -283,9 +90,9 @@ impl DesktopApp {
                     .or_else(|| {
                         // A live row, or a Recently stopped one.
                         let data = &self.monitor.data;
-                        data.rows
+                        data.tree
+                            .rows
                             .iter()
-                            .chain(&data.stopped)
                             .find(|row| row.id == id)
                             .map(row_agent)
                     });
@@ -309,74 +116,6 @@ impl DesktopApp {
             }
             MonitorMsg::StopRequested(id, generation) => {
                 self.stop_agent(&id, generation, context);
-            }
-            MonitorMsg::ChildrenToggled(id) => {
-                if !self.monitor.expanded.remove(&id) {
-                    self.monitor.expanded.insert(id);
-                }
-            }
-            MonitorMsg::StoppedToggled => self.monitor.stopped_open = !self.monitor.stopped_open,
-            MonitorMsg::SearchChanged(text) => {
-                // A rebuilt field reports the text it already shows.
-                if self.monitor.filter.text != text {
-                    self.monitor.filter.text = text;
-                }
-            }
-            MonitorMsg::FleetChosen(filter) => self.monitor.fleet = filter,
-            MonitorMsg::GroupBy(by_project) => self.monitor.by_project = by_project,
-            MonitorMsg::LivenessLoaded(seq, read) => {
-                if seq == self.monitor.liveness_seq {
-                    self.monitor.liveness = Some(*read);
-                }
-            }
-            MonitorMsg::AutonomyToggled => {
-                let autonomy = &mut self.monitor.autonomy;
-                autonomy.open = !autonomy.open;
-            }
-            MonitorMsg::AutonomyWindow(week) => {
-                if self.monitor.autonomy.week != week {
-                    self.monitor.autonomy.week = week;
-                    self.monitor.autonomy.report = None;
-                    self.read_autonomy(0, context);
-                }
-            }
-            MonitorMsg::AutonomyRefresh => {
-                self.read_autonomy(0, context);
-                self.read_liveness(context);
-            }
-            MonitorMsg::AutonomyLoaded(seq, read) => {
-                if seq != self.monitor.autonomy.seq {
-                    return;
-                }
-                self.monitor.autonomy.reading = false;
-                let now = crate::handoff::now_ms();
-                let checkouts = self.checkouts();
-                // A registration by the sidebar's name for it, else its id.
-                let project_name = |id: &str| {
-                    self.nav
-                        .projects
-                        .iter()
-                        .find(|project| project.id == id)
-                        .map_or_else(
-                            || id.to_owned(),
-                            |project| self.place_title_in(&project.workspace, &checkouts),
-                        )
-                };
-                let report = match *read {
-                    Ok(read) => crate::autonomy_view::Report::Read(views::Shared(Rc::new(
-                        crate::autonomy_view::read(
-                            &read,
-                            |agent| self.agent_title(agent),
-                            project_name,
-                            now,
-                        ),
-                    ))),
-                    Err(error) => crate::autonomy_view::Report::Failed(error),
-                };
-                self.monitor.autonomy.report = Some(report);
-                if self.main == Main::Agents {
-                    self.read_autonomy(crate::autonomy_view::REFRESH_MS, context);
-                }
             }
             MonitorMsg::PanelChosen(panel) => self.choose_panel(panel, context),
         }
@@ -427,7 +166,7 @@ impl DesktopApp {
 
     /// Only fleet and tree views have their own sampling cadence.
     pub(super) fn monitor_panel(&self) -> bool {
-        self.main == Main::Agents || (self.panel_shown() && self.panel == Panel::Agents)
+        self.panel_shown() && self.panel == Panel::Agents
     }
 
     /// After every update: neither the Agents page nor its tree shows any
@@ -455,37 +194,6 @@ impl DesktopApp {
     /// Read while the panel is open, keeping the last successful data visible.
     pub(super) fn start_monitor(&mut self, context: &ComponentContext<Self>) {
         self.read_monitor(0, context);
-    }
-
-    /// Read Swarm autonomy for the chosen window after `delay_ms` (the
-    /// shown report stays until the read lands). The daemon runs one report
-    /// at a time on a read-only snapshot; a shown report is read again
-    /// every [`crate::autonomy_view::REFRESH_MS`] while the Monitor shows it.
-    pub(super) fn read_autonomy(&mut self, delay_ms: u64, context: &ComponentContext<Self>) {
-        let Ok(data_dir) = self.data_dir.clone() else {
-            return;
-        };
-        let autonomy = &mut self.monitor.autonomy;
-        autonomy.seq += 1;
-        autonomy.reading = delay_ms == 0;
-        let (seq, week) = (autonomy.seq, autonomy.week);
-        let _task = context.spawn_background(move |cancel| {
-            let cancelled = || cancel.is_cancelled();
-            if delay_ms > 0 && !feed::backoff(delay_ms, &cancelled) {
-                return Message::Monitor(MonitorMsg::AutonomyLoaded(
-                    seq,
-                    Box::new(Err("cancelled".to_owned())),
-                ));
-            }
-            let since = week.then(|| crate::handoff::now_ms() - crate::autonomy_view::WEEK_MS);
-            let read = client::block_on(eliot_client::client_call_typed(
-                &data_dir,
-                "autonomy.get",
-                &AutonomyRequest { since_ms: since },
-            ))
-            .map_err(|error| error.user_message());
-            Message::Monitor(MonitorMsg::AutonomyLoaded(seq, Box::new(read)))
-        });
     }
 
     /// One refresh after `delay_ms` (the next one is planned when it lands).
@@ -517,7 +225,6 @@ impl DesktopApp {
             }
         };
         let epoch = self.monitor.epoch;
-        let fleet = self.main == Main::Agents;
         // A tree read starts at least LIST_PERIOD_MS after the last one,
         // however it is asked for (an event, the tab, a selection,
         // Refresh), as the Agents page's scheduled reads do; a scheduled
@@ -534,16 +241,7 @@ impl DesktopApp {
         if tree.is_some() {
             self.monitor.tree_started_ms = Some(now + (delay_ms + spacing_ms) as i64);
         }
-        let plan = monitor::RefreshPlan {
-            fleet,
-            stopped: self.monitor.data.wants_stopped(),
-            losses: if fleet {
-                self.monitor.data.loss_reads()
-            } else {
-                Vec::new()
-            },
-            tree,
-        };
+        let plan = monitor::RefreshPlan { tree };
         let refresh_gate = self.monitor.refresh_gate.clone();
         self.monitor.task = Some(context.spawn_background(move |cancel| {
             let cancelled = || cancel.is_cancelled();
@@ -569,64 +267,24 @@ impl DesktopApp {
         }));
     }
 
-    /// A monitor row's project as the sidebar names it: its section key
-    /// ([`nav::project_key`]) and the owner's display name for that
-    /// project, else the sidebar's name ([`nav::project_of`]); a chat
-    /// lists under Chats, as in the sidebar.
-    fn monitor_project(&self, row: &MonitorRow, checkouts: &[Checkout]) -> ProjectRef {
-        if row.chat {
-            return ProjectRef {
-                key: "chats".to_owned(),
-                name: "Chats".to_owned(),
-            };
-        }
-        let key = nav::project_key(&row.project, checkouts);
-        let name = self
-            .prefs
-            .display_name(&format!("project:{key}"))
-            .map_or_else(|| nav::project_of(&row.project, checkouts), str::to_owned);
-        ProjectRef { key, name }
-    }
-
-    /// One tree row, and under it (when `tree` is given and its children
-    /// are shown) its workers and subagents one step in (recursively).
-    /// `selected` is the open Agent's id; `now` is the snapshot's read time,
-    /// so the entries change only with a snapshot.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "The operation's distinct inputs remain explicit at its established call boundary."
-    )]
-    pub(super) fn monitor_entries(
+    /// One Agent of the pane's tree; `now` is the snapshot's read time, so
+    /// the row changes only with a snapshot.
+    pub(super) fn row_entry(
         &self,
         row: &MonitorRow,
-        depth: usize,
-        tree: Option<&Tree>,
         selected: Option<&str>,
-        project: String,
         now: i64,
-        entries: &mut Vec<monitor_view::MonitorEntry>,
-    ) {
+    ) -> monitor_view::RowEntry {
         let data = &self.monitor.data;
-        let title = self.agent_title(&row.id);
         let incident = data
             .incident(row)
             .filter(|_| row.state != eliot_core::AgentState::Stopped);
-        // The activity column: the open attention report, why a lost or
-        // failed Agent ended, the first worker that needs you, the status
-        // line, else its state and how long it has been quiet.
+        // The open attention report, why it ended, the status line, else
+        // its state and how long it has been quiet.
         let (activity, attention) = if let Some(incident) = incident {
             (incident.words(now), true)
         } else if row.resumable() {
-            (
-                data.loss_words(row)
-                    .unwrap_or_else(|| row.status_words().to_owned()),
-                false,
-            )
-        } else if let Some(words) = tree
-            .filter(|_| !data.needs_attention(row))
-            .and_then(|tree| tree.worker_attention_words(&row.id))
-        {
-            (words, true)
+            (row.status_words().to_owned(), false)
         } else if let Some(status) = &row.status_line {
             (status.clone(), data.needs_attention(row))
         } else if row.native_child {
@@ -637,423 +295,17 @@ impl DesktopApp {
                 false,
             )
         };
-        let point = data
-            .series
-            .get(&row.id)
-            .and_then(|series| series.points().back());
-        let cpu = point
-            .and_then(|point| point.cpu_percent)
-            .map_or_else(|| "–".to_owned(), |cpu| format!("{cpu:.0}%"));
-        let memory = point
-            .and_then(|point| point.rss_bytes)
-            .map_or_else(|| "–".to_owned(), |bytes| monitor::bytes_label(Some(bytes)));
-        // A top-level row whose parent is not shown names its parent task.
-        let under = row
-            .parent
-            .as_deref()
-            .filter(|_| depth == 0)
-            .map(|parent| self.agent_title(parent))
-            .filter(|parent| Some(parent.as_str()) != row.parent.as_deref())
-            .map_or_else(String::new, |parent| format!(", under {parent}"));
-        let children = tree
-            .map(|tree| tree.children(&row.id))
-            .filter(|children| !children.is_empty() && depth <= 4);
-        let open = self.monitor.expanded.contains(&row.id);
-        entries.push(monitor_view::MonitorEntry::Row(Box::new(
-            monitor_view::RowEntry {
-                row: row.clone(),
-                title,
-                project,
-                model: crate::picker::harness_model_label(&row.harness, row.model.as_deref()),
-                activity,
-                attention,
-                cpu,
-                memory,
-                words: format!(
-                    ", {}{under}{}",
-                    row.quiet(now).words(),
-                    children
-                        .map(|_| format!(
-                            ", {}",
-                            tree.map(|tree| tree.children_label(&row.id))
-                                .unwrap_or_default()
-                        ))
-                        .unwrap_or_default()
-                ),
-                selected: selected == Some(row.id.as_str()),
-                children: children.map(|_| open),
-                kid: depth > 0,
-                observed: row.native_child,
-                resume: row.resumable().then(|| !self.submitting()),
-                stop: (!row.native_child && !row.ended())
-                    .then(|| self.stop_button(&row.id, row.generation))
-                    .flatten(),
-            },
-        )));
-        if let Some(children) = children.filter(|_| open) {
-            for child in children {
-                self.monitor_entries(
-                    child,
-                    depth + 1,
-                    tree,
-                    selected,
-                    String::new(),
-                    now,
-                    entries,
-                );
-            }
+        monitor_view::RowEntry {
+            title: self.agent_title(&row.id),
+            model: crate::picker::harness_model_label(&row.harness, row.model.as_deref()),
+            activity,
+            attention,
+            selected: selected == Some(row.id.as_str()),
+            observed: row.native_child,
+            stop: (!row.native_child && !row.ended())
+                .then(|| self.stop_button(&row.id, row.generation))
+                .flatten(),
         }
-    }
-
-    /// Read the swarm's wait classes (`daemon.status` `liveness`) once:
-    /// when the Agents page opens and on its Refresh, never on a timer.
-    pub(super) fn read_liveness(&mut self, context: &ComponentContext<Self>) {
-        let Ok(data_dir) = self.data_dir.clone() else {
-            return;
-        };
-        self.monitor.liveness_seq += 1;
-        let seq = self.monitor.liveness_seq;
-        let _task = context.spawn_background(move |_| {
-            let read = client::block_on(client::daemon_status(&data_dir))
-                .map(|status| status.liveness)
-                .map_err(|error| error.user_message());
-            Message::Monitor(MonitorMsg::LivenessLoaded(seq, Box::new(read)))
-        });
-    }
-
-    /// The Agents page (`Agents.dc.html`): search and grouping, the
-    /// summary, the filter chips with counts, the tree
-    /// (managers and their workers; state mark, task, project, model,
-    /// activity, CPU, memory, Stop) and Autonomy. The tree is its own
-    /// component ([`monitor_view::MonitorList`]), redrawn only when a
-    /// snapshot or a choice changes it.
-    pub(super) fn monitor_view(&self, context: &mut ViewContext<Self>) -> View {
-        let data = &self.monitor.data;
-        // Ages and incidents as of the last read (the snapshot's time, not
-        // the clock's), so the page changes only with a read.
-        let read_at = data.read_at_ms.unwrap_or_default();
-        let checkouts = self.checkouts();
-        let project_of = |row: &MonitorRow| self.monitor_project(row, &checkouts);
-        let partial = data.partial();
-        let tree = data.tree(read_at);
-        let fleet = self.monitor.fleet;
-        let search = &self.monitor.filter;
-        let incident = |row: &MonitorRow| data.incident(row).is_some();
-        let live: Vec<&MonitorRow> = data.rows.iter().filter(|row| !row.native_child).collect();
-        // One source per number: the daemon's state totals of the fleet
-        // read where they exist (`None` when one is missing), else the
-        // loaded rows, which the label then says.
-        let total_of = |states: &[AgentState]| -> Option<usize> {
-            states
-                .iter()
-                .map(|state| {
-                    data.counts
-                        .iter()
-                        .find(|count| count.state == *state)
-                        .and_then(|count| count.total)
-                })
-                .sum()
-        };
-        let loaded = |filter: FleetFilter| {
-            live.iter()
-                .filter(|row| filter.keeps(row, incident(row)))
-                .count()
-        };
-        // The daemon's total, else the loaded rows, marked "+" when the read
-        // is partial: one guard for the value and its mark.
-        let counted = |filter: FleetFilter| match filter.states().and_then(total_of) {
-            Some(total) => (total, false),
-            None => (loaded(filter), partial),
-        };
-        let mut items: Vec<KeyedView> = Vec::new();
-
-        // Title row: search and grouping.
-        let field = TextBox::new()
-            .text(search.text.clone())
-            .placeholder_text("Search Agents")
-            .automation_name("Search Agents")
-            .on_text_changed(crate::views::text_edits(
-                context.callback(|text| Message::Monitor(MonitorMsg::SearchChanged(text))),
-            ));
-        let by_project = self.monitor.by_project;
-        items.push(KeyedView::new(
-            "title",
-            page_ui::toolbar(
-                page_ui::title("Agents"),
-                vec![
-                    KeyedView::new(
-                        "search",
-                        Border::new()
-                            .width(tokens::page::SEARCH)
-                            .content(controls::search_field(field)),
-                    ),
-                    KeyedView::new(
-                        "group",
-                        page_ui::choice(&[
-                            (
-                                "By state",
-                                !by_project,
-                                context.message(Message::Monitor(MonitorMsg::GroupBy(false))),
-                            ),
-                            (
-                                "By project",
-                                by_project,
-                                context.message(Message::Monitor(MonitorMsg::GroupBy(true))),
-                            ),
-                        ]),
-                    ),
-                ],
-            ),
-        ));
-
-        // The summary: what no chip counts (Working and Waiting are chips).
-        // Holds have no daemon total: counted in the loaded rows.
-        let holds = live
-            .iter()
-            .filter(|row| page_ui::held(row.status_line.as_deref()))
-            .count();
-        let (tokens_today, reporting) = self.tokens_today();
-        items.push(KeyedView::new(
-            format!("stats:{holds}:{partial}:{tokens_today}:{reporting}"),
-            page_ui::grid(vec![
-                page_ui::stat_panel(page_ui::stat(
-                    if partial {
-                        format!("{holds}+")
-                    } else {
-                        holds.to_string()
-                    },
-                    "On provider hold",
-                    Some("Quota, rate limit or sign-in".to_owned()),
-                )),
-                page_ui::stat_panel(page_ui::stat(
-                    crate::monitor::group(tokens_today),
-                    "Tokens today",
-                    Some(format!("{reporting} Agents active today")),
-                )),
-            ]),
-        ));
-
-        // The filter chips.
-        // The wait classes, on the Waiting chip's tooltip and help text.
-        let waits = match &self.monitor.liveness {
-            Some(Ok(liveness)) => Some(format!(
-                "Moving {} · Asked {} · Stuck {} · Long {}",
-                liveness.moving, liveness.asked, liveness.stuck, liveness.long
-            )),
-            _ => None,
-        };
-        let chips: Vec<KeyedView> = FleetFilter::ALL
-            .into_iter()
-            .map(|filter| {
-                let selected = fleet == filter;
-                let (n, loaded_only) = counted(filter);
-                // A partial read counts only its loaded rows: "3+".
-                let (text, count) = if loaded_only {
-                    (format!("{} {n}+", filter.label()), None)
-                } else {
-                    (filter.label().to_owned(), Some(n))
-                };
-                let tip = (filter == FleetFilter::Waiting)
-                    .then(|| waits.clone())
-                    .flatten();
-                KeyedView::new(
-                    format!(
-                        "{text}:{selected}:{n}:{}",
-                        tip.as_deref().unwrap_or_default()
-                    ),
-                    page_ui::filter_chip(
-                        &text,
-                        count,
-                        selected,
-                        tip,
-                        context.message(Message::Monitor(MonitorMsg::FleetChosen(filter))),
-                    ),
-                )
-            })
-            .collect();
-        items.push(KeyedView::new("filters", page_ui::chip_strip(chips)));
-
-        let errors: Vec<_> = data.read_errors().collect();
-        if data.read_at_ms.is_none() && self.monitor.task.is_some() && errors.is_empty() {
-            items.push(KeyedView::new(
-                "reading",
-                page_ui::quiet("Reading the swarm…"),
-            ));
-        }
-        if !errors.is_empty() {
-            items.push(KeyedView::new(
-                "errors",
-                page_ui::error_line(format!("Some reads failed: {}", errors.join("; "))),
-            ));
-        }
-        if !data.row_notes.is_empty() {
-            items.push(KeyedView::new(
-                "row-notes",
-                page_ui::error_line(format!(
-                    "Some rows were not read whole: {}",
-                    data.row_notes
-                        .iter()
-                        .map(|note| note.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                )),
-            ));
-        }
-
-        // The tree.
-        let searching = !search.text.trim().is_empty();
-        let flat = searching || fleet != FleetFilter::All;
-        let keeps = |row: &MonitorRow| {
-            fleet.keeps(row, incident(row)) && search.matches_text(row, &project_of(row).name)
-        };
-        let top: Vec<&MonitorRow> = if flat {
-            data.rows
-                .iter()
-                .filter(|row| !row.native_child && keeps(row))
-                .chain(
-                    data.stopped
-                        .iter()
-                        .filter(|row| searching && fleet == FleetFilter::All && keeps(row)),
-                )
-                .collect()
-        } else {
-            tree.sections()
-                .into_iter()
-                .flat_map(|section| section.rows)
-                .collect()
-        };
-        let focused = self
-            .selected_agent_id()
-            .or_else(|| self.monitor.selected.clone());
-        let nest = (!flat).then_some(&tree);
-        let mut entries = Vec::new();
-        let push_rows = |rows: &[&MonitorRow], entries: &mut Vec<monitor_view::MonitorEntry>| {
-            for row in rows {
-                let project = project_of(row).name;
-                self.monitor_entries(row, 0, nest, focused.as_deref(), project, read_at, entries);
-            }
-        };
-        if by_project {
-            let mut groups: BTreeMap<String, Vec<&MonitorRow>> = BTreeMap::new();
-            for row in &top {
-                groups.entry(project_of(row).name).or_default().push(row);
-            }
-            for (name, rows) in &groups {
-                entries.push(monitor_view::MonitorEntry::Section(
-                    format!("project:{name}"),
-                    format!("{name} · {}", rows.len()),
-                ));
-                push_rows(rows, &mut entries);
-            }
-        } else {
-            for group in FleetGroup::ALL {
-                let rows: Vec<&MonitorRow> = top
-                    .iter()
-                    .copied()
-                    .filter(|row| FleetGroup::of_row(row) == group)
-                    .collect();
-                if rows.is_empty() {
-                    continue;
-                }
-                // The same total as the group's chip (the daemon's, held
-                // Agents in their state included), with the rows of its
-                // states this read loaded when they are fewer. A group
-                // without states (holds, subagents) counts its loaded rows.
-                let in_group = |row: &&MonitorRow| {
-                    if group.states().is_empty() {
-                        FleetGroup::of_row(row) == group
-                    } else {
-                        group.states().contains(&row.state)
-                    }
-                };
-                let loaded_rows = if group == FleetGroup::Stopped {
-                    data.stopped.iter().filter(in_group).count()
-                } else {
-                    data.rows.iter().filter(in_group).count()
-                };
-                let total = if group.states().is_empty() {
-                    None
-                } else {
-                    total_of(group.states())
-                };
-                // The read's total; else its loaded rows, "+" when partial.
-                let label = match total {
-                    Some(total) => format!("{} · {total}", group.title()),
-                    None if partial => format!("{} · {loaded_rows}+", group.title()),
-                    None => format!("{} · {loaded_rows}", group.title()),
-                };
-                if group == FleetGroup::Stopped {
-                    let open = self.monitor.stopped_open || searching;
-                    entries.push(monitor_view::MonitorEntry::Stopped(label, open));
-                    if !open {
-                        continue;
-                    }
-                } else {
-                    entries.push(monitor_view::MonitorEntry::Section(
-                        format!("section:{group:?}"),
-                        label,
-                    ));
-                }
-                push_rows(&rows, &mut entries);
-            }
-        }
-        if data.read_at_ms.is_some() && top.is_empty() {
-            entries.push(monitor_view::MonitorEntry::Note(
-                if flat {
-                    "No Agents match this filter"
-                } else {
-                    "No Agents to show"
-                }
-                .to_owned(),
-            ));
-        }
-        items.push(KeyedView::new(
-            "tree",
-            controls::card_frame()
-                .padding(Thickness::uniform(
-                    tokens::spacing::SM - tokens::layout::HAIRLINE,
-                ))
-                .automation_name("Agents")
-                .content(View::component::<monitor_view::MonitorList>(
-                    monitor_view::MonitorListInput {
-                        entries,
-                        open: context.callback(|id| Message::Monitor(MonitorMsg::RowOpened(id))),
-                        resume: context.callback(|(id, generation)| {
-                            Message::Monitor(MonitorMsg::ResumeRequested(id, generation))
-                        }),
-                        stop: context.callback(|(id, generation)| {
-                            Message::Monitor(MonitorMsg::StopRequested(id, generation))
-                        }),
-                        children: context
-                            .callback(|id| Message::Monitor(MonitorMsg::ChildrenToggled(id))),
-                        stopped: context
-                            .callback(|()| Message::Monitor(MonitorMsg::StoppedToggled)),
-                        narrow: self.narrow_main(),
-                    },
-                )),
-        ));
-
-        // Autonomy.
-        let autonomy = &self.monitor.autonomy;
-        items.push(KeyedView::new(
-            "autonomy",
-            View::component::<crate::autonomy_view::Autonomy>(
-                crate::autonomy_view::AutonomyInput {
-                    open: autonomy.open,
-                    week: autonomy.week,
-                    report: autonomy
-                        .report
-                        .clone()
-                        .unwrap_or(crate::autonomy_view::Report::Reading),
-                    reading: autonomy.reading,
-                    toggle: context.callback(|()| Message::Monitor(MonitorMsg::AutonomyToggled)),
-                    window: context
-                        .callback(|week: bool| Message::Monitor(MonitorMsg::AutonomyWindow(week))),
-                    refresh: context.callback(|()| Message::Monitor(MonitorMsg::AutonomyRefresh)),
-                },
-            ),
-        ));
-        page_ui::page("Agents", tokens::page::WIDTH, items)
     }
 
     /// Details (§11.3, `Finished.dc.html`): the open Agent in native

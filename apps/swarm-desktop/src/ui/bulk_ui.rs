@@ -16,12 +16,16 @@
 //! only: folders, files, branches and native store files stay.
 
 use super::*;
-use eliot_core::api::{
-    AgentArchiveRequest, AgentDeleteRequest, AgentTreeResponse, ArtifactKind, CleanupApplyRequest,
-    CleanupApplyResponse, CleanupPlanRequest, CleanupScope,
-};
+use eliot_core::api::{AgentArchiveRequest, AgentDeleteRequest, AgentTreeResponse};
 
 /// What a bulk action does.
+/// The actions over every project, in Finished's Clean up menu.
+pub(super) const BULK_MENU: [super::menu_ui::Action; 3] = [
+    super::menu_ui::Action::ArchiveAllFinished,
+    super::menu_ui::Action::DeleteAllStopped,
+    super::menu_ui::Action::RemoveUnused,
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BulkOp {
     RemoveProjects,
@@ -75,12 +79,6 @@ pub(super) enum Pick {
     /// Registrations nothing uses: no live task, and the folder is gone or
     /// no task ever ran there.
     Unused,
-    /// One missing registration's one-click remove (no confirmation): the
-    /// registration id and the checkout the click targeted. The checkout
-    /// travels into planning and is checked against the daemon's artifact
-    /// before anything is applied: a repointed id never removes a folder
-    /// the click did not target.
-    Missing { project: String, checkout: String },
     /// The tasks of one project or subproject (its sidebar key), or of
     /// everything (`None`).
     Tasks(Option<String>),
@@ -99,16 +97,6 @@ pub(super) struct BulkPlan {
     pub(super) items: Vec<BulkItem>,
     pub(super) kept: Vec<String>,
     affected_tasks: usize,
-    missing_cleanup: Option<MissingCleanup>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct MissingCleanup {
-    plan_id: String,
-    artifact_id: String,
-    /// The checkout the click targeted, verified against the daemon's
-    /// cleanup-plan artifact before anything is applied.
-    checkout: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,25 +213,6 @@ fn planned_current(
             && dialog.pick == *pick
             && dialog.scope == scope
     })
-}
-
-/// The one-click remove's target: the picked registration, but only when
-/// the dialog's plan is bound to exactly that registration and its own
-/// cleanup identity. A late plan from a cancelled Selected removal has no
-/// cleanup identity and must never auto-apply here (#682).
-fn missing_bound(dialog: &BulkDialog) -> Option<(String, MissingCleanup)> {
-    let Pick::Missing { project, checkout } = &dialog.pick else {
-        return None;
-    };
-    if dialog.plan.items.len() != 1 || dialog.plan.items[0].id != *project {
-        return None;
-    }
-    dialog
-        .plan
-        .missing_cleanup
-        .clone()
-        .filter(|cleanup| same_checkout(&cleanup.checkout, checkout))
-        .map(|cleanup| (project.clone(), cleanup))
 }
 
 /// What archiving or deleting would touch: the roots of top-level task
@@ -403,7 +372,7 @@ fn plan_projects(data_dir: &Path, pick: &Pick) -> Result<BulkPlan, String> {
         let wanted = match pick {
             Pick::Selected(ids) => ids.contains(&id),
             Pick::Unused => true,
-            Pick::Missing { .. } | Pick::Tasks(_) => false,
+            Pick::Tasks(_) => false,
         };
         if !wanted {
             continue;
@@ -424,117 +393,6 @@ fn plan_projects(data_dir: &Path, pick: &Pick) -> Result<BulkPlan, String> {
         }
     }
     Ok(plan)
-}
-
-fn plan_missing_project(
-    data_dir: &Path,
-    project: &str,
-    name: String,
-    checkout: &str,
-    retained: Option<MissingCleanup>,
-) -> Result<BulkPlan, String> {
-    let mut plan = BulkPlan::default();
-    let cleanup = if let Some(retained) = retained {
-        // A retained identity from an earlier dialog never survives a
-        // repoint: the checkout must still be the clicked one.
-        if !same_checkout(&retained.checkout, checkout) {
-            return Err(format!(
-                "The project now points at a different folder; review {name} again."
-            ));
-        }
-        retained
-    } else {
-        let request = CleanupPlanRequest {
-            scope: CleanupScope::Project,
-            project: Some(project.to_owned()),
-            older_than: None,
-            refresh_inventory: false,
-            stopped_worktree_holds: false,
-            stopped_older_than: None,
-            retire_native_store: None,
-            worktree_cache_boot: None,
-            continuation: None,
-        };
-        let matches = |item: &eliot_core::api::CleanupCandidate| {
-            item.artifact.kind == ArtifactKind::ProjectRegistration
-                && item.artifact.project == project
-        };
-        let reply = client::block_on(client::cleanup_plan_page(data_dir, request, |page| {
-            page.items.iter().any(matches)
-        }))
-        .map_err(|error| error.user_message())?;
-        let Some(item) = reply.items.iter().find(|item| matches(item)) else {
-            return Err(
-                "The daemon did not return this project registration in the cleanup plan."
-                    .to_owned(),
-            );
-        };
-        // The id may have been repointed after the click: only the
-        // artifact for the clicked checkout may be applied.
-        if !same_checkout(&item.artifact.path, checkout) {
-            return Err(format!(
-                "The project now points at {} instead of {checkout}; review {name} again.",
-                item.artifact.path
-            ));
-        }
-        if item.verdict != "safe" {
-            plan.kept.push(format!("{name}: {}", item.reason));
-            return Ok(plan);
-        }
-        MissingCleanup {
-            plan_id: reply.plan_id,
-            artifact_id: item.artifact.id.clone(),
-            checkout: checkout.to_owned(),
-        }
-    };
-    plan.items.push(BulkItem {
-        id: project.to_owned(),
-        name,
-    });
-    plan.missing_cleanup = Some(cleanup);
-    Ok(plan)
-}
-
-fn apply_missing_project(
-    data_dir: &Path,
-    name: &str,
-    cleanup: MissingCleanup,
-    id: String,
-) -> Result<(Vec<String>, Vec<String>), (bool, String)> {
-    let request = CleanupApplyRequest {
-        id,
-        plan_id: cleanup.plan_id,
-        delete_remote: false,
-        artifacts: Some(vec![cleanup.artifact_id.clone()]),
-    };
-    let reply: CleanupApplyResponse = client::block_on(eliot_client::client_call_typed(
-        data_dir,
-        "cleanup.apply",
-        &request,
-    ))
-    .map_err(|error| (crate::state::uncertain(&error), error.user_message()))?;
-    let mut matches = reply
-        .items
-        .iter()
-        .filter(|item| item.artifact_id == cleanup.artifact_id);
-    let outcome = matches
-        .next()
-        .filter(|_| reply.plan_id == request.plan_id && matches.next().is_none())
-        .ok_or_else(|| {
-            (
-                true,
-                "The cleanup reply did not identify the selected registration.".to_owned(),
-            )
-        })?;
-    let reason = outcome
-        .reason
-        .as_deref()
-        .unwrap_or("cleanup outcome unavailable");
-    match outcome.outcome.as_str() {
-        "removed" => Ok((vec![name.to_owned()], Vec::new())),
-        "skipped" => Ok((Vec::new(), vec![format!("{name}: {reason}")])),
-        _ => Err((true, reason.to_owned())),
-    }
 }
 
 /// Remove the registrations in one settings save, after checking again
@@ -586,29 +444,27 @@ impl DesktopApp {
     pub(super) fn bulk_update(&mut self, msg: BulkMsg, context: &ComponentContext<Self>) {
         match msg {
             // Only an action the Projects label's menu offers runs.
-            BulkMsg::Menu(action) => {
-                match action.filter(|action| super::sidebar_ui::BULK_MENU.contains(action)) {
-                    Some(super::menu_ui::Action::ArchiveAllFinished) => self.start_bulk(
-                        BulkOp::ArchiveFinished,
-                        Pick::Tasks(None),
-                        "all projects".to_owned(),
-                        context,
-                    ),
-                    Some(super::menu_ui::Action::DeleteAllStopped) => self.start_bulk(
-                        BulkOp::DeleteStopped,
-                        Pick::Tasks(None),
-                        "all projects".to_owned(),
-                        context,
-                    ),
-                    Some(super::menu_ui::Action::RemoveUnused) => self.start_bulk(
-                        BulkOp::RemoveProjects,
-                        Pick::Unused,
-                        "all projects".to_owned(),
-                        context,
-                    ),
-                    _ => {}
-                }
-            }
+            BulkMsg::Menu(action) => match action.filter(|action| BULK_MENU.contains(action)) {
+                Some(super::menu_ui::Action::ArchiveAllFinished) => self.start_bulk(
+                    BulkOp::ArchiveFinished,
+                    Pick::Tasks(None),
+                    "all projects".to_owned(),
+                    context,
+                ),
+                Some(super::menu_ui::Action::DeleteAllStopped) => self.start_bulk(
+                    BulkOp::DeleteStopped,
+                    Pick::Tasks(None),
+                    "all projects".to_owned(),
+                    context,
+                ),
+                Some(super::menu_ui::Action::RemoveUnused) => self.start_bulk(
+                    BulkOp::RemoveProjects,
+                    Pick::Unused,
+                    "all projects".to_owned(),
+                    context,
+                ),
+                _ => {}
+            },
             BulkMsg::Start(op, pick, scope) => self.start_bulk(op, pick, scope, context),
             BulkMsg::Planned(seq, op, pick, scope, result) => {
                 // A late plan from a cancelled or replaced dialog never
@@ -643,12 +499,6 @@ impl DesktopApp {
                     Ok(plan) => {
                         dialog.plan = plan;
                         dialog.phase = Phase::Confirm;
-                        // The missing folder's one click needs no question.
-                        if matches!(dialog.pick, Pick::Missing { .. })
-                            && !dialog.plan.items.is_empty()
-                        {
-                            self.bulk_update(BulkMsg::Confirmed(true), context);
-                        }
                     }
                     Err(error) => {
                         dialog.error = Some(error);
@@ -678,44 +528,10 @@ impl DesktopApp {
                     let Ok(data_dir) = self.data_dir.clone() else {
                         return;
                     };
-                    let missing = matches!(dialog.pick, Pick::Missing { .. });
-                    if missing {
-                        // The one-click remove runs only for the plan bound
-                        // to its exact registration and cleanup identity;
-                        // a late Selected plan (no cleanup identity) or a
-                        // mismatched one never removes here (#682).
-                        let bound = missing_bound(dialog);
-                        let Some((project, cleanup)) = bound else {
-                            dialog.error = Some(
-                                "The removal plan no longer matches this project; review again."
-                                    .to_owned(),
-                            );
-                            dialog.phase = Phase::Done;
-                            return;
-                        };
-                        let name = dialog
-                            .plan
-                            .items
-                            .first()
-                            .map(|item| item.name.clone())
-                            .unwrap_or_default();
-                        self.missing_cleanup
-                            .insert(project.clone(), cleanup.clone());
-                        let id = self
-                            .ledger
-                            .id_for(&missing_cleanup_key(&project, &cleanup.checkout));
-                        let _task = context.spawn_background(move |_| {
-                            Message::Bulk(BulkMsg::Removed(
-                                seq,
-                                apply_missing_project(&data_dir, &name, cleanup, id),
-                            ))
-                        });
-                    } else {
-                        let items = dialog.plan.items.clone();
-                        let _task = context.spawn_background(move |_| {
-                            Message::Bulk(BulkMsg::Removed(seq, remove_checked(&data_dir, &items)))
-                        });
-                    }
+                    let items = dialog.plan.items.clone();
+                    let _task = context.spawn_background(move |_| {
+                        Message::Bulk(BulkMsg::Removed(seq, remove_checked(&data_dir, &items)))
+                    });
                 } else {
                     self.bulk_step(0, context);
                 }
@@ -742,14 +558,6 @@ impl DesktopApp {
                 let Some(dialog) = self.bulk.as_mut() else {
                     return;
                 };
-                if let Pick::Missing { project, checkout } = &dialog.pick
-                    && !matches!(&result, Err((true, _)))
-                {
-                    self.ledger
-                        .complete(&missing_cleanup_key(project, checkout));
-                    self.missing_cleanup
-                        .remove(&missing_cleanup_key(project, checkout));
-                }
                 match result {
                     Ok((removed, kept)) => {
                         dialog
@@ -760,18 +568,7 @@ impl DesktopApp {
                     Err(error) => dialog.error = Some(save_words(error)),
                 }
                 dialog.phase = Phase::Done;
-                let quiet = matches!(dialog.pick, Pick::Missing { .. })
-                    && dialog.error.is_none()
-                    && dialog.plan.kept.is_empty();
                 self.after_bulk(context);
-                if quiet {
-                    let name = self
-                        .bulk
-                        .take()
-                        .and_then(|dialog| dialog.outcomes.first().map(|(name, _)| name.clone()))
-                        .unwrap_or_default();
-                    self.set_status(format!("Removed {name}: its folder was gone."));
-                }
             }
         }
     }
@@ -804,19 +601,9 @@ impl DesktopApp {
             outcomes: Vec::new(),
         });
         let show_archived = self.nav.show_archived;
-        let retained = match &pick {
-            Pick::Missing { project, checkout } => self
-                .missing_cleanup
-                .get(&missing_cleanup_key(project, checkout))
-                .cloned(),
-            _ => None,
-        };
         let _task = context.spawn_background(move |_| {
             let plan = match &pick {
                 Pick::Tasks(scope) => plan_tasks(&data_dir, op, scope.as_deref(), show_archived),
-                Pick::Missing { project, checkout } => {
-                    plan_missing_project(&data_dir, project, scope.clone(), checkout, retained)
-                }
                 _ => plan_projects(&data_dir, &pick),
             };
             Message::Bulk(BulkMsg::Planned(seq, op, pick, scope, plan))
@@ -1141,16 +928,6 @@ impl DesktopApp {
             460.0,
         )
     }
-}
-
-/// The ledger key of one bulk step.
-fn missing_cleanup_key(project: &str, checkout: &str) -> String {
-    format!("cleanup.project:{project}\u{1f}{checkout}")
-}
-
-/// Whether two checkout paths name the same folder.
-fn same_checkout(left: &str, right: &str) -> bool {
-    crate::nav::path_key(left) == crate::nav::path_key(right)
 }
 
 /// Whether a stepped reply answers the step the dialog is running: its

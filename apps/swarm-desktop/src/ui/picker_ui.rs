@@ -9,7 +9,6 @@
 //! content takes no tooltip (Reactor 0.100.0 refuses a tooltip under a
 //! flyout).
 
-use eliot_core::api::native_profile::SandboxPermissions;
 use std::collections::HashMap;
 
 use super::goal_ui::GoalMsg;
@@ -77,13 +76,17 @@ impl DesktopApp {
         match self.worktree_chip() {
             launch_ui::WorktreeChip::Hidden => None,
             launch_ui::WorktreeChip::Fixed => Some(
-                controls::fixed_chip(
-                    false,
-                    Some(controls::glyph::WORKTREE),
-                    "New worktree",
-                    "New worktree: this project starts each task in its own worktree",
-                )
-                .tooltip("This project starts each task in its own worktree."),
+                controls::chip()
+                    .is_enabled(false)
+                    .automation_name(
+                        "New worktree: this project starts each task in its own worktree",
+                    )
+                    .content(controls::chip_content(
+                        Some(controls::glyph::WORKTREE),
+                        "Worktree",
+                        false,
+                    ))
+                    .tooltip("This project starts each task in its own worktree."),
             ),
             launch_ui::WorktreeChip::Toggle(on) => Some(
                 controls::chip()
@@ -95,7 +98,7 @@ impl DesktopApp {
                     .on_click(context.callback(|()| Message::Launch(LaunchMsg::WorktreeToggled)))
                     .content(controls::chip_content(
                         Some(controls::glyph::WORKTREE),
-                        if on { "New worktree" } else { "Work locally" },
+                        if on { "Worktree" } else { "This folder" },
                         false,
                     ))
                     .tooltip(if on {
@@ -141,11 +144,11 @@ impl DesktopApp {
             (_, false) => model.tooltip(self.launch.choice.chip_name(auto_profile)),
             _ => model,
         };
-        let (access, access_label): (View, String) = match &self.launch.choice {
+        let access: View = match &self.launch.choice {
             Choice::Model(_) => {
                 let access = self.launch.access();
                 // Keyed by level.
-                let chip = Grid::new()
+                Grid::new()
                     .keyed_children(vec![KeyedView::new(
                         format!("access:{}", access.wire()),
                         self.popover_chip(
@@ -164,31 +167,24 @@ impl DesktopApp {
                             context,
                         ),
                     )])
-                    .into();
-                (chip, access.label().to_owned())
+                    .into()
             }
-            // A preset (or Auto's pick) carries its own permissions: an
-            // outlined chip that is not a control (Full access in the
-            // attention tone, as the design shows it).
+            // A preset (or Auto's pick) carries its own permissions: they
+            // change with the model.
             _ => {
-                let permissions = self
-                    .launch
-                    .profile()
-                    .and_then(|profile| profile.permissions.as_deref());
                 let label = match self.launch.profile() {
-                    Some(_) => launch_ui::access_label(permissions),
+                    Some(profile) => launch_ui::access_label(profile.permissions.as_deref()),
                     None => "Preset access".to_owned(),
                 };
-                let full = permissions.and_then(SandboxPermissions::parse)
-                    == Some(SandboxPermissions::DangerFullAccess);
-                let chip = controls::fixed_chip(
-                    full,
-                    Some(controls::glyph::SHIELD),
-                    &label,
-                    &format!("Access: {label}, set by the preset"),
-                )
-                .tooltip("Set by the preset.");
-                (chip, label)
+                controls::chip()
+                    .automation_name(format!("Access: {label}, set by the preset"))
+                    .on_click(context.callback(|()| Message::Launch(LaunchMsg::Toggle(Pop::Model))))
+                    .content(controls::chip_content(
+                        Some(controls::glyph::SHIELD),
+                        &label,
+                        false,
+                    ))
+                    .tooltip("Set by the preset. Choose a model to set it yourself.")
             }
         };
         // The Goal the new task starts with: the project's launch policy
@@ -204,29 +200,7 @@ impl DesktopApp {
                 false,
             ))
             .tooltip("The goal the new task starts with");
-        // The design: project, place, model, access and Goal, 6 DIPs
-        // apart, on one line with Start task; below the full Home width,
-        // or when their words would not fit beside Start task there, they
-        // wrap to a second line ([`controls::chip_lines`]), so no chip is
-        // cut and the project keeps its name.
-        let place = match self.worktree_chip() {
-            launch_ui::WorktreeChip::Hidden => None,
-            launch_ui::WorktreeChip::Toggle(false) => Some("Work locally"),
-            _ => Some("New worktree"),
-        };
-        let project = self.launch_project_label();
-        let words: Vec<&str> = [
-            Some(project.as_str()),
-            place,
-            Some(label.as_str()),
-            Some(access_label.as_str()),
-            Some(goal_label.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let one_line =
-            self.layout.full_home && controls::chips_fit(&words, tokens::layout::HOME_CHIP_ROOM);
+        // One row: the project's name trims where the row is short of room.
         let chips: Vec<View> = [
             Some(self.project_chip(context)),
             self.place_chip(context),
@@ -237,7 +211,7 @@ impl DesktopApp {
         .into_iter()
         .flatten()
         .collect();
-        controls::chip_lines(chips, one_line)
+        vec![controls::chip_row(chips)]
     }
 
     /// `chip`, which opens `pops`: while one of them is open (and not for a

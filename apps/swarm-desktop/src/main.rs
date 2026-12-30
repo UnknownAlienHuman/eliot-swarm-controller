@@ -20,7 +20,6 @@
 #[cfg(windows)]
 mod app_window;
 #[cfg(windows)]
-mod autonomy_view;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]

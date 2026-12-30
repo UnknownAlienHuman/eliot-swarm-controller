@@ -315,11 +315,7 @@ pub struct Row {
     pub note: Option<String>,
 }
 
-impl Row {
-    pub fn expandable(&self) -> bool {
-        self.children > 0 || self.note.is_some()
-    }
-}
+impl Row {}
 
 /// A checkout from the daemon's project registration or Git readback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1327,85 +1323,6 @@ impl Archived {
             archived.running += usize::from(agent.running());
         }
         archived
-    }
-}
-
-/// The fleet line's counts: the daemon's state totals of the sidebar's
-/// list, never its loaded rows (which change with paging, the attention
-/// read and the Agents page's fleet rows).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Fleet {
-    /// Busy, starting or created.
-    pub running: usize,
-    /// Waiting for the owner, failed, lost or unknown.
-    pub attention: usize,
-    /// Ready for the next message.
-    pub idle: usize,
-}
-
-impl Fleet {
-    /// The counts in the last `agent.list` state totals; `None` before
-    /// the first read, so no count is shown that was not read.
-    pub fn of_totals(totals: Option<&[eliot_core::api::AgentStateTotal]>) -> Option<Self> {
-        use eliot_core::AgentState;
-        let totals = totals?;
-        let sum = |states: &[AgentState]| -> usize {
-            totals
-                .iter()
-                .filter(|entry| states.contains(&entry.state))
-                .map(|entry| entry.total)
-                .sum()
-        };
-        Some(Self {
-            running: sum(&[AgentState::Busy, AgentState::Starting, AgentState::Created]),
-            attention: sum(&[
-                AgentState::Waiting,
-                AgentState::Failed,
-                AgentState::Lost,
-                AgentState::Unknown,
-            ]),
-            idle: sum(&[AgentState::Idle]),
-        })
-    }
-
-    /// The line itself: what is live ("2 working · 1 needs attention · 3
-    /// idle"), never the stopped ones. A live archived Agent still counts
-    /// (k98: "No Agents yet" while one was live). "All quiet" when nothing
-    /// is live; "No Agents yet" when there is none at all.
-    pub fn summary(&self, total: usize, archived: Archived) -> String {
-        let (working, idle) = self.live(archived);
-        if total == 0 && archived.total == 0 {
-            return "No Agents yet".to_owned();
-        }
-        crate::monitor::live_words(working, self.attention, idle)
-    }
-
-    /// The sidebar's fleet status, one count per line (the Codex sidebar
-    /// shows one status per row, not a sentence): at most two counts, the
-    /// most urgent first ("2 working", "1 needs attention"; "12 idle"); the
-    /// full [`Self::summary`] is its accessible name and the Monitor's line.
-    pub fn compact(&self, total: usize, archived: Archived) -> Vec<String> {
-        let (working, idle) = self.live(archived);
-        if total == 0 && archived.total == 0 {
-            return vec!["No Agents yet".to_owned()];
-        }
-        // Idle is the least urgent: it gives way when both others show.
-        let idle = if working > 0 && self.attention > 0 {
-            0
-        } else {
-            idle
-        };
-        crate::monitor::live_parts(working, self.attention, idle)
-    }
-
-    /// Working and idle, with the live archived Agents (an archived live
-    /// Agent that is not running is idle: archive accepts only idle or
-    /// ended trees).
-    fn live(&self, archived: Archived) -> (usize, usize) {
-        (
-            self.running + archived.running,
-            self.idle + archived.live.saturating_sub(archived.running),
-        )
     }
 }
 

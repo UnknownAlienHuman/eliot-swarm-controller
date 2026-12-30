@@ -1515,74 +1515,7 @@ impl DesktopApp {
     /// of which sends anything: Review the open PRs (fills the composer),
     /// Schedule an automation, and Continue · {the last task} when there is
     /// one. No hero, no metric cards.
-    fn home_view(
-        &self,
-        alert: Option<View>,
-        composer: View,
-        context: &mut ViewContext<Self>,
-    ) -> View {
-        const REVIEW: &str =
-            "Review the open pull requests in this repository and summarize what needs attention.";
-        let narrow = self.narrow_main();
-        let last = self
-            .nav
-            .agents
-            .iter()
-            .filter(|agent| !agent.native_child && !agent.archived)
-            .max_by_key(|agent| agent.updated_at)
-            .cloned();
-        // The row rule: the icon, then the label on one line in the star
-        // cell, ending in "…" when it is longer than the card (the card's
-        // name and tooltip carry it whole), so every card has one height.
-        let card = |glyph: &str, label: &str| {
-            Border::new()
-                .margin(Thickness::xy(
-                    tokens::spacing::TEXT_INSET - tokens::spacing::INSET,
-                    0.0,
-                ))
-                .content(controls::row_grid(
-                    Some(controls::icon(glyph)),
-                    controls::body(label.to_owned())
-                        .text_trimming(TextTrimming::CharacterEllipsis)
-                        .into(),
-                    None,
-                    tokens::spacing::ROW,
-                ))
-        };
-        // Each card with its label, whole in its tooltip where it trims.
-        let mut cards: Vec<(String, Button, String)> = vec![
-            (
-                "review".to_owned(),
-                controls::suggestion()
-                    .automation_name("Review the open PRs")
-                    .on_click(
-                        context.message(Message::Chat(ChatMsg::ComposerChanged(REVIEW.to_owned()))),
-                    )
-                    .content(card(controls::glyph::DIFF, "Review the open PRs")),
-                "Review the open PRs".to_owned(),
-            ),
-            (
-                "automation".to_owned(),
-                controls::suggestion()
-                    .automation_name("Schedule an automation")
-                    .on_click(context.message(Message::Shell(ShellMsg::PlaceOpened(
-                        page_ui::Place::Automations,
-                    ))))
-                    .content(card(controls::glyph::SCHEDULE, "Schedule an automation")),
-                "Schedule an automation".to_owned(),
-            ),
-        ];
-        if let Some(agent) = last {
-            let label = format!("Continue \u{b7} {}", self.agent_label(&agent));
-            cards.push((
-                format!("continue:{}", agent.id),
-                controls::suggestion()
-                    .automation_name(label.clone())
-                    .on_click(context.message(Message::Shell(ShellMsg::AgentOpened(agent))))
-                    .content(card(controls::glyph::HISTORY, &label)),
-                label,
-            ));
-        }
+    fn home_view(&self, alert: Option<View>, composer: View) -> View {
         let title: View = controls::page_title(if self.launch.chat {
             "What would you like to chat about?"
         } else {
@@ -1648,30 +1581,6 @@ impl DesktopApp {
                             ),
                             alert,
                             Some(composer),
-                            Some(
-                                // The cards share the column in equal cells
-                                // of one height; a narrow main area stacks
-                                // them, one full-width card per line, so no
-                                // label is cut.
-                                cards_grid(narrow, cards.len())
-                                    .keyed_children(cards.into_iter().enumerate().map(
-                                        |(index, (key, card, label))| {
-                                            let (row, column) =
-                                                if narrow { (index, 0) } else { (0, index) };
-                                            KeyedView::new(
-                                                key,
-                                                card.grid_row(row as i32)
-                                                    .grid_column(column as i32)
-                                                    .horizontal_alignment(
-                                                        HorizontalAlignment::Stretch,
-                                                    )
-                                                    .vertical_alignment(VerticalAlignment::Stretch)
-                                                    .tooltip(label),
-                                            )
-                                        },
-                                    ))
-                                    .into(),
-                            ),
                         ])),
                 ),
             )
@@ -1694,7 +1603,8 @@ impl DesktopApp {
                 Main::Project => self.project_view(context),
                 Main::Task => self.task_view(context),
                 Main::Inbox => self.inbox_view(context),
-                Main::Agents => self.monitor_view(context),
+                Main::Now => self.now_view(context),
+                Main::Finished => self.finished_view(context),
                 Main::Automations => self.triggers_page(context),
                 Main::Conversation | Main::Settings => self.settings_view(context),
             };
@@ -1881,7 +1791,7 @@ impl DesktopApp {
         // Home: the question, the notice, the composer and the suggestions
         // in one column over the (empty) transcript.
         if home {
-            let home = self.home_view(alert, composer, context);
+            let home = self.home_view(alert, composer);
             return Grid::new()
                 .rows([
                     GridLength::Auto,
@@ -1933,19 +1843,5 @@ impl DesktopApp {
                 .flatten(),
             )
             .into()
-    }
-}
-
-/// The Home cards' grid: equal columns of one height, or one full-width
-/// card per line in a narrow main area.
-fn cards_grid(narrow: bool, count: usize) -> Grid {
-    if narrow {
-        Grid::new()
-            .rows(vec![GridLength::Auto; count])
-            .row_spacing(tokens::spacing::SM)
-    } else {
-        Grid::new()
-            .columns(vec![GridLength::STAR; count])
-            .column_spacing(tokens::spacing::SM)
     }
 }

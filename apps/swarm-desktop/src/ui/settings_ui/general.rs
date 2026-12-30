@@ -105,7 +105,7 @@ impl DesktopApp {
                         "panels",
                         controls::setting_row(
                             "Panel widths",
-                            "Drag a panel's edge, or set its width here",
+                            "How wide the navigation and the side pane are",
                             View::from(
                                 StackPanel::new()
                                     .spacing(tokens::spacing::SM)

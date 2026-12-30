@@ -258,12 +258,7 @@ impl DesktopApp {
 
     /// Home's Goal chip shows whether the launch carries a Goal.
     pub(super) fn launch_goal_label(&self) -> String {
-        if self.launch.goal.is_some() || self.launch_policy().is_some() {
-            "Goal · configured"
-        } else {
-            "Goal"
-        }
-        .to_owned()
+        "Goal".to_owned()
     }
 
     /// The fields the open dialog starts from: the Agent's goal, or with

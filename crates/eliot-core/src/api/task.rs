@@ -10,6 +10,7 @@ pub const MAX_TASK_DEFINITION_BYTES: usize = crate::limits::MAX_FRAME_BYTES / 4;
 pub const MAX_TASK_LIST_ROWS: usize = 100;
 pub const MAX_TASK_DEFINITION_ITEMS: usize = 64;
 const MAX_TASK_TITLE_BYTES: usize = 160;
+const MAX_TASK_MESSAGE_BYTES: usize = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1737,6 +1738,10 @@ pub struct TaskListRequest {
     /// Limit the page to this registered Project and include Task titles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// List the unfinished Tasks and those finished since this time (ms), with
+    /// titles and [`TaskWork`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
 }
 
 const fn default_list_limit() -> usize {
@@ -1760,6 +1765,24 @@ pub struct TaskSummary {
     pub export_blocked_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Included only for a `since_ms` list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<TaskWork>,
+}
+
+/// Who works on a Task: its running Attempt, else its newest one.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+pub struct TaskWork {
+    /// When the Task last changed; for a finished Task, when it finished.
+    pub changed_at_ms: i64,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub role: Option<crate::AttemptRole>,
+    /// The Attempt runs now.
+    pub running: bool,
+    pub started_at_ms: Option<i64>,
+    /// The first line of the Attempt's last note or message.
+    pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -1769,14 +1792,27 @@ pub struct TaskListResponse {
     pub next_after: Option<String>,
 }
 
+/// The first nonblank line of `text`, redacted, in at most `max` bytes.
+fn first_line(text: &str, max: usize, policy: &crate::SecretPolicy) -> Option<String> {
+    let text = policy.payload_text(text);
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(line[..line.floor_char_boundary(max)].trim_end().to_owned())
+}
+
+impl TaskWork {
+    pub fn set_message(&mut self, text: &str, policy: &crate::SecretPolicy) {
+        self.message = first_line(text, MAX_TASK_MESSAGE_BYTES, policy);
+    }
+}
+
 impl TaskSummary {
     pub fn set_title(&mut self, goal: &str, policy: &crate::SecretPolicy) {
-        let title = policy.payload_text(goal);
-        let title = &title[..title.floor_char_boundary(MAX_TASK_TITLE_BYTES)];
-        self.title = title
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .map(|line| line.trim().to_owned());
+        // The goal opens with what to do; the reasons follow after it.
+        let goal = policy.payload_text(goal);
+        let goal = goal.trim_start().lines().next().unwrap_or_default();
+        let first = goal.split_once(". ").map_or(goal, |(first, _)| first);
+        self.title = first_line(first, MAX_TASK_TITLE_BYTES, policy)
+            .map(|title| title.trim_end_matches('.').to_owned());
     }
 
     fn validate(&self) -> Result<()> {

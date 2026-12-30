@@ -556,6 +556,7 @@ async fn run_command(
                 limit,
                 after,
                 project_id: None,
+                since_ms: None,
             };
             read_and_print!(&data_dir, json_output, request)
         }

@@ -28,7 +28,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use eliot_core::api::{
@@ -38,9 +37,8 @@ use eliot_core::api::{
     stats_coverage_name,
 };
 use eliot_core::{AgentState, NativeChildActivityState};
-use futures_util::StreamExt;
 
-use crate::client::{self, MAX_CONCURRENT_READS};
+use crate::client::{self};
 
 /// A refresh that reads a list (the fleet, the task's tree) starts at least
 /// this long after the last one: the sidebar's cadence, so the one list
@@ -56,40 +54,12 @@ pub const TREE_ROWS: usize = 200;
 /// Unread mail deliveries Details › Mail shows.
 pub const MAIL_ROWS: usize = 20;
 
-/// Rows displayed per live state from the bounded fleet page.
-pub const ROWS_PER_STATE: usize = 100;
-/// Total live rows read in one page; per-state counts reveal any shortfall.
-pub const FLEET_ROWS: usize = ROWS_PER_STATE * ROW_STATES.len();
-/// Stopped rows read for Recently stopped (one page).
-pub const STOPPED_ROWS: usize = 1_000;
-/// The stopped rows are read again every this many refreshes (the total
-/// every refresh).
-pub const STOPPED_EVERY: u64 = 10;
-/// Recently stopped: last changed within a day.
-pub const RECENT_MS: i64 = 24 * 60 * 60 * 1000;
 /// How far back the first attention read starts.
 pub const ATTENTION_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
-/// Loss origins (`swarm why`) read per refresh; more continue next time.
-pub const LOSS_READS: usize = 4;
 /// UI-only samples kept per Agent series.
 pub const RING_CAPACITY: usize = 600;
 /// Bars drawn per graph; never more than useful at this width.
 pub const GRAPH_BARS: usize = 60;
-
-/// Live states read as rows, attention first; idle sessions still hold
-/// processes.
-pub const ROW_STATES: [AgentState; 8] = [
-    AgentState::Waiting,
-    AgentState::Failed,
-    AgentState::Lost,
-    AgentState::Unknown,
-    AgentState::Busy,
-    AgentState::Starting,
-    AgentState::Created,
-    AgentState::Idle,
-];
-/// States only counted every refresh.
-pub const COUNT_STATES: [AgentState; 1] = [AgentState::Stopped];
 
 /// The monitor's sections, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -97,7 +67,6 @@ pub enum Group {
     Attention,
     Working,
     Idle,
-    UnparentedSubagents,
     Stopped,
 }
 
@@ -162,73 +131,6 @@ pub fn work_reason_words(reason: &str) -> String {
         "unavailable" => "Code work not measured".to_owned(),
         other => format!("Code work not measured ({})", other.replace('_', " ")),
     }
-}
-
-/// The latest write or commit: which it was, and when.
-fn last_code(work: &WorkSummaryView) -> Option<(&'static str, i64)> {
-    match (work.last_write_at, work.last_commit_at) {
-        (Some(write), Some(commit)) if commit > write => Some(("committed", commit)),
-        (Some(write), _) => Some(("wrote", write)),
-        (None, Some(commit)) => Some(("committed", commit)),
-        (None, None) => None,
-    }
-}
-
-/// The parts of a measured work line: lines, files, commits (only when
-/// there are some, so the line stays short) and the latest write.
-fn work_parts(work: &WorkSummaryView, now_ms: i64) -> Vec<String> {
-    let (insertions, deletions, files, commits) = (
-        work.insertions.unwrap_or_default(),
-        work.deletions.unwrap_or_default(),
-        work.files_changed.unwrap_or_default(),
-        work.commits_ahead.unwrap_or_default(),
-    );
-    let last = last_code(work).map(|(verb, at)| format!("{verb} {}", ago(now_ms, at)));
-    if insertions == 0 && deletions == 0 && files == 0 && commits == 0 {
-        let mut parts = vec!["No code changes yet".to_owned()];
-        parts.extend(last);
-        return parts;
-    }
-    let mut parts = vec![
-        format!(
-            "+{} \u{2212}{}",
-            group(insertions as i64),
-            group(deletions as i64)
-        ),
-        eliot_core::count_words(files, "file", "files"),
-    ];
-    if commits > 0 {
-        parts.push(eliot_core::count_words(commits, "commit", "commits"));
-    }
-    parts.extend(last);
-    parts
-}
-
-/// The compact work line of a row (`docs/spec/monitoring.md`, "Git-aware
-/// work summary"): "+120 −30 · 4 files · 2 commits · wrote 3m ago", or why
-/// Git could not be measured, never zeros.
-pub fn work_line(work: &WorkSummaryView, now_ms: i64) -> String {
-    if !work.available {
-        return work_reason_words(work.reason.as_deref().unwrap_or("unavailable"));
-    }
-    work_parts(work, now_ms).join(" · ")
-}
-
-/// [`work_line`] in words, for a row's accessible name.
-pub fn work_words(work: &WorkSummaryView, now_ms: i64) -> String {
-    if !work.available {
-        return format!(
-            "code work: {}",
-            work_reason_words(work.reason.as_deref().unwrap_or("unavailable"))
-        );
-    }
-    let insertions = work.insertions.unwrap_or_default();
-    let deletions = work.deletions.unwrap_or_default();
-    let mut parts = work_parts(work, now_ms);
-    if parts.first().is_some_and(|first| first.starts_with('+')) {
-        parts[0] = format!("{insertions} lines added, {deletions} removed");
-    }
-    format!("code work: {}", parts.join(", "))
 }
 
 /// The Details pane's work summary: files and lines, the last write and
@@ -304,22 +206,6 @@ pub(crate) fn clock(at_ms: i64) -> String {
 /// An attention reason code in words.
 pub fn attention_words(reason: &str) -> String {
     eliot_core::reason_words(reason)
-}
-
-/// Lower ranks need attention first: pending requests, then unknown
-/// outcomes and failures, then active work.
-pub fn attention_rank(state: AgentState) -> u8 {
-    match state {
-        AgentState::Waiting => 0,
-        AgentState::Failed => 1,
-        AgentState::Lost => 2,
-        AgentState::Unknown => 3,
-        AgentState::Busy => 4,
-        AgentState::Starting => 5,
-        AgentState::Created => 6,
-        AgentState::Idle => 7,
-        AgentState::Stopped => 8,
-    }
 }
 
 /// Observation summary of one row; unknown stays unknown.
@@ -434,38 +320,6 @@ fn seconds(ms: i64) -> String {
         s if s < 3600 => format!("{} min", s / 60),
         s => format!("{} h {} min", s / 3600, (s % 3600) / 60),
     }
-}
-
-/// What is live, in words: "2 working · 1 needs attention · 3 idle", each
-/// part only when it has Agents; "All quiet" when nothing is live.
-pub fn live_words(working: usize, attention: usize, idle: usize) -> String {
-    live_parts(working, attention, idle).join(" · ")
-}
-
-/// The parts of [`live_words`], one count each ("2 working", "1 needs
-/// attention"); just "All quiet" when nothing is live.
-pub fn live_parts(working: usize, attention: usize, idle: usize) -> Vec<String> {
-    let mut parts = Vec::new();
-    if working > 0 {
-        parts.push(format!("{working} working"));
-    }
-    if attention > 0 {
-        parts.push(format!(
-            "{attention} {}",
-            if attention == 1 {
-                "needs attention"
-            } else {
-                "need attention"
-            }
-        ));
-    }
-    if idle > 0 {
-        parts.push(format!("{idle} idle"));
-    }
-    if parts.is_empty() {
-        parts.push("All quiet".to_owned());
-    }
-    parts
 }
 
 /// How long ago, compactly: "12 s", "4 min", "3 h", "2 d".
@@ -822,30 +676,6 @@ impl Quiet {
             Self::NoProgress(_) => "no progress yet".to_owned(),
         }
     }
-
-    /// The same in words, for the row's accessible name.
-    pub fn words(self) -> String {
-        match self {
-            Self::Progress(ms) => format!("last progress {} ago", elapsed_label(ms)),
-            Self::ProgressAgeUnavailable => "progress age unavailable".to_owned(),
-            Self::NoProgress(ms) => {
-                format!(
-                    "no progress reported yet, changed {} ago",
-                    elapsed_label(ms)
-                )
-            }
-            Self::Changed(ms) => format!("changed {} ago", elapsed_label(ms)),
-        }
-    }
-}
-
-/// Exact count for one state (`agent.list` `total`), and how many rows of
-/// it are shown.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StateCount {
-    pub state: AgentState,
-    pub total: Option<usize>,
-    pub shown: usize,
 }
 
 /// One graph point. `cpu_percent` is core-equivalent and `None` when the
@@ -1222,238 +1052,14 @@ pub struct AttentionRead {
 /// Everything one refresh read.
 #[derive(Clone, Debug)]
 pub struct MonitorSnapshot {
-    pub groups: Vec<(AgentState, Result<AgentListResponse, String>)>,
-    pub counts: Vec<(AgentState, Result<usize, String>)>,
-    /// The stopped rows, when this refresh read them.
-    pub stopped: Option<Result<AgentListResponse, String>>,
     /// The Agents tab's tree, when this refresh read it.
     pub tree: Option<(String, Result<AgentListResponse, String>)>,
-    /// `swarm why` summaries of the lost or failed generations it read.
-    pub losses: Vec<((String, i64), Result<DiagnoseResponse, String>)>,
     pub read_at_ms: i64,
-    /// The fleet was read (the Agents page shows); else only the tree.
-    pub fleet: bool,
-    /// Fleet rows shown without their observation or left out, and why
-    /// (the other rows still update).
-    pub row_notes: Vec<client::RowNote>,
 }
 
 impl MonitorSnapshot {
-    /// Whether any read of this refresh failed: the fleet and its counts,
-    /// the stopped rows, the task's tree or a loss diagnosis.
     pub fn failed(&self) -> bool {
-        self.groups.iter().any(|(_, page)| page.is_err())
-            || self.counts.iter().any(|(_, count)| count.is_err())
-            || matches!(self.stopped, Some(Err(_)))
-            || matches!(self.tree, Some((_, Err(_))))
-            || self.losses.iter().any(|(_, summary)| summary.is_err())
-    }
-}
-
-/// One monitor section: its top-level rows (each with its nested
-/// children, see [`Tree`]).
-#[derive(Clone, Debug)]
-pub struct Section<'a> {
-    pub group: Group,
-    pub rows: Vec<&'a MonitorRow>,
-}
-
-/// A stopped row is shown only while recent.
-fn visible(row: &MonitorRow, now_ms: i64) -> bool {
-    row.state != AgentState::Stopped || now_ms.saturating_sub(row.updated_at) <= RECENT_MS
-}
-
-/// The rows shown at one instant: the top-level rows and, under each
-/// parent, its children (native subagents and Swarm workers alike), in id
-/// order. Built once per render.
-pub struct Tree<'a> {
-    monitor: &'a Monitor,
-    top: Vec<&'a MonitorRow>,
-    children: HashMap<&'a str, Vec<&'a MonitorRow>>,
-}
-
-impl<'a> Tree<'a> {
-    /// The children shown under `parent`.
-    pub fn children(&self, parent: &str) -> &[&'a MonitorRow] {
-        self.children.get(parent).map_or(&[], Vec::as_slice)
-    }
-
-    /// The workers anywhere under `parent` that need attention themselves,
-    /// in id order (each Agent once, even if links changed between reads).
-    pub fn attention_workers(&self, parent: &str) -> Vec<&'a MonitorRow> {
-        let mut found = Vec::new();
-        let mut seen: HashSet<&str> = HashSet::from([parent]);
-        let mut stack: Vec<&str> = vec![parent];
-        while let Some(id) = stack.pop() {
-            for child in self.children(id) {
-                if !seen.insert(child.id.as_str()) {
-                    continue;
-                }
-                if self.monitor.needs_attention(child) {
-                    found.push(*child);
-                }
-                stack.push(child.id.as_str());
-            }
-        }
-        found.sort_by(|a, b| id_order(&a.id, &b.id));
-        found
-    }
-
-    /// The sections in order, each with its top-level rows in their own
-    /// group: attention by urgency, working, idle and subagents without a
-    /// visible parent by id, recently stopped newest first. A parent whose worker
-    /// needs attention stays in its own section; its row names the worker
-    /// ([`Tree::worker_attention_words`]).
-    pub fn sections(&self) -> Vec<Section<'a>> {
-        let mut sections: Vec<Section> = [
-            Group::Attention,
-            Group::Working,
-            Group::Idle,
-            Group::UnparentedSubagents,
-            Group::Stopped,
-        ]
-        .into_iter()
-        .map(|group| Section {
-            group,
-            rows: Vec::new(),
-        })
-        .collect();
-        for row in &self.top {
-            let group = if row.native_child {
-                Group::UnparentedSubagents
-            } else {
-                row.group(self.monitor.incident(row))
-            };
-            if let Some(section) = sections.iter_mut().find(|section| section.group == group) {
-                section.rows.push(row);
-            }
-        }
-        for section in &mut sections {
-            match section.group {
-                Group::Attention => section.rows.sort_by(|a, b| {
-                    attention_rank(a.state)
-                        .cmp(&attention_rank(b.state))
-                        .then_with(|| id_order(&a.id, &b.id))
-                }),
-                Group::Stopped => section.rows.sort_by(|a, b| {
-                    b.updated_at
-                        .cmp(&a.updated_at)
-                        .then_with(|| id_order(&a.id, &b.id))
-                }),
-                Group::Working | Group::Idle | Group::UnparentedSubagents => {
-                    section.rows.sort_by(|a, b| id_order(&a.id, &b.id));
-                }
-            }
-        }
-        sections
-    }
-
-    /// The line under a parent row that opens its children: how many
-    /// workers and subagents, then their states ("22 workers · 2 working ·
-    /// 20 idle"). Native-only children keep their own words ("2 subagents ·
-    /// ended with parent").
-    pub fn children_label(&self, parent: &str) -> String {
-        let children = self.children(parent);
-        let subagents = children.iter().filter(|row| row.native_child).count();
-        let workers = children.len() - subagents;
-        let plural = |count: usize, one: &str| {
-            if count == 1 {
-                format!("1 {one}")
-            } else {
-                format!("{count} {one}s")
-            }
-        };
-        if workers == 0 {
-            let ended = children
-                .iter()
-                .filter(|row| row.state == AgentState::Stopped)
-                .count();
-            let label = plural(subagents, "subagent");
-            return if ended == subagents {
-                format!("{label} · ended with parent")
-            } else {
-                label
-            };
-        }
-        let mut parts = vec![plural(workers, "worker")];
-        if subagents > 0 {
-            parts.push(plural(subagents, "subagent"));
-        }
-        let (mut working, mut attention, mut idle, mut stopped) = (0, 0, 0, 0);
-        for row in children {
-            match row.group(self.monitor.incident(row)) {
-                Group::Attention => attention += 1,
-                Group::Working => working += 1,
-                Group::Idle => idle += 1,
-                Group::Stopped => stopped += 1,
-                Group::UnparentedSubagents => unreachable!("display-only group"),
-            }
-        }
-        if working + attention + idle > 0 {
-            parts.push(live_words(working, attention, idle));
-        }
-        if stopped > 0 {
-            parts.push(format!("{stopped} stopped"));
-        }
-        parts.join(" · ")
-    }
-
-    /// The parent row's attention line when its workers need attention
-    /// and it does not itself: the first worker by id, named, with what it
-    /// needs ("Waiting for you · worker a59 · Reply with exactly…").
-    pub fn worker_attention_words(&self, parent: &str) -> Option<String> {
-        let workers = self.attention_workers(parent);
-        let first = workers.first()?;
-        let words = match self.monitor.incident(first) {
-            Some(incident) if !first.ended() && first.state != AgentState::Waiting => {
-                attention_words(&incident.reason)
-            }
-            _ => first.status_words().to_owned(),
-        };
-        let more = match workers.len() - 1 {
-            0 => String::new(),
-            count => format!(" and {count} more"),
-        };
-        Some(format!(
-            "{words} · worker {}{more} · {}",
-            first.id, first.title
-        ))
-    }
-}
-
-/// A project as the sidebar names it: its section key and display name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProjectRef {
-    pub key: String,
-    pub name: String,
-}
-
-/// The Agents page's search.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Filter {
-    /// The search field's text: a row matches when its title, id, harness,
-    /// model or project contains it, case-insensitively (k195 P3-2).
-    pub text: String,
-}
-
-impl Filter {
-    /// Whether `row`, in the project named `project`, matches the search
-    /// text (an empty search matches every row).
-    pub fn matches_text(&self, row: &MonitorRow, project: &str) -> bool {
-        let wanted = self.text.trim().to_lowercase();
-        if wanted.is_empty() {
-            return true;
-        }
-        [
-            row.title.as_str(),
-            row.id.as_str(),
-            row.harness.as_str(),
-            crate::picker::harness_label(&row.harness),
-            row.model.as_deref().unwrap_or_default(),
-            project,
-        ]
-        .iter()
-        .any(|field| field.to_lowercase().contains(&wanted))
+        matches!(self.tree, Some((_, Err(_))))
     }
 }
 
@@ -1461,33 +1067,16 @@ impl Filter {
 /// series.
 #[derive(Clone, Debug, Default)]
 pub struct Monitor {
-    pub rows: Vec<MonitorRow>,
-    /// The last stopped rows read (refreshed every `STOPPED_EVERY`).
-    pub stopped: Vec<MonitorRow>,
-    pub counts: Vec<StateCount>,
     pub series: HashMap<String, Series>,
     /// Open attention reports by Agent and generation.
     pub incidents: HashMap<(String, i64), Incident>,
-    /// `swarm why` summary of each lost or failed generation shown: read
-    /// once, since the end of a generation does not change.
-    pub losses: HashMap<(String, i64), DiagnoseResponse>,
     /// The attention read's cursor (`None` until the first read).
     pub attention_cursor: Option<i64>,
     attention_error: Option<String>,
-    /// A live row left the live states: read the stopped rows next, so a
-    /// just-stopped Agent does not vanish until the periodic read.
-    pub stopped_due: bool,
-    /// The stopped rows were read at least once (a fleet with none reads
-    /// them on the cadence, not on every refresh).
-    pub stopped_read: bool,
     pub detail: Option<CachedDetail>,
     pub detail_errors: Vec<String>,
     pub read_at_ms: Option<i64>,
     pub errors: Vec<String>,
-    /// The last fleet read's rows shown without their observation or left
-    /// out, and why: said, not a failed read.
-    pub row_notes: Vec<client::RowNote>,
-    pub refreshes: u64,
     /// The Agents tab's tree of the open task.
     pub tree: TreeRead,
 }
@@ -1520,11 +1109,6 @@ impl TreeRead {
 }
 
 impl Monitor {
-    /// Whether the next refresh reads the stopped rows.
-    pub fn wants_stopped(&self) -> bool {
-        self.stopped_due || self.refreshes.is_multiple_of(STOPPED_EVERY) || !self.stopped_read
-    }
-
     /// The open attention report of a row's current generation.
     pub fn incident(&self, row: &MonitorRow) -> Option<&Incident> {
         self.incident_of(&row.id, row.generation)
@@ -1560,31 +1144,7 @@ impl Monitor {
 
     /// The shown row of one Agent, live or recently stopped.
     pub fn row(&self, id: &str) -> Option<&MonitorRow> {
-        self.all_rows().find(|row| row.id == id)
-    }
-
-    /// The row's words about why a resumable Agent ended, from its loss
-    /// origin as the conversation words it ("Interrupted by a Swarm
-    /// restart").
-    /// `None` until read, and for rows that did not end that way.
-    pub fn loss_words(&self, row: &MonitorRow) -> Option<String> {
-        if !row.resumable() {
-            return None;
-        }
-        self.losses
-            .get(&(row.id.clone(), row.generation))
-            .and_then(diagnosis_line)
-    }
-
-    /// Lost or failed generations shown whose loss origin is not read yet,
-    /// at most `LOSS_READS` per refresh.
-    pub fn loss_reads(&self) -> Vec<(String, i64)> {
-        self.all_rows()
-            .filter(|row| row.resumable())
-            .map(|row| (row.id.clone(), row.generation))
-            .filter(|key| !self.losses.contains_key(key))
-            .take(LOSS_READS)
-            .collect()
+        self.tree.rows.iter().find(|row| row.id == id)
     }
 
     fn visible_generations<'a>(
@@ -1607,10 +1167,8 @@ impl Monitor {
 
     fn retire_older_incidents(&mut self) {
         if !self.incidents.is_empty() {
-            let generations = Self::visible_generations(
-                self.rows.iter().chain(&self.stopped).chain(&self.tree.rows),
-                self.detail.as_ref(),
-            );
+            let generations =
+                Self::visible_generations(self.tree.rows.iter(), self.detail.as_ref());
             self.incidents.retain(|(id, generation), _| {
                 generations
                     .get(id.as_str())
@@ -1632,10 +1190,7 @@ impl Monitor {
             return;
         }
         let mut known = if monitor_visible {
-            Self::visible_generations(
-                self.rows.iter().chain(&self.stopped).chain(&self.tree.rows),
-                self.detail.as_ref(),
-            )
+            Self::visible_generations(self.tree.rows.iter(), self.detail.as_ref())
         } else {
             HashMap::new()
         };
@@ -1659,10 +1214,7 @@ impl Monitor {
         let generations = if read.reports.is_empty() {
             HashMap::new()
         } else {
-            Self::visible_generations(
-                self.rows.iter().chain(&self.stopped).chain(&self.tree.rows),
-                self.detail.as_ref(),
-            )
+            Self::visible_generations(self.tree.rows.iter(), self.detail.as_ref())
         };
         for report in read.reports {
             let key = (report.agent.clone(), report.generation);
@@ -1698,66 +1250,6 @@ impl Monitor {
         self.attention_cursor = Some(read.next);
     }
 
-    /// Every row shown: the live rows, then the stopped ones not already
-    /// listed live.
-    fn all_rows(&self) -> impl Iterator<Item = &MonitorRow> {
-        let live: HashSet<&str> = self.rows.iter().map(|row| row.id.as_str()).collect();
-        self.rows.iter().chain(
-            self.stopped
-                .iter()
-                .filter(move |row| !live.contains(row.id.as_str())),
-        )
-    }
-
-    /// Who sits under whom among the rows shown at `now_ms`: a child
-    /// (native subagent or Swarm worker) nests under its shown parent.
-    pub fn tree(&self, now_ms: i64) -> Tree<'_> {
-        let rows: Vec<&MonitorRow> = self.all_rows().collect();
-        let shown: HashMap<&str, &MonitorRow> = rows
-            .iter()
-            .filter(|row| visible(row, now_ms))
-            .map(|row| (row.id.as_str(), *row))
-            .collect();
-        let mut tree = Tree {
-            monitor: self,
-            top: Vec::new(),
-            children: HashMap::new(),
-        };
-        for row in rows {
-            let parent = row.parent.as_deref().and_then(|id| shown.get(id));
-            // A native child sits under its shown parent, ended or not. A
-            // worker does while shown, except a live worker of a stopped
-            // parent: it stays at the top, never hidden in Recently stopped.
-            let nests = parent.is_some_and(|parent| {
-                row.native_child
-                    || (visible(row, now_ms)
-                        && (row.ended() || parent.state != AgentState::Stopped))
-            });
-            if let Some(parent) = row.parent.as_deref().filter(|_| nests) {
-                tree.children.entry(parent).or_default().push(row);
-            } else if visible(row, now_ms)
-                // A stopped native child whose parent is not shown ended.
-                && !(row.native_child && row.state == AgentState::Stopped)
-            {
-                tree.top.push(row);
-            }
-        }
-        for children in tree.children.values_mut() {
-            children.sort_by(|a, b| id_order(&a.id, &b.id));
-        }
-        tree
-    }
-
-    /// Whether a live state holds more Agents than the bounded read
-    /// returned (its `state_totals` count exceeds its rows), including one
-    /// with no rows in the page at all: every count is then partial.
-    pub fn partial(&self) -> bool {
-        self.counts.iter().any(|count| {
-            count.state != AgentState::Stopped
-                && count.total.is_some_and(|total| total > count.shown)
-        })
-    }
-
     pub fn apply(&mut self, snapshot: MonitorSnapshot) {
         if let Some((root, tree)) = snapshot.tree.as_ref() {
             if self.tree.root.as_ref() != Some(root) {
@@ -1777,111 +1269,7 @@ impl Monitor {
                 Err(error) => self.tree.error = Some(error.clone()),
             }
         }
-        if !snapshot.fleet {
-            self.retire_older_incidents();
-            return;
-        }
-        self.refreshes += 1;
-        self.errors.clear();
-        match snapshot.stopped {
-            Some(Ok(page)) => {
-                self.stopped = page.agents.iter().map(MonitorRow::from_list).collect();
-                self.stopped_due = false;
-                self.stopped_read = true;
-            }
-            Some(Err(error)) => self.errors.push(format!("stopped: {error}")),
-            None => {}
-        }
-        self.take_fleet(&snapshot.groups, &snapshot.counts, snapshot.read_at_ms);
-        if snapshot.groups.iter().all(|(_, page)| page.is_ok()) {
-            self.row_notes = snapshot.row_notes;
-        }
         self.retire_older_incidents();
-        // A failed loss read is retried by a later refresh.
-        for (key, summary) in snapshot.losses {
-            if let Ok(summary) = summary {
-                self.losses.insert(key, summary);
-            }
-        }
-        let shown: HashSet<(String, i64)> = self
-            .all_rows()
-            .map(|row| (row.id.clone(), row.generation))
-            .collect();
-        self.losses.retain(|key, _| shown.contains(key));
-    }
-
-    fn take_fleet(
-        &mut self,
-        groups: &[(AgentState, Result<AgentListResponse, String>)],
-        totals: &[(AgentState, Result<usize, String>)],
-        read_at_ms: i64,
-    ) {
-        // Rows and counters are projections of one fleet read. Only a
-        // successful page replaces them or advances their freshness.
-        if let Some(error) = groups
-            .iter()
-            .find_map(|(_, page)| page.as_ref().err())
-            .or_else(|| totals.iter().find_map(|(_, count)| count.as_ref().err()))
-        {
-            self.errors.push(format!("fleet: {error}"));
-            return;
-        }
-        let mut rows = Vec::new();
-        let mut counts = Vec::new();
-        for (state, page) in groups
-            .iter()
-            .filter_map(|(state, page)| Some((state, page.as_ref().ok()?)))
-        {
-            for row in &page.agents {
-                let monitor_row = MonitorRow::from_list(row);
-                if let Some(ObservationView::Data(data)) = row.observation.as_ref() {
-                    self.series
-                        .entry(monitor_row.id.clone())
-                        .or_default()
-                        .observe(&data.stats, &data.processes);
-                }
-                rows.push(monitor_row);
-            }
-            counts.push(StateCount {
-                state: *state,
-                total: Some(page.total),
-                shown: page.agents.len(),
-            });
-        }
-        for (state, total) in totals {
-            if let Ok(total) = total {
-                counts.push(StateCount {
-                    state: *state,
-                    total: Some(*total),
-                    shown: 0,
-                });
-            }
-        }
-        // Keep overlapping model inputs to one row per Agent, under its
-        // most urgent state. The fleet RPC itself returns distinct rows.
-        rows.sort_by(|a, b| {
-            a.id.cmp(&b.id)
-                .then_with(|| attention_rank(a.state).cmp(&attention_rank(b.state)))
-        });
-        rows.dedup_by(|later, kept| later.id == kept.id);
-        rows.sort_by(|a, b| {
-            attention_rank(a.state)
-                .cmp(&attention_rank(b.state))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        // Series follow the rows; history is pruned only after a complete
-        // refresh, so a failed state read does not erase it.
-        if self.errors.is_empty() {
-            let present: HashSet<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-            self.series.retain(|id, _| present.contains(id.as_str()));
-        }
-        let live: HashSet<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-        if self.errors.is_empty() && self.rows.iter().any(|row| !live.contains(row.id.as_str())) {
-            self.stopped_due = true;
-        }
-        self.rows = rows;
-        self.counts = counts;
-        self.read_at_ms = Some(read_at_ms);
     }
 
     /// Only reuse successes for this exact selection unless a new read was requested.
@@ -1974,16 +1362,6 @@ fn id_order(a: &str, b: &str) -> std::cmp::Ordering {
     (a.len(), a).cmp(&(b.len(), b))
 }
 
-type ReadFuture<'a> = Pin<Box<dyn Future<Output = Read> + 'a>>;
-
-enum Read {
-    Fleet(Result<(AgentListResponse, Vec<client::RowNote>), String>),
-    Stopped(Result<AgentListResponse, String>),
-    Tree(String, Result<AgentListResponse, String>),
-    Loss((String, i64), Result<DiagnoseResponse, String>),
-    Cancelled,
-}
-
 async fn read_detail_part<T>(
     due: bool,
     read: impl Future<Output = eliot_core::Result<T>>,
@@ -2060,97 +1438,9 @@ pub async fn read_attention(
     ))
 }
 
-fn list_request(state: AgentState, limit: usize, observations: bool) -> AgentListRequest {
-    AgentListRequest {
-        limit,
-        observations,
-        state: Some(state),
-        ..AgentListRequest::default()
-    }
-}
-
-/// The live Agents, archived ones included: archiving hides a task from the
-/// sidebar list, not from what is running (the fleet line counts them too).
-fn fleet_request() -> AgentListRequest {
-    AgentListRequest {
-        states: Some(ROW_STATES.to_vec()),
-        limit: FLEET_ROWS,
-        observations: true,
-        archived: eliot_core::api::ArchivedFilter::Include,
-        ..Default::default()
-    }
-}
-
-/// Adapt one fleet page, checked row by row ([`client::list_agents_by_row`]),
-/// into the existing model input. Totals keep row/byte truncation visible
-/// even when an entire state's rows are outside the page. Stopped rows and
-/// attention retain their independent cadence.
-fn take_fleet(
-    snapshot: &mut MonitorSnapshot,
-    page: Result<(AgentListResponse, Vec<client::RowNote>), String>,
-) {
-    match page {
-        Ok((page, notes)) => {
-            snapshot.row_notes = notes;
-            let totals = page.state_totals.as_ref().expect("validated state totals");
-            for state in ROW_STATES {
-                let agents: Vec<_> = page
-                    .agents
-                    .iter()
-                    .filter(|row| row.summary.state == state)
-                    .take(ROWS_PER_STATE)
-                    .cloned()
-                    .collect();
-                let total = totals
-                    .iter()
-                    .find(|entry| entry.state == state)
-                    .expect("validated state total")
-                    .total;
-                snapshot.groups.push((
-                    state,
-                    Ok(AgentListResponse {
-                        state_totals: None,
-                        next: agents.last().map(|row| row.summary.id.clone()),
-                        truncated: agents.len() < total,
-                        total,
-                        agents,
-                    }),
-                ));
-            }
-            for state in COUNT_STATES {
-                snapshot.counts.push((
-                    state,
-                    Ok(totals
-                        .iter()
-                        .find(|entry| entry.state == state)
-                        .expect("validated state total")
-                        .total),
-                ));
-            }
-        }
-        Err(error) => {
-            snapshot.groups.extend(
-                ROW_STATES
-                    .into_iter()
-                    .map(|state| (state, Err(error.clone()))),
-            );
-            snapshot.counts.extend(
-                COUNT_STATES
-                    .into_iter()
-                    .map(|state| (state, Err(error.clone()))),
-            );
-        }
-    }
-}
-
 /// What one refresh reads besides the fixed live set.
 #[derive(Clone, Debug, Default)]
 pub struct RefreshPlan {
-    /// The Agents page shows: read the fleet and (now and then) the stopped rows.
-    pub fleet: bool,
-    pub stopped: bool,
-    /// Lost or failed generations whose loss origin to read.
-    pub losses: Vec<(String, i64)>,
     /// The hierarchy root whose tree the pane's Agents tab shows.
     pub tree: Option<String>,
 }
@@ -2162,43 +1452,8 @@ pub async fn refresh(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<MonitorSnapshot> {
     let read_at_ms = crate::handoff::now_ms();
-    let RefreshPlan {
-        fleet,
-        stopped,
-        losses,
-        tree,
-    } = plan;
-    let mut reads: Vec<ReadFuture<'_>> = Vec::new();
-    if fleet && stopped {
-        reads.push(Box::pin(async move {
-            if cancelled() {
-                return Read::Cancelled;
-            }
-            let request = list_request(AgentState::Stopped, STOPPED_ROWS, false);
-            Read::Stopped(
-                client::call(data_dir, &request)
-                    .await
-                    .map_err(|error| error.to_string()),
-            )
-        }));
-    }
-    if fleet {
-        reads.push(Box::pin(async move {
-            if cancelled() {
-                return Read::Cancelled;
-            }
-            Read::Fleet(
-                client::list_agents_by_row(data_dir, &fleet_request())
-                    .await
-                    .map_err(|error| error.to_string()),
-            )
-        }));
-    }
-    if let Some(root) = tree {
-        reads.push(Box::pin(async move {
-            if cancelled() {
-                return Read::Cancelled;
-            }
+    let tree = match plan.tree {
+        Some(root) if !cancelled() => {
             let request = AgentListRequest {
                 root: Some(root.clone()),
                 limit: TREE_ROWS,
@@ -2206,104 +1461,14 @@ pub async fn refresh(
                 archived: eliot_core::api::ArchivedFilter::Include,
                 ..Default::default()
             };
-            Read::Tree(
-                root,
-                client::call(data_dir, &request)
-                    .await
-                    .map_err(|error| error.to_string()),
-            )
-        }));
-    }
-    for key in losses {
-        reads.push(Box::pin(async move {
-            if cancelled() {
-                return Read::Cancelled;
-            }
-            let summary = client::call(
-                data_dir,
-                &DiagnoseRequest {
-                    target: key.0.clone(),
-                },
-            )
-            .await
-            .map_err(|error| error.to_string());
-            Read::Loss(key, summary)
-        }));
-    }
-    let results: Vec<Read> = futures_util::stream::iter(reads)
-        .buffer_unordered(MAX_CONCURRENT_READS)
-        .collect()
-        .await;
-    let mut snapshot = MonitorSnapshot {
-        groups: Vec::new(),
-        counts: Vec::new(),
-        stopped: None,
-        tree: None,
-        losses: Vec::new(),
-        read_at_ms,
-        fleet,
-        row_notes: Vec::new(),
-    };
-    if cancelled() || results.iter().any(|read| matches!(read, Read::Cancelled)) {
-        return None;
-    }
-    for result in results {
-        match result {
-            Read::Fleet(page) => take_fleet(&mut snapshot, page),
-            Read::Stopped(page) => snapshot.stopped = Some(page),
-            Read::Tree(root, page) => snapshot.tree = Some((root, page)),
-            Read::Loss(key, summary) => snapshot.losses.push((key, summary)),
-            Read::Cancelled => {}
+            let page = client::call(data_dir, &request)
+                .await
+                .map_err(|error| error.to_string());
+            Some((root, page))
         }
-    }
-    snapshot
-        .groups
-        .sort_by_key(|(state, _)| attention_rank(*state));
-    Some(snapshot)
-}
-
-/// What one fleet read tells the sidebar: its rows (and the stopped rows
-/// read with it), the rows it left out, and the live states whose page it
-/// read whole (a listed Agent of such a state that is not among the rows
-/// has left it).
-#[derive(Clone, Debug)]
-pub struct SidebarRows {
-    pub rows: Vec<crate::nav::UiAgent>,
-    pub left_out: HashSet<String>,
-    pub whole: Vec<AgentState>,
-}
-
-/// The fleet read's rows for the sidebar, when every part of it was read.
-pub fn sidebar_rows(snapshot: &MonitorSnapshot) -> Option<SidebarRows> {
-    if !snapshot.fleet || snapshot.groups.iter().any(|(_, page)| page.is_err()) {
-        return None;
-    }
-    let stopped = match &snapshot.stopped {
-        Some(Ok(page)) => page.agents.as_slice(),
-        _ => &[],
+        _ => None,
     };
-    Some(SidebarRows {
-        rows: snapshot
-            .groups
-            .iter()
-            .filter_map(|(_, page)| page.as_ref().ok())
-            .flat_map(|page| page.agents.iter())
-            .chain(stopped)
-            .map(|row| crate::nav::UiAgent::from_summary(&row.summary))
-            .collect(),
-        left_out: snapshot
-            .row_notes
-            .iter()
-            .filter(|note| !note.kept)
-            .map(|note| note.id.clone())
-            .collect(),
-        whole: snapshot
-            .groups
-            .iter()
-            .filter(|(_, page)| page.as_ref().is_ok_and(|page| !page.truncated))
-            .map(|(state, _)| *state)
-            .collect(),
-    })
+    (!cancelled()).then_some(MonitorSnapshot { tree, read_at_ms })
 }
 
 /// How old cached panel data must be before a panel says when it was
@@ -2436,7 +1601,6 @@ mod monitor_detail_refresh_tests {
         let mut monitor = Monitor::default();
         let selected = Some("fixture-agent");
         apply_detail(&mut monitor, auxiliary(agent_read(7)), 10);
-        assert!(monitor.rows.is_empty());
         let cached = monitor.cached_detail_generation(selected, false);
         assert_eq!(cached, Some((7, DetailParts::default())));
         assert_eq!(monitor.cached_detail_generation(Some("other"), false), None);

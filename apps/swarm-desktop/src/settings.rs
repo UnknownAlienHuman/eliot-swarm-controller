@@ -53,7 +53,7 @@ impl ThemeChoice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Startup {
-    /// The empty new-task view.
+    /// Now, the start page (its stored name is older).
     #[default]
     NewTask,
     /// The most recently active Agent's conversation.
@@ -66,7 +66,7 @@ impl Startup {
     /// The words Settings › General shows for it.
     pub fn label(self) -> &'static str {
         match self {
-            Self::NewTask => "New task",
+            Self::NewTask => "Now",
             Self::LastConversation => "Last conversation",
         }
     }

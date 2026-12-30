@@ -2197,11 +2197,7 @@ impl DesktopApp {
     ) {
         let tree = &self.monitor.data.tree;
         let children = tree.children(&row.id);
-        let mut entries = Vec::new();
-        self.monitor_entries(row, depth, None, selected, String::new(), now, &mut entries);
-        let Some(monitor_view::MonitorEntry::Row(entry)) = entries.pop() else {
-            return;
-        };
+        let entry = self.row_entry(row, selected, now);
         // What opening the row reveals: its sampled resources (the tree read
         // carries each row's observation) and its children.
         let resources = tree_resources(row);
@@ -2221,7 +2217,7 @@ impl DesktopApp {
         };
         rows.push(KeyedView::new(
             format!("row:{}:{}:{open}", row.id, entry.selected),
-            tree_row(&entry, role, depth, fold, one_line, context),
+            tree_row(row, &entry, role, depth, fold, one_line, context),
         ));
         if !open {
             return;
@@ -2973,6 +2969,7 @@ fn tree_resources(row: &MonitorRow) -> Option<String> {
 /// Agent and Hand off, which an observed native subagent does not get. In
 /// the Normal width the model, state and action take a second line.
 fn tree_row(
+    row: &MonitorRow,
     entry: &monitor_view::RowEntry,
     role: Option<&str>,
     depth: usize,
@@ -2980,7 +2977,6 @@ fn tree_row(
     one_line: bool,
     context: &mut ViewContext<DesktopApp>,
 ) -> View {
-    let row = &entry.row;
     let counts: Option<View> = row
         .work
         .as_ref()

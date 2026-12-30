@@ -19,9 +19,9 @@ use tokens::layout::{
 /// The §6.2 size class of the client width in DIPs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SizeClass {
-    /// Below 900: the sidebar opens as the native navigation pane.
+    /// Below 1008 (WinUI's expanded pane): the pane shows its icons.
     Compact,
-    /// 900 to 1279: sidebar and main; the pane takes the main area.
+    /// 1008 to 1279: sidebar and main; the pane takes the main area.
     Medium,
     /// From 1280: sidebar, main and the pane side by side.
     Wide,
@@ -76,13 +76,9 @@ impl Layout {
     /// The layout of a client `width`: `sidebar` is the sidebar's width
     /// (the rail's in a compact window or when hidden by choice), `pane`
     /// the requested pane width, open or not (see [`Layout::docks`]).
-    pub(super) fn of(width: f64, sidebar: f64, rail: bool, pane: f64) -> Self {
+    pub(super) fn of(width: f64, sidebar: f64, pane: f64) -> Self {
         let class = SizeClass::of(width);
-        let sidebar = if rail || class == SizeClass::Compact {
-            RAIL_WIDTH
-        } else {
-            sidebar
-        };
+        let sidebar = beside(width, sidebar);
         // The main card: the window less the sidebar, the card's right
         // gap and its two hairlines.
         let main = width - sidebar - tokens::layout::CARD_GAP - 2.0 * tokens::layout::HAIRLINE;
@@ -95,6 +91,15 @@ impl Layout {
             full_reading: main >= reading,
             full_reading_docked: main - pane - DOCK_GAP >= reading,
         }
+    }
+}
+
+/// The navigation pane's width beside the page: folded in a narrow window.
+fn beside(width: f64, sidebar: f64) -> f64 {
+    if SizeClass::of(width) == SizeClass::Compact {
+        RAIL_WIDTH
+    } else {
+        sidebar
     }
 }
 
@@ -189,22 +194,9 @@ fn subtree(built: &Built) -> View {
     View::component::<Subtree>(built.clone())
 }
 
-/// How the sidebar column shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Side {
-    /// At its resizable width, with a handle.
-    Panel,
-    /// The rail: hidden by choice, or a compact window.
-    Rail,
-}
-
 /// The window's subtrees and the panels' requested state.
 #[derive(Clone, PartialEq)]
 pub(super) struct SplitInput {
-    pub(super) side: Built,
-    pub(super) mode: Side,
-    /// A compact window's sidebar, open in the native navigation pane.
-    pub(super) overlay: Option<Built>,
     /// The main card's content: the conversation or a page.
     pub(super) main: Built,
     /// The open pane.
@@ -216,7 +208,6 @@ pub(super) struct SplitInput {
     pub(super) widths: PanelWidths,
     pub(super) on_layout: Callback<Layout>,
     pub(super) on_widths: Callback<PanelWidths>,
-    pub(super) on_overlay_closed: Callback<bool>,
 }
 
 /// Which panel a handle resizes.
@@ -257,7 +248,6 @@ pub(super) struct SplitShell {
     adopted: PanelWidths,
     drag: Option<Drag>,
     hover: Option<Edge>,
-    mode: Side,
     docked: bool,
     /// The layout last posted to the window.
     posted: Option<Layout>,
@@ -273,23 +263,10 @@ impl SplitShell {
         let Some(window) = self.window else {
             return;
         };
-        let layout = Layout::of(
-            window,
-            self.widths.sidebar,
-            self.mode == Side::Rail,
-            self.widths.pane,
-        );
+        let layout = Layout::of(window, self.widths.sidebar, self.widths.pane);
         if self.posted != Some(layout) {
             self.posted = Some(layout);
             self.on_layout.call(layout);
-        }
-    }
-
-    /// The sidebar's width beside the main area.
-    fn sidebar_beside(&self) -> f64 {
-        match self.mode {
-            Side::Panel => self.widths.sidebar,
-            Side::Rail => RAIL_WIDTH,
         }
     }
 
@@ -304,7 +281,7 @@ impl SplitShell {
         };
         let pane = if self.docked { self.widths.pane } else { 0.0 };
         let current = self.width(edge);
-        let most = (current + spare(window, self.sidebar_beside(), pane))
+        let most = (current + spare(window, beside(window, self.widths.sidebar), pane))
             .floor()
             .max(current);
         self.widths = self.widths.with(edge, width.round().min(most));
@@ -404,7 +381,6 @@ impl Component for SplitShell {
             adopted: input.widths,
             drag: None,
             hover: None,
-            mode: input.mode,
             docked: input.pane.is_some() && !input.over,
             posted: None,
             icon_set: false,
@@ -414,7 +390,6 @@ impl Component for SplitShell {
     }
 
     fn input_changed(&mut self, input: &SplitInput, _context: &ComponentContext<Self>) {
-        self.mode = input.mode;
         self.docked = input.pane.is_some() && !input.over;
         self.on_layout = input.on_layout.clone();
         self.on_widths = input.on_widths.clone();
@@ -479,22 +454,7 @@ impl Component for SplitShell {
     }
 
     fn view(&self, input: &SplitInput, context: &mut ViewContext<Self>) -> View {
-        let gap = tokens::layout::CARD_GAP;
         let radius = tokens::layout::CARD_RADIUS;
-        let side: View = match input.mode {
-            Side::Rail => Border::new()
-                .width(RAIL_WIDTH)
-                .content(subtree(&input.side))
-                .into(),
-            Side::Panel => Grid::new()
-                .children((
-                    Border::new()
-                        .width(self.widths.sidebar)
-                        .content(subtree(&input.side)),
-                    self.handle(Edge::Sidebar, context),
-                ))
-                .into(),
-        };
         // The pane keeps one place in the tree whether it docks or lies
         // over the main area, so crossing the docking width moves it
         // without rebuilding it: docked, its own width behind a hairline
@@ -532,41 +492,18 @@ impl Component for SplitShell {
             cell.keyed_children(crate::views::slots([Some(border.into()), handle]))
                 .into()
         });
-        // The main card: a card surface on the window's base, 8 DIPs from
-        // the window's top, right and bottom edges, beside the sidebar.
-        let card: View = Border::new()
-            .grid_column(1)
-            .margin(Thickness::new(0.0, gap, gap, gap))
-            .background(ThemeBrush::CardBackground)
-            .border_brush(ThemeBrush::CardStroke)
-            .border_thickness(Thickness::uniform(tokens::layout::HAIRLINE))
-            .corner_radius(radius)
-            .content(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .keyed_children(crate::views::slots([Some(subtree(&input.main)), pane])),
-            )
-            .into();
         context.on_window_size(context.callback(SplitMsg::Size));
         let columns = Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .keyed_children(crate::views::slots([Some(subtree(&input.main)), pane]));
+        // The page's surface, the same under every page.
+        Border::new()
             .background(ThemeBrush::SolidBackground)
-            .columns([GridLength::Auto, GridLength::STAR])
-            .keyed_children([KeyedView::new("side", side), KeyedView::new("card", card)]);
-        // A compact window opens the sidebar over the main area in the
-        // native navigation pane (light dismiss); the split view is always
-        // there, so crossing 900 DIPs keeps the main card's tree.
-        SplitView::new()
-            .display_mode(SplitViewDisplayMode::Overlay)
-            .is_pane_open(input.overlay.is_some())
-            .open_pane_length(self.widths.sidebar)
-            .pane(
-                input
-                    .overlay
-                    .as_ref()
-                    .map_or_else(|| Border::new().into(), subtree),
+            .content(
+                Border::new()
+                    .background(ThemeBrush::CardBackground)
+                    .content(columns),
             )
-            .content(columns)
-            .on_pane_closed(input.on_overlay_closed.clone())
             .into()
     }
 }

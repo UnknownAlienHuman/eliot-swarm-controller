@@ -496,9 +496,32 @@ pub async fn project_tasks(
             limit,
             after,
             project_id: Some(project_id),
+            since_ms: None,
         },
     )
     .await
+}
+
+/// Every unfinished Task and those finished since `since_ms`.
+pub async fn current_tasks(
+    data_dir: &Path,
+    since_ms: i64,
+) -> Result<Vec<eliot_core::api::TaskSummary>> {
+    let mut request = TaskListRequest {
+        limit: eliot_core::api::MAX_TASK_LIST_ROWS,
+        after: None,
+        project_id: None,
+        since_ms: Some(since_ms),
+    };
+    let mut tasks = Vec::new();
+    loop {
+        let page = crate::client::call(data_dir, &request).await?;
+        tasks.extend(page.tasks);
+        request.after = page.next_after;
+        if request.after.is_none() {
+            return Ok(tasks);
+        }
+    }
 }
 
 /// Who works where in one project (`who`): each live Agent's files by

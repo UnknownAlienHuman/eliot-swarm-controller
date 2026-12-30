@@ -71,44 +71,29 @@ impl Store {
                 next_after: None,
             });
         }
-        let (sql, scope) = if let Some(allowed) = allowed_projects {
-            let selected = request
-                .project_id
-                .as_ref()
-                .map_or(allowed, std::slice::from_ref);
-            (
-                format!(
-                    "SELECT {TASK_SUMMARY_COLUMNS},json_extract(p.definition,'$.goal')
-                     FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev
-                     WHERE t.id>?1 AND t.project_id IN (
-                         SELECT r.id FROM project_registrations r JOIN json_each(?3) g ON r.id=g.value
-                     ) ORDER BY t.id LIMIT ?2"
-                ),
-                Some(encode_json(&selected)?),
-            )
-        } else if let Some(project) = &request.project_id {
-            (
-                format!(
-                    "SELECT {TASK_SUMMARY_COLUMNS},json_extract(p.definition,'$.goal')
-                     FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev
-                     WHERE t.id>?1 AND t.project_id=?3 ORDER BY t.id LIMIT ?2"
-                ),
-                Some(project.clone()),
-            )
-        } else {
-            (
-                format!(
-                    "SELECT {TASK_SUMMARY_COLUMNS},NULL FROM tasks t
-                     WHERE t.id>?1 AND ?3 IS NULL ORDER BY t.id LIMIT ?2"
-                ),
-                None,
-            )
+        let projects = match (allowed_projects, &request.project_id) {
+            (_, Some(project)) => Some(encode_json(&[project])?),
+            (Some(allowed), None) => Some(encode_json(&allowed)?),
+            (None, None) => None,
         };
+        // Titles need the current definition; an unscoped inventory omits them.
+        let titled = projects.is_some() || request.since_ms.is_some();
+        let sql = format!(
+            "SELECT {TASK_SUMMARY_COLUMNS},
+                    CASE WHEN {titled} THEN json_extract(p.definition,'$.goal') END
+             FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev
+             WHERE t.id>?1
+               AND (?3 IS NULL OR t.project_id IN (
+                   SELECT r.id FROM project_registrations r JOIN json_each(?3) g ON r.id=g.value))
+               AND (?4 IS NULL OR t.updated_at>=?4 OR t.status NOT IN ('done','cancelled'))
+             ORDER BY t.id LIMIT ?2"
+        );
         let mut statement = db!(self.connection.prepare_cached(&sql));
         let mut rows = db!(statement.query(params![
             request.after.as_deref().unwrap_or_default(),
             request.limit as i64 + 1,
-            scope,
+            projects,
+            request.since_ms,
         ]));
         let mut tasks = Vec::with_capacity(request.limit);
         while let Some(row) = db!(rows.next()) {
@@ -119,6 +104,9 @@ impl Store {
             let mut task = db!(read_summary(row));
             if let Some(goal) = db!(row.get::<_, Option<String>>(13)) {
                 task.set_title(&goal, secrets);
+            }
+            if request.since_ms.is_some() {
+                task.work = Some(task_work_on(&self.connection, &task.task_id, secrets)?);
             }
             tasks.push(task);
         }
@@ -132,6 +120,62 @@ impl Store {
         self.ensure_committed_reads()?;
         task_definition_on(&self.connection, task_id)
     }
+}
+
+fn task_work_on(
+    conn: &Connection,
+    task: &str,
+    secrets: &core::SecretPolicy,
+) -> Result<core::api::TaskWork> {
+    let (mut work, attempt): (_, Option<String>) = db!(conn.query_row(
+        "SELECT t.updated_at,json_extract(a.route_binding_json,'$.harness'),
+                json_extract(a.route_binding_json,'$.model'),a.role,
+                COALESCE(a.status IN ('starting','running'),0),a.created_at,a.attempt_id
+         FROM tasks t LEFT JOIN task_attempts a ON a.attempt_id=(
+             SELECT n.attempt_id FROM task_attempts n WHERE n.task_id=t.id
+             ORDER BY n.status IN ('starting','running') DESC,n.created_at DESC LIMIT 1)
+         WHERE t.id=?1",
+        [task],
+        |row| {
+            let role: Option<String> = row.get(3)?;
+            Ok((
+                core::api::TaskWork {
+                    changed_at_ms: row.get(0)?,
+                    harness: row.get(1)?,
+                    model: row.get(2)?,
+                    role: role.map(|_| read_enum(row, 3)).transpose()?,
+                    running: row.get(4)?,
+                    started_at_ms: row.get(5)?,
+                    message: None,
+                },
+                row.get(6)?,
+            ))
+        },
+    ));
+    if work.running
+        && let Some(attempt) = attempt
+    {
+        let text: Option<String> = db!(conn
+            .query_row(
+                "SELECT text FROM (
+                   SELECT * FROM (SELECT seq,json_extract(data,'$.request.text') AS text FROM events
+                     WHERE kind='task.note_submitted'
+                       AND json_extract(data,'$.scope.attempt_id')=?1 ORDER BY seq DESC LIMIT 1)
+                   UNION ALL
+                   SELECT * FROM (SELECT seq,json_extract(data,'$.text') AS text FROM events
+                     WHERE task_id=?2 AND attempt_id=?1 AND +kind='message.completed'
+                       AND family IN ('turn','message','tool','request')
+                     ORDER BY +seq DESC LIMIT 1))
+                 WHERE text IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                params![attempt, task],
+                |row| row.get(0),
+            )
+            .optional());
+        if let Some(text) = text {
+            work.set_message(&text, secrets);
+        }
+    }
+    Ok(work)
 }
 
 pub(crate) fn require_registered_task_project(conn: &Connection, project_id: &str) -> Result<()> {
@@ -245,6 +289,7 @@ fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSummary> {
         export_blocked_reason: row.get(11)?,
         project_id: row.get(12)?,
         title: None,
+        work: None,
     })
 }
 

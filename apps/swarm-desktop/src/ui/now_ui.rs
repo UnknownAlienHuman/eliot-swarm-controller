@@ -1,0 +1,622 @@
+//! Now, the start page, and Finished: chats and Tasks in one list of work.
+//! Now answers who works on what, what waits for the owner and what was
+//! finished today; Finished goes back a week and holds the ended chats.
+//! Tasks come from one `task.list` read on the fleet's own cadence, chats
+//! from the loaded Agents and the owner's items from the Inbox read.
+
+use std::cmp::Reverse;
+
+use super::inbox_ui::Need;
+use super::menu_ui::Target;
+use super::*;
+use eliot_core::api::{TaskControlResponse, TaskKind, TaskStatus, TaskStopRequest, TaskSummary};
+use eliot_core::{AgentClass, AttemptRole};
+
+/// How far back Finished goes.
+const FINISHED_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Debug)]
+pub(super) enum NowMsg {
+    Loaded(Fallible<Vec<TaskSummary>>),
+    /// Stop a Task at the revision shown.
+    Stop(String, i64),
+    Stopped(String, Box<MutationResult<TaskControlResponse>>),
+    /// The selection a list reports when it is built or cleared.
+    Nothing,
+}
+
+#[derive(Default)]
+pub(super) struct NowState {
+    tasks: Option<Vec<TaskSummary>>,
+    error: Option<String>,
+    read: feed::Refresh,
+    /// Tasks whose Stop was sent.
+    stopping: HashSet<String>,
+}
+
+/// One line of work: a Task or a chat.
+struct WorkRow {
+    key: String,
+    glyph: &'static str,
+    title: String,
+    /// "Astra writes code · 18 min".
+    line: String,
+    message: Option<String>,
+    at: i64,
+    /// Somebody works on it now (not: it waits for its turn).
+    active: bool,
+    open: Message,
+    stop: Option<Message>,
+    /// A chat's row menu.
+    menu: Option<Target>,
+}
+
+/// A model in the word people use for it: "Astra", "Opus", "Spark".
+fn model_word(slug: &str) -> String {
+    let short = crate::picker::model_short(slug);
+    let mut words = short
+        .split([' ', '-', '_', ':', '('])
+        .filter(|word| word.starts_with(|c: char| c.is_ascii_alphabetic()));
+    let first = words.next().unwrap_or(slug);
+    crate::picker::provider_label(match first {
+        "gpt" | "muse" => words.next().unwrap_or(first),
+        _ => first,
+    })
+}
+
+fn who(harness: Option<&str>, model: Option<&str>) -> String {
+    match (model, harness) {
+        (Some(model), _) => model_word(model),
+        (None, Some(harness)) => crate::picker::harness_label(harness).to_owned(),
+        (None, None) => "An agent".to_owned(),
+    }
+}
+
+/// What happens on an unfinished Task: its icon, the words, since when and
+/// whether somebody works on it now.
+fn task_step(task: &TaskSummary) -> (&'static str, String, i64, bool) {
+    use controls::glyph;
+    let work = task.work.as_ref();
+    let who = who(
+        work.and_then(|work| work.harness.as_deref()),
+        work.and_then(|work| work.model.as_deref()),
+    );
+    let changed = work.map_or(0, |work| work.changed_at_ms);
+    if let Some(work) = work.filter(|work| work.running) {
+        let (icon, does) = match work.role {
+            Some(AttemptRole::Reviewer) => (glyph::REVIEW, "reviews"),
+            Some(AttemptRole::Manager) => (glyph::CHECKLIST, "plans the work"),
+            Some(AttemptRole::Analyst) => (glyph::SEARCH, "looks for what went wrong"),
+            _ if task.kind == TaskKind::Report => (glyph::EDIT, "writes a report"),
+            _ => (glyph::EDIT, "writes code"),
+        };
+        let since = work.started_at_ms.unwrap_or(changed);
+        return (icon, format!("{who} {does}"), since, true);
+    }
+    let (icon, words, active) = match (task.status, task.held_reason.as_deref()) {
+        (TaskStatus::Checking, _) => (glyph::CHECKLIST, "Checks run", true),
+        (TaskStatus::Queued | TaskStatus::Integrating, _) => {
+            (glyph::MERGE, "Merging into main", true)
+        }
+        (TaskStatus::Review, _) => (glyph::REVIEW, "Waits for a reviewer", false),
+        (_, Some("children")) => (glyph::HOLD, "Waits for its parts", false),
+        (_, Some("blocked:dependency")) => (glyph::HOLD, "Waits for another task", false),
+        (_, Some("blocked:owner_stop")) => (glyph::HOLD, "Stopped by you", false),
+        (_, Some("provider")) => (glyph::HOLD, "Waits for the model's limit", false),
+        (TaskStatus::Held, Some(why)) if why.starts_with("gate:") => {
+            (glyph::HOLD, "Waits for approval", false)
+        }
+        (TaskStatus::Held, Some(why)) if why.starts_with("integration") => {
+            (glyph::HOLD, "Waits to be merged", false)
+        }
+        (TaskStatus::Held, _) => (glyph::HOLD, "Cannot go on", false),
+        _ => (glyph::SCHEDULE, "Waits for a free agent", false),
+    };
+    (icon, words.to_owned(), changed, active)
+}
+
+impl DesktopApp {
+    /// Read the unfinished Tasks and those finished in the last week.
+    pub(super) fn read_work(&mut self, context: &ComponentContext<Self>) {
+        let Ok(data_dir) = self.data_dir.clone() else {
+            return;
+        };
+        if !self.now.read.begin() {
+            return;
+        }
+        let since = crate::handoff::now_ms() - FINISHED_MS;
+        self.spawn_read(context, move || {
+            ShellMsg::Now(NowMsg::Loaded(
+                client::block_on(config_client::current_tasks(&data_dir, since))
+                    .map_err(|error| error.user_message()),
+            ))
+        });
+    }
+
+    pub(super) fn now_update(&mut self, msg: NowMsg, context: &ComponentContext<Self>) {
+        match msg {
+            NowMsg::Loaded(read) => {
+                let again = self.now.read.finish();
+                match read {
+                    Ok(tasks) => {
+                        self.now.stopping.retain(|id| {
+                            tasks.iter().any(|task| {
+                                task.task_id == *id && task.work.as_ref().is_some_and(|w| w.running)
+                            })
+                        });
+                        self.now.tasks = Some(tasks);
+                        self.now.error = None;
+                    }
+                    Err(error) => self.now.error = Some(error),
+                }
+                if again {
+                    self.read_work(context);
+                }
+            }
+            NowMsg::Stop(task_id, expected_rev) => {
+                let Ok(data_dir) = self.data_dir.clone() else {
+                    return;
+                };
+                if !self.now.stopping.insert(task_id.clone()) {
+                    return;
+                }
+                let request = TaskStopRequest {
+                    id: client::new_mutation_id(),
+                    task_id: task_id.clone(),
+                    expected_rev,
+                    reason: "Stopped by the owner in the window".to_owned(),
+                };
+                let _task = context.spawn_background(move |_| {
+                    let reply = client::block_on(client::call(&data_dir, &request));
+                    Message::Shell(ShellMsg::Now(NowMsg::Stopped(task_id, Box::new(reply))))
+                });
+            }
+            NowMsg::Stopped(task_id, reply) => {
+                if let Err(error) = *reply {
+                    self.now.stopping.remove(&task_id);
+                    self.now.error = Some(format!("Not stopped: {}", error.user_message()));
+                }
+                self.read_work(context);
+            }
+            NowMsg::Nothing => {}
+        }
+    }
+
+    /// A project where something runs; one that publishes its work stays
+    /// for the week after.
+    pub(super) fn has_work(&self, project: &str, publishes: bool) -> bool {
+        let tasks = &mut self.now.tasks.iter().flatten();
+        let ended =
+            |task: &TaskSummary| matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
+        tasks.any(|task| task.project_id == project && (publishes || !ended(task)))
+            || self
+                .nav
+                .agents
+                .iter()
+                .any(|agent| agent.running() && agent.organization.as_deref() == Some(project))
+    }
+
+    /// A Task's title, when the last read holds it.
+    pub(super) fn task_title(&self, id: &str) -> Option<&str> {
+        self.now
+            .tasks
+            .iter()
+            .flatten()
+            .find(|task| task.task_id == id)?
+            .title
+            .as_deref()
+    }
+
+    fn task_row(&self, task: &TaskSummary, now: i64) -> WorkRow {
+        let finished = matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled);
+        let stopping = self.now.stopping.contains(&task.task_id);
+        let (glyph, words, at, active) = if finished {
+            let at = task.work.as_ref().map_or(0, |work| work.changed_at_ms);
+            if task.status == TaskStatus::Done {
+                (controls::glyph::CHECK, "Done".to_owned(), at, false)
+            } else {
+                (controls::glyph::CLOSE, "Discarded".to_owned(), at, false)
+            }
+        } else {
+            task_step(task)
+        };
+        let line = if finished {
+            format!("{words} · {}", usage_ui::clock(at, now))
+        } else if stopping {
+            "Stopping".to_owned()
+        } else {
+            format!("{words} · {}", monitor::elapsed_label(now - at))
+        };
+        WorkRow {
+            key: format!("task:{}", task.task_id),
+            glyph,
+            title: task.title.clone().unwrap_or_else(|| "Task".to_owned()),
+            line,
+            message: task.work.as_ref().and_then(|work| work.message.clone()),
+            at,
+            active,
+            open: Message::Shell(ShellMsg::Task(task_ui::TaskMsg::Open(task.task_id.clone()))),
+            stop: (active && !stopping).then(|| {
+                Message::Shell(ShellMsg::Now(NowMsg::Stop(task.task_id.clone(), task.rev)))
+            }),
+            menu: None,
+        }
+    }
+
+    fn chat_row(&self, agent: &UiAgent, now: i64) -> WorkRow {
+        use controls::glyph;
+        let who = who(Some(&agent.harness), agent.model.as_deref());
+        let class = eliot_core::agent_verdict(agent.state, None).class;
+        let active = agent.running();
+        let (glyph, words) = match class {
+            AgentClass::Waiting => (glyph::CHAT, format!("{who} waits for your answer")),
+            _ if active => (glyph::CHAT, format!("{who} answers")),
+            AgentClass::Failed | AgentClass::Lost | AgentClass::Unknown => {
+                (glyph::CHAT, format!("{who} stopped with an error"))
+            }
+            _ => (glyph::CHAT, format!("Chat with {who}")),
+        };
+        let when = if active || class == AgentClass::Waiting {
+            monitor::elapsed_label(now - agent.updated_at)
+        } else {
+            usage_ui::clock(agent.updated_at, now)
+        };
+        WorkRow {
+            key: format!("agent:{}", agent.id),
+            glyph,
+            title: self.agent_label(agent),
+            line: format!("{words} · {when}"),
+            message: agent.status_line.clone().filter(|_| active),
+            at: agent.updated_at,
+            active,
+            open: Message::Shell(ShellMsg::AgentOpened(agent.clone())),
+            stop: (active
+                && self.stop_button(&agent.id, agent.generation)
+                    == Some(monitor_view::StopButton::Ready))
+            .then(|| {
+                Message::Monitor(MonitorMsg::StopRequested(
+                    agent.id.clone(),
+                    agent.generation,
+                ))
+            }),
+            menu: Some(Target::Agent(agent.clone())),
+        }
+    }
+
+    fn chats(&self) -> impl Iterator<Item = &UiAgent> {
+        self.nav
+            .agents
+            .iter()
+            .filter(|agent| !agent.native_child && agent.parent.is_none())
+    }
+
+    /// What is in work: first what somebody works on, then what waits for
+    /// its turn, the longest first. What waits for the owner is a [`Need`].
+    fn working(&self, needs: &[Need], now: i64) -> Vec<WorkRow> {
+        let tasks = self
+            .now
+            .tasks
+            .iter()
+            .flatten()
+            .filter(|task| !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled))
+            .filter(|task| {
+                !needs
+                    .iter()
+                    .any(|need| need.task.as_deref() == Some(task.task_id.as_str()))
+            })
+            .map(|task| self.task_row(task, now));
+        let chats = self
+            .nav
+            .agents
+            .iter()
+            .filter(|agent| agent.running() && !agent.native_child)
+            .map(|agent| self.chat_row(agent, now));
+        let mut rows: Vec<WorkRow> = tasks.chain(chats).collect();
+        rows.sort_by_key(|row| (!row.active, row.at));
+        // A start that waits for its turn: "what: why".
+        rows.extend(
+            self.sections_now(&self.checkouts())
+                .iter()
+                .flat_map(|section| section.waits.iter())
+                .map(|wait| {
+                    let (what, why) = wait.split_once(": ").unwrap_or((wait, "Waits to start"));
+                    WorkRow {
+                        key: format!("wait:{wait}"),
+                        glyph: controls::glyph::SCHEDULE,
+                        title: what.to_owned(),
+                        line: why.to_owned(),
+                        message: None,
+                        at: now,
+                        active: false,
+                        open: Message::Shell(ShellMsg::Now(NowMsg::Nothing)),
+                        stop: None,
+                        menu: None,
+                    }
+                }),
+        );
+        rows
+    }
+
+    /// Finished Tasks and ended chats since `since`, the newest first.
+    fn finished(&self, since: i64, now: i64) -> Vec<WorkRow> {
+        let tasks = self
+            .now
+            .tasks
+            .iter()
+            .flatten()
+            .filter(|task| matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled))
+            .map(|task| self.task_row(task, now));
+        let chats = self
+            .chats()
+            .filter(|agent| !agent.running() && agent.state != eliot_core::AgentState::Waiting)
+            .map(|agent| self.chat_row(agent, now));
+        let mut rows: Vec<WorkRow> = tasks.chain(chats).filter(|row| row.at >= since).collect();
+        rows.sort_by_key(|row| Reverse(row.at));
+        rows
+    }
+
+    /// How many work now and how many items wait, for the navigation.
+    pub(super) fn now_counts(&self) -> (usize, usize) {
+        let needs = self.needs();
+        let working = self.working(&needs, crate::handoff::now_ms());
+        (working.iter().filter(|row| row.active).count(), needs.len())
+    }
+
+    pub(super) fn now_view(&self, context: &mut ViewContext<Self>) -> View {
+        let now = crate::handoff::now_ms();
+        let needs = self.needs();
+        let mut items = vec![KeyedView::new("title", page_ui::title("Now"))];
+        items.extend(self.now_error());
+        if self.now.tasks.is_none() && self.now.error.is_none() {
+            items.push(KeyedView::new(
+                "reading",
+                ProgressBar::new().is_indeterminate(true),
+            ));
+        }
+        let working = self.working(&needs, now);
+        let active = working.iter().filter(|row| row.active).count();
+        items.push(group("Working now", active));
+        items.push(KeyedView::new(
+            "working",
+            work_list(working, "Nobody works at the moment.", context),
+        ));
+        if !needs.is_empty() {
+            items.push(group("Needs you", needs.len()));
+            items.push(KeyedView::new("needs", needs_list(needs, context)));
+        }
+        let finished = self.finished(monitor::today_start_ms(), now);
+        items.push(group("Finished today", finished.len()));
+        items.push(KeyedView::new(
+            "finished",
+            work_list(finished, "Nothing finished yet today.", context),
+        ));
+        page_ui::page("Now", tokens::layout::READING_WIDTH, items)
+    }
+
+    pub(super) fn finished_view(&self, context: &mut ViewContext<Self>) -> View {
+        let now = crate::handoff::now_ms();
+        let today = monitor::today_start_ms();
+        let archived = CheckBox::new()
+            .is_checked(self.nav.show_archived)
+            .on_is_checked_changed(crate::views::check_changes(
+                context.callback(|_: bool| Message::Menu(MenuMsg::ArchivedToggled)),
+            ))
+            .content("Show archived");
+        let actions: Vec<_> = bulk_ui::BULK_MENU
+            .iter()
+            .map(|action| menu_ui::Entry::item(*action))
+            .collect();
+        let clean = DropDownButton::new().content("Clean up").menu(Menu::new(
+            menu_ui::menu_items(&actions),
+            crate::views::menu_keys(context.callback(|key: String| {
+                Message::Bulk(BulkMsg::Menu(menu_ui::Action::from_key(&key)))
+            })),
+        ));
+        let mut items = vec![KeyedView::new(
+            "title",
+            page_ui::toolbar(
+                page_ui::title("Finished"),
+                vec![
+                    KeyedView::new("archived", archived),
+                    KeyedView::new("clean", clean),
+                ],
+            ),
+        )];
+        items.extend(self.now_error());
+        let (new, old): (Vec<_>, Vec<_>) = self
+            .finished(0, now)
+            .into_iter()
+            .partition(|row| row.at >= today);
+        for (name, rows) in [("Today", new), ("Earlier", old)] {
+            items.push(group(name, rows.len()));
+            items.push(KeyedView::new(
+                name,
+                work_list(rows, "Nothing here.", context),
+            ));
+        }
+        if self.nav.agents_next.is_some() {
+            items.push(KeyedView::new(
+                "more",
+                Button::new()
+                    .is_enabled(!self.nav.paging)
+                    .on_click(context.message(Message::Shell(ShellMsg::MoreAgentsRequested)))
+                    .content("Show older chats"),
+            ));
+        }
+        page_ui::page("Finished", tokens::layout::READING_WIDTH, items)
+    }
+
+    fn now_error(&self) -> Option<KeyedView> {
+        let error = self.now.error.as_ref()?;
+        Some(KeyedView::new(
+            "error",
+            InfoBar::new()
+                .is_open(true)
+                .is_closable(false)
+                .severity(InfoBarSeverity::Error)
+                .title("The list of tasks is not up to date")
+                .message(error),
+        ))
+    }
+}
+
+fn group(name: &str, count: usize) -> KeyedView {
+    let words = if count == 0 {
+        name.to_owned()
+    } else {
+        format!("{name} ({count})")
+    };
+    KeyedView::new(format!("group:{name}"), page_ui::group_heading(words))
+}
+
+/// A row: its icon, its text and its buttons.
+fn row(glyph: &str, text: Vec<KeyedView>, buttons: Vec<KeyedView>) -> Grid {
+    Grid::new()
+        .margin(Thickness::xy(0.0, tokens::spacing::SM))
+        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+        .column_spacing(tokens::spacing::INSET)
+        .children((
+            FontIcon::new()
+                .glyph(glyph)
+                .font_size(tokens::icon::ROW)
+                .vertical_alignment(VerticalAlignment::Center),
+            StackPanel::new().grid_column(1).keyed_children(text),
+            StackPanel::new()
+                .grid_column(2)
+                .orientation(Orientation::Horizontal)
+                .spacing(tokens::spacing::SM)
+                .vertical_alignment(VerticalAlignment::Center)
+                .keyed_children(buttons),
+        ))
+}
+
+/// One trimmed line, whole in its tooltip.
+fn one_line(key: &'static str, block: TextBlock, words: &str) -> KeyedView {
+    KeyedView::new(
+        key,
+        block
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .tooltip(words),
+    )
+}
+
+fn list(
+    rows: Vec<(String, String, View)>,
+    opens: Vec<Message>,
+    context: &mut ViewContext<DesktopApp>,
+) -> View {
+    ListView::new()
+        .selection_mode(ListViewSelectionMode::Single)
+        .selected_index(None)
+        .on_selection_changed(context.callback(move |index: Option<usize>| {
+            index
+                .and_then(|index| opens.get(index).cloned())
+                .unwrap_or(Message::Shell(ShellMsg::Now(NowMsg::Nothing)))
+        }))
+        .items(
+            rows.into_iter()
+                .map(|(key, name, view)| DataItem::new(key, name).content(view)),
+        )
+        .into()
+}
+
+fn work_list(rows: Vec<WorkRow>, empty: &str, context: &mut ViewContext<DesktopApp>) -> View {
+    if rows.is_empty() {
+        return page_ui::quiet(empty);
+    }
+    let opens = rows.iter().map(|row| row.open.clone()).collect();
+    let rows = rows
+        .into_iter()
+        .map(|work| {
+            let mut text = vec![
+                one_line(
+                    "title",
+                    controls::text(work.title.clone(), tokens::text::EMPHASIZED),
+                    &work.title,
+                ),
+                one_line("line", controls::body(work.line.clone()), &work.line),
+            ];
+            if let Some(message) = &work.message {
+                text.push(one_line(
+                    "message",
+                    controls::secondary(message.clone()),
+                    message,
+                ));
+            }
+            let stop = work.stop.map(|stop| {
+                KeyedView::new(
+                    "stop",
+                    Button::new()
+                        .automation_name(format!("Stop {}", work.title))
+                        .on_click(context.message(stop))
+                        .content("Stop"),
+                )
+            });
+            let view = row(work.glyph, text, stop.into_iter().collect());
+            let view: View = match work.menu {
+                Some(target) => Border::new()
+                    .content(view)
+                    .on_pointer_pressed(context.callback(move |info: PointerEventInfo| {
+                        Message::Menu(if info.is_right_button_pressed {
+                            MenuMsg::Requested(target.clone(), info.window_x, info.window_y, false)
+                        } else {
+                            MenuMsg::Ignored
+                        })
+                    }))
+                    .into(),
+                None => view.into(),
+            };
+            (work.key, format!("{}, {}", work.title, work.line), view)
+        })
+        .collect();
+    list(rows, opens, context)
+}
+
+fn needs_list(needs: Vec<Need>, context: &mut ViewContext<DesktopApp>) -> View {
+    let opens = needs.iter().map(|need| need.open.clone()).collect();
+    let rows = needs
+        .into_iter()
+        .map(|need| {
+            let line = format!("Waits {}", monitor::elapsed_label(need.age_ms));
+            let text = vec![
+                one_line(
+                    "title",
+                    controls::text(need.title.clone(), tokens::text::EMPHASIZED),
+                    &need.title,
+                ),
+                KeyedView::new(
+                    "sentence",
+                    controls::body(need.sentence.clone()).text_wrapping(TextWrapping::Wrap),
+                ),
+                KeyedView::new("age", controls::secondary(line)),
+            ];
+            let button = KeyedView::new(
+                "do",
+                Button::new()
+                    .style(ButtonStyle::Accent)
+                    .is_enabled(!need.busy)
+                    .automation_name(format!("{}: {}", need.button, need.title))
+                    .on_click(context.message(need.message))
+                    .content(need.button.clone()),
+            );
+            (
+                need.key,
+                format!("{}. {}", need.title, need.sentence),
+                row(controls::glyph::ATTENTION, text, vec![button]).into(),
+            )
+        })
+        .collect();
+    list(rows, opens, context)
+}
+
+/// Words at both ends of one line.
+pub(super) fn ends_line(start: TextBlock, end: TextBlock) -> View {
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .column_spacing(tokens::spacing::SM)
+        .children((
+            start.text_trimming(TextTrimming::CharacterEllipsis),
+            end.grid_column(1),
+        ))
+        .into()
+}
