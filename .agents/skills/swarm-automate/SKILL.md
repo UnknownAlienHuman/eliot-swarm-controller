@@ -113,7 +113,7 @@ text = "Run the nightly audit"
 
 ```toml
 [checks.rust]
-run = "/opt/swarm-tools/swarm-dev project-check --build"
+run = "cargo fmt --all --check && cargo clippy --locked --workspace --all-targets -- -D warnings"
 gate = "merge"
 artifact = "subject.commit"
 

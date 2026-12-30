@@ -95,4 +95,4 @@ Muse Agent/ChatGPT Dot, которые сами вызывают Swarm как Al
 
 **Этап.** [Этап 11: облако и удалённый MCP](../../backlog.md#этап-11-облако-и-удалённый-mcp).
 
-**Донор:** сверить текущие cloud adapter hooks, внешние ветки, provider state parsing, credential resolution и branch cleanup; точные пути старого кода не определяют поля Remote Runtime/Candidate и в целевой схеме остаются только в code-map.toml.
+**Донор:** сверить текущие cloud adapter hooks, внешние ветки, provider state parsing, credential resolution и branch cleanup; точные пути старого кода не определяют поля Remote Runtime/Candidate и в целевой схеме остаются только в Git-истории.

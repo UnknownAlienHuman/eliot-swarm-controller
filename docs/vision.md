@@ -8,7 +8,7 @@ Original product statement, given on 2026-10-25, preserved verbatim. The require
 remain binding; later explicit owner clarifications determine current implementation
 order. No architecture document may silently remove a requirement.
 
-**Owner clarification, 2026-12-09: Pure Rust.** The bring-up allowance in point 11 below has ended. All Eliot-owned executable code, extensions, hooks, build and development tools must use Rust. Existing Python, TypeScript and generated shell/PowerShell implementations are migration work, not an exception for new code. External Git, native harnesses, Basalt and system libraries keep their own implementations. The current implementation queue and migration criteria are in [backlog](swarm/backlog.md); [PLAN](swarm/PLAN.md) records the scope and reduction decisions.
+**Owner clarification, 2026-12-09: Pure Rust.** The bring-up allowance in point 11 below has ended. All Eliot-owned executable code, extensions, hooks, build and development tools must use Rust. Existing Python, TypeScript and generated shell/PowerShell implementations are migration work, not an exception for new code. External Git, native harnesses, Basalt and system libraries keep their own implementations. The current implementation queue and migration criteria are in [backlog](swarm/backlog.md).
 
 > 1. Проект модульный, довольно легкий.
 > 2. Он запускает чужие (вендорские) harness и управляет ими.

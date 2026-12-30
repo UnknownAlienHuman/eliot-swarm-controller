@@ -1,6 +1,6 @@
 # Демон: супервизия, захват, сверка (eliot-daemon)
 
-> Целевой контракт v2.6, уточнён 02.12.2026. [Архитектура](../ARCHITECTURE.md), [граф](../GRAPH.md), [сценарии](scenarios.md).
+> Целевой контракт v2.6, уточнён 02.12.2026. [Архитектура](../ARCHITECTURE.md), [сценарии](scenarios.md).
 
 **Зачем.** Падение участника не теряет Task или обычную чат-сессию и не останавливает независимые проекты.
 
@@ -14,9 +14,9 @@
 
 **Зависит от.** [store.md](store.md), [runtime.md](runtime.md), [task-controller.md](task-controller.md), [integrator.md](integrator.md).
 
-**Статус.** Runtime adoption and platform stop evidence are Stage 6 targets. Current boot recovery reads committed Task intents before dispatch and uses the retained custody proof and same-session resume path. [Measured status](../STATUS.md).
+**Статус.** Runtime adoption and platform stop evidence are Stage 6 targets. Current boot recovery reads committed Task intents before dispatch and uses the retained custody proof and same-session resume path.
 
-Донор: событийное пробуждение и платформенные операции — [карта переноса](../code-map.toml).
+Донор: событийное пробуждение и платформенные операции.
 
 ## Дерево супервизии
 

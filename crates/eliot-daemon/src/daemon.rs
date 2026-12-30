@@ -230,7 +230,7 @@ async fn run_with_update(
     if cfg!(not(any(windows, target_os = "linux"))) {
         return Err(Error::new(
             ErrorCode::UnsupportedPlatform,
-            "the Swarm daemon runs on Linux and Windows only; macOS is not supported yet (backlog stage 6, docs/swarm/STATUS.md)",
+            "the Swarm daemon runs on Linux and Windows only; macOS is not supported yet",
         ));
     }
 

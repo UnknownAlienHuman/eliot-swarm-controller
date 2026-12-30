@@ -1,24 +1,23 @@
 # Индекс и навигация
 
-> Документация Swarm собрана из [целевой архитектуры v2.6](archive/spec-v2.6.md) (27.11.2026). Этот индекс правится вручную (решение аудита 01.12.2026).
+> Документация Swarm собрана из целевой архитектуры v2.6 (27.11.2026). Этот индекс правится вручную (решение аудита 01.12.2026).
 
 ## Как пользоваться
 
 1. Читай [ARCHITECTURE.md](ARCHITECTURE.md) один раз в начале разговора: суть, роли, правила, модель. Это минимум контекста.
-2. Возьми рецепт для своего типа задачи ниже: 1–3 файла блока (контекст этапа в backlog.md — до 5). Каждый файл начинается со шапки (зачем, владеет, вход, выход, инварианты, зависит от, статус) и дальше описывает целевой контракт. Пути старого кода допустимы в строке «Донор:», карте и конкретике этапа 0.
+2. Возьми рецепт для своего типа задачи ниже: 1–3 файла блока (контекст этапа в backlog.md — до 5). Каждый файл начинается со шапки (зачем, владеет, вход, выход, инварианты, зависит от, статус) и дальше описывает целевой контракт. Пути старого кода допустимы в строке «Донор:» и конкретике этапа 0.
 3. Ссылка «раздел N» в тексте — номер раздела v2.6; стрелка ↗ рядом ведёт туда, где он теперь. Раздел, разнесённый по нескольким файлам, — в карте разделов ниже.
-4. Добавляешь зависимость, таблицу или модуль — [GRAPH.md](GRAPH.md). Опираешься на механизм — метка в [STATUS.md](STATUS.md). Словарь целевых сущностей — [core.md](implementation/core.md#состояние-и-его-владельцы).
-5. Причины решений, Pure Rust и бюджет — [PLAN.md](PLAN.md). Следующая задача реализации — первый допустимый незакрытый пункт [текущей очереди backlog](backlog.md#текущий-порядок-работ) с выполненными зависимостями; там же владельцы, удаляемые пути и приёмка. P1–P10 выполняются внутри явно открытого этапа 12; исторические результаты не сбрасываются. Трогаешь старый код — его судьба и этап в [code-map.toml](code-map.toml).
-6. [archive/](archive/HISTORY.md) — история версий, доноры, инвентаризация старой документации, полный текст спецификации v2.6 ([archive/spec-v2.6.md](archive/spec-v2.6.md)). Исполнителю не нужен.
-7. Остальное в `docs/` вне `docs/swarm/` (vision, architecture, decisions, spec, harnesses, reference) описывает **текущий** код до миграции. Где оно расходится с этими документами, правы эти документы; отменённые решения отмечены в `docs/decisions.md`. Контракт desktop — `docs/design/fluent-design-system.md`, он действует.
+4. Добавляешь зависимость, таблицу или модуль — сверься с направлением зависимостей в [ARCHITECTURE.md](ARCHITECTURE.md) и существующим кодом. Словарь целевых сущностей — [core.md](implementation/core.md#состояние-и-его-владельцы).
+5. Следующая задача реализации — первый допустимый незакрытый пункт [текущей очереди backlog](backlog.md#текущий-порядок-работ) с выполненными зависимостями; там же владельцы, удаляемые пути и приёмка. P1–P10 выполняются внутри явно открытого этапа 12; исторические результаты не сбрасываются.
+6. Остальное в `docs/` вне `docs/swarm/` (vision, architecture, decisions, spec, harnesses, reference) описывает **текущий** код до миграции. Где оно расходится с этими документами, правы эти документы; отменённые решения отмечены в `docs/decisions.md`. Контракт desktop — `docs/design/fluent-design-system.md`, он действует.
 
 ## Рецепт контекста задачи
 
-Всегда плюс ARCHITECTURE.md. Берите файлы по обязанности; таблицы автоматов существуют только в automata.md. Размеры контекста не фиксируются вручную, поскольку документы меняются.
+Всегда плюс ARCHITECTURE.md. Берите файлы по обязанности; состояния и события задачи — в automata.md. Размеры контекста не фиксируются вручную, поскольку документы меняются.
 
 | Задача | Файлы |
 | --- | --- |
-| Store: таблица, схема, admission, транзакция | [implementation/store.md](implementation/store.md), [implementation/core.md](implementation/core.md), [GRAPH.md](GRAPH.md) |
+| Store: таблица, схема, admission, транзакция | [implementation/store.md](implementation/store.md), [implementation/core.md](implementation/core.md) |
 | Переход задачи, детектор, разбор, учёт расхода, gate | [implementation/task-controller.md](implementation/task-controller.md), [implementation/automata.md](implementation/automata.md), [implementation/config.md](implementation/config.md) |
 | Супервизия, захват, поколения, сверка | [implementation/daemon.md](implementation/daemon.md), [implementation/store.md](implementation/store.md) |
 | Runtime агента, доставка сообщений | [implementation/runtime.md](implementation/runtime.md), [implementation/core.md](implementation/core.md) |
@@ -29,26 +28,22 @@
 | Облачный исполнитель | [implementation/plugins/cloud-agents.md](implementation/plugins/cloud-agents.md), [implementation/integrator.md](implementation/integrator.md), [implementation/plugins/github.md](implementation/plugins/github.md) |
 | Удалённый MCP | [implementation/remote-mcp.md](implementation/remote-mcp.md), [implementation/cli-mcp.md](implementation/cli-mcp.md), [implementation/security.md](implementation/security.md) |
 | Always ON менеджер: Muse Agent / ChatGPT Dot | [Вход и восстановление](implementation/remote-mcp.md#always-on-вход-менеджера-и-продолжение-задачи), [Home Link](implementation/plugins/muse-gadget.md), [Grant](implementation/config.md) |
-| OpenPhoneUse: работа на Android, управление с телефона, проверка мобильного контента | [Роли и граница интеграции](implementation/remote-mcp.md#openphoneuse-работа-на-телефоне-и-управление-с-телефона), [основания](STATUS.md#openphoneuse-2026-12-10) |
-| Команда CLI или MCP, реестр | [implementation/cli-mcp.md](implementation/cli-mcp.md), [GRAPH.md](GRAPH.md) |
+| OpenPhoneUse: работа на Android, управление с телефона, проверка мобильного контента | [Роли и граница интеграции](implementation/remote-mcp.md#openphoneuse-работа-на-телефоне-и-управление-с-телефона) |
+| Команда CLI или MCP, реестр | [implementation/cli-mcp.md](implementation/cli-mcp.md) |
 | Секреты и права агентов | [implementation/security.md](implementation/security.md), [implementation/integrator.md](implementation/integrator.md) |
 | Конфигурация конвейера (workflow, routes, triggers) | [implementation/config.md](implementation/config.md), [implementation/task-controller.md](implementation/task-controller.md) |
 | Эксплуатация: наблюдение, учёт, диск, обновление | [implementation/operations.md](implementation/operations.md), [implementation/daemon.md](implementation/daemon.md) |
-| Этап миграции N | [backlog.md](backlog.md) (раздел этапа), [STATUS.md](STATUS.md), + файлы из «Контекст» этапа |
+| Этап миграции N | [backlog.md](backlog.md) (раздел этапа), + файлы из «Контекст» этапа |
 | Сквозной тест или поведение при сбое | [implementation/scenarios.md](implementation/scenarios.md), + файл блока |
-| Решение по архитектуре, новый модуль или сущность | [GRAPH.md](GRAPH.md), [implementation/decisions.md](implementation/decisions.md), [STATUS.md](STATUS.md) |
+| Решение по архитектуре, новый модуль или сущность | [implementation/decisions.md](implementation/decisions.md) |
 
 ## Файлы
 
 | Файл | Что внутри |
 | --- | --- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Swarm: суть и правила |
-| [GRAPH.md](GRAPH.md) | Граф: сущности, модули, кто что пишет |
-| [STATUS.md](STATUS.md) | Что проверено и что гипотеза |
-| [PLAN.md](PLAN.md) | Причины текущих решений, Pure Rust, бюджет и правила выполнения среза |
 | [backlog.md](backlog.md) | Единственный список статуса реализации |
-| [code-map.toml](code-map.toml) | Судьба каждого файла старого кода: keep, donor, rewrite, delete и этап |
-| [implementation/automata.md](implementation/automata.md) | Контракты задачи и автоматы |
+| [implementation/automata.md](implementation/automata.md) | Состояния и события задачи |
 | [implementation/cli-mcp.md](implementation/cli-mcp.md) | CLI-маршрутизатор, реестр, малый MCP, eliot-client |
 | [implementation/config.md](implementation/config.md) | Конфигурация конвейера: workflow.toml, routes.toml, triggers.toml |
 | [implementation/core.md](implementation/core.md) | Ядро: модель и сообщения (eliot-core) |
@@ -78,26 +73,15 @@
 | [implementation/store.md](implementation/store.md) | Store: единственная правда (eliot-store) |
 | [implementation/task-controller.md](implementation/task-controller.md) | Task controller: цикл задачи до готовности |
 | [tools/README.md](tools/README.md) | Инструменты проверок |
-| `swarm-dev automata` | проверка автоматов по таблицам |
-| `swarm-dev codemap` | проверка code-map.toml: покрытие, цели, закрытые этапы (храповик) |
-| `swarm-dev deps` | запрещённые рёбра крейтов (храповик) |
-| `swarm-dev ratchet` | храповик: граф, автоматы, карта, целевые документы и неослабление порогов |
-| `swarm-dev target-docs` | Границы целевых контрактов и состав этапов 1–12 |
-| [tools/ratchet.toml](tools/ratchet.toml) | пороги храповика (текущие числа main) |
-| `swarm-dev scc` | самый большой цикл модулей (храповик) |
-| `swarm-dev store-owners` | фактические владельцы production SQL writers |
-| [archive/DONORS.md](archive/DONORS.md) | Архив: доноры, проверенные по коду |
-| [archive/HISTORY.md](archive/HISTORY.md) | Архив: история версий архитектуры |
-| [archive/INVENTORY.md](archive/INVENTORY.md) | Архив: инвентаризация старых возможностей |
-| [archive/spec-v2.6.md](archive/spec-v2.6.md) | Eliot Swarm Controller: целевая архитектура v2.6 |
+| `swarm-dev ratchet` | храповик: запрещённые рёбра крейтов |
 
 ## Карта разделов
 
-Куда обращаться по историческому номеру v2.6. Это навигация, не требование дословно сохранять устаревший текст; исходная версия остаётся в archive/spec-v2.6.md.
+Куда обращаться по историческому номеру v2.6. Это навигация, не требование дословно сохранять устаревший текст; исходная версия — в Git-истории.
 
 | Раздел v2.6 | Где теперь |
 | --- | --- |
-| 1. Суть: конвейер, а не память | [STATUS.md](STATUS.md), [implementation/decisions.md](implementation/decisions.md) (по нескольку строк: ARCHITECTURE, checks, README, notify, security) |
+| 1. Суть: конвейер, а не память | [implementation/decisions.md](implementation/decisions.md) (по нескольку строк: ARCHITECTURE, checks, README, notify, security) |
 | 1а. Единая модель состояния и определений | [implementation/core.md](implementation/core.md) (по нескольку строк: routing, remote-mcp) |
 | 2. Ядро: передача сообщений | [implementation/core.md](implementation/core.md), [implementation/store.md](implementation/store.md) |
 | 3. Супервизия и восстановление | [implementation/daemon.md](implementation/daemon.md), [implementation/runtime.md](implementation/runtime.md) (по нескольку строк: notify, acp) |
@@ -124,10 +108,10 @@
 | — Рестарт, обновление, откат, упаковка | [implementation/operations.md](implementation/operations.md) (по нескольку строк: github) |
 | 12. Путь из текущего кода и что удаляется | [implementation/migration.md](implementation/migration.md), [implementation/store.md](implementation/store.md), [implementation/daemon.md](implementation/daemon.md), [implementation/task-controller.md](implementation/task-controller.md), [implementation/security.md](implementation/security.md), [implementation/integrator.md](implementation/integrator.md), [implementation/plugins/claude-code.md](implementation/plugins/claude-code.md), [implementation/cli-mcp.md](implementation/cli-mcp.md) (по нескольку строк: cloud-agents, hooks, runtime, github, remote-mcp, backlog) |
 | 13. Принятые допущения | [implementation/decisions.md](implementation/decisions.md) (по нескольку строк: cloud-agents) |
-| 13а. Что проверено запуском и что остаётся гипотезой | [STATUS.md](STATUS.md), [implementation/plugins/claude-code.md](implementation/plugins/claude-code.md), [implementation/plugins/acp.md](implementation/plugins/acp.md) (по нескольку строк: cloud-agents, checks, opencode, remote-mcp, codex, antigravity) |
+| 13а. Что проверено запуском и что остаётся гипотезой | [implementation/plugins/claude-code.md](implementation/plugins/claude-code.md), [implementation/plugins/acp.md](implementation/plugins/acp.md) (по нескольку строк: cloud-agents, checks, opencode, remote-mcp, codex, antigravity) |
 | 13б. Решения, которые меняют старые правила | [implementation/decisions.md](implementation/decisions.md), [implementation/plugins/cloud-agents.md](implementation/plugins/cloud-agents.md) |
 | 14. Контракты | [implementation/automata.md](implementation/automata.md) |
-| — Модули | [GRAPH.md](GRAPH.md), [implementation/runtime.md](implementation/runtime.md), [implementation/cli-mcp.md](implementation/cli-mcp.md) (по нескольку строк: daemon, integrator, core, store) |
+| — Модули | [implementation/runtime.md](implementation/runtime.md), [implementation/cli-mcp.md](implementation/cli-mcp.md) (по нескольку строк: daemon, integrator, core, store) |
 | — Конверт | [implementation/core.md](implementation/core.md) (по нескольку строк: integrator, automata) |
 | — task.md | [implementation/automata.md](implementation/automata.md) (по нескольку строк: integrator) |
 | — Состояние задачи (строка Task в Store) | [implementation/automata.md](implementation/automata.md) (по нескольку строк: integrator) |
@@ -140,9 +124,6 @@
 | — API Store для задач и сообщений | [implementation/store.md](implementation/store.md) |
 | — Журнал интегратора | [implementation/integrator.md](implementation/integrator.md) (по нескольку строк: automata, core, github) |
 | — Stop (причина остановки) | [implementation/automata.md](implementation/automata.md) (по нескольку строк: integrator, core) |
-| 14а. Граф: сущности, модули и правила против распада | [GRAPH.md](GRAPH.md), [implementation/daemon.md](implementation/daemon.md) (по нескольку строк: remote-mcp, core) |
+| 14а. Граф: сущности, модули и правила против распада | [implementation/daemon.md](implementation/daemon.md) (по нескольку строк: remote-mcp, core) |
 | 15. Сквозные сценарии: проверка v2.6 | [implementation/scenarios.md](implementation/scenarios.md) |
-| Приложение А. Доноры: что проверено по коду и что берём | [archive/DONORS.md](archive/DONORS.md) |
-| Приложение Б. История версий | [archive/HISTORY.md](archive/HISTORY.md) |
-| Приложение В. Инструменты проверок | `swarm-dev automata`, `swarm-dev scc`, `swarm-dev deps` (по нескольку строк: README) |
-| Приложение Г. Инвентаризация: старые возможности и их судьба | [archive/INVENTORY.md](archive/INVENTORY.md) |
+| Приложение В. Инструменты проверок | `swarm-dev ratchet` (по нескольку строк: README) |

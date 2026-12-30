@@ -5,7 +5,7 @@ description: Diagnose and fix a broken Eliot Swarm installation - daemon down, f
 
 # Diagnose and repair Eliot Swarm
 
-Fix the cause using the Store record, event or native state. Avoid arbitrary retry caps; a provider retry time or a bounded control-operation deadline serves a different purpose. When the second attempted fix of one defect fails, make one distinguishing observation before changing more code, then record the negative result in `docs/swarm/STATUS.md` (AGENTS.md rule 9).
+Fix the cause using the Store record, event or native state. Avoid arbitrary retry caps; a provider retry time or a bounded control-operation deadline serves a different purpose. When the second attempted fix of one defect fails, make one distinguishing observation before changing more code, then record the negative result in the matching `docs/swarm` contract.
 
 ## Triage, read-only
 
@@ -59,5 +59,5 @@ Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
 ## After the repair
 
 1. Confirm the affected operation: daemon readiness, the exact Agent turn or the Task transition. Distinguish source review from a runtime result; follow the current validation policy in `AGENTS.md` for code changes.
-2. Record a new failure mode in the matching `docs/swarm` contract or in `STATUS.md`.
+2. Record a new failure mode in the matching `docs/swarm` contract.
 3. When the cause is in code, open an issue or a PR.

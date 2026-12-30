@@ -1,8 +1,8 @@
 # Бэклог реализации
 
-Это единственный список статуса реализации. Причины решений, Pure Rust и бюджет сокращения — [PLAN.md](PLAN.md), целевая модель — [ARCHITECTURE.md](ARCHITECTURE.md). Галочка означает выполненную реализацию и её фактическую приёмку; переписанный текст этапа её не заменяет.
+Это единственный список статуса реализации. Целевая модель — [ARCHITECTURE.md](ARCHITECTURE.md). Галочка означает выполненную реализацию и её фактическую приёмку; переписанный текст этапа её не заменяет.
 
-Исторические этапы сохраняют свои зависимости и результаты. Текущий порядок ниже позволяет работать над явно открытым этапом 12 до завершения отложенной live qualification ранних этапов. Один самостоятельный пункт — одна ветка и PR; менеджер работает в одном worktree. Каждый срез подключает замену, переносит вызывающих и удаляет старый путь без параллельного владельца состояния. Числа [храповика](tools/ratchet.toml) не растут.
+Исторические этапы сохраняют свои зависимости и результаты. Текущий порядок ниже позволяет работать над явно открытым этапом 12 до завершения отложенной live qualification ранних этапов. Один самостоятельный пункт — одна ветка и PR; менеджер работает в одном worktree. Каждый срез подключает замену, переносит вызывающих и удаляет старый путь без параллельного владельца состояния. Числа храповика не растут.
 
 **Решением владельца от 2026-12-14 отложены** проверка автозапуска демона через Windows Task Scheduler и Job breakaway (этап 6; надзор за демоном снят с отложенных решением владельца от 15.12 — пункт 1a.3), а также облачный исполнитель (этап 11).
 
@@ -15,7 +15,7 @@
 **Процесс (владелец, 15.12.2026).**
 - Исполнители запускают только `cargo fmt` и `cargo clippy` готового этапа; `cargo build` и тесты — менеджер или аудитор (решение владельца 27.12.2026, `01MAVWN0R0E5DEC1S10NMDE001`, rev 1).
 - Вливает менеджер (`gate.merge = "owner"`): после clippy, тестов и аудита кандидата.
-- Сборка и тесты — одна общая проверка Swarm на пачку Task, локально (1g.2); их число зависит от числа вливаний, а не от числа агентов. Релиз менеджер собирает из проверенной пачки (решение владельца 15.12.2026). Проверка идёт на production, после проверки на stand из [пункта 0.0](archive/closed-stages.md#волна-0-тишина-без-работы-и-машина-владельца).
+- Сборка и тесты — одна общая проверка Swarm на пачку Task, локально (1g.2); их число зависит от числа вливаний, а не от числа агентов. Релиз менеджер собирает из проверенной пачки (решение владельца 15.12.2026). Проверка идёт на production, после проверки на stand из пункта 0.0.
 - Ревьюер другой модели и интегратор как единственный публикующий компонент остаются: так требует [ARCHITECTURE.md](ARCHITECTURE.md#роли).
 - Решения, которые даёт архитектура, менеджер принимает сам.
 
@@ -32,7 +32,7 @@
 - Поля пункта: **Факт** — что наблюдали и где; **Сделать**; **Убрать**; **Не делать**; **Требования** — открытые Issue, которые пункт обязан учесть; **Приёмка** — наблюдаемый результат; **Файлы** — область записи; **После** — пункты, которые должны быть влиты раньше (общие файлы или смысл); **Класс** — `heavy`, `default` или `simple` для маршрутизации.
 - Исполнитель читает [ARCHITECTURE.md](ARCHITECTURE.md), свой пункт и файлы из поля «Файлы». Остальной бэклог открывает только по ссылке из пункта.
 - Пункт берётся, когда влиты все пункты из его поля «После». Остальные идут параллельно; ограничений на число Task нет. Менеджер переносит «После» в `depends` Task.
-- Приёмка — исход на stand или production: SHA бинарника, сценарий, результат. Прогоны приёмки делает менеджер при выпуске релиза по пункту 0.0 (решение владельца 15.12.2026: проверять на stand и production), а не агент. Зелёный Clippy или ratchet, число удалённых строк и согласие ревьюера приёмкой не являются; исключение — [1g.1](archive/closed-stages.md#волна-1-механизмы-которых-требует-архитектура), где сама проверка и есть цель. Ревьюер проверяет код на соответствие «Сделать» и «Не делать», менеджер — «Приёмку».
+- Приёмка — исход на stand или production: SHA бинарника, сценарий, результат. Прогоны приёмки делает менеджер при выпуске релиза по пункту 0.0 (решение владельца 15.12.2026: проверять на stand и production), а не агент. Зелёный Clippy или ratchet, число удалённых строк и согласие ревьюера приёмкой не являются; исключение — 1g.1, где сама проверка и есть цель. Ревьюер проверяет код на соответствие «Сделать» и «Не делать», менеджер — «Приёмку».
 - Пункт с пометкой «решение владельца» менеджер не берёт в работу, пока владелец не ответил.
 
 ### Правила для исполнителей и ревьюеров
@@ -75,7 +75,7 @@
 
 Машину грузит прямо сейчас, и без тишины не измерить ничего другого. Каждый пункт после выкатки проверяется на текущем production: застрявшие записи должны закрыться сами, без команд.
 
-- [x] 0.0, 0.3, 0.5 — [в архиве](archive/closed-stages.md#волна-0-тишина-без-работы-и-машина-владельца).
+- [x] 0.0, 0.3, 0.5 — закрыто.
 
 - [ ] **0.1 Settle a stop that waits on an unresolved start**
   - **Факт.** Две отменённые Task, `01M9W46VK1ZFZ5X4WQVZJ9DEJH` и `01M9W46QVCCTFDK3TWTA8VPG8G`, с 05:57 15.12 раз в 2 секунды пытаются завершить Stop. Запуск восстановления (`task_runtime_intents`, `kind='start'`) остался `unknown` после замирания writer в 05:34. `record_task_stop_proof_on` в `crates/eliot-store/src/task_attempts/stop.rs` не принимает отсутствие процесса, пока такой `start` не разрешён. Сам `start` у отменённой Task никто не сверяет. Перезапуск демона не помог. Повтор задают `TASK_RECHECK_MS = 2000` (`task_attempts/runtime/controller.rs:24`) и `failures = 0` для Stop в `defer_task_runtime_intent` (`task_attempts/intents.rs`).
@@ -246,7 +246,7 @@
   - **После.** 0.1.
   - **Класс.** heavy.
 
-- [x] 1g.1 — [в архиве](archive/closed-stages.md#волна-1-механизмы-которых-требует-архитектура).
+- [x] 1g.1 — закрыто.
 
 - [ ] **1g.2 Run one shared build and test per batch, not per agent**
   - **Факт.** 13–15.12 проверка `project` (сборка и Clippy) запускалась 955 раз на 235 принятых Task — около четырёх сборок на Task: до ревью на кандидате и ещё раз при пересборке на свежем `main`, плюс повторы. 13.12 менеджер отключил `exclusive = "cargo"`; без него каждая проверка собирает с нуля в своём каталоге `job/target` (`crates/eliot-store/src/check_runs.rs:2679`, `crates/eliot-daemon/src/git_actions/task_publication.rs:775`): 6,5 минуты и 19 ГБ на проверку. Утром 15.12 одновременно шли 36 сборок, 803 процесса `cl.exe`, процессор на 100%. Число сборок растёт с числом агентов. Сейчас проверки из workflow убраны по требованию владельца.
@@ -326,14 +326,14 @@
   - **Факт.** Код Astra ревьюеры семьи Meta отклоняют в 13–19% случаев, Luna — в 44%. Код Muse Spark Astra отклоняет в 69%. Ревьюеры работали в разные дни на разных Task, поэтому неизвестно, кто прав. Если ввести правило «другая семья» как есть, код Astra будут смотреть только самые мягкие ревьюеры.
   - **Сделать.** Набрать 10–20 размеченных случаев с независимым доказательством: дефектные — где дефект подтверждён воспроизведением или последующим исправлением (например, `7981bca9c`, из-за которого 15.12 4,5 часа не принимался `task.done`); исправные — где правильность подтверждена проверкой поведения. «После слияния ничего не чинили» правильности не доказывает. Список составляет менеджер, утверждает владелец. Ревьюеры смотрят случаи вслепую, не зная разметки. Маршрут ревьюера выбирать по пропускам и ложным отклонениям. Правило #2546 — отдельно от выбора маршрута: другая семья проверяется кодом при допуске и приёмке по фактической модели автора.
   - **Приёмка.** Таблица пропусков и ложных отклонений по маршрутам; правило #2546 работает в коде.
-  - **Замер 28.12.2026 (первая половина).** 27.12 05:00 — 28.12 06:30 UTC: 141 ревью, 68 отклонений (48%), подтверждены 57 (84%); промахи принятых: 65a6aa62a, 3106180f, 1e37bbfa, e477e13c, 80f407fb, aa6d93e4, 3bbf11d7; таблица — [STATUS.md](STATUS.md).
+  - **Замер 28.12.2026 (первая половина).** 27.12 05:00 — 28.12 06:30 UTC: 141 ревью, 68 отклонений (48%), подтверждены 57 (84%); промахи принятых: 65a6aa62a, 3106180f, 1e37bbfa, e477e13c, 80f407fb, aa6d93e4, 3bbf11d7.
   - **Файлы.** раздел `[routing]` в `config.toml`, `crates/eliot-daemon/src/config.rs`, `crates/eliot-store/src/task_attempts/analysis/`, [routing.md](implementation/routing.md).
   - **После.** 1c.2.
   - **Класс.** default.
 
 ### Волна 2. Открытые Issue
 
-- #2539 — широкая проверка отображения CLI и Desktop остаётся открытой (сам пункт 1g.1 — [в архиве](archive/closed-stages.md#волна-1-механизмы-которых-требует-архитектура)). #2521 — необязательный поиск scratch до IPC; защиту живых файлов и backups сохранить.
+- #2539 — широкая проверка отображения CLI и Desktop остаётся открытой (сам пункт 1g.1 — в архиве). #2521 — необязательный поиск scratch до IPC; защиту живых файлов и backups сохранить.
 - #2519 — адресный drain до подтверждённого native handoff; #2491 и #2358 — работа под writer (пункт 1e).
 - #2486 — зависший зонд каталога моделей завершать по его сроку и сверять выход.
 - #2482 и #2477 — Task и ревью продолжают тот же предмет после изменившегося факта (пункт 1c.1).
@@ -385,7 +385,7 @@
   - **После.** —
   - **Класс.** default.
 
-- [x] 3.5 — [в архиве](archive/closed-stages.md#волна-3-сокращение).
+- [x] 3.5 — закрыто.
 
 - [x] **3.6 Move OpenCode onto the shared ACP driver**
   - **Факт.** Общий ACP-драйвер (`crates/eliot-plugin/src/acp/`, около 10 тысяч строк) уже используют antigravity и qwen-code. Плагин OpenCode — 16 тысяч строк своего кода.
@@ -436,6 +436,7 @@
 - [ ] **Local models through harnesses.** Реальный локальный ход подтверждён только на OpenCode (Basalt, `extensions/local-model`). Критерий — по одному реальному ходу на каждый поддерживаемый харнесс на эндпоинте владельца. Backend-интеграций не добавлять; демон серверами моделей не управляет.
 - [ ] **Нагрузочная квалификация (бывший пункт L7).** Retention/WAL/backpressure и репрезентативная нагрузка не проведены; прогон — последним, после остальной работы. Пороги задержки — [этап 9](#этап-9-эволюция-писателя-store).
 
+
 ### Сквозная приёмка
 
 На одном бинарнике (SHA записан):
@@ -468,50 +469,50 @@
 
 ### Правила для этапов
 
-P1–P10 — группы; исполнитель берёт первый незакрытый дочерний чекбокс с выполненными зависимостями. Если пункт ждёт указанную зависимость или недоступный стенд, брать следующий готовый независимый пункт. Новых обязательных стендовых/test-прогонов до готовности продукта не назначать. Незавершённая квалификация и известные ограничения явно остаются в PR, а не превращаются в галочку по результату Clippy. Для P-пунктов используется `cargo run --locked --release -p swarm-dev -- codemap --open-stage 12`.
+P1–P10 — группы; исполнитель берёт первый незакрытый дочерний чекбокс с выполненными зависимостями. Если пункт ждёт указанную зависимость или недоступный стенд, брать следующий готовый независимый пункт. Новых обязательных стендовых/test-прогонов до готовности продукта не назначать. Незавершённая квалификация и известные ограничения явно остаются в PR, а не превращаются в галочку по результату Clippy.
 
-**Перед открытием этапа N.** По актуальному SHA уточнить [code-map.toml](code-map.toml): файлы, вызывающие, конкретные правки и их refs/symbols. Затем `cargo run --locked --release -p swarm-dev -- codemap --open-stage N`, один независимый аудит и проверка исправлений. Будущие этапы описывают контракты; старые строки кода не являются инструкцией будущему исполнителю.
+**Перед открытием этапа N.** По актуальному SHA уточнить по коду: файлы, вызывающие, конкретные правки и их refs/symbols. Затем один независимый аудит и проверка исправлений. Будущие этапы описывают контракты; старые строки кода не являются инструкцией будущему исполнителю.
 
-**Закрытие.** Все пункты отмечены в PR реализации; delete/donor-файлов этого этапа больше нет, вызывающие перенесены. `swarm-dev codemap --stage N` перечисляет судьбы и правки, но сам не доказывает отсутствие вызовов методов через динамические типы. Проверяются затронутые сборочные цели и настоящий путь вызова.
+**Закрытие.** Все пункты отмечены в PR реализации; delete/donor-файлов этого этапа больше нет, вызывающие перенесены. Проверяются затронутые сборочные цели и настоящий путь вызова.
 
 ## Этап 0. Правила, секреты, опасное
 
-- [x] Закрыт. Полный текст — [в архиве](archive/closed-stages.md#этап-0-правила-секреты-опасное).
+- [x] Закрыт.
 
 ## Этап 1. Узкий реестр
 
-- [x] Закрыт. Полный текст — [в архиве](archive/closed-stages.md#этап-1-узкий-реестр).
+- [x] Закрыт.
 
 ## Этап 2. Task и Attempt для брифа папки
 
-- [x] Закрыт. Полный текст — [в архиве](archive/closed-stages.md#этап-2-task-и-attempt-для-брифа-папки).
+- [x] Закрыт.
 
 ## Этап 3. Task controller для этого сценария
 
-- [x] Закрыт. Полный текст — [в архиве](archive/closed-stages.md#этап-3-task-controller-для-этого-сценария).
+- [x] Закрыт.
 
 ## Этап 4. Кандидат и журнал интегратора
 
-- [x] Закрыт. Полный текст — [в архиве](archive/closed-stages.md#этап-4-кандидат-и-журнал-интегратора).
+- [x] Закрыт.
 
 ## Этап 5. Публикация и проверки
 
-- [x] Закрыт. Полный текст — [в архиве](archive/closed-stages.md#этап-5-публикация-и-проверки).
+- [x] Закрыт.
 
 ## Этап 6. Runtime агента и служба ОС
 
-- [x] Реализация закрыта; квалификация Windows отложена (решение владельца от 2026-12-14). Полный текст — [в архиве](archive/closed-stages.md#этап-6-runtime-агента-и-служба-ос).
+- [x] Реализация закрыта; квалификация Windows отложена (решение владельца от 2026-12-14).
 
 - **Qualify Windows Task Scheduler restart and Job breakaway.** Manual daemon replacement on a private stand preserved both scopes on the detached Windows Runtime ([#1665](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/1665)). Later items use that verified path. Repeat adoption through the installed Task Scheduler action with breakaway permitted. Launch the Runtime outside the daemon's teardown boundary. The Runtime owns the noninherited Job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and binds the harness before native execution. Before dispatch, verify the authenticated Runtime's original start op_id, PID, and exact creation FILETIME. A repeated start returns the retained outcome or stays unknown without starting a second Runtime. A daemon restart reattaches both kinds of scope. Late claims and Runtime death use item 3. With breakaway denied, verify startup refuses before opening the Store.
   Needs: items 1–4.
 
 ## Этап 7. Владелец, Fluent, завершение миграции
 
-- [x] Закрыт. Полный текст — [в архиве](archive/closed-stages.md#этап-7-владелец-fluent-завершение-миграции).
+- [x] Закрыт.
 
 ## Этап 8. Хуки
 
-- [x] Закрыт. Полный текст — [в архиве](archive/closed-stages.md#этап-8-хуки).
+- [x] Закрыт.
 
 ## Этап 9. Эволюция писателя Store
 
@@ -524,17 +525,17 @@ Open alongside earlier stages.
 
 **Что появляется.** A measured baseline for the current writer, followed by a targeted change if a latency limit is missed.
 
-- [x] Замер готового писателя (item 1) — [в архиве](archive/closed-stages.md#этап-9-эволюция-писателя-store).
-- База (item 1): каждый измеренный класс превысил оба предела p99 (writer 10 мс, COMMIT 50 мс) при 1, 4 и 16 отправителях — [таблицы](archive/closed-stages.md#этап-9-эволюция-писателя-store).
+- [x] Замер готового писателя (item 1) — закрыто.
+- База (item 1): каждый измеренный класс превысил оба предела p99 (writer 10 мс, COMMIT 50 мс) при 1, 4 и 16 отправителях — таблицы.
 
 - [ ] **Fix the measured writer bottleneck.** Close as `no_change` if the baseline meets the latency limits and preserves the required outcomes. Otherwise change the single boundary that accounts for the miss. Move a blocking read to an existing committed snapshot if that wait drives the tail. If commit cost drives it, group only already-ready operations using the existing transaction path, the Store's batch cap and a savepoint per operation. Retain each known refusal before the outer COMMIT. After an unknown COMMIT, fence dispatch and resolve each original ID and digest before retry.
   Needs: item 1 and a measured cause. `no_change` needs the baseline evidence only.
 
-  For Task queue rebuild and shared wake, finish the control-journal COMMIT barrier, release exclusive writer access, then collect high-water and controller, aggregate and result keys in one committed read-only snapshot on the existing blocking path. Keep the event subscription and recovery cursor ordering. Public task.list paging does not bound internal key collections; bound or page them under consistent continuation semantics if needed. The concrete callers are mapped in PLAN and code-map. This is a lock-scope reduction candidate, not proof that it caused the measured p99 miss; inspect actual attribution and query plans before adding indices or another queue/cache.
+  For Task queue rebuild and shared wake, finish the control-journal COMMIT barrier, release exclusive writer access, then collect high-water and controller, aggregate and result keys in one committed read-only snapshot on the existing blocking path. Keep the event subscription and recovery cursor ordering. Public task.list paging does not bound internal key collections; bound or page them under consistent continuation semantics if needed. The concrete callers are read from the code at the opening SHA. This is a lock-scope reduction candidate, not proof that it caused the measured p99 miss; inspect actual attribution and query plans before adding indices or another queue/cache.
 - [ ] **Separate storage only for measured file contention.** Use `no_change` if the existing database meets the thresholds or the remaining miss has another cause. If contention from a named queue or cache workload still drives the miss, isolate only that workload and show that it improves the same comparison. Prefer rebuildable data. A durable queue needs same-ID readback and backup/restore coverage before it can acknowledge admission, and must preserve the atomic Store transition. Verify process interruption and restoration separately from any power-loss claim.
   Needs: item 2's result. A storage change also needs evidence of residual contention from the proposed workload.
 
-**Что удаляется.** Retire only the transaction path or lock acquisition that the measured change replaces. The [Stage 9 code map](code-map.toml) identifies the relevant boundaries and callers.
+**Что удаляется.** Retire only the transaction path or lock acquisition that the measured change replaces. The current code at the opening SHA identifies the relevant boundaries and callers.
 
 **Критерии приёмки.** At the required load, RPC-to-COMMIT p99 is at most 50 ms and writer-wait p99 is at most 10 ms. Preserve revision and dependency fences, owner-control capacity and order, and post-COMMIT effect dispatch. Verify scenarios 12, 16 and 22, including lost ACK and an unresolved COMMIT. [scenarios.md](implementation/scenarios.md)
 
@@ -544,7 +545,7 @@ Open alongside earlier stages.
 
 ## Этап 10. Секреты второго уровня
 
-- [x] Закрыт. Полный текст — [в архиве](archive/closed-stages.md#этап-10-секреты-второго-уровня).
+- [x] Закрыт.
 
 ## Этап 11. Облако и удалённый MCP
 
@@ -558,9 +559,9 @@ Base — `de9d6d7a7428b0b8192fb8967d9d11c9de121aa3`, 2026-12-03.
 Open alongside earlier stages.
 
 - **Облачный исполнитель — отложен.** Поставщик не выбран.
-- [x] Import, ingress, Grant — [в архиве](archive/closed-stages.md#этап-11-облако-и-удалённый-mcp).
+- [x] Import, ingress, Grant — закрыто.
 
-**Что удаляется.** Retire the wider HTTP authority and the remote allowlists that the shared Grant decision replaces. Keep the existing local command path. The [Stage 11 code map](code-map.toml) identifies the affected owners and callers.
+**Что удаляется.** Retire the wider HTTP authority and the remote allowlists that the shared Grant decision replaces. Keep the existing local command path. The current code at the opening SHA identifies the affected owners and callers.
 
 **Критерии приёмки.** One real provider runs a Task Attempt, survives a lost create reply without a duplicate session, and hands off one checked Candidate by OID. Unproven custody stays reserved and the provider cannot push to main on the qualified route. One real MCP client discovers `swarm_search`, `swarm_run` and `swarm_read` and invokes only methods allowed by its current project Grant. Verify the published required `task.create` ID, exact retry after a lost response and rejection of different arguments under the same ID; reuse the existing admission receipt. When remote observation is resumed in this stage, resume from the last committed event position for the same Task generation, with an explicit gap rather than a fake complete history. Use the existing Store event stream and qualified route; no new tables, Redis, Tailscale or commercial tunnel. Verify [scenarios 18–21](implementation/scenarios.md).
 
@@ -579,30 +580,30 @@ Context — [operations.md](implementation/operations.md), [config.md](implement
 Base — `74fa0bdd45970ee39cbc06d5a8a009ea9920d46c`, 2026-12-03.
 Open alongside earlier stages.
 
-- [x] Пункты 1–13 — [в архиве](archive/closed-stages.md#этап-12-вторая-волна-эксплуатация-и-сокращение).
+- [x] Пункты 1–13 — закрыто.
 - Antigravity on Linux needs separate live qualification (Stage 6 item 6).
 
-**Необязательное расширение, вне условий закрытия этапа.** Muse Gadget/Home Link не получает отдельного фасада без потребности, которой нет в существующем [remote MCP](implementation/remote-mcp.md#always-on-вход-менеджера-и-продолжение-задачи). Always ON уже использует этот путь; [наличие устройства](STATUS.md#always-on-доступ-2026-12-08) само по себе не создаёт новую работу. При появлении отдельного сценария добавить один конкретный пункт этого backlog: выбранный native API, явный principal/Grant, текущий client/METHODS и тот же Task admission ID. Это отложенное условное направление, не выполненная квалификация Gadget.
+**Необязательное расширение, вне условий закрытия этапа.** Muse Gadget/Home Link не получает отдельного фасада без потребности, которой нет в существующем [remote MCP](implementation/remote-mcp.md#always-on-вход-менеджера-и-продолжение-задачи). Always ON уже использует этот путь; наличие устройства само по себе не создаёт новую работу. При появлении отдельного сценария добавить один конкретный пункт этого backlog: выбранный native API, явный principal/Grant, текущий client/METHODS и тот же Task admission ID. Это отложенное условное направление, не выполненная квалификация Gadget.
 
 ### P1. Непрерывность Runtime
 
-- [x] P1a, P1b — [в архиве](archive/closed-stages.md#p1-непрерывность-runtime).
+- [x] P1a, P1b — закрыто.
 
 ### P2. Одна durable операция Runtime
 
-- [x] P2a, P2b — [в архиве](archive/closed-stages.md#p2-одна-durable-операция-runtime).
+- [x] P2a, P2b — закрыто.
 
 ### P3. Rust-инструменты разработки
 
-- [x] P3 — [в архиве](archive/closed-stages.md#p3-rust-инструменты-разработки).
+- [x] P3 — закрыто.
 
 ### P4. Rust local-model extension
 
-- [x] P4 — [в архиве](archive/closed-stages.md#p4-rust-local-model-extension).
+- [x] P4 — закрыто.
 
 ### P5. Native Windows вместо собственных скриптов
 
-- [x] P5a, P5b — [в архиве](archive/closed-stages.md#p5-native-windows-вместо-собственных-скриптов).
+- [x] P5a, P5b — закрыто.
 
 - [x] **P5c — закрыть оставшиеся embedded interpreter paths.** Собственных скриптов нет ни файлами, ни в строках Rust (`7612b545e`).
 
@@ -610,15 +611,15 @@ Open alongside earlier stages.
 
 ### P6. OpenCode без TS-контекстного плагина
 
-- [x] P6 — [в архиве](archive/closed-stages.md#p6-opencode-без-ts-контекстного-плагина).
+- [x] P6 — закрыто.
 
 ### P7. Один Workspace и Git
 
-- [x] P7a1, P7a2, P7a3, P7a, P7b1, P7b2, P7b3, P7b, P7d, P7c — [в архиве](archive/closed-stages.md#p7-один-workspace-и-git).
+- [x] P7a1, P7a2, P7a3, P7a, P7b1, P7b2, P7b3, P7b, P7d, P7c — закрыто.
 
 ### P8. Тонкие адаптеры и одна effective-конфигурация
 
-- [x] P8g, P8a, P8a1, P8c1, P8d1, P8d2, P8d4, P8b1, P8b, P8c2, P8d3, P8c, P8d, P8e, P8h — [в архиве](archive/closed-stages.md#p8-тонкие-адаптеры-и-одна-effective-конфигурация).
+- [x] P8g, P8a, P8a1, P8c1, P8d1, P8d2, P8d4, P8b1, P8b, P8c2, P8d3, P8c, P8d, P8e, P8h — закрыто.
 
 Для P8b–P8e lifecycle/intake/retry принадлежат существующему SDK/Runtime; vendor plugin оставляет native protocol, session identity и capability translation. Каждый пункт переносит его поддерживаемые callers и удаляет заменённые общие ветви в том же PR. Зависимость P2 означает готовность владельца переносимого семейства в P2a/P2b, а не удаление всех старых readers всех harness. Критерий для каждого: нет нового outbox/scheduler/process owner, общий путь используется обоими поддерживаемыми scope, native отличия и unsupported operations явны. Если часть уже общая — no_change с указанием реальных callers, без нового слоя.
 
@@ -627,21 +628,21 @@ Open alongside earlier stages.
 
 ### P9. Точный вход и восстановление
 
-- [x] P9h, P9g, P9f, P9e1, #2322, #2323, P9a1, P9a2, P9b, P9c, P9d, P9e — [в архиве](archive/closed-stages.md#p9-точный-вход-и-восстановление).
+- [x] P9h, P9g, P9f, P9e1, #2322, #2323, P9a1, P9a2, P9b, P9c, P9d, P9e — закрыто.
 
 ### P10. Клиенты и завершение сокращения
 
-- [x] P10i, P10j, P10e, P10f, P10g, P10h, P10a, P10b, P10c — [в архиве](archive/closed-stages.md#p10-клиенты-и-завершение-сокращения).
+- [x] P10i, P10j, P10e, P10f, P10g, P10h, P10a, P10b, P10c — закрыто.
 
 - Fleet reports need a separate filter (from P10a).
 
-- [ ] **P10d — подтвердить итоговый размер и удалить завершённый migration scaffolding.** Владелец — существующий Rust dev tooling. Каждому исходнику назначить одну бюджетную область, считать весь first-party код той же методикой base/head, включая adapters, desktop и tooling. Удалить отработанные чтение старого формата, code-map проверки отсутствующих старых callers и старые инструкции по их названным условиям; baselines зависимостей/Store не заменять новым реестром. Критерий: отчёт показывает фактическую чистую разницу и остаток до цели около 50k, без сокрытия кода в dependencies/features/другом repo; необходимый продукт сохраняется. Если бюджет не достигнут, уточнить следующие реальные удаления в этом backlog и оставить пункт открытым. Зависимости: предыдущие применимые срезы и settlement retained work; Clippy не выдаётся за runtime qualification.
+- [ ] **P10d — подтвердить итоговый размер и удалить завершённый migration scaffolding.** Владелец — существующий Rust dev tooling. Каждому исходнику назначить одну бюджетную область, считать весь first-party код той же методикой base/head, включая adapters, desktop и tooling. Удалить отработанные чтение старого формата и старые инструкции по их названным условиям; baselines зависимостей/Store не заменять новым реестром. Критерий: отчёт показывает фактическую чистую разницу и остаток до цели около 50k, без сокрытия кода в dependencies/features/другом repo; необходимый продукт сохраняется. Если бюджет не достигнут, уточнить следующие реальные удаления в этом backlog и оставить пункт открытым. Зависимости: предыдущие применимые срезы и settlement retained work; Clippy не выдаётся за runtime qualification.
 
   Для Agent Goal сохранены исторические записи и чтение `goal.get` из Desktop. Новые проверки выполняют Task и явная интеграция. Закреплённую запись о прежнем раунде без исхода нельзя удалять по возрасту.
 
 - Shared worktree guard still serves private-stand cleanup.
 
-**Что удаляется.** Replace only the legacy paths named by each slice after its callers and retained work have moved. The [code map](code-map.toml) records their current source paths. Audit with `cargo run --locked --release -p swarm-dev -- codemap --open-stage 12`.
+**Что удаляется.** Replace only the legacy paths named by each slice after its callers and retained work have moved. Their current source paths are read from the code at the opening SHA.
 
 **Критерии приёмки.** Prove one action per firing, safe adoption, retained unknown usage, crash-marker replay and compatible rollback with pending work. Walk [scenarios 5–6, 12, 22–23, 30 and 34](implementation/scenarios.md).
 
