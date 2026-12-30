@@ -77,16 +77,7 @@
 
 - [x] 0.0, 0.3, 0.5 — закрыто.
 
-- [ ] **0.1 Settle a stop that waits on an unresolved start**
-  - **Факт.** Две отменённые Task, `01M9W46VK1ZFZ5X4WQVZJ9DEJH` и `01M9W46QVCCTFDK3TWTA8VPG8G`, с 05:57 15.12 раз в 2 секунды пытаются завершить Stop. Запуск восстановления (`task_runtime_intents`, `kind='start'`) остался `unknown` после замирания writer в 05:34. `record_task_stop_proof_on` в `crates/eliot-store/src/task_attempts/stop.rs` не принимает отсутствие процесса, пока такой `start` не разрешён. Сам `start` у отменённой Task никто не сверяет. Перезапуск демона не помог. Повтор задают `TASK_RECHECK_MS = 2000` (`task_attempts/runtime/controller.rs:24`) и `failures = 0` для Stop в `defer_task_runtime_intent` (`task_attempts/intents.rs`).
-  - **Сделать.** Незавершённый `start` закрывать только точным доказательством по этой операции, а не тем, что сейчас не видно процессов. Нужно оба условия: (1) тот, кто мог выпустить этот `start`, больше не может его выпустить — либо экземпляр демона, который его отправлял, завершён (другая identity демона) и Runtime этой Attempt не существует (`named_job_exists` по `Bootstrap.job_name` — нет), либо в том же демоне отправка этого `start` закрыта и её исход записан; (2) процесса и начатого native-хода этой Attempt нет. Отсутствие процесса в какой-то момент само по себе ничего не доказывает. Тогда `start` → `confirmed_absent`, и Stop закрывается по существующей проверке в `record_task_stop_proof_on` (`stop.rs:143–188`). Есть живой процесс → обычная остановка. Условие не доказано → одна запись владельцу с фактами. Сверка работает и для `cancelled` Task. Повторная сверка — по новому факту (выход Job, старт демона, команда владельца), а не каждые 2 секунды.
-  - **Убрать.** Особый случай `failures = 0` для Stop.
-  - **Не делать.** Не считать неизвестный эффект невыполненным без чтения источника. Не исключать отменённые Task из восстановления.
-  - **Приёмка.** На production Stop закрывается при доказанном исходе; при утраченном доказательстве видна одна причина ожидания владельца, без повторного `task.dispatch_blocked` и удержания питания именно этой записью. Не считать такую Attempt закрытой. На stand три случая: (а) демон убит, пока `start` отправлялся, Task отменена → после рестарта Stop закрывается, второго запуска нет; (б) в том же демоне отправка `start` завершилась, процесс исполнителя убит, Task отменена → Stop закрывается; (в) отправка `start` ещё идёт → Stop ждёт и не закрывается. Отдельный контроль: повреждённый полный кадр журнала не доказывает отсутствия запуска и не создаёт новый таймер; соседняя Task продолжает работу.
-  - **Файлы.** `crates/eliot-store/src/task_attempts/{stop,intents,runtime}.rs`, `crates/eliot-daemon/src/router/command/task_execution.rs`, `crates/eliot-daemon/src/plugin_host/host/task_runtime.rs`; контракт — [runtime.md](implementation/runtime.md), [automata.md](implementation/automata.md).
-  - **После.** —
-  - **Класс.** heavy.
-  - **Проверено.** Stage, `883fb4d4` и `6d73aab0`, 28.12.2026: все три случая проходят, второго запуска нет. Stop в первые доли секунды запуска раньше навсегда оставался `process_custody_unproven`; исправлено, на Stage (`79e5e5df`) прошли девять задержек от 0 до 3 с. Не проверен вживую повреждённый кадр журнала.
+- [x] 0.1 — остановка в девять моментов вокруг запуска, гибель агента и демона: процессов не остаётся, Stage 7708f42d, 30.12.2026.
 
 - [ ] **0.2 Finish reconciliation of worktrees that no longer exist**
   - **Факт.** 86 рабочих копий удалены вручную 15.12. Для каждой демон каждые 30 секунд пишет `resource.reconcile_failed` («worktree parent directory is unavailable or unreadable», `crates/eliot-daemon/src/workspace_git/removal.rs:966`), 172 строки в минуту. Повтор задан `RESOURCE_SCOPED_RETRY` (`router/command/task_execution/controller.rs:110`), конечного состояния нет.
@@ -108,15 +99,7 @@
   - **После.** 0.3.
   - **Класс.** simple.
 
-- [ ] **0.6 Find and remove the idle read load**
-  - **Факт.** Без Task и агентов демон занимает 3,8 ядра и читает 460 МБ/с из `eliot.db`. Нагрузка ровно распределена примерно по сотне потоков: это пул блокирующих задач с чтениями SQLite. Источник не доказан: запросы `due_git_resource_*` стоят 2–5 мс. Релиз собран без отладочной информации (`[profile.release]` не задан), поэтому профиль снять нельзя.
-  - **Сделать.** (1) `[profile.release] debug = "line-tables-only"`; PDB лежит рядом с exe при выкатке. (2) После выкатки 0.1–0.5 снять на stand профиль CPU (WPR с правами администратора или samply) и найти запросы, которые читают больше всего. (3) Убрать причину: опрос заменить пробуждением по событию, полный обход — запросом по индексу или по изменившимся ключам.
-  - **Не делать.** Не растягивать интервал опроса вместо устранения причины. Служебное обновление не будит контроллер без изменения условий работы. На stand проверить изменение прямо перед переходом в ожидание, потерянное уведомление и рестарт: готовая Task подхватывается из Store, нерелевантные Task не пересматриваются. Проекцию готовых Task рассматривать только если профиль покажет дорогой повторный поиск: сначала сравнить с индексом и точным пробуждением; если проекция нужна, обновлять её той же транзакцией Store и восстанавливать из Store без нового владельца.
-  - **Приёмка.** Холостой демон 10 минут: CPU не больше 0,05 ядра, чтение не больше 1 МБ/с, транзакций записи нет.
-  - **Проверено.** Stage, `4192c54c`, 29.12.2026, десять минут простоя: 0,006 ядра, чтение 0,18 МиБ/с. Открыто: ожидающая уборка раз в 32 секунды пишет в Store.
-  - **Файлы.** `Cargo.toml` и то, что покажет профиль.
-  - **После.** выкатка 0.1–0.5.
-  - **Класс.** heavy.
+- [x] 0.6 — демон без работы десять минут: 0,006 ядра, 0 записей в базу, Stage 01511b04, 29.12.2026.
 
 - [ ] **0.7 Run agents, checks and the daemon below normal priority**
   - **Факт.** [#2558](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2558) снижает приоритет фонового демона и Linux container supervisor до создания потоков Tokio. Windows сохраняет `Idle`, Linux сохраняет nice выше 10; флаги Job не меняются (`crates/eliot/src/main.rs:211–222, 282–309`).
@@ -149,14 +132,7 @@
 
 ### Волна 1. Механизмы, которых требует архитектура
 
-- [ ] **1a.1 Replay the Task journal after a lost ACK** (аудит §13.1)
-  - **Исходный сбой.** Потерянный ACK не давал завершить Stop: выход reader без чистого drain блокировал сверку исходного журнала.
-  - **Статус.** [#2587](https://github.com/UnknownAlienHuman/eliot-swarm-controller/pull/2587) в `main` (`795452bd`): выход reader и сверка журнала различаются. После доказанного выхода семейства процессов демон сверяет исходный журнал Runtime по точной квитанции Store; отсутствие журнала не доказывает завершение. [Windows CI](https://github.com/UnknownAlienHuman/eliot-swarm-controller/actions/runs/50277520140/job/155075094712): один тест сохранил исходный кадр при потерянном ACK и повторном открытии журнала, другой подтвердил повтор точной квитанции и отказ для изменённого или чужого факта. Нативный Stop и рестарт на Stage не проверены.
-  - **Приёмка.** На stand: запись принята, ACK потерян, процесс выходит позже → пачка сверяется один раз в том же демоне и после рестарта, Stop завершается, второго запуска нет.
-  - **Проверено.** Стенд, `4192c54c`, 29.12.2026: десять падений демона под записью — ни потерь, ни повторов; результат, сданный при выключенном демоне, принят один раз, второго запуска нет. Окно между COMMIT и ACK вживую не попалось.
-  - **Файлы.** `crates/eliot-daemon/src/plugin_host/host/{task_runtime,source_intake}.rs`, runtime.md. После 0.1 (общие файлы).
-  - **После.** 0.1.
-  - **Класс.** heavy.
+- [x] 1a.1 — 60 убийств демона на Muse, Codex и OpenCode посреди хода и сразу после отправки: ни одного потерянного или повторного ответа, 30.12.2026.
 
 - [x] **1a.2 Keep Task runtimes and checks alive across a daemon restart**
   - **Факт.** В коде уже есть отдельный процесс Runtime на одно исполнение: `run_detached_runtime` (`crates/eliot-daemon/src/platform/windows/runtime.rs:386`) со своим Job и named pipe, харнесс внутри. Это та же схема, что conmon и containerd-shim. `detached_runtime: true` объявлен у codex, muse, opencode, qwen-code и antigravity, у claude — false. 15.12 после убийства демона проверки погибли вместе с ним (29 перезапущены), а агенты продолжили работу, но новый демон не мог ими управлять («нет живого хода»). Проверки запускаются в Job, принадлежащих демону (`crates/eliot-daemon/src/scripts/process.rs`).
@@ -314,13 +290,6 @@
   - **После.** —
   - **Класс.** default.
 
-- [ ] **1j.2 Compare the integration train with a manager branch before adding one** — предложение владельца 15.12
-  - **Факт.** Составная Task сейчас только отчётная: у родителя нет исполнителя и рабочей копии, детей создаёт контроллер после остановки Attempt менеджера, каждый ребёнок стартует от `main` ([automata.md](implementation/automata.md), aggregate). Поезд интеграции уже даёт одну публикацию и один набор проверок на пачку: N задач — N коммитов, один CheckRun на `base..tip` ([integrator.md](implementation/integrator.md)). Ветка менеджера, в которую вливаются дети, — другая модель: у неё свой жизненный цикл, которого в контрактах нет.
-  - **Сделать.** Ветки менеджера ещё нет, поэтому сначала замерить на stand поезд интеграции на составной работе: сборки, конфликты, время до `main`, ручные действия — и оценить, что из этого изменила бы ветка менеджера. Если поезд вместе с письмами о пересечениях (1j.1) решает задачу, ветку менеджера не делать. Если нет — описать её жизненный цикл в automata.md (кто пишет в ветку, ревью каждого ребёнка и итога, отказ и отмена ребёнка, единственный публикующий — интегратор) и только потом делать.
-  - **Приёмка.** На одном наборе независимых Task измерить время от принятия исходного задания до того же результата в `main` при одинаковых требованиях к ревью и проверкам. Отдельно записать подготовку плана, исполнение, ожидание общей сборки и интеграции, ручные действия. По замеру поезда оценить, что изменит ветка, и предложить владельцу оставить поезд или делать ветку с её контрактом. [Основание для сравнения на одном результате](https://www.anthropic.com/institute/scaling-agents).
-  - **Файлы.** [automata.md](implementation/automata.md), [integrator.md](implementation/integrator.md); код — только после решения.
-  - **После.** 1i.3, 1g.2, 1j.1.
-  - **Класс.** heavy.
 
 - [ ] **1k Calibrate reviewers before enforcing another family** (#2546)
   - **Факт.** Код Astra ревьюеры семьи Meta отклоняют в 13–19% случаев, Luna — в 44%. Код Muse Spark Astra отклоняет в 69%. Ревьюеры работали в разные дни на разных Task, поэтому неизвестно, кто прав. Если ввести правило «другая семья» как есть, код Astra будут смотреть только самые мягкие ревьюеры.
@@ -345,16 +314,7 @@
 
 После того как пункты волны 1 работают на production. Каждый пункт удаляет поведение и пути, а не переносит строки.
 
-- [ ] **3.1 Use one live owner per execution for chats and Tasks** (аудит §12.3)
-  - **Факт.** `RunningPlugins` — одна карта, но чат и Task управляются по-разному: чат через актор с `mpsc(16)`, буфером `stashed` на старте и `deferred` в цикле (`plugin_host/host/actor.rs`), Task через `Arc<AsyncMutex<TaskPluginProcess>>` с отдельными задачами событий и выхода (`task_runtime.rs`). Функции запуска огромные: `start_inner` 592 строки, `open_task_session` (Codex) 560, `start_session` (Muse) 725, `drive_agent_dispatch` 435, `dispatch_agent_request` 428.
-  - **Сделать.** Один владелец на исполнение: задача tokio с двумя каналами, control и работа, `tokio::select! { biased; ... }`, ответы через `oneshot`. Stop читается всегда, даже во время записи журнала (аудит §12.3). Общие start, stop, adopt и exit — один раз. Предметные состояния и квитанции Task и чата не смешивать.
-  - **Убрать.** Вторую оболочку Task, `stashed`, `deferred`, повторные ветви запуска.
-  - **Не делать.** Не добавлять ractor 0.16.6 или kameo 0.22.2 (последние версии на 15.12): процессов ОС, переживающих демон, они не решают; у ractor очередь по умолчанию без границы, у kameo stop идёт через ту же очередь.
-  - **Приёмка.** Сценарии 1a.2 и 1e проходят; старых оболочек нет.
-  - **Файлы.** `crates/eliot-daemon/src/plugin_host/host/{actor,task_runtime,startup,source_intake}.rs`, `plugins/codex/src/host/task_start.rs`, `plugins/muse/src/host/launch.rs`.
-  - **После.** 1a.2, 1h.1, 1e (решение владельца 15.12: один путь исполнения для чата и Task — после 1a и 1h).
-  - **Класс.** heavy.
-  - **Проверено.** `b9a212584`, `b2a4233b`, на production с 28.12.2026: у чата и Task один владелец Runtime. Обновления и падение демона с работающими Task и чатами проходят. Открыты остатки 1a.2 (прочие харнессы после рестарта) и 1e (p99 Stop под нагрузкой).
+- [x] 3.1 — исполнение Task и есть Agent (#2910).
 
 - [x] **3.2 Remove security checks that block ordinary work** (аудит §12.2 A, §12.5, §13.4)
   - **Факт.** Широкий классификатор отвергает обычный текст вроде `Authorization: Bearer abcdefghijklmnop` даже без известных секретов (`crates/eliot-core/src/secrets/credentials.rs:65–68, 132–147`; `tasks/admission.rs:186`; `store/commands.rs:775`). Принятый текст потом ещё раз маскируется на пути к агенту. В production отказы `process_custody_unproven` — 40 в событиях отказа и 20 команд, `prior_custody` — 26; сейчас 0.1 крутится на нём вечно. Очистка stand всё ещё меняет ACL (`stand_cleanup.rs`, `platform/worktree_guard.rs`).
@@ -433,7 +393,6 @@
 
 - [ ] **D12 Native Fluent desktop** (решение владельца 2026-11-25). Открыты этапы M0, M1b, M2a–M2c, M3, M4, M5; M1a закрыт. Контракт — [Fluent design system](../design/fluent-design-system.md); открытый этап включает его оставшуюся Windows-приёмку, а не только недостающий код.
 - [ ] **A12 Task card after compaction.** Карточка задачи после ручной и автоматической компакции подтверждена на Codex, Claude Code, OpenCode и Muse. По Antigravity не хватает native compaction evidence, привязанного к точному prompt или turn.
-- [ ] **Local models through harnesses.** Реальный локальный ход подтверждён только на OpenCode (Basalt, `extensions/local-model`). Критерий — по одному реальному ходу на каждый поддерживаемый харнесс на эндпоинте владельца. Backend-интеграций не добавлять; демон серверами моделей не управляет.
 - [ ] **Нагрузочная квалификация (бывший пункт L7).** Retention/WAL/backpressure и репрезентативная нагрузка не проведены; прогон — последним, после остальной работы. Пороги задержки — [этап 9](#этап-9-эволюция-писателя-store).
 
 
@@ -636,16 +595,4 @@ Open alongside earlier stages.
 
 - Fleet reports need a separate filter (from P10a).
 
-- [ ] **P10d — подтвердить итоговый размер и удалить завершённый migration scaffolding.** Владелец — существующий Rust dev tooling. Каждому исходнику назначить одну бюджетную область, считать весь first-party код той же методикой base/head, включая adapters, desktop и tooling. Удалить отработанные чтение старого формата и старые инструкции по их названным условиям; baselines зависимостей/Store не заменять новым реестром. Критерий: отчёт показывает фактическую чистую разницу и остаток до цели около 50k, без сокрытия кода в dependencies/features/другом repo; необходимый продукт сохраняется. Если бюджет не достигнут, уточнить следующие реальные удаления в этом backlog и оставить пункт открытым. Зависимости: предыдущие применимые срезы и settlement retained work; Clippy не выдаётся за runtime qualification.
-
-  Для Agent Goal сохранены исторические записи и чтение `goal.get` из Desktop. Новые проверки выполняют Task и явная интеграция. Закреплённую запись о прежнем раунде без исхода нельзя удалять по возрасту.
-
-- Shared worktree guard still serves private-stand cleanup.
-
-**Что удаляется.** Replace only the legacy paths named by each slice after its callers and retained work have moved. Their current source paths are read from the code at the opening SHA.
-
-**Критерии приёмки.** Prove one action per firing, safe adoption, retained unknown usage, crash-marker replay and compatible rollback with pending work. Walk [scenarios 5–6, 12, 22–23, 30 and 34](implementation/scenarios.md).
-
-**Зависимости.** The Needs lines identify the prerequisites for each slice. Trigger and CLI extension work use the existing local admission and configuration APIs.
-
-**На реальной машине.** Demonstrate each enabled path on a real project on its supported platform. Verify both current vendor releases and the pinned Linux image with credentials supplied at run time. Exercise failures and recovery on a private stand.
+- [ ] **P10d — сокращение.** Правило: лишнее удаляется, функции сохраняются; число строк не цель. Каждое изменение в PR называет строки до и после.
