@@ -18,7 +18,7 @@ use eliot_store::{AttentionVersionReader, CodeProgressState};
 use incidents::{
     activity_context, child_attention_activity, deliver_active_incident, desired_incident,
     freeze_loss_report, freeze_report, incident_id, loss_incident_id, loss_report_already_complete,
-    persist_loss_report, report_cleared_incidents,
+    loss_retry_parked, park_loss_retry, persist_loss_report, report_cleared_incidents,
 };
 use observe::{
     build_report, capture_agent, child_capture_is_current, probe_native_status,
@@ -89,6 +89,9 @@ struct AttentionState {
     sweep_waiter: Option<oneshot::Sender<()>>,
     // A blocked resume needs a new signal or sweep, not a self-triggered retry.
     retry_loss_seq: Option<i64>,
+    /// The provider hold's own deadline for the blocked resume above: while
+    /// it is in the future, the resume is not attempted again.
+    retry_loss_after: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -810,19 +813,53 @@ async fn inspect_lost_agent(
         return Ok(());
     };
     if loss_report_already_complete(router, &incident_id, loss_ts, &captured.agent).await? {
+        if loss_retry_parked(state, event_seq) {
+            return Ok(());
+        }
         let resumed = router
             .resume_after_process_loss(agent_id, generation, event_seq, &incident_id)
             .await;
-        if resumed.as_ref().is_err_and(|error| {
-            matches!(
-                error.code,
-                ErrorCode::CapacityUnavailable | ErrorCode::ProviderHeld
-            )
-        }) {
-            state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .retry_loss_seq = Some(event_seq);
+        if let Err(error) = &resumed {
+            match error.code {
+                // The Attempt was replaced: this generation's Resume can
+                // never land again. Drop the retained loss work instead of
+                // sending on every pass.
+                ErrorCode::StaleGeneration | ErrorCode::NotFound => {
+                    let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+                    if state.retry_loss_seq == Some(event_seq) {
+                        state.retry_loss_seq = None;
+                        state.retry_loss_after = 0;
+                    }
+                    let key = IncidentKey {
+                        agent: agent_id.to_owned(),
+                        generation,
+                        kind: IncidentKind::SourceUnhealthy,
+                        turn_id: None,
+                    };
+                    if state
+                        .active
+                        .get(&key)
+                        .is_some_and(|incident| incident.incident_id == incident_id)
+                    {
+                        state.active.remove(&key);
+                    }
+                    return Ok(());
+                }
+                // A hold or a full account is a wait, not a check failure:
+                // park the retry until the hold's own deadline.
+                ErrorCode::CapacityUnavailable | ErrorCode::ProviderHeld => {
+                    park_loss_retry(state, Some(event_seq), error);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        if resumed.is_ok() {
+            let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.retry_loss_seq == Some(event_seq) {
+                state.retry_loss_seq = None;
+                state.retry_loss_after = 0;
+            }
         }
         return resumed;
     }

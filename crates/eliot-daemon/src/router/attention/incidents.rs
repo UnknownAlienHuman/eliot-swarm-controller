@@ -155,6 +155,30 @@ pub(super) async fn loss_report_already_complete(
     store.attention_owner_notice_exists(incident_id)
 }
 
+/// Park the retained loss Resume retry on the refusal that blocked it: the
+/// retry is not attempted again before the provider hold's own deadline
+/// (the `launch_wait` the refusal carries; no deadline keeps the next-pass
+/// retry the blocked resume already had).
+pub(super) fn park_loss_retry(
+    state: &Arc<Mutex<AttentionState>>,
+    event_seq: Option<i64>,
+    error: &Error,
+) {
+    let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+    state.retry_loss_seq = event_seq;
+    state.retry_loss_after = error
+        .launch_wait()
+        .and_then(|wait| wait.retry_at)
+        .unwrap_or(0);
+}
+
+/// Whether the loss Resume retry for this exact loss event is parked until
+/// a future provider deadline.
+pub(super) fn loss_retry_parked(state: &Arc<Mutex<AttentionState>>, event_seq: i64) -> bool {
+    let state = state.lock().unwrap_or_else(|error| error.into_inner());
+    state.retry_loss_seq == Some(event_seq) && now_ms() < state.retry_loss_after
+}
+
 /// Deliver the frozen loss incident, then drop it from the active set.
 /// Retried reconciliation resends only missing notices: the deterministic
 /// mutation ids replay the retained emit, and per-thread presence skips mail
@@ -178,6 +202,13 @@ pub(super) async fn persist_loss_report(
         return Ok(());
     };
     if let Some(delivery) = delivery {
+        if delivery
+            .report
+            .trigger_event_seq
+            .is_some_and(|event_seq| loss_retry_parked(state, event_seq))
+        {
+            return Ok(());
+        }
         if let Err(error) = persist_loss_delivery(router, &delivery, resume_enabled).await {
             if matches!(error.code.as_str(), "stale_generation" | "not_found") {
                 let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
@@ -188,6 +219,15 @@ pub(super) async fn persist_loss_report(
                 {
                     state.active.remove(key);
                 }
+                return Ok(());
+            }
+            if matches!(
+                error.code,
+                ErrorCode::CapacityUnavailable | ErrorCode::ProviderHeld
+            ) {
+                // The delivery itself is settled; only the Resume waits on
+                // the hold. Park its retry instead of resending every pass.
+                park_loss_retry(state, delivery.report.trigger_event_seq, &error);
                 return Ok(());
             }
             return Err(error);

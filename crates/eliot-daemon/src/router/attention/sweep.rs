@@ -107,7 +107,9 @@ impl Checks {
             } else if !state.active.is_empty() {
                 due.entry(key.clone()).or_insert(Trigger::Sweep);
             }
-            due.contains_key(key)
+            // A parked loss retry keeps its entry: a later pass fires it
+            // once the hold's deadline lets take_trigger release it.
+            due.contains_key(key) || state.retry_loss_seq.is_some()
         });
         for (key, trigger) in due {
             self.launch(router, tasks, key, trigger);
@@ -129,7 +131,13 @@ impl AttentionState {
     }
 
     fn take_trigger(&mut self) -> Option<Trigger> {
-        if let Some(event_seq) = self.retry_loss_seq.take() {
+        // A resume parked on a provider hold fires only at the hold's own
+        // deadline, not on the next pass.
+        if let Some(event_seq) = self.retry_loss_seq
+            && crate::common::now_ms() >= self.retry_loss_after
+        {
+            self.retry_loss_seq = None;
+            self.retry_loss_after = 0;
             self.queue(Trigger::AgentLost { event_seq });
         }
         self.pending.take()
@@ -372,5 +380,34 @@ async fn retry_pending_deliveries(router: &Router, state: &Arc<Mutex<AttentionSt
         if let Err(error) = result {
             record_error("daemon.attention_delivery_retry_failed", &error);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parked_loss_retry_waits_for_the_hold_deadline() {
+        let mut state = AttentionState {
+            retry_loss_seq: Some(7),
+            retry_loss_after: crate::common::now_ms() + 60_000,
+            ..Default::default()
+        };
+        assert!(state.take_trigger().is_none());
+        assert_eq!(state.retry_loss_seq, Some(7));
+    }
+
+    #[test]
+    fn expired_loss_retry_fires_and_clears() {
+        let mut state = AttentionState {
+            retry_loss_seq: Some(7),
+            retry_loss_after: crate::common::now_ms() - 1,
+            ..Default::default()
+        };
+        let trigger = state.take_trigger().expect("expired retry fires");
+        assert!(matches!(trigger, Trigger::AgentLost { event_seq: 7 }));
+        assert_eq!(state.retry_loss_seq, None);
+        assert_eq!(state.retry_loss_after, 0);
     }
 }
