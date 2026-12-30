@@ -26,6 +26,7 @@ pub(crate) fn render_task_definition(
         definition,
         history.map(|entry| entry.editor.as_str()),
         original,
+        true,
     )?;
     if policy.contains_native_secret(&card) {
         return Err(Error::new(
@@ -36,12 +37,15 @@ pub(crate) fn render_task_definition(
     Ok(card)
 }
 
+pub(super) const READING: &str = "\n# Required reading (required_sources)\n";
+
 pub(super) fn render_card(
     id: &str,
     rev: i64,
     definition: &TaskDefinition,
     edited_by: Option<&str>,
     original: Option<&str>,
+    include_reading: bool,
 ) -> Result<String> {
     #[derive(Serialize)]
     struct Header<'a> {
@@ -93,19 +97,22 @@ pub(super) fn render_card(
         text.push_str(criterion);
         text.push('\n');
     }
-    text.push_str("\n# Required reading (required_sources)\nRead each document in full before submitting. After context compaction, read them again.\n");
-    for path in &definition.required_sources {
-        text.push_str(&format!("- `{path}`\n"));
-    }
-    let architecture = TaskDefinition::ARCHITECTURE;
-    if !definition
-        .required_sources
-        .iter()
-        .any(|p| p == architecture)
-    {
-        text.push_str(&format!(
-            "- `{architecture}` if present in this workspace\n"
-        ));
+    if include_reading {
+        text.push_str(READING);
+        text.push_str("Read each document in full before submitting. After context compaction, read them again.\n");
+        for path in &definition.required_sources {
+            text.push_str(&format!("- `{path}`\n"));
+        }
+        let architecture = TaskDefinition::ARCHITECTURE;
+        if !definition
+            .required_sources
+            .iter()
+            .any(|p| p == architecture)
+        {
+            text.push_str(&format!(
+                "- `{architecture}` if present in this workspace\n"
+            ));
+        }
     }
     // Bounded input packets must prefer the current revision over history.
     if changed && let Some(original) = original {

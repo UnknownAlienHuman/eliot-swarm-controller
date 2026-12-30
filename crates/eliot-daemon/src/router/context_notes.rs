@@ -328,6 +328,10 @@ impl Router {
                 self.reconcile_launch_refusal(event).await?
             }
             ("stream", "turn.completed" | "tool.background_ended") => {
+                if event.kind == "turn.completed" {
+                    self.reconcile_harness_logins(event.agent.as_deref())
+                        .await?;
+                }
                 self.reconcile_launch_refusal(event).await?;
                 if let Err(error) = self.maybe_arm_background_wake(event).await {
                     crate::logging::record(

@@ -97,9 +97,9 @@ impl Store {
                 };
                 if !manual {
                     tx.execute(
-                        "UPDATE harness_auth SET signed_out=1
+                        "UPDATE harness_auth SET signed_out=1, first_seen=?2
                      WHERE harness=?1 AND resolved=0 AND signed_out=0",
-                        [harness],
+                        params![harness, now],
                     )
                     .map_err(sql_error!())?;
                 }
@@ -133,6 +133,35 @@ impl Store {
             .map_err(sql_error!())?
             .collect::<std::result::Result<_, _>>()
             .map_err(sql_error!())
+    }
+
+    pub fn successful_harness_logins(
+        &self,
+        agent: Option<&str>,
+        applies: impl Fn(&str, &Value) -> bool,
+    ) -> Result<Vec<(String, String)>> {
+        // Start with unresolved logins, not a scan of every Agent at every turn.
+        let mut stmt = db!(self.connection.prepare_cached(
+            "SELECT h.harness,h.revision,a.profile_snapshot
+             FROM harness_auth h CROSS JOIN agents a ON a.harness=h.harness
+             WHERE h.resolved=0 AND h.signed_out=1 AND a.observe_only=0
+               AND (?1 IS NULL OR a.id=?1)
+               AND EXISTS (SELECT 1 FROM turns t WHERE t.agent=a.id
+                 AND t.state='completed' AND t.outcome='success'
+                 AND t.started_at>0 AND t.completed_at>=t.started_at AND t.completed_at>h.first_seen)
+             ORDER BY h.harness"
+        ));
+        let mut rows = db!(stmt.query([agent.map(parse_agent_id).transpose()?]));
+        let mut logins = Vec::new();
+        while let Some(row) = db!(rows.next()) {
+            let harness: String = db!(row.get(0));
+            if logins.last().is_none_or(|(name, _)| name != &harness)
+                && applies(&harness, &decode_typed_json(&db!(row.get::<_, String>(2)))?)
+            {
+                logins.push((harness, db!(row.get(1))));
+            }
+        }
+        Ok(logins)
     }
 
     pub fn claim_harness_login(
@@ -280,13 +309,14 @@ impl Store {
             let changed = match (report.state, report.attempt.as_deref(), report.console) {
                 (SignedIn | SignedOut, None, None) => tx.execute(
                     "UPDATE harness_auth
-                     SET resolved=?3, signed_out=NOT ?3,
+                     SET resolved=?3, signed_out=NOT ?3, first_seen=CASE WHEN ?3 THEN first_seen ELSE ?4 END,
                          phase=CASE WHEN ?3 AND phase='queued' THEN 'closed' ELSE phase END
                      WHERE harness=?1 AND revision=?2 AND resolved=0 AND (?3 OR signed_out=0)",
                     params![
                         report.harness,
                         report.revision,
-                        matches!(report.state, SignedIn)
+                        matches!(report.state, SignedIn),
+                        now
                     ],
                 ),
                 (Prepared, Some(attempt), Some(console))
@@ -397,14 +427,19 @@ impl Store {
     }
 
     pub fn harness_auth_held(&self, harness: &str) -> Result<bool> {
+        Ok(self.harness_auth_revision(harness)?.is_some())
+    }
+
+    pub fn harness_auth_revision(&self, harness: &str) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
         self.connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM harness_auth
-             WHERE harness=?1 AND resolved=0 AND signed_out=1 AND phase!='unsupported')",
+                "SELECT revision FROM harness_auth
+                 WHERE harness=?1 AND resolved=0 AND signed_out=1 AND phase!='unsupported'",
                 [harness],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(sql_error!())
     }
 }

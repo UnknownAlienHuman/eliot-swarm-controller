@@ -45,8 +45,13 @@ pub(crate) fn matches_workspace_card(
     history: Option<&eliot_store::TaskRequestHistory>,
     actual: &[u8],
 ) -> Result<bool> {
-    // Policy may have changed since dispatch. Reproduce the full, omitted-original
-    // and legacy cards from Store, never from file text.
+    // Older generated cards predate required reading and included a rebase instruction.
+    const REBASE: &str = "\nDo not merge newer main into this branch or rebase onto newer main. \
+        The integrator rebuilds the result on fresh main. If the integrator requests \
+        rework, integrate only the exact main commit it specifies.\n";
+    let Ok(actual) = std::str::from_utf8(actual) else {
+        return Ok(false);
+    };
     let editor = history.map(|entry| entry.editor.as_str());
     let original = history.and_then(|entry| entry.original.as_deref());
     for (editor, original) in [(editor, original), (editor, None), (None, None)] {
@@ -56,23 +61,24 @@ pub(crate) fn matches_workspace_card(
             definition,
             editor,
             original,
+            actual.contains(task_inputs::READING),
         )?;
-        if actual == card.as_bytes()
-            || workspace.comparison_base().is_some_and(|base| {
-                let Some(suffix) = actual.strip_prefix(card.as_bytes()) else {
-                    return false;
-                };
-                // Reproduce both earlier releases by removing whole generated paragraphs.
-                let current =
-                    workspace_card_guidance(workspace.attempt.role, base, definition.kind);
-                let previous = current.strip_suffix(COMMIT_GUIDANCE).unwrap_or(&current);
-                let legacy = previous.strip_suffix(CONTRACT_MAIL).unwrap_or(previous);
-                [current.as_str(), previous, legacy]
-                    .iter()
-                    .any(|s| suffix == s.as_bytes())
-            })
-        {
+        let Some(suffix) = actual.strip_prefix(&card) else {
+            continue;
+        };
+        if suffix.is_empty() {
             return Ok(true);
+        }
+        if let Some(base) = workspace.comparison_base() {
+            let current = workspace_card_guidance(workspace.attempt.role, base, definition.kind);
+            if let Some((branch, _)) = current.split_once(CONTRACT_MAIL)
+                && let Some(notes) = suffix.strip_prefix(branch)
+            {
+                let notes = notes.strip_prefix(REBASE).unwrap_or(notes);
+                return Ok(notes.is_empty()
+                    || notes == CONTRACT_MAIL
+                    || notes == &current[branch.len()..]);
+            }
         }
     }
     Ok(false)

@@ -510,9 +510,7 @@ impl Store {
         })
     }
 
-    /// Both the worktree directory and the recorded repository are provably
-    /// absent: the step finishes as done whatever effect it had reached, and
-    /// nothing is touched.
+    /// The repository is gone. Release custody without deleting any remaining files.
     pub fn park_missing_task_repository(
         &mut self,
         observed: &TaskCleanupStep,
@@ -546,7 +544,7 @@ impl Store {
             settle_task_cleanup_workspace_tx(tx, &step.workspace.scope, tip, true, now)?;
             advance(tx, from, "done",
                 "admissions=?2,sender_boot=NULL,sender_armed=0,sender_started=0,sender_process=NULL,
-                 outcome='worktree_and_repository_absent',observed_oid=?3,updated_at=?4",
+                 outcome='repository_absent',observed_oid=?3,updated_at=?4",
                 params![step.id.as_str(), encode_json(&step.admission)?, tip, now])?;
             crate::tasks::sync_task_notice_tx(tx, &wait_key(&step.workspace.scope), None, now)?;
             let events = vec![integration_event(
@@ -982,10 +980,6 @@ fn record_cleanup_wait_tx(
             "Swarm will recheck the archived Workspace on a new Task event or daemon restart.",
             "Preserve or remove uncommitted files before cleanup can proceed.",
         )),
-        "repository_absent" => Some((
-            "Swarm will recheck the original repository on a new Task event or daemon restart.",
-            "Restore the original checkout and its Git common directory before retrying cleanup.",
-        )),
         "archive_collision" => Some((
             "Swarm will recheck the archive ref on a new Task event or daemon restart.",
             "The archive ref lacks the recorded tip; restore it, keep other commits under another ref.",
@@ -1197,7 +1191,7 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
         )
         .unwrap();
     assert_eq!(row.0, "done");
-    assert_eq!(row.1, "worktree_and_repository_absent");
+    assert_eq!(row.1, "repository_absent");
     assert_eq!(row.2, 0);
     let phase: String = store
         .connection

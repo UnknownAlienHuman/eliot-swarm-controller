@@ -801,6 +801,7 @@ async fn initialize_runtime(
 
     router.set_previous_crash(previous_crash);
     let mut recovered = router.recover_agent_runtime_sources().await?;
+    router.reconcile_harness_logins(None).await?;
     {
         let mut store = store.admission().await;
         recovered.extend(store.retire_observer_sources(now_ms())?);

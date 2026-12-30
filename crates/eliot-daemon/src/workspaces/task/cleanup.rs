@@ -215,56 +215,15 @@ impl WorkspaceManager {
         let mut git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
         let deadline = Instant::now()
             + std::time::Duration::from_secs(crate::config::external_timings().git_secs);
-        // The backing repository is provably absent, so any ref read
-        // failure is caused by that: a surviving checkout can no longer be
-        // verified, and an absent one leaves nothing to clean. Name the
-        // missing repository with a visible wait instead of retrying the
-        // raw read error. A refused park keeps the same wait: the step and
-        // the worktree stay untouched either way. Only an unreadable
-        // worktree parent or a checkout that reappears mid-check keeps the
-        // retry below. A returned repository fails the absence proof and
-        // re-enters the ordinary flow.
         let refs = match git.refs(deadline).await {
-            Err(error)
-                if matches!(
-                    frozen_worktree_repository_absent(&git.preparation),
-                    Ok(true)
-                ) =>
-            {
-                let worktree = Path::new(&git.preparation.worktree_path);
-                match observe_worktree_absence(worktree) {
-                    Ok(Some(parent)) => {
-                        if confirm_worktree_absence(worktree, &parent).is_err() {
-                            return Err(error);
-                        }
-                        let closed = self.inner.store.park_missing_task_repository(step).await?;
-                        if !closed.value {
-                            // Both paths are provably absent but this step
-                            // cannot park (for example a parked Attempt keeps
-                            // its row): leave a visible wait with no timer
-                            // instead of retrying the raw read error.
-                            events.extend(
-                                self.inner
-                                    .store
-                                    .defer_task_cleanup(&step.id, "repository_absent")
-                                    .await?,
-                            );
-                            return Ok(None);
-                        }
-                        events.extend(closed.events);
-                        return Ok(None);
-                    }
-                    Ok(None) => {
-                        events.extend(
-                            self.inner
-                                .store
-                                .defer_task_cleanup(&step.id, "repository_absent")
-                                .await?,
-                        );
-                        return Ok(None);
-                    }
-                    Err(_) => return Err(error),
+            Err(error) if frozen_worktree_repository_absent(&git.preparation)? => {
+                // Git can no longer manage this checkout. Leave any surviving files alone.
+                let closed = self.inner.store.park_missing_task_repository(step).await?;
+                if !closed.value {
+                    return Err(error);
                 }
+                events.extend(closed.events);
+                return Ok(None);
             }
             result => result?,
         };

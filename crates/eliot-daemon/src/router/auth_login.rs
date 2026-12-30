@@ -166,9 +166,11 @@ impl Router {
     }
 
     pub(super) fn harness_auth_applies(&self, harness: &str, snapshot: &Value) -> bool {
-        if !supports_login(harness) {
-            return false;
-        }
+        supports_login(harness) && Self::uses_native_login(harness, snapshot)
+    }
+
+    // Native credentials can work even when Swarm no longer opens a login window.
+    pub(super) fn uses_native_login(harness: &str, snapshot: &Value) -> bool {
         let Ok(environment) = crate::config::build_process_environment(snapshot) else {
             // Invalid frozen environment is a launch error, not a native login request.
             return false;
@@ -185,6 +187,33 @@ impl Router {
                             .any(|key| name.eq_ignore_ascii_case(key))
                 })
             })
+    }
+
+    pub(crate) async fn reconcile_harness_logins(&self, agent: Option<&str>) -> Result<()> {
+        let logins = self
+            .inner
+            .store
+            .read(|store| store.successful_harness_logins(agent, Self::uses_native_login))?;
+        for (harness, revision) in logins {
+            self.note_harness_success(harness, revision).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn note_harness_success(
+        &self,
+        harness: String,
+        revision: String,
+    ) -> Result<()> {
+        self.record_login(&AuthDesktopReportRequest {
+            harness,
+            revision,
+            state: AuthDesktopState::SignedIn,
+            attempt: None,
+            console: None,
+        })
+        .await?;
+        Ok(())
     }
 
     pub(super) async fn note_native_auth_hold(&self, event: &Event) -> Result<()> {
@@ -369,13 +398,7 @@ impl Router {
                 );
             }
         }
-        let (response, resolved) = {
-            let (response, resolved, events) =
-                self.inner.store.report_harness_login(&request).await?;
-            self.publish_locked(&events);
-            (response, resolved)
-        };
-        self.signal_progress();
+        let response = self.record_login(&request).await?;
         if response.accepted
             && matches!(
                 request.state,
@@ -385,9 +408,19 @@ impl Router {
             self.inner.catalog_cache.lock_recover().invalidate_auth();
             self.inner.catalog_refresh.notify_one();
         }
+        Ok(RpcReply::encode(response).expect("serializable auth response"))
+    }
+
+    async fn record_login(
+        &self,
+        request: &AuthDesktopReportRequest,
+    ) -> Result<AuthDesktopReportResponse> {
+        let (response, resolved, events) = self.inner.store.report_harness_login(request).await?;
+        self.publish_locked(&events);
+        self.signal_progress();
         if resolved {
             self.signal_launch_wake();
         }
-        Ok(RpcReply::encode(response).expect("serializable auth response"))
+        Ok(response)
     }
 }

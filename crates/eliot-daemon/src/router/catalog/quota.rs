@@ -256,6 +256,11 @@ impl Router {
                 });
             }
         }
+        let login = self
+            .inner
+            .store
+            .read(|store| store.harness_auth_revision(&harness))?
+            .filter(|_| Self::uses_native_login(&harness, &profile));
         let mut response = eliot_core::api::HarnessQuotaResponse {
             harness: harness.clone(),
             scope,
@@ -284,7 +289,9 @@ impl Router {
                             .quota(profile, route.environment, Some(source), deadline.into())
                             .await;
                         response.fetched_at_ms = now_ms();
-                        router.project_quota_result(&mut response, raw).await?;
+                        router
+                            .project_quota_result(&mut response, raw, login)
+                            .await?;
                         request.validate_response(&response)?;
                         Ok(response)
                     },
@@ -301,7 +308,7 @@ impl Router {
             .quota(profile, route.environment, None, deadline.into())
             .await;
         response.fetched_at_ms = now_ms();
-        self.project_quota_result(&mut response, raw).await?;
+        self.project_quota_result(&mut response, raw, login).await?;
         request.validate_response(&response)?;
         // A current login is required even if the ordinary source was
         // read without a verified executable and therefore cannot be cached.
@@ -320,6 +327,7 @@ impl Router {
         &self,
         response: &mut HarnessQuotaResponse,
         raw: Result<Value>,
+        login: Option<String>,
     ) -> Result<()> {
         match raw {
             Ok(raw) => {
@@ -342,10 +350,17 @@ impl Router {
                             })?;
                         observation.validate()?;
                     }
+                    let readback = HarnessCapabilities::of(&response.harness).quota_readback;
+                    if let Some(revision) = login
+                        && let Some(reader) = readback
+                        && (reader.evidence)(details, None).is_some()
+                    {
+                        self.note_harness_success(response.harness.clone(), revision)
+                            .await?;
+                    }
                     response.details = Some(details.clone());
                     response.note = Some(
-                        HarnessCapabilities::of(&response.harness)
-                            .quota_readback
+                        readback
                             .map(|readback| (readback.description)(details))
                             .unwrap_or("Read-only native/provider quota values")
                             .to_owned(),
