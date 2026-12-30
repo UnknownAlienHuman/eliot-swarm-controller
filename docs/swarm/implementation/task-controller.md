@@ -242,7 +242,7 @@ After stop proof, reviewer admission prefers an untried eligible route, then the
 
 When every usable path repeats an outcome on distinct stopped Attempts, one analysis receives the reviewed result, outcomes and Attempt IDs. A missing Runtime attachment and a journal readback proving no send can both yield `refused`. Neither proves a persistent fault. Admission imposes no configuration wait and infers no rejection. A closed analysis with a verdict retires the paired evidence. On return to review the same route can run again, even for the same subject and profile. Verify [scenario 29](scenarios.md) with both receipt orders, replay, late verdicts and a changed profile binding.
 
-Правила detector: единичное наблюдение не доказывает застой; native events и рост CPU/IO verified family сбрасывают no-progress window; текущий Attempt подтверждается соединением; diff и CheckRun проверяются кодом. Ослабление проверок вне разрешённого scope отвергается интегратором, а не принимается как прогресс. 30 минут — согласованный контрактный порог, а не измеренный оптимум; источники решений — [RULES.md](../RULES.md) и [STATUS.md](../STATUS.md).
+Правила detector: единичное наблюдение не доказывает застой; native events и рост CPU/IO verified family сбрасывают no-progress window; текущий Attempt подтверждается соединением; diff и CheckRun проверяются кодом. Ослабление проверок вне разрешённого scope отвергается интегратором, а не принимается как прогресс. 30 минут — согласованный порог, а не измеренный оптимум.
 
 ### Разбор
 

@@ -1,6 +1,6 @@
 # Swarm: суть и правила
 
-> Короткая версия целевой архитектуры v2.6 (27.11.2026). Читай один раз в начале разговора. Контракты уточнены 01.12.2026 по [PLAN.md](PLAN.md). Подробности — [implementation/](INDEX.md#файлы), связи — [GRAPH.md](GRAPH.md), что проверено — [STATUS.md](STATUS.md), полный текст правил — [decisions.md](implementation/decisions.md), правила работы агентов из agent-development-automation — [RULES.md](RULES.md), судьба старого кода — [code-map.toml](code-map.toml).
+> Короткая версия целевой архитектуры v2.6 (27.11.2026). Читай один раз в начале разговора. Контракты уточнены 01.12.2026 по [PLAN.md](PLAN.md). Подробности — [implementation/](INDEX.md#файлы), связи — [GRAPH.md](GRAPH.md), что проверено — [STATUS.md](STATUS.md), полный текст правил — [decisions.md](implementation/decisions.md), судьба старого кода — [code-map.toml](code-map.toml).
 
 ## Что это
 
