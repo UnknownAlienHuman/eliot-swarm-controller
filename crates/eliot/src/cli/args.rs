@@ -766,6 +766,9 @@ pub(crate) struct SteerArgs {
     pub(crate) text: Option<String>,
     #[arg(long = "text-file", value_name = "PATH", conflicts_with = "text")]
     pub(crate) text_file: Option<PathBuf>,
+    /// Interrupt the running turn and send the text at once.
+    #[arg(long)]
+    pub(crate) interrupt: bool,
     #[command(flatten)]
     pub(crate) generation: GenerationArgs,
     #[arg(long, value_name = "TURN")]

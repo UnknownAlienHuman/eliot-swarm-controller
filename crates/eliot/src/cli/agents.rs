@@ -593,6 +593,7 @@ pub(crate) async fn run_steer(
         agent,
         text,
         text_file: _,
+        interrupt,
         generation: GenerationArgs { generation },
         turn,
     }: SteerArgs,
@@ -603,7 +604,11 @@ pub(crate) async fn run_steer(
     let text = super::support::required_text(text)?;
     let (generation, turn, capture) =
         resolve_exact_turn_target(&data_dir, "steer", &agent, generation, turn).await?;
-    let mut params = submit_request(id, Some(agent), "steer", json!(CommandText { text: &text }))?;
+    let mut args = json!(CommandText { text: &text });
+    if interrupt {
+        args["interrupt"] = json!(true);
+    }
+    let mut params = submit_request(id, Some(agent), "steer", args)?;
     params.expected_generation = generation;
     params.expected_turn_id = turn;
     submit_exact_turn_command(&data_dir, &params, json_output, capture.as_ref()).await

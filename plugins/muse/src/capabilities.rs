@@ -14,7 +14,7 @@ const MUSE_PERMISSION_VALUES: &[&str] = &["workspace-write", "danger-full-access
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
-        interrupt_before_steer: true,
+        steer_next_turn: true,
         task_external_adoption: cfg!(windows),
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("meta"),
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,

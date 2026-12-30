@@ -448,8 +448,8 @@ pub struct HarnessCapabilities {
     pub compact: bool,
     /// The native slash command is itself a normal prompt.
     pub compact_prompt: Option<&'static str>,
-    /// No in-turn steering: interrupt and queue the text as a new prompt.
-    pub interrupt_before_steer: bool,
+    /// No in-turn steering: the text waits for the next turn.
+    pub steer_next_turn: bool,
     /// Native compaction exposes a recoverable boundary after a stream gap.
     pub compaction_gap_recovery: bool,
     /// An unrecoverable controlled stream failure closes input for the generation.
