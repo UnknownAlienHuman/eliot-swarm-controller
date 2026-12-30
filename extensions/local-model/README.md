@@ -33,12 +33,12 @@ Every answer is one JSON document; failures are `{"error": "..."}` with exit 1.
 | Command | Behavior |
 |---|---|
 | `models` | Each configured model with its file, context and state: `loaded`, `loading`, `unloaded`, or `down` when Basalt is not running. |
-| `up --model ID` | Start Basalt if it does not answer, load the model, wait until it is loaded. If the model does not fit, Basalt is restarted with our own copy of its settings (`swarm-local-fit.json` beside `local-model.json`) at half the context, down to 32768; the size that worked is remembered in `local-model.json`. The Owner's settings file is never rewritten. |
+| `up --model ID` | Start Basalt if it does not answer, load the model, wait until it is loaded. If the model does not fit, Basalt is restarted with our own copy of its settings (`swarm-local-fit.json` beside `local-model.json`): one request at a time, then without speculation, which costs speed only, then with half the context, down to 32768. The Owner's settings file is never rewritten, and the next start tries it again. |
 | `unload --model ID` | Unload the model; Basalt keeps running. |
 | `down` | Stop Basalt, if the PID recorded in `local-model.json` is ours. A Basalt started by someone else is used but never stopped. |
 
 The record in `local-model.json` is all the state there is: executable, configuration,
-the fitted context per model, and — while Basalt runs under this tool — its PID and
+and — while Basalt runs under this tool — its PID and
 start time.
 
 ## Daemon
