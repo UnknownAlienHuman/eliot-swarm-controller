@@ -64,13 +64,14 @@ fn delete_transcript(params: &NativeDeleteParams) -> Result<()> {
             "Claude delete scope differs from the retained native scope",
         )
     })?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let Some(path) = resolve_transcript(&roots, &params.native_ref, deadline)? else {
+    let settings = crate::settings::load()?;
+    let deadline = Instant::now() + Duration::from_secs(settings.files.history_timeout_secs);
+    let Some(path) = resolve_transcript(&settings, &roots, &params.native_ref, deadline)? else {
         return Ok(());
     };
     if !roots
         .iter()
-        .any(|root| path.starts_with(root.join("projects")))
+        .any(|root| path.starts_with(root.join(&settings.files.projects_dir)))
     {
         return Err(Error::new(
             ErrorCode::NativeScopeUnverified,
@@ -91,8 +92,9 @@ fn delete_transcript(params: &NativeDeleteParams) -> Result<()> {
 }
 
 fn transcript_roots(environment: &Value, scope: &str) -> Option<Vec<PathBuf>> {
+    let settings = crate::settings::load_or_defaults();
     let get_env = |key: &str| environment[key].as_str().filter(|s| !s.is_empty());
-    let config = get_env("CLAUDE_CONFIG_DIR");
+    let config = get_env(&settings.files.config_dir_env);
     if claude_scope(config) != scope {
         return None;
     }
@@ -102,7 +104,7 @@ fn transcript_roots(environment: &Value, scope: &str) -> Option<Vec<PathBuf>> {
         ["HOME", "USERPROFILE"]
             .into_iter()
             .filter_map(get_env)
-            .map(|home| PathBuf::from(home).join(".claude"))
+            .map(|home| PathBuf::from(home).join(&settings.files.home_dir))
             .collect()
     };
     Some(
@@ -115,13 +117,16 @@ fn transcript_roots(environment: &Value, scope: &str) -> Option<Vec<PathBuf>> {
 }
 
 fn resolve_transcript(
+    settings: &crate::settings::ClaudeSettings,
     roots: &[PathBuf],
     native_ref: &str,
     deadline: Instant,
 ) -> Result<Option<PathBuf>> {
     let filename = format!("{native_ref}.jsonl");
     find_exact_history(
-        roots.iter().map(|root| root.join("projects")),
+        roots
+            .iter()
+            .map(|root| root.join(&settings.files.projects_dir)),
         1,
         |name| name == filename,
         deadline,

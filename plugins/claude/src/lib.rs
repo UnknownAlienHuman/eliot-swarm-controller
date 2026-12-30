@@ -9,6 +9,7 @@ mod instructions;
 mod native;
 mod owner_scan;
 mod profile_config;
+pub mod settings;
 
 pub async fn run_claude() -> eliot_core::Result<()> {
     host::run().await

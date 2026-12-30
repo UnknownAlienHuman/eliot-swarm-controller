@@ -504,6 +504,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "toml",
  "ulid",
  "windows-sys 0.101.0",
 ]
@@ -529,6 +530,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml",
  "ulid",
 ]
 

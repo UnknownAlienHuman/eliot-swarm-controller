@@ -152,6 +152,9 @@ impl ClaudePlugin {
                         "Invalid Claude instance or credential",
                     ));
                 }
+                if let Some(config_file) = &params.config_file {
+                    eliot_plugin::harness_settings::set_config_file(config_file.clone());
+                }
                 self.initialized = Some(params);
                 json!(claude_manifest().with_protocol(protocol))
             }

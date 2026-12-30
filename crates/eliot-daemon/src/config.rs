@@ -592,6 +592,11 @@ struct FileConfig {
     _extensions: Option<serde::de::IgnoredAny>,
     #[serde(default, rename = "process_profiles")]
     _process_profiles: Option<serde::de::IgnoredAny>,
+    // The `[harness.<name>]` sections belong to the plugins, which read
+    // this file themselves; the daemon only keeps the section from being
+    // reported as an unknown field.
+    #[serde(default, rename = "harness")]
+    _harness: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     profiles: HashMap<String, toml::Spanned<ProfileEntry>>,
     #[serde(default)]

@@ -18,6 +18,9 @@ impl PluginHostOptions {
         stand_store_root: Option<PathBuf>,
         agent_mcp_url: Option<String>,
     ) -> Self {
+        // Plugins read their `[harness.<name>]` settings from this file
+        // themselves; the daemon only records where it lives.
+        eliot_plugin::harness_settings::set_config_file(data_root.join("config.toml"));
         Self {
             data_root,
             projection_readers,

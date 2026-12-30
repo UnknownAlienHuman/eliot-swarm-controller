@@ -14,18 +14,32 @@ fn invalid(reason: impl Into<String>) -> Error {
 }
 
 fn roots(config: Option<&str>) -> Result<(PathBuf, PathBuf)> {
+    let settings = crate::settings::load()?;
+    roots_with(&settings, config)
+}
+
+fn roots_with(
+    settings: &crate::settings::ClaudeSettings,
+    config: Option<&str>,
+) -> Result<(PathBuf, PathBuf)> {
     if let Some(dir) = config.filter(|s| !s.is_empty()) {
         let root = PathBuf::from(dir);
         if !root.is_absolute() {
-            return Err(invalid("Claude needs an absolute CLAUDE_CONFIG_DIR"));
+            return Err(invalid(format!(
+                "Claude needs an absolute {}",
+                settings.files.config_dir_env
+            )));
         }
-        return Ok((root.clone(), root.join(".claude.json")));
+        return Ok((root.clone(), root.join(&settings.files.user_config_file)));
     }
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or_else(|| invalid("Claude home unavailable"))?;
-    Ok((home.join(".claude"), home.join(".claude.json")))
+    Ok((
+        home.join(&settings.files.home_dir),
+        home.join(&settings.files.user_config_file),
+    ))
 }
 
 fn project(workspace: &Path) -> &Path {
@@ -36,31 +50,37 @@ fn project(workspace: &Path) -> &Path {
 }
 
 fn managed(root: &Path) -> bool {
+    let settings = crate::settings::load_or_defaults();
     let dir = Path::new(if cfg!(windows) {
-        r"C:\Program Files\ClaudeCode"
+        settings.files.managed_dir_windows.as_str()
     } else if cfg!(target_os = "macos") {
-        "/Library/Application Support/ClaudeCode"
+        settings.files.managed_dir_macos.as_str()
     } else {
-        "/etc/claude-code"
+        settings.files.managed_dir_linux.as_str()
     });
-    root.join("remote-settings.json")
+    root.join(&settings.files.remote_settings_file)
         .try_exists()
         .unwrap_or(true)
-        || [
-            "managed-mcp.json",
-            "managed-settings.json",
-            "managed-settings.d",
-        ]
-        .iter()
-        .any(|file| dir.join(file).try_exists().unwrap_or(true))
+        || settings
+            .files
+            .managed_files
+            .iter()
+            .any(|file| dir.join(file).try_exists().unwrap_or(true))
 }
 
 fn settings(workspace: &Path, root: &Path) -> Vec<PathBuf> {
-    let mut files = vec![root.join("settings.json")];
+    let config = crate::settings::load_or_defaults();
+    let mut files = vec![root.join(&config.files.settings_file)];
     let repo = project(workspace);
     for dir in [workspace, repo] {
-        files.push(dir.join(".claude/settings.json"));
-        files.push(dir.join(".claude/settings.local.json"));
+        files.push(
+            dir.join(&config.files.project_settings_dir)
+                .join(&config.files.settings_file),
+        );
+        files.push(
+            dir.join(&config.files.project_settings_dir)
+                .join(&config.files.settings_local_file),
+        );
         if repo == workspace {
             break;
         }
@@ -100,7 +120,10 @@ pub(crate) fn agent_http_allowed(workspace: &Path, config: Option<&str>) -> bool
                                 "HTTP_PROXY",
                                 "HTTPS_PROXY",
                                 "ALL_PROXY",
-                                "CLAUDE_CONFIG_DIR",
+                                crate::settings::load_or_defaults()
+                                    .files
+                                    .config_dir_env
+                                    .as_str(),
                             ],
                         )
                 }
@@ -137,15 +160,16 @@ pub(crate) fn select(
     if allow == Some(&[]) {
         return Ok(selected);
     }
-    let (root, file) = roots(config)?;
+    let cfg = crate::settings::load()?;
+    let (root, file) = roots_with(&cfg, config)?;
     let repo = project(workspace);
     let files = if allow.is_some() {
-        vec![root.join("settings.json")]
+        vec![root.join(&cfg.files.settings_file)]
     } else {
         if connectors != Some("false")
             || managed(&root)
             || root
-                .join("plugins/installed_plugins.json")
+                .join(&cfg.files.installed_plugins_file)
                 .try_exists()
                 .unwrap_or(true)
         {
@@ -154,7 +178,7 @@ pub(crate) fn select(
             ));
         }
         let mut paths = settings(workspace, &root);
-        paths.push(repo.join(".mcp.json"));
+        paths.push(repo.join(&cfg.files.project_mcp_file));
         paths
     };
     let mut tables = Vec::new();
@@ -164,8 +188,13 @@ pub(crate) fn select(
             continue;
         };
         if allow.is_none()
-            && (overrides(&doc, &["CLAUDE_CONFIG_DIR", "ENABLE_CLAUDEAI_MCP_SERVERS"])
-                || doc.get("managedMcpServers").is_some()
+            && (overrides(
+                &doc,
+                &[
+                    cfg.files.config_dir_env.as_str(),
+                    cfg.models.claudeai_mcp_env.as_str(),
+                ],
+            ) || doc.get("managedMcpServers").is_some()
                 || doc.get("enabledPlugins").is_some_and(|v| {
                     v.as_object()
                         .is_none_or(|obj| obj.values().any(|v| v != false))

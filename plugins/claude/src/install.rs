@@ -23,8 +23,50 @@ pub fn discovery() -> InstallDiscovery {
     }
 }
 
+fn join_segments(base: PathBuf, segments: &[String]) -> PathBuf {
+    segments
+        .iter()
+        .fold(base, |path, segment| path.join(segment))
+}
+
+/// Expand one `extra_candidates` template. `{exe}` is the platform
+/// executable name; `{home}`, `{roaming}` and `{local}` expand once per
+/// matching root, and a template without a root placeholder expands as
+/// a plain path.
+fn expand_template(template: &str, exe: &str) -> Vec<PathBuf> {
+    let template = template.replace("{exe}", exe);
+    let roots: Vec<(&str, Vec<PathBuf>)> = vec![
+        ("{home}", user_profile().into_iter().collect()),
+        ("{roaming}", roaming_roots()),
+        ("{local}", local_roots()),
+    ];
+    for (placeholder, paths) in roots {
+        if template.contains(placeholder) {
+            return paths
+                .iter()
+                .map(|root| PathBuf::from(template.replace(placeholder, &root.to_string_lossy())))
+                .collect();
+        }
+    }
+    vec![PathBuf::from(template)]
+}
+
+fn extra_candidates(settings: &crate::settings::Install, exe: &str) -> Vec<PathBuf> {
+    let templates = if cfg!(windows) {
+        &settings.extra_candidates_windows
+    } else {
+        &settings.extra_candidates_unix
+    };
+    templates
+        .iter()
+        .flat_map(|template| expand_template(template, exe))
+        .collect()
+}
+
 pub(crate) fn candidate_paths() -> core::Result<Vec<PathBuf>> {
-    let exe = native_exe_name("claude");
+    let settings = crate::settings::load()?;
+    let install = &settings.install;
+    let exe = native_exe_name(&install.exe_stem);
     let entries = |path: PathBuf| {
         std::fs::read_dir(path)
             .into_iter()
@@ -35,7 +77,8 @@ pub(crate) fn candidate_paths() -> core::Result<Vec<PathBuf>> {
     let mut versions = Vec::new();
     if cfg!(windows) {
         for root in roaming_roots() {
-            for version in entries(root.join("Claude/claude-code")) {
+            let versioned = join_segments(root, &install.roaming_versioned);
+            for version in entries(versioned) {
                 for hash in entries(version.clone()) {
                     versions.push((version.clone(), hash.join(&exe)));
                 }
@@ -43,7 +86,8 @@ pub(crate) fn candidate_paths() -> core::Result<Vec<PathBuf>> {
         }
     }
     if let Some(home) = user_profile() {
-        for version in entries(home.join(".local/share/claude/versions")) {
+        let versioned = join_segments(home, &install.home_versioned);
+        for version in entries(versioned) {
             let cli = if version.is_file() {
                 version.clone()
             } else {
@@ -76,50 +120,51 @@ pub(crate) fn candidate_paths() -> core::Result<Vec<PathBuf>> {
         add(dir.join(&exe));
     }
     if let Some(home) = user_profile() {
-        add(home.join(".local/bin").join(&exe));
+        add(join_segments(home, &install.home_bin).join(&exe));
     }
-    if cfg!(windows) {
-        for root in roaming_roots() {
-            add(root.join("npm").join(&exe));
-        }
-        for root in local_roots() {
-            add(root.join("Programs/claude").join(&exe));
-        }
-    } else {
-        add("/usr/local/bin/claude".into());
+    for path in extra_candidates(install, &exe) {
+        add(path);
     }
     Ok(paths)
 }
 
 fn searched_locations() -> Vec<String> {
+    let settings = crate::settings::load_or_defaults();
+    let install = &settings.install;
+    let exe = native_exe_name(&install.exe_stem);
     if !cfg!(windows) {
-        let mut locations = eliot_plugin::install::unix_candidate_locations("claude", &[]);
-        locations.push("~/.local/share/claude/versions/<version>".into());
+        let mut locations = eliot_plugin::install::unix_candidate_locations(&install.exe_stem, &[]);
+        let versioned = install.home_versioned.join("/");
+        locations.push(format!("~/{versioned}/<version>"));
         return locations;
     }
-    let mut locations = vec!["claude.exe on PATH".to_owned()];
+    let mut locations = vec![format!("{exe} on PATH")];
     if let Some(home) = user_profile() {
-        locations.push(home.join(".local/bin/claude.exe").display().to_string());
         locations.push(
-            home.join(".local/share/claude/versions/<version>/claude.exe")
+            join_segments(home.clone(), &install.home_bin)
+                .join(&exe)
+                .display()
+                .to_string(),
+        );
+        locations.push(
+            join_segments(home, &install.home_versioned)
+                .join("<version>")
+                .join(&exe)
                 .display()
                 .to_string(),
         );
     }
     for root in roaming_roots() {
         locations.push(
-            root.join("Claude/claude-code/<version>/<hash>/claude.exe")
+            join_segments(root.clone(), &install.roaming_versioned)
+                .join("<version>/<hash>")
+                .join(&exe)
                 .display()
                 .to_string(),
         );
-        locations.push(root.join("npm/claude.exe").display().to_string());
     }
-    for root in local_roots() {
-        locations.push(
-            root.join("Programs/claude/claude.exe")
-                .display()
-                .to_string(),
-        );
+    for path in extra_candidates(install, &exe) {
+        locations.push(path.display().to_string());
     }
     locations
 }

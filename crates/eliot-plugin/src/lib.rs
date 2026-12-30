@@ -6,6 +6,7 @@ pub mod edit_path;
 pub mod event_actor;
 pub mod event_buffer;
 mod file_identity;
+pub mod harness_settings;
 pub mod install;
 pub mod native_child;
 pub mod native_cli;

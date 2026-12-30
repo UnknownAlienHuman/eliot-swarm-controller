@@ -447,14 +447,21 @@ impl Events {
             "result" => self.result(&r).await?,
             "rate_limit_event" => {
                 if let Some(turn) = &mut self.turn {
+                    let protocol = crate::settings::load_or_defaults().protocol;
                     let info = &r["rate_limit_info"];
-                    match info["status"].as_str().unwrap_or_default() {
-                        "rejected" => {
-                            turn.rate_limit =
-                                Some(info["resetsAt"].as_i64().map(|at| at.saturating_mul(1000)))
-                        }
-                        "allowed" | "allowed_warning" => turn.rate_limit = None,
-                        tag => self.unknown("claude.rate_limit_info.status", tag).await?,
+                    let status = info["status"].as_str().unwrap_or_default();
+                    if status == protocol.rate_limit_rejected_status {
+                        turn.rate_limit =
+                            Some(info["resetsAt"].as_i64().map(|at| at.saturating_mul(1000)));
+                    } else if protocol
+                        .rate_limit_ok_statuses
+                        .iter()
+                        .any(|ok| ok == status)
+                    {
+                        turn.rate_limit = None;
+                    } else {
+                        self.unknown("claude.rate_limit_info.status", status)
+                            .await?;
                     }
                 }
             }

@@ -1,0 +1,132 @@
+# Original values for everything this plugin knows about Claude Code.
+# The owner overrides individual keys under [harness.claude] in
+# config.toml; this document is the fallback for every key not written
+# there. Keep it in step with the built-in dictionaries in
+# profile_config.rs, which seed the capability declaration.
+
+[launch]
+args = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--permission-prompt-tool",
+    "stdio",
+]
+strict_mcp_flag = "--strict-mcp-config"
+settings_flag = "--settings"
+mcp_config_flag = "--mcp-config"
+append_system_prompt_flag = "--append-system-prompt-file"
+resume_flag = "--resume"
+session_id_flag = "--session-id"
+model_flag = "--model"
+effort_flag = "--effort"
+permission_mode_flag = "--permission-mode"
+plugin_dir_flag = "--plugin-dir"
+allowed_tools_flag = "--allowedTools"
+disallowed_tools_flag = "--disallowedTools"
+subagent_tool = "Task"
+task_deny_tools = ["Monitor"]
+disable_background_tasks_env = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"
+disable_background_tasks_value = "1"
+effort_env = "CLAUDE_CODE_EFFORT_LEVEL"
+
+[models]
+args = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--no-session-persistence",
+    "--safe-mode",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "{\"mcpServers\":{}}",
+]
+initialize_timeout_secs = 12
+terminate_timeout_secs = 3
+claudeai_mcp_env = "ENABLE_CLAUDEAI_MCP_SERVERS"
+documented_aliases = [
+    "best",
+    "fable",
+    "sonnet",
+    "opus",
+    "haiku",
+    "sonnet[1m]",
+    "opus[1m]",
+    "opusplan",
+    "opusplan[1m]",
+]
+documented_ids = [
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+    "claude-fable-5",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-opus-4-8",
+    "claude-opus-4-8[1m]",
+    "claude-opus-4-6",
+    "claude-opus-4-6[1m]",
+    "claude-opus-4-1",
+    "claude-sonnet-5",
+    "claude-sonnet-4-6",
+    "claude-sonnet-4-6[1m]",
+    "claude-sonnet-4-5",
+    "claude-sonnet-4-5-20250929",
+    "claude-haiku-5-5",
+    "claude-haiku-4-5",
+]
+
+[dictionaries]
+permission_modes = [
+    "manual",
+    "auto",
+    "acceptEdits",
+    "plan",
+    "dontAsk",
+    "bypassPermissions",
+]
+efforts = ["low", "medium", "high", "xhigh", "max"]
+
+[files]
+config_dir_env = "CLAUDE_CONFIG_DIR"
+home_dir = ".claude"
+user_config_file = ".claude.json"
+settings_file = "settings.json"
+settings_local_file = "settings.local.json"
+project_settings_dir = ".claude"
+project_mcp_file = ".mcp.json"
+projects_dir = "projects"
+installed_plugins_file = "plugins/installed_plugins.json"
+remote_settings_file = "remote-settings.json"
+managed_files = ["managed-mcp.json", "managed-settings.json", "managed-settings.d"]
+managed_dir_windows = "C:\\Program Files\\ClaudeCode"
+managed_dir_macos = "/Library/Application Support/ClaudeCode"
+managed_dir_linux = "/etc/claude-code"
+history_timeout_secs = 5
+
+[env]
+mcp_token = "ELIOT_CLAUDE_MCP_TOKEN"
+
+[protocol]
+rate_limit_rejected_status = "rejected"
+rate_limit_ok_statuses = ["allowed", "allowed_warning"]
+
+[install]
+exe_stem = "claude"
+version_prefixes = ["claude-code", "claude"]
+roaming_versioned = ["Claude", "claude-code"]
+home_versioned = [".local", "share", "claude", "versions"]
+extra_candidates_windows = [
+    "{roaming}/npm/{exe}",
+    "{local}/Programs/claude/{exe}",
+]
+extra_candidates_unix = ["/usr/local/bin/{exe}"]
+home_bin = [".local", "bin"]
