@@ -187,7 +187,7 @@ Launcher передаёт argv prefix и хвост после `--` отдель
 
 Страница `api.methods` с `include_schemas: true` включает JSON Schema запроса и ответа каждого метода. При достижении лимита в 256 КиБ возвращается курсор `next`, как при достижении лимита числа методов. `swarm_search` отмечает такую страницу как `truncated`.
 
-`cleanup.plan` сохраняет план, `maintenance.run` применяет retention, а отладочный `daemon.panic_test` останавливает процесс. В реестре все три метода имеют `mutates=true`.
+`cleanup.plan` читает текущее состояние, `maintenance.run` применяет retention, а отладочный `daemon.panic_test` останавливает процесс.
 
 The local daemon endpoint record advertises `supports_rpc_intent`. A bridge
 uses `_rpc_intent: "read"` for `swarm_read` and discovery. The authenticated
@@ -296,13 +296,10 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 
 **cleanup**
 - `swarm cleanup plan` — list eligible cleanup candidates with measured bytes.
-- `swarm cleanup apply <PLAN_ID>` — apply one saved cleanup plan.
+- `swarm cleanup apply <PLAN_ID>` — free selected items after refreshing the scope.
 - `swarm cleanup apply-all` — apply cleanup across a scope without a saved plan.
-- `swarm cleanup status <ID>` — read a cleanup job admitted by apply or apply-all.
 
 **artifact**
-- `swarm artifact reconcile <ARTIFACT>` — re-read an unknown artifact as Owner without performing cleanup.
-- For an ended provider check with proven exit and drained readers, ordinary recovery can verify a single session in its original store when the approved deletion had no children. The original cleanup receipt records confirmed absence or returns the still-present session to normal cleanup. Failed readback leaves the outcome unknown; recovery never repeats the uncertain deletion.
 - `swarm artifact register --kind <KIND> --purpose <PURPOSE> <PATH>` — register an artifact directory owned by this Agent generation.
 
 **settings**
@@ -343,8 +340,8 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 **stand**
 - `swarm stand up --root <ROOT>` — initialize a fresh private daemon and scratch Git repository.
 - `swarm stand down <PATH>` — drain the private daemon and delete this stand's files.
-- `swarm stand list` — list registered stands with expiry and liveness status.
-- `swarm stand prune` — tear down expired registered stands.
+- `swarm stand list` — list stands under the default stand root with expiry and liveness status.
+- `swarm stand prune` — tear down expired stands under the default stand root.
 
 **maintenance**
 - `swarm maintenance run` — run one bounded retention pass now and report pruned counts.
@@ -447,10 +444,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
   When the frozen native store can cascade permanent deletion, the Owner must explicitly use
   `swarm delete <AGENT> --native-subtree <GENERATION>` (RPC: `native_subtree: true` and
   `native_subtree_generation: <GENERATION>`). This also authorizes
-  native spawned sessions that were not observed by Swarm. The exact known child artifacts
-  are reserved with the root and only individually confirmed effects are recorded as removed.
-  Manager, automatic, and ordinary artifact cleanup cannot implicitly authorize that cascade.
-  An unknown effect is not retried through another mechanism.
+  native spawned sessions that were not observed by Swarm.
 
 **hierarchy**
 - `swarm reparent --parent <MANAGER> --generation <GENERATION> --parent-generation <PARENT_GENERATION> [AGENT]` — move one Agent subtree, or all children, to another manager (Owner only).

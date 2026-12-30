@@ -229,7 +229,6 @@ pub(crate) fn require_workspace_owner_deletable(tx: &Transaction<'_>, agent: &Ag
     if let Some(workspace) = load_workspace(tx, parse_agent_id(&agent.id)?)?
         && workspace.phase != WorkspacePhase::Removed
     {
-        cleanup::require_workspace_unreserved(tx, &workspace.worktree_path)?;
         if project_assignment::workspace_path_bound(tx, &workspace.worktree_path)? {
             return Err(Error::new(
                 ErrorCode::WorkspacePathBound,
@@ -283,14 +282,6 @@ pub(super) fn require_no_unsettled_workspace_writer(
     connection: &Connection,
     owner: &Agent,
 ) -> Result<()> {
-    if let Some(path) = &owner.workspace
-        && cleanup::workspace_has_unknown_native_session(connection, owner, path)?
-    {
-        return Err(Error::new(
-            ErrorCode::NativeSessionKept,
-            "Unresolved native session custody still requires this workspace",
-        ));
-    }
     // A terminal Agent row does not settle retained process or publisher
     // evidence. The existing Git observer drains separately before cleanup.
     if let Some(blocker) = crate::agent_custody::custody_blocker_tx(
@@ -298,9 +289,7 @@ pub(super) fn require_no_unsettled_workspace_writer(
         parse_agent_id(&owner.id)?,
         false,
         None,
-    )? && !blocker.unknown_artifact
-    {
-        // The shared query puts process/source blockers ahead of artifacts.
+    )? {
         return Err(Error::new(ErrorCode::CustodyUnproven, blocker.detail));
     }
     Ok(())
@@ -334,7 +323,6 @@ fn check_workspace_removal(
     skip_writer_custody: bool,
     next_check: &mut Option<i64>,
 ) -> Result<()> {
-    cleanup::require_workspace_unreserved(connection, &workspace.worktree_path)?;
     // A worktree bound to a current project assignment is never removed,
     // borrowed or not: release the assignment first.
     if assignment_overlaps_workspace(connection, &workspace.worktree_path)? {
@@ -576,9 +564,6 @@ impl Store {
         else {
             return Ok(true);
         };
-        if self.known_artifact_path(&checkout)?.is_some() {
-            return Ok(true);
-        }
         let mut query = db!(self.connection.prepare_cached(
             "SELECT worktree_path FROM workspaces INDEXED BY workspaces_live_path
              WHERE phase<>'removed' AND agent IS NOT NULL"

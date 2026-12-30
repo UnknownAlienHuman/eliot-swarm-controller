@@ -612,7 +612,6 @@ fn restart_after_stall(root: &Path) -> Result<()> {
 /// Validated startup state handed from initialization to the spawn phase.
 struct DaemonRuntime {
     conversion_backup: Option<crate::update_backup::DirectConversion>,
-    pending_catalogues: Vec<eliot_store::ModelCatalogueArtifact>,
     store: crate::rpc_latency::StoreHandle,
     router: Router,
     workspaces: crate::workspaces::WorkspaceManager,
@@ -646,47 +645,6 @@ struct DaemonSupervision {
     policy: Arc<SecretPolicy>,
 }
 
-fn catalogue_reader_owner(
-    row: &eliot_store::ModelCatalogueArtifact,
-) -> Option<eliot_store::ScratchOwner> {
-    let instance = Path::new(&row.path).parent()?.file_name()?.to_str()?;
-    let (_, id) = instance.rsplit_once('-')?;
-    Some(eliot_store::ScratchOwner::Reader {
-        scope: None,
-        reader_id: id.to_owned(),
-    })
-}
-
-/// A settled catalogue proves family exit. Its parent has an independent
-/// receipt for new readers, while legacy readers only have the catalogue.
-fn remove_catalogue_instance(
-    row: &eliot_store::ModelCatalogueArtifact,
-    plan: Option<&eliot_store::ScratchArtifact>,
-) -> eliot_store::ScratchOutcome<'static> {
-    use crate::platform::script_file::{cleanup, directory_identity};
-    use eliot_store::ScratchOutcome;
-
-    if let Some(plan) = plan {
-        let path = Path::new(&plan.artifact.path);
-        if !fs::canonicalize(path).is_ok_and(|p| Some(p.as_path()) == Path::new(&row.path).parent())
-            || !directory_identity(path).is_ok_and(|id| id == plan.artifact.identity)
-        {
-            return ScratchOutcome::Orphan("Reader directory identity changed.");
-        }
-    }
-    cleanup::remove_empty_catalogue_instance(row);
-    if let Some(plan) = plan
-        && !fs::symlink_metadata(&plan.artifact.path)
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    {
-        return ScratchOutcome::Orphan("Reader closed with remaining directory content.");
-    }
-    ScratchOutcome::Removed
-}
-
-/// Validate configuration, recover durable state without replaying external
-/// effects, inventory restart capacity, and load rule seeds. Invalid config
-/// fails startup exactly as before; no long-lived worker starts here.
 async fn initialize_runtime(
     data_dir: &DataDir,
     policy: Arc<SecretPolicy>,
@@ -749,12 +707,9 @@ async fn initialize_runtime(
     })??;
     let restore_root = data_dir.path().to_owned();
     let restore_policy = policy.clone();
-    let (mut store, pending_catalogues) = tokio::task::spawn_blocking(move || {
+    let mut store = tokio::task::spawn_blocking(move || {
         crate::update_backup::recover_runtime_restore(&restore_root, &mut store, &restore_policy)?;
-        // Freeze the ledger before admission. Readers launched by this daemon
-        // retain their own close handles and never enter the maintenance set.
-        let pending = store.recover_model_catalogues()?;
-        Ok::<_, Error>((store, pending))
+        Ok::<_, Error>(store)
     })
     .await
     .map_err(|_| {
@@ -769,33 +724,6 @@ async fn initialize_runtime(
     // independently, and dispatch rechecks the selected registration.
     crate::config::load_project_registration_config(data_dir.path())
         .map_err(startup_config_failure)?;
-    store.interrupt_bulk_cleanup_jobs(now_ms())?;
-    store.orphan_foreign_scratch(now_ms())?;
-    // Native readers have no reattachable process handle after daemon exit.
-    // An interrupted removal can prove absence, never infer a safe retry.
-    for row in store.scratch_inventory(eliot_core::api::ArtifactKind::ReaderScratch)? {
-        // Maintenance still owns the exit check for these boot receipts.
-        if pending_catalogues
-            .iter()
-            .any(|catalogue| catalogue_reader_owner(catalogue).as_ref() == Some(&row.owner))
-        {
-            continue;
-        }
-        let absent = std::fs::symlink_metadata(&row.artifact.path)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        if absent {
-            let plan = store.plan_scratch_removal(&row)?;
-            store.settle_scratch(&plan, eliot_store::ScratchOutcome::Removed, now_ms())?;
-        } else {
-            store.settle_scratch(
-                &row,
-                eliot_store::ScratchOutcome::Orphan(
-                    "Reader process custody ended without a cleanup receipt.",
-                ),
-                now_ms(),
-            )?;
-        }
-    }
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;
     let now = now_ms();
@@ -840,8 +768,6 @@ async fn initialize_runtime(
                 writes: 0,
                 mail: 0,
                 processes: 0,
-                cleanup_plans_deleted: 0,
-                artifact_tombstones_deleted: 0,
                 sweep_incomplete: 0,
                 pages_reclaimed: report.pages_reclaimed,
                 freelist_pages: report.freelist_pages,
@@ -956,7 +882,6 @@ async fn initialize_runtime(
     }
     Ok(DaemonRuntime {
         conversion_backup,
-        pending_catalogues,
         store,
         router,
         workspaces,
@@ -979,7 +904,6 @@ async fn spawn_workers(
 ) -> Result<DaemonSupervision> {
     let DaemonRuntime {
         conversion_backup,
-        pending_catalogues,
         store,
         router,
         workspaces,
@@ -1292,7 +1216,6 @@ async fn spawn_workers(
     ));
 
     let maintenance_router = router.clone();
-    let pending_catalogues = Arc::new(Mutex::new(pending_catalogues));
     let initial_maintenance_config = Arc::new(Mutex::new(Some(daemon_config)));
     let maintenance_store = Arc::clone(&store);
     let maintenance_root = data_dir.path().to_path_buf();
@@ -1306,17 +1229,13 @@ async fn spawn_workers(
         let reporter = maintenance_reporter.clone();
         let initial = Arc::clone(&maintenance_initial);
         let router = maintenance_router.clone();
-        let catalogues = Arc::clone(&pending_catalogues);
         async move {
             let config = match initial.lock().await.take() {
                 Some(config) => config,
                 None => crate::config::load_daemon_config(&data_root)?,
             };
             reporter.running("maintenance");
-            maintenance_worker::run(
-                store, data_root, policy, config, router, shutdown, catalogues,
-            )
-            .await
+            maintenance_worker::run(store, data_root, policy, config, router, shutdown).await
         }
     };
     workers.spawn(crate::daemon::workers::supervise(

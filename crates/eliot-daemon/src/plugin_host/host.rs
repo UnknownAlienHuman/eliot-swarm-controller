@@ -72,9 +72,7 @@ use eliot_core::AgentState;
 use eliot_core::{
     Agent, BatchAck, Command, ContextItem, Error, ErrorCode, ExecutionScope, InjectPoint,
     ProcessExit, ProcessIdentity, Result, SecretPolicy, SourceBatch, SourceGap, SourceGapAck,
-    StderrSource,
-    api::{ArtifactKind, ArtifactView},
-    is_start_verb,
+    StderrSource, is_start_verb,
 };
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, PluginManifest, StderrCapture, StderrView,

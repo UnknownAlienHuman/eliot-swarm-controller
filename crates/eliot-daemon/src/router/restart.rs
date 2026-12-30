@@ -383,9 +383,7 @@ impl Router {
             MODE_DRAIN if self.inner.shutdown_ready.load(Ordering::SeqCst) => {
                 // The exit gate repeats the bounded status checks so a
                 // blocker omitted from the response cannot end the drain.
-                Ok(!self.drain_work(false)?.active
-                    && self.status_blockers().await?.is_empty()
-                    && self.inner.cleanup_worker.lock_recover().is_none())
+                Ok(!self.drain_work(false)?.active && self.status_blockers().await?.is_empty())
             }
             _ => Ok(false),
         }
@@ -396,15 +394,6 @@ impl Router {
         self.inner.operation_cancellation.send_replace(true);
         self.inner.workspaces.stop_all(true).await;
         self.inner.plugin_host.force_all(false).await;
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut progress = self.progress_receiver();
-        let _ = timeout_at(deadline, async {
-            while self.inner.cleanup_worker.lock_recover().is_some() {
-                progress.changed().await?;
-            }
-            Ok::<(), tokio::sync::watch::error::RecvError>(())
-        })
-        .await;
     }
 
     pub(crate) fn background_admission_open(&self) -> bool {
@@ -589,9 +578,6 @@ impl Router {
             return Ok(Some(
                 "boot custody reconciliation is still running".to_owned(),
             ));
-        }
-        if self.inner.cleanup_worker.lock_recover().is_some() {
-            return Ok(Some("admitted cleanup is still running".to_owned()));
         }
         if !store.has_restart_work(lossless, exited)?
             && !self.inner.workspaces.has_owned_processes()

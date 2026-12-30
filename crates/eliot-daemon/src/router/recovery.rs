@@ -118,15 +118,6 @@ impl OwnerBoot {
             },
             OwnerInboxKind::Stuck => match subject.split_once(':') {
                 Some(("command" | "switch" | "update-stop", id)) => return command(id),
-                Some(("artifact", id)) => {
-                    return match store.unknown_cleanup_artifact(id) {
-                        Ok(a) => Ok(Some((a.agent, a.generation))),
-                        Err(e) if matches!(e.code, ErrorCode::NotFound | ErrorCode::BadState) => {
-                            Ok(None)
-                        }
-                        Err(e) => Err(e),
-                    };
-                }
                 Some(("restart-capacity", key)) => key.split_once(":g"),
                 Some(("handoff" | "runtime-adoption" | "runtime-journal", key)) => {
                     key.strip_prefix("agent:").and_then(|s| s.split_once(':'))

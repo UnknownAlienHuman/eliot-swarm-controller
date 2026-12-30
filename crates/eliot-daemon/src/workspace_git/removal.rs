@@ -1,170 +1,21 @@
 //! Prepare worktree removal and history retirement, and verify their outcomes.
 
-#[cfg(windows)]
-use super::cleanup::TerminalCleanupCaches;
-use super::cleanup::WipCoverage;
 use super::repository::{
     Repository, Subject, WorkspaceGit, absent, branch_ref, destination_path, git_path_matches,
     path_text, problem, separate_target, verify_source_common_dir,
 };
-use crate::git_monitor::{GitBinding, GitProbe, canonical_root, git_path_argument, reject_links};
-use crate::platform::script_file::Directory;
-use eliot_core::api::{ArtifactKind, ArtifactView, CleanupGitBinding, is_git_oid};
-use eliot_core::{
-    ErrorCode, Result, WorkspacePhase, WorkspacePreparation, WorkspaceRemovalOutcome,
-};
-use std::{
-    collections::BTreeSet,
-    fmt::Write as _,
-    fs,
-    io::Read,
-    path::{Component, Path, PathBuf},
-    time::Duration,
-};
+use crate::git_monitor::{GitBinding, canonical_root, git_path_argument};
+use crate::platform::script_file::{Directory, cleanup::remove_dir_all};
+use eliot_core::api::is_git_oid;
+use eliot_core::{ErrorCode, Result, WorkspacePreparation, WorkspaceRemovalOutcome};
+use std::{fs, path::Path, time::Duration};
 #[expect(
     clippy::disallowed_types,
     reason = "Workspace Git prepares native commands for authorized worktree effects."
 )]
 use tokio::process::Command;
 use tokio::time::{Instant, sleep_until, timeout_at};
-
-const CLEANUP_REFLOG_BYTES: u64 = 256 * 1024;
-const RETIREMENT_REF_PREFIX: &str = "refs/eliot/retired/commits/";
-// Bound the argument list even with 64-digit OIDs on Windows.
-const RETIREMENT_REF_BATCH: usize = 256;
 const ABSENCE_GRACE: Duration = Duration::from_secs(15);
-
-/// Git removes this worktree-local reflog with the worktree. Check both sides
-/// of each entry, since the first retained entry can name an otherwise
-/// unreachable old HEAD.
-fn cleanup_head_reflog(worktree: &Repository) -> Result<BTreeSet<String>> {
-    let path = worktree.git_dir.join("logs").join("HEAD");
-    let unavailable = || {
-        problem(
-            ErrorCode::MergeProofUnavailable,
-            "worktree HEAD reflog is missing, invalid, or exceeds its read bound",
-        )
-    };
-    reject_links(&path).map_err(|_| unavailable())?;
-    let mut raw = Vec::new();
-    fs::File::open(path)
-        .and_then(|file| file.take(CLEANUP_REFLOG_BYTES + 1).read_to_end(&mut raw))
-        .map_err(|_| unavailable())?;
-    if raw.len() as u64 > CLEANUP_REFLOG_BYTES || !raw.ends_with(b"\n") {
-        return Err(unavailable());
-    }
-    let mut commits = BTreeSet::new();
-    for entry in raw[..raw.len() - 1].split(|byte| *byte == b'\n') {
-        let mut fields = entry.splitn(3, |byte| *byte == b' ');
-        for oid in fields.by_ref().take(2) {
-            let oid = std::str::from_utf8(oid)
-                .ok()
-                .filter(|oid| is_git_oid(oid))
-                .ok_or_else(unavailable)?;
-            if !oid.bytes().all(|byte| byte == b'0') {
-                commits.insert(oid.to_owned());
-            }
-        }
-        if fields.next().is_none() {
-            return Err(unavailable());
-        }
-    }
-    Ok(commits)
-}
-
-pub(crate) fn check_worktree_binding<'a>(
-    artifact: &'a ArtifactView,
-    workspace: &WorkspacePreparation,
-) -> Result<&'a CleanupGitBinding> {
-    let git = artifact
-        .git
-        .as_ref()
-        .ok_or_else(|| problem(ErrorCode::SourceIntegrity, "worktree Git binding absent"))?;
-    // The workspace row passed in is the live binding loaded by agent, so
-    // its paths and branch prove the current tree. Its target generation
-    // advances past the artifact's creation-time fence on resume,
-    // restart-resume and switch; that drift is stale metadata, not a
-    // changed binding.
-    if workspace.worktree_path != artifact.path
-        || workspace.worktree_path != git.worktree
-        || workspace.repo_path != git.repo
-        || workspace.repo_common_dir != git.common
-        || workspace.requested_branch != git.branch
-    {
-        return Err(problem(
-            ErrorCode::IdentityChanged,
-            "worktree binding changed",
-        ));
-    }
-    Ok(git)
-}
-
-/// A Git listing can omit damaged or unreadable admin entries. Reconciliation
-/// needs physical absence of the exact registration saved by the Store.
-pub(crate) struct AbsentWorktreeAdmin {
-    path: PathBuf,
-    ancestor: Directory,
-}
-
-impl AbsentWorktreeAdmin {
-    pub(crate) fn observe(
-        preparation: &WorkspacePreparation,
-        artifact: Option<&ArtifactView>,
-    ) -> Result<Self> {
-        let unproven = || {
-            problem(
-                ErrorCode::CustodyUnproven,
-                "saved Git worktree registration is missing or does not match the workspace",
-            )
-        };
-        let artifact = artifact
-            .filter(|artifact| {
-                artifact.kind == ArtifactKind::Worktree && artifact.agent == preparation.agent
-            })
-            .ok_or_else(unproven)?;
-        let binding = check_worktree_binding(artifact, preparation).map_err(|_| unproven())?;
-        let admin = Path::new(&binding.admin);
-        let worktrees = Path::new(&binding.common).join("worktrees");
-        if binding.admin_identity.trim().is_empty()
-            || !admin.is_absolute()
-            || admin
-                .components()
-                .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
-            || !admin
-                .parent()
-                .is_some_and(|parent| git_path_matches(parent, &worktrees))
-        {
-            return Err(unproven());
-        }
-        let ancestor = observe_worktree_absence(admin)
-            .map_err(|_| {
-                problem(
-                    ErrorCode::CustodyUnproven,
-                    "saved Git worktree admin path is unavailable or unreadable",
-                )
-            })?
-            .ok_or_else(|| {
-                problem(
-                    ErrorCode::CustodyUnproven,
-                    "saved Git worktree admin entry still exists",
-                )
-            })?;
-        Ok(Self {
-            path: admin.to_owned(),
-            ancestor,
-        })
-    }
-
-    pub(crate) fn confirm(&self) -> Result<()> {
-        confirm_worktree_absence(&self.path, &self.ancestor).map_err(|_| {
-            problem(
-                ErrorCode::CustodyUnproven,
-                "saved Git worktree registration absence could not be rechecked",
-            )
-        })
-    }
-}
-
 pub(crate) struct MissingWorktreeRemoval {
     pub(crate) parent: Directory,
     pub(crate) branch_tip: Option<String>,
@@ -177,31 +28,7 @@ pub(crate) enum RemovalBranch<'a> {
     Observed(Option<&'a str>),
 }
 
-pub(crate) struct TerminalCleanupCommand {
-    pub(crate) launch_tip: String,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "The workspace owner dispatches the checked Git cleanup command."
-    )]
-    pub(crate) command: Command,
-    #[cfg(windows)]
-    pub(crate) caches: Option<TerminalCleanupCaches>,
-}
-
-pub(crate) struct WorktreeRetirement {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "The workspace owner runs the prepared retirement ref transaction."
-    )]
-    pub(crate) command: Command,
-    pub(crate) input: String,
-    pub(crate) commits: BTreeSet<String>,
-    pub(crate) new_refs: Vec<(String, String)>,
-}
-
 impl WorkspaceGit {
-    /// Only prepares ordinary, non-force removal. The manager removes explicitly
-    /// allowed scratch after committing `removing`, before calling this method.
     #[expect(
         clippy::disallowed_types,
         reason = "This prepares the authorized non-force worktree removal command."
@@ -210,474 +37,42 @@ impl WorkspaceGit {
         &self,
         preparation: &WorkspacePreparation,
         verified_tip: &str,
+        discard: bool,
         deadline: Instant,
     ) -> Result<Command> {
-        self.prepare_remove_inner(preparation, verified_tip, None, deadline)
-            .await
-    }
-
-    /// Removal command for a checkout covered by a scanned stop-time WIP
-    /// commit. Coverage replaces git's own dirt guard, so the command forces
-    /// removal only after the coverage proof below succeeds.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This prepares the WIP-coverage-proven forced worktree removal command."
-    )]
-    pub(crate) async fn prepare_remove_covered_by_wip(
-        &self,
-        preparation: &WorkspacePreparation,
-        verified_tip: &str,
-        coverage: &WipCoverage<'_>,
-        deadline: Instant,
-    ) -> Result<Command> {
-        self.prepare_remove_inner(preparation, verified_tip, Some(coverage), deadline)
-            .await
-    }
-
-    /// Recheck content under the Agent removal gate and return the exact launch
-    /// branch tip for the retained receipt, independently of the checkout tip.
-    pub(crate) async fn prepare_terminal_cleanup(
-        &self,
-        preparation: &WorkspacePreparation,
-        expected_tip: &str,
-        deadline: Instant,
-    ) -> Result<TerminalCleanupCommand> {
-        if preparation.phase != WorkspacePhase::Removing {
-            return Err(problem(
-                ErrorCode::BadState,
-                "workspace remove requires its removing marker",
-            ));
-        }
-        let cleanup = self
-            .terminal_cleanup_subject(preparation, Some(expected_tip), deadline)
-            .await?;
-        let command = self
-            .prepare_remove_command(&cleanup.subject, false, deadline)
-            .await?;
-        Ok(TerminalCleanupCommand {
-            launch_tip: cleanup.launch_tip,
-            command,
-            #[cfg(windows)]
-            caches: cleanup.caches,
-        })
-    }
-
-    /// The caller owns the repository write reservation and has cleared any
-    /// verified caches. Recheck before either the archive or removal can run.
-    pub(crate) async fn confirm_reserved_terminal_cleanup(
-        &self,
-        preparation: &WorkspacePreparation,
-        expected_tip: &str,
-        launch_tip: &str,
-        deadline: Instant,
-    ) -> Result<()> {
-        let cleanup = self
-            .terminal_cleanup_subject(preparation, Some(expected_tip), deadline)
-            .await?;
-        if cleanup.launch_tip != launch_tip {
+        let subject = self.subject(preparation, Some(deadline)).await?;
+        if subject.head != verified_tip {
             return Err(problem(
                 ErrorCode::IdentityChanged,
-                "launch branch moved before the removal reservation",
+                "worktree tip moved before removal",
             ));
         }
-        #[cfg(windows)]
-        if cleanup.caches.is_some() {
-            return Err(problem(
-                ErrorCode::Dirty,
-                "tagged cache contents changed before removal",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Pin every worktree-local history root, including both sides of each
-    /// retained reflog entry. Ordinary refs can be pruned by external Git.
-    pub(crate) async fn prepare_retirement(
-        &self,
-        preparation: &WorkspacePreparation,
-        expected_tip: &str,
-        deadline: Instant,
-    ) -> Result<WorktreeRetirement> {
-        let subject = self
-            .subject_inner(preparation, Some(deadline), true)
-            .await?;
-        let commits = Self::retirement_commits(&subject, expected_tip)?;
-        let refs: Vec<_> = commits
-            .iter()
-            .map(|oid| format!("{RETIREMENT_REF_PREFIX}{oid}"))
-            .collect();
-        let binding = GitBinding {
-            git_dir: &subject.source.git_dir,
-            common_dir: &subject.source.common_dir,
-        };
-        let invalid = || {
-            problem(
-                ErrorCode::ArchiveCollision,
-                "worktree retirement refs are invalid",
-            )
-        };
-        let mut verified = BTreeSet::new();
-        // Read only pins this checkout needs. The common namespace can grow
-        // independently of the bounded worktree HEAD reflog.
-        for batch in refs.chunks(RETIREMENT_REF_BATCH) {
-            let args: Vec<_> = [
-                "for-each-ref",
-                "--format=%(refname)%09%(objectname)%09%(symref)",
-            ]
-            .into_iter()
-            .chain(batch.iter().map(String::as_str))
-            .collect();
-            let existing = self
-                .git
-                .workspace_command_bound(&subject.source.root, &args, binding, deadline)
-                .await?;
-            if existing.code != 0 {
-                return Err(invalid());
-            }
-            for entry in std::str::from_utf8(&existing.stdout)
-                .map_err(|_| invalid())?
-                .lines()
-            {
-                let (name, value) = entry.split_once('\t').ok_or_else(invalid)?;
-                let oid = name
-                    .strip_prefix(RETIREMENT_REF_PREFIX)
-                    .ok_or_else(invalid)?;
-                let (target, symbolic) = value.split_once('\t').ok_or_else(invalid)?;
-                if target != oid || !symbolic.is_empty() || !commits.contains(oid) {
-                    return Err(invalid());
+        if discard {
+            for args in [
+                &[
+                    "restore",
+                    "--source=HEAD",
+                    "--staged",
+                    "--worktree",
+                    "--",
+                    ".",
+                ][..],
+                &["clean", "-fd", "--", "."][..],
+            ] {
+                let output = self
+                    .git
+                    .workspace_command(&subject.target.root, args, deadline)
+                    .await?;
+                if output.code != 0 {
+                    return Err(problem(
+                        ErrorCode::Dirty,
+                        "Git could not discard the changes",
+                    ));
                 }
-                verified.insert(oid.to_owned());
             }
         }
-        // One transaction handles retries and refuses collisions without
-        // replacing any ref. A successful exit proves all pins were installed.
-        let mut input = String::new();
-        for oid in &commits {
-            let action = if verified.contains(oid.as_str()) {
-                "verify"
-            } else {
-                "create"
-            };
-            writeln!(
-                input,
-                "option no-deref\n{action} {RETIREMENT_REF_PREFIX}{oid} {oid}"
-            )
-            .expect("writing to a String is infallible");
-        }
-        let command = self
-            .git
-            .prepare_workspace_command(
-                &subject.source.root,
-                &["-c", "core.fsync=reference", "update-ref", "--stdin"],
-                binding,
-                deadline,
-            )
-            .await?;
-        Ok(WorktreeRetirement {
-            command,
-            input,
-            new_refs: commits
-                .difference(&verified)
-                .map(|oid| (format!("{RETIREMENT_REF_PREFIX}{oid}"), oid.clone()))
-                .collect(),
-            commits,
-        })
+        self.prepare_remove_command(&subject, deadline).await
     }
-
-    pub(crate) async fn confirm_retired_history(
-        &self,
-        preparation: &WorkspacePreparation,
-        expected_tip: &str,
-        commits: &BTreeSet<String>,
-        deadline: Instant,
-    ) -> Result<()> {
-        let subject = self
-            .subject_inner(preparation, Some(deadline), true)
-            .await?;
-        if Self::retirement_commits(&subject, expected_tip)? != *commits {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "worktree HEAD reflog changed during retirement",
-            ));
-        }
-        Ok(())
-    }
-
-    fn retirement_commits(subject: &Subject, expected_tip: &str) -> Result<BTreeSet<String>> {
-        if subject.head != expected_tip {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "worktree tip moved during retirement",
-            ));
-        }
-        let mut commits = cleanup_head_reflog(&subject.target)?;
-        commits.insert(subject.head.clone());
-        Ok(commits)
-    }
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This prepares the authorized worktree removal command for both modes."
-    )]
-    async fn prepare_remove_inner(
-        &self,
-        preparation: &WorkspacePreparation,
-        verified_tip: &str,
-        covered: Option<&WipCoverage<'_>>,
-        deadline: Instant,
-    ) -> Result<Command> {
-        if preparation.phase != WorkspacePhase::Removing {
-            return Err(problem(
-                ErrorCode::BadState,
-                "workspace remove requires its removing marker",
-            ));
-        }
-        self.prepare_remove_checked(preparation, verified_tip, covered, deadline)
-            .await
-    }
-
-    pub(crate) async fn require_stopped_worktree_retirement<Fut>(
-        &self,
-        preparation: &WorkspacePreparation,
-        expected_tip: &str,
-        deadline: Instant,
-        prove: impl FnOnce(GitProbe, PathBuf, Option<String>) -> Fut,
-    ) -> Result<()>
-    where
-        Fut: std::future::Future<Output = Result<()>>,
-    {
-        let cleanup = self
-            .terminal_cleanup_subject(preparation, Some(expected_tip), deadline)
-            .await?;
-        let subject = &cleanup.subject;
-        let private_refs = self
-            .read(
-                &subject.target.root,
-                &[
-                    "for-each-ref",
-                    "--count=1",
-                    "--format=%(refname)",
-                    "refs/worktree/",
-                    "refs/bisect/",
-                    "refs/rewritten/",
-                ],
-                Some(deadline),
-            )
-            .await?;
-        if !private_refs.is_empty() {
-            return Err(problem(
-                ErrorCode::Busy,
-                "the checkout contains worktree-private Git refs",
-            ));
-        }
-        prove(
-            self.git.clone(),
-            subject.source.common_dir.clone(),
-            subject.branch.clone(),
-        )
-        .await?;
-        self.confirm_subject_mode(preparation, subject, Some(deadline), true)
-            .await
-    }
-
-    pub(crate) async fn require_early_reclaim_merge<Fut>(
-        &self,
-        preparation: &WorkspacePreparation,
-        expected_tip: &str,
-        deadline: Instant,
-        prove: impl FnOnce(GitProbe, PathBuf) -> Fut,
-    ) -> Result<()>
-    where
-        Fut: std::future::Future<Output = Result<()>>,
-    {
-        let subject = self
-            .subject_inner(preparation, Some(deadline), true)
-            .await?;
-        if subject.head != expected_tip {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "worktree tip moved before remote merge proof",
-            ));
-        }
-        prove(self.git.clone(), subject.source.common_dir.clone()).await?;
-        self.confirm_subject_mode(preparation, &subject, Some(deadline), true)
-            .await
-    }
-
-    pub(crate) async fn early_reclaim_archive_matches(
-        &self,
-        preparation: &WorkspacePreparation,
-        expected_tip: &str,
-        deadline: Instant,
-    ) -> Result<bool> {
-        let source = self.source(preparation, Some(deadline)).await?;
-        let archive_ref = format!("refs/eliot/archive/{}", preparation.requested_branch);
-        let output = self
-            .git
-            .workspace_command_bound(
-                &source.root,
-                &[
-                    "for-each-ref",
-                    "--format=%(refname)%00%(objectname)%00%(symref)",
-                    &archive_ref,
-                ],
-                GitBinding {
-                    git_dir: &source.git_dir,
-                    common_dir: &source.common_dir,
-                },
-                deadline,
-            )
-            .await?;
-        if output.code != 0 {
-            return Err(problem(
-                ErrorCode::BranchReadFailed,
-                "worktree archive ref is unreadable",
-            ));
-        }
-        for line in output.stdout.split(|byte| *byte == b'\n') {
-            let mut fields = line
-                .strip_suffix(b"\r")
-                .unwrap_or(line)
-                .split(|byte| *byte == 0);
-            if fields.next() == Some(archive_ref.as_bytes()) {
-                if fields.next() == Some(expected_tip.as_bytes()) && fields.next() == Some(b"") {
-                    return Ok(true);
-                }
-                return Err(problem(
-                    ErrorCode::ArchiveCollision,
-                    "worktree archive ref already identifies different work",
-                ));
-            }
-        }
-        Ok(false)
-    }
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "Workspace Git prepares the fenced archive ref write."
-    )]
-    pub(crate) async fn prepare_early_reclaim_archive(
-        &self,
-        preparation: &WorkspacePreparation,
-        expected_tip: &str,
-        deadline: Instant,
-    ) -> Result<Command> {
-        let source = self.source(preparation, Some(deadline)).await?;
-        let archive_ref = format!("refs/eliot/archive/{}", preparation.requested_branch);
-        self.git
-            .prepare_workspace_command(
-                &source.root,
-                &[
-                    "update-ref",
-                    "--no-deref",
-                    &archive_ref,
-                    expected_tip,
-                    &"0".repeat(expected_tip.len()),
-                ],
-                GitBinding {
-                    git_dir: &source.git_dir,
-                    common_dir: &source.common_dir,
-                },
-                deadline,
-            )
-            .await
-    }
-
-    /// Prove against an independent branch ref in the frozen source, without
-    /// fetching or changing any refs. Recheck both object IDs after ancestry.
-    pub(crate) async fn require_automatic_removal_merge(
-        &self,
-        preparation: &WorkspacePreparation,
-        expected_tip: &str,
-        deadline: Instant,
-    ) -> Result<()> {
-        let source = self.source(preparation, Some(deadline)).await?;
-        let candidate = branch_ref(&preparation.requested_branch);
-        let unproven = || {
-            problem(
-                ErrorCode::MergeProofUnavailable,
-                "local merge proof is unavailable",
-            )
-        };
-        if !is_git_oid(expected_tip)
-            || source
-                .common_dir
-                .join("info/grafts")
-                .try_exists()
-                .map_err(|_| unproven())?
-        {
-            return Err(unproven());
-        }
-
-        let base_name = if let Some(base) = preparation
-            .base_ref
-            .as_deref()
-            .filter(|base| *base != "HEAD" && !is_git_oid(base))
-        {
-            self.read_line(
-                &source.root,
-                &[
-                    "rev-parse",
-                    "--symbolic-full-name",
-                    "--verify",
-                    "--end-of-options",
-                    base,
-                ],
-                Some(deadline),
-            )
-            .await
-        } else {
-            self.read_line(
-                &source.root,
-                &["symbolic-ref", "--quiet", "HEAD"],
-                Some(deadline),
-            )
-            .await
-        }
-        .map_err(|_| unproven())?;
-        if base_name == candidate
-            || !["refs/heads/", "refs/remotes/"]
-                .iter()
-                .any(|prefix| base_name.starts_with(prefix))
-        {
-            return Err(unproven());
-        }
-        let read_oid = async |reference: &str| {
-            self.read_line(
-                &source.root,
-                &["rev-parse", "--verify", "--end-of-options", reference],
-                Some(deadline),
-            )
-            .await
-        };
-        let base = read_oid(&base_name).await?;
-        if !is_git_oid(&base) {
-            return Err(unproven());
-        }
-        let result = self
-            .git
-            .workspace_command(
-                &source.root,
-                &["merge-base", "--is-ancestor", expected_tip, &base],
-                deadline,
-            )
-            .await?;
-        if read_oid(&candidate).await? != expected_tip || read_oid(&base_name).await? != base {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "worktree or base ref moved during merge proof",
-            ));
-        }
-        match result.code {
-            0 => Ok(()),
-            1 => Err(problem(
-                ErrorCode::Unmerged,
-                "managed branch has commits outside its local base",
-            )),
-            _ => Err(unproven()),
-        }
-    }
-
     /// Read back a hand-deleted checkout only after its Git registration is
     /// already gone. Git's remove command can touch a newly present checkout;
     /// the missing-path route must never dispatch it.
@@ -770,84 +165,6 @@ impl WorkspaceGit {
             Some(source),
         )))
     }
-
-    /// Non-force worktree removal command for an offline private stand whose
-    /// daemon lock is held exclusively by cleanup.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This prepares the authorized non-force worktree removal command for stand cleanup."
-    )]
-    pub(crate) async fn prepare_stand_worktree_remove(
-        &self,
-        preparation: &WorkspacePreparation,
-        verified_tip: Option<&str>,
-        deadline: Instant,
-    ) -> Result<Command> {
-        if let Some(tip) = verified_tip {
-            return self
-                .prepare_remove_checked(preparation, tip, None, deadline)
-                .await;
-        }
-        let Some((missing, Some(source))) = self
-            .inspect_missing_remove(preparation, None, deadline)
-            .await?
-        else {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "missing stand worktree registration changed",
-            ));
-        };
-        let path = Path::new(&preparation.worktree_path);
-        let target = git_path_argument(path)?;
-        let command = self
-            .git
-            .prepare_workspace_command(
-                &source.root,
-                &["worktree", "remove", "--", &target],
-                GitBinding {
-                    git_dir: &source.git_dir,
-                    common_dir: &source.common_dir,
-                },
-                deadline,
-            )
-            .await?;
-        confirm_worktree_absence(path, &missing.parent)?;
-        Ok(command)
-    }
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This prepares the authorized non-force worktree removal command."
-    )]
-    async fn prepare_remove_checked(
-        &self,
-        preparation: &WorkspacePreparation,
-        verified_tip: &str,
-        covered: Option<&WipCoverage<'_>>,
-        deadline: Instant,
-    ) -> Result<Command> {
-        let subject = self.subject(preparation, Some(deadline)).await?;
-        if subject.head != verified_tip {
-            return Err(problem(
-                ErrorCode::IdentityChanged,
-                "worktree tip moved before removal",
-            ));
-        }
-        match covered {
-            None => self.require_clean(&subject, deadline).await?,
-            Some(coverage) => {
-                self.require_tracked_covered_by_wip(&subject, coverage, None, deadline)
-                    .await?;
-                self.require_no_ignored_files(&subject.target.root, deadline)
-                    .await?;
-            }
-        }
-        self.confirm_subject(preparation, &subject, Some(deadline))
-            .await?;
-        self.prepare_remove_command(&subject, covered.is_some(), deadline)
-            .await
-    }
-
     #[expect(
         clippy::disallowed_types,
         reason = "This builds a Git worktree removal command after exact checkout verification."
@@ -855,15 +172,10 @@ impl WorkspaceGit {
     async fn prepare_remove_command(
         &self,
         subject: &Subject,
-        force: bool,
         deadline: Instant,
     ) -> Result<Command> {
         let target = git_path_argument(&subject.target.root)?;
-        let mut argv = vec!["worktree", "remove"];
-        if force {
-            argv.push("--force");
-        }
-        argv.extend(["--", &target]);
+        let argv = ["worktree", "remove", "--", &target];
         self.git
             .prepare_workspace_command_with_config_roots(
                 &subject.source.root,
@@ -876,6 +188,41 @@ impl WorkspaceGit {
                 deadline,
             )
             .await
+    }
+
+    /// On Windows Git can unregister a clean checkout before an open file
+    /// stops it from deleting the directory. Never retry Git on that residue.
+    pub(crate) async fn finish_removed_directory(
+        &self,
+        data_root: &Path,
+        preparation: &WorkspacePreparation,
+    ) -> Result<()> {
+        if absent(Path::new(&preparation.worktree_path))? {
+            return Ok(());
+        }
+        let target = destination_path(&preparation.worktree_path)?;
+        let (source, _) = self.removal_source(preparation, None).await?;
+        if self
+            .entries(&source.root, None)
+            .await?
+            .iter()
+            .any(|entry| git_path_matches(&entry.path, &target))
+        {
+            return Err(problem(
+                ErrorCode::Dirty,
+                &format!(
+                    "Git kept {}. Keep or discard the changes.",
+                    preparation.worktree_path
+                ),
+            ));
+        }
+        let root = canonical_root(&path_text(&data_root.join("worktrees"))?)?;
+        remove_dir_all(root, &target).map_err(|error| {
+            problem(
+                ErrorCode::Busy,
+                &format!("{}: {error}", preparation.worktree_path),
+            )
+        })
     }
 
     /// Call only after confirmed mutator quiescence. Present/partial/conflicting
@@ -898,7 +245,6 @@ impl WorkspaceGit {
     pub(crate) async fn verify_absent_removal(
         &self,
         preparation: &WorkspacePreparation,
-        artifact: Option<&ArtifactView>,
     ) -> Result<WorkspaceRemovalOutcome> {
         let path = Path::new(&preparation.worktree_path);
         let Some(parent) = observe_worktree_absence(path)? else {
@@ -907,13 +253,11 @@ impl WorkspaceGit {
                 "the managed worktree directory exists",
             ));
         };
-        let admin = AbsentWorktreeAdmin::observe(preparation, artifact)?;
         confirm_worktree_absence_after_grace(path, &parent, None).await?;
         let outcome = self
             .inspect_removed(preparation, RemovalBranch::Absent)
             .await?;
         confirm_worktree_absence(path, &parent)?;
-        admin.confirm()?;
         Ok(outcome)
     }
 
@@ -923,17 +267,14 @@ impl WorkspaceGit {
         &self,
         preparation: &WorkspacePreparation,
         expected_tip: Option<&str>,
-        artifact: Option<&ArtifactView>,
     ) -> Result<Option<eliot_store::RemovalEvidence>> {
         let path = Path::new(&preparation.worktree_path);
         if let Some(parent) = observe_worktree_absence(path)? {
-            let admin = AbsentWorktreeAdmin::observe(preparation, artifact)?;
             confirm_worktree_absence_after_grace(path, &parent, None).await?;
             let outcome = self
                 .inspect_removed(preparation, RemovalBranch::Observed(expected_tip))
                 .await?;
             confirm_worktree_absence(path, &parent)?;
-            admin.confirm()?;
             return Ok(Some(eliot_store::RemovalEvidence::Absent(outcome)));
         }
         let repository = self.repository(&preparation.worktree_path, None).await?;

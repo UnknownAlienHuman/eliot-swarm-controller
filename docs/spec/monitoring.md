@@ -234,10 +234,8 @@ report the cumulative number observed and exited as children for that Agent
 generation and scope. These counts survive child-row retention. An upgraded
 Store seeds them from the child rows it still holds.
 
-After terminal settlement and custody drain, the plugin host removes its
-registered instance directory if it is empty and records the removal in the
-artifact ledger. Nonempty generation instance directories follow the configured
-[cleanup age](configuration.md#daemon-and-automation-settings).
+The plugin host removes an empty instance directory on exit. Old Runtime
+temporary directories are removed only when the runtime no longer uses them.
 
 Process exit does **not** immediately imply session/turn loss. It races buffered stdout
 and final native events:
@@ -1035,21 +1033,7 @@ automation for Owner review. Maintenance also pauses a task-bearing launch's exa
 unresolved probe once the bound generation ends and its native custody drains, or
 after the Owner resolves the exact inactive turn. It preserves the Agent, turn and
 workspace. An uncertain probe is never replayed.
-An unknown cleanup artifact keeps deletion fenced. Probe recovery attempts
-each ended probe once per start and logs one
-`daemon.provider_probe_recovery_failed` line per blocked artifact once
-process and source custody have drained. A live custody blocker takes
-priority and is eligible for the bounded drain wait. The same blocked
-artifact also appears in the Owner inbox as a `stuck` item with subject
-`artifact:<id>`, reason `provider_probe_artifact_unknown`, the exact
-`swarm artifact reconcile <id>` command (`--release-custody "<reason>"`
-for a native session), and a structured `artifact.reconcile` choice;
-recovery never settles the uncertain effect itself. The startup recovery
-attempt already establishes the wait, so the item is exempt from the
-second liveness sample other `stuck` items need: the sweep skips the
-fenced artifact and no `daemon.liveness_stuck` line is emitted for it.
-After the Owner reconciles the artifact, the next recovery run deletes
-the ended probe.
+Probe cleanup waits for the reader and process to exit. It does not need an artifact record.
 If a minimal request cannot be prepared safely for the frozen profile, the daemon
 paces background preparation with a five-minute defer. The persisted deadline
 for a fresh launch and the admission budget stay available. A maintenance probe

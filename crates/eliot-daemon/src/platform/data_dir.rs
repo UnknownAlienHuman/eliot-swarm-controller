@@ -5,12 +5,12 @@ use eliot_client::data_dir::check_acl_repair_target;
 use eliot_client::data_dir::{
     AGENT_ROOT_LOCATOR, DAEMON_INFO_FILE, DATA_DIR_ACL_UNREPAIRABLE_LOCATION,
     DATA_DIR_OWNER_LOCATION, OWNER_STOP_FILE, OWNER_TOKEN_FILE, SUPERVISOR_IMAGE, absolute_path,
-    default_data_dir, read_existing_owner_token, read_only_stand_exists, refuse_package_redirected,
+    read_existing_owner_token, read_only_stand_exists, refuse_package_redirected,
     refuse_unverified_write, repairable_data_dir_acl, selected_root_pointer_dir, unavailable,
     unsafe_data_dir_error, validate_private_root, validate_text,
 };
 pub(crate) use eliot_client::data_dir::{read_private_bytes, validate_private_file};
-use eliot_client::{DaemonInfo, ForeignDataDirAce, resolve_data_dir};
+use eliot_client::{DaemonInfo, ForeignDataDirAce};
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -664,51 +664,6 @@ pub(crate) fn write_agent_root_locator(artifact_root: &Path, data_root: &Path) -
         .filter(|root| root.len() <= MAX_SELECTED_ROOT_BYTES)
         .ok_or_else(|| unavailable("Agent daemon directory cannot be recorded"))?;
     replace_file_atomically(artifact_root, AGENT_ROOT_LOCATOR, root.as_bytes(), true)
-}
-
-/// Every daemon root this process could resolve as its own: the resolved
-/// root, `ELIOT_HOME`, the durable selection and the default, from the
-/// environment and from the account's fixed profile location alike.
-pub(crate) fn protected_daemon_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    roots.extend(resolve_data_dir(None).ok());
-    roots.extend(
-        std::env::var_os("ELIOT_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from),
-    );
-    roots.extend(default_data_dir().ok());
-    roots.extend(
-        selected_root_pointer_dir()
-            .ok()
-            .and_then(|dir| protected_selection(&dir)),
-    );
-    #[cfg(windows)]
-    if let Ok(local) = eliot_client::platform::windows::account_local_app_data() {
-        roots.push(local.join("Eliot"));
-        roots.extend(protected_selection(&local.join("Eliot-bootstrap")));
-    }
-    #[cfg(unix)]
-    if let Ok(home) = eliot_client::platform::unix::account_home() {
-        roots.push(home.join(".local").join("share").join("eliot"));
-        roots.extend(protected_selection(
-            &home.join(".config").join("eliot-bootstrap"),
-        ));
-    }
-    roots
-}
-
-/// The selected root named by a pointer, read without the private-file
-/// checks that gate using it: an unsafe pointer must never reduce protection.
-fn protected_selection(pointer_dir: &Path) -> Option<PathBuf> {
-    let pointer = pointer_dir.join("selected-data-dir");
-    let metadata = fs::symlink_metadata(&pointer).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_SELECTED_ROOT_BYTES as u64 {
-        return None;
-    }
-    let text = String::from_utf8(fs::read(&pointer).ok()?).ok()?;
-    let path = PathBuf::from(text.trim());
-    path.is_absolute().then_some(path)
 }
 
 /// Create or validate a private data directory before an explicit first use.

@@ -177,33 +177,6 @@ mod writer {
 
         pub(crate) struct RetentionWait<'a>(pub &'a str, pub Option<&'a OwnerWait>);
 
-        pub(crate) struct PlanScratch<'a>(pub &'a eliot_store::ScratchArtifact);
-
-        impl Write for PlanScratch<'_> {
-            type Output = eliot_store::ScratchArtifact;
-            fn commit(self, store: &mut Store, _: i64) -> Result<Self::Output> {
-                store.plan_scratch_removal(self.0)
-            }
-        }
-
-        pub(crate) struct RemovedInstance<'a>(pub &'a eliot_core::api::ArtifactView);
-
-        impl Write for RemovedInstance<'_> {
-            type Output = ();
-            fn commit(self, store: &mut Store, _: i64) -> Result<()> {
-                store.settle_empty_plugin_instance_removal(self.0)
-            }
-        }
-
-        pub(crate) struct CreatedArtifact(pub eliot_core::api::ArtifactView);
-
-        impl Write for CreatedArtifact {
-            type Output = ();
-            fn commit(self, store: &mut Store, _: i64) -> Result<()> {
-                store.record_created_artifact(self.0)
-            }
-        }
-
         impl Write for RetentionWait<'_> {
             type Output = ();
             fn commit(self, store: &mut Store, now: i64) -> Result<()> {
@@ -277,10 +250,7 @@ mod writer {
             }
         }
     }
-    pub(crate) use prepared::{
-        CreatedArtifact, PlanScratch, ProbeWrite, RemovedInstance, RetentionWait, StallSubject,
-        StallWrite,
-    };
+    pub(crate) use prepared::{ProbeWrite, RetentionWait, StallSubject, StallWrite};
 
     // A declaration exposes exactly one Store operation. Callers supply only
     // its arguments. A semicolon in the argument list injects the commit-side
@@ -300,20 +270,8 @@ mod writer {
         use std::{
             collections::{BTreeMap, HashSet},
             future::Future,
-            sync::Arc,
             time::Instant,
         };
-
-        type ReservedCleanup = (
-            CleanupPlan,
-            CleanupApplyResponse,
-            Option<std::sync::Arc<Vec<String>>>,
-        );
-        type AgentDeleteAttempt = (
-            CleanupApplyRequest,
-            CleanupApplyResponse,
-            std::sync::Arc<Vec<String>>,
-        );
 
         // The admission gate exposes explicit consistency checks, never a Store
         // reference. Shared helpers also run on an offline Store or a projection.
@@ -322,11 +280,7 @@ mod writer {
         macro_rules! check {
         ($s:ident, is_write_faulted) => { $s.store.last_write_faulted() };
         ($s:ident, ensure_committed_reads) => { $s.statement()?.current().ensure_committed_reads() };
-        // Discovery coverage and retained paths live on the writer connection.
-        ($s:ident, cleanup_listing_snapshot, $($arg:ident),*) => { $s.statement()?.current().cleanup_listing_snapshot($($arg),*) };
         ($s:ident, projection_revision) => { $s.statement()?.current().projection_revision() };
-        ($s:ident, reserve_worktree_cache, $($arg:ident),*) => { $s.statement()?.writer().reserve_worktree_cache($($arg),*) };
-        ($s:ident, reserve_worktree_scratch, $($arg:ident),*) => { $s.statement()?.writer().reserve_worktree_scratch($($arg),*) };
         // These checks require a healthy writer and autocommit. Run their
         // SQL on a pooled autocommit reader and fence both sides of the read.
         ($s:ident, require_task_workspace_creation, $($arg:ident),*) => { $s.checked_read(|reader| reader.require_task_workspace_creation($($arg),*)) };
@@ -360,19 +314,14 @@ mod writer {
             turns_with_unknown_commands(agent: &str, generation: i64, turn_ids: &[String], memory_unknown: &[String]) -> Result<HashSet<String>>;
             workflow_definition() -> Result<WorkflowGetResponse>;
             agent_in_scope(caller: &Agent, target_id: &str) -> Result<bool>;
-            cleanup_job_receipt(principal: &str, id: &str) -> Result<CleanupJobReceipt>;
             direct_launch_intent(principal: &str, id: &str) -> Result<Option<LaunchIntentView>>;
             generation_start_command(agent: &str, generation: i64) -> Result<Option<Command>>;
             get_turn(agent: &str, generation: i64, turn_id: &str) -> Result<Option<Turn>>;
             handoff_predecessor_generation(successor: &str, successor_generation: i64, predecessor: &str) -> Result<Option<i64>>;
             mail_mailbox_high_water(principal: &str, agent: Option<&str>) -> Result<i64>;
             native_children_revision(manager: &str, generation: i64) -> Result<Option<i64>>;
-            #[cfg(windows)]
-            task_cache_workspace_quiescent(row: &TaskWorkspaceCustodyRow) -> Result<bool>;
             task_card_message(agent: &Agent) -> Result<Option<Command>>;
             worktree_branch_base(workspace: &str) -> Result<Option<(String, String)>>;
-            #[cfg(windows)]
-            agent_cache_workspace_quiescent(preparation: &eliot_core::WorkspacePreparation) -> Result<bool>;
             agent_has_active_stop(agent: &str, generation: i64) -> Result<bool>;
             attention_owner_input_after(agent: &str, generation: i64, turn: &str, after: i64) -> Result<bool>;
             attention_owner_notice_exists(incident_id: &str) -> Result<bool>;
@@ -382,10 +331,6 @@ mod writer {
             catalogue_auth_fingerprint() -> Result<String>;
             check_owner_decision(item: &OwnerInboxItemRef, action_id: &str, now: i64) -> Result<()>;
             check_task_turn_dispatch(admission: &TaskTurnAdmission) -> Result<()>;
-            cleanup_agent_quiescent(artifact: &ArtifactView) -> Result<bool>;
-            cleanup_artifact_matches_registration(artifact: &ArtifactView) -> Result<bool>;
-            cleanup_authorized(principal: &str, artifact: &ArtifactView) -> Result<bool>;
-            cleanup_listing_snapshot(saved_snapshot: Option<i64>, include_owner_issues: bool) -> Result<(i64, Vec<CleanupInventoryIssue>)>;
             command_still_stuck(subject: &str, reason: &str, now: i64) -> Result<bool>;
             current_workflow_policy() -> Result<AcceptedWorkflowPolicy>;
             due_task_infra_probe(task: &str, now: i64) -> Result<Option<TaskInfraProbe>>;
@@ -394,7 +339,6 @@ mod writer {
             #[cfg(windows)]
             exited_agent_job_namespace(agent: &str, generation: i64) -> Result<Option<String>>;
             failed_generation_exit_basis(agent: &str, generation: i64) -> Result<Option<String>>;
-            frozen_native_delete_artifacts(producer: &Agent, reserved: bool) -> Result<Vec<eliot_core::api::CleanupNativeChild>>;
             get_agent(id: &str) -> Result<Option<Agent>>;
             get_agent_owner_rules_delivery(id: &str) -> Result<Option<OwnerRulesDeliveryView>>;
             get_agent_token(agent: &str, generation: i64) -> Result<Option<String>>;
@@ -415,8 +359,6 @@ mod writer {
             has_restart_work(lossless: bool, exited: &[(String, i64)]) -> Result<bool>;
             is_restart_resume_intent(command_id: &str) -> Result<bool>;
             is_write_faulted() -> bool;
-            known_artifact_path(path: &str) -> Result<Option<ArtifactView>>;
-            known_native_session_artifact(agent: &str, path: &str) -> Result<Option<ArtifactView>>;
             launch_task_receipt(launch: &SubmitCommand) -> Result<Option<TaskMutationResponse>>;
             list_source_states(agent: &str, generation: i64) -> Result<Vec<Value>>;
             local_check_receipt(run: &TaskCheckRun) -> Result<Option<TaskCheckReceipt>>;
@@ -427,7 +369,6 @@ mod writer {
             next_task_export(after: &str, retry_blocked: bool) -> Result<Option<TaskExport>>;
             owned_exit_proof(agent: &str, generation: i64) -> Result<OwnedExitProof>;
             owner_task_action_receipt(id: &str, action: &OwnerAction) -> Result<Option<Value>>;
-            owns_native_session(artifact: &ArtifactView) -> Result<bool>;
             preflight_workspace_launch_resolution(principal: &str, request: &CommandResolveRequest, preparation: &WorkspacePreparation, now: i64) -> Result<Option<CommandResolveResponse>>;
             process_loss_resume_evidence(agent: &str, generation: i64, event_seq: i64) -> Result<bool>;
             process_loss_send_held(id: &str) -> Result<bool>;
@@ -441,10 +382,6 @@ mod writer {
             replay_project_transfer(request: &ProjectTransferRequest, now: i64) -> Result<Option<ProjectTransferResult>>;
             require_project_manager_task(principal: &str, task_id: &str) -> Result<()>;
             require_task_workspace_creation(scope: &CommandScope, now: i64) -> Result<()>;
-            #[cfg(windows)]
-            reserve_worktree_cache(path: &str, scope: &eliot_core::ExecutionScope, expected_identity: &str) -> Result<Option<Arc<String>>>;
-            #[cfg(windows)]
-            reserve_worktree_scratch(workspace: &eliot_core::WorkspacePreparation, expected: &WorktreeScratchBinding) -> Result<Option<Arc<String>>>;
             restart_command_blockers(limit: i64) -> Result<Vec<RestartCommandBlocker>>;
             restart_exited_agents(owned: &[(String, i64)]) -> Result<Vec<(String, i64)>>;
             restart_send_parked(id: &str) -> Result<bool>;
@@ -465,51 +402,7 @@ mod writer {
             task_source_runtime(scope: &CommandScope) -> Result<Option<CommandScope>>;
             task_launch_binding(task: &str) -> Result<Option<TaskLaunchBinding>>;
             trigger_definition_at(trigger_id: &str, rev: i64) -> Result<TriggerDefinition>;
-            verify_child_cleanup_manager(expected: &ChildCleanupJob) -> Result<()>;
-            workspace_removal_eligibility(agent: &str, now: i64) -> Result<WorkspacePreparation>;
         }
-        impl super::StoreAdmission<'_> {
-            /// Check the current binding and publish the observation in one
-            /// statement so a newly bound catalogue is not reported as orphaned.
-            pub(crate) fn report_model_catalogue(
-                &mut self,
-                path: &str,
-                reason: &str,
-                observed_identity: Option<&str>,
-            ) -> Result<()> {
-                self.change(|store| {
-                    if let Some(identity) = observed_identity
-                        && store.model_catalogue_bound(path, identity)?
-                    {
-                        return Ok(());
-                    }
-                    store.report_model_catalogue(path, reason);
-                    Ok(())
-                })
-            }
-
-            pub(crate) fn cleanup_apply_replay(
-                &self,
-                principal: &str,
-                id: &str,
-                method: &str,
-                payload: &Value,
-            ) -> Result<Option<CleanupApplyResponse>> {
-                self.snapshot()?
-                    .cleanup_replay(principal, id, method, payload)
-            }
-            pub(crate) fn cleanup_bulk_replay(
-                &self,
-                principal: &str,
-                id: &str,
-                method: &str,
-                payload: &Value,
-            ) -> Result<Option<CleanupJobStatus>> {
-                self.snapshot()?
-                    .cleanup_replay(principal, id, method, payload)
-            }
-        }
-
         /// The only accepted first input is the one prepared for this exact
         /// generation's retained rules and the command's original text.
         pub(crate) struct PreparedInput<'a> {
@@ -782,9 +675,6 @@ mod writer {
             attach_chats(principal: &str, request: &ChatAttachRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
             background_wake_finish(id: &str, generation: i64, command_id: Option<&str>, final_state: &str, now: i64) -> Result<bool>;
             background_wake_mark_delivery_pending(id: &str, generation: i64, command_id: &str, verb: &str) -> Result<bool>;
-            begin_automatic_cleanup_apply(request: &CleanupApplyRequest, now: i64) -> Result<ReservedCleanup>;
-            begin_cleanup_apply(principal: &str, request: &CleanupApplyRequest, now: i64, job: bool) -> Result<ReservedCleanup>;
-            reconcile_cleanup_receipt(principal: &str, request: &CleanupApplyRequest) -> Result<Option<(CleanupPlan, CleanupApplyResponse)>>;
             begin_integration_check(id: &str, run: &TaskCheckRun, environment_digest: &str, diagnostic_digest: &str, receipt: &mut TaskCheckReceipt, now: i64) -> Result<Option<String>>;
             begin_integration_push(id: &str, qualified: TaskPushTarget<'_>, sender_boot: &str, ci_observed_at: Option<i64>, now: i64) -> Result<TaskPushAdmission>;
             #[cfg(any(windows, target_os = "linux"))]
@@ -865,20 +755,12 @@ mod writer {
             put_session_usage_sample(agent: &str, generation: i64, turn_id: Option<&str>, usage: eliot_core::SessionUsage, now: i64) -> Result<eliot_core::SessionUsage>;
             put_tool_batch_group(batches: Vec<ReadyToolBatch>, now: i64) -> Vec<Result<BatchCommit>>;
             queue_fact_note(event: &Event, kind: &str, text: &str, id: Option<&str>, now: i64) -> Result<Change<Option<String>>>;
-            recognize_registered_cargo_target(existing: &ArtifactView, discovered: &ArtifactView) -> Result<()>;
-            reconcile_cleanup_artifact(observed: &ArtifactView, request: &ArtifactReconcileRequest, absent: bool, now: i64) -> Result<ArtifactView>;
             reconcile_command_evidence(ids: &[String], now: i64) -> Result<Vec<Event>>;
             reconcile_task_replacement(input: &TaskClaimInput, now: i64) -> Result<Vec<Event>>;
-            record_automatic_cleanup(data: Value, now: i64) -> Result<Event>;
-            record_cleanup_sweep_decisions(total: usize, entries: &[(String, i64, String)], now: i64) -> Result<Option<Event>>;
             record_controlled_source_gap(gap: SourceGap, can_continue: bool, now: i64) -> Result<Change<SourceGapAck>>;
             record_git_observation(agent: &str, generation: i64, snapshot: &GitSnapshot, hints: &[FileChangeHint], through: u64, now: i64, checkpoint: bool) -> Result<Vec<Event>>;
             record_harness_check_passed(harness: &str, version: &str, profile: &str, now: i64) -> Result<()>;
             record_integration_rebuild(prepared: PreparedIntegrationRebuild, now: i64) -> Result<Vec<Event>>;
-            record_known_artifact(artifact: ArtifactView) -> Result<()>;
-            create_model_catalogue(row: &mut ModelCatalogueArtifact, create: impl FnOnce() -> Result<String>) -> Result<()>;
-            plan_model_catalogue_removal(row: &ModelCatalogueArtifact) -> Result<bool>;
-            settle_model_catalogue(row: &ModelCatalogueArtifact, confirm: fn(&ModelCatalogueArtifact) -> Result<()>) -> Result<ModelCatalogueSettlement>;
             record_launch_owner_rules_delivery(command_id: &str, view: &OwnerRulesDeliveryView) -> Result<bool>;
             record_local_check_outcome(run: &TaskCheckRun, outcome: TaskCheckOutcome, now: i64) -> Result<()>;
             record_native_child_source_gap(producer: &str, producer_generation: i64, gap: SourceGap, now: i64) -> Result<Change<SourceGapAck>>;
@@ -899,7 +781,6 @@ mod writer {
             recover_harness_logins(now: i64, gone: &[AuthConsoleIdentity]) -> Result<Vec<Event>>;
             set_supervisor_wait(subject: &str, wait: Option<&OwnerWait>, now: i64) -> Result<()>;
             recover_writer(now: i64) -> Result<bool>;
-            register_artifact(principal: &str, request: &ArtifactRegisterRequest, path: &str, identity: &str, now: i64) -> Result<ArtifactView>;
             register_native_child(producer: &str, producer_generation: i64, request: ChildRegistration, now: i64) -> Result<Change<ChildRegistrationAck>>;
             reject_workspace_resume(command_id: &str, error_outcome: &Value, now: i64) -> Result<Change<Command>>;
             release_expired_provider_holds(now: i64, limit: usize) -> Result<Vec<eliot_core::Event>>;
@@ -908,14 +789,12 @@ mod writer {
             request_harness_login(harness: &str, revision: Option<&str>, manual: bool, supported: bool, now: i64) -> Result<AuthLoginStatus>;
             request_workspace_cancel(stop_command: &str, start_command: &str, target_generation: i64, now: i64) -> Result<Change<WorkspacePreparation>>;
             queue_automatic_handoff(candidate: &AutomaticHandoff, withheld_fresh_session: bool, now: i64) -> Result<Change<Option<SwitchResponse>>>;
-            reserve_native_recovery(principal: &str, request: &CleanupApplyRequest, plan: &CleanupPlan, response: &CleanupApplyResponse) -> Result<Option<Arc<Vec<String>>>>;
             queue_switch(principal: &str, request: &SwitchRequest, owner_process: Option<&OwnerProcess>, now: i64) -> Result<Change<SwitchResponse>>;
             reserve_task_workspace(scope: &CommandScope, input: &WorkspacePreparationInput, handoff: Option<&TaskWorkspaceHandoff>, now: i64) -> Result<TaskWorkspaceCustody>;
             resolve_command_with_absent_removal(request: &CommandResolveRequest, preparation: &WorkspacePreparation, outcome: &eliot_core::WorkspaceRemovalOutcome, now: i64) -> Result<Change<CommandResolveResponse>>;
             resolve_command(principal: &str, request: &CommandResolveRequest, now: i64) -> Result<Change<CommandResolveResponse>>;
             resolve_command_with_workspace_launch_cleanup(principal: &str, request: &CommandResolveRequest, preparation: &WorkspacePreparation, cleanup: &WorkspaceLaunchCleanup, now: i64) -> Result<Change<CommandResolveResponse>>;
             resolve_turn(principal: &str, request: &TurnResolveRequest, proof: Option<&TurnInactiveProof>, now: i64) -> Result<Change<TurnResolveResponse>>;
-            retain_cleanup_plan(principal: &str, plan: &CleanupPlan) -> Result<()>;
             retire_observer_sources(now: i64) -> Result<Vec<Event>>;
             set_check_cleanup_wait(run: &TaskCheckRun, detail: &str, now: i64) -> Result<()>;
             set_check_custody_wait(id: &str, waiting: bool, now: i64) -> Result<()>;
@@ -925,11 +804,8 @@ mod writer {
             set_source_health(update: SourceHealthUpdate, now: i64) -> Result<Change<SourceHealthUpdate>>;
             set_workspace_process_source_status(agent: &str, target_generation: i64, health: &str, closed: bool, now: i64) -> Result<Vec<Event>>;
             settle(id: &str, state: CommandState, outcome: Option<Value>, now: i64) -> Result<Change<Command>>;
-            settle_cleanup_item(principal: &str, request: &CleanupApplyRequest, response: &mut CleanupApplyResponse, artifact: &ArtifactView, outcome: &CleanupItemOutcome, preserved_archive: Option<&str>) -> Result<()>;
             settle_pending_aux_report(task_id: &str, now: i64) -> Result<Vec<Event>>;
             settle_historical_turn(captured: &HistoricalTurn, status: TurnResolveStatus, now: i64) -> Result<Vec<Event>>;
-            settle_native_session_readback(observed: &ArtifactView, present: bool, now: i64) -> Result<()>;
-            settle_missing_generation_directory(observed: &ArtifactView, now: i64) -> Result<ArtifactView>;
             settle_observe_detach(command_id: &str, result: Value, now: i64) -> Result<Change<Command>>;
             settle_recovered_turn(captured: &Agent, binding: &ActiveTurnRecovery, outcome: RecoveredTurn, now: i64) -> Result<Vec<Event>>;
             settle_stop_after_proven_exit(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
@@ -944,7 +820,6 @@ mod writer {
             submit(principal: &str, request: SubmitCommand, now: i64) -> Result<Admission>;
             submit_claimed_attention_command(principal: &str, request: SubmitCommand, preparation: Option<WorkspacePreparationInput>, restart_send: Option<&str>, agent: &str, generation: i64, reaction: &AttentionStep, now: i64) -> Result<Option<(Admission, Event)>>;
             submit_command_group(items: Vec<CommandSubmitGroupItem>, now: i64) -> Vec<Result<Admission>>;
-            submit_manager_worktree_cleanup(principal: &str, apply_id: &str, artifact_id: &str, request: &SubmitCommand, now: i64) -> Result<Admission>;
             submit_restart_resume(request: SubmitCommand, continuation_brief: bool, now: i64) -> Result<Admission>;
             submit_task_fact(scope: &CommandScope, credential_digest: &str, kind: TaskFactKind, request: &TaskFactRequest, committed_diff: Result<()>, now: i64) -> Result<Change<TaskFactReceipt>>;
             submit_task_verdict(scope: &CommandScope, credential_digest: &str, request: &TaskVerdictRequest, now: i64) -> Result<Change<TaskMutationResponse>>;
@@ -953,7 +828,6 @@ mod writer {
             sync_runtime_journal_wait(scope: &eliot_core::ExecutionScope, blocked: bool, now: i64) -> Result<()>;
             tag_agents(principal: &str, request: &ChatTagRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
             trigger_firing_needs_dispatch(trigger: TriggerAdmission<'_>) -> Result<bool>;
-            update_cleanup_job(principal: &str, id: &str, method: &str, result: Value, finished_at: Option<i64>) -> Result<()>;
         }
 
         macro_rules! writes {
@@ -995,15 +869,12 @@ mod writer {
             hold_unsent_publication(id: &str, reason: &str, error: &Error;) -> Vec<Event>;
             wait_for_integration_origin(id: &str, reason: &str;) -> Vec<Event>;
             release_interrupted_harness_checks(now: i64) -> Vec<String>;
-            record_known_artifact(artifact: ArtifactView) -> ();
             admit_live_task_mail(attached: &CommandScope, delivery: &str;) -> Option<(TaskTurnAdmission, TaskTurnAction)>;
-            update_cleanup_job(principal: &str, id: &str, method: &str, result: Value, finished_at: Option<i64>) -> ();
             edit_extension_config(request: &ConfigEditRequest;) -> ConfigGetResponse;
             prepare_settings_history(previous_revision: Option<&str>, current_revision: &str, changed_sections: &[SettingsSection], author: &str; route_update: Option<SettingsRouteUpdate>) -> i64;
             reconcile_project_registrations(principal: &str, inputs: &[ProjectRegistrationInput];) -> Change<(Vec<ProjectRegistrationView>, bool)>;
             reconcile_settings_history(current_revision: Option<&str>) -> ();
             remove_project_registrations(ids: &[String]) -> ();
-            settle_project_cleanup(request: &CleanupApplyRequest, response: &CleanupApplyResponse) -> ();
             settle_settings_history(revision: i64, status: SettingsHistoryStatus) -> ();
             upsert_project_registration(principal: &str, input: &ProjectRegistrationInput;) -> Change<(ProjectRegistrationView, bool)>;
             ensure_background_wake_indexes() -> ();
@@ -1039,9 +910,8 @@ mod writer {
             record_integration_process(id: &str, process: &ProcessIdentity) -> ();
             close_task_integration_sender(id: &str) -> ();
             clear_integration_process(id: &str) -> ();
-            integration_cleanup(id: &str;) -> Option<(IntegrationCustody, ScratchArtifact)>;
-            retain_integration_cleanup(id: &str, cause: &Error;) -> ();
-            complete_integration_cleanup(row: &ScratchArtifact;) -> ();
+            integration_cleanup(id: &str) -> Option<IntegrationCustody>;
+            complete_integration_cleanup(id: &str) -> ();
             record_task_workspace_process(scope: &CommandScope, process: &ProcessIdentity;) -> ();
             acknowledge_interrupt(id: &str, reported_command: Option<&str>, reported_turn: Option<&str>, still_queued: Option<&Value>;) -> Vec<Event>;
             acknowledge_task_export_notice(notice: &TaskExportNotice) -> ();
@@ -1054,7 +924,6 @@ mod writer {
             background_wake_delivery_pre_admission_failure(id: &str, generation: i64, now: i64) -> bool;
             background_wake_finish(id: &str, generation: i64, command_id: Option<&str>, final_state: &str, now: i64) -> bool;
             background_wake_prune(now: i64, limit: usize) -> usize;
-            begin_cleanup_apply(principal: &str, request: &CleanupApplyRequest; job: bool) -> ReservedCleanup;
             begin_integration_forge(id: &str, intent: &TaskForgeIntent, observed_main: &str, sender_boot: &str;) -> ();
             begin_task_cleanup_effect(id: &str, effect: TaskCleanupEffect, tip: (&str, Option<&str>, bool), boot: &str; update_accepted: bool) -> Change<bool>;
             begin_task_stop(scope: &CommandScope;) -> Option<CommandState>;
@@ -1080,7 +949,6 @@ mod writer {
             commit_rule_coordination(prepared: PreparedRuleCoordination<'_>, limits: MailLimits;) -> RuleCoordinationDispatch;
             confirm_revoked_task_workspace(stop: &CommandScope, workspace_process: Option<&ProcessIdentity>, present: bool;) -> ();
             confirm_task_workspace(scope: &CommandScope, worktree_identity: Option<&str>;) -> ();
-            confirm_branch_retirement(row: &GitResource, artifact: &ArtifactView) -> ();
             decide_task_stop_callback(callback: &TaskStopCallback, live_until: Instant, capture: Option<&TaskTurnCapture>) -> Change<TaskStopDecision>;
             decide_task_stop_without_capture(callback: &TaskStopCallback, live_until: Instant) -> Option<Change<TaskStopDecision>>;
             defer_git_resource(id: &str, wait: &OwnerWait;) -> ();
@@ -1096,13 +964,10 @@ mod writer {
             ensure_workspace_process_source(agent: &str, target_generation: i64;) -> Vec<Event>;
             expire_next_input_contexts(;) -> Vec<Event>;
             external_ci_work(id: &str;) -> TaskExternalCiWork;
-            fail_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>, error: &Error) -> ();
-
-            finish_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>;) -> Change<AgentTreeResponse>;
-            finish_child_cleanup(child: &str, generation: i64, outcome: ChildCleanupOutcome, reason: &str, detail: Option<&str>) -> ();
+            delete_agent_tree(agent: &str;) -> Change<AgentTreeResponse>;
             finish_unsent_origin_wait(id: &str, observed: &str;) -> Vec<Event>;
             hold_trigger_event_gap(checkpoint: &TriggerCheckpointView;) -> ();
-            inspect_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>;) -> Change<(Option<AgentTreeResponse>, Vec<Agent>)>;
+            inspect_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>;) -> Vec<Agent>;
             install_plugin_sources(agent: &str, generation: i64, start_command_id: &str, plan: &BTreeMap<String, String>;) -> ();
             mail_ack(principal: &str, request: &MailAckRequest;) -> Change<MailAckResponse>;
             mark_integration_ref_pending(id: &str, pending: bool) -> ();
@@ -1113,7 +978,6 @@ mod writer {
             park_task_cleanup_outside_root(id: &str, scope: &CommandScope, root: &str, path: &str;) -> Change<bool>;
             park_missing_task_repository(observed: &eliot_store::TaskCleanupStep;) -> Change<bool>;
             park_origin_sweep_project(project: &str, ids: &[String];) -> ();
-            plan_task_cleanup_wip(id: &str, wip: TaskWip) -> ();
             project_broadcast(principal: &str, request: &ProjectBroadcastRequest, owner_process: Option<&OwnerProcess>, admission_mode: Result<()>;) -> Change<ProjectBroadcastResponse>;
             prune_owner_inbox_snoozes(rows: &[OwnerInboxItemRef];) -> ();
             put_batch(batch: PreparedSourceBatch;) -> BatchCommit;
@@ -1122,8 +986,6 @@ mod writer {
             reconcile_no_write_removal(workspace: &WorkspacePreparation, id: &str, proof: RemovalEvidence;) -> Change<bool>;
 
             #[cfg(windows)]
-            record_automatic_cache_cleanup(items: &[CleanupWorktreeCache];) -> Event;
-            record_cleanup_discovery_slice(issues: Vec<CleanupInventoryIssue>, complete: bool) -> ();
             record_external_ci(id: &str, probe: &TaskExternalCiProbe, repository_id: Option<u64>, observations: &BTreeMap<String, ExternalCiObservation>;) -> (Option<i64>, Vec<Event>);
             record_handoff_waiting(candidate: &AutomaticHandoff, message: &str, withheld_routes_blocked: bool, fallback_empty: bool;) -> Vec<Event>;
             record_harness_check_failure(harness: &str, version: &str, profile: &str, failure: HarnessCheckFailure<'_>;) -> ();
@@ -1132,10 +994,7 @@ mod writer {
             #[allow(clippy::too_many_arguments, reason = "Stall evidence is a flat Owner-visible fact row.")]
             record_task_check_stall(id: &str, check_id: &str, quiet_ms: u64, cpu_time_ns: u64, read_bytes: u64, written_bytes: u64, output_bytes: u64;) -> ();
             record_publication_failure(id: &str, reason: Option<&str>, error: &Error;) -> Vec<Event>;
-            record_retired_native_store(artifact: ArtifactView, expected: &Agent) -> ();
-            record_retirement_refs(workspace: &WorkspacePreparation, op: &str, refs: Vec<(String, String)>) -> ();
             record_task_tip_archive(row: &GitResource;) -> ();
-            record_startup_native_session(command_id: &str, artifact: ArtifactView) -> ();
             record_task_detector_after_exit(scope: &CommandScope, original: &CommandScope, exited: &ProcessIdentity, steer: &TaskDetectorSteer, turn_id: &str;) -> Vec<Event>;
             record_task_done_observation(submission: &TaskDoneSubmission, observation: TaskDoneObservation;) -> Vec<Event>;
             record_task_export(task_id: &str, rev: i64, oid: &str) -> ();
@@ -1146,36 +1005,20 @@ mod writer {
             record_task_terminal_after_exit(scope: &CommandScope, process: &ProcessIdentity, readback: &TaskTerminalReadback, native_outcome: Option<eliot_core::api::TurnResolveStatus>;) -> Option<Event>;
             record_task_turn(scope: &CommandScope, turn_op_id: &str, turn_id: &str, stop_op_id: &str;) -> Change<bool>;
             recover_on_restart(runtime_readbacks: &[AgentRuntimeReadback];) -> Vec<Event>;
-            refresh_cleanup_branch_tip(expected: &ArtifactView, tip: &str) -> ();
             reject_conflicting_follower(head_id: &str, ticket: i64, candidate: &TaskPublicationCandidate, main: &str, detail: &str;) -> Vec<Event>;
             release_project_manager(principal: &str, request: &ProjectAssignmentReleaseRequest;) -> Change<ProjectAssignmentResult>;
             reparent(principal: &str, request: &ReparentRequest;) -> Change<ReparentResponse>;
             report_harness_login(report: &AuthDesktopReportRequest;) -> (AuthDesktopReportResponse, bool, Vec<Event>);
             requalify_unpublished_integration(id: &str, reason: &str;) -> Vec<Event>;
             request_harness_login(harness: &str, revision: Option<&str>, manual: bool, supported: bool;) -> AuthLoginStatus;
-            require_task_cleanup_effect(id: &str) -> ();
-            reserve_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>, expected: &[Agent], plan: &CleanupPlan;) -> Option<AgentDeleteAttempt>;
-            reserve_child_cleanup_ids(child: &str, generation: i64) -> ChildCleanupJob;
-            reserve_integration_custody(record: &IntegrationCustody;) -> ScratchArtifact;
-            reserve_scratch(owner: ScratchOwner, path: &std::path::Path;) -> ScratchArtifact;
-            #[cfg(windows)]
-            import_runtime_scratch(owner: ScratchOwner, path: &std::path::Path, identity: &str;) -> ();
-            #[cfg(windows)]
-            record_foreign_runtime_scratch(journal: &str;) -> ();
-            bind_scratch(row: &ScratchArtifact, identity: &str) -> ScratchArtifact;
-            settle_scratch(row: &ScratchArtifact, outcome: ScratchOutcome<'_>;) -> ();
-            reserve_branch_retirement(op: &str, artifact: &ArtifactView, creating: bool, remote: Option<(&str, &str)>;) -> ();
-            retain_cleanup_plan(principal: &str, plan: &CleanupPlan) -> ();
-            retain_cleanup_plan_page(principal: &str, plan: &CleanupPlan, listing: Option<&str>) -> ();
+            reserve_integration_custody(record: &IntegrationCustody) -> ();
             retain_launch_source_snapshot(id: &str, candidate: &serde_json::Value) -> serde_json::Value;
             retain_task_stop_exit(scope: &CommandScope, proof: &TaskStopProof) -> ();
             retire_owner_batch(id: &str) -> ();
-            retry_child_cleanup_after(child: &str, generation: i64, retry_after: i64, detail: &str) -> ();
             select_trigger_slot(checkpoint: &TriggerCheckpointView, cursor: i64, source: TriggerSlotSource, matches: bool) -> Option<TriggerFiringView>;
             set_check_custody_wait(id: &str, waiting: bool;) -> ();
             set_git_source_status(agent: &str, generation: i64, health: &str, closed: bool;) -> Vec<Event>;
             set_workspace_process_source_status(agent: &str, target_generation: i64, health: &str, closed: bool;) -> Vec<Event>;
-            settle_cleanup_item(principal: &str, request: &CleanupApplyRequest, response: &mut CleanupApplyResponse, artifact: &ArtifactView, outcome: &CleanupItemOutcome, preserved_archive: Option<&str>) -> ();
             settle_git_removal(row: &GitResource, outcome: &GitRemovalOutcome;) -> Option<Event>;
             rearm_parked_git_resources(common: Option<&str>, parked: GitParkReason;) -> usize;
             settle_integration_forge(id: &str, outcome: TaskForgeOutcome;) -> (Vec<Event>, Option<String>);
@@ -1439,20 +1282,6 @@ mod writer {
                 let wait = lease.acquired.saturating_duration_since(queued);
                 (result, wait, lease.acquired.elapsed())
             }
-        }
-
-        #[cfg(windows)]
-        #[track_caller]
-        pub(crate) fn try_apply<W: prepared::Write>(
-            &self,
-            write: W,
-        ) -> Result<eliot_core::Result<W::Output>, TryLockError> {
-            let mut guard = self.guard(
-                self.writer.try_lock()?,
-                Location::caller(),
-                std::any::type_name::<W>(),
-            );
-            Ok(write.commit(guard.writer(), crate::common::now_ms()))
         }
 
         pub(crate) fn new(store: Store, readers: eliot_store::ProjectionReaders) -> Self {
@@ -1738,9 +1567,8 @@ mod writer {
     }
 }
 pub(crate) use writer::{
-    AdmissionCaller, CreatedArtifact, ManagerStart, PlanScratch, PreparedInput, ProbeWrite,
-    RemovedInstance, RetentionWait, StallSubject, StallWrite, StoreAdmission, StoreChecks,
-    StoreLock,
+    AdmissionCaller, ManagerStart, PreparedInput, ProbeWrite, RetentionWait, StallSubject,
+    StallWrite, StoreAdmission, StoreChecks, StoreLock,
 };
 pub(crate) mod command_submissions;
 

@@ -848,9 +848,6 @@ fn read_linux_process_identity(pid: u32) -> std::io::Result<(i32, u64)> {
 #[cfg(target_os = "linux")]
 /// Handle deletion is unavailable off Windows: always keep a directory whose
 /// daemon lock file is present.
-pub(crate) fn lock_owner_process_alive(_pid: u32) -> bool {
-    true
-}
 
 /// Group probe for a leader recorded by an earlier daemon, after
 /// `recorded_process_alive` showed that leader is gone.

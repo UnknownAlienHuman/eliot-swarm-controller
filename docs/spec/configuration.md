@@ -3,14 +3,10 @@
 ### Artifact roots
 
 `[daemon].artifact_roots` is an optional array of at most 32 absolute local
-directories (default empty). Before native startup Swarm exclusively creates and
-durably binds `<first-root>/<agent>-<generation>/`; without a configured root it
-uses `<data-dir>/artifacts/<agent>-<generation>/`. `ELIOT_ARTIFACT_ROOT` hands this
-path to the Agent. Registration accepts only strict descendants of that exact
-generation root. Existing unbound directories are never adopted. Shared
-configured roots, workspace paths alone and user/native configuration
-remain protected. This does not scan or adopt existing unregistered files. See
-[registered artifacts and cleanup](coordination.md#registered-artifacts-and-cleanup-k69).
+directories (default empty). Before native startup Swarm creates
+`<first-root>/<agent>-<generation>/`, or `<data-dir>/artifacts/<agent>-<generation>/`
+when unset. `ELIOT_ARTIFACT_ROOT` points to this directory. Registering a
+subdirectory with a TTL extends the generation's [retention](coordination.md#registered-artifacts-and-cleanup-k69).
 The Daemon settings section returns configured artifact paths in their saved
 spelling. Use the returned absolute paths unchanged in a save. Each invalid
 entry identifies its index and the path problem. The data directory is selected
@@ -18,8 +14,7 @@ at startup, and the managed worktree root is derived from that data directory.
 
 A folder assignment opts in with `[automation.assignments.<key>] cleanup_on_retire = true`
 (default false): after an applied stop retires its Agent, the existing stop
-worker cleans that Agent's build, temp and managed-worktree artifacts with
-Owner authority and retained receipts. It is not a second executor.
+worker removes eligible directories and worktrees for that generation.
 
 Implement the single global Codex profile first. Project overlays, external plugins,
 services, mail and automation settings appear only with their owning backlog stage;
@@ -855,28 +850,11 @@ enabled = true
 wake = true
 ```
 
-- `automation.auto_cleanup` defaults to `true`. Guarded child completion cleanup
-  and runtime retention are enabled. Age-based cleanup applies after the first
-  complete preview of each daemon startup.
-- `automation.auto_cleanup = false` disables these sweeps, including previews.
-
-On Windows, Runtime retention removes the entire temporary directory Swarm
-created for a retired Runtime, including review checkouts and Cargo targets.
-The cleanup worker verifies the recorded directory identity and rechecks the
-Runtime and its creation record before removal. A `plugins/temp-` name alone
-does not establish ownership. A daemon lock or stand marker blocks removal.
-The first failure is logged and repeated failures appear in the Owner wait
-list. Ordinary artifact cleanup still protects repositories and configuration.
-
-Child completion cleanup uses the worktree removal quiet period. The age-based
-sweep leaves direct-child worktree retirement to the guarded completion path.
+`automation.auto_cleanup` defaults to `true`. Set it to `false` to disable
+automatic cleanup and Runtime retention. Manual cleanup remains available.
 `auto_cleanup_after` defaults to seven days and accepts a positive duration
-such as `"14d"`. It does not delay verified Cargo caches of quiescent terminal
-Agents or clean stopped-Agent worktrees whose exact tip is reachable from
-origin's freshly verified default branch. The sweep archives that tip before
-early worktree removal. Every automatic apply uses the
-[cleanup retention policy](coordination.md#registered-artifacts-and-cleanup-k69) through
-the same guarded plan and apply path as the cleanup UI and CLI.
+such as `"14d"`. Automatic and manual cleanup use the same
+[eligibility rules](coordination.md#registered-artifacts-and-cleanup-k69).
 
 Both Git base notice keys default to `true`. Set `enabled = false` to pause
 observation and new deliveries. Set `wake = false` to retain notices in mail
@@ -1244,10 +1222,6 @@ uses these captured inputs instead of looking them up again. This selector captu
 leaves other `pass_env` resolution unchanged. When `pass_env` admits the
 literal name `CARGO_TARGET_DIR`, admission also freezes its exact value in
 `profile_snapshot.target_dir` (absolute local path only; skipped otherwise).
-Cleanup backfills that frozen directory as a build artifact when it lies
-outside the Agent workspace and inside its durably bound artifact root. A
-shared daemon-wide target is kept rather than attributed to an Agent. External
-build artifacts containing hard-linked files stay `keep(hard_link)`.
 
 Unless the profile supplies a target, [`apply_runtime_environment`](../../crates/eliot-daemon/src/plugin_host/host/environment.rs#L351)
 sets `CARGO_TARGET_DIR` to `<workspace>/target` in the native environment for
@@ -2204,9 +2178,4 @@ private directory ownership, rejects links/reparse traversal and creates a new
 `chat:true` and no workspace.
 Native stores and owner configuration are never created there by Eliot. Changing
 this setting affects future admissions; existing chat Agents retain their exact
-workspace and directory identity. Resume advances the unchanged chat directory's
-registered cleanup binding with its Agent generation. Cleanup uses that identity
-through artifact plan/apply before Owner deletion when the directory should be
-removed. A chat directory
-is kept while another Agent record references its workspace, including a stopped
-child; apply rechecks this under the Store lock before removing the directory.
+workspace. Archive hides the chat; Delete removes its managed directory.

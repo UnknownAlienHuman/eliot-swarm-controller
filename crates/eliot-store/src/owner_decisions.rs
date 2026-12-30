@@ -323,9 +323,6 @@ impl OwnerInboxItemSink for OwnerInboxCountSink<'_, '_> {
 
 pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckStates) -> bool {
     item.kind != OwnerInboxKind::Stuck
-        // The startup probe-recovery attempt already establishes the wait for
-        // a fenced unknown artifact; a second sample would delay the alert.
-        || item.reason == super::owner_inbox::PROBE_RECOVERY_NEEDS_OWNER
         || item.reason == super::owner_inbox::RESTART_CAPACITY_NEEDS_OWNER
         // Capacity has already been checked by the journal that fenced the source.
         || item.reason == super::coordination::RUNTIME_JOURNAL_WAIT_REASON
@@ -385,13 +382,6 @@ fn read_inbox_snapshot<T>(path: &Path, read: impl FnOnce(&Connection) -> Result<
         .busy_timeout(Duration::from_secs(1))
         .map_err(sql_error!())?;
     crate::settings::prepare_routing_reader(&connection, path)?;
-    // Readers share the pooled-reader contract: durable custody only, no
-    // writer-local cache-workspace tokens. Register the same empty busy
-    // function Store::open_read_only installs, or the liveness projection
-    // fails with `no such function` when handoff resume refusal reaches
-    // require_workspace_unreserved (workspace/preparation.rs) through
-    // project_supervisor_waits.
-    let _cache_workspace = super::cleanup::cache_workspace_slot(&connection)?;
     let tx = connection.unchecked_transaction().map_err(sql_error!())?;
     read(&tx)
 }
@@ -575,10 +565,6 @@ impl Store {
                 .iter()
                 .filter(|item| {
                     item.kind == OwnerInboxKind::Stuck
-                        // A fenced probe artifact is already reportable from the
-                        // startup recovery attempt; a second liveness sample only
-                        // duplicates the daemon log line.
-                        && item.reason != super::owner_inbox::PROBE_RECOVERY_NEEDS_OWNER
                         && item.reason != super::owner_inbox::RESTART_CAPACITY_NEEDS_OWNER
                         && item.reason != super::coordination::RUNTIME_JOURNAL_WAIT_REASON
                 })
@@ -660,7 +646,12 @@ impl Store {
         if !is_reportable(&item, now, confirmed) {
             return Err(stale_item());
         }
-        let admission = if matches!(request.choice.as_str(), "acknowledge" | "snooze") {
+        let keep = request.choice == "keep"
+            && item
+                .choices
+                .iter()
+                .any(|action| action.choice == "keep" && action.method == "snooze");
+        let admission = if keep || matches!(request.choice.as_str(), "acknowledge" | "snooze") {
             let acknowledge = request.choice == "acknowledge";
             if request.args.is_some() || (acknowledge && item.wait.is_none()) {
                 return Err(Error::new(
@@ -942,7 +933,6 @@ fn complete_action(action: &mut OwnerAction, supplied: Option<&Map<String, Value
                 (&mut action.args, supplied, &["retained_ref", "commit"])
             }
             "provider.clear_hold" => (&mut action.args, supplied, &["corrective_evidence"]),
-            "artifact.reconcile" => (&mut action.args, supplied, &["release_custody"]),
             "command.submit" if approval || action.args["verb"] == "answer" => {
                 let supplied = match supplied {
                     Some(args) if args.contains_key("args") && args.len() == 1 => Some(

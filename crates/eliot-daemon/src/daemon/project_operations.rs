@@ -32,9 +32,6 @@ pub(super) async fn run_project_operations(
     let mut cleanup_task: Option<JoinHandle<Result<Option<i64>>>> = None;
     let mut cleanup_due: Option<i64> = None;
     let cleanup_wake = router.cleanup_wake();
-    let mut scratch_task: Option<JoinHandle<Result<()>>> = None;
-    let mut scratch_requested = true;
-    let mut scratch_failed = false;
     let mut runtime_task: Option<JoinHandle<Result<()>>> = None;
     // Journal retention advances one filesystem chain per turn, independently
     // of the Store's artifact inventory and its retention deadlines.
@@ -82,20 +79,6 @@ pub(super) async fn run_project_operations(
                     cleanup_requested = refreshed.is_some();
                     cleanup_due = None;
                     cleanup_config = refreshed;
-                }
-                if cfg!(windows) && scratch_task.is_none() {
-                    // An interrupted discovery needs a fresh page. A retained
-                    // refusal alone is not work: poll only its OS notifications.
-                    scratch_requested |= scratch_failed;
-                    if !scratch_requested {
-                        let changed = router.terminal_scratch_changes();
-                        if !changed.is_empty() {
-                            let router = router.clone();
-                            scratch_task = Some(tokio::spawn(async move {
-                                router.retry_terminal_scratch(&changed).await
-                            }));
-                        }
-                    }
                 }
             }
             _ = runtime_turn.tick(), if runtime_task.is_none() => {
@@ -151,14 +134,12 @@ pub(super) async fn run_project_operations(
                     // during a sweep survives until its final page settles.
                     if changes_cleanup_eligibility(&router, &event) {
                         cleanup_requested = cleanup_config.is_some();
-                        scratch_requested = true;
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // A lost release must not strand an intent until the next one.
                     launches.mark_changed();
                     cleanup_requested = cleanup_config.is_some();
-                    scratch_requested = true;
                     router.clear_terminal_unknown_cache().await;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
@@ -167,7 +148,6 @@ pub(super) async fn run_project_operations(
             },
             _ = cleanup_wake.notified() => {
                 cleanup_requested = cleanup_config.is_some();
-                scratch_requested = true;
             }
             completed = wait_for_task(&mut cleanup_task) => {
                 cleanup_task = None;
@@ -182,13 +162,6 @@ pub(super) async fn run_project_operations(
                         Some(now_ms().saturating_add(60_000))
                     }
                 };
-            }
-            completed = wait_for_task(&mut scratch_task) => {
-                scratch_task = None;
-                scratch_failed = !matches!(completed, Ok(Ok(())));
-                if let Ok(Err(error)) = completed {
-                    logging::record(&policy, "daemon.terminal_workspace_scratch_cleanup_failed", &[], Some(&error));
-                }
             }
             _ = async {
                 if let Some(at) = cleanup_due {
@@ -211,17 +184,8 @@ pub(super) async fn run_project_operations(
                 cleanup_router.auto_cleanup_worktrees().await
             }));
         }
-        if cfg!(windows) && scratch_requested && scratch_task.is_none() {
-            scratch_requested = false;
-            let scratch_router = router.clone();
-            scratch_task = Some(tokio::spawn(async move {
-                scratch_router.auto_reclaim_terminal_scratch().await
-            }));
-        }
     };
-
     join_project_cleanup(cleanup_task).await;
-    join_project_cleanup(scratch_task).await;
     join_project_cleanup(runtime_task).await;
     result
 }

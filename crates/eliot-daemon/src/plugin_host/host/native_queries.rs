@@ -15,9 +15,8 @@ use eliot_core::{
     },
 };
 use eliot_plugin::protocol::{
-    ModelCatalogue, ModelListParams, ModelListPart, NativeArchiveParams, NativeDeleteEvidence,
-    NativeDeleteParams, NativeTurnEvidenceRequest, ProfileStoreParams, ProfileStoreResult,
-    RetiredNativeStore,
+    ModelCatalogue, ModelListParams, ModelListPart, NativeArchiveParams, NativeDeleteParams,
+    NativeTurnEvidenceRequest, ProfileStoreParams, ProfileStoreResult,
 };
 use eliot_plugin::sync::LockExt;
 use serde_json::{Value, json};
@@ -378,26 +377,14 @@ impl PluginHost {
     /// file). A dedicated metadata reader calls `native.delete` with no
     /// turn and no inference. Harnesses without a delete surface stay
     /// `unsupported` without spawning a reader, and the caller keeps the
-    /// session. Never deletes raw native store files. The returned references
-    /// prove effects only in the separately verified native scope.
+    /// session. Never deletes raw native store files.
     pub(crate) async fn delete_native_session(
         &self,
         profile: Value,
         native_scope: &str,
         native_ref: &str,
         agent: &eliot_core::Agent,
-    ) -> Result<NativeDeleteEvidence> {
-        self.run_native_delete(profile, native_scope, native_ref, agent)
-            .await
-    }
-
-    async fn run_native_delete(
-        &self,
-        profile: Value,
-        native_scope: &str,
-        native_ref: &str,
-        agent: &eliot_core::Agent,
-    ) -> Result<NativeDeleteEvidence> {
+    ) -> Result<()> {
         if !HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default()).native_delete {
             return Err(Error::new(
                 ErrorCode::NoNativeDelete,
@@ -851,7 +838,7 @@ impl PluginHost {
         native_ref: String,
         agent: &eliot_core::Agent,
         mut stop: watch::Receiver<Option<Instant>>,
-    ) -> MetadataRead<NativeDeleteEvidence> {
+    ) -> MetadataRead<()> {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
@@ -947,17 +934,8 @@ impl PluginHost {
                 error.with_message(format!("native.delete: {message}"))
             }
         });
-        self.close_metadata_reader_with(reader, &stop, result, "native.delete", |result, closed| {
-            if !closed
-                && native_binding == Some(NativeArchiveBinding::FrozenStore)
-                && let Ok(mut evidence) = result
-            {
-                evidence.deleted = false;
-                return Ok(evidence);
-            }
-            require_reader_cleanup(result, closed, "native.delete")
-        })
-        .await
+        self.close_metadata_reader(reader, &stop, result, "native.delete")
+            .await
     }
 
     async fn read_model_catalogue(
@@ -1067,24 +1045,10 @@ impl PluginHost {
         result: Result<T>,
         operation: &str,
     ) -> MetadataRead<T> {
-        self.close_metadata_reader_with(reader, stop, result, operation, |result, closed| {
-            require_reader_cleanup(result, closed, operation)
-        })
-        .await
-    }
-
-    async fn close_metadata_reader_with<T>(
-        &self,
-        reader: ReaderTransport,
-        stop: &watch::Receiver<Option<Instant>>,
-        result: Result<T>,
-        operation: &str,
-        finish: impl FnOnce(Result<T>, bool) -> Result<T>,
-    ) -> MetadataRead<T> {
         let secrets = reader.secrets.clone();
         let close_until = metadata_reader_close_deadline(stop);
         let closure = reader.close_until(self, close_until).await;
-        let result = finish(result, closure.cleanup.confirmed());
+        let result = require_reader_cleanup(result, closure.cleanup.confirmed(), operation);
         let result = result.map_err(|error| {
             let error = redact_native_error(
                 error.with_stderr(StderrSource::Plugin, closure.stderr),
@@ -1432,37 +1396,19 @@ fn confirmed_deleted_references(
     binding: Option<NativeArchiveBinding>,
     requested: &str,
     value: &Value,
-) -> Result<NativeDeleteEvidence> {
-    let invalid = || {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "native.delete result is malformed",
-        )
-    };
-    if binding != Some(NativeArchiveBinding::FrozenStore) {
-        if value.get("deleted").and_then(Value::as_bool) != Some(true) {
-            return Err(invalid());
-        }
-        return Ok(NativeDeleteEvidence {
-            deleted: true,
-            deleted_native_refs: vec![requested.to_owned()],
-        });
-    }
-    let evidence: NativeDeleteEvidence =
-        serde_json::from_value(value.clone()).map_err(|_| invalid())?;
-    let ids = &evidence.deleted_native_refs;
-    let seen: HashSet<_> = ids.iter().map(String::as_str).collect();
-    if ids.is_empty()
-        || ids.len() > 512
-        || seen.len() != ids.len()
-        || (evidence.deleted && !seen.contains(requested))
-        || seen
-            .iter()
-            .any(|id| id.is_empty() || id.len() > 512 || id.chars().any(char::is_control))
+) -> Result<()> {
+    if value["deleted"] != true
+        || (binding == Some(NativeArchiveBinding::FrozenStore)
+            && !value["deleted_native_refs"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == requested)))
     {
-        return Err(invalid());
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "native.delete did not confirm the session",
+        ));
     }
-    Ok(evidence)
+    Ok(())
 }
 
 /// Refuse a metadata reply that echoes a reserved credential. Discovery
@@ -1576,26 +1522,10 @@ impl Reader {
     // Keep the owned process and launch permit together until the whole family
     // is gone. A failed observation leaves the handle available for another sweep.
     fn recheck(&mut self) -> Result<bool> {
-        use futures_util::FutureExt;
-        if let ReaderCleanup::Closing {
-            child,
-            model_catalogue_dir,
-            scratch,
-        } = &mut self.cleanup
+        if let ReaderCleanup::Closing { child, scratch } = &mut self.cleanup
             && child.try_wait_closed()?
         {
-            // Never wait for Store while holding the readers map. The next
-            // sweep resumes an interrupted settlement without another delete.
-            if let Some(catalogue) = model_catalogue_dir {
-                let Some(result) = catalogue.retire().now_or_never() else {
-                    return Ok(false);
-                };
-                result?;
-                *model_catalogue_dir = None;
-            }
-            if !scratch.settle(true).now_or_never().unwrap_or(Ok(false))? {
-                return Ok(false);
-            }
+            scratch.remove();
             self.cleanup = ReaderCleanup::Confirmed;
         }
         Ok(self.cleanup.confirmed())

@@ -358,12 +358,14 @@ impl WorkspaceManager {
         // A replacement can carry a copy of the original .git pointer.
         #[cfg(windows)]
         let creation_identity = {
-            let execution_scope = scope.execution_scope();
-            let worktree_path = input.worktree_path.clone();
-            crate::common::read_snapshot(&self.inner.projection_readers, move |store| {
-                store.worktree_cache_identity(&execution_scope, &worktree_path)
-            })
-            .await?
+            self.inner.store.read(|s| {
+                s.task_workspace_cache_identity(
+                    &scope.task,
+                    scope.r#gen,
+                    &scope.attempt_id,
+                    &input.worktree_path,
+                )
+            })?
         };
         #[cfg(windows)]
         if let Some(expected) = creation_identity
@@ -1156,7 +1158,7 @@ fn exclude_task_card(common: &Path) -> Result<()> {
         }
         bytes.extend_from_slice(PATTERN);
         bytes.push(b'\n');
-        return info.replace("exclude", &file, &observed, &bytes);
+        return info.replace("exclude", file, &observed, &bytes);
     }
     info.publish_new("exclude", b"/.swarm/task.md\n")
 }
@@ -1192,7 +1194,7 @@ fn copy_task_definition(path: &Path, bytes: &[u8]) -> Result<()> {
         if observed == bytes {
             return Ok(());
         }
-        return directory.replace("task.md", &file, &observed, bytes);
+        return directory.replace("task.md", file, &observed, bytes);
     }
     directory.publish_new("task.md", bytes)
 }

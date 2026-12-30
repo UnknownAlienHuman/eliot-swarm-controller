@@ -1,6 +1,5 @@
 use super::*;
 use crate::platform::script_file::{self, Directory};
-use crate::rpc_latency::StoreChecks as _;
 
 /// Stable local containment and instance key, not an Agent id.
 pub(super) fn task_scope_key(scope: &eliot_core::CommandScope) -> String {
@@ -175,36 +174,7 @@ impl PluginHost {
         path: &Path,
     ) -> Result<PathBuf> {
         let path = self.canonical_plugin_instance_dir(path)?;
-        let identity = script_file::directory_identity(&path)?;
-        let artifact = ArtifactView {
-            reconciliation: None,
-            id: Ulid::generate().to_string(),
-            agent: agent.id.clone(),
-            generation: agent.generation,
-            project: agent.project.clone(),
-            tree: Vec::new(),
-            path: path.to_string_lossy().into_owned(),
-            kind: ArtifactKind::Other,
-            purpose: "Swarm plugin instance directory".to_owned(),
-            identity,
-            created_at: now_ms(),
-            expires_at: None,
-            state: "registered".to_owned(),
-            git: None,
-        };
-        // record_known_artifact checks the current generation under the same lock.
-        let registration = artifact.clone();
-        {
-            let mut store = self.state.store.admission().await;
-            store.record_known_artifact(registration)?;
-            if !store.cleanup_artifact_matches_registration(&artifact)? {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "plugin instance ownership changed",
-                ));
-            }
-        }
-        self.pinned_instance(&path, &agent.id, agent.generation, &artifact.identity)?;
+        self.checked_instance_dir(&path, &agent.id, agent.generation)?;
         let foreign_aces = crate::platform::repair_managed_dir_acl(&path)?;
         if !foreign_aces.is_empty() {
             let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
@@ -344,38 +314,6 @@ impl PluginHost {
             .join(format!("{}-g{}-{id}", key.id, key.generation))
     }
 
-    pub(super) async fn reserve_reader_instance_dir(
-        &self,
-        key: &AgentKey,
-        scope: Option<eliot_core::ExecutionScope>,
-    ) -> Result<(PathBuf, eliot_store::ScratchArtifact)> {
-        let id = Ulid::generate();
-        let instance = self.instance_path(key, id);
-        let owner = eliot_store::ScratchOwner::Reader {
-            scope,
-            reader_id: id.to_string(),
-        };
-        let store = &self.state.store;
-        let row = store.reserve_scratch(owner, &instance).await?;
-        let created = self
-            .create_instance_dir_at(&instance)
-            .and_then(|()| script_file::directory_identity(&instance));
-        match created {
-            Ok(identity) => Ok((instance, store.bind_scratch(&row, &identity).await?)),
-            Err(error) => {
-                store
-                    .settle_scratch(
-                        &row,
-                        eliot_store::ScratchOutcome::Orphan(
-                            "Reader creation did not establish directory identity.",
-                        ),
-                    )
-                    .await?;
-                Err(error)
-            }
-        }
-    }
-
     fn create_instance_dir_at(&self, instance: &Path) -> Result<()> {
         let parent = self.state.data_root.join("plugins");
         #[cfg(unix)]
@@ -422,33 +360,12 @@ impl PluginHost {
         Ok(())
     }
 
-    /// Managed scratch for one agent generation: `<artifact-root>/scratch`.
-    /// The artifact-root row is the custody record; the scratch directory
-    /// rides inside it and is removed with the agent's artifacts. Fails
-    /// closed when the root is missing or replaced.
-    pub(super) async fn ensure_agent_scratch(
-        &self,
-        agent_id: &str,
-        generation: i64,
-    ) -> Result<String> {
-        let root = self
-            .state
-            .store
-            .read(|snapshot| snapshot.agent_artifact_root(agent_id, generation))?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "Agent has no Swarm-created artifact root",
-                )
-            })?;
-        let path = std::fs::canonicalize(&root.path)
-            .map_err(|_| Error::new(ErrorCode::NotAllowed, "Agent artifact root unavailable"))?;
-        if crate::platform::script_file::directory_identity(&path)? != root.identity {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Agent artifact root changed",
-            ));
-        }
+    pub(super) fn ensure_agent_scratch(&self, agent_id: &str, generation: i64) -> Result<String> {
+        let path = crate::router::cleanup::agent_artifact_root(
+            &self.state.data_root,
+            agent_id,
+            generation,
+        )?;
         let scratch = path.join("scratch");
         std::fs::create_dir_all(&scratch)
             .map_err(|_| Error::new(ErrorCode::Unavailable, "agent scratch unavailable"))?;
@@ -463,120 +380,6 @@ impl PluginHost {
 /// `remove_dir` refuses nonempty or missing paths; this never deletes recursively.
 pub(super) fn remove_empty_instance_dir(path: &Path) {
     let _ = std::fs::remove_dir(path);
-}
-
-/// Remove one registered plugin instance only after its exact generation is
-/// terminal and quiescent.
-/// The filesystem operation remains empty-only and follows both path and inode
-/// custody checks so plugin data and substituted directories are preserved.
-pub(super) async fn remove_empty_instance_dir_after_generation_end(
-    state: &Weak<HostState>,
-    key: &AgentKey,
-    path: &Path,
-    start_command_id: &str,
-    progress: &mut watch::Receiver<u64>,
-) {
-    let Some(host_state) = state.upgrade() else {
-        return;
-    };
-    let host = PluginHost { state: host_state };
-    let Ok(path) = host.checked_instance_dir(path, &key.id, key.generation) else {
-        return;
-    };
-    let path_text = path.to_string_lossy().into_owned();
-    let Ok(identity) = script_file::directory_identity(&path) else {
-        return;
-    };
-    let settle_deadline = Instant::now() + STOP_GRACE;
-    let artifact = loop {
-        let agent_id = key.id.clone();
-        let generation = key.generation;
-        let start = start_command_id.to_owned();
-        let path_text = path_text.clone();
-        let observed = crate::common::read_snapshot(&host.state.projection_readers, move |store| {
-            let Some(agent) = store.get_agent(&agent_id)? else {
-                return Ok(None);
-            };
-            if agent.generation != generation {
-                return Ok(None);
-            }
-            let terminal = matches!(
-                agent.state,
-                eliot_core::AgentState::Stopped | eliot_core::AgentState::Failed
-            ) || (agent.is_automatic_provider_probe()
-                && agent.state == eliot_core::AgentState::Lost);
-            if !terminal {
-                let pending = store
-                    .get_command(&start)?
-                    .is_some_and(|command| !command.state.is_terminal())
-                    || store.generation_has_open_stop(&agent_id, generation)?;
-                return Ok(pending.then_some(None));
-            }
-            let Some(artifact) = store.known_artifact_path(&path_text)? else {
-                return Ok(None);
-            };
-            if artifact.agent != agent_id
-                || artifact.generation != generation
-                || artifact.kind != ArtifactKind::Other
-                || artifact.purpose != "Swarm plugin instance directory"
-                || artifact.path != path_text
-                || artifact.state != "registered"
-            {
-                return Ok(None);
-            }
-            Ok(Some(
-                store
-                    .cleanup_agent_quiescent(&artifact)?
-                    .then_some(artifact),
-            ))
-        })
-        .await;
-        match observed {
-            Ok(Some(Some(artifact))) => break artifact,
-            Ok(Some(None)) => {
-                if !matches!(
-                    timeout_at(settle_deadline, progress.changed()).await,
-                    Ok(Ok(()))
-                ) {
-                    return;
-                }
-            }
-            _ => return,
-        }
-    };
-    // A generated path is unique to a single terminal generation. Recheck
-    // the pinned identity before empty-only removal, then let the Store
-    // compare registration and quiescence before recording the tombstone.
-    if artifact.identity != identity
-        || host
-            .pinned_instance(&path, &key.id, key.generation, &identity)
-            .is_err()
-    {
-        return;
-    }
-    if let Err(error) = std::fs::remove_dir(&path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        if !std::fs::read_dir(&path)
-            .ok()
-            .is_some_and(|mut entries| entries.next().is_some())
-        {
-            let error = Error::new(
-                ErrorCode::PlatformIo,
-                format!("remove empty plugin instance directory: {error}"),
-            );
-            record_plugin_instance_cleanup_error(&host.state, key, &error);
-        }
-    } else {
-        let result = host
-            .state
-            .store
-            .apply(crate::rpc_latency::RemovedInstance(&artifact))
-            .await;
-        if let Err(error) = result {
-            record_plugin_instance_cleanup_error(&host.state, key, &error);
-        }
-    }
 }
 
 pub(super) fn record_plugin_instance_cleanup_error(

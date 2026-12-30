@@ -326,7 +326,13 @@ impl DesktopApp {
                     && words != button
                     && !menu.iter().any(|(known, _)| *known == words)
                 {
-                    menu.push((words, InboxMsg::Choose(same.clone(), other.clone()).into()));
+                    // Discard confirms one checkout, not every attempt of this Task.
+                    let targets = if other.choice == "discard" {
+                        vec![reference(item)]
+                    } else {
+                        same.clone()
+                    };
+                    menu.push((words, InboxMsg::Choose(targets, other.clone()).into()));
                 }
             }
         }

@@ -53,22 +53,8 @@ pub(super) async fn stand_owner_call_typed<P: Serialize + ?Sized, R: Deserialize
             format!("resolve stand root: {error}"),
         )
     })?;
-    eliot_daemon::operator::check_directory_chain(&absolute)?;
-    // Never resolve the root component itself: a link there must not redirect.
-    let canonical = eliot_daemon::operator::stand_key_root(&absolute)?;
-    eliot_daemon::operator::check_directory_chain(&canonical)?;
-    if eliot_daemon::operator::target_is_protected_from_stand_owner_auth(&absolute) {
-        return Err(CoreError::new(
-            ErrorCode::NotAllowed,
-            "a stand operation cannot target a daemon root this process resolves as its own",
-        ));
-    }
-    let located = eliot_daemon::operator::locate_stand_registration(&canonical)?;
-    eliot_daemon::operator::ensure_registry_is_external(&canonical, &located.registry)?;
-    let registration = located.record;
-    eliot_daemon::operator::verify_stand_marker(&canonical, &registration)?;
-    let token = eliot_daemon::operator::verify_stand_target(&canonical, &registration)?
-        .ok_or_else(|| CoreError::new(ErrorCode::NotAllowed, "stand has no live owner binding"))?;
+    eliot_daemon::operator::check_stand(&absolute)?;
+    let token = eliot_client::data_dir::read_existing_owner_token(&absolute)?;
     if eliot_core::api::discovery::is_mutation_id_method(method) {
         let id = payload["id"]
             .as_str()
@@ -76,8 +62,7 @@ pub(super) async fn stand_owner_call_typed<P: Serialize + ?Sized, R: Deserialize
         super::render::mutation_id(id)?;
     }
     let value =
-        eliot_client::client_call_with_owner_credential(&canonical, method, payload, &token)
-            .await?;
+        eliot_client::client_call_with_owner_credential(&absolute, method, payload, &token).await?;
     if !value.is_object() {
         return Err(eliot_client::unreadable_daemon_result(method));
     }
@@ -777,9 +762,6 @@ async fn wait_for_ready(
             // Check the published birth against the live process before binding
             // the token that will authorize teardown across daemon replacements.
             if daemon_alive(&current).map_err(Failure::for_read)?
-                && (!use_stand_owner
-                    || eliot_daemon::operator::bind_stand_owner_token(data_dir)
-                        .map_err(Failure::for_read)?)
                 && status_inner(data_dir, use_stand_owner)
                     .await
                     .is_ok_and(|status| status.admission == "open" && !status.store_write_faulted)

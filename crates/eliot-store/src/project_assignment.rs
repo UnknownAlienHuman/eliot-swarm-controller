@@ -735,7 +735,6 @@ pub(super) fn bind_manager_workspace(
     path: &str,
     adopted: bool,
 ) -> Result<()> {
-    cleanup::require_workspace_unreserved(tx, path)?;
     let mut rows = tx.prepare(
         "SELECT workspace_path FROM project_assignments WHERE workspace_path IS NOT NULL AND project <> ?1
          UNION ALL SELECT worktree_path FROM workspaces WHERE phase <> 'removed'
@@ -1282,21 +1281,6 @@ pub(super) fn check_dispatch(conn: &Connection, command: &CommandRecord) -> Resu
         target.as_ref(),
         &projects,
     )
-}
-
-pub(super) fn coordination_binding(conn: &Connection, principal: &str) -> Result<Option<String>> {
-    if !principal.starts_with("agent:") {
-        return Ok(None);
-    }
-    let EffectContext {
-        projects, caller, ..
-    } = effect_context(conn, principal, "coordination", &Value::Null, None)?;
-    enforce_agent(conn, principal, caller.as_ref(), None, &projects)?;
-    if projects.is_empty() {
-        Ok(None)
-    } else {
-        encode_json(&projects).map(Some)
-    }
 }
 
 pub(super) fn authorize_coordination(

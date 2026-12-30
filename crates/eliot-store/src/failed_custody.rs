@@ -86,7 +86,13 @@ impl Store {
         self.ensure_committed_reads()?;
         let payload = serde_json::to_value(request)
             .map_err(|_| Error::new(ErrorCode::Invalid, "invalid custody resolution"))?;
-        self.cleanup_replay("owner", &request.id, RESOLVE_METHOD, &payload)
+        super::replay_owner_write(
+            &self.connection,
+            "owner",
+            &request.id,
+            RESOLVE_METHOD,
+            &canonical::digest(&payload)?,
+        )
     }
 
     pub fn resolve_failed_custody(

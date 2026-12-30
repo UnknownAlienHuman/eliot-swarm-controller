@@ -203,11 +203,11 @@ impl Store {
             }
         }
         validate_external_call_id(&tx, id, now)?;
-        let pending = method == "cleanup.apply_all" && result["state"] == "running";
+
         let effect = WriteEffect {
             id,
             effect_id: id,
-            settled_at: (!pending).then_some(now),
+            settled_at: Some(now),
         };
         insert_effect_write_tx(&tx, effect, principal, method, &digest, &result_json, now)?;
         if principal == "owner" && method == crate::owner_decisions::BATCH_METHOD {
@@ -321,30 +321,6 @@ pub(crate) fn insert_write_receipt_tx(
     Ok(())
 }
 
-pub(crate) struct AgentDeleteWriteResult<'a> {
-    pub(crate) id: &'a str,
-    pub(crate) digest: &'a [u8],
-    pub(crate) pending_json: &'a str,
-    pub(crate) result_json: &'a str,
-}
-
-pub(crate) fn settle_agent_delete_write(
-    tx: &Transaction<'_>,
-    receipt: AgentDeleteWriteResult<'_>,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        "UPDATE writes SET result=?1, settled_at=created_at, effect_id=id
-                 WHERE id=?2 AND principal='owner' AND method='agent.delete'
-                   AND payload_digest=?3 AND result=?4",
-        params![
-            receipt.result_json,
-            receipt.id,
-            receipt.digest,
-            receipt.pending_json
-        ],
-    )
-}
-
 pub(crate) fn retain_deleted_command_write_tombstones(
     tx: &Transaction<'_>,
     created_at: i64,
@@ -355,44 +331,6 @@ pub(crate) fn retain_deleted_command_write_tombstones(
          FROM deleted_commands d JOIN commands c ON c.id=d.id
          WHERE NOT EXISTS (SELECT 1 FROM writes w WHERE w.id=c.id)",
         [created_at],
-    )
-}
-
-pub(crate) fn interrupt_running_bulk_cleanup_writes(
-    tx: &Transaction<'_>,
-    finished_at: i64,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        "UPDATE writes
-             SET result=json_set(result, '$.state', 'interrupted',
-                          '$.reason', 'cleanup_worker_lost', '$.finished_at', ?1), settled_at=?1
-             WHERE method='cleanup.apply_all' AND json_extract(result, '$.state')='running'",
-        [finished_at],
-    )
-}
-
-pub(crate) struct CleanupWriteResult<'a> {
-    pub(crate) id: &'a str,
-    pub(crate) principal: &'a str,
-    pub(crate) method: &'a str,
-    pub(crate) result_json: &'a str,
-    pub(crate) finished_at: Option<i64>,
-}
-
-pub(crate) fn record_cleanup_write_result(
-    tx: &Transaction<'_>,
-    receipt: CleanupWriteResult<'_>,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        "UPDATE writes SET result=?1, settled_at=COALESCE(?5,settled_at)
-         WHERE id=?2 AND principal=?3 AND method=?4",
-        params![
-            receipt.result_json,
-            receipt.id,
-            receipt.principal,
-            receipt.method,
-            receipt.finished_at
-        ],
     )
 }
 
@@ -439,7 +377,7 @@ pub(crate) struct WriteRetentionBatch {
 
 impl WriteRetentionBatch {
     pub(crate) fn prepare(db: &Connection, cutoff: i64, limit: i64) -> Result<Self> {
-        let select = retention::prune_write_select("cleanup_plans");
+        let select = retention::prune_write_select();
         let candidates = db
             .query_row(
                 &format!("SELECT json_group_array(id) FROM ({select})"),
@@ -447,7 +385,7 @@ impl WriteRetentionBatch {
                 |row| row.get(0),
             )
             .map_err(sql_error!())?;
-        let recheck = retention::write_candidates("cleanup_plans", true);
+        let recheck = retention::write_candidates(true);
         Ok(Self {
             cutoff,
             limit,
@@ -542,12 +480,7 @@ pub(crate) fn write_binding(
         .map_err(sql_error!())
 }
 
-pub(crate) fn read_cleanup_receipt<T: DeserializeOwned>(json: &str) -> Result<T> {
-    serde_json::from_str(json)
-        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup receipt"))
-}
-
-pub(crate) fn replay_cleanup_write<T: DeserializeOwned>(
+pub(crate) fn replay_owner_write<T: DeserializeOwned>(
     conn: &Connection,
     principal: &str,
     id: &str,
@@ -558,15 +491,15 @@ pub(crate) fn replay_cleanup_write<T: DeserializeOwned>(
         if p != principal || m != method || d != digest {
             return Err(Error::new(
                 ErrorCode::IdConflict,
-                "cleanup write id has another binding",
+                "write id has another binding",
             ));
         }
-        return read_cleanup_receipt(&result).map(Some);
+        return decode_typed_json(&result).map(Some);
     }
     if command_binding(conn, id)?.is_some() {
         return Err(Error::new(
             ErrorCode::IdConflict,
-            "cleanup id is already in use",
+            "write id is already in use",
         ));
     }
     Ok(None)

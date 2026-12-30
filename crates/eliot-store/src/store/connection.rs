@@ -238,9 +238,6 @@ pub struct Store {
     pub(crate) write_faulted: WriterFault,
     // Live applies fence overlapping cache work until their effects and
     // settlement end. Reconciliation still requires all applies to be idle.
-    pub(crate) cleanup_attempts: Vec<std::sync::Weak<Vec<String>>>,
-    pub(crate) initial_cleanup_discovery: cleanup::InitialCleanupDiscovery,
-    pub(crate) cache_workspace: cleanup::CacheWorkspaceSlot,
     /// One exact autonomy response for this pooled connection. SQLite's
     /// connection-local data_version invalidates it; no TTL is involved.
     pub(crate) autonomy_cache: RefCell<Option<autonomy::AutonomyCache>>,
@@ -288,7 +285,6 @@ impl Store {
             .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
             .map_err(sql_error!())?;
         schema::validate_read_only_schema(&connection)?;
-        let cache_workspace = cleanup::cache_workspace_slot(&connection)?;
         // Idle readers must not pin the WAL.
         connection
             .execute_batch("ROLLBACK")
@@ -297,9 +293,6 @@ impl Store {
             connection,
             command_watches: None,
             write_faulted: WriterFault::default(),
-            cleanup_attempts: Vec::new(),
-            initial_cleanup_discovery: cleanup::InitialCleanupDiscovery::default(),
-            cache_workspace,
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
             snapshot_agent: RefCell::new(None),
@@ -394,15 +387,11 @@ impl Store {
             )
             .map_err(sql_error!())?;
         on_phase(StoreOpenPhase::PragmasApplied);
-        let cache_workspace = cleanup::cache_workspace_slot(&connection)?;
 
         let mut store = Self {
             connection,
             command_watches: None,
             write_faulted: WriterFault::default(),
-            cleanup_attempts: Vec::new(),
-            initial_cleanup_discovery: cleanup::InitialCleanupDiscovery::default(),
-            cache_workspace,
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
             snapshot_agent: RefCell::new(None),
@@ -416,7 +405,6 @@ impl Store {
         };
         before_migration(&store, current)?;
         store.migrate(current)?;
-        store.index_cleanup_plans()?;
         store.bind_custody_namespace(path)?;
         on_phase(StoreOpenPhase::Migrated);
         Ok(store)

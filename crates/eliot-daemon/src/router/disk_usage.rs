@@ -308,11 +308,11 @@ impl Router {
         #[cfg(windows)]
         let samples = {
             let reserve = self.inner.store.read(accepted_disk_reserve)?;
-            let mut attempted = false;
-            for sample in samples.iter().filter(|sample| sample.available < reserve) {
-                attempted = true;
+            if samples.iter().any(|sample| sample.available < reserve) {
                 if let Err(error) = self
-                    .reclaim_caches_for_disk_reserve(sample.volume, reserve)
+                    .maintain_check_cargo_targets(
+                        tokio::time::Instant::now() + Duration::from_secs(10),
+                    )
                     .await
                 {
                     crate::logging::record(
@@ -322,8 +322,6 @@ impl Router {
                         Some(&error),
                     );
                 }
-            }
-            if attempted {
                 self.disk_reserve_samples(workspace).await?
             } else {
                 samples
@@ -479,7 +477,7 @@ async fn scan_bucket(path: PathBuf) -> (DiskUsageDirectory, Duration) {
     loop {
         let step = tokio::task::spawn_blocking(move || {
             let started = Instant::now();
-            let result = walk.advance(None, Some(started + SLICE_TIME), SLICE_ENTRIES);
+            let result = walk.advance(Some(started + SLICE_TIME), SLICE_ENTRIES);
             (walk, result, started.elapsed())
         })
         .await;

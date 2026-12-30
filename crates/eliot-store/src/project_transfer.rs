@@ -338,7 +338,7 @@ impl Store {
                                 db!(tx.execute_batch("ROLLBACK TO project_transfer_commit; RELEASE project_transfer_commit"));
                                 value.blockers.push(blocker(error.code.as_str(), None));
                             }
-                            Err(error) if matches!(error.code.as_str(), "capacity_unavailable" | "project_transfer_child_cleanup_blocked") => {
+                            Err(error) if error.code.as_str() == "capacity_unavailable" => {
                                 db!(tx.execute_batch("ROLLBACK TO project_transfer_commit; RELEASE project_transfer_commit"));
                                 value.blockers.push(blocker(error.code.as_str(), Some(*error.message)));
                             }
@@ -919,10 +919,6 @@ fn stage_launch(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The operation's distinct inputs remain explicit at its established call boundary."
-)]
 fn commit_transfer(
     tx: &Transaction<'_>,
     from: &Agent,
@@ -1025,7 +1021,6 @@ fn commit_transfer(
         Some((to_num, to.generation)),
         delegated_start.as_deref(),
     )?;
-    child_cleanup::follow_project_transfer(tx, from, to, &moved.value.moved)?;
     delete_intent(tx, &from.project)?;
     let assignment = read_assignment(tx, &from.project)?;
     events.push(insert_daemon_event(

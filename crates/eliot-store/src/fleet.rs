@@ -66,16 +66,6 @@ impl Store {
             return self.list_agent_summaries_recent(caller, filter, after, limit, now_ms);
         }
         let after_num = after.map(parse_agent_id).transpose()?.unwrap_or(0);
-        // Custody-held archived agents for the default exclusion, collected
-        // once per page from the live custody tables (bounded by live custody,
-        // never by archived history) and reused for rows and totals.
-        let custody = if matches!(filter.archived, core::api::ArchivedFilter::Exclude) {
-            Some(super::agent_lifecycle::default_list_custody_agents(
-                &self.connection,
-            )?)
-        } else {
-            None
-        };
         // One extra row probes continuation; the byte bound may trim further.
         let probe = i64::try_from(limit)
             .map_err(|_| Error::new(ErrorCode::Invalid, "page limit must fit the index bound"))?
@@ -86,16 +76,13 @@ impl Store {
             Some(after_num),
             Some(probe),
             AgentListProjection::Rows,
-            custody.as_deref(),
         )?;
         self.read_agent_list_page(
             filter,
             page,
             limit,
             now_ms,
-            |scoped, projection| {
-                agent_list_select(scoped, caller, None, None, projection, custody.as_deref())
-            },
+            |scoped, projection| agent_list_select(scoped, caller, None, None, projection),
             |summary| summary.id.clone(),
         )
     }
@@ -239,13 +226,6 @@ impl Store {
             .map(|(id, activity)| Ok::<_, Error>((activity, parse_agent_id(&id)?)))
             .transpose()?;
         let (after_activity, after_id) = after_cursor.unwrap_or((i64::MAX, i64::MAX));
-        let custody = if matches!(filter.archived, core::api::ArchivedFilter::Exclude) {
-            Some(super::agent_lifecycle::default_list_custody_agents(
-                &self.connection,
-            )?)
-        } else {
-            None
-        };
         let probe = i64::try_from(limit)
             .map_err(|_| Error::new(ErrorCode::Invalid, "page limit must fit the index bound"))?
             + 1;
@@ -255,16 +235,13 @@ impl Store {
             Some((after_activity, after_id)),
             Some(probe),
             AgentListProjection::Rows,
-            custody.as_deref(),
         )?;
         self.read_agent_list_page(
             filter,
             page,
             limit,
             now_ms,
-            |scoped, projection| {
-                agent_list_select_recent(scoped, caller, None, None, projection, custody.as_deref())
-            },
+            |scoped, projection| agent_list_select_recent(scoped, caller, None, None, projection),
             |summary| encode_recent_cursor(&summary.id, summary.updated_at),
         )
     }
@@ -836,7 +813,6 @@ fn agent_list_select_recent(
     after: Option<(i64, i64)>,
     limit: Option<i64>,
     projection: AgentListProjection,
-    custody: Option<&[i64]>,
 ) -> Result<AgentListSelect> {
     let count = !matches!(projection, AgentListProjection::Rows);
     let columns = if matches!(projection, AgentListProjection::StateTotals) {
@@ -879,19 +855,7 @@ fn agent_list_select_recent(
         push_search(&mut predicates, &mut params, query);
     }
     match filter.archived {
-        core::api::ArchivedFilter::Exclude => {
-            let held: &[i64] = custody.unwrap_or(&[]);
-            if held.is_empty() {
-                predicates.push("agents.archived = 0".to_owned());
-            } else {
-                let placeholders = held.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                predicates.push(format!(
-                    "(agents.archived = 0 OR (agents.archived = 1 AND agents.state IN ({}) AND agents.id IN ({placeholders})))",
-                    super::agent_lifecycle::CUSTODY_VISIBLE_STATES,
-                ));
-                params.extend(held.iter().map(|id| rusqlite::types::Value::from(*id)));
-            }
-        }
+        core::api::ArchivedFilter::Exclude => predicates.push("agents.archived = 0".to_owned()),
         core::api::ArchivedFilter::Only => {
             predicates.push("agents.archived = 1".to_owned());
         }
@@ -994,7 +958,6 @@ fn agent_list_select(
     after_num: Option<i64>,
     limit: Option<i64>,
     projection: AgentListProjection,
-    custody: Option<&[i64]>,
 ) -> Result<AgentListSelect> {
     let count = !matches!(projection, AgentListProjection::Rows);
     let columns = if matches!(projection, AgentListProjection::StateTotals) {
@@ -1083,16 +1046,10 @@ fn agent_list_select(
     if let Some(query) = &filter.query {
         push_search(&mut predicates, &mut params, query);
     }
-    // Archive never hides custody the owner must still resolve: an ended
-    // Agent that lost control after it was archived stays listed while its
-    // process, artifact or native source is unresolved. The default exclusion
-    // splits into two id-ordered branches below (live rows, then
-    // custody-visible archived rows) instead of one OR across both archived
-    // partitions, so each branch seeks its own partition and the merge stays
-    // bounded by the page.
-    let mut exclude_split = false;
     match filter.archived {
-        core::api::ArchivedFilter::Exclude => exclude_split = true,
+        core::api::ArchivedFilter::Exclude => {
+            push_equality(&mut predicates, &mut params, "archived", 0.into())
+        }
         core::api::ArchivedFilter::Only => {
             push_equality(&mut predicates, &mut params, "archived", 1.into())
         }
@@ -1153,126 +1110,20 @@ fn agent_list_select(
         Some(index) => format!("agents INDEXED BY {index}"),
         None => "agents".to_owned(),
     };
-    if !exclude_split {
-        let mut sql = format!("{prefix}SELECT {columns} FROM {table}");
-        if !predicates.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&predicates.join(" AND "));
-        }
-        if matches!(projection, AgentListProjection::StateTotals) {
-            sql.push_str(" GROUP BY agents.state");
-        }
-        if !count {
-            sql.push_str(" ORDER BY agents.id");
-        }
-        if let Some(limit) = limit {
-            sql.push_str(" LIMIT ?");
-            params.push(rusqlite::types::Value::from(limit));
-        }
-        return Ok(AgentListSelect { sql, params });
+    let mut sql = format!("{prefix}SELECT {columns} FROM {table}");
+    if !predicates.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&predicates.join(" AND "));
     }
-    // Default exclusion as two bounded id-ordered branches: unarchived rows
-    // seek the archived=0 partition, custody-visible archived rows seek by
-    // primary key over the live custody set collected once per page, and the
-    // outer merge stays bounded by the page. Each branch keeps its own
-    // `ORDER BY agents.id LIMIT` so the global top page is exactly the merge
-    // of the branch tops. Counts use the same custody set, so no page runs an
-    // unbounded count across archived history with per-row custody probes.
-    // Aggregate branches name their partial count so the outer merge sums
-    // disjoint partitions instead of returning one row per branch.
-    let branch_columns = match projection {
-        AgentListProjection::Rows => columns.clone(),
-        AgentListProjection::Count => "COUNT(*) AS branch_count".to_owned(),
-        AgentListProjection::StateTotals => "agents.state, COUNT(*) AS branch_count".to_owned(),
-    };
-    let branch = |archived: i64, extra: Option<(String, Vec<rusqlite::types::Value>)>| {
-        let mut branch_predicates = predicates.clone();
-        branch_predicates.push(format!("agents.archived = {archived}"));
-        let mut branch_params = params.clone();
-        if let Some((extra_sql, extra_params)) = extra {
-            branch_predicates.push(extra_sql);
-            branch_params.extend(extra_params);
-        }
-        let mut select = format!(
-            "SELECT {branch_columns} FROM {table} WHERE {}",
-            branch_predicates.join(" AND ")
-        );
-        if matches!(projection, AgentListProjection::StateTotals) {
-            select.push_str(" GROUP BY agents.state");
-        }
-        if !count {
-            select.push_str(" ORDER BY agents.id");
-        }
-        if let Some(limit) = limit {
-            select.push_str(" LIMIT ?");
-            branch_params.push(rusqlite::types::Value::from(limit));
-        }
-        // Each leg reads its own subquery so its `ORDER BY ... LIMIT`
-        // binds to the leg: SQLite rejects `ORDER BY` inside a bare
-        // parenthesized compound leg.
-        (format!("SELECT * FROM ({select})"), branch_params)
-    };
-    let (archived_live, live_params) = branch(0, None);
-    let custody_ids: &[i64] = custody.unwrap_or(&[]);
-    // Custody-held archived rows: terminal states holding live custody. The
-    // id list is bounded by live custody (typically a handful), so this leg
-    // seeks primary keys instead of walking the archived partition to fill
-    // its page, and counts never probe custody per archived row.
-    let held_extra: Option<(String, Vec<rusqlite::types::Value>)> = if custody_ids.is_empty() {
-        None
-    } else {
-        let extra_sql = format!(
-            "(agents.state IN ({}) AND agents.id IN (SELECT value FROM json_each(?)))",
-            super::agent_lifecycle::CUSTODY_VISIBLE_STATES,
-        );
-        let extra_params = vec![rusqlite::types::Value::from(encode_json(&custody_ids)?)];
-        Some((extra_sql, extra_params))
-    };
-    let (archived_held, held_params) = branch(1, held_extra);
-    // An empty custody set leaves only the live branch: no UNION arm can
-    // contribute rows, counts, or state buckets.
-    let use_held = !custody_ids.is_empty();
-    let mut sql = if use_held {
-        format!("{prefix}SELECT * FROM ({archived_live} UNION ALL {archived_held}) AS merged")
-    } else {
-        format!("{prefix}SELECT * FROM ({archived_live}) AS merged")
-    };
-    let mut merged_params = live_params;
-    if use_held {
-        merged_params.extend(held_params);
+    if matches!(projection, AgentListProjection::StateTotals) {
+        sql.push_str(" GROUP BY agents.state");
     }
-    match projection {
-        AgentListProjection::Rows => {
-            sql.push_str(" ORDER BY merged.id LIMIT ?");
-            merged_params.push(
-                limit
-                    .map(rusqlite::types::Value::from)
-                    .expect("row pages always carry a limit"),
-            );
-        }
-        AgentListProjection::Count => {
-            if use_held {
-                sql = format!(
-                    "{prefix}SELECT SUM(branch_count) FROM ({archived_live} UNION ALL {archived_held}) AS merged"
-                );
-            } else {
-                sql = format!("{prefix}SELECT SUM(branch_count) FROM ({archived_live}) AS merged");
-            }
-        }
-        AgentListProjection::StateTotals => {
-            if use_held {
-                sql = format!(
-                    "{prefix}SELECT state, SUM(branch_count) FROM ({archived_live} UNION ALL {archived_held}) AS merged GROUP BY state"
-                );
-            } else {
-                sql = format!(
-                    "{prefix}SELECT state, SUM(branch_count) FROM ({archived_live}) AS merged GROUP BY state"
-                );
-            }
-        }
+    if !count {
+        sql.push_str(" ORDER BY agents.id");
     }
-    Ok(AgentListSelect {
-        sql,
-        params: merged_params,
-    })
+    if let Some(limit) = limit {
+        sql.push_str(" LIMIT ?");
+        params.push(rusqlite::types::Value::from(limit));
+    }
+    Ok(AgentListSelect { sql, params })
 }

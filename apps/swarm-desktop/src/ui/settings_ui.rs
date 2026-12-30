@@ -284,7 +284,7 @@ fn search_settings(query: &str) -> Vec<(Page, &'static str)> {
 #[derive(Clone, Debug)]
 pub(super) enum SettingsMsg {
     /// Clean up finished work: read a plan (nothing is removed).
-    CleanupPlan(Option<String>),
+    CleanupPlan,
     CleanupPlanned(
         Fallible<(
             eliot_core::api::CleanupPlan,
@@ -308,7 +308,6 @@ pub(super) enum SettingsMsg {
         MutationResult<(
             eliot_core::api::CleanupApplyResponse,
             Option<eliot_core::api::DiskUsageView>,
-            Option<String>,
         )>,
     ),
     PageSelected(Page),
@@ -528,8 +527,6 @@ pub(super) struct SettingsState {
     cleanup_open: std::collections::HashSet<crate::worktrees::CleanupGroup>,
     /// The one confirmation is shown.
     pub(super) cleanup_confirm: bool,
-    /// The ledger key of the apply in flight or uncertain (same id on retry).
-    cleanup_key: Option<String>,
     /// The applied plan and its result.
     cleanup_result: Option<(
         eliot_core::api::CleanupPlan,
@@ -963,16 +960,14 @@ impl DesktopApp {
                 s.logon = state;
                 s.logon_error = error;
             }
-            SettingsMsg::CleanupPlan(continuation) => {
+            SettingsMsg::CleanupPlan => {
                 if s.cleanup_busy {
                     return;
                 }
                 s.cleanup_busy = true;
-                if continuation.is_none() {
-                    s.cleanup_plan = None;
-                    s.cleanup_result = None;
-                    s.cleanup_disk_usage = None;
-                }
+                s.cleanup_plan = None;
+                s.cleanup_result = None;
+                s.cleanup_disk_usage = None;
                 s.cleanup_error = None;
                 s.cleanup_confirm = false;
                 let Ok(data) = self.data_dir.clone() else {
@@ -985,18 +980,11 @@ impl DesktopApp {
                         scope: eliot_core::api::CleanupScope::All,
                         project: None,
                         older_than: None,
-                        refresh_inventory: false,
-                        stopped_worktree_holds: false,
-                        stopped_older_than: None,
-                        retire_native_store: None,
-                        worktree_cache_boot: None,
-                        continuation,
                     };
                     let result = client::block_on(async {
-                        let plan = client::cleanup_plan_page(&data, request, |page| {
-                            !page.items.is_empty()
-                        })
-                        .await?;
+                        let plan: eliot_core::api::CleanupPlan =
+                            eliot_client::client_call_typed(&data, "cleanup.plan", &request)
+                                .await?;
                         let wanted: HashSet<_> = plan
                             .items
                             .iter()
@@ -1111,12 +1099,8 @@ impl DesktopApp {
                     s.cleanup_error = Some("Daemon data directory unavailable".to_owned());
                     return;
                 };
-                // One plan and selection keep one mutation id until a
-                // definite reply; an uncertain one retries under the same id.
-                let key = format!("cleanup.apply:{}:{}", plan.plan_id, selected.join(","));
-                let id = self.ledger.id_for(&key);
+                let id = client::new_mutation_id();
                 let s = &mut self.settings;
-                s.cleanup_key = Some(key);
                 s.cleanup_busy = true;
                 s.cleanup_error = None;
                 s.cleanup_disk_usage = None;
@@ -1124,47 +1108,32 @@ impl DesktopApp {
                     let request = eliot_core::api::CleanupApplyRequest {
                         id,
                         plan_id: plan.plan_id,
-                        // The desktop applies local-only deletions; remote
-                        // branch deletion stays an explicit Owner CLI flag.
-                        delete_remote: false,
                         artifacts: Some(selected),
                     };
                     Message::Settings(SettingsMsg::CleanupApplied(client::block_on(async {
-                        let (reply, terminal_note) =
-                            client::cleanup_apply_and_wait(&data, &request).await?;
+                        let reply: eliot_core::api::CleanupApplyResponse =
+                            eliot_client::client_call_typed(&data, "cleanup.apply", &request)
+                                .await?;
                         let disk_usage = client::daemon_status(&data)
                             .await
                             .ok()
                             .and_then(|status| status.disk_usage);
-                        Ok::<_, eliot_core::Error>((reply, disk_usage, terminal_note))
+                        Ok::<_, eliot_core::Error>((reply, disk_usage))
                     })))
                 });
             }
             SettingsMsg::CleanupApplied(result) => {
                 s.cleanup_busy = false;
-                let uncertain = result.as_ref().err().is_some_and(crate::state::uncertain);
-                let key = s.cleanup_key.take();
                 match result {
-                    Ok((reply, disk_usage, terminal_note)) => {
+                    Ok((reply, disk_usage)) => {
                         s.cleanup_disk_usage = disk_usage;
-                        s.cleanup_error = terminal_note;
                         if let Some(plan) = s.cleanup_plan.take() {
                             s.cleanup_result = Some((plan, reply));
                         }
                     }
-                    Err(error) if uncertain => {
-                        s.cleanup_key = key.clone();
-                        s.cleanup_error = Some(format!(
-                            "Cleanup not confirmed; Remove again retries the same request: {}",
-                            error.user_message()
-                        ));
-                    }
                     Err(error) => {
                         s.cleanup_error = Some(format!("Cleanup refused: {}", error.user_message()))
                     }
-                }
-                if !uncertain && let Some(key) = key {
-                    self.ledger.complete(&key);
                 }
                 // The worktree list follows what was removed.
                 self.settings_update(SettingsMsg::WorktreesRefresh, context);

@@ -430,13 +430,6 @@ fn task_start_authority_on(tx: &Transaction<'_>, intent: &TaskRuntimeIntent) -> 
     {
         return Ok(false);
     }
-    if let Some(preparation) = intent
-        .workspace
-        .as_ref()
-        .and_then(|workspace| workspace.preparation.as_ref())
-    {
-        crate::cleanup::require_workspace_unreserved(tx, &preparation.worktree_path)?;
-    }
     let current: Option<(TaskStatus, Option<String>, Option<String>)> = tx
             .query_row(
                 "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",

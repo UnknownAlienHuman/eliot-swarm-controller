@@ -43,8 +43,8 @@ use windows_sys::Wdk::System::SystemInformation::{
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_MORE_DATA, ERROR_SHARING_VIOLATION, GetLastError, HANDLE, HLOCAL, HWND,
-    INVALID_HANDLE_VALUE, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, STILL_ACTIVE,
-    UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    INVALID_HANDLE_VALUE, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT, SetSecurityInfo,
@@ -84,51 +84,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
     WM_CLOSE,
 };
-
-/// A one-shot directory change observation. Waiting with a zero timeout
-/// checks the entire subtree without starting a polling thread.
-pub(crate) struct DirectoryChange(usize);
-
-impl DirectoryChange {
-    pub(crate) fn watch(path: &Path) -> Option<Self> {
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
-            FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-            FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE, FindFirstChangeNotificationW,
-        };
-
-        check_no_reparse_components(path).ok()?;
-        let path = verbatim_file_path(path);
-        // SAFETY: path is absolute and NUL-terminated for the duration of the call.
-        let handle = unsafe {
-            FindFirstChangeNotificationW(
-                path.as_ptr(),
-                1,
-                FILE_NOTIFY_CHANGE_ATTRIBUTES
-                    | FILE_NOTIFY_CHANGE_DIR_NAME
-                    | FILE_NOTIFY_CHANGE_FILE_NAME
-                    | FILE_NOTIFY_CHANGE_LAST_WRITE
-                    | FILE_NOTIFY_CHANGE_SECURITY
-                    | FILE_NOTIFY_CHANGE_SIZE,
-            )
-        };
-        (handle != INVALID_HANDLE_VALUE).then(|| Self(handle as usize))
-    }
-
-    pub(crate) fn changed(&self) -> bool {
-        // SAFETY: this wrapper owns the notification handle until drop.
-        unsafe { WaitForSingleObject(self.0 as HANDLE, 0) != WAIT_TIMEOUT }
-    }
-}
-
-impl Drop for DirectoryChange {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification;
-
-        // SAFETY: only this wrapper owns the live notification handle.
-        unsafe { FindCloseChangeNotification(self.0 as HANDLE) };
-    }
-}
 
 /// Shared by the daemon process itself and stand teardown, including when
 /// the last directory disposition has already made the root absent.
@@ -1131,24 +1086,6 @@ fn process_in_job(process: &ProcessHandle, job: HANDLE) -> Result<bool> {
         ));
     }
     Ok(member != 0)
-}
-
-/// Whether a numeric process id names a process that has not exited yet.
-/// Query-only rights are used and the handle is always closed. A reused PID
-/// reads as alive, which only keeps a directory: never a deletion proof.
-pub(crate) fn lock_owner_process_alive(pid: u32) -> bool {
-    // SAFETY: OpenProcess with query-only rights performs no write to the
-    // target; the handle is closed on every path below.
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return false;
-        }
-        let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(process, &mut code) != 0;
-        CloseHandle(process);
-        ok && code == STILL_ACTIVE as u32
-    }
 }
 
 /// Whether a process recorded by an earlier daemon (exact creation FILETIME)

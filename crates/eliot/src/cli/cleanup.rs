@@ -2,9 +2,6 @@ use super::{
     args::*,
     support::{Failure, mutation_id, print_value},
 };
-use eliot_core::ErrorCode;
-#[cfg(windows)]
-use eliot_core::api::discovery::MethodHelpRequest;
 use eliot_core::api::*;
 use std::path::PathBuf;
 
@@ -130,225 +127,53 @@ pub(crate) async fn run_cleanup(
     json: bool,
     id: Option<String>,
 ) -> Result<u8, Failure> {
-    let value = match args.command {
+    use super::support::call_typed;
+    let scope = |scope: Option<String>, project, older_than| CleanupPlanRequest {
+        scope: match scope.as_deref() {
+            Some("all") => CleanupScope::All,
+            Some("project") => CleanupScope::Project,
+            Some(_) => CleanupScope::SelfTree,
+            None => CleanupScope::Default,
+        },
+        project,
+        older_than,
+    };
+    let (plan_id, artifacts) = match args.command {
         CleanupCommand::Plan {
-            scope,
-            project,
-            older_than,
-            stopped_worktree_holds,
-            refresh_inventory,
-            stopped_older_than,
-            retire_native_store,
-            after,
-        } => {
-            let page = after
-                .as_deref()
-                .map(PlanContinuation::decode)
-                .transpose()
-                .map_err(Failure::for_read)?;
-            let continuation = page
-                .as_ref()
-                .map(PlanContinuation::encode)
-                .transpose()
-                .map_err(Failure::for_read)?;
-            let request = CleanupPlanRequest {
-                scope: match scope.as_deref() {
-                    Some("all") => CleanupScope::All,
-                    Some("project") => CleanupScope::Project,
-                    Some(_) => CleanupScope::SelfTree,
-                    None => CleanupScope::Default,
-                },
-                project,
-                older_than,
-                stopped_worktree_holds,
-                refresh_inventory,
-                stopped_older_than,
-                retire_native_store,
-                worktree_cache_boot: None,
-                continuation,
-            };
-            request.validate().map_err(Failure::for_read)?;
-            #[cfg(windows)]
-            let result = read_cleanup_plan(&data, request, page).await;
-            #[cfg(not(windows))]
-            let result =
-                crate::cli::support::call_typed::<_, CleanupPlan>(&data, "cleanup.plan", &request)
-                    .await;
-            result
-                .and_then(|r| {
-                    serde_json::to_value(r)
-                        .map_err(|_| eliot_core::Error::new(ErrorCode::Unknown, "invalid plan"))
-                })
-                .map_err(Failure::for_mutation)?
-        }
-        CleanupCommand::ApplyAll {
-            scope,
+            scope: filter,
             project,
             older_than,
         } => {
-            let request = CleanupApplyAllRequest {
-                id: mutation_id(id)?,
-                scope: match scope.as_deref() {
-                    Some("all") => CleanupScope::All,
-                    Some("project") => CleanupScope::Project,
-                    None => CleanupScope::Default,
-                    Some(_) => {
-                        return Err(Failure::new(2, "--scope must be all or project"));
-                    }
-                },
-                project,
-                older_than,
-            };
-            request.validate().map_err(Failure::for_mutation)?;
-            let reply: CleanupJobStatus =
-                crate::cli::support::call_typed(&data, "cleanup.apply_all", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            if reply.id != request.id {
-                return Err(Failure::invalid_response(eliot_core::Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "cleanup apply-all returned a different job ID",
-                )));
-            }
-            let value = serde_json::to_value(&reply)
-                .map_err(|_| Failure::new(4, "invalid cleanup job result"))?;
-            print_cleanup_job(&value, &reply.id, &reply.state, json);
-            return Ok(0);
-        }
-        CleanupCommand::Apply {
-            plan_id,
-            artifacts,
-            delete_remote,
-        } => {
-            let request = CleanupApplyRequest {
-                id: mutation_id(id)?,
-                plan_id,
-                delete_remote,
-                artifacts: (!artifacts.is_empty()).then_some(artifacts),
-            };
-            request.validate().map_err(Failure::for_mutation)?;
-            let reply: CleanupApplyResponse =
-                crate::cli::support::call_typed(&data, "cleanup.apply", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            let value = serde_json::to_value(&reply)
-                .map_err(|_| Failure::new(4, "invalid cleanup result"))?;
-            print_value(&value, json);
-            if let Some(state) = reply.state.as_ref() {
-                print_cleanup_receipt(&request.id, state, json);
-            }
-            return Ok(0);
-        }
-        CleanupCommand::Status { id } => {
-            let request = CleanupStatusRequest { id };
-            let reply: CleanupJobStatus =
-                crate::cli::support::call_typed(&data, "cleanup.status", &request)
+            let reply: CleanupPlan =
+                call_typed(&data, "cleanup.plan", &scope(filter, project, older_than))
                     .await
                     .map_err(Failure::for_read)?;
-            if reply.id != request.id {
-                return Err(Failure::invalid_response(eliot_core::Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "cleanup status returned a different job ID",
-                )));
-            }
-            let value = serde_json::to_value(&reply)
-                .map_err(|_| Failure::new(4, "invalid cleanup status"))?;
-            print_cleanup_job(&value, &reply.id, &reply.state, json);
+            print_value(&serde_json::json!(reply), json);
             return Ok(0);
         }
+        CleanupCommand::ApplyAll {
+            scope: filter,
+            project,
+            older_than,
+        } => {
+            let request = scope(filter.or(Some("all".into())), project, older_than);
+            (serde_json::json!(request).to_string(), None)
+        }
+        CleanupCommand::Apply { plan_id, artifacts } => {
+            (plan_id, (!artifacts.is_empty()).then_some(artifacts))
+        }
     };
-    print_value(&value, json);
+    let request = CleanupApplyRequest {
+        id: mutation_id(id)?,
+        plan_id,
+        artifacts,
+    };
+    let reply: CleanupApplyResponse = call_typed(&data, "cleanup.apply", &request)
+        .await
+        .map_err(Failure::for_mutation)?;
+    print_value(&serde_json::json!(reply), json);
     Ok(0)
 }
-
-#[cfg(windows)]
-async fn read_cleanup_plan(
-    data: &std::path::Path,
-    mut request: CleanupPlanRequest,
-    page: Option<PlanContinuation>,
-) -> eliot_core::Result<CleanupPlan> {
-    let saved_boot = page
-        .as_ref()
-        .and_then(|page| page.worktree_cache_boot.as_ref());
-    if saved_boot.is_some()
-        || (page.is_none()
-            && request.scope != CleanupScope::SelfTree
-            && request.older_than.is_none()
-            && !request.refresh_inventory
-            && !request.stopped_worktree_holds
-            && request.stopped_older_than.is_none()
-            && request.retire_native_store.is_none())
-    {
-        request.worktree_cache_boot = advertised_cache_boot(data).await;
-        if saved_boot.is_some() && saved_boot != request.worktree_cache_boot.as_ref() {
-            request.continuation = None;
-        }
-    }
-    let result = crate::cli::support::call_typed(data, "cleanup.plan", &request).await;
-    if result.is_err()
-        && let Some(boot) = &request.worktree_cache_boot
-        && eliot_client::daemon_info(data)
-            .ok()
-            .flatten()
-            .as_ref()
-            .map(eliot_client::DaemonInfo::instance_id)
-            .as_ref()
-            != Some(boot)
-    {
-        request.worktree_cache_boot = advertised_cache_boot(data).await;
-        request.continuation = None;
-        return crate::cli::support::call_typed(data, "cleanup.plan", &request).await;
-    }
-    result
-}
-
-#[cfg(windows)]
-async fn advertised_cache_boot(data: &std::path::Path) -> Option<String> {
-    let before = eliot_client::daemon_info(data).ok()??;
-    let request = MethodHelpRequest {
-        method: "cleanup.plan".to_owned(),
-        full: Some(true),
-    };
-    let help: serde_json::Value = crate::cli::support::call_typed(data, "api.help", &request)
-        .await
-        .ok()?;
-    if help["method"] != "cleanup.plan"
-        || help["request_schema"]["properties"]
-            .get("worktree_cache_boot")
-            .is_none()
-        || eliot_client::daemon_info(data).ok()?? != before
-    {
-        return None;
-    }
-    Some(before.instance_id())
-}
-
-fn print_cleanup_job(value: &serde_json::Value, id: &str, state: &CleanupJobState, json: bool) {
-    print_value(value, json);
-    if !json {
-        print_cleanup_receipt(id, state, false);
-    }
-}
-
-fn print_cleanup_receipt(id: &str, state: &CleanupJobState, json: bool) {
-    if json {
-        return;
-    }
-    outln!("Cleanup job {id}: state={}.", cleanup_state_name(state));
-    if matches!(state, CleanupJobState::Running) {
-        outln!("Follow progress with: swarm cleanup status {id}");
-    }
-}
-
-fn cleanup_state_name(state: &CleanupJobState) -> &'static str {
-    match state {
-        CleanupJobState::Running => "running",
-        CleanupJobState::Completed => "completed",
-        CleanupJobState::Failed => "failed",
-        CleanupJobState::Interrupted => "interrupted",
-    }
-}
-
 pub(crate) async fn run_artifact(
     args: ArtifactArgs,
     data: PathBuf,
@@ -367,7 +192,7 @@ pub(crate) async fn run_artifact(
                 .map(|duration| {
                     let ttl_ms = eliot_daemon::operator::parse_stand_ttl_ms(duration)
                         .map_err(Failure::for_mutation)?;
-                    eliot_daemon::operator::stand_now_ms()
+                    (eliot_client::startup::daemon_now_ms() as i64)
                         .checked_add(ttl_ms)
                         .ok_or_else(|| Failure::new(2, "TTL overflows epoch timestamp"))
                 })
@@ -386,18 +211,6 @@ pub(crate) async fn run_artifact(
             };
             request.validate().map_err(Failure::for_mutation)?;
             crate::cli::support::call_typed(&data, "artifact.register", &request).await
-        }
-        ArtifactCommand::Reconcile {
-            artifact,
-            release_custody,
-        } => {
-            let request = ArtifactReconcileRequest {
-                id: mutation_id(id)?,
-                artifact,
-                release_custody,
-            };
-            request.validate().map_err(Failure::for_mutation)?;
-            crate::cli::support::call_typed(&data, "artifact.reconcile", &request).await
         }
     }
     .map_err(Failure::for_mutation)?;

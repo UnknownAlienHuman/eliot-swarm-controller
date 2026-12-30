@@ -78,27 +78,6 @@ pub(crate) async fn archive(
             envelope,
         )
         .await?;
-    let retired = if params.verify_retired_store {
-        let (path, shared) =
-            retired_store_candidate(&params.profile, store, store_root, &data_dir)?;
-        if !path_is_within(&path, &resolved_database) {
-            return Err(retired_store_unverified());
-        }
-        let owner = ReaderContext {
-            config_home: None,
-            data_home: None,
-            database: None,
-            ..context
-        };
-        let default =
-            SessionStore::resolved_database(OsStr::new(program), &owner, envelope).await?;
-        if path_is_within(&path, &canonicalize_owner_database(&default)?) {
-            return Err(retired_store_unverified());
-        }
-        Some((path, shared))
-    } else {
-        None
-    };
     let mut variables = environment.variables;
     set_environment(&mut variables, "XDG_CONFIG_HOME", config_root.as_os_str());
     if let Some(data_home) = store.data_home(&data_dir) {
@@ -151,21 +130,6 @@ pub(crate) async fn archive(
             }
             return Ok(response);
         }
-        if let Some((path, shared)) = retired {
-            if !inventory(&mut reader, envelope).await?.sessions.is_empty() {
-                return Err(Error::new(
-                    ErrorCode::NativeScopeUnverified,
-                    "OpenCode retired store still contains a session; no mutation",
-                ));
-            }
-            return Ok(json!({
-                "archived": true,
-                "retired_store": {
-                    "path": path.to_string_lossy(),
-                    "shared": shared,
-                }
-            }));
-        }
         let expected: BTreeSet<String> = params
             .expected_descendants
             .iter()
@@ -188,7 +152,6 @@ pub(crate) async fn archive(
             &workspace,
             &params.native_ref,
             &expected,
-            &params.confirmed_absent,
             envelope,
         )
         .await
@@ -366,20 +329,9 @@ async fn reconcile(
     cwd: &Path,
     root: &str,
     expected: &BTreeSet<String>,
-    confirmed_absent: &[String],
     deadline: Instant,
 ) -> Result<Value> {
-    let mut absent: BTreeSet<String> = confirmed_absent.iter().cloned().collect();
-    if absent.len() != confirmed_absent.len()
-        || absent
-            .iter()
-            .any(|id| id != root && !expected.contains(id) || invalid_id(id))
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "OpenCode confirmed-absent subtree identities are invalid",
-        ));
-    }
+    let mut absent = BTreeSet::new();
     let mut dispatched = false;
     let mut last_target = None;
     loop {
@@ -407,7 +359,7 @@ async fn reconcile(
                 .filter(|id| !present.contains(id)),
         );
         if absent.len() == expected.len() + 1 {
-            return Ok(json!({"archived":true,"deleted_native_refs":absent}));
+            return Ok(json!({"archived":true}));
         }
         if last_target
             .as_ref()
@@ -431,7 +383,7 @@ async fn reconcile(
             .call("session/delete", json!({"sessionId":target.id}), deadline)
             .await;
     }
-    Ok(json!({"archived":false,"deleted_native_refs":absent}))
+    Ok(json!({"archived":false}))
 }
 
 fn set_environment(
@@ -464,85 +416,6 @@ fn required_text<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str> {
 
 fn invalid_id(id: &str) -> bool {
     id.is_empty() || id.len() > 512 || id.chars().any(char::is_control)
-}
-
-fn retired_store_candidate(
-    profile: &Value,
-    store: SessionStore,
-    store_root: &Path,
-    data_dir: &Path,
-) -> Result<(PathBuf, bool)> {
-    let has_historical_selector = profile
-        .get("auth_integration")
-        .and_then(Value::as_str)
-        .is_some_and(|selector| !selector.trim().is_empty());
-    let no_pass_env = match profile.get("pass_env") {
-        None => true,
-        Some(Value::Array(values)) => values.is_empty(),
-        _ => false,
-    };
-    if !has_historical_selector || !no_pass_env || profile.get("local_provider").is_some() {
-        return Err(retired_store_unverified());
-    }
-
-    let (candidate, shared) = match store {
-        SessionStore::LegacyLogin => (
-            store_root
-                .parent()
-                .ok_or_else(retired_store_unverified)?
-                .join("native-login/opencode"),
-            true,
-        ),
-        SessionStore::Isolated => (data_dir.to_owned(), false),
-        _ => return Err(retired_store_unverified()),
-    };
-    Ok((
-        std::fs::canonicalize(candidate).map_err(|_| retired_store_unverified())?,
-        shared,
-    ))
-}
-
-fn canonicalize_owner_database(path: &Path) -> Result<PathBuf> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|component| component == std::path::Component::ParentDir)
-    {
-        return Err(retired_store_unverified());
-    }
-    let mut ancestor = path;
-    let mut missing = Vec::new();
-    while !ancestor.exists() {
-        match std::fs::symlink_metadata(ancestor) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err(retired_store_unverified()),
-        }
-        missing.push(
-            ancestor
-                .file_name()
-                .ok_or_else(retired_store_unverified)?
-                .to_os_string(),
-        );
-        ancestor = ancestor.parent().ok_or_else(retired_store_unverified)?;
-    }
-    let mut resolved = std::fs::canonicalize(ancestor).map_err(|_| retired_store_unverified())?;
-    for component in missing.iter().rev() {
-        resolved.push(component);
-    }
-    Ok(resolved)
-}
-
-fn path_is_within(root: &Path, path: &Path) -> bool {
-    if cfg!(windows) {
-        let root = root.to_string_lossy().to_lowercase();
-        let path = path.to_string_lossy().to_lowercase();
-        path == root
-            || path
-                .strip_prefix(&root)
-                .is_some_and(|tail| tail.starts_with('\\') || tail.starts_with('/'))
-    } else {
-        path.starts_with(root)
-    }
 }
 
 fn retired_store_unverified() -> Error {

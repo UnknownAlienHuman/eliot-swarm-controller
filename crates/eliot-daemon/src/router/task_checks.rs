@@ -12,8 +12,6 @@ use crate::scripts::process::{
 };
 use eliot_core::api::CheckEvidence;
 use eliot_core::{Error, ErrorCode, Result};
-#[cfg(any(windows, target_os = "linux"))]
-use eliot_plugin::sync::LockExt;
 use eliot_store::{TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun};
 use sha2::{Digest, Sha256};
 use std::{num::NonZeroU64, path::PathBuf, sync::Arc, time::Duration};
@@ -206,91 +204,76 @@ impl Router {
         Ok(CargoCheckTarget { key, path, permit })
     }
 
-    /// Explicit Owner maintenance only. A busy or uncertain writer is not a
-    /// candidate; the normal runner and cleanup share the same target lock.
+    pub(super) fn idle_check_targets(&self, cutoff: Option<i64>) -> Result<Vec<(String, PathBuf)>> {
+        let root = self.inner.data_root.join("task-check-target");
+        let mut items = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return Ok(items);
+        };
+        let store = self.inner.store.readers().snapshot()?;
+        for entry in entries.flatten() {
+            let Ok(key) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(m) = entry.metadata() else { continue };
+            if !m.is_dir()
+                || crate::platform::is_reparse_point(&m)
+                || !eliot_core::is_lowercase_hex(&key, 64)
+            {
+                continue;
+            }
+            if let Some(before) = cutoff
+                && m.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .is_none_or(|age| age.as_millis() >= before as u128)
+            {
+                continue;
+            }
+            if !store.cargo_check_target_has_writer(&key)? {
+                items.push((key, entry.path()));
+            }
+        }
+        Ok(items)
+    }
+
+    pub(super) async fn remove_check_target(&self, key: &str) -> Result<()> {
+        let (path, lock) = self.cargo_target_path_and_lock(key)?;
+        let busy = || Error::new(ErrorCode::Busy, "check target is in use");
+        let permit = lock.try_lock_owned().map_err(|_| busy())?;
+        if self
+            .inner
+            .store
+            .read(|s| s.cargo_check_target_has_writer(key))?
+        {
+            return Err(busy());
+        }
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::platform::script_file::cleanup::remove_dir_all(
+                path.parent().expect("cache root"),
+                &path,
+            )
+        })
+        .await
+        .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?
+        .map_err(|e| Error::new(ErrorCode::PlatformIo, e.to_string()))
+    }
+
     #[cfg(any(windows, target_os = "linux"))]
     pub(super) async fn maintain_check_cargo_targets(
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(());
-        }
-        const MAX_ENTRIES_PER_PASS: usize = 64;
-        let cursor = Arc::clone(
-            &self
-                .inner
-                .automatic_cleanup
-                .lock_recover()
-                .check_cargo_targets,
-        );
-        let policy = self.secret_policy_snapshot();
-        let mut remaining = MAX_ENTRIES_PER_PASS;
-        while remaining > 0 && tokio::time::Instant::now() < deadline {
-            let root = self.inner.data_root.clone();
-            let cursor = cursor.clone();
-            let (target, budget) = tokio::task::spawn_blocking(move || {
-                let mut cursor = match cursor.try_lock() {
-                    Ok(cursor) => cursor,
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        return Ok::<_, Error>((None, remaining));
-                    }
-                    Err(std::sync::TryLockError::Poisoned(cursor)) => cursor.into_inner(),
-                };
-                let target = cursor.next(&root, deadline.into_std(), &mut remaining)?;
-                Ok::<_, Error>((target, remaining))
-            })
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::WorkerTaskFailed,
-                    "Cargo cache inventory worker stopped",
-                )
-            })??;
-            remaining = budget;
-            let Some((key, root_identity)) = target else {
+        let config = crate::config::load_automation_config(&self.inner.data_root)?;
+        let cutoff = now_ms().saturating_sub(crate::common::parse_positive_duration_ms(
+            &config.auto_cleanup_after,
+        )?);
+        for (key, _) in self.idle_check_targets(Some(cutoff))? {
+            if tokio::time::Instant::now() >= deadline {
                 break;
-            };
-            let (path, lock) = self.cargo_target_path_and_lock(&key)?;
-            let Ok(permit) = lock.try_lock_owned() else {
-                continue;
-            };
-            let Ok(has_writer) = tokio::time::timeout_at(
-                deadline,
-                self.read_snapshot(move |store| store.cargo_check_target_has_writer(&key)),
-            )
-            .await
-            else {
-                break;
-            };
-            if has_writer? {
-                continue;
             }
-            // Keep custody until the blocking operation settles even if the
-            // caller cancels its wait for maintenance.run.
-            let result = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                task_publication::maintain_check_cargo_target(
-                    &path,
-                    &root_identity,
-                    deadline.into_std(),
-                )
-            })
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::WorkerTaskFailed,
-                    "Cargo cache cleanup worker stopped",
-                )
-            })?;
-            if let Err(error) = result {
-                crate::logging::record(
-                    &policy,
-                    "daemon.check_cargo_maintenance_failed",
-                    &[("code", error.code.as_str())],
-                    None,
-                );
-            }
+            let _ = self.remove_check_target(&key).await;
         }
         Ok(())
     }

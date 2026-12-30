@@ -323,7 +323,6 @@ fn require_managed_path_ready_for(
     path: &str,
     setup_owner: Option<i64>,
 ) -> Result<()> {
-    cleanup::require_workspace_unreserved(connection, path)?;
     // During unresolved removal an Agent rooted above the worktree can
     // still write into it. Other preparation phases gate only descendants.
     let mut statement = connection

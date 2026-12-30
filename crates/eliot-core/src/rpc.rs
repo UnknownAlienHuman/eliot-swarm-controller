@@ -31,10 +31,7 @@ pub enum RpcIntent {
 /// distinguishing them from a CLI call. Require a current client to opt in to
 /// writing before any of them can be admitted.
 pub fn requires_explicit_write_intent(method: &str) -> bool {
-    matches!(
-        method,
-        "cleanup.plan" | "maintenance.run" | "daemon.panic_test"
-    )
+    matches!(method, "maintenance.run" | "daemon.panic_test")
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]

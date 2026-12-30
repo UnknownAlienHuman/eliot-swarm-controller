@@ -40,28 +40,6 @@ fn owner_only(principal: &str, what: &str) -> Result<()> {
     }
 }
 
-/// The default archived exclusion, the rule `agent.list` applies: unarchived
-/// rows plus custody-held archived rows in an ended state
-/// ([`agent_lifecycle::CUSTODY_VISIBLE_STATES`]). The projection's counts
-/// and member pages read through it, so a listed row is always counted.
-/// Custody ids are integers read from the database, so inlining them is
-/// exact.
-fn default_visible(conn: &Connection) -> Result<String> {
-    let held = agent_lifecycle::default_list_custody_agents(conn)?;
-    if held.is_empty() {
-        return Ok("a.archived = 0".to_owned());
-    }
-    let ids = held
-        .iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    Ok(format!(
-        "(a.archived = 0 OR (a.archived = 1 AND a.state IN ({}) AND a.id IN ({ids})))",
-        agent_lifecycle::CUSTODY_VISIBLE_STATES,
-    ))
-}
-
 pub(super) fn decode_tags(raw: &str) -> Result<Vec<String>> {
     let tags: Vec<String> = serde_json::from_str(raw)
         .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "stored tags invalid"))?;
@@ -580,12 +558,8 @@ impl Store {
         }
         // The visibility rule of the default `agent.list` rows, so a row
         // lists exactly where the projection counts it.
-        let visible;
         let archived: &str = match request.archived {
-            ArchivedFilter::Exclude => {
-                visible = default_visible(conn)?;
-                &visible
-            }
+            ArchivedFilter::Exclude => "a.archived = 0",
             ArchivedFilter::Only => "a.archived = 1",
             ArchivedFilter::Include => "1 = 1",
         };

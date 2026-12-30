@@ -64,6 +64,7 @@ pub struct TaskCleanupStep {
     state: String,
     pub sender_boot: Option<String>,
     pub sender_armed: bool,
+    pub sender_started: bool,
     pub sender_process: Option<ProcessIdentity>,
     task_rev: i64,
     admission: CleanupAdmission,
@@ -90,14 +91,6 @@ impl TaskCleanupStep {
             .as_ref()
             .filter(|wip| wip.commit == archive_tip)
             .map_or(archive_tip, |wip| wip.parent.as_str())
-    }
-
-    pub fn can_capture_removal_wip(&self) -> bool {
-        self.effect == TaskCleanupEffect::RemoveWorktree
-            && !self.reconciling()
-            && self.admission.gate.is_none()
-            && self.admission.restart_clean_release.is_none()
-            && self.removal_wip().is_none()
     }
 
     pub fn removal_wip(&self) -> Option<&TaskWip> {
@@ -264,26 +257,6 @@ impl Store {
         read_cleanup(&self.connection, id)
     }
 
-    /// Freeze the WIP before creating its write-once ref. This is
-    /// still a planned removal and grants no permission to delete anything.
-    pub fn plan_task_cleanup_wip(&mut self, id: &str, wip: TaskWip) -> Result<()> {
-        self.task_write(|tx| {
-            let mut step = read_cleanup(tx, id)?;
-            if !step.can_capture_removal_wip()
-                || step.tip != step.archive_tip
-                || step.tip.as_deref().map(|tip| step.branch_tip(tip)) != Some(&wip.parent)
-                || !is_git_oid(&wip.commit)
-                || wip.parent == wip.commit
-            {
-                return Err(cleanup_integrity());
-            }
-            require_cleanup_workspace_tx(tx, &step, false)?;
-            require_cleanup_writers_closed(tx, &step)?;
-            step.admission.removal_wip = Some(wip);
-            retain_cleanup_admission_tx(tx, params![id, encode_json(&step.admission)?])
-        })
-    }
-
     pub fn begin_task_cleanup_effect(
         &mut self,
         id: &str,
@@ -393,7 +366,7 @@ impl Store {
                 tx,
                 StepFrom::CleanupPlanned,
                 "sending",
-                "new_oid=?2,admissions=?3,sender_boot=?4,outcome=NULL,updated_at=?5",
+                "new_oid=?2,admissions=?3,sender_boot=?4,sender_started=0,outcome=NULL,updated_at=?5",
                 params![id, tip, encode_json(&step.admission)?, boot, now],
             )?;
             Ok(Change {
@@ -401,10 +374,6 @@ impl Store {
                 events,
             })
         })
-    }
-
-    pub fn require_task_cleanup_effect(&mut self, id: &str) -> Result<()> {
-        self.task_write(|tx| require_cleanup_sender_tx(tx, id))
     }
 
     pub fn settle_task_cleanup_effect(
@@ -797,12 +766,14 @@ fn read_cleanup(conn: &Connection, id: &str) -> Result<TaskCleanupStep> {
 
 fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanupStep>> {
     let row = db!(conn.query_row(
-        "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir
+        "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir,sender_started
          FROM integration_steps WHERE id=?1 AND kind='cleanup' AND state IN ('planned','sending','unknown')",
         [id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,
-            row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?)),
+            row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?,row.get(9)?)),
     ).optional());
-    let Some((input, admission, state, tip, boot, armed, process, rev, common)) = row else {
+    let Some((input, admission, state, tip, boot, armed, process, rev, common, sender_started)) =
+        row
+    else {
         return Ok(None);
     };
     let input: CleanupInput = decode_step(&input)?;
@@ -830,6 +801,7 @@ fn read_active_cleanup(conn: &Connection, id: &str) -> Result<Option<TaskCleanup
         state,
         sender_boot: boot,
         sender_armed: armed,
+        sender_started,
         sender_process: process.as_deref().map(decode_step).transpose()?,
         task_rev: rev,
         admission,
@@ -979,7 +951,6 @@ fn require_cleanup_writers_closed(tx: &Transaction<'_>, step: &TaskCleanupStep) 
         .as_ref()
         .ok_or_else(cleanup_integrity)?;
     let workspace = &preparation.worktree_path;
-    crate::cleanup::require_workspace_unreserved(tx, workspace)?;
     crate::work_truth::require_workspace_agents_idle(tx, workspace, None)?;
     if Store::has_open_git_sources_within_on(tx, workspace)? {
         return Err(Error::new(
@@ -1077,7 +1048,7 @@ fn record_cleanup_wait_tx(
         _ => None,
     };
     let same = previous.as_deref() == Some(reason);
-    let next = if state == "planned" {
+    let next = if state == "planned" || reason == "dirty_workspace" {
         "planned"
     } else {
         "unknown"
@@ -1093,7 +1064,7 @@ fn record_cleanup_wait_tx(
             tx,
             from,
             next,
-            "outcome=?2,updated_at=?3",
+            "outcome=?2,updated_at=?3,sender_armed=CASE WHEN ?2='dirty_workspace' THEN 0 ELSE sender_armed END,sender_process=CASE WHEN ?2='dirty_workspace' THEN NULL ELSE sender_process END",
             params![id, reason, now],
         )?;
     }

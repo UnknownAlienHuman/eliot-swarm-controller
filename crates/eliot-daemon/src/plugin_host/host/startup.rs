@@ -253,11 +253,12 @@ impl PluginHost {
         } else {
             Some(mcp_environment)
         };
-        let artifact_root = self
-            .state
-            .store
-            .read(|snapshot| snapshot.agent_artifact_root(&agent.id, agent.generation))?;
-        if let Some(root) = &artifact_root {
+        let root = crate::router::cleanup::agent_artifact_root(
+            &self.state.data_root,
+            &agent.id,
+            agent.generation,
+        )?;
+        {
             target_environment
                 .as_object_mut()
                 .ok_or_else(|| {
@@ -265,7 +266,7 @@ impl PluginHost {
                 })?
                 .insert(
                     "ELIOT_ARTIFACT_ROOT".to_owned(),
-                    Value::String(root.path.clone()),
+                    Value::String(eliot_core::display_path(&root.to_string_lossy())),
                 );
         }
         // Cleanup closes admission, then waits for this gate before snapshotting
@@ -282,17 +283,13 @@ impl PluginHost {
         }
         // Another startup may have registered while this one waited for the gate.
         reject_running()?;
-        if let Some(root) = artifact_root
-            && !agent.is_automatic_provider_probe()
+        if !agent.is_automatic_provider_probe()
             && !agent.is_harness_check()
             && target_environment
                 .get(eliot_client::AGENT_DATA_SCOPE_ENV)
                 .is_some()
         {
-            crate::platform::data_dir::write_agent_root_locator(
-                Path::new(&root.path),
-                &self.state.data_root,
-            )?;
+            crate::platform::data_dir::write_agent_root_locator(&root, &self.state.data_root)?;
         }
         let (instance_dir, credential) = self.create_instance_dir(&key)?;
         let instance_dir = match self
@@ -312,16 +309,10 @@ impl PluginHost {
         };
         let scratch = match crate::update_backup::prepare_runtime_temp(
             &self.state.data_root,
-            &binding,
-            &self.state.store,
-        )
-        .await?
-        {
+            &format!("{}-{}", agent.id, agent.generation),
+        )? {
             Some(temp) => temp,
-            None => {
-                self.ensure_agent_scratch(&agent.id, agent.generation)
-                    .await?
-            }
+            None => self.ensure_agent_scratch(&agent.id, agent.generation)?,
         };
         if let Some(environment) = target_environment.as_object_mut() {
             apply_runtime_environment(environment, Path::new(workspace), Some(&scratch));
@@ -550,25 +541,28 @@ impl PluginHost {
             && ready["state"] == "ready"
             && ready["native_scope"].as_str() == agent.native_scope.as_deref()
             && ready["native_ref"].as_str() == agent.native_ref.as_deref()
+            && let Ok(entries) = std::fs::read_dir(self.state.data_root.join("plugins"))
         {
-            let roots = self
-                .state
-                .store
-                .read(|snapshot| snapshot.retired_plugin_instances(&agent));
-            match roots {
-                Ok(roots) => {
-                    let mut key = key;
-                    for root in roots {
-                        key.generation = root.generation;
-                        self.retire_instance_file(
-                            &key,
-                            Path::new(&root.path),
-                            &root.identity,
-                            file,
-                        );
-                    }
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some((generation, _)) = name
+                    .to_str()
+                    .and_then(|s| s.strip_prefix(&format!("{}-g", agent.id)))
+                    .and_then(|s| s.split_once('-'))
+                else {
+                    continue;
+                };
+                if let Ok(generation) = generation.parse::<i64>()
+                    && generation < agent.generation
+                    && let Ok(identity) =
+                        crate::platform::script_file::directory_identity(&entry.path())
+                {
+                    let key = AgentKey {
+                        id: agent.id.clone(),
+                        generation,
+                    };
+                    self.retire_instance_file(&key, &entry.path(), &identity, file);
                 }
-                Err(error) => record_plugin_instance_cleanup_error(&self.state, &key, &error),
             }
         }
         let millis =
@@ -729,12 +723,7 @@ async fn run_agent(
 ) {
     let credentials = Arc::clone(&actor.source_credentials);
     let key = actor.key.clone();
-    let state = actor.state.clone();
     let instance_dir = PathBuf::from(actor.instance_dir.clone());
-    let start_command_id = actor.start_command.id.clone();
-    let mut progress = state
-        .upgrade()
-        .map(|host_state| host_state.progress.subscribe());
     let stderr = actor.stderr.clone();
     let mut stderr_capture = Some(stderr_capture);
     let mut failure = None;
@@ -771,16 +760,7 @@ async fn run_agent(
             let _ = reply.send(Err(error));
         }
     }
-    if let Some(progress) = progress.as_mut() {
-        remove_empty_instance_dir_after_generation_end(
-            &state,
-            &key,
-            &instance_dir,
-            &start_command_id,
-            progress,
-        )
-        .await;
-    }
+    remove_empty_instance_dir(&instance_dir);
 }
 
 pub(super) fn initialize_params(

@@ -175,6 +175,9 @@ impl<'a> WorkspaceMarker<'a> {
     }
 
     pub fn failure_may_have_effect(self) -> bool {
+        if self.result["code"] == "dirty" {
+            return false;
+        }
         match self.native_git_write_dispatched {
             Some(dispatched) => dispatched,
             // Old command failures could store the result directly.

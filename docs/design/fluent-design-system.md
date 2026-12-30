@@ -723,12 +723,8 @@ Archive — организация истории. Страница содерж
 1. Выбрать scope и запросить daemon plan.
 2. Показать safe candidates, kept/blocked items и причины; размер только если он измерен.
 3. Выбрать конкретные safe items либо `Clean all safe items in this scope`.
-4. Подтвердить **конкретный scope и последствия**, затем запустить существующий apply job.
-5. Читать durable status/progress; показать removed/kept/failed/unknown и дальнейшее действие.
-
-Текущий plan ограничен 64 candidates на страницу; continuation связан с snapshot/filters и может устареть. `cleanup.apply` применяет выбранную страницу, `cleanup.apply_all` уже умеет полный owner sweep для project/all; `cleanup.status` возвращает прогресс. Desktop сейчас ведёт пользователя по страницам, поэтому Fluent должен подключить существующий `apply_all` для полного safe scope, а не написать frontend loop удаления файлов. SelfTree не представлять как допустимый scope `apply_all`. [C17], [R5]
-
-Устаревший plan означает Refresh plan, а не незаметное изменение списка под уже данным подтверждением. Страница показывает условия eligibility и итоговые per-item причины; слово Safe относится к policy daemon, а не к обещанию UI, что «там точно ничего нужного». Закрытие окна прогресса не отменяет job: при возврате читается тот же job ID.
+4. Подтвердить **конкретный scope и последствия**, затем передать выбранные объекты в `cleanup.apply`.
+5. Демон заново проверяет выбор и сразу возвращает результат. Показать, что удалено, что осталось и почему.
 
 ### 17.3. Delete и Remove
 
@@ -942,7 +938,6 @@ Display names, favorites/recent и имеющиеся preferences использ
 | Cloud MCP | Реальная remote owner integration | Settings/status; не Agent card. |
 | Terminal | Process view + внешний Windows Terminal | Сохранить. Embedded terminal — не часть поставки. |
 | Archive/delete/worktree removal | Существующие lifecycle/maintenance paths | Развести организацию, остановку и удаление. |
-| Full-scope safe cleanup | `cleanup.apply_all/status` есть; desktop full-sweep caller отсутствует | Подключить настоящий job вместо ручного обхода страниц пользователем. |
 | Settings/history/TOML/recovery | Typed revision-safe API и UI | Единственный источник настроек; no lost drafts/replay. |
 | Local models / Zed | Не подтверждены как завершённые текущие возможности | Не рекламировать и не добавлять пустые страницы. |
 
@@ -1117,7 +1112,7 @@ Build gates брать из актуального `AGENTS.md`: scoped `cargo fm
 | Diff / Details | [Diff handler], [C12], [Git DTO], [C13], [Pane UI], [C10], [Checkpoint DTO], [C11] | Настоящий patch и действительные read/restore boundaries. |
 | Automations / scripts | [Automation UI], [C15], [Scripts UI], [C24] | Сохранить существующие сценарии и достроить единый editor. |
 | Settings / вход | [Settings index], [C22], [Native sign-in], [C25] | Полное дерево настроек и narrow vendor auth workflow. |
-| Cleanup | [Cleanup DTO], [C17], [Cleanup jobs], [C20] | Plan, pages, apply/apply_all/status, durable progress. |
+| Cleanup | [C17] | `cleanup.plan` и `cleanup.apply`, результат по каждому объекту. |
 
 ### 24.6. Критерий использования источников
 
@@ -1155,7 +1150,6 @@ Build gates брать из актуального `AGENTS.md`: scoped `cargo fm
 [C17]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/4f411a71c295434f8e61b17b13bc95e29a49eda1/crates/eliot-core/src/api/cleanup.rs
 [C18]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/4f411a71c295434f8e61b17b13bc95e29a49eda1/apps/swarm-desktop/src/theme.rs
 [C19]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/4f411a71c295434f8e61b17b13bc95e29a49eda1/crates/eliot-daemon/src/router/discovery.rs
-[C20]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/4f411a71c295434f8e61b17b13bc95e29a49eda1/crates/eliot-daemon/src/router/cleanup/jobs.rs
 [C21]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/4f411a71c295434f8e61b17b13bc95e29a49eda1/apps/swarm-desktop/src/ui/project_ui.rs
 [C22]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/4f411a71c295434f8e61b17b13bc95e29a49eda1/apps/swarm-desktop/src/ui/settings_ui.rs
 [C23]: https://github.com/UnknownAlienHuman/eliot-swarm-controller/blob/4f411a71c295434f8e61b17b13bc95e29a49eda1/apps/swarm-desktop/src/ui/chat_ui/composer.rs

@@ -11,8 +11,6 @@ use crate::fs_invalidation::{FilesystemRevision, WorkspaceInvalidation};
 use crate::git_monitor::{GitBinding, canonical_root, git_path_argument, reject_links};
 use crate::platform::is_reparse_point;
 use crate::platform::script_file::Directory;
-#[cfg(windows)]
-use crate::platform::script_file::DirectoryLock;
 use eliot_core::api::{ProjectCheckoutView, ProjectRegistrationView};
 use eliot_core::{Error, ErrorCode, Result, api::is_git_oid};
 use eliot_plugin::sync::LockExt;
@@ -26,10 +24,6 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
-#[cfg(any(windows, target_os = "linux"))]
-pub(crate) use watch::checkout_git_dirs;
-#[cfg(windows)]
-pub(crate) use watch::linked_watch_admin;
 pub(crate) use watch::watch_checkout;
 
 const MAX_CHECKOUTS: usize = 1_000;
@@ -610,103 +604,6 @@ impl DiffCheckout {
             git_dir: &self.git_dir.path,
             common_dir: &self.common_dir.path,
         }
-    }
-
-    #[cfg(windows)]
-    pub(super) fn require_scratch_registration(
-        &self,
-        artifact: &eliot_core::api::ArtifactView,
-        ready_at_ms: i64,
-    ) -> Result<()> {
-        let changed = || {
-            problem(
-                ErrorCode::IdentityChanged,
-                "checkout or Git administration differs from its worktree registration",
-            )
-        };
-        let git = artifact.git.as_ref().ok_or_else(changed)?;
-        // The daemon minted this ID when it registered the linked checkout.
-        // The worktree's created_at is the Agent's admission time instead.
-        let registered = ulid::Ulid::from_string(&artifact.id).map_err(|_| changed())?;
-        // A later registration sweep must not bless a replacement that was
-        // created after the Store last settled this workspace.
-        let ready_at_ms = u64::try_from(ready_at_ms).map_err(|_| changed())?;
-        let cutoff_ms = u128::from(registered.timestamp_ms().min(ready_at_ms));
-        if !same_path(&self.root.path, Path::new(&artifact.path))
-            || !same_path(&self.git_dir.path, Path::new(&git.admin))
-            || !same_path(&self.common_dir.path, Path::new(&git.common))
-        {
-            return Err(changed());
-        }
-        for (directory, expected) in [
-            (&self.root, &artifact.identity),
-            (&self.git_dir, &git.admin_identity),
-        ] {
-            let current = directory.creation_identity()?;
-            let (identity, birth) = current.rsplit_once(':').ok_or_else(changed)?;
-            let birth = birth.parse::<u128>().map_err(|_| changed())?;
-            if identity != expected || birth == 0 || birth / 1_000_000 > cutoff_ms {
-                return Err(changed());
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    pub(super) fn pin_cache_index(&self) -> Result<(eliot_plugin::FileIdentity, fs::File)> {
-        let index = self.git_dir.pinned_file("index")?;
-        let identity = eliot_plugin::file_identity(&index)
-            .map_err(|_| problem(ErrorCode::Unavailable, "cannot identify the Git index"))?;
-        Ok((identity, index))
-    }
-
-    #[cfg(windows)]
-    pub(super) fn lock_cache_metadata(
-        &self,
-        stamp: &CheckoutReadStamp,
-    ) -> Result<Vec<DirectoryLock>> {
-        let mut locks = Vec::with_capacity(3);
-        self.cache_metadata_locks(&stamp.head_file, |parent, name| {
-            locks.push(parent.try_lock_file(name)?);
-            Ok(())
-        })?;
-        Ok(locks)
-    }
-
-    #[cfg(windows)]
-    fn cache_metadata_locks(
-        &self,
-        head_file: &[u8],
-        mut visit: impl FnMut(&Directory, &str) -> Result<()>,
-    ) -> Result<()> {
-        visit(&self.git_dir, "index.lock")?;
-        visit(&self.git_dir, "HEAD.lock")?;
-        let head = line(head_file)?;
-        if !is_git_oid(&head) {
-            let reference = head
-                .strip_prefix("ref: ")
-                .filter(|value| {
-                    value.starts_with("refs/heads/") && eliot_core::api::valid_diff_path(value)
-                })
-                .ok_or_else(|| {
-                    problem(
-                        ErrorCode::Unavailable,
-                        "cannot lock the checkout HEAD reference",
-                    )
-                })?;
-            let path = self.common_dir.path.join(reference);
-            let (parent, name) = path
-                .parent()
-                .zip(path.file_name().and_then(|name| name.to_str()))
-                .ok_or_else(|| {
-                    problem(
-                        ErrorCode::Unavailable,
-                        "cannot lock the checkout HEAD reference",
-                    )
-                })?;
-            visit(&Directory::open(parent)?, &format!("{name}.lock"))?;
-        }
-        Ok(())
     }
 
     pub(crate) fn same_identity(&self, other: &Self) -> bool {
@@ -1405,7 +1302,7 @@ fn linked_checkouts(common: &Path) -> Vec<Repository> {
     let Ok(entries) = fs::read_dir(&registry) else {
         return Vec::new();
     };
-    let mut pinned = Directory::open(&registry).ok();
+
     entries
         .take(MAX_CHECKOUTS)
         .filter_map(|entry| {
@@ -1414,20 +1311,8 @@ fn linked_checkouts(common: &Path) -> Vec<Repository> {
                 return None;
             }
             let admin = entry.path();
-            let pointers = pinned.as_mut().and_then(|directory| {
-                directory.push_entry_directory(&entry).ok()?;
-                let read = |name| line(&read_diff_metadata(directory.file(name)?, METADATA_BYTES)?);
-                let pointers = read("commondir").ok().zip(read("gitdir").ok());
-                directory.pop_entry_directory();
-                pointers
-            });
-            let (common_pointer, gitdir) = match pointers {
-                Some(pointers) => pointers,
-                None => (
-                    metadata_line(&admin.join("commondir")).ok()?,
-                    metadata_line(&admin.join("gitdir")).ok()?,
-                ),
-            };
+            let common_pointer = metadata_line(&admin.join("commondir")).ok()?;
+            let gitdir = metadata_line(&admin.join("gitdir")).ok()?;
             if !same_path(&pointer_path(&admin, &common_pointer)?, common) {
                 return None;
             }

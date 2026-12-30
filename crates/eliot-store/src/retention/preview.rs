@@ -1,9 +1,5 @@
 //! Read-only forecast with each protection evaluated at the snapshot boundary.
 use super::*;
-use crate::cleanup::{
-    CLEANUP_PLAN_AGE, REMOVED_ARTIFACT, artifact_tombstone_select, cleanup_metadata_cutoff,
-    plan_cutoff_id, settled_cleanup_plan_select, stale_cleanup_plan_select,
-};
 use eliot_core::api::{RetentionPreviewRequest, RetentionPreviewResponse, RetentionPreviewRow};
 use rusqlite::named_params;
 use std::collections::HashSet;
@@ -35,46 +31,6 @@ impl Store {
             processes(db, cutoffs.processes)?,
             commands(db, cutoffs.commands)?,
         ];
-        let plan_cutoff = cleanup_metadata_cutoff(now);
-        let plan_cutoff_id = plan_cutoff_id(plan_cutoff);
-        let expiring_plans = format!(
-            "SELECT * FROM ({}) UNION ALL SELECT * FROM ({})",
-            settled_cleanup_plan_select(),
-            stale_cleanup_plan_select(),
-        );
-        let kept_plans =
-            format!("(SELECT body,apply_id FROM cleanup_plans WHERE id NOT IN ({expiring_plans}))");
-
-        let mut plan_row = summary(
-            db,
-            "cleanup_plans",
-            "cleanup ledger",
-            "SELECT id,json_extract(body,'$.created_at') FROM cleanup_plans",
-            &expiring_plans,
-            named_params! {":plan_cutoff": plan_cutoff, ":plan_limit": ALL_ROWS, ":plan_cutoff_id": plan_cutoff_id},
-        )?;
-        let held = count(
-            db,
-            &format!("SELECT COUNT(*) FROM cleanup_plans p WHERE {CLEANUP_PLAN_AGE}"),
-            named_params! {":plan_cutoff": plan_cutoff},
-        )? - plan_row.would_delete;
-        protect(&mut plan_row, "live_or_uncertain_receipt", held);
-        rows.push(plan_row);
-
-        let mut tombstones = summary(
-            db,
-            "artifacts",
-            "removed tombstones",
-            &format!(
-                "SELECT id,json_extract(body,'$.created_at') FROM artifacts a WHERE {REMOVED_ARTIFACT}"
-            ),
-            &artifact_tombstone_select(&kept_plans),
-            named_params! {":plan_cutoff": plan_cutoff, ":plan_limit": ALL_ROWS, ":plan_cutoff_id": plan_cutoff_id, ":tombstone_limit": ALL_ROWS},
-        )?;
-        let kept = tombstones.kept;
-        protect(&mut tombstones, "custody_or_ledger_anchor", kept);
-        rows.push(tombstones);
-
         let write_ledger = "SELECT id,created_at FROM writes";
         {
             let cutoff = cutoffs.writes;
@@ -83,13 +39,10 @@ impl Store {
                 "writes",
                 "mutation receipts",
                 write_ledger,
-                &prune_write_select(&kept_plans),
+                &prune_write_select(),
                 named_params! {
                     ":write_cutoff": cutoff,
                     ":write_limit": ALL_ROWS,
-                    ":plan_cutoff": plan_cutoff,
-                    ":plan_limit": ALL_ROWS,
-                    ":plan_cutoff_id": plan_cutoff_id,
                 },
             )?;
             let old = count(

@@ -140,6 +140,9 @@ pub(crate) fn validate_chats_location(
             format!("cannot resolve the daemon data root: {error}"),
         )
     })?;
+    if super::stand_store_root(&data_root)?.is_some() {
+        return Ok(data_root.join("chats"));
+    }
     let owner_default = eliot_client::data_dir::default_data_dir()
         .ok()
         .and_then(|default| resolve_existing_prefix(&default).ok())

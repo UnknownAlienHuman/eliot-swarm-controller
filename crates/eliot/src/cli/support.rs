@@ -7,8 +7,8 @@ use super::{
 use eliot_client::{CheckedCallError, CheckedReplyShape};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    Checked, CleanupJobStatus, CommandChildrenRequest, CommandGetRequest, CommandSubmitResponse,
-    SwarmWaitRequest, SwarmWaitResponse, TaskTurnControlGetRequest, TurnGetRequest,
+    Checked, CommandChildrenRequest, CommandGetRequest, CommandSubmitResponse, SwarmWaitRequest,
+    SwarmWaitResponse, TaskTurnControlGetRequest, TurnGetRequest,
     discovery::{is_mutation_id_method, method},
 };
 use eliot_core::limits::{MAX_EVENT_BYTES, MAX_TEXT_BYTES};
@@ -452,8 +452,6 @@ pub(super) async fn call_mutation(
         name,
         "command.submit"
             | "launch.enqueue"
-            | "cleanup.apply"
-            | "cleanup.apply_all"
             | "swarm.handoff"
             | "swarm.switch"
             | "task.steer"
@@ -529,23 +527,6 @@ async fn read_mutation(
             };
             let receipt = checked_receipt(data_dir, &query, deadline).await?;
             Ok(Some(json!(receipt)))
-        }
-        "cleanup.apply" | "cleanup.apply_all" => {
-            let value =
-                read_receipt(data_dir, "cleanup.status", json!({"id": id}), deadline).await?;
-            let response: CleanupJobStatus = serde_json::from_value(value.clone())
-                .map_err(|_| CoreError::new(ErrorCode::Unknown, "invalid cleanup readback"))?;
-            if response.id != id {
-                return Ok(None);
-            }
-            render::observe(&value);
-            if name == "cleanup.apply_all" {
-                Ok(Some(value))
-            } else {
-                Ok(response
-                    .apply
-                    .and_then(|apply| (params["plan_id"] == apply.plan_id).then(|| json!(apply))))
-            }
         }
         _ => {
             let command = checked_receipt(data_dir, &CommandGetRequest::new(id), deadline).await?;

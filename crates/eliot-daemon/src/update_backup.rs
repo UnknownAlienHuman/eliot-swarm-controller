@@ -1481,176 +1481,6 @@ fn prove_runtime_command(
         .is_some_and(|intent| intent.intent_kind == kind && witnessed(intent.dispatch_state)))
 }
 
-#[cfg(windows)]
-const LEGACY_SCRATCH_SUFFIX: &str = ".temp.json";
-
-/// The scan and a start racing ahead of it use the same pinned receipt.
-/// Only maintenance retires the marker, after the Store writer is released.
-#[cfg(windows)]
-async fn import_legacy_receipt(
-    parent: &crate::platform::script_file::Directory,
-    journal: &str,
-    bytes: &[u8],
-    store: &crate::rpc_latency::StoreHandle,
-    expected: Option<&Binding>,
-) -> Result<crate::platform::script_file::Directory> {
-    use crate::platform::script_file::Directory;
-
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct LegacyReceipt {
-        binding: Binding,
-        directory: String,
-        identity: String,
-    }
-
-    let old: LegacyReceipt = serde_json::from_slice(bytes)
-        .map_err(|_| restore_gap("invalid legacy Runtime scratch receipt"))?;
-    old.binding.scope.validate()?;
-    eliot_core::validate_command_id(&old.binding.start_op_id)?;
-    if old.binding.path(&parent.path)? != parent.path.join(journal)
-        || expected.is_some_and(|binding| *binding != old.binding)
-        || !retention::runtime_directory_name(&old.directory)
-        || !old.identity.rsplit_once(':').is_some_and(|(id, created)| {
-            matches!(
-                serde_json::from_str(id),
-                Ok(eliot_plugin::FileIdentity::Windows { .. })
-            ) && created.parse::<u128>().is_ok()
-        })
-    {
-        return Err(restore_gap("legacy Runtime scratch binding changed"));
-    }
-    // Absence can mean the directory moved. It does not prove migration.
-    let path = parent.path.join(&old.directory);
-    let directory = Directory::open(&path)?;
-    let owner = retention::runtime_owner(&old.binding);
-    store.read(|snapshot| {
-        // A committed import can outlive the original start evidence. The
-        // writer rechecks this exact receipt before accepting a replay.
-        if snapshot.active_scratch(&owner)?.is_some_and(|row| {
-            path.to_str().is_some_and(|current| {
-                eliot_core::workspace_paths_equal(&row.artifact.path, current)
-            }) && row.artifact.identity == old.identity
-        }) {
-            return Ok(());
-        }
-        // Workspace setup may have created scratch before native dispatch.
-        if let eliot_core::ExecutionScope::AgentGeneration {
-            agent_id,
-            generation,
-        } = &old.binding.scope
-        {
-            // The pre-ledger receipt can outlive its Agent. The ledger keeps
-            // the exact scope and reclamation still checks workspace custody.
-            if old.binding.start_rev.is_none()
-                && (snapshot.get_agent(agent_id)?.is_none()
-                    || snapshot.get_workspace(agent_id)?.is_some_and(|workspace| {
-                        workspace.target_generation == *generation
-                            && workspace.start_command_id == old.binding.start_op_id
-                    }))
-            {
-                return Ok(());
-            }
-        }
-        prove_runtime_start(snapshot, &old.binding, journal).map(drop)
-    })?;
-    if directory.creation_identity()? == old.identity {
-        store
-            .import_runtime_scratch(owner, &path, &old.identity)
-            .await?;
-    } else if expected.is_none() {
-        // Only maintenance can settle a verified receipt for a foreign
-        // directory. The event grants no rights over its replacement.
-        store.record_foreign_runtime_scratch(journal).await?;
-    } else {
-        return Err(restore_gap("legacy Runtime scratch was replaced"));
-    }
-    Ok(directory)
-}
-
-/// One post-publication pass. A crash after commit replays the same identity.
-#[cfg(windows)]
-pub(crate) async fn import_legacy_runtime_scratch(
-    root: &Path,
-    store: &crate::rpc_latency::StoreHandle,
-    policy: &eliot_core::SecretPolicy,
-    shutdown: &tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    use crate::platform::script_file::Directory;
-    use crate::rpc_latency::RetentionWait;
-
-    let plugins = root.join("plugins");
-    let scan_error = |error| io_error("enumerate legacy Runtime scratch receipts", error);
-    if !plugins.try_exists().map_err(scan_error)? {
-        return Ok(());
-    }
-    let plugins = crate::platform::data_dir::ensure_private_data_dir(plugins)?;
-    let parent = Directory::open(&plugins)?;
-    for entry in parent.entries().map_err(scan_error)? {
-        if *shutdown.borrow() {
-            break;
-        }
-        let name = entry.map_err(scan_error)?.file_name();
-        let Some(marker) = name.to_str() else {
-            continue;
-        };
-        let Some(journal) = marker
-            .strip_suffix(LEGACY_SCRATCH_SUFFIX)
-            .filter(|s| runtime_journal_name(s))
-        else {
-            continue;
-        };
-        let mut wait = eliot_core::api::OwnerWait {
-            reason: String::new(),
-            next_step: "Keep the directory untouched until the receipt is corrected.".to_owned(),
-            next_at_ms: None,
-            owner_action: Some(
-                "Check the original Runtime receipt and directory identity.".to_owned(),
-            ),
-        };
-        let import = async {
-            let mut file = parent.pinned_file(marker)?;
-            let bytes = crate::platform::script_file::read(&mut file)?;
-            // An unchanged corrupt receipt already has its Owner decision.
-            // A corrected receipt must be eligible for import at the same path.
-            wait.reason = format!(
-                "Invalid legacy Runtime scratch receipt or binding {marker} (SHA-256 {}).",
-                eliot_core::task_revision_digest(&bytes)
-            );
-            if store.read(|s| s.runtime_retention_wait_matches(marker, Some(&wait)))? {
-                return Ok(());
-            }
-            // Keep the verified directory pinned through marker retirement.
-            let _directory = import_legacy_receipt(&parent, journal, &bytes, store, None).await?;
-            store.apply(RetentionWait(marker, None)).await?;
-            drop(file);
-            parent.remove_file(marker, &bytes)
-        }
-        .await;
-        if let Err(error) = import {
-            crate::logging::record(
-                policy,
-                "daemon.runtime_scratch_import_failed",
-                &[("runtime_journal", journal)],
-                Some(&error),
-            );
-            if wait.reason.is_empty()
-                || !matches!(
-                    error.code,
-                    ErrorCode::SourceIntegrity | ErrorCode::IdentityChanged | ErrorCode::Invalid
-                )
-            {
-                wait.reason = format!("Legacy Runtime scratch receipt {marker} is pending.");
-                wait.next_step =
-                    "Maintenance will retry the import on the next daemon start.".to_owned();
-                wait.owner_action = None;
-            }
-            store.apply(RetentionWait(marker, Some(&wait))).await?;
-        }
-    }
-    Ok(())
-}
-
 fn runtime_journal_name(name: &str) -> bool {
     name.strip_prefix("runtime-")
         .and_then(|tail| tail.strip_suffix(".journal"))
@@ -2419,7 +2249,6 @@ mod backup_config_tests {
         let failed = "0000000000000000000000000B";
         let young = "0000000000000000000000000C";
         let with_main = "0000000000000000000000000D";
-        let linked = "0000000000000000000000000E";
         let late_ref = "0000000000000000000000000H";
         let sealed = "0000000000000000000000000K";
         let manifest_only = "0000000000000000000000000M";
@@ -2431,7 +2260,6 @@ mod backup_config_tests {
         let unknown = write_sidecar("0000000000000000000000000f", "wal", old);
         let sidecar = write_sidecar(with_main, "wal", old);
         let main = update_backup_path(data.path(), with_main).unwrap();
-        let link = write_sidecar(linked, "wal", old);
         let mut evidence = Vec::new();
         for path in [
             update_backup_path(data.path(), sealed).unwrap(),
@@ -2445,8 +2273,6 @@ mod backup_config_tests {
             evidence.push(path);
         }
         let sealed_sidecar = write_sidecar(sealed, "wal", old);
-        let other = data.path().join("unrelated-file");
-        fs::hard_link(&link, &other).unwrap();
         let retain_failed = |restart: &str, id: &str| {
             let decision = serde_json::json!({
                 "state": "rollback_failed",
@@ -2479,9 +2305,8 @@ mod backup_config_tests {
         assert_eq!(sweep.discarded.len(), 1);
         assert_eq!(sweep.discarded[0].id, orphan);
         assert_eq!(sweep.discarded[0].bytes, 14);
-        assert_eq!(sweep.failed.len(), 2);
-        assert_eq!(sweep.failed[0].0, linked);
-        assert_eq!(sweep.failed[1].0, late_ref);
+        assert_eq!(sweep.failed.len(), 1);
+        assert_eq!(sweep.failed[0].0, late_ref);
         assert!(!wal.exists() && !shm.exists());
         for path in [
             retained,
@@ -2490,8 +2315,6 @@ mod backup_config_tests {
             recent,
             unknown,
             sidecar,
-            link,
-            other,
         ] {
             assert_eq!(fs::read(path).unwrap(), b"sidecar");
         }
