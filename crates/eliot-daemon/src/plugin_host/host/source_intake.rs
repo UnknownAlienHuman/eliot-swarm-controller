@@ -6,9 +6,10 @@
 //! ownership stay with super; actor lifecycle lives in actor.
 
 use super::{
-    AgentKey, Bus, EventSource, HostState, PluginConnection, RPC_GRACE, StoreHandle, deadline,
+    AgentKey, Bus, EventSource, HostState, PluginConnection, StoreHandle, deadline,
     fence_runtime_generation, late_batch_error, record_source_gap, record_store_batch_rejection,
-    redact_native_error, redact_source_gap, safe_cause_code, signal_progress, source_state_binding,
+    redact_native_error, redact_source_gap, rpc_grace, safe_cause_code, signal_progress,
+    source_state_binding,
 };
 use super::{native_children, source_handoff};
 use crate::rpc_latency::StoreChecks as _;
@@ -260,7 +261,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
             result.map_err(|error| redact_native_error(error, source.source_credentials.as_ref()));
         let replied = client.respond(request_id, result).await;
         if unsettled || (replied.is_err() && !client.reader_closed()) {
-            let _ = client.close_input(Instant::now() + RPC_GRACE).await;
+            let _ = client.close_input(Instant::now() + rpc_grace()).await;
             break;
         }
     }
@@ -296,7 +297,7 @@ async fn dispatch_agent_request(
     let method = request.method.clone();
     // A Store lock timeout must leave time to transmit the proven rejection.
     let request_deadline = match method.as_str() {
-        "events.put" => reply_deadline - RPC_GRACE,
+        "events.put" => reply_deadline - rpc_grace(),
         "usage.sample" => Instant::now() + std::time::Duration::from_millis(150),
         _ => reply_deadline,
     };

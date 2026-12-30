@@ -8,6 +8,7 @@ mod ipc;
 pub mod platform;
 pub mod process;
 mod rpc;
+pub mod settings;
 pub mod startup;
 
 pub use data_dir::{

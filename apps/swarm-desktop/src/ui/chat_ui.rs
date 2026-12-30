@@ -127,9 +127,6 @@ pub(super) struct MenuBinding {
     generation: i64,
 }
 
-/// Bound the exact command wait for controls and request answers.
-const CONTROL_SETTLE_SECONDS: u64 = 10;
-
 /// The outcome reason of an interrupt the daemon replaced with a proven stop.
 const INTERRUPT_FELL_BACK: &str = "interrupt_unconfirmed_agent_stopped";
 
@@ -1399,7 +1396,14 @@ impl DesktopApp {
                     let command = settle_command(
                         &data_dir,
                         &reply.command_id,
-                        CONTROL_SETTLE_SECONDS,
+                        crate::settings::external_timings(&data_dir)
+                            .map_err(|error| {
+                                eliot_core::Error::new(
+                                    eliot_core::ErrorCode::Unknown,
+                                    error.user_message(),
+                                )
+                            })?
+                            .control_settle_secs,
                         &|| cancel.is_cancelled(),
                     )
                     .map_err(|reason| {

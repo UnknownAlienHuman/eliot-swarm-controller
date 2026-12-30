@@ -28,7 +28,7 @@ impl Router {
         params: RpcParams<'_, eliot_core::api::HarnessQuotaRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<eliot_core::api::HarnessQuotaResponse>> {
-        let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let deadline = Instant::now() + crate::adhoc::discovery_budget();
         require_owner(principal)?;
         let request: HarnessQuotaRequest = params.decode()?;
         let (harness, snapshot, label) = self.resolve_quota_target(request, deadline).await?;
@@ -395,7 +395,7 @@ impl Router {
             )?;
             if let Some(publish) = publish {
                 let router = self.clone();
-                let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+                let deadline = Instant::now() + crate::adhoc::discovery_budget();
                 let read = read(deadline);
                 tokio::spawn(async move {
                     let auth = router

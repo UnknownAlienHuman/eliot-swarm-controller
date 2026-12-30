@@ -3,7 +3,7 @@
 use super::daemon::startup_failure;
 use super::support::{Failure, command_state_result, mutation_id, submit_request};
 use super::waits::WaitClient;
-use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
+use eliot_client::startup::daemon_now_ms;
 use eliot_client::{DaemonInfo, daemon_alive, daemon_info};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
@@ -20,8 +20,6 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout_at};
 
-const STOP_WAIT: Duration = Duration::from_secs(90);
-const CUSTODY_SETTLE_WAIT: Duration = Duration::from_secs(10);
 const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 
 pub(super) async fn stand_owner_call_typed<P: Serialize + ?Sized, R: DeserializeOwned>(
@@ -99,14 +97,17 @@ async fn stop_and_drain_stand_gracefully(
         wait_for_custody_to_settle(data_dir, daemon).await?;
         let request = DaemonShutdownRequest::new(mutation_id(None)?, ShutdownMode::Drain);
         let drain = bounded_stand_shutdown(data_dir, &request).await?;
-        wait_for_exit(daemon, STARTUP_WAIT)
-            .await
-            .map_err(|mut error| {
-                if let Some(blockers) = drain.blockers.filter(|blockers| !blockers.is_empty()) {
-                    error.message = format!("{}; drain blockers: {blockers:?}", error.message);
-                }
-                error
-            })?;
+        wait_for_exit(
+            daemon,
+            eliot_client::startup::startup_wait(data_dir).map_err(Failure::for_read)?,
+        )
+        .await
+        .map_err(|mut error| {
+            if let Some(blockers) = drain.blockers.filter(|blockers| !blockers.is_empty()) {
+                error.message = format!("{}; drain blockers: {blockers:?}", error.message);
+            }
+            error
+        })?;
         verify_stand_daemon_exit(data_dir, daemon)
     }
     .await;
@@ -127,7 +128,11 @@ async fn force_stop_stand(
             check_same_daemon(data_dir, daemon)?;
             let request = DaemonShutdownRequest::new(mutation_id(None)?, ShutdownMode::Force);
             let outcome = bounded_stand_shutdown(data_dir, &request).await;
-            if let Err(exit_error) = wait_for_exit(daemon, STARTUP_WAIT).await
+            if let Err(exit_error) = wait_for_exit(
+                daemon,
+                eliot_client::startup::startup_wait(data_dir).map_err(Failure::for_read)?,
+            )
+            .await
                 && daemon_alive(daemon).map_err(Failure::for_read)?
             {
                 #[cfg(windows)]
@@ -211,7 +216,8 @@ async fn stop_stand_agents(data_dir: &Path, stops: &mut Vec<String>) -> Result<(
         if agent.observe_only || agent.is_terminal() {
             continue;
         }
-        let deadline = Instant::now() + STOP_WAIT;
+        let deadline = Instant::now()
+            + crate::cli::local_settings::load_cli_settings(data_dir)?.operator_stop_wait();
         let mut stop = submit_request(
             None,
             Some(agent.id.clone()),
@@ -251,7 +257,8 @@ pub(super) async fn wait_for_exit(daemon: &DaemonInfo, wait: Duration) -> Result
 
 async fn wait_for_custody_to_settle(data_dir: &Path, daemon: &DaemonInfo) -> Result<(), Failure> {
     // Stop commits before the last process-observation projection can settle.
-    let deadline = Instant::now() + CUSTODY_SETTLE_WAIT;
+    let deadline =
+        Instant::now() + crate::cli::local_settings::load_cli_settings(data_dir)?.custody_settle();
     loop {
         let status = status_inner(data_dir, true).await?;
         check_same_daemon(data_dir, daemon)?;
@@ -718,7 +725,8 @@ async fn wait_for_ready(
     use_stand_owner: bool,
     mut check_process: impl FnMut() -> Result<(), Failure>,
 ) -> Result<DaemonInfo, Failure> {
-    let deadline = Instant::now() + STARTUP_WAIT;
+    let deadline = Instant::now()
+        + eliot_client::startup::startup_wait(data_dir).map_err(Failure::for_read)?;
     let log_path = data_dir.join("logs").join("daemon.log");
     loop {
         if let Some(current) = daemon_info(data_dir).map_err(Failure::for_read)?

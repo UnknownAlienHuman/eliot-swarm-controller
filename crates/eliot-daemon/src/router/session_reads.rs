@@ -92,7 +92,7 @@ impl Router {
             &request.profile,
             harness,
             profile.get("cmd").and_then(Value::as_str),
-            std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+            std::time::Instant::now() + crate::adhoc::discovery_budget(),
         )
         .await?;
         crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;

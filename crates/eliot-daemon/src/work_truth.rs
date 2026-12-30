@@ -86,7 +86,6 @@ const IDENTITY: [&str; 6] = [
     "-c",
     "commit.gpgSign=false",
 ];
-const GIT_TIME: Duration = Duration::from_secs(30);
 
 /// A stored record can predate a registered secret. Mask before JSON escaping.
 pub(crate) fn mask_record(value: &mut Value, policy: &SecretPolicy) {
@@ -255,7 +254,8 @@ pub(crate) async fn export_task_revision(
         ));
     };
     let git = GitProbe::new()?;
-    let deadline = Instant::now() + GIT_TIME;
+    let deadline =
+        Instant::now() + Duration::from_secs(crate::config::external_timings().work_truth_git_secs);
     let reference = format!("refs/eliot/task-definitions/{task_id}");
     // An empty normal CAS value requires a nonexistent ref in either object format.
     let expected_parent = parent_oid.unwrap_or("");
@@ -358,7 +358,8 @@ pub(crate) async fn export_task_revision(
         return Ok(TaskExportOutcome::Published(commit));
     }
 
-    let deadline = Instant::now() + GIT_TIME;
+    let deadline =
+        Instant::now() + Duration::from_secs(crate::config::external_timings().work_truth_git_secs);
     match read_task_definition_ref(&git, &root, &reference, deadline).await? {
         TaskDefinitionRef::Oid(oid)
             if oid != expected_parent
@@ -496,7 +497,8 @@ pub(crate) async fn commit_roots(
 async fn staging_roots(workspace: &str, branch: &str) -> Option<Vec<String>> {
     let git = GitProbe::new().ok()?;
     let root = canonical_root(workspace).ok()?;
-    let deadline = Instant::now() + GIT_TIME;
+    let deadline =
+        Instant::now() + Duration::from_secs(crate::config::external_timings().work_truth_git_secs);
     let full_ref = format!("refs/heads/{branch}");
     let head = read_line(
         &git,

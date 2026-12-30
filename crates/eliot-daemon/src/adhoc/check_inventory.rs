@@ -29,7 +29,7 @@ impl CheckInventory {
             for &harness in SUPPORTED_HARNESSES {
                 let previous = state.observations.get(harness).cloned();
                 let probe_policy = Arc::clone(policy);
-                let deadline = Instant::now() + DISCOVERY_BUDGET;
+                let deadline = Instant::now() + super::discovery_budget();
                 match blocking_discovery(deadline, move || {
                     observe_installation(harness, previous, &probe_policy, deadline)
                 })

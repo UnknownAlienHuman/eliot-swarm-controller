@@ -48,7 +48,7 @@ impl Router {
     pub(in crate::router) async fn doctor_cyber_access_program_issues(
         &self,
     ) -> std::collections::BTreeMap<String, String> {
-        let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let deadline = Instant::now() + crate::adhoc::discovery_budget();
         let mut issues = std::collections::BTreeMap::new();
         for name in crate::config::profiles_with_cyber_access_program(&self.inner.data_root) {
             let result = async {

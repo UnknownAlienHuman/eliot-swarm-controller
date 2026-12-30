@@ -30,7 +30,7 @@ pub(crate) async fn ensure_hot_start(
             bootstrap_needed(snapshot.into_response(&store)?)
         };
         let profiles = if needs {
-            let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+            let deadline = std::time::Instant::now() + crate::adhoc::discovery_budget();
             crate::adhoc::blocking_discovery(deadline, move || installed_default_profiles(deadline))
                 .await?
         } else {

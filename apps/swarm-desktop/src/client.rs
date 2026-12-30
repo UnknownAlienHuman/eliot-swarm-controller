@@ -326,7 +326,7 @@ pub async fn event_batch(
     filter: &EventsFilter,
     wake: bool,
 ) -> Result<EventsSubscribeResponse> {
-    use crate::live::{COALESCE_MS, DRAIN_LIMIT, DRAIN_PAGES, WAKE_WAIT_MS};
+    use crate::live::{COALESCE_MS, DRAIN_LIMIT, DRAIN_PAGES};
 
     let mut batch = if wake {
         // Long-poll for the first event, waiting at most `WAKE_WAIT_MS`:
@@ -336,7 +336,7 @@ pub async fn event_batch(
             &EventsSubscribeRequest {
                 after,
                 limit: 1,
-                wait_ms: WAKE_WAIT_MS,
+                wait_ms: crate::settings::external_timings(data_dir)?.wake_wait_ms,
                 filter: filter.clone(),
             },
         )
@@ -621,9 +621,10 @@ pub(crate) async fn native_auth_helper(
         operation,
         data_dir: data_dir.to_owned(),
     };
+    let timings = crate::settings::external_timings(data_dir)?;
     let timeout = match operation {
-        NativeAuthOperation::ResolveLogin => Duration::from_secs(5),
-        NativeAuthOperation::Probe => Duration::from_secs(30),
+        NativeAuthOperation::ResolveLogin => Duration::from_secs(timings.login_resolve_secs),
+        NativeAuthOperation::Probe => Duration::from_secs(timings.login_probe_secs),
     };
     let reply = eliot_client::process::sibling_helper(
         "native-auth-helper",

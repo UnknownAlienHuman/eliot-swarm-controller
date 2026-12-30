@@ -12,7 +12,6 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
 
 const MAX_PROFILE_BYTES: u64 = 1024 * 1024;
 const MAX_SETTINGS_BYTES: u64 = 128 * 1024;
@@ -219,6 +218,7 @@ async fn prepare(root: &Path, profile: Option<Vec<u8>>) -> Result<(), Failure> {
 }
 
 async fn git(workspace: &Path, args: &[&str]) -> Result<(), Failure> {
+    let settings = crate::cli::local_settings::load_cli_settings_default_dir()?;
     #[expect(
         clippy::disallowed_methods,
         reason = "stand setup invokes Git to initialize its scratch repository"
@@ -227,7 +227,7 @@ async fn git(workspace: &Path, args: &[&str]) -> Result<(), Failure> {
         clippy::disallowed_types,
         reason = "stand setup invokes Git to initialize its scratch repository"
     )]
-    let mut command = tokio::process::Command::new("git");
+    let mut command = tokio::process::Command::new(settings.git_program());
     #[cfg(windows)]
     eliot_plugin::native_cli::hide_console(&mut command);
     for (name, _) in std::env::vars_os() {
@@ -244,7 +244,7 @@ async fn git(workspace: &Path, args: &[&str]) -> Result<(), Failure> {
     #[cfg(not(windows))]
     const NULL_DEVICE: &str = "/dev/null";
     let output = tokio::time::timeout(
-        Duration::from_secs(10),
+        settings.stand_git_timeout(),
         command
             .current_dir(workspace)
             .env("GIT_CONFIG_NOSYSTEM", "1")

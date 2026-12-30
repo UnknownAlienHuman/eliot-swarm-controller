@@ -12,14 +12,14 @@ pub(super) struct StopDeadlines {
 
 impl StopDeadlines {
     pub(super) fn new(now: Instant) -> Self {
-        let queued_until = now + RPC_DEADLINE;
+        let queued_until = now + rpc_deadline();
         // agent.stop + shutdown. The router has already waited for the turn.
-        let rpc_until = queued_until + RPC_DEADLINE + RPC_DEADLINE;
+        let rpc_until = queued_until + rpc_deadline() + rpc_deadline();
         // close_input, then two attempts, each with leader and family waits.
         let custody_until = rpc_until + STOP_GRACE + (STOP_GRACE + STOP_GRACE) * 2;
         // Callback drain/abort-join and one bounded Store settlement.
-        let source_until = custody_until + STOP_GRACE + RPC_GRACE + RPC_DEADLINE;
-        let reply_until = source_until + RPC_GRACE;
+        let source_until = custody_until + STOP_GRACE + rpc_grace() + rpc_deadline();
+        let reply_until = source_until + rpc_grace();
         Self {
             queued_until,
             rpc_until,
@@ -52,7 +52,7 @@ pub(super) async fn wait_for_stop_exit_proof(
             "plugin host is unavailable for stop proof",
         )
     })?;
-    let read_until = until + RPC_GRACE;
+    let read_until = until + rpc_grace();
     let last = loop {
         let proof = timeout_at(read_until, state.store.admission())
             .await
@@ -186,7 +186,7 @@ impl Drop for ForceStopGuard {
 impl PluginHost {
     pub(crate) fn stop_reply_budget() -> Duration {
         let now = Instant::now();
-        StopDeadlines::new(now).reply_until.duration_since(now) + RPC_GRACE
+        StopDeadlines::new(now).reply_until.duration_since(now) + rpc_grace()
     }
 
     pub(crate) async fn stop(
@@ -207,9 +207,9 @@ impl PluginHost {
         let deadlines = StopDeadlines::new(Instant::now());
         #[cfg(windows)]
         if force {
-            let until = Instant::now() + RPC_DEADLINE + STOP_GRACE + RPC_GRACE;
+            let until = Instant::now() + rpc_deadline() + STOP_GRACE + rpc_grace();
             return timeout_at(
-                until + RPC_GRACE,
+                until + rpc_grace(),
                 self.force_stop_generation(agent, &command, until),
             )
             .await
@@ -305,9 +305,9 @@ impl PluginHost {
         let runtime_gone = !self.controls_generation(&agent.id, agent.generation);
         let grace =
             if runtime_gone || matches!(native_error.code.as_str(), "unknown" | "unavailable") {
-                STOP_GRACE * 3 + RPC_GRACE
+                STOP_GRACE * 3 + rpc_grace()
             } else {
-                RPC_GRACE
+                rpc_grace()
             };
         let proof_until = (Instant::now() + grace).min(until);
         match wait_for_stop_exit_proof(&Arc::downgrade(&self.state), agent, proof_until).await {

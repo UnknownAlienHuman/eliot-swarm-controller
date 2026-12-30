@@ -597,6 +597,14 @@ struct FileConfig {
     // reported as an unknown field.
     #[serde(default, rename = "harness")]
     _harness: Option<serde::de::IgnoredAny>,
+    // The `[client]` section belongs to the client library, which reads
+    // this file itself for the CLI and the desktop; the `[cli]` section
+    // belongs to the CLI. The daemon only keeps both sections from being
+    // reported as unknown fields.
+    #[serde(default, rename = "client")]
+    _client: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "cli")]
+    _cli: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     profiles: HashMap<String, toml::Spanned<ProfileEntry>>,
     #[serde(default)]
@@ -717,6 +725,15 @@ struct CloudMcpSettings {
     session_limit: u32,
     grant_project_limit: usize,
     grant_method_limit: usize,
+    /// Seconds to wait for the managed child and cloudflared to report
+    /// ready; both are other programs on this computer.
+    ready_timeout_secs: u32,
+    /// Grace for a supervised child to exit on shutdown before reaping.
+    shutdown_grace_secs: u32,
+    /// Seconds to wait while reaping a supervised child.
+    reap_timeout_secs: u32,
+    /// Seconds to wait for the Windows Job of a supervised child to drain.
+    job_drain_timeout_secs: u32,
     grants: Vec<AccessGrantSettings>,
     manager_grants: HashMap<String, RemoteManagerGrantSettings>,
 }
@@ -741,6 +758,10 @@ impl Default for CloudMcpSettings {
             session_limit: 128,
             grant_project_limit: 128,
             grant_method_limit: 256,
+            ready_timeout_secs: 30,
+            shutdown_grace_secs: 5,
+            reap_timeout_secs: 10,
+            job_drain_timeout_secs: 10,
             grants: Vec::new(),
             manager_grants: HashMap::new(),
         }
@@ -997,6 +1018,163 @@ pub(crate) struct DaemonConfig {
     /// background process to exit before delivering a still-running Swarm note.
     #[serde(default = "default_background_wake_max_wait_secs")]
     pub(crate) background_wake_max_wait_secs: i64,
+    /// Seconds the daemon allows the outside world — this computer's
+    /// speed and other programs — before it gives up waiting. See
+    /// [`ExternalTimings`].
+    #[serde(default)]
+    pub(crate) external: ExternalTimings,
+}
+
+/// Timeouts that depend on the speed of this computer or of another
+/// program (a harness, git, an adopted backend, a client), not on Swarm's
+/// own logic. The build carries the original values below; the owner
+/// overrides individual keys under `[daemon.external]` in config.toml and
+/// the change applies on the next use, because the daemon re-reads the
+/// file for every load. Internal intervals and limits are not here.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct ExternalTimings {
+    /// Reading one client request frame on the daemon IPC.
+    pub(crate) ipc_read_secs: u64,
+    /// Writing one response frame on the daemon IPC.
+    pub(crate) ipc_write_secs: u64,
+    /// Grace for the monitor to stop during daemon shutdown.
+    pub(crate) monitor_shutdown_grace_secs: u64,
+    /// Lease a daemon restart holds while the old process drains.
+    pub(crate) restart_lease_secs: u64,
+    /// Grace between sealing the Store and the restart readback.
+    pub(crate) restart_seal_grace_secs: u64,
+    /// Sleep before the restart exit thread reopens the sealed Store;
+    /// stays below the update client's own exit wait
+    /// (`[cli] update_restart_exit_wait_secs`).
+    pub(crate) restart_readback_sleep_secs: u64,
+    /// Waiting for the restart readback to settle.
+    pub(crate) restart_readback_wait_secs: u64,
+    /// One RPC to a plugin host process.
+    pub(crate) plugin_rpc_deadline_secs: u64,
+    /// Owner interrupt of a plugin RPC.
+    pub(crate) plugin_rpc_interrupt_secs: u64,
+    /// Grace after a plugin RPC deadline before the call is cut.
+    pub(crate) plugin_rpc_grace_secs: u64,
+    /// Whole budget for discovering installed harness programs.
+    pub(crate) discovery_budget_secs: u64,
+    /// Base delay between discovery retries.
+    pub(crate) discovery_retry_secs: u64,
+    /// Cap on the discovery retry delay.
+    pub(crate) discovery_retry_max_secs: u64,
+    /// One `<program> --version` probe during discovery.
+    pub(crate) version_probe_secs: u64,
+    /// One git operation in a task workspace.
+    pub(crate) git_secs: u64,
+    /// One WIP snapshot operation in a task workspace.
+    pub(crate) wip_secs: u64,
+    /// One git operation on the work-truth repository.
+    pub(crate) work_truth_git_secs: u64,
+    /// Freshness of a native harness model catalog read.
+    pub(crate) catalog_native_ttl_secs: u64,
+    /// How far ahead of expiry a native catalog refresh starts.
+    pub(crate) catalog_refresh_lead_secs: u64,
+    /// Freshness of a workspace model catalog read.
+    pub(crate) catalog_workspace_ttl_secs: u64,
+    /// Readiness read of an adopted route's backend service.
+    pub(crate) route_readiness_secs: u64,
+    /// A folder-intake file must be unchanged this long before admission.
+    pub(crate) intake_stability_secs: u64,
+}
+
+impl Default for ExternalTimings {
+    fn default() -> Self {
+        Self {
+            ipc_read_secs: 35,
+            ipc_write_secs: 10,
+            monitor_shutdown_grace_secs: 20,
+            restart_lease_secs: 120,
+            restart_seal_grace_secs: 10,
+            restart_readback_sleep_secs: 110,
+            restart_readback_wait_secs: 120,
+            plugin_rpc_deadline_secs: 30,
+            plugin_rpc_interrupt_secs: 10,
+            plugin_rpc_grace_secs: 2,
+            discovery_budget_secs: 90,
+            discovery_retry_secs: 30,
+            discovery_retry_max_secs: 900,
+            version_probe_secs: 5,
+            git_secs: 60,
+            wip_secs: 60,
+            work_truth_git_secs: 30,
+            catalog_native_ttl_secs: 90,
+            catalog_refresh_lead_secs: 105,
+            catalog_workspace_ttl_secs: 30,
+            route_readiness_secs: 25,
+            intake_stability_secs: 3,
+        }
+    }
+}
+
+impl ExternalTimings {
+    fn validate(self) -> core::Result<Self> {
+        let fields: [(&str, u64); 22] = [
+            ("ipc_read_secs", self.ipc_read_secs),
+            ("ipc_write_secs", self.ipc_write_secs),
+            (
+                "monitor_shutdown_grace_secs",
+                self.monitor_shutdown_grace_secs,
+            ),
+            ("restart_lease_secs", self.restart_lease_secs),
+            ("restart_seal_grace_secs", self.restart_seal_grace_secs),
+            (
+                "restart_readback_sleep_secs",
+                self.restart_readback_sleep_secs,
+            ),
+            (
+                "restart_readback_wait_secs",
+                self.restart_readback_wait_secs,
+            ),
+            ("plugin_rpc_deadline_secs", self.plugin_rpc_deadline_secs),
+            ("plugin_rpc_interrupt_secs", self.plugin_rpc_interrupt_secs),
+            ("plugin_rpc_grace_secs", self.plugin_rpc_grace_secs),
+            ("discovery_budget_secs", self.discovery_budget_secs),
+            ("discovery_retry_secs", self.discovery_retry_secs),
+            ("discovery_retry_max_secs", self.discovery_retry_max_secs),
+            ("version_probe_secs", self.version_probe_secs),
+            ("git_secs", self.git_secs),
+            ("wip_secs", self.wip_secs),
+            ("work_truth_git_secs", self.work_truth_git_secs),
+            ("catalog_native_ttl_secs", self.catalog_native_ttl_secs),
+            ("catalog_refresh_lead_secs", self.catalog_refresh_lead_secs),
+            (
+                "catalog_workspace_ttl_secs",
+                self.catalog_workspace_ttl_secs,
+            ),
+            ("route_readiness_secs", self.route_readiness_secs),
+            ("intake_stability_secs", self.intake_stability_secs),
+        ];
+        for (name, value) in fields {
+            if !(1..=86_400).contains(&value) {
+                return Err(core::Error::new(
+                    ErrorCode::ProfileError,
+                    format!(
+                        "config.toml: daemon.external.{name} must be between 1 and 86400 seconds"
+                    ),
+                ));
+            }
+        }
+        Ok(self)
+    }
+}
+
+/// The external timings from the most recent successful daemon config
+/// load in this process, or the original values before the first load.
+/// `load_daemon_config` refreshes this on every call, and the daemon
+/// loads its config before it serves, so consumers that cannot reach
+/// the data root still see the owner's current values.
+static EXTERNAL_TIMINGS: Mutex<Option<ExternalTimings>> = Mutex::new(None);
+
+pub(crate) fn external_timings() -> ExternalTimings {
+    EXTERNAL_TIMINGS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -1025,6 +1203,7 @@ impl Default for DaemonConfig {
             heavy_cpu_secs: default_heavy_cpu_secs(),
             heavy_rss_bytes: default_heavy_rss_bytes(),
             background_wake_max_wait_secs: default_background_wake_max_wait_secs(),
+            external: ExternalTimings::default(),
         }
     }
 }
@@ -1121,6 +1300,7 @@ impl DaemonConfig {
             heavy_cpu_secs: self.heavy_cpu_secs,
             heavy_rss_bytes: self.heavy_rss_bytes,
             background_wake_max_wait_secs: self.background_wake_max_wait_secs,
+            external: self.external.validate()?,
         })
     }
 
@@ -2233,7 +2413,11 @@ pub(crate) fn missing_profile_commands(data_root: &Path) -> Vec<(String, String,
 
 pub(crate) fn load_daemon_config(data_root: &Path) -> core::Result<DaemonConfig> {
     let Some((config, _)) = read_config(data_root)? else {
-        return Ok(DaemonConfig::default());
+        let defaults = DaemonConfig::default();
+        *EXTERNAL_TIMINGS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(defaults.external);
+        return Ok(defaults);
     };
     static LAST_IGNORED_FIELDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let mut last = LAST_IGNORED_FIELDS
@@ -2256,6 +2440,9 @@ pub(crate) fn load_daemon_config(data_root: &Path) -> core::Result<DaemonConfig>
         *last = config.ignored_fields;
     }
     let daemon = config.daemon.validate()?;
+    *EXTERNAL_TIMINGS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(daemon.external);
     Ok(daemon)
 }
 
@@ -2366,6 +2553,12 @@ impl CloudMcpSettings {
             access_team_name: self.access_team_name.clone(),
             access_audience_tag: self.access_audience_tag.clone(),
             origin_port: self.origin_port,
+            ready_timeout: std::time::Duration::from_secs(u64::from(self.ready_timeout_secs)),
+            shutdown_grace: std::time::Duration::from_secs(u64::from(self.shutdown_grace_secs)),
+            reap_timeout: std::time::Duration::from_secs(u64::from(self.reap_timeout_secs)),
+            job_drain_timeout: std::time::Duration::from_secs(u64::from(
+                self.job_drain_timeout_secs,
+            )),
         };
         crate::cloud_mcp::validate_config(&config)?;
         Ok(config)
@@ -2380,6 +2573,10 @@ impl CloudMcpSettings {
             || !(1..=2_048).contains(&self.session_limit)
             || !(1..=1_024).contains(&self.grant_project_limit)
             || !(1..=1_024).contains(&self.grant_method_limit)
+            || !(1..=86_400).contains(&self.ready_timeout_secs)
+            || !(1..=86_400).contains(&self.shutdown_grace_secs)
+            || !(1..=86_400).contains(&self.reap_timeout_secs)
+            || !(1..=86_400).contains(&self.job_drain_timeout_secs)
             || self.grants.len() > 128
         {
             return Err(core::Error::new(

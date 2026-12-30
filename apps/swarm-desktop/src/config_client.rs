@@ -102,7 +102,9 @@ async fn desktop_recovery(
         "desktop-recovery-helper",
         &request,
         MAX_DESKTOP_RECOVERY_HELPER_FRAME_BYTES,
-        Duration::from_secs(60),
+        Duration::from_secs(
+            crate::settings::external_timings(data_dir)?.recovery_helper_timeout_secs,
+        ),
     )
     .await
     .map_err(uncertain)?;

@@ -741,7 +741,7 @@ impl WorkspaceManager {
                     .record_task_workspace_process(scope, identity)
                     .await
             },
-            GIT_TIME,
+            std::time::Duration::from_secs(crate::config::external_timings().git_secs),
         )
         .await
     }
@@ -873,7 +873,8 @@ async fn task_wip_git(
                 git_dir: common,
                 common_dir: common,
             },
-            Instant::now() + GIT_TIME,
+            Instant::now()
+                + std::time::Duration::from_secs(crate::config::external_timings().git_secs),
         )
         .await
 }

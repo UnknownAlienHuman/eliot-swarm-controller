@@ -1692,7 +1692,7 @@ impl Router {
             )
             .await?;
             let cmd = Some(candidate.cmd);
-            let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+            let deadline = std::time::Instant::now() + crate::adhoc::discovery_budget();
             let mut snapshot = crate::adhoc::blocking_discovery(deadline, move || {
                 crate::adhoc::adhoc_snapshot(
                     &harness,
@@ -1754,7 +1754,7 @@ impl Router {
                 .await?;
             request.args["profile_choice"] = json!(decision);
             request.args["profile"] = Value::String(name.clone());
-            let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+            let deadline = std::time::Instant::now() + crate::adhoc::discovery_budget();
             self.resolve_launch_default(&harness, &name, &mut snapshot, deadline)
                 .await?;
             if routing.switch_source.is_some() {
@@ -1936,14 +1936,14 @@ impl Router {
                 &name,
                 &harness,
                 &mut snapshot,
-                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
+                std::time::Instant::now() + crate::adhoc::discovery_budget(),
             )
             .await?;
         }
         // Reused parent snapshots already carry their frozen default; only
         // freshly resolved child snapshots need a freeze. The label matches
         // the catalogue's named-profile key.
-        let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let deadline = std::time::Instant::now() + crate::adhoc::discovery_budget();
         if !reused {
             self.resolve_launch_default(&harness, &name, &mut snapshot, deadline)
                 .await?;

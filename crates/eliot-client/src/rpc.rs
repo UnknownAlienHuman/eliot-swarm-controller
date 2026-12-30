@@ -31,7 +31,6 @@ use tokio_util::codec::{Framed, LinesCodec};
 use ulid::Ulid;
 
 pub const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(35);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HarnessUiCacheKey {
@@ -315,9 +314,18 @@ async fn load_harness_ui(
     let request = HarnessListRequest::default();
     request.validate()?;
     let method = HarnessListRequest::METHOD;
-    let result = raw_client_call_measured(info, method, json!(request), auth, &policy, None, false)
-        .await
-        .map_err(|error| with_connect_hint(path, error));
+    let result = raw_client_call_measured(
+        data_dir.path(),
+        info,
+        method,
+        json!(request),
+        auth,
+        &policy,
+        None,
+        false,
+    )
+    .await
+    .map_err(|error| with_connect_hint(path, error));
     let response = decode_client_result(method, result)?;
     request.validate_response(&response)?;
     Ok(Arc::new(response))
@@ -366,9 +374,11 @@ async fn client_call_with_identity_measured(
     if let Some(call_id) = swarm_mcp_call_id {
         auth["swarm_mcp_call_id"] = json!(call_id);
     }
-    raw_client_call_measured(&info, method, params, auth, &policy, timings, read_only)
-        .await
-        .map_err(|error| with_connect_hint(path, error))
+    raw_client_call_measured(
+        path, &info, method, params, auth, &policy, timings, read_only,
+    )
+    .await
+    .map_err(|error| with_connect_hint(path, error))
 }
 
 fn validate_client_call(method: &str, params: &Value) -> Result<()> {
@@ -398,7 +408,7 @@ pub async fn client_call_with_owner_credential(
         "credential": owner_credential,
     });
     let policy = SecretPolicy::new([owner_credential]);
-    raw_client_call_measured(&info, method, params, auth, &policy, None, false)
+    raw_client_call_measured(path, &info, method, params, auth, &policy, None, false)
         .await
         .map_err(|error| with_connect_hint(path, error))
 }
@@ -424,9 +434,10 @@ pub async fn client_call_with_remote_context(
         &remote.identity.audience,
     ]);
     let auth = json!({"kind":"remote_mcp", "credential": credential, "remote_call": remote});
-    let result = raw_client_call_measured(&info, method, params, auth, &policy, None, read_only)
-        .await
-        .map_err(|error| with_connect_hint(path, error))?;
+    let result =
+        raw_client_call_measured(path, &info, method, params, auth, &policy, None, read_only)
+            .await
+            .map_err(|error| with_connect_hint(path, error))?;
     let echoed: eliot_core::RemoteCallContext = result
         .get("remote_call")
         .cloned()
@@ -446,7 +457,12 @@ pub async fn client_call_with_remote_context(
     Ok(result["result"].clone())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "One measured call carries its config directory for the [client] timeout alongside the daemon identity"
+)]
 async fn raw_client_call_measured(
+    config_dir: &Path,
     daemon: &DaemonInfo,
     method: &str,
     params: Value,
@@ -513,7 +529,11 @@ async fn raw_client_call_measured(
         .map_err(|error| Error::new(ErrorCode::Internal, format!("encode daemon RPC: {error}")))?;
     check_frame_size(&frame)?;
 
-    let timeout = call_timeout(method, &params);
+    let timeout = call_timeout(
+        method,
+        &params,
+        crate::settings::load_client_settings(config_dir)?.call_timeout(),
+    );
     let deadline = Instant::now() + timeout;
     // Connect first, on its own: the handshake writes no request bytes, so a
     // connect timeout or refusal positively establishes zero bytes written
@@ -1107,11 +1127,11 @@ fn core_error(error: RpcError, policy: &SecretPolicy) -> Error {
     result.with_received_rpc_code(error.code)
 }
 
-fn call_timeout(method: &str, params: &Value) -> Duration {
+fn call_timeout(method: &str, params: &Value, default_timeout: Duration) -> Duration {
     if method == "daemon.shutdown" && params.get("backup") != Some(&Value::Bool(true)) {
         // A shutdown without backup replies promptly; only the backup
         // path waits out the full metadata budget below.
-        DEFAULT_CALL_TIMEOUT
+        default_timeout
     } else if method == "events.subscribe" {
         let wait_ms = params
             .get("wait_ms")
@@ -1123,13 +1143,13 @@ fn call_timeout(method: &str, params: &Value) -> Duration {
         // processing/connect slack by the standard RPC timeout instead of a
         // fixed few seconds, so a transient stall delays one page instead of
         // killing the stream with an absolute deadline.
-        Duration::from_millis(wait_ms).saturating_add(DEFAULT_CALL_TIMEOUT)
+        Duration::from_millis(wait_ms).saturating_add(default_timeout)
     } else {
         // Every other method waits out its METHODS budget plus the
         // historical IPC slack, so the client never cuts a reply the
         // server legitimately takes longer to produce. Unknown methods
         // keep the standard timeout.
-        method_metadata(method).map_or(DEFAULT_CALL_TIMEOUT, |entry| {
+        method_metadata(method).map_or(default_timeout, |entry| {
             Duration::from_secs(entry.deadline_s).saturating_add(Duration::from_secs(5))
         })
     }

@@ -3,7 +3,7 @@
 use super::{
     Router,
     command::{classify_start_result, coordination_commit_error_state},
-    plugin_host::{OWNER_INTERRUPT_TIMEOUT, PendingCommand},
+    plugin_host::{PendingCommand, owner_interrupt_timeout},
 };
 use crate::common::now_ms;
 use crate::rpc_latency::StoreChecks as _;
@@ -32,7 +32,7 @@ fn interrupt_ack_matches(command: &Command, value: &Value) -> bool {
 pub(super) fn update_stop_settle_wait() -> Duration {
     // Include the interruption, turn proof, Host Stop phases, and time to
     // submit the Stops and read their committed receipts.
-    OWNER_INTERRUPT_TIMEOUT
+    owner_interrupt_timeout()
         + STOP_TURN_GRACE
         + super::PluginHost::stop_reply_budget()
         + Duration::from_secs(11)
@@ -545,7 +545,7 @@ impl Router {
             .as_ref()
             .ok()
             .and_then(|(_, pending)| pending.interrupt_deadline)
-            .unwrap_or_else(|| Instant::now() + OWNER_INTERRUPT_TIMEOUT);
+            .unwrap_or_else(|| Instant::now() + owner_interrupt_timeout());
         let native = match pending {
             Ok((_, pending)) => timeout_at(until, pending.wait()).await.unwrap_or_else(|_| {
                 Err(Error::new(
@@ -1092,7 +1092,7 @@ impl Router {
                 // owner interrupt, then continue to session closure below.
                 let until = pending
                     .interrupt_deadline
-                    .unwrap_or_else(|| Instant::now() + OWNER_INTERRUPT_TIMEOUT);
+                    .unwrap_or_else(|| Instant::now() + owner_interrupt_timeout());
                 timeout_at(until, pending.wait()).await.unwrap_or_else(|_| {
                     Err(Error::new(
                         ErrorCode::Unknown,

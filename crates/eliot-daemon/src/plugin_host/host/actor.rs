@@ -3,11 +3,11 @@
 use super::super::connection::{MAX_PENDING_CALLS, PLUGIN_TRANSPORT_WHERE};
 use super::{
     AgentActorConfig, PendingCommandFuture, PendingFailure, PluginClient, PluginCommandCompletion,
-    RPC_GRACE, RuntimeControl, RuntimeEffect, RuntimeInbox, RuntimeMessage, STOP_GRACE,
-    agent_command_params, cleanup_actor, cleanup_startup, complete_plugin_command, custody_label,
-    fence_command_routing, fence_runtime_generation, initialize_agent, is_failed_start_result,
-    mark_lost_state, mark_lost_state_with_exit, redact_native_error, resolve_commit_roots,
-    resolve_resume_config, resolve_send_config, retire_failed_start, settle_drained_source_exit,
+    RuntimeControl, RuntimeEffect, RuntimeInbox, RuntimeMessage, STOP_GRACE, agent_command_params,
+    cleanup_actor, cleanup_startup, complete_plugin_command, custody_label, fence_command_routing,
+    fence_runtime_generation, initialize_agent, is_failed_start_result, mark_lost_state,
+    mark_lost_state_with_exit, redact_native_error, resolve_commit_roots, resolve_resume_config,
+    resolve_send_config, retire_failed_start, rpc_grace, settle_drained_source_exit,
     settle_owned_source_exit, shutdown_and_wait_child, validate_applied, validate_start_result,
     wait_child, wait_for_stop_exit_proof, wait_stop_child,
 };
@@ -98,7 +98,9 @@ async fn settle_unplanned_source_exit(
 
 async fn abort_reader(reader: &mut tokio::task::JoinHandle<()>) -> bool {
     reader.abort();
-    timeout_at(Instant::now() + RPC_GRACE, reader).await.is_ok()
+    timeout_at(Instant::now() + rpc_grace(), reader)
+        .await
+        .is_ok()
 }
 
 /// Reader EOF fences routing before the reader task returns, so channel
@@ -1180,7 +1182,7 @@ async fn settle_agent_actor(
         let _ = timeout_at(Instant::now() + STOP_GRACE, client.wait_closed()).await;
         // A response may already have been routed even if the close signal
         // misses its bounded wait. Drain ready completions either way.
-        let drain_until = Instant::now() + RPC_GRACE;
+        let drain_until = Instant::now() + rpc_grace();
         while !pending_commands.is_empty() {
             let completion = match timeout_at(drain_until, pending_commands.next()).await {
                 Ok(Some(completion)) => completion,

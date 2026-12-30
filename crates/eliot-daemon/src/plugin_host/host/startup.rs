@@ -176,7 +176,7 @@ impl PluginHost {
         };
         if HarnessCapabilities::of(&agent.harness).reader_executable_discovery {
             let cmd = agent.profile_snapshot["cmd"].as_str().unwrap_or("agy");
-            let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+            let deadline = std::time::Instant::now() + crate::adhoc::discovery_budget();
             let candidate = crate::adhoc::resolve_profile_command_until(
                 &agent.profile,
                 &agent.harness,

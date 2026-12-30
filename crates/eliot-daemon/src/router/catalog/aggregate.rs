@@ -2,10 +2,10 @@ use super as catalog;
 use super::cache::{CATALOG_TTL_MS, CatalogCache, catalog_shutting_down, catalog_source_changed};
 use super::discovery::{ModelSourceIdentity, catalog_source_scope};
 use super::models::{
-    CATALOG_REFRESH_LEAD_MS, ModelReadMode, NATIVE_CATALOG_TTL_MS, stale_after_failure,
+    ModelReadMode, catalog_refresh_lead_ms, native_catalog_ttl_ms, stale_after_failure,
 };
 use super::quota::{ScopedQuota, availability, quota_fresh};
-use crate::adhoc::{DISCOVERY_RETRY_INTERVAL, DISCOVERY_RETRY_MAX, DiscoveryFailure};
+use crate::adhoc::DiscoveryFailure;
 use crate::router::{MODE_OPEN, Principal, Router, RpcParams, RpcReply, now_ms, require_owner};
 use crate::rpc_latency::StoreChecks as _;
 use eliot_core::api::harness::{ModelsCatalogWatchRequest, ModelsCatalogWatchResponse};
@@ -27,7 +27,9 @@ const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const CATALOG_INTEREST: Duration = Duration::from_secs(5 * 60);
 const CATALOG_SEED_FILE: &str = "model-catalogue-last-good.json";
 const MAX_CATALOG_SEED_BYTES: usize = 4 * 1024 * 1024;
-const PARTIAL_AGGREGATE_TTL_MS: u64 = DISCOVERY_RETRY_INTERVAL.as_millis() as u64;
+fn partial_aggregate_ttl_ms() -> u64 {
+    crate::adhoc::discovery_retry_interval().as_millis() as u64
+}
 
 pub(in crate::router) type AggregateUpdate = Option<Result<Arc<CachedAggregate>>>;
 
@@ -79,7 +81,7 @@ impl Router {
         params: RpcParams<'_, eliot_core::api::ModelsCatalogRequest>,
         principal: &Principal,
     ) -> Result<RpcReply<eliot_core::api::ModelsCatalogResponse>> {
-        let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let deadline = Instant::now() + crate::adhoc::discovery_budget();
         require_owner(principal)?;
         let request: ModelsCatalogRequest = params.decode()?;
         let response = self.models_catalog_until(&request, deadline).await?;
@@ -235,7 +237,7 @@ impl Router {
     }
 
     async fn refresh_catalogue(&self) -> Result<Arc<CachedAggregate>> {
-        let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let deadline = Instant::now() + crate::adhoc::discovery_budget();
         let mut key = self.catalog_key(deadline).await?;
         for _ in 0..2 {
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
@@ -594,7 +596,7 @@ impl Router {
         let ttl = if failures.is_empty() {
             CATALOG_TTL_MS
         } else {
-            PARTIAL_AGGREGATE_TTL_MS
+            partial_aggregate_ttl_ms()
         };
         let retry_delay = previous
             .filter(|entry| {
@@ -607,8 +609,8 @@ impl Router {
                             .iter()
                             .map(|failure| (&failure.harness, &failure.code)))
             })
-            .map_or(DISCOVERY_RETRY_INTERVAL, |entry| {
-                (entry.retry_delay * 2).min(DISCOVERY_RETRY_MAX)
+            .map_or(crate::adhoc::discovery_retry_interval(), |entry| {
+                (entry.retry_delay * 2).min(crate::adhoc::discovery_retry_max())
             });
         let expires = expires.min(completed.saturating_add(ttl as i64));
         Ok(catalog::CachedAggregate {
@@ -737,7 +739,7 @@ fn apply_source_age(
         .fetched_at_ms
         .saturating_add(response.ttl_ms as i64);
     *expires = (*expires).min(source_expires);
-    if response.ttl_ms == NATIVE_CATALOG_TTL_MS {
+    if response.ttl_ms == native_catalog_ttl_ms() {
         *hard_expires_at =
             Some(hard_expires_at.map_or(source_expires, |previous| previous.min(source_expires)));
     }
@@ -782,7 +784,7 @@ impl CachedAggregate {
             !quota_fresh(
                 self.fetched_at_ms,
                 self.ttl_ms
-                    .saturating_sub((self.ttl_ms / 3).min(CATALOG_REFRESH_LEAD_MS)),
+                    .saturating_sub((self.ttl_ms / 3).min(catalog_refresh_lead_ms())),
                 now,
             )
         } else {
@@ -942,7 +944,7 @@ impl PersistedCatalogue {
             fetched_at_ms: self.fetched_at_ms,
             ttl_ms: self.ttl_ms,
             completed_at: Instant::now(),
-            retry_delay: DISCOVERY_RETRY_INTERVAL,
+            retry_delay: crate::adhoc::discovery_retry_interval(),
             hard_expires_at: None,
             restored: true,
         })

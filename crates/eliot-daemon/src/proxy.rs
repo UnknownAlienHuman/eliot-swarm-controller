@@ -8,7 +8,6 @@ use serde_json::Value;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_READINESS_BYTES: usize = 16 * 1024;
 
 pub(crate) async fn check_profile_ready(profile: &Value) -> Result<()> {
@@ -21,7 +20,12 @@ pub(crate) async fn check_profile_ready(profile: &Value) -> Result<()> {
             "frozen route binding is malformed",
         )
     })?;
-    check_ready(&binding, Instant::now() + READ_TIMEOUT).await
+    check_ready(
+        &binding,
+        Instant::now()
+            + Duration::from_secs(crate::config::external_timings().route_readiness_secs),
+    )
+    .await
 }
 
 async fn check_ready(binding: &RouteBinding, until: Instant) -> Result<()> {

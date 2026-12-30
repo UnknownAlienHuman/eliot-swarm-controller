@@ -1104,7 +1104,8 @@ impl DesktopApp {
                 // The replacement reads the placement before creating its first frame.
                 if let Some(bounds) = bounds {
                     tokio::time::timeout(
-                        eliot_client::startup::STARTUP_RPC_TIMEOUT,
+                        eliot_client::startup::startup_rpc_timeout(&root)
+                            .map_err(|error| error.user_message())?,
                         crate::settings::save_window_on_close(&root, bounds),
                     )
                     .await
@@ -1123,11 +1124,18 @@ impl DesktopApp {
         let Ok(root) = self.data_dir.clone() else {
             return crate::window_place::close();
         };
+        let rpc_timeout = match eliot_client::startup::startup_rpc_timeout(&root) {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                self.set_status(error.user_message());
+                return;
+            }
+        };
         self.close_busy = true;
         let bounds = crate::window_place::current(self.preferred_window);
         let _task = context.spawn_background(move |_| {
             let reply = client::block_on(async {
-                tokio::time::timeout(eliot_client::startup::STARTUP_RPC_TIMEOUT, async {
+                tokio::time::timeout(rpc_timeout, async {
                     if let Some(bounds) = bounds
                         && let Err(e) = crate::settings::save_window_on_close(&root, bounds).await
                         && e.code != ErrorCode::Unavailable

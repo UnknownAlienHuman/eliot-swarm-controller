@@ -52,7 +52,6 @@ mod task;
 
 const CLEANUP_TIME: Duration = Duration::from_secs(5);
 const CANCEL_TIME: Duration = Duration::from_secs(15);
-const GIT_TIME: Duration = Duration::from_secs(60);
 const PAGE_SIZE: usize = 100;
 
 use crate::rpc_latency::StoreHandle;
@@ -745,7 +744,10 @@ impl WorkspaceManager {
                             .run_owned(
                                 slot,
                                 command,
-                                Instant::now() + GIT_TIME,
+                                Instant::now()
+                                    + Duration::from_secs(
+                                        crate::config::external_timings().git_secs,
+                                    ),
                                 gate,
                                 WorkspaceProcessContext::new(
                                     current,
@@ -942,7 +944,7 @@ impl WorkspaceManager {
             .run_owned(
                 slot,
                 command,
-                Instant::now() + GIT_TIME,
+                Instant::now() + Duration::from_secs(crate::config::external_timings().git_secs),
                 gate,
                 WorkspaceProcessContext::new(
                     preparation,
@@ -1025,7 +1027,8 @@ impl WorkspaceManager {
         slot: &Arc<Slot>,
         git: &WorkspaceGit,
     ) -> WorkspaceRemovalOutcome {
-        let deadline = Instant::now() + GIT_TIME;
+        let deadline =
+            Instant::now() + Duration::from_secs(crate::config::external_timings().git_secs);
         if slot.removal_may_have_begun(&command.id, preparation) {
             return removal_unknown("workspace_removal_may_have_begun");
         }

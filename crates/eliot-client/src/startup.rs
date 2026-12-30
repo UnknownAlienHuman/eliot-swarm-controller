@@ -96,7 +96,7 @@ async fn start(data_dir: &Path, swarm_executable: &Path, desktop: bool) -> Resul
     let startup = match startup_guard(data_dir, acl_problem.as_ref()) {
         Ok(guard) => guard,
         Err(error) if error.code == ErrorCode::OperatorBusy => {
-            let deadline = tokio::time::Instant::now() + STARTUP_WAIT;
+            let deadline = tokio::time::Instant::now() + startup_wait(data_dir)?;
             loop {
                 if daemon_ready(data_dir).await {
                     return Ok(acl_problem.is_some());
@@ -117,7 +117,7 @@ async fn start(data_dir: &Path, swarm_executable: &Path, desktop: bool) -> Resul
         // The supervisor needs the operator lock to start its selected image.
         drop(startup);
     }
-    let deadline = tokio::time::Instant::now() + STARTUP_WAIT;
+    let deadline = tokio::time::Instant::now() + startup_wait(data_dir)?;
     loop {
         if daemon_ready(data_dir).await {
             return Ok(acl_problem.is_some());
@@ -198,7 +198,8 @@ pub async fn open_client_data_dir(data_dir: &Path) -> Result<DataDir> {
     {
         return Err(problem);
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let deadline = tokio::time::Instant::now()
+        + crate::settings::load_client_settings(data_dir)?.acl_repair_wait();
     loop {
         match DataDir::open_existing(data_dir) {
             Err(error) if repairable_data_dir_acl(&error) => {
@@ -256,7 +257,8 @@ async fn probe(data_dir: &Path) -> Result<bool> {
     let Some(info) = data_dir.read_daemon_info()? else {
         return Ok(false);
     };
-    let until = tokio::time::Instant::now() + Duration::from_secs(2);
+    let until = tokio::time::Instant::now()
+        + crate::settings::load_client_settings(data_dir.path())?.ipc_probe();
     match tokio::time::timeout_at(until, crate::ipc::connect(&info.endpoint, until)).await {
         Ok(Ok(_)) => Ok(true),
         Ok(Err(error)) if unreachable_before_admission(error.code.as_str()) => Ok(false),
@@ -282,9 +284,25 @@ async fn daemon_ready(data_dir: &Path) -> bool {
     matches!(probe_status(data_dir).await, Ok(Ok(_)))
 }
 
+/// The original startup wait; the owner's current value is
+/// `[client] startup_wait_secs`, read by [`startup_wait`].
 pub const STARTUP_WAIT: Duration = Duration::from_secs(30);
 const STARTUP_POLL: Duration = Duration::from_millis(200);
+/// The original startup probe timeout; the owner's current value is
+/// `[client] startup_rpc_timeout_secs`, read by [`startup_rpc_timeout`].
 pub const STARTUP_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a client waits for a daemon it started to become ready:
+/// the `[client] startup_wait_secs` value for this data directory.
+pub fn startup_wait(data_dir: &Path) -> Result<Duration> {
+    Ok(crate::settings::load_client_settings(data_dir)?.startup_wait())
+}
+
+/// How long one startup status probe may take:
+/// the `[client] startup_rpc_timeout_secs` value for this data directory.
+pub fn startup_rpc_timeout(data_dir: &Path) -> Result<Duration> {
+    Ok(crate::settings::load_client_settings(data_dir)?.startup_rpc_timeout())
+}
 
 async fn status(data_dir: &Path) -> Result<DaemonStatusResponse> {
     crate::client_call_typed(
@@ -301,7 +319,11 @@ pub async fn probe_status(
     // A starting daemon repairs the root before it publishes daemon.json, so a
     // repairable ACL error here means "not ready yet". Only the timeout ends
     // this wait: the caller owns the startup limit.
-    tokio::time::timeout(STARTUP_RPC_TIMEOUT, async {
+    let timeout = match startup_rpc_timeout(data_dir) {
+        Ok(timeout) => timeout,
+        Err(error) => return Ok(Err(error)),
+    };
+    tokio::time::timeout(timeout, async {
         loop {
             match status(data_dir).await {
                 Err(error) if repairable_data_dir_acl(&error) => {
@@ -356,7 +378,7 @@ pub async fn start_daemon_process(
         && crate::daemon_alive(&previous)?
     {
         tokio::time::timeout(
-            STARTUP_WAIT,
+            startup_wait(data_dir)?,
             crate::process::wait_for_daemon_exit(&previous),
         )
         .await
@@ -376,7 +398,7 @@ pub async fn start_daemon_process(
     .is_some();
     let action = if supervised {
         // After Owner stop the supervisor can still be reaping its child.
-        let deadline = tokio::time::Instant::now() + STARTUP_RPC_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + startup_rpc_timeout(data_dir)?;
         while supervisor_running(data_dir)? {
             if !crate::owner_stopped(data_dir) || tokio::time::Instant::now() >= deadline {
                 return Ok((started, true));

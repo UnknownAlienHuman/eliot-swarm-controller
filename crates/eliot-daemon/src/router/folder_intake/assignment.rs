@@ -17,7 +17,6 @@ use std::{
 };
 
 const READY_DIRECTORY: &str = ".ready";
-const STABILITY_WINDOW: Duration = Duration::from_secs(3);
 pub(crate) const EMPTY_FOLDER: &str = "assignment.folder.empty";
 
 /// Resolve one accepted folder trigger to an immutable ordinary Task request.
@@ -262,7 +261,9 @@ impl QueueObservation {
                 .get(name)
                 .filter(|(observed, _)| observed == version)
                 .map_or(now, |(_, since)| *since);
-            if now.duration_since(since) >= STABILITY_WINDOW {
+            if now.duration_since(since)
+                >= Duration::from_secs(crate::config::external_timings().intake_stability_secs)
+            {
                 stable.insert(name.clone());
             }
             next.insert(name.clone(), (*version, since));

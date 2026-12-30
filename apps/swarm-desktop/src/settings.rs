@@ -608,6 +608,170 @@ pub struct SavedDesktop {
 /// `[desktop]` read from the settings file before the window exists (the
 /// daemon may not run yet), so the first frame already has the saved size,
 /// place and panel widths. Anything unreadable opens at the defaults.
+/// The window's waits on the outside world, from `[desktop]`: how long
+/// it probes a busy daemon, how hard it restarts one, how long it waits
+/// for the daemon's own helper programs. These depend on this
+/// computer's speed, not on the window's logic. The build carries the
+/// original values below; the owner overrides individual keys in
+/// `[desktop]`, and the window re-reads the file on every load. A bad
+/// key is an error naming the key (`desktop.<key>`); callers in the
+/// window's resilience loops fall back to the original values, like
+/// [`saved_desktop`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopTimings {
+    /// A `daemon.status` probe with no answer this soon means busy.
+    pub probe_timeout_secs: u64,
+    /// Daemon restart attempts before the failure view.
+    pub restart_attempts: u32,
+    /// A daemon that stays up this long restarts the attempt chain.
+    pub stable_up_secs: u64,
+    /// The `desktop-recovery-helper` call.
+    pub recovery_helper_timeout_secs: u64,
+    /// The `native-auth-helper` login resolution.
+    pub login_resolve_secs: u64,
+    /// The `native-auth-helper` login probe (a browser may open).
+    pub login_probe_secs: u64,
+    /// The event long-poll wait the window asks the daemon for.
+    pub wake_wait_ms: u64,
+    /// Waiting for a sent command's final state to settle.
+    pub control_settle_secs: u64,
+    /// Delay between switch/handoff readbacks.
+    pub switch_poll_ms: u64,
+    /// Switch/handoff readbacks before the dialog stops polling.
+    pub switch_polls: u32,
+    /// Windows Terminal executable, when it is not the app execution
+    /// alias under `%LOCALAPPDATA%\Microsoft\WindowsApps`.
+    pub terminal_path: Option<String>,
+}
+
+impl Default for DesktopTimings {
+    fn default() -> Self {
+        Self {
+            probe_timeout_secs: 5,
+            restart_attempts: 5,
+            stable_up_secs: 60,
+            recovery_helper_timeout_secs: 60,
+            login_resolve_secs: 5,
+            login_probe_secs: 30,
+            wake_wait_ms: 25_000,
+            control_settle_secs: 10,
+            switch_poll_ms: 2_000,
+            switch_polls: 150,
+            terminal_path: None,
+        }
+    }
+}
+
+/// Load the `[desktop]` external timings from the settings file.
+pub fn external_timings(data_dir: &Path) -> eliot_core::Result<DesktopTimings> {
+    let mut timings = DesktopTimings::default();
+    let Some(source) = read_config_source(data_dir)? else {
+        return Ok(timings);
+    };
+    let value: toml::Value = toml::from_str(&source).map_err(|error| {
+        eliot_core::Error::new(
+            eliot_core::ErrorCode::Invalid,
+            format!("config.toml: desktop: {error}"),
+        )
+    })?;
+    let Some(desktop) = value.get("desktop").and_then(toml::Value::as_table) else {
+        return Ok(timings);
+    };
+    let seconds = |name: &str, slot: &mut u64| -> eliot_core::Result<()> {
+        let Some(raw) = desktop.get(name) else {
+            return Ok(());
+        };
+        let value = raw
+            .as_integer()
+            .filter(|value| *value >= 1)
+            .ok_or_else(|| {
+                eliot_core::Error::new(
+                    eliot_core::ErrorCode::Invalid,
+                    format!("config.toml: desktop.{name}: must be a positive integer (seconds)"),
+                )
+            })?;
+        *slot = u64::try_from(value).expect("positive integer checked");
+        Ok(())
+    };
+    seconds("probe_timeout_secs", &mut timings.probe_timeout_secs)?;
+    seconds("stable_up_secs", &mut timings.stable_up_secs)?;
+    seconds(
+        "recovery_helper_timeout_secs",
+        &mut timings.recovery_helper_timeout_secs,
+    )?;
+    seconds("login_resolve_secs", &mut timings.login_resolve_secs)?;
+    seconds("login_probe_secs", &mut timings.login_probe_secs)?;
+    seconds("control_settle_secs", &mut timings.control_settle_secs)?;
+    if let Some(raw) = desktop.get("restart_attempts") {
+        let value = raw
+            .as_integer()
+            .filter(|value| (1..=100).contains(value))
+            .ok_or_else(|| {
+                eliot_core::Error::new(
+                    eliot_core::ErrorCode::Invalid,
+                    "config.toml: desktop.restart_attempts: must be between 1 and 100",
+                )
+            })?;
+        timings.restart_attempts = u32::try_from(value).expect("range checked");
+    }
+    if let Some(raw) = desktop.get("wake_wait_ms") {
+        let value = raw
+            .as_integer()
+            .filter(|value| (1..=30_000).contains(value))
+            .ok_or_else(|| {
+                eliot_core::Error::new(
+                    eliot_core::ErrorCode::Invalid,
+                    "config.toml: desktop.wake_wait_ms: must be between 1 and 30000 (the daemon caps one wait at 30000)",
+                )
+            })?;
+        timings.wake_wait_ms = u64::try_from(value).expect("range checked");
+    }
+    if let Some(raw) = desktop.get("switch_poll_ms") {
+        let value = raw
+            .as_integer()
+            .filter(|value| (100..=60_000).contains(value))
+            .ok_or_else(|| {
+                eliot_core::Error::new(
+                    eliot_core::ErrorCode::Invalid,
+                    "config.toml: desktop.switch_poll_ms: must be between 100 and 60000",
+                )
+            })?;
+        timings.switch_poll_ms = u64::try_from(value).expect("range checked");
+    }
+    if let Some(raw) = desktop.get("switch_polls") {
+        let value = raw
+            .as_integer()
+            .filter(|value| (1..=10_000).contains(value))
+            .ok_or_else(|| {
+                eliot_core::Error::new(
+                    eliot_core::ErrorCode::Invalid,
+                    "config.toml: desktop.switch_polls: must be between 1 and 10000",
+                )
+            })?;
+        timings.switch_polls = u32::try_from(value).expect("range checked");
+    }
+    if let Some(raw) = desktop.get("terminal_path") {
+        let value = raw
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                eliot_core::Error::new(
+                    eliot_core::ErrorCode::Invalid,
+                    "config.toml: desktop.terminal_path: must be a non-empty path string",
+                )
+            })?;
+        timings.terminal_path = Some(value.to_owned());
+    }
+    Ok(timings)
+}
+
+/// The external timings, or the original values when the data
+/// directory or the settings file cannot be read: for the window's
+/// resilience loops, which must not stop working over a bad key.
+pub fn external_timings_or_default(data_dir: &Path) -> DesktopTimings {
+    external_timings(data_dir).unwrap_or_default()
+}
+
 pub fn saved_desktop(data_dir: &Path) -> SavedDesktop {
     let desktop = read_config_source(data_dir)
         .ok()

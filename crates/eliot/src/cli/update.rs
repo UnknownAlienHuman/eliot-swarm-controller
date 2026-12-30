@@ -31,7 +31,6 @@ use std::{
 };
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-const RESUME_WAIT: Duration = Duration::from_secs(120);
 const UPDATE_READBACK_CONCURRENCY: usize = 16;
 
 fn print_update_value(value: &Value, json_output: bool) {
@@ -260,7 +259,12 @@ pub(super) async fn run(
                     .unwrap_or(old);
                 if (scheduled || container) && daemon_alive(&last).map_err(Failure::for_read)? {
                     operator::stop_published_candidate(&last).map_err(Failure::for_read)?;
-                    wait_for_exit(&last, Duration::from_secs(5)).await?;
+                    wait_for_exit(
+                        &last,
+                        crate::cli::local_settings::load_cli_settings(&root)?
+                            .update_candidate_exit_wait(),
+                    )
+                    .await?;
                 }
                 if copied {
                     operator::restore_store(&root).map_err(Failure::for_read)?;
@@ -383,14 +387,15 @@ struct DrainAgents<'a> {
 async fn finish_committed_restart(path: &Path, old: &DaemonInfo) -> Result<(), Failure> {
     #[cfg(not(windows))]
     let _ = path;
-    let exit = wait_for_exit(old, Duration::from_secs(120)).await;
+    let settings = crate::cli::local_settings::load_cli_settings(path)?;
+    let exit = wait_for_exit(old, settings.update_restart_exit_wait()).await;
     #[cfg(windows)]
     if exit.as_ref().is_err_and(|error| error.exit_code == 5) {
         // The restart committed. Verify the exact
         // old daemon before ending its Job custody and starting a replacement.
         check_same_daemon(path, old)?;
         eliot_daemon::operator::stop_published_candidate(old).map_err(Failure::for_read)?;
-        return wait_for_exit(old, Duration::from_secs(5)).await;
+        return wait_for_exit(old, settings.update_candidate_exit_wait()).await;
     }
     exit
 }
@@ -519,7 +524,7 @@ async fn read_restart_status(
     request: &DaemonRestartStatusRequest,
 ) -> Result<DaemonRestartStatusResponse, Failure> {
     timeout(
-        Duration::from_secs(5),
+        crate::cli::local_settings::load_cli_settings(path)?.update_restart_status_timeout(),
         crate::cli::support::call_typed(path, "daemon.restart_status", request),
     )
     .await
@@ -541,7 +546,13 @@ async fn refresh_restart_lease(path: &Path, request: &DaemonRestartStatusRequest
 }
 
 async fn report_restart_progress(path: &Path) {
-    let report = timeout(Duration::from_secs(2), status(path)).await;
+    let report = timeout(
+        crate::cli::local_settings::load_cli_settings(path)
+            .unwrap_or_default()
+            .update_drain_report_timeout(),
+        status(path),
+    )
+    .await;
     let Ok(Ok(snapshot)) = report else {
         diag!("Update drain status unavailable");
         return;
@@ -559,18 +570,24 @@ async fn report_restart_progress(path: &Path) {
         }
     );
     let mut starts = Vec::with_capacity(drain.running_turns.len());
-    let _ = timeout(Duration::from_secs(2), async {
-        for turn in &drain.running_turns {
-            let request =
-                TurnGetRequest::new(turn.agent.clone(), turn.generation, turn.turn_id.clone());
-            let started =
-                crate::cli::support::call_typed::<_, eliot_core::Turn>(path, "turn.get", &request)
-                    .await
-                    .ok()
-                    .and_then(|turn| turn.started_at);
-            starts.push(started);
-        }
-    })
+    let _ = timeout(
+        crate::cli::local_settings::load_cli_settings(path)
+            .unwrap_or_default()
+            .update_drain_report_timeout(),
+        async {
+            for turn in &drain.running_turns {
+                let request =
+                    TurnGetRequest::new(turn.agent.clone(), turn.generation, turn.turn_id.clone());
+                let started = crate::cli::support::call_typed::<_, eliot_core::Turn>(
+                    path, "turn.get", &request,
+                )
+                .await
+                .ok()
+                .and_then(|turn| turn.started_at);
+                starts.push(started);
+            }
+        },
+    )
     .await;
     let now = daemon_now_ms() as i64;
     for (index, turn) in drain.running_turns.iter().enumerate() {
@@ -800,7 +817,10 @@ async fn resume_interrupted(path: &Path, stopped: &[StoppedAgent]) -> (Vec<Value
     };
     // Read every original Stop concurrently. Give resumptions a separate
     // deadline so a missing Stop acknowledgement cannot consume their budget.
-    let deadline = Instant::now() + RESUME_WAIT;
+    let resume_wait = crate::cli::local_settings::load_cli_settings(path)
+        .unwrap_or_default()
+        .update_resume_wait();
+    let deadline = Instant::now() + resume_wait;
     let mut stops =
         stream::iter(stopped.iter())
             .map(|candidate| async move {
@@ -829,7 +849,7 @@ async fn resume_interrupted(path: &Path, stopped: &[StoppedAgent]) -> (Vec<Value
                 Err(Failure::new(1, "the interrupted parent did not resume"))
             }
             Ok(true) => {
-                let until = Instant::now() + RESUME_WAIT;
+                let until = Instant::now() + resume_wait;
                 match timeout_at(until, resume_stopped(path, candidate, until)).await {
                     Ok(result) => result,
                     Err(_) => Err(Failure::timeout()),
@@ -999,15 +1019,18 @@ fn release_command(binary: &Path) -> tokio::process::Command {
 async fn release_info(binary: &Path) -> Result<ReleaseInfo, Failure> {
     let mut command = release_command(binary);
     command.arg("--operator-release-info");
-    let output = timeout(Duration::from_secs(5), command.output())
-        .await
-        .map_err(|_| {
-            Failure::new(
-                2,
-                "release binary did not report its update metadata within 5 seconds",
-            )
-        })?
-        .map_err(|error| Failure::new(2, format!("read replacement binary version: {error}")))?;
+    let output = timeout(
+        crate::cli::local_settings::load_cli_settings_default_dir()?.update_release_info_timeout(),
+        command.output(),
+    )
+    .await
+    .map_err(|_| {
+        Failure::new(
+            2,
+            "release binary did not report its update metadata within 5 seconds",
+        )
+    })?
+    .map_err(|error| Failure::new(2, format!("read replacement binary version: {error}")))?;
     if !output.status.success() {
         return Err(Failure::new(
             2,

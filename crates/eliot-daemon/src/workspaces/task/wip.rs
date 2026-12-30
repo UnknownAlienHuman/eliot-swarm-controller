@@ -1,8 +1,6 @@
 use super::*;
 use eliot_core::api::is_git_oid;
 
-const WIP_TIME: Duration = Duration::from_secs(60);
-
 /// Snapshot changed Task files into an attributed commit without changing the
 /// checkout's index, worktree or branch. The caller must prove writer exit and
 /// journal the returned OID on this Attempt's Stop or cleanup Step.
@@ -38,7 +36,7 @@ pub(crate) async fn prepare_task_wip(
         WorkspacePhase::Ready,
         0,
     );
-    let deadline = Instant::now() + WIP_TIME;
+    let deadline = Instant::now() + Duration::from_secs(crate::config::external_timings().wip_secs);
     let (root, head, changed) = WorkspaceGit::new()?
         .task_wip_paths(&preparation, deadline)
         .await

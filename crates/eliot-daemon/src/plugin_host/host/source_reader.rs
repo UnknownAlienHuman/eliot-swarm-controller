@@ -35,7 +35,7 @@ pub(super) async fn settle_orphaned_source_reader(
     // give it the actor's full drain plus the cancellation grace; otherwise
     // leave it running and let a later proof call settle it.
     let now = Instant::now();
-    let mut abort_at = (now + STOP_GRACE + RPC_GRACE <= until).then_some(now + STOP_GRACE);
+    let mut abort_at = (now + STOP_GRACE + rpc_grace() <= until).then_some(now + STOP_GRACE);
     while !reader.is_finished() {
         let now = Instant::now();
         if now >= until {
@@ -192,7 +192,7 @@ pub(super) async fn drain_owned_source_reader(
         Ok(Err(_)) => ("owned_exit_source_failed", true),
         Err(_) => {
             task.abort();
-            let joined = timeout_at(Instant::now() + RPC_GRACE, task).await.is_ok();
+            let joined = timeout_at(Instant::now() + rpc_grace(), task).await.is_ok();
             ("owned_exit_drain_timeout", joined)
         }
     }

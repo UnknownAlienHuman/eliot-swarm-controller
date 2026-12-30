@@ -213,7 +213,8 @@ impl WorkspaceManager {
         let mut preparation = input;
         preparation.phase = WorkspacePhase::Removing;
         let mut git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
-        let deadline = Instant::now() + GIT_TIME;
+        let deadline = Instant::now()
+            + std::time::Duration::from_secs(crate::config::external_timings().git_secs);
         // The backing repository is provably absent, so any ref read
         // failure is caused by that: a surviving checkout can no longer be
         // verified, and an absent one leaves nothing to clean. Name the
@@ -642,7 +643,8 @@ impl TaskCleanupGit {
             .filter(|tip| is_git_oid(tip))
             .ok_or_else(identity_changed)?;
         require_closed_sender(step)?;
-        let deadline = Instant::now() + GIT_TIME;
+        let deadline = Instant::now()
+            + std::time::Duration::from_secs(crate::config::external_timings().git_secs);
         let refs = self.refs(deadline).await?;
         let branch_tip = step.branch_tip(tip);
         match step.effect {

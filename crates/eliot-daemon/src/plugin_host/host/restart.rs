@@ -141,7 +141,7 @@ impl PluginHost {
                 .map(|(key, entry)| (key, entry.control.clone()))
                 .collect()
         };
-        let until = Instant::now() + RPC_DEADLINE + STOP_GRACE + STOP_GRACE + RPC_GRACE;
+        let until = Instant::now() + rpc_deadline() + STOP_GRACE + STOP_GRACE + rpc_grace();
         let signals = entries.iter().map(|(key, sender)| async move {
             #[cfg(windows)]
             if !restart {

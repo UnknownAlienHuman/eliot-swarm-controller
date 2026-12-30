@@ -216,8 +216,6 @@ impl Router {
     }
 }
 
-const RESTART_LEASE: Duration = Duration::from_secs(120);
-const RESTART_SEAL_GRACE: Duration = Duration::from_secs(10);
 const RESTART_WRITES_BUSY: &str = "an admitted mutation is still running";
 
 impl RestartLease {
@@ -228,22 +226,31 @@ impl RestartLease {
     fn new(id: String, drain_seconds: Option<u64>) -> Self {
         let now = tokio::time::Instant::now();
         let deadline = now
-            + drain_seconds.map_or(RESTART_LEASE, |seconds| {
-                Duration::from_secs(seconds)
-                    + command_verbs::update_stop_settle_wait()
-                    + RESTART_SEAL_GRACE
-            });
+            + drain_seconds.map_or(
+                Duration::from_secs(crate::config::external_timings().restart_lease_secs),
+                |seconds| {
+                    Duration::from_secs(seconds)
+                        + command_verbs::update_stop_settle_wait()
+                        + Duration::from_secs(
+                            crate::config::external_timings().restart_seal_grace_secs,
+                        )
+                },
+            );
         Self {
             id,
             lossless: drain_seconds.is_some(),
-            expires: (now + RESTART_LEASE).min(deadline),
+            expires: (now
+                + Duration::from_secs(crate::config::external_timings().restart_lease_secs))
+            .min(deadline),
             deadline,
         }
     }
 
     fn refresh(&mut self, now: tokio::time::Instant) {
         if self.lossless && self.active(now) {
-            self.expires = (now + RESTART_LEASE).min(self.deadline);
+            self.expires = (now
+                + Duration::from_secs(crate::config::external_timings().restart_lease_secs))
+            .min(self.deadline);
         }
     }
 }
@@ -317,7 +324,9 @@ impl Router {
                     return;
                 }
                 // Leave time for the update client's independent 120s exit check.
-                std::thread::sleep(Duration::from_secs(110));
+                std::thread::sleep(Duration::from_secs(
+                    crate::config::external_timings().restart_readback_sleep_secs,
+                ));
                 #[cfg(target_os = "linux")]
                 for group in groups {
                     let _ = crate::platform::unix::terminate_process_group(&group);
@@ -965,7 +974,8 @@ impl Router {
             .as_str()
             .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "update Resume id is missing"))?;
         let mut changed = self.progress_receiver();
-        let readback_wait = Duration::from_secs(120);
+        let readback_wait =
+            Duration::from_secs(crate::config::external_timings().restart_readback_wait_secs);
         let result = async {
             if !parent_ready {
                 return Err(Error::new(

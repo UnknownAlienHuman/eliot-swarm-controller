@@ -1110,7 +1110,10 @@ impl RestartManager {
         uptime: Duration,
         failure: Option<LaunchFailure>,
     ) -> Duration {
-        let next = if uptime >= eliot_client::startup::STARTUP_WAIT {
+        let next = if uptime
+            >= eliot_client::startup::startup_wait(root)
+                .unwrap_or(eliot_client::startup::STARTUP_WAIT)
+        {
             Duration::from_secs(1)
         } else {
             delay.saturating_add(Duration::from_secs(1))
