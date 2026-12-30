@@ -13,18 +13,20 @@ fn apply_store_roots(
     data_home: Option<&std::path::Path>,
     database: Option<&std::path::Path>,
 ) {
+    let settings = crate::settings::load_or_defaults();
     if let Some(config_home) = config_home {
-        command.env("XDG_CONFIG_HOME", config_home);
+        command.env(&settings.env.xdg_config_home, config_home);
     }
     if let Some(data_home) = data_home {
         command
-            .env_remove("OPENCODE_DB")
-            .env("XDG_DATA_HOME", data_home);
+            .env_remove(&settings.env.database)
+            .env(&settings.env.xdg_data_home, data_home);
     }
     if let Some(database) = database {
-        command
-            .env("OPENCODE_DB", database)
-            .env("XDG_STATE_HOME", database.with_extension("state"));
+        command.env(&settings.env.database, database).env(
+            &settings.env.xdg_state_home,
+            database.with_extension(&settings.files.store_state_extension),
+        );
     }
 }
 
@@ -39,19 +41,23 @@ pub(crate) fn apply_environment(
     local_provider: bool,
 ) {
     if local_provider {
-        const OVERRIDES: &[&str] = &[
-            "OPENCODE_CONFIG",
-            "OPENCODE_CONFIG_CONTENT",
-            "OPENCODE_CONFIG_DIR",
-            "OPENCODE_CONFIG_PROJECT_DISABLE",
-        ];
+        let settings = crate::settings::load_or_defaults();
+        let overrides: Vec<&str> = settings
+            .env
+            .local_provider_overrides
+            .iter()
+            .map(String::as_str)
+            .collect();
         command
             .env_clear()
             .envs(environment.iter().filter_map(|(name, value)| {
-                let is_override = OVERRIDES.iter().any(|key| name.eq_ignore_ascii_case(key));
+                let is_override = overrides.iter().any(|key| name.eq_ignore_ascii_case(key));
                 (!is_override).then_some((name, value))
             }));
-        command.env("OPENCODE_CONFIG_PROJECT_DISABLE", "1");
+        command.env(
+            &settings.env.project_disable,
+            &settings.env.project_disable_value,
+        );
     } else {
         command.envs(environment.iter().map(|(name, value)| (name, value)));
     }

@@ -6,7 +6,14 @@ use std::{
 };
 
 use eliot_core::{Error, Result};
+/// Static copy for the capability declaration; keep in step with
+/// `files.mcp_config_file` in `harness-defaults.toml`, which the
+/// runtime reads through settings.
 pub(super) const MCP_CONFIG_FILE: &str = "mcp_config.json";
+
+fn files() -> crate::settings::Files {
+    crate::settings::load_or_defaults().files
+}
 
 use crate::profile::Plan;
 use eliot_plugin::acp::env::without_verbatim_prefix;
@@ -36,8 +43,12 @@ impl eliot_plugin::acp::vendor::OwnedNativeConfig for OwnedConfig {
 impl Drop for OwnedConfig {
     fn drop(&mut self) {
         let Some(root) = &self.0 else { return };
-        let _ = fs::remove_file(root.join("config").join(MCP_CONFIG_FILE));
-        let _ = fs::remove_dir(root.join("config"));
+        let files = files();
+        let _ = fs::remove_file(
+            root.join(&files.mcp_config_dir)
+                .join(&files.mcp_config_file),
+        );
+        let _ = fs::remove_dir(root.join(&files.mcp_config_dir));
         // Native conversations/logs survive for exact session/load on resume.
         let _ = fs::remove_dir(root);
     }
@@ -87,7 +98,7 @@ pub(crate) fn install(plan: &Plan, instance: &Path) -> Result<Option<OwnedConfig
         }
     }
     check_root(root)?;
-    let config_dir = root.join("config");
+    let config_dir = root.join(&files().mcp_config_dir);
     fs::create_dir_all(&config_dir).map_err(|_| {
         Error::new(
             ErrorCode::IoError,
@@ -105,8 +116,8 @@ pub(crate) fn install(plan: &Plan, instance: &Path) -> Result<Option<OwnedConfig
         ));
     }
     fs::rename(
-        instance.join(MCP_CONFIG_FILE),
-        config_dir.join(MCP_CONFIG_FILE),
+        instance.join(&files().mcp_config_file),
+        config_dir.join(&files().mcp_config_file),
     )
     .inspect_err(|_| {
         let _ = fs::remove_dir(&config_dir);

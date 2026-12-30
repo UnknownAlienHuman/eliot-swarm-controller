@@ -40,13 +40,16 @@ impl NativeStdioConfig for CodexStdioConfig {
     ];
 
     fn map_response_error(error: NativeJsonRpcErrorBody) -> Result<Value> {
-        if error.code == -32603 && error.message == "workspace routing discovery timed out" {
+        let errors = crate::settings::load_or_defaults().errors;
+        if error.code == errors.workspace_routing_code
+            && error.message == errors.workspace_routing_message
+        {
             return Err(Error::new(ErrorCode::NativeRejected, error.message)
                 .with_received_rpc_code(error.code)
                 .with_where(WORKSPACE_ROUTING_TIMEOUT_LOCATION)
                 .with_origin(FailureOrigin::Provider, "Codex JSON-RPC -32603"));
         }
-        let location = if error.code == -32601 {
+        let location = if error.code == errors.method_not_found_code {
             "plugin.codex.native.response.method_not_found"
         } else {
             "plugin.codex.native.response"
@@ -61,19 +64,18 @@ impl NativeStdioConfig for CodexStdioConfig {
 
     // Skip high-volume deltas that have no corresponding Swarm event.
     fn consumes_notification(method: &str) -> bool {
-        !matches!(
-            method,
-            "item/commandExecution/outputDelta"
-                | "item/fileChange/outputDelta"
-                | "item/plan/delta"
-                | "item/reasoning/summaryPartAdded"
-                | "item/reasoning/summaryTextDelta"
-                | "item/reasoning/textDelta"
-        )
+        !crate::settings::load_or_defaults()
+            .protocol
+            .ignored_notifications
+            .iter()
+            .any(|ignored| ignored == method)
     }
 
     fn best_effort_notification(method: &str) -> bool {
-        method == "item/agentMessage/delta"
+        method
+            == crate::settings::load_or_defaults()
+                .protocol
+                .best_effort_notification
     }
 }
 

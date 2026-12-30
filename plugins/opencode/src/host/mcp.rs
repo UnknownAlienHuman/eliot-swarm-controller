@@ -57,6 +57,7 @@ pub(super) struct Proof {
 
 impl Proof {
     pub fn issue(entry: &mut Value) -> Result<Self> {
+        let settings = crate::settings::load()?;
         let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).map_err(|_| unavailable())?;
         socket.set_nonblocking(true).map_err(|_| unavailable())?;
         let socket = UdpSocket::from_std(socket).map_err(|_| unavailable())?;
@@ -66,10 +67,13 @@ impl Proof {
             .as_array()
             .and_then(|items| {
                 items.iter().find(|item| {
-                    matches!(
-                        item["name"].as_str(),
-                        Some("ELIOT_TASK_CREDENTIAL" | "ELIOT_AGENT_TOKEN")
-                    )
+                    item["name"].as_str().is_some_and(|name| {
+                        settings
+                            .env
+                            .mcp_credential_names
+                            .iter()
+                            .any(|known| known == name)
+                    })
                 })
             })
             .and_then(|item| item["value"].as_str())
@@ -79,7 +83,7 @@ impl Proof {
             .as_array_mut()
             .ok_or_else(unavailable)?
             .push(serde_json::json!({
-                "name":"ELIOT_MCP_CHALLENGE","value":format!("{port}:{nonce}")
+                "name":settings.env.mcp_challenge,"value":format!("{port}:{nonce}")
             }));
         Ok(Self { socket, expected })
     }

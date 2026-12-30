@@ -46,7 +46,10 @@ impl CodexPlugin {
                 .unwrap_or(&initialized.instance_dir),
         );
         let mut launch = NativeLaunch {
-            program: profile["cmd"].as_str().unwrap_or("codex").into(),
+            program: profile["cmd"]
+                .as_str()
+                .unwrap_or(&crate::settings::load_or_defaults().install.default_program)
+                .into(),
             args: route.args_with_native_subagents(profile["native_subagents"].as_str())?,
             cwd: cwd.clone(),
             environment: target.variables,
@@ -73,7 +76,7 @@ impl CodexPlugin {
             }
             launch = discovery::pinned_launch_for_binding(&launch, &store)?;
         } else if profile["stand_native_store"] == true {
-            let path = env["CODEX_SQLITE_HOME"]
+            let path = env[&crate::settings::load_or_defaults().files.sqlite_home_env]
                 .as_str()
                 .ok_or_else(|| Error::new(ErrorCode::ProfileError, "Missing stand store"))?;
             launch = discovery::pinned_launch(&launch, Path::new(path))?;
@@ -107,19 +110,31 @@ impl CodexPlugin {
             "quota.read" => discovery::quota(client).await?,
             "native.archive" => {
                 client
-                    .call_unbounded("thread/archive", json!({"threadId":thread}))
+                    .call_unbounded(
+                        &crate::settings::load_or_defaults()
+                            .protocol
+                            .thread_archive_method,
+                        json!({"threadId":thread}),
+                    )
                     .await?;
                 json!({"archived":true})
             }
             "native.delete" => {
                 match client
-                    .call_unbounded("thread/delete", json!({"threadId":thread}))
+                    .call_unbounded(
+                        &crate::settings::load_or_defaults()
+                            .protocol
+                            .thread_delete_method,
+                        json!({"threadId":thread}),
+                    )
                     .await
                 {
                     Ok(_) => {}
                     Err(e)
                         if e.code == ErrorCode::NativeRejected
-                            && e.message.starts_with("no rollout found") => {}
+                            && e.message.starts_with(
+                                &crate::settings::load_or_defaults().errors.no_rollout_prefix,
+                            ) => {}
                     Err(e) => return Err(e),
                 }
                 json!({"deleted":true})
@@ -149,7 +164,7 @@ impl CodexPlugin {
                     &r.native_ref,
                     &r.turn_id,
                     r.command_id.as_deref(),
-                    Instant::now() + RPC_TIMEOUT,
+                    Instant::now() + rpc_timeout(),
                 )
                 .await?
                 {

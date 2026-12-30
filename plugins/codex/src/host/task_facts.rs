@@ -94,7 +94,7 @@ pub(super) async fn serve_task_facts(
                     _ => json!({}),
                 };
                 native
-                    .reply_server_request(id, response, Instant::now() + RPC_TIMEOUT)
+                    .reply_server_request(id, response, Instant::now() + rpc_timeout())
                     .await?;
                 continue;
             }

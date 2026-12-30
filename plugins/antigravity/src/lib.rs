@@ -10,6 +10,7 @@ mod mcp;
 mod native;
 mod profile;
 mod profile_config;
+pub mod settings;
 
 pub async fn run() -> eliot_core::Result<()> {
     eliot_plugin::acp::host::run(&acp_vendor::VENDOR).await
@@ -27,5 +28,3 @@ pub async fn run_attached_antigravity(
 pub async fn run_hook_helper() -> eliot_core::Result<()> {
     eliot_plugin::acp::hooks::run_helper().await
 }
-
-pub use profile_config::ANTIGRAVITY_MODES;

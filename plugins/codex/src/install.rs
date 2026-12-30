@@ -27,7 +27,7 @@ fn candidate_paths() -> core::Result<Vec<PathBuf>> {
 }
 
 fn searched_locations() -> Vec<String> {
-    vec!["codex on PATH".to_owned()]
+    vec![crate::settings::load_or_defaults().install.searched]
 }
 
 fn not_found_error(_any_candidates: bool, searched: &[String]) -> core::Error {

@@ -15,8 +15,6 @@ use eliot_plugin::{
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-const ARCHIVE_ENVELOPE: Duration = Duration::from_secs(18);
-
 use crate::native::{login::SessionStore, models::ReaderContext, server::stable_store_dir};
 use eliot_plugin::session::paths_equal as same_path;
 
@@ -27,6 +25,7 @@ pub(crate) async fn archive(
     raw: &Value,
     read_only: bool,
 ) -> Result<Value> {
+    let settings = crate::settings::load()?;
     let params: NativeArchiveParams = decode(raw, "OpenCode native.archive params are invalid")?;
     ensure_reader_harness(&params.profile, "opencode", "OpenCode", "native.archive")?;
     if invalid_id(&params.native_ref) {
@@ -59,8 +58,8 @@ pub(crate) async fn archive(
         params.profile.get("pass_env"),
         "OpenCode",
     )?;
-    let envelope = Instant::now() + ARCHIVE_ENVELOPE;
-    let config_root = Path::new(&init.instance_dir).join("config");
+    let envelope = Instant::now() + Duration::from_secs(settings.archive.envelope_secs);
+    let config_root = Path::new(&init.instance_dir).join(&settings.files.private_config_dir);
     let context = ReaderContext {
         workspace: &workspace,
         environment: &environment.variables,
@@ -79,19 +78,36 @@ pub(crate) async fn archive(
         )
         .await?;
     let mut variables = environment.variables;
-    set_environment(&mut variables, "XDG_CONFIG_HOME", config_root.as_os_str());
+    set_environment(
+        &mut variables,
+        &settings.env.xdg_config_home,
+        config_root.as_os_str(),
+    );
     if let Some(data_home) = store.data_home(&data_dir) {
-        set_environment(&mut variables, "XDG_DATA_HOME", data_home.as_os_str());
+        set_environment(
+            &mut variables,
+            &settings.env.xdg_data_home,
+            data_home.as_os_str(),
+        );
     }
     // Pin ACP to the exact database proven by presence_database. No session
     // listing or delete is allowed to select a different retained store.
-    set_environment(&mut variables, "OPENCODE_DB", resolved_database.as_os_str());
+    set_environment(
+        &mut variables,
+        &settings.env.database,
+        resolved_database.as_os_str(),
+    );
     let mut secrets = environment.secrets;
     secrets.push(init.credential.clone());
     let policy = SecretPolicy::new(secrets);
     let launch = NativeLaunch {
         program: PathBuf::from(program).into_os_string(),
-        args: vec![OsString::from("acp")],
+        args: settings
+            .launch
+            .args
+            .iter()
+            .map(|arg| OsString::from(arg.as_str()))
+            .collect(),
         cwd: eliot_plugin::acp::env::without_verbatim_prefix(&workspace),
         environment: variables,
     };
@@ -192,7 +208,13 @@ async fn inventory(
         if let Some(value) = cursor.as_ref() {
             params["cursor"] = json!(value);
         }
-        let page = reader.call("session/list", params, deadline).await?;
+        let page = reader
+            .call(
+                &crate::settings::load()?.launch.session_list_method,
+                params,
+                deadline,
+            )
+            .await?;
         let rows = page
             .get("sessions")
             .and_then(Value::as_array)
@@ -380,7 +402,13 @@ async fn reconcile(
         // A lost acknowledgement is settled only by the next complete list;
         // this target is never resent in this invocation.
         let _ = reader
-            .call("session/delete", json!({"sessionId":target.id}), deadline)
+            .call(
+                &crate::settings::load_or_defaults()
+                    .launch
+                    .session_delete_method,
+                json!({"sessionId":target.id}),
+                deadline,
+            )
             .await;
     }
     Ok(json!({"archived":false}))
@@ -415,7 +443,12 @@ fn required_text<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str> {
 }
 
 fn invalid_id(id: &str) -> bool {
-    id.is_empty() || id.len() > 512 || id.chars().any(char::is_control)
+    id.is_empty()
+        || id.len()
+            > crate::settings::load_or_defaults()
+                .archive
+                .max_session_id_bytes
+        || id.chars().any(char::is_control)
 }
 
 fn retired_store_unverified() -> Error {

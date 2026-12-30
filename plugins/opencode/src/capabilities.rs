@@ -10,8 +10,6 @@ use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, InputTokenAccounting};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback};
 
-pub(crate) const AUTH_LIST_ARGS: [&str; 5] = ["auth", "list", "--format", "json", "--standalone"];
-
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
         task_caller_identity: Some(("ai.opencode/sessionID", "OPENCODE_SESSION_ID")),
@@ -25,7 +23,7 @@ pub fn declaration() -> HarnessCapabilities {
             login: None,
             signed_in_check: Some(NativeAuthCheck {
                 command: NativeAuthCommand {
-                    resolve: || auth_command(&AUTH_LIST_ARGS),
+                    resolve: auth_command,
                 },
                 classify: classify_auth_status,
             }),
@@ -136,12 +134,21 @@ pub fn declaration() -> HarnessCapabilities {
     }
 }
 
-fn auth_command(args: &[&str]) -> Option<NativeAuthInvocation> {
+fn auth_command() -> Option<NativeAuthInvocation> {
+    let settings = crate::settings::load_or_defaults();
     let exe = crate::install::candidate_paths()
         .ok()?
         .into_iter()
         .find(|path| path.is_absolute())?;
-    Some((exe, args.iter().copied().map(Into::into).collect()))
+    Some((
+        exe,
+        settings
+            .auth
+            .args
+            .iter()
+            .map(|arg| arg.as_str().into())
+            .collect(),
+    ))
 }
 
 fn classify_auth_status(code: Option<i32>, stdout: &[u8], _: &[u8]) -> NativeAuthState {
@@ -156,6 +163,7 @@ fn classify_auth_status(code: Option<i32>, stdout: &[u8], _: &[u8]) -> NativeAut
         kind: String,
     }
 
+    let credential_type = crate::settings::load_or_defaults().auth.credential_type;
     if code != Some(0) {
         return NativeAuthState::Unknown;
     }
@@ -164,7 +172,7 @@ fn classify_auth_status(code: Option<i32>, stdout: &[u8], _: &[u8]) -> NativeAut
             if rows.iter().any(|row| {
                 row.connections
                     .iter()
-                    .any(|connection| connection.kind == "credential")
+                    .any(|connection| connection.kind == credential_type)
             }) =>
         {
             NativeAuthState::SignedIn

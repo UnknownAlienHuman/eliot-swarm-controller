@@ -520,6 +520,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml",
  "ulid",
 ]
 
@@ -546,6 +547,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml",
  "ulid",
 ]
 
@@ -555,8 +557,10 @@ version = "0.2.0-dev"
 dependencies = [
  "eliot-core",
  "eliot-plugin",
+ "serde",
  "serde_json",
  "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -568,6 +572,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml",
  "ulid",
  "url",
 ]
@@ -578,8 +583,10 @@ version = "0.2.0-dev"
 dependencies = [
  "eliot-core",
  "eliot-plugin",
+ "serde",
  "serde_json",
  "tokio",
+ "toml",
 ]
 
 [[package]]

@@ -6,9 +6,8 @@ pub mod install;
 mod instructions;
 mod profile_config;
 mod quota;
+pub mod settings;
 mod vendor;
-
-pub use profile_config::{MUSE_APPROVALS, MUSE_PERMISSIONS};
 
 pub async fn run_muse() -> eliot_core::Result<()> {
     eliot_plugin::acp::host::run(&vendor::VENDOR).await

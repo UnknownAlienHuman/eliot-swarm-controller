@@ -10,10 +10,7 @@
 //! (see `crate::profile::reader_environment`).
 
 use eliot_core::ErrorCode;
-use std::{
-    ffi::{OsStr, OsString},
-    time::Duration,
-};
+use std::ffi::{OsStr, OsString};
 
 use eliot_core::api::{HarnessModelEntry, harness::native_model_display_name};
 use eliot_core::{Error, Result};
@@ -25,18 +22,8 @@ use eliot_plugin::native_cli::{BoundedReadLabels, run_bounded_utf8, valid_model_
 use tokio::process::Command;
 use tokio::time::Instant;
 
-/// How long the catalogue child may run before it is killed and reaped.
-pub(crate) const MODELS_TIMEOUT: Duration = Duration::from_secs(25);
-
-/// Output cap for the catalogue read: the observed catalogue is under 1 KiB,
-/// so 64 KiB leaves ample headroom while bounding a misbehaving child.
-pub(crate) const MAX_MODELS_BYTES: usize = 64 * 1024;
-
-/// Maximum catalogue ids, mirroring `MAX_HARNESS_MODELS` in Core.
-pub(crate) const MAX_MODELS: usize = 1024;
-
 /// Run the frozen native exe with exact argv `models` and return its entries
-/// in wire order. Bounded by `deadline` and [`MAX_MODELS_BYTES`];
+/// in wire order. Bounded by `deadline` and the settings output cap;
 /// stderr is discarded like every other helper, so failures are static typed
 /// strings naming the `models` surface, never native text.
 pub(crate) async fn run_models(
@@ -44,6 +31,7 @@ pub(crate) async fn run_models(
     environment: &[(OsString, OsString)],
     deadline: Instant,
 ) -> Result<Vec<HarnessModelEntry>> {
+    let settings = crate::settings::load()?;
     #[expect(
         clippy::disallowed_methods,
         reason = "This statement constructs a process owned by this module."
@@ -54,11 +42,11 @@ pub(crate) async fn run_models(
     )]
     let mut command = Command::new(program);
     command
-        .args(["models"])
+        .args(&settings.models.args)
         .envs(environment.iter().map(|(name, value)| (name, value)));
     let text = run_bounded_utf8(
         command,
-        MAX_MODELS_BYTES,
+        settings.models.max_bytes,
         deadline,
         &BoundedReadLabels {
             start: "Antigravity models could not start",
@@ -75,6 +63,7 @@ pub(crate) async fn run_models(
 /// model. Blank lines and tab-free status lines are skipped. Malformed ids
 /// fail the read and unusable display names are omitted.
 pub(crate) fn parse_models_output(text: &str) -> Result<Vec<HarnessModelEntry>> {
+    let max_models = crate::settings::load_or_defaults().models.max_models;
     let mut models = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() {
@@ -97,10 +86,10 @@ pub(crate) fn parse_models_output(text: &str) -> Result<Vec<HarnessModelEntry>> 
             default_effort: None,
             source: None,
         });
-        if models.len() > MAX_MODELS {
+        if models.len() > max_models {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
-                "Antigravity models catalogue exceeds 1024 entries",
+                format!("Antigravity models catalogue exceeds {max_models} entries"),
             ));
         }
     }

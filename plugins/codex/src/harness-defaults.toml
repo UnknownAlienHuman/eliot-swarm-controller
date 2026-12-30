@@ -1,0 +1,191 @@
+# Original values for everything this plugin knows about Codex.
+# The owner overrides individual keys under [harness.codex] in
+# config.toml; this document is the fallback for every key not written
+# there. The capability declaration in capabilities.rs reads these
+# same values, so there is no second copy to keep in step.
+
+[launch]
+args = ["app-server", "--listen", "stdio://"]
+config_flag = "-c"
+model_provider_key = "model_provider"
+openai_base_url_key = "openai_base_url"
+model_providers_key = "model_providers"
+agents_enabled_key = "agents.enabled"
+multi_agent_v2_key = "features.multi_agent_v2"
+project_doc_max_bytes_key = "project_doc_max_bytes"
+plugins_enabled_suffix = ".enabled"
+mcp_servers_prefix = "mcp_servers."
+disabled_value = "false"
+native_subagents_allow = "allow"
+reasoning_effort_key = "model_reasoning_effort"
+
+[route]
+chatgpt_base_url = "https://chatgpt.com/backend-api/codex"
+direct_provider = "openai"
+wire_api = "responses"
+requires_openai_auth = false
+models_suffix = "/models"
+reserved_providers = [
+    "openai",
+    "amazon-bedrock",
+    "amazon-bedrock-runtime",
+    "ollama",
+    "lmstudio",
+    "ollama-chat",
+]
+catalogue_provider = "openai"
+
+[protocol]
+initialize_method = "initialize"
+initialized_notification = "initialized"
+config_read_method = "config/read"
+model_list_method = "model/list"
+rate_limits_method = "account/rateLimits/read"
+usage_method = "account/usage/read"
+thread_list_method = "thread/list"
+thread_read_method = "thread/read"
+thread_turns_list_method = "thread/turns/list"
+thread_start_method = "thread/start"
+thread_resume_method = "thread/resume"
+thread_archive_method = "thread/archive"
+thread_delete_method = "thread/delete"
+thread_unarchive_method = "thread/unarchive"
+thread_compact_start_method = "thread/compact/start"
+turn_start_method = "turn/start"
+turn_steer_method = "turn/steer"
+turn_interrupt_method = "turn/interrupt"
+mcp_status_method = "mcpServerStatus/list"
+thread_deleted_event = "thread/deleted"
+client_name = "eliot"
+store_scope_prefix = "codex-store:v1:"
+store_scope_domain = "eliot/codex/discovery/store-scope/v1"
+home_scope_prefix = "codex-home:"
+ignored_notifications = [
+    "item/commandExecution/outputDelta",
+    "item/fileChange/outputDelta",
+    "item/plan/delta",
+    "item/reasoning/summaryPartAdded",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/textDelta",
+]
+best_effort_notification = "item/agentMessage/delta"
+approval_decisions = ["accept", "decline"]
+
+[timeouts]
+rpc_secs = 30
+initialize_deadline_secs = 60
+reader_finish_secs = 5
+interrupt_confirm_secs = 8
+
+[files]
+home_env = "CODEX_HOME"
+sqlite_home_env = "CODEX_SQLITE_HOME"
+home_dir = ".codex"
+guard_file = "config.toml"
+private_directory = "codex-home"
+sqlite_home_key = "sqlite_home"
+
+[dictionaries]
+permissions = ["read-only", "workspace-write", "danger-full-access"]
+approval_policies = ["never", "on-request"]
+sandbox_types = ["readOnly", "workspaceWrite", "dangerFullAccess"]
+source_kinds = [
+    "cli",
+    "vscode",
+    "exec",
+    "appServer",
+    "subAgent",
+    "subAgentReview",
+    "subAgentCompact",
+    "subAgentThreadSpawn",
+    "subAgentOther",
+    "unknown",
+]
+active_waiting_flags = ["waitingOnApproval", "waitingOnUserInput"]
+sort_key = "updated_at"
+sort_direction = "desc"
+collaboration_modes = ["default", "plan"]
+
+[models]
+list_limit = 100
+include_hidden = true
+status_detail = "toolsAndAuthOnly"
+
+[install]
+name = "codex"
+exe_stem = "codex"
+version_prefixes = ["codex-cli", "codex"]
+searched = "codex on PATH"
+default_program = "codex"
+
+[hooks]
+source = 'C:\<session-flags>\config.toml'
+timeout_secs = 2
+powershell_candidates = [
+    'C:\Program Files\PowerShell\7\pwsh.exe',
+    'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
+]
+stop_event = ["Stop", "stop", "stop"]
+post_tool_use_event = ["PostToolUse", "^Bash$", "post_tool_use"]
+source_unix = "/<session-flags>/config.toml"
+invoke_windows = "& "
+invoke_unix = ""
+stop_hook_command_suffix = "plugin codex-stop-hook"
+hook_type = "command"
+
+[agent_mcp]
+token_env = "ELIOT_AGENT_TOKEN"
+data_dir_env = "ELIOT_AGENT_DATA_DIR"
+agent_id_env = "ELIOT_AGENT_ID"
+generation_env = "ELIOT_AGENT_GENERATION"
+agent_token_env = "ELIOT_AGENT_TOKEN"
+id_header = "x-eliot-agent-id"
+generation_header = "x-eliot-agent-generation"
+subcommand = "mcp"
+require_agent_flag = "--require-agent"
+data_dir_flag = "--data-dir"
+tool = "swarm_run"
+approval_mode = "approve"
+
+[mcp]
+disabled_command = "eliot-disabled"
+suppressed_server = "codex_apps"
+bundled_plugin_ids = [
+    "computer-use@openai-bundled",
+    "unified-computer-use@openai-bundled",
+    "codex-app-tools@openai-bundled",
+]
+bundled_server_names = ["cua_repl", "cua_repl", "codex_app"]
+
+[errors]
+workspace_routing_message = "workspace routing discovery timed out"
+workspace_routing_code = -32603
+method_not_found_code = -32601
+no_rollout_prefix = "no rollout found"
+reauthentication_reason = "reauthenticationRequired"
+cyber_policy_code = "cyberPolicy"
+http_failure_kinds = [
+    "httpConnectionFailed",
+    "responseStreamConnectionFailed",
+    "responseStreamDisconnected",
+    "responseTooManyFailedAttempts",
+]
+provider_error_codes = [
+    "rateLimitExceeded",
+    "usageLimitExceeded",
+    "unauthorized",
+    "modelNotFound",
+    "serverOverloaded",
+    "internalServerError",
+]
+rate_limit_code = "rateLimitExceeded"
+usage_limit_code = "usageLimitExceeded"
+unauthorized_code = "unauthorized"
+model_not_found_code = "modelNotFound"
+stream_disconnected_kind = "responseStreamDisconnected"
+too_many_attempts_kind = "responseTooManyFailedAttempts"
+history_missing_prefix = "Custom tool call output is missing for call id "
+withheld_suffix = "re approved for Daybreak Blue, but this response cannot be shown as this session was not authenticated with one of your authorized hardware keys. Please re-authenticate with your hardware key and try your request again."
+
+[instructions]
+default_max_bytes = 32768

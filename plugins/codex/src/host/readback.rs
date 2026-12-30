@@ -3,9 +3,11 @@ use super::*;
 pub(crate) async fn read_owned_thread(client: &NativeClient, thread_id: &str) -> Result<Value> {
     let response = client
         .call(
-            "thread/read",
+            &crate::settings::load_or_defaults()
+                .protocol
+                .thread_read_method,
             json!({"threadId":thread_id,"includeTurns":false}),
-            Instant::now() + RPC_TIMEOUT,
+            Instant::now() + rpc_timeout(),
         )
         .await?;
     Ok(response["thread"].clone())
@@ -18,9 +20,9 @@ pub(crate) async fn find_task_detector_turn(
 ) -> Result<Option<String>> {
     let response = client
         .call(
-            "thread/turns/list",
+            &crate::settings::load_or_defaults().protocol.thread_turns_list_method,
             json!({"threadId": thread_id, "limit": 8, "sortDirection": "desc", "itemsView": "full"}),
-            Instant::now() + RPC_TIMEOUT,
+            Instant::now() + rpc_timeout(),
         )
         .await?;
     let turns = response["data"]
@@ -50,7 +52,7 @@ pub(crate) async fn find_owned_turn(
 ) -> Result<Option<Value>> {
     let mut cursor = Value::Null;
     loop {
-        let page=client.call("thread/turns/list",json!({"threadId":thread_id,"limit":8,"cursor":cursor,"sortDirection":"desc","itemsView":"full"}),deadline).await?;
+        let page=client.call(&crate::settings::load_or_defaults().protocol.thread_turns_list_method,json!({"threadId":thread_id,"limit":8,"cursor":cursor,"sortDirection":"desc","itemsView":"full"}),deadline).await?;
         let turns = page["data"]
             .as_array()
             .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex omitted turn list"))?;

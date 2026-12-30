@@ -1,0 +1,151 @@
+# Original values for everything this plugin knows about Antigravity.
+# The owner overrides individual keys under [harness.antigravity] in
+# config.toml; this document is the fallback for every key not written
+# there. Keep it in step with the built-in dictionaries in
+# profile_config.rs, install.rs and capabilities.rs, which seed the
+# capability declaration.
+
+[launch]
+args = ["acp", "--stdio", "--include-default-customizations=false"]
+skip_permissions_flag = "--dangerously-skip-permissions"
+add_dir_flag = "--add-dir"
+gemini_dir_flag = "--gemini-dir"
+isolated_scope_marker = ":isolated-gemini:"
+isolated_suffix = "-agy"
+config_scope_env = [
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+]
+config_scope_prefix = "antigravity-config:"
+model_option = "model"
+thought_level_option = "thought_level"
+selector_kind = "select"
+
+[models]
+args = ["models"]
+timeout_secs = 25
+max_bytes = 65536
+max_models = 1024
+
+[delete]
+args = ["conversations", "clean", "--yes"]
+timeout_secs = 60
+max_bytes = 65536
+max_id_len = 512
+not_found_template = "conversation \"{id}\" not found"
+
+[quota]
+args = ["usage", "--json"]
+timeout_secs = 12
+output_limit = 65536
+confirmation_code = "agy_usage_quota_exhausted"
+group_families = ["gemini", "claude"]
+group_markers = [["gemini"], ["claude", "gpt"]]
+max_groups = 16
+max_buckets = 32
+weekly_name = "weekly"
+weekly_label = "weekly"
+weekly_duration_mins = 10080
+short_window_label = "short-window"
+short_window_contains = "hour"
+short_window_suffix = "h"
+short_window_equals = "rolling"
+external_env_markers = [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+]
+gateway_env_prefix = "AGY_LLM_GATEWAY_"
+probe_env = [
+    "HOME",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PATH",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "WINDIR",
+]
+probe_env_extra = [
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+]
+
+[dictionaries]
+modes = ["plan", "auto", "accept-edits"]
+efforts = ["low", "medium", "high", "xhigh", "max"]
+
+[files]
+protected_home_paths = [".gemini", ".antigravity", ".agy"]
+protected_cleanup_names = [".antigravity"]
+mcp_name = "Antigravity"
+mcp_config_file = "mcp_config.json"
+mcp_config_dir = "config"
+mcp_global_dir = ".gemini/config"
+mcp_workspace_settings = ".gemini/config.json"
+mcp_workspace_layers = [".agents", ".agent", "_agents", "_agent"]
+mcp_redirected_home_key = "personal_customization_dir"
+mcp_plugins_directory = "plugins"
+mcp_plugins_manifest = "plugins.json"
+mcp_redirect_keys = ["entries", "inherits"]
+mcp_servers_key = "mcpServers"
+mcp_disabled_key = "disabled"
+mcp_http_keys = ["serverUrl", "url", "httpUrl"]
+instructions_home_subdir = ".gemini"
+instructions_user_paths = [
+    "AGENTS.md",
+    "GEMINI.md",
+    "config/AGENTS.md",
+    "config/GEMINI.md",
+]
+instructions_project_path = "GEMINI.md"
+hooks_dir = ".agents"
+hooks_file = "hooks.json"
+skills_dir = "skills"
+hook_command_tail = "plugin antigravity-hook"
+
+[protocol]
+compact_command = "/compact"
+file_edit_tools = [
+    "write_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+]
+always_checked_efforts = ["max"]
+steer_mechanism = "antigravity.PreInvocation.injectSteps.systemMessage"
+steer_turn_refusal = "Antigravity steer does not match the exact active prompt"
+stop_success_reasons = ["NO_TOOL_CALL", "MODEL_STOP"]
+stop_interrupted_reasons = ["USER_CANCELED"]
+stop_failure_reasons = [
+    "ERROR",
+    "MAX_STEPS_EXCEEDED",
+    "MAX_INVOCATIONS",
+    "MAX_FORCED_INVOCATIONS",
+    "MAX_TOKEN_BUDGET_EXCEEDED",
+]
+quota_warning_prefix = "⚠ "
+quota_individual_text = "Individual quota reached. Please upgrade your subscription to increase your limits."
+quota_third_party_text = "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits."
+quota_resets_prefix = " Resets in "
+owner_rules_pointer = "/_meta/antigravity/systemPrompt/append"
+owner_rules_root = "antigravity"
+owner_rules_section = "systemPrompt"
+owner_rules_leaf = "append"
+
+[install]
+name = "antigravity"
+cli_stem = "agy"
+cli_file = "agy.exe"
+linux_alias = "antigravity"
+exe_stems = ["agy", "antigravity"]
+version_prefixes = ["antigravity", "agy"]
+ide_hint = ["Programs", "Antigravity", "Antigravity.exe"]
+fixed_credential_route = "antigravity-cli-keyring"

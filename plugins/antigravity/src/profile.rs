@@ -4,7 +4,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::ANTIGRAVITY_MODES;
 use eliot_core::{Error, Result, SecretPolicy};
 use eliot_plugin::{
     native_transport::NativeLaunch,
@@ -12,14 +11,11 @@ use eliot_plugin::{
 };
 use serde_json::{Value, json};
 
-use crate::profile_config::ANTIGRAVITY_EFFORTS;
 use eliot_plugin::acp::env::without_verbatim_prefix;
 use eliot_plugin::acp::{
     InitializeResult, SessionResult,
     vendor::{AcpPlan, ConfigureTarget, OwnedNativeConfig, PlanInput},
 };
-
-pub(crate) const ISOLATED_GEMINI_SCOPE: &str = ":isolated-gemini:";
 
 pub(crate) struct Plan {
     pub launch: NativeLaunch,
@@ -41,6 +37,7 @@ pub(crate) struct Plan {
     pub mcp_root: Option<PathBuf>,
     mode: Option<String>,
     skip_permissions: bool,
+    settings: crate::settings::AntigravitySettings,
 }
 
 impl Plan {
@@ -53,17 +50,24 @@ impl Plan {
                 "Antigravity Task start has no hook token",
             ));
         }
+        let settings = crate::settings::load()?;
         let hook_discovery_dir = without_verbatim_prefix(input.root);
         let profile = input.profile()?;
         let model = optional_profile_text(profile, "model", "Antigravity")?;
         let effort = optional_profile_text(profile, "effort", "Antigravity")?;
-        if effort
-            .as_deref()
-            .is_some_and(|effort| !ANTIGRAVITY_EFFORTS.contains(&effort))
-        {
+        if effort.as_deref().is_some_and(|effort| {
+            !settings
+                .dictionaries
+                .efforts
+                .iter()
+                .any(|known| known == effort)
+        }) {
             return Err(Error::new(
                 ErrorCode::ProfileError,
-                "Antigravity effort must be low, medium, high, xhigh, or max",
+                format!(
+                    "Antigravity effort {}",
+                    crate::profile_config::must_be(&settings.dictionaries.efforts)
+                ),
             ));
         }
         let mcp_policy = eliot_core::McpPolicy::parse_snapshot(profile)?;
@@ -76,13 +80,19 @@ impl Plan {
         })?;
         let cwd = frozen_start_workspace(params, "Antigravity")?;
         let mode = optional_profile_text(profile, "mode", "Antigravity")?;
-        if mode
-            .as_deref()
-            .is_some_and(|mode| !ANTIGRAVITY_MODES.contains(&mode))
-        {
+        if mode.as_deref().is_some_and(|mode| {
+            !settings
+                .dictionaries
+                .modes
+                .iter()
+                .any(|known| known == mode)
+        }) {
             return Err(Error::new(
                 ErrorCode::ProfileError,
-                "Antigravity mode must be plan, auto, or accept-edits",
+                format!(
+                    "Antigravity mode {}",
+                    crate::profile_config::must_be(&settings.dictionaries.modes)
+                ),
             ));
         }
         let skip_permissions = match profile.get("dangerously_skip_permissions") {
@@ -97,7 +107,7 @@ impl Plan {
         };
         let (environment, swarm_mcp) = input.environment(profile.get("pass_env"))?;
         let resume = input.resume()?;
-        let mut scope = config_scope(&environment.variables)?;
+        let mut scope = config_scope(&environment.variables, &settings.launch)?;
         let mcp_root = if mcp_policy == eliot_core::McpPolicy::Minimal {
             if !params
                 .agent_id
@@ -119,7 +129,10 @@ impl Plan {
                 // A replacement Task Runtime retains the Attempt and its
                 // generation. The namespace comparison below also binds the
                 // resumed session to this exact derived private location.
-                parent.join(format!("{}-g{}-agy", params.agent_id, params.generation))
+                parent.join(format!(
+                    "{}-g{}{}",
+                    params.agent_id, params.generation, settings.launch.isolated_suffix
+                ))
             } else {
                 isolated_gemini_root(
                     parent,
@@ -127,6 +140,7 @@ impl Plan {
                     params.generation,
                     &scope,
                     resume.as_ref().map(|subject| subject.native_scope.as_str()),
+                    &settings.launch.isolated_suffix,
                 )?
             };
             Some(root)
@@ -136,7 +150,8 @@ impl Plan {
         if let Some(root) = &mcp_root {
             let root = root.to_string_lossy();
             scope.push_str(&format!(
-                "{ISOLATED_GEMINI_SCOPE}{}",
+                "{}{}",
+                settings.launch.isolated_scope_marker,
                 if cfg!(windows) {
                     root.to_lowercase()
                 } else {
@@ -160,10 +175,10 @@ impl Plan {
                 "Antigravity hook discovery directory is unavailable",
             ));
         }
-        let mut args = native_args(skip_permissions, &hook_discovery_dir);
+        let mut args = native_args(skip_permissions, &hook_discovery_dir, &settings.launch);
         if let Some(root) = &mcp_root {
             args.extend([
-                OsString::from("--gemini-dir"),
+                OsString::from(&settings.launch.gemini_dir_flag),
                 without_verbatim_prefix(root).into_os_string(),
             ]);
         }
@@ -193,10 +208,13 @@ impl Plan {
                         .and_then(|model| translate_model(model).1)
                 })
                 .or_else(|| effort.clone());
-            if level
-                .as_deref()
-                .is_some_and(|level| !ANTIGRAVITY_EFFORTS.contains(&level))
-            {
+            if level.as_deref().is_some_and(|level| {
+                !settings
+                    .dictionaries
+                    .efforts
+                    .iter()
+                    .any(|known| known == level)
+            }) {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
                     "Antigravity retained configure effort is not a thought level",
@@ -231,6 +249,7 @@ impl Plan {
             mcp_root,
             mode,
             skip_permissions,
+            settings,
         })
     }
 
@@ -287,14 +306,25 @@ impl AcpPlan for Plan {
                 "Antigravity ACP session advertised no config options",
             )
         })?;
-        for (required, category) in [("model", "model"), ("thought_level", "thought_level")] {
+        for (required, category) in [
+            (
+                self.settings.launch.model_option.as_str(),
+                self.settings.launch.model_option.as_str(),
+            ),
+            (
+                self.settings.launch.thought_level_option.as_str(),
+                self.settings.launch.thought_level_option.as_str(),
+            ),
+        ] {
             let Some(option) = options.iter().find(|option| option.id == required) else {
                 return Err(Error::new(
                     ErrorCode::Unknown,
                     "Antigravity ACP session did not prove the requested model selectors",
                 ));
             };
-            if option.category.as_deref() != Some(category) || option.kind != "select" {
+            if option.category.as_deref() != Some(category)
+                || option.kind != self.settings.launch.selector_kind
+            {
                 return Err(Error::new(
                     ErrorCode::Unknown,
                     "Antigravity ACP model selector did not match its advertised category",
@@ -339,10 +369,10 @@ impl AcpPlan for Plan {
                 Ok(value.to_owned())
             };
             (
-                current("model")?,
+                current(&self.settings.launch.model_option)?,
                 match self.effective_level.clone() {
                     Some(level) => Some(level),
-                    None => Some(current("thought_level")?),
+                    None => Some(current(&self.settings.launch.thought_level_option)?),
                 },
             )
         } else {
@@ -380,10 +410,13 @@ impl AcpPlan for Plan {
     fn config_writes(&self) -> Vec<(String, String)> {
         let mut writes = Vec::new();
         if !self.effective_base.is_empty() {
-            writes.push(("model".to_owned(), self.effective_base.clone()));
+            writes.push((
+                self.settings.launch.model_option.clone(),
+                self.effective_base.clone(),
+            ));
         }
         if let Some(level) = self.effective_level.clone() {
-            writes.push(("thought_level".to_owned(), level));
+            writes.push((self.settings.launch.thought_level_option.clone(), level));
         }
         writes
     }
@@ -421,16 +454,12 @@ impl AcpPlan for Plan {
 
 /// Bind the actual inherited/overridden config namespace. This names the
 /// canonical environment selectors, not an invented native database root.
-fn config_scope(environment: &[(OsString, OsString)]) -> Result<String> {
+fn config_scope(
+    environment: &[(OsString, OsString)],
+    launch: &crate::settings::Launch,
+) -> Result<String> {
     let mut paths = std::collections::BTreeMap::new();
-    for name in [
-        "HOME",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-    ] {
+    for name in launch.config_scope_env.iter().map(String::as_str) {
         let selected = environment
             .iter()
             .find(|(key, _)| {
@@ -463,7 +492,7 @@ fn config_scope(environment: &[(OsString, OsString)]) -> Result<String> {
         ));
     }
     serde_json::to_string(&paths)
-        .map(|paths| format!("antigravity-config:{paths}"))
+        .map(|paths| format!("{}{paths}", launch.config_scope_prefix))
         .map_err(|_| {
             Error::new(
                 ErrorCode::Internal,
@@ -481,9 +510,10 @@ fn isolated_gemini_root(
     generation: i64,
     base_scope: &str,
     retained_scope: Option<&str>,
+    suffix: &str,
 ) -> Result<PathBuf> {
     let Some(retained_scope) = retained_scope else {
-        return Ok(parent.join(format!("{agent}-g{generation}-agy")));
+        return Ok(parent.join(format!("{agent}-g{generation}{suffix}")));
     };
     let mismatch = || {
         Error::new(
@@ -493,7 +523,14 @@ fn isolated_gemini_root(
     };
     let root = retained_scope
         .strip_prefix(base_scope)
-        .and_then(|scope| scope.strip_prefix(ISOLATED_GEMINI_SCOPE))
+        .and_then(|scope| {
+            scope.strip_prefix(
+                crate::settings::load_or_defaults()
+                    .launch
+                    .isolated_scope_marker
+                    .as_str(),
+            )
+        })
         .ok_or_else(mismatch)?;
     let name = Path::new(root)
         .file_name()
@@ -504,20 +541,20 @@ fn isolated_gemini_root(
     } else {
         agent.to_owned()
     };
-    let suffix = name
+    let generation_suffix = name
         .strip_prefix(&scope_agent)
-        .and_then(|name| name.strip_suffix("-agy"))
+        .and_then(|name| name.strip_suffix(suffix))
         .ok_or_else(mismatch)?;
-    if suffix.is_empty() {
+    if generation_suffix.is_empty() {
         // Legacy isolated sessions used the Agent ID without a generation.
-        return Ok(parent.join(format!("{agent}-agy")));
+        return Ok(parent.join(format!("{agent}{suffix}")));
     }
-    let origin = suffix
+    let origin = generation_suffix
         .strip_prefix("-g")
         .and_then(|number| number.parse::<i64>().ok())
         .filter(|origin| (1..generation).contains(origin))
         .ok_or_else(mismatch)?;
-    Ok(parent.join(format!("{agent}-g{origin}-agy")))
+    Ok(parent.join(format!("{agent}-g{origin}{suffix}")))
 }
 
 /// Resolve one `configure` request against the session's tracked
@@ -553,15 +590,19 @@ pub(crate) fn resolve_configure_target(
             ));
         }
     };
+    let efforts = crate::settings::load_or_defaults().dictionaries.efforts;
     let requested_effort = match args.get("effort") {
         None | Some(Value::Null) => None,
-        Some(Value::String(effort)) if ANTIGRAVITY_EFFORTS.contains(&effort.as_str()) => {
+        Some(Value::String(effort)) if efforts.iter().any(|known| known == effort) => {
             Some(effort.clone())
         }
         Some(Value::String(_)) => {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Antigravity configure effort must be low, medium, high, xhigh, or max",
+                format!(
+                    "Antigravity configure effort {}",
+                    crate::profile_config::must_be(&efforts)
+                ),
             ));
         }
         _ => {
@@ -608,17 +649,22 @@ pub(crate) fn resolve_configure_target(
 /// the separate `thought_level` selector. The live model's capabilities
 /// govern which levels can actually be selected.
 pub(crate) fn translate_model(model: &str) -> (String, Option<String>) {
-    for level in ANTIGRAVITY_EFFORTS {
+    let efforts = crate::settings::load_or_defaults().dictionaries.efforts;
+    for level in &efforts {
         if let Some(base) = model.strip_suffix(&format!("-{level}"))
             && !base.is_empty()
         {
-            return (base.to_owned(), Some(level.to_owned()));
+            return (base.to_owned(), Some(level.clone()));
         }
     }
     (model.to_owned(), None)
 }
 
-fn native_args(skip_permissions: bool, hook_discovery_dir: &Path) -> Vec<OsString> {
+fn native_args(
+    skip_permissions: bool,
+    hook_discovery_dir: &Path,
+    launch: &crate::settings::Launch,
+) -> Vec<OsString> {
     // One ACP stdio server per generation. Model, thought level, session
     // mode and resume are ACP session facts now (set_config_option /
     // set_mode / session load), not CLI flags. Permission posture and the
@@ -626,14 +672,9 @@ fn native_args(skip_permissions: bool, hook_discovery_dir: &Path) -> Vec<OsStrin
     // `--add-dir` root is the dedicated hook-only directory: it holds
     // nothing but `.agents/hooks.json`, so the private instance directory
     // (tokens, logs, state, sockets) is never a writable native work root.
-    let mut args = [
-        OsString::from("acp"),
-        OsString::from("--stdio"),
-        OsString::from("--include-default-customizations=false"),
-        format!("--dangerously-skip-permissions={skip_permissions}").into(),
-    ]
-    .to_vec();
-    args.push(OsString::from("--add-dir"));
+    let mut args: Vec<OsString> = launch.args.iter().map(OsString::from).collect();
+    args.push(format!("{}={skip_permissions}", launch.skip_permissions_flag).into());
+    args.push(OsString::from(&launch.add_dir_flag));
     args.push(hook_discovery_dir.as_os_str().to_owned());
     args
 }

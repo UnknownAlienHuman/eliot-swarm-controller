@@ -1,0 +1,63 @@
+# Original values for everything this plugin knows about Qwen Code.
+# The owner overrides individual keys under [harness.qwen-code] in
+# config.toml; this document is the fallback for every key not written
+# there. Keep it in step with the built-in dictionaries in profile.rs
+# and the vendor declaration in vendor.rs, which seed the capability
+# declaration.
+
+[launch]
+args = ["--acp"]
+chat_recording_flag = "--chat-recording"
+allowed_mcp_server_names_flag = "--allowed-mcp-server-names"
+
+[models]
+method = "qwen/status/workspace/providers"
+args = ["--acp"]
+
+[dictionaries]
+modes = ["plan", "default", "auto-edit", "auto", "yolo"]
+efforts = ["none", "low", "medium", "high", "xhigh", "max"]
+
+[files]
+home_env = "QWEN_HOME"
+home_dir = ".qwen"
+home_fallback_envs = ["USERPROFILE", "HOME"]
+scope_prefix = "qwen-home:"
+entry_file = "cli-entry.js"
+lib_dir = "lib"
+manifest_file = "package.json"
+package_name = "@qwen-code/qwen-code"
+manifest_name_key = "name"
+manifest_version_key = "version"
+
+[env]
+probe_environment = [
+    "HOME",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PATH",
+    "QWEN_HOME",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "WINDIR",
+]
+install_root_env = "QWEN_INSTALL_ROOT"
+
+[protocol]
+model_option = "model"
+effort_option = "reasoning_effort"
+model_category = "model"
+effort_category = "thought_level"
+select_kind = "select"
+
+[install]
+exe_stem = "qwen"
+runtime_dirs = ["node", "bun"]
+runtime_names_windows = ["node.exe", "bun.exe"]
+runtime_names_unix = ["node", "bun"]
+shim_names_windows = ["qwen.cmd", "qwen.ps1", "qwen"]
+shim_names_unix = ["qwen"]
+standalone_dir = ["qwen-code"]
+desktop_dir = ["Qwen Code Desktop", "runtime", "qwen-code"]

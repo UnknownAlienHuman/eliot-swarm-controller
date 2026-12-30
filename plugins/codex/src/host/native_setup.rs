@@ -16,24 +16,32 @@ impl ProfileFields {
         thread: Option<&str>,
     ) -> (&'static str, Value) {
         let mut config = json!({});
+        let settings = crate::settings::load_or_defaults();
         if let Some(effort) = &selected.effort {
-            config["model_reasoning_effort"] = json!(effort);
+            config[&settings.launch.reasoning_effort_key] = json!(effort);
         }
-        if self.native_subagents.as_deref() != Some("allow") {
-            config["agents.enabled"] = json!(false);
-            config["features.multi_agent_v2"] = json!(false);
+        if self.native_subagents.as_deref() != Some(&settings.launch.native_subagents_allow) {
+            config[&settings.launch.agents_enabled_key] = json!(false);
+            config[&settings.launch.multi_agent_v2_key] = json!(false);
         }
         let mut request = json!({"cwd":cwd,"model":selected.id,"modelProvider":route.provider(),
         "sandbox":self.permissions.as_str(),"approvalPolicy":self.approval_policy.as_str(),"config":config});
         if let Some(text) = instructions {
             request["developerInstructions"] = json!(text);
         }
+        let settings = crate::settings::load_or_defaults();
         if let Some(id) = thread {
             request["threadId"] = json!(id);
             request["excludeTurns"] = json!(true);
-            ("thread/resume", request)
+            (
+                Box::leak(settings.protocol.thread_resume_method.into_boxed_str()) as &str,
+                request,
+            )
         } else {
-            ("thread/start", request)
+            (
+                Box::leak(settings.protocol.thread_start_method.into_boxed_str()) as &str,
+                request,
+            )
         }
     }
     pub(super) fn check_thread(
@@ -64,13 +72,16 @@ impl ProfileFields {
                 "Codex thread settings differ from the profile",
             ));
         }
+        let sandbox_types = crate::settings::load_or_defaults()
+            .dictionaries
+            .sandbox_types;
         let sandbox = match self.permissions {
-            SandboxPermissions::ReadOnly => "readOnly",
-            SandboxPermissions::WorkspaceWrite => "workspaceWrite",
-            SandboxPermissions::DangerFullAccess => "dangerFullAccess",
+            SandboxPermissions::ReadOnly => sandbox_types[0].as_str(),
+            SandboxPermissions::WorkspaceWrite => sandbox_types[1].as_str(),
+            SandboxPermissions::DangerFullAccess => sandbox_types[2].as_str(),
         };
         if reply.sandbox["type"] != sandbox
-            || (sandbox != "dangerFullAccess" && reply.sandbox["networkAccess"] == true)
+            || (sandbox != sandbox_types[2] && reply.sandbox["networkAccess"] == true)
         {
             return Err(Error::new(
                 ErrorCode::ProfileError,
@@ -144,15 +155,16 @@ impl CodexPlugin {
         secrets: &[String],
         deadline: Option<Instant>,
     ) -> Result<Vec<String>> {
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + RPC_TIMEOUT);
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + rpc_timeout());
         let mut names = Vec::new();
         let mut cursor = Value::Null;
         loop {
+            let settings = crate::settings::load_or_defaults();
             let page = client
                 .call(
-                    "mcpServerStatus/list",
+                    &settings.protocol.mcp_status_method,
                     json!({
-                        "threadId":thread_id,"detail":"toolsAndAuthOnly","cursor":cursor,"limit":100
+                        "threadId":thread_id,"detail":settings.models.status_detail,"cursor":cursor,"limit":settings.models.list_limit
                     }),
                     deadline,
                 )

@@ -156,7 +156,7 @@ impl CodexPlugin {
         };
         if let (Some(scope), Some(mut task)) = (stop, self.task_session.take()) {
             let settled = task.settle_turn_for_shutdown(&scope).await;
-            let until = Instant::now() + RPC_TIMEOUT;
+            let until = Instant::now() + rpc_timeout();
             task.terminate_native(settled.is_err(), until).await?;
             settled?;
             timeout_at(until, wait_events(task.event_actor.as_mut()))
@@ -174,7 +174,7 @@ impl CodexPlugin {
 
 async fn terminate_session(session: &mut AgentSession, force: bool) -> Result<()> {
     session.events.state.lock().await.stopping = true;
-    let until = Instant::now() + RPC_TIMEOUT;
+    let until = Instant::now() + rpc_timeout();
     if force {
         session.native.terminate(true, until).await?;
     } else {
@@ -195,7 +195,7 @@ async fn discard_unstarted(session: &mut AgentSession) {
     session.events.close().await;
     session.phase = match session
         .native
-        .terminate(true, Instant::now() + RPC_TIMEOUT)
+        .terminate(true, Instant::now() + rpc_timeout())
         .await
     {
         Ok(_) => SessionPhase::Stopped,

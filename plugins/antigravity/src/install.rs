@@ -18,37 +18,27 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// Public command for the native ACP/model CLI.
-const CLI_STEM: &str = "agy";
-
 pub(crate) fn matches_cli_name(cmd: &str) -> bool {
-    cli_identity_matches(cmd, CLI_STEM)
+    let install = crate::settings::load_or_defaults().install;
+    cli_identity_matches(cmd, &install.cli_stem)
         // Linux bundles may expose the original archive entry as the canonical path.
         || (cfg!(all(target_os = "linux", target_arch = "x86_64"))
             && Path::new(cmd).is_absolute()
-            && Path::new(cmd).file_name().is_some_and(|name| name == "antigravity"))
+            && Path::new(cmd)
+                .file_name()
+                .is_some_and(|name| name == install.linux_alias.as_str()))
 }
 
 /// Local-roots-relative IDE subpath, named for guidance only when no CLI is
-/// found. The IDE is never returned, executed or version-probed.
+/// found. The IDE is never returned, executed or version-probed. Static
+/// copy for the install declaration; keep in step with `install.ide_hint`
+/// in `harness-defaults.toml`.
 pub const IDE_HINT_SUBPATH: &[&str] = &["Programs", "Antigravity", "Antigravity.exe"];
 
-const ACP_PROBE_ENVIRONMENT: &[&str] = &[
-    "HOME",
-    "LOCALAPPDATA",
-    "APPDATA",
-    "PATH",
-    "SystemRoot",
-    "TEMP",
-    "TMP",
-    "USERPROFILE",
-    "WINDIR",
-];
-
-const QUOTA_OUTPUT_LIMIT: usize = 64 * 1024;
-const QUOTA_READ_TIMEOUT: Duration = Duration::from_secs(12);
+/// Static copy for the shared quota projection, whose groups type is
+/// `&'static`; keep in step with `quota.group_families` /
+/// `quota.group_markers` in `harness-defaults.toml`.
 const QUOTA_GROUPS: &[(&str, &[&str])] = &[("gemini", &["gemini"]), ("claude", &["claude", "gpt"])];
-const QUOTA_CONFIRMATION_CODE: &str = "agy_usage_quota_exhausted";
 
 /// The native executable and platform environment of the accepted Runtime.
 /// Callback credentials and arbitrary profile environment stay out of the
@@ -67,19 +57,16 @@ impl RuntimeQuotaReader {
         if has_external_route(entries) {
             return None;
         }
+        let quota = crate::settings::load_or_defaults().quota;
         let environment = launch
             .environment
             .iter()
             .filter(|(name, _)| {
                 let name = name.to_string_lossy();
-                ACP_PROBE_ENVIRONMENT
+                quota
+                    .probe_env
                     .iter()
-                    .chain(&[
-                        "XDG_CONFIG_HOME",
-                        "XDG_DATA_HOME",
-                        "XDG_CACHE_HOME",
-                        "XDG_STATE_HOME",
-                    ])
+                    .chain(quota.probe_env_extra.iter())
                     .any(|allowed| env_name_eq(&name, allowed))
             })
             .cloned()
@@ -129,7 +116,7 @@ impl RuntimeQuotaReader {
         Some(core::ProviderRestriction {
             kind: core::ProviderRestrictionKind::Quota,
             retry_after,
-            code: Some(QUOTA_CONFIRMATION_CODE.to_owned()),
+            code: Some(crate::settings::load_or_defaults().quota.confirmation_code),
             http_status: None,
         })
     }
@@ -174,6 +161,7 @@ async fn read_quota<'a>(
     program: &OsStr,
     environment: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>,
 ) -> core::Result<Value> {
+    let settings = crate::settings::load()?;
     #[expect(
         clippy::disallowed_methods,
         reason = "This statement constructs the bounded Antigravity quota reader."
@@ -184,7 +172,7 @@ async fn read_quota<'a>(
     )]
     let mut command = tokio::process::Command::new(program);
     command
-        .args(["usage", "--json"])
+        .args(&settings.quota.args)
         .current_dir(std::env::temp_dir())
         .env_clear()
         .envs(environment)
@@ -195,8 +183,8 @@ async fn read_quota<'a>(
 
     let bytes = eliot_plugin::native_cli::run_bounded(
         command,
-        QUOTA_OUTPUT_LIMIT,
-        tokio::time::Instant::now() + QUOTA_READ_TIMEOUT,
+        settings.quota.output_limit,
+        tokio::time::Instant::now() + Duration::from_secs(settings.quota.timeout_secs),
         &eliot_plugin::native_cli::BoundedReadLabels {
             start: "Antigravity usage reader could not start",
             deadline: "Antigravity usage read timed out",
@@ -215,21 +203,20 @@ async fn read_quota<'a>(
 
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| quota::provider("Antigravity usage returned invalid structured data"))?;
-    project_quota(&value)
+    project_quota(&value, &settings)
 }
 
 fn has_external_route<'a>(environment: impl IntoIterator<Item = (&'a str, bool)>) -> bool {
-    const MARKERS: &[&str] = &[
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-    ];
+    let quota = crate::settings::load_or_defaults().quota;
     environment.into_iter().any(|(name, nonempty)| {
         nonempty
-            && (MARKERS.iter().any(|marker| env_name_eq(name, marker))
+            && (quota
+                .external_env_markers
+                .iter()
+                .any(|marker| env_name_eq(name, marker))
                 || name
-                    .get(.."AGY_LLM_GATEWAY_".len())
-                    .is_some_and(|prefix| env_name_eq(prefix, "AGY_LLM_GATEWAY_")))
+                    .get(..quota.gateway_env_prefix.len())
+                    .is_some_and(|prefix| env_name_eq(prefix, &quota.gateway_env_prefix)))
     })
 }
 
@@ -241,14 +228,20 @@ fn env_name_eq(left: &str, right: &str) -> bool {
     }
 }
 
-fn project_quota(value: &Value) -> core::Result<Value> {
+fn project_quota(
+    value: &Value,
+    settings: &crate::settings::AntigravitySettings,
+) -> core::Result<Value> {
+    let quota_settings = &settings.quota;
     use eliot_core::api::harness::QuotaWindow;
 
     let command = value
         .get("command")
         .and_then(Value::as_object)
         .ok_or_else(|| quota::provider("Antigravity usage returned no recognized quota groups"))?;
-    if command.get("name").and_then(Value::as_str) != Some("usage") {
+    if command.get("name").and_then(Value::as_str)
+        != quota_settings.args.first().map(String::as_str)
+    {
         return Err(quota::provider(
             "Antigravity usage returned no recognized quota groups",
         ));
@@ -257,19 +250,19 @@ fn project_quota(value: &Value) -> core::Result<Value> {
         .get("data")
         .and_then(|data| data.get("groups"))
         .and_then(Value::as_array)
-        .filter(|groups| groups.len() <= 16)
+        .filter(|groups| groups.len() <= quota_settings.max_groups)
         .ok_or_else(|| quota::provider("Antigravity usage returned no recognized quota groups"))?;
 
-    let mut seen = [false; 2];
+    let mut seen = vec![false; quota_settings.group_families.len()];
     let mut windows = Vec::new();
     for group in groups {
         let Some(name) = group.get("name").and_then(Value::as_str) else {
             continue;
         };
-        let Some(index) = quota_group_index(name) else {
+        let Some(index) = quota_group_index(name, &quota_settings.group_families) else {
             continue;
         };
-        let (family, _) = QUOTA_GROUPS[index];
+        let family = &quota_settings.group_families[index];
         if seen[index] {
             return Err(quota::provider(
                 "Antigravity usage returned duplicate quota groups",
@@ -279,20 +272,25 @@ fn project_quota(value: &Value) -> core::Result<Value> {
         let buckets = group
             .get("buckets")
             .and_then(Value::as_array)
-            .filter(|buckets| buckets.len() <= 32)
+            .filter(|buckets| buckets.len() <= quota_settings.max_buckets)
             .ok_or_else(|| quota::provider("Antigravity quota group was malformed"))?;
         let mut periods = [false; 2];
         for bucket in buckets {
             let Some(period) = bucket.get("window").and_then(Value::as_str) else {
                 continue;
             };
-            let (period_label, period_index, duration) = if period.eq_ignore_ascii_case("weekly") {
-                ("weekly", 1, Some(10_080))
-            } else if is_short_quota_window(period) {
-                ("short-window", 0, None)
-            } else {
-                continue;
-            };
+            let (period_label, period_index, duration) =
+                if period.eq_ignore_ascii_case(&quota_settings.weekly_name) {
+                    (
+                        quota_settings.weekly_label.as_str(),
+                        1,
+                        Some(quota_settings.weekly_duration_mins),
+                    )
+                } else if is_short_quota_window(period, quota_settings) {
+                    (quota_settings.short_window_label.as_str(), 0, None)
+                } else {
+                    continue;
+                };
             if periods[period_index] {
                 return Err(quota::provider(
                     "Antigravity quota group returned a duplicate quota window",
@@ -335,34 +333,60 @@ fn project_quota(value: &Value) -> core::Result<Value> {
             })
         })
         .collect();
-    quota::result(windows, "agy usage --json")
+    // `quota::result` names the source with a `&'static str`; build the
+    // label from the settings once and keep it for the process.
+    static SOURCE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    let source = SOURCE.get_or_init(|| {
+        Box::leak(
+            format!(
+                "{} {}",
+                settings.install.cli_stem,
+                quota_settings.args.join(" ")
+            )
+            .into_boxed_str(),
+        )
+    });
+    quota::result(windows, source)
 }
 
-fn is_short_quota_window(value: &str) -> bool {
+fn is_short_quota_window(value: &str, quota: &crate::settings::Quota) -> bool {
     let value = value.trim().to_ascii_lowercase();
-    value.contains("hour") || value.ends_with('h') || value == "rolling"
+    value.contains(&quota.short_window_contains)
+        || quota
+            .short_window_suffix
+            .chars()
+            .next()
+            .is_some_and(|suffix| value.ends_with(suffix))
+        || value == quota.short_window_equals
 }
 
 /// Upstream group names can include model qualifiers. Retain only the
 /// provider family and never expose those raw labels in quota details.
-fn quota_group_index(name: &str) -> Option<usize> {
+fn quota_group_index(name: &str, families: &[String]) -> Option<usize> {
     let name = name.to_ascii_lowercase();
-    match (name.contains("gemini"), name.contains("claude")) {
-        (true, false) => Some(0),
-        (false, true) => Some(1),
-        _ => None,
+    let mut matched = None;
+    for (index, family) in families.iter().enumerate() {
+        if name.contains(family.as_str()) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(index);
+        }
     }
+    matched
 }
 
 pub fn quota_evidence(details: &Value, model: Option<&str>) -> Option<QuotaEvidence> {
-    quota::projection::window_evidence(details, QUOTA_GROUPS, &["short-window"], model)
+    let label = crate::settings::load_or_defaults().quota.short_window_label;
+    quota::projection::window_evidence(details, QUOTA_GROUPS, &[label.as_str()], model)
 }
 
 pub fn quota_usage_windows(
     details: &Value,
     now: i64,
 ) -> Vec<eliot_core::api::harness::QuotaWindowBounds> {
-    quota::projection::account_usage_windows_with_periods(details, now, &["short-window"])
+    let label = crate::settings::load_or_defaults().quota.short_window_label;
+    quota::projection::account_usage_windows_with_periods(details, now, &[label.as_str()])
 }
 
 /// The Antigravity install declaration read by shared install code.
@@ -382,7 +406,9 @@ pub fn discovery() -> InstallDiscovery {
 }
 
 pub(crate) fn candidate_paths() -> core::Result<Vec<PathBuf>> {
-    if let Some(found) = find_on_path("agy.exe").or_else(|| find_on_path("agy")) {
+    let install = crate::settings::load()?.install;
+    if let Some(found) = find_on_path(&install.cli_file).or_else(|| find_on_path(&install.cli_stem))
+    {
         let path = found.to_string_lossy().into_owned();
         if !is_script_wrapper(&path) && Path::new(&path).is_absolute() {
             return Ok(vec![found]);
@@ -392,15 +418,16 @@ pub(crate) fn candidate_paths() -> core::Result<Vec<PathBuf>> {
 }
 
 fn searched_locations() -> Vec<String> {
-    let mut searched: Vec<String> = vec!["agy.exe on PATH".to_owned()];
+    let install = crate::settings::load_or_defaults().install;
+    let mut searched: Vec<String> = vec![format!("{} on PATH", install.cli_file)];
     if cfg!(not(windows)) {
-        searched.push("agy on PATH".to_owned());
+        searched.push(format!("{} on PATH", install.cli_stem));
     }
     // An IDE-only install is reported with actionable guidance: name where
     // the IDE was seen so the message points at the fix without launching it.
     for local in local_roots() {
         let mut native = local;
-        for segment in IDE_HINT_SUBPATH {
+        for segment in &install.ide_hint {
             native = native.join(segment);
         }
         searched.push(native.to_string_lossy().into_owned());
@@ -428,4 +455,40 @@ fn ide_missing_error(ide: &str, searched: &[String]) -> core::Error {
             searched.join(", ")
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_quota_groups_and_ide_hint_match_settings_defaults() {
+        let defaults = crate::settings::defaults();
+        let groups: Vec<(&str, Vec<&str>)> = QUOTA_GROUPS
+            .iter()
+            .map(|(family, markers)| (*family, markers.to_vec()))
+            .collect();
+        let expected: Vec<(&str, Vec<&str>)> = defaults
+            .quota
+            .group_families
+            .iter()
+            .zip(defaults.quota.group_markers.iter())
+            .map(|(family, markers)| {
+                (
+                    family.as_str(),
+                    markers.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(groups, expected);
+        assert_eq!(
+            defaults
+                .install
+                .ide_hint
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            IDE_HINT_SUBPATH.to_vec()
+        );
+    }
 }

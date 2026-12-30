@@ -5,9 +5,10 @@
 //! carries only the original values, supplied by the plugin as a TOML
 //! document; the file overrides individual keys. The file is re-read on
 //! every load, so an edit applies to the next agent start, model read or
-//! quota read without rebuilding or restarting Swarm. A bad key is an
-//! error naming the full key (`harness.<name>.<key>`); a missing file or
-//! section yields the original values.
+//! quota read without rebuilding or restarting Swarm. A missing file or
+//! section yields the original values. An unknown key is skipped with a
+//! warning on stderr (an older build must survive a file written by a
+//! newer one); a value of the wrong type is an error naming the full key.
 
 use eliot_core::{Error, ErrorCode, Result};
 use serde::de::DeserializeOwned;
@@ -49,9 +50,10 @@ pub fn load<T: DeserializeOwned>(harness: &str, defaults: &str) -> Result<T> {
         for (key, value) in table {
             let defaults_table = merged.as_table_mut().expect("defaults are a table");
             if !defaults_table.contains_key(key) {
-                return Err(key_error(harness, key, "unknown setting"));
+                warn_unknown(harness, key);
+                continue;
             }
-            check_keys(harness, defaults_table, key, value)?;
+            let value = &filter_keys(harness, defaults_table, key, value.clone());
             // Validate this one key against the original values so a bad
             // value names its key instead of failing the whole section.
             let mut probe = merged.clone();
@@ -74,29 +76,35 @@ pub fn load<T: DeserializeOwned>(harness: &str, defaults: &str) -> Result<T> {
     })
 }
 
-/// Reject keys inside a nested table that the original values do not
-/// define, naming the dotted key.
-fn check_keys(
+fn warn_unknown(harness: &str, key: &str) {
+    eprintln!("config.toml: harness.{harness}.{key}: unknown setting, ignored");
+}
+
+/// Drop keys inside a nested table that the original values do not
+/// define, warning with the dotted key; known keys keep their values.
+fn filter_keys(
     harness: &str,
     defaults: &toml::map::Map<String, toml::Value>,
     key: &str,
-    value: &toml::Value,
-) -> Result<()> {
+    value: toml::Value,
+) -> toml::Value {
     if let (Some(toml::Value::Table(known)), toml::Value::Table(incoming)) =
-        (defaults.get(key), value)
+        (defaults.get(key), &value)
     {
+        let mut kept = toml::map::Map::new();
         for (inner_key, inner_value) in incoming {
             if !known.contains_key(inner_key) {
-                return Err(key_error(
-                    harness,
-                    &format!("{key}.{inner_key}"),
-                    "unknown setting",
-                ));
+                warn_unknown(harness, &format!("{key}.{inner_key}"));
+                continue;
             }
-            check_keys(harness, known, inner_key, inner_value)?;
+            kept.insert(
+                inner_key.clone(),
+                filter_keys(harness, known, inner_key, inner_value.clone()),
+            );
         }
+        return toml::Value::Table(kept);
     }
-    Ok(())
+    value
 }
 
 fn overlay(table: &mut toml::map::Map<String, toml::Value>, key: &str, value: toml::Value) {
@@ -156,5 +164,45 @@ mod tests {
         let sample: Sample = load("sample", DEFAULTS).unwrap();
         assert_eq!(sample.name, "original");
         assert_eq!(sample.count, 3);
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Nested {
+        name: String,
+        inner: Inner,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Inner {
+        speed: u64,
+        label: String,
+    }
+
+    const NESTED_DEFAULTS: &str = "name = \"original\"\n[inner]\nspeed = 5\nlabel = \"base\"\n";
+
+    #[test]
+    fn unknown_keys_are_skipped_and_bad_types_error() {
+        let path = std::env::temp_dir().join(format!(
+            "eliot-harness-settings-test-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "[harness.nested]\nbogus = 1\nname = \"changed\"\n[harness.nested.inner]\nnope = true\nspeed = 9\n",
+        )
+        .unwrap();
+        set_config_file(path.clone());
+        let nested: Nested = load("nested", NESTED_DEFAULTS).unwrap();
+        assert_eq!(nested.name, "changed");
+        assert_eq!(nested.inner.speed, 9);
+        assert_eq!(nested.inner.label, "base");
+
+        std::fs::write(&path, "[harness.nested.inner]\nspeed = \"fast\"\n").unwrap();
+        let error = load::<Nested>("nested", NESTED_DEFAULTS).unwrap_err();
+        assert!(
+            error.to_string().contains("harness.nested.inner"),
+            "{error}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -48,22 +48,9 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::time::Instant;
 
-/// Exact argv for the native usage-limits read: `api
-/// experimental.usage.limits --standalone`. Read-only (no session, no turn,
-/// no inference): it answers the installed `experimental.usage.limits`
-/// operation against a private server with native credential resolution.
-pub(crate) fn usage_limits_argv() -> [&'static str; 3] {
-    ["api", "experimental.usage.limits", "--standalone"]
+fn usage_deadline(settings: &crate::settings::OpencodeSettings) -> Duration {
+    Duration::from_secs(settings.usage.deadline_secs)
 }
-
-/// Output cap for the usage-limits read: the installed `Info` is a few KiB
-/// (one workspace, three Go meters, a handful of budgets), so 512 KiB
-/// leaves headroom while bounding a misbehaving child.
-pub(crate) const MAX_USAGE_BYTES: usize = 512 * 1024;
-
-/// Bound for the whole native usage-limits child: booting the private
-/// server plus the native 15 s operation budget.
-const USAGE_DEADLINE: Duration = Duration::from_secs(20);
 
 /// One Console budget in the installed `UsageLimits.Info` shape: the spend
 /// share of its dollar limit projects one window.
@@ -92,7 +79,7 @@ pub(crate) struct UsageInfo {
 /// Run the frozen native exe with exact argv
 /// `api experimental.usage.limits --standalone` and return the installed
 /// usage info, or `None` when the location is not signed in. Bounded by
-/// [`USAGE_DEADLINE`] and [`MAX_USAGE_BYTES`]; like the catalogue readers
+/// the configured deadline and output cap; like the catalogue readers
 /// this is read-only (no session, no inference) and any failure is a static
 /// typed string naming the `usage.limits` surface. The child inherits no
 /// extra environment beyond `environment` (frozen profile environment, for
@@ -103,6 +90,7 @@ pub(crate) async fn run_usage_limits(
     environment: Option<&serde_json::Map<String, Value>>,
     deadline: Instant,
 ) -> Result<Option<UsageInfo>> {
+    let settings = crate::settings::load()?;
     #[expect(
         clippy::disallowed_methods,
         reason = "This statement constructs a process owned by this module."
@@ -112,7 +100,7 @@ pub(crate) async fn run_usage_limits(
         reason = "This command reads the selected OpenCode usage catalogue."
     )]
     let mut command = Command::new(program);
-    command.args(usage_limits_argv());
+    command.args(&settings.usage.args);
     if let Some(environment) = environment {
         for (key, value) in environment {
             if let Some(value) = value.as_str() {
@@ -122,7 +110,7 @@ pub(crate) async fn run_usage_limits(
     }
     let text = run_bounded_utf8(
         command,
-        MAX_USAGE_BYTES,
+        settings.usage.max_bytes,
         deadline,
         &BoundedReadLabels {
             start: "OpenCode usage.limits could not start",
@@ -165,13 +153,17 @@ pub(crate) fn parse_usage_limits_output(text: &str) -> Result<Option<UsageInfo>>
         )
     })?;
     let mut usage = UsageInfo::default();
+    let default_period = crate::settings::load_or_defaults()
+        .usage
+        .default_budget_period;
     if let Some(go) = info.get("go").and_then(Value::as_object) {
         usage.rolling = go_meter(go.get("rolling"));
         usage.weekly = go_meter(go.get("weekly"));
         usage.monthly = go_meter(go.get("monthly"));
     }
+    let max_budgets = crate::settings::load()?.usage.max_budgets;
     if let Some(budgets) = info.get("budgets").and_then(Value::as_array) {
-        if budgets.len() > 64 {
+        if budgets.len() > max_budgets {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "OpenCode usage.limits reports too many budgets",
@@ -196,7 +188,7 @@ pub(crate) fn parse_usage_limits_output(text: &str) -> Result<Option<UsageInfo>>
                 per: budget
                     .get("per")
                     .and_then(Value::as_str)
-                    .unwrap_or("budget")
+                    .unwrap_or(&default_period)
                     .to_owned(),
                 scope: budget
                     .get("scope")
@@ -246,11 +238,13 @@ fn go_meter(value: Option<&Value>) -> Option<(f64, Option<i64>)> {
 /// share of its dollar limit. Entries without usable numbers are skipped,
 /// never zero-filled.
 pub(crate) fn usage_windows(info: &UsageInfo) -> Vec<Value> {
+    let settings = crate::settings::load_or_defaults();
+    let u = &settings.usage;
     let mut windows = Vec::new();
     for (meter, label, minutes) in [
-        (info.rolling, "5-hour", 300),
-        (info.weekly, "Weekly", 10080),
-        (info.monthly, "Monthly", 43200),
+        (info.rolling, u.rolling_label.as_str(), u.rolling_minutes),
+        (info.weekly, u.weekly_label.as_str(), u.weekly_minutes),
+        (info.monthly, u.monthly_label.as_str(), u.monthly_minutes),
     ] {
         if let Some((percent, resets_at)) = meter
             && let Some(window) =
@@ -261,7 +255,7 @@ pub(crate) fn usage_windows(info: &UsageInfo) -> Vec<Value> {
     }
     for budget in &info.budgets {
         let percent = (budget.spent / budget.limit * 100.0).clamp(0.0, 100.0);
-        let label = format!("Console {}", budget.per);
+        let label = format!("{}{}", u.budget_label_prefix, budget.per);
         if let Some(window) =
             eliot_plugin::quota::window(&label, Some(percent), budget.resets_at, None)
         {
@@ -283,9 +277,14 @@ pub(crate) fn scoped_budget_windows(info: &UsageInfo) -> Vec<Value> {
         };
         let mut push = |spent: f64, coverage: &str, models: Vec<&str>| {
             let percent = (spent / budget.limit * 100.0).clamp(0.0, 100.0);
-            if let Some(mut window) =
-                eliot_plugin::quota::window("Console budget", Some(percent), budget.resets_at, None)
-            {
+            if let Some(mut window) = eliot_plugin::quota::window(
+                &crate::settings::load_or_defaults()
+                    .usage
+                    .scoped_budget_label,
+                Some(percent),
+                budget.resets_at,
+                None,
+            ) {
                 window["scope"] = json!(scope);
                 window["coverage"] = json!(coverage);
                 window["models"] = json!(models);
@@ -319,8 +318,8 @@ pub(crate) fn scoped_budget_windows(info: &UsageInfo) -> Vec<Value> {
 }
 
 /// Latest deadline this module starts its own child under when the caller
-/// passes none: booting the private server plus the native 15 s operation
-/// budget.
+/// passes none: booting the private server plus the native operation
+/// budget, from `[harness.opencode] usage.deadline_secs`.
 pub(crate) fn child_deadline() -> Instant {
-    Instant::now() + USAGE_DEADLINE
+    Instant::now() + usage_deadline(&crate::settings::load_or_defaults())
 }

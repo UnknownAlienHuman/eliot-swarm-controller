@@ -94,11 +94,13 @@ impl CodexPlugin {
         }
         let id = params.command_id;
         let secrets = SecretPolicy::new(session.secrets.iter());
-        let until = Instant::now() + RPC_TIMEOUT;
+        let until = Instant::now() + rpc_timeout();
         let result = session
             .native_client
             .call(
-                "thread/compact/start",
+                &crate::settings::load_or_defaults()
+                    .protocol
+                    .thread_compact_start_method,
                 json!({"threadId":session.thread_id}),
                 until,
             )
@@ -136,7 +138,7 @@ impl CodexPlugin {
                 result
             });
             let _ = peer
-                .respond(rpc_id, result, Instant::now() + RPC_TIMEOUT)
+                .respond(rpc_id, result, Instant::now() + rpc_timeout())
                 .await;
         });
         Ok(None)
@@ -152,7 +154,7 @@ impl CodexPlugin {
             .ok_or_else(|| Error::new(ErrorCode::BadState, "No Codex thread"))?;
         let id = &params.command_id;
         let client = &session.native_client;
-        let deadline = Instant::now() + RPC_TIMEOUT;
+        let deadline = Instant::now() + rpc_timeout();
         // The stdio router receives replies independently. Keep notifications queued
         // until turn/start has associated the returned ID with this command.
         let mut events = session.events.state.lock().await;
@@ -209,7 +211,16 @@ impl CodexPlugin {
                     cyber_access_program: session.cyber_access_program,
                     client_user_message_id: Some(id.clone()),
                 };
-                let response = match client.call("turn/start", json!(request), deadline).await {
+                let response = match client
+                    .call(
+                        &crate::settings::load_or_defaults()
+                            .protocol
+                            .turn_start_method,
+                        json!(request),
+                        deadline,
+                    )
+                    .await
+                {
                     Ok(value) => value,
                     Err(error)
                         if native_no_write(error.code.as_str())
@@ -262,7 +273,12 @@ impl CodexPlugin {
                     // Manual compaction has a native turn but no Swarm turn.
                     let mut rx = compact.subscribe();
                     drop(events);
-                    let until = Instant::now() + Duration::from_secs(8);
+                    let until = Instant::now()
+                        + Duration::from_secs(
+                            crate::settings::load_or_defaults()
+                                .timeouts
+                                .interrupt_confirm_secs,
+                        );
                     return timeout_at(until, async {
                         let started = rx
                             .wait_for(|t| t["id"].is_string())
@@ -272,7 +288,9 @@ impl CodexPlugin {
                         if started["status"] == "inProgress" {
                             client
                                 .call(
-                                    "turn/interrupt",
+                                    &crate::settings::load_or_defaults()
+                                        .protocol
+                                        .turn_interrupt_method,
                                     json!({"threadId":thread,"turnId":started["id"]}),
                                     until,
                                 )
@@ -292,7 +310,12 @@ impl CodexPlugin {
                 }
                 let (method, request, state) = if params.verb == Interrupt {
                     (
-                        "turn/interrupt",
+                        Box::leak(
+                            crate::settings::load_or_defaults()
+                                .protocol
+                                .turn_interrupt_method
+                                .into_boxed_str(),
+                        ) as &str,
                         json!({"threadId":thread,"turnId":turn}),
                         "acknowledged",
                     )
@@ -311,7 +334,12 @@ impl CodexPlugin {
                         ));
                     }
                     (
-                        "turn/steer",
+                        Box::leak(
+                            crate::settings::load_or_defaults()
+                                .protocol
+                                .turn_steer_method
+                                .into_boxed_str(),
+                        ) as &str,
                         json!({"threadId":thread,"expectedTurnId":turn,"input":input(text)}),
                         "applied",
                     )

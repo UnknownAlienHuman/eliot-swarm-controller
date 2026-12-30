@@ -3,7 +3,6 @@
 use eliot_core::api::{HarnessCapabilities, harness::LocalProviderProfile};
 use url::Url;
 
-pub(crate) const MAX_VARIANTS_PER_MODEL: usize = 64;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -95,7 +94,8 @@ pub(super) fn decode_and_validate(
 }
 
 pub(crate) fn validate(provider: &LocalProvider, pass_env: &[String]) -> Result<(), String> {
-    if provider.id.len() > 64
+    let lp = crate::settings::load_or_defaults().local_provider;
+    if provider.id.len() > lp.max_provider_id_bytes
         || !provider
             .id
             .starts_with(|ch: char| ch.is_ascii_alphanumeric())
@@ -131,7 +131,7 @@ pub(crate) fn validate(provider: &LocalProvider, pass_env: &[String]) -> Result<
     }
     let mut ids = HashSet::new();
     for model in &provider.models {
-        if model.id.len() > 256
+        if model.id.len() > lp.max_model_id_bytes
             || model.id.split('/').any(str::is_empty)
             || model.id.contains(['{', '}', '\\', '#'])
             || model
@@ -145,11 +145,10 @@ pub(crate) fn validate(provider: &LocalProvider, pass_env: &[String]) -> Result<
             return Err("local provider model ids must be distinct".into());
         }
         // The native config decodes limits as JavaScript integers.
-        const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
         if [model.context_limit, model.output_limit]
             .into_iter()
             .flatten()
-            .any(|limit| limit > MAX_SAFE_INTEGER)
+            .any(|limit| limit > lp.max_safe_integer)
         {
             return Err("local provider model limits must be safe JavaScript integers".into());
         }
@@ -157,10 +156,10 @@ pub(crate) fn validate(provider: &LocalProvider, pass_env: &[String]) -> Result<
             let mut seen = HashSet::new();
             // The catalogue reader treats more variants per model as a corrupt read.
             if efforts.is_empty()
-                || efforts.len() > MAX_VARIANTS_PER_MODEL
+                || efforts.len() > lp.max_variants_per_model
                 || efforts.iter().any(|effort| {
                     effort.is_empty()
-                        || effort.len() > 128
+                        || effort.len() > lp.max_effort_bytes
                         || effort
                             .chars()
                             .any(|ch| ch.is_whitespace() || ch.is_control())
@@ -183,7 +182,11 @@ fn valid_package_name(package: &str) -> bool {
             })
     }
 
-    if package.len() > 214 {
+    if package.len()
+        > crate::settings::load_or_defaults()
+            .local_provider
+            .max_package_bytes
+    {
         return false;
     }
     if let Some(scoped) = package.strip_prefix('@') {
@@ -217,7 +220,10 @@ fn valid_base_url(value: &str) -> bool {
 }
 
 fn valid_key_env(name: &str) -> bool {
-    name.len() <= 256
+    name.len()
+        <= crate::settings::load_or_defaults()
+            .local_provider
+            .max_key_env_bytes
         && name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
         && name
             .bytes()

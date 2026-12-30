@@ -31,7 +31,11 @@ impl Worker {
         let fields: ProfileFields = decode(profile, "Invalid Codex profile")?;
         let route = CodexRoute::from_profile(profile)?;
         let store = decode(&profile["native_store_binding"], "Missing Codex store")?;
-        let program = OsString::from(profile["cmd"].as_str().unwrap_or("codex"));
+        let program = OsString::from(
+            profile["cmd"]
+                .as_str()
+                .unwrap_or(&crate::settings::load_or_defaults().install.default_program),
+        );
         let profile = profile
             .as_object()
             .ok_or_else(|| local_start_plan_profile_error("Missing Codex profile"))?;
@@ -194,7 +198,8 @@ pub(super) fn target_environment(
     let mut metadata_secrets = Vec::new();
     for (name, value) in &shared.variables {
         let name = name.to_string_lossy();
-        let selector = ["CODEX_HOME", "CODEX_SQLITE_HOME"]
+        let files = crate::settings::load_or_defaults().files;
+        let selector = [files.home_env.as_str(), files.sqlite_home_env.as_str()]
             .into_iter()
             .any(|selector| {
                 if cfg!(windows) {
@@ -224,5 +229,10 @@ pub(crate) fn native_scope(codex_home: &str) -> String {
         codex_home.to_owned()
     };
     let hash = eliot_core::fnv1a64(&canonical_home);
-    format!("codex-home:{hash:016x}")
+    format!(
+        "{}{hash:016x}",
+        crate::settings::load_or_defaults()
+            .protocol
+            .home_scope_prefix
+    )
 }

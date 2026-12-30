@@ -92,9 +92,20 @@ static EXTENSIONS: Extensions = Extensions {
         })
     },
     catalogue: models::session_models,
-    child_update: |update| update["_meta"]["opencode/child-session"].is_object(),
+    child_update: |update| {
+        update["_meta"][crate::settings::load_or_defaults()
+            .protocol
+            .child_session_meta
+            .as_str()]
+        .is_object()
+    },
     manual_compaction: |update| {
-        let marker = update["_meta"].get("opencode/compaction")?;
+        let marker = update["_meta"].get(
+            crate::settings::load_or_defaults()
+                .protocol
+                .compaction_meta
+                .as_str(),
+        )?;
         if update["sessionUpdate"] != "session_info_update" || marker["reason"] != "manual" {
             return None;
         }
@@ -105,7 +116,10 @@ static EXTENSIONS: Extensions = Extensions {
         ))
     },
     notice: |update, turn, policy| {
-        let retry = update["_meta"].get("opencode/retry")?.as_object()?;
+        let settings = crate::settings::load_or_defaults();
+        let retry = update["_meta"]
+            .get(settings.protocol.retry_meta.as_str())?
+            .as_object()?;
         let error = retry.get("error")?;
         let text = error["message"].as_str().unwrap_or_default();
         let limit = eliot_core::api::AGENT_NOTICE_MESSAGE_CHARS;
@@ -114,8 +128,18 @@ static EXTENSIONS: Extensions = Extensions {
             turn_id: turn.into(),
             kind: eliot_core::api::NativeNoticeKind::Retrying,
             provider_kind: match error["type"].as_str() {
-                Some("provider.rate-limit") => Some(ProviderRestrictionKind::RateLimit),
-                Some("provider.quota") => Some(ProviderRestrictionKind::Quota),
+                Some(value) if value == settings.protocol.provider_rate_limit => {
+                    Some(ProviderRestrictionKind::RateLimit)
+                }
+                Some(value)
+                    if settings
+                        .protocol
+                        .provider_quota_names
+                        .iter()
+                        .any(|name| name == value) =>
+                {
+                    Some(ProviderRestrictionKind::Quota)
+                }
                 _ => None,
             },
             message: message.filter(|s| !s.trim().is_empty()),
@@ -155,32 +179,35 @@ fn configure(args: &Value, old: &str, _: Option<&str>) -> Result<ConfigureTarget
 
 fn prompt_failure(error: &Value, policy: &SecretPolicy) -> Option<Value> {
     use ProviderRestrictionKind::{Auth, Quota, RateLimit};
+    let settings = crate::settings::load_or_defaults();
+    let proto = &settings.protocol;
     let data = &error["data"];
-    let name = if error["code"] == -32000 {
-        "provider.auth"
+    let auth_name: &str = &proto.provider_auth;
+    let name = if error["code"] == proto.auth_error_code {
+        auth_name
     } else {
         data["errorName"].as_str()?
     };
-    if !name.starts_with("provider.") && data["service"] != "session" {
+    if !name.starts_with(proto.provider_prefix.as_str()) && data["service"] != proto.session_service
+    {
         return None;
     }
     let status = data["status"].as_u64().and_then(|n| u16::try_from(n).ok());
-    let kind = match name {
-        "provider.auth" => Some(Auth),
-        "provider.rate-limit" => Some(RateLimit),
-        "provider.quota"
-        | "provider.free-limit"
-        | "provider.chatgpt-limit"
-        | "provider.go-limit"
-        | "provider.budget-limit"
-        | "provider.model-budget-limit" => Some(Quota),
-        _ => None,
+    let kind = if name == proto.provider_auth {
+        Some(Auth)
+    } else if name == proto.provider_rate_limit {
+        Some(RateLimit)
+    } else if proto.provider_quota_names.iter().any(|known| known == name) {
+        Some(Quota)
+    } else {
+        None
     };
     let origin = if kind.is_some()
-        || name.starts_with("provider.") && status.is_some_and(|s| (400..600).contains(&s))
+        || name.starts_with(proto.provider_prefix.as_str())
+            && status.is_some_and(|s| (400..600).contains(&s))
     {
         FailureOrigin::Provider
-    } else if matches!(name, "provider.transport" | "provider.timeout") {
+    } else if name == proto.provider_transport || name == proto.provider_timeout {
         FailureOrigin::Environment
     } else {
         FailureOrigin::Harness
@@ -188,25 +215,25 @@ fn prompt_failure(error: &Value, policy: &SecretPolicy) -> Option<Value> {
     let mut result = json!({});
     // Only the session model resolver's refusal is evidence for unused
     // launch cleanup. Other no-route failures can occur after setup.
-    if error["code"] == -32603
-        && data["service"] == "session"
-        && name == "provider.no-route"
+    if error["code"] == proto.session_error_code
+        && data["service"] == proto.session_service
+        && name == proto.provider_no_route
         && error["message"]
             .as_str()
-            .is_some_and(|text| text.starts_with("Model unavailable: "))
+            .is_some_and(|text| text.starts_with(proto.model_unavailable_prefix.as_str()))
     {
         result["model_unavailable"] = json!(true);
     }
     attach_native_error_with_code(&mut result, error["message"].as_str(), Some(name), policy);
     attach_failure_origin(
         &mut result,
-        "opencode",
+        &crate::settings::load_or_defaults().auth.integration,
         origin,
         "OpenCode ACP prompt error",
         policy,
     );
     if let Some(kind) = kind {
-        let retry_after = data["retryAfterMs"]
+        let retry_after = data[proto.retry_after_field.as_str()]
             .as_i64()
             .filter(|ms| *ms >= 0)
             .and_then(|delay| {

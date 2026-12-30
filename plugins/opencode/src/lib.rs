@@ -10,6 +10,7 @@ mod native;
 mod profile_config;
 mod project_mcp;
 mod quota;
+pub mod settings;
 
 pub async fn run_opencode() -> eliot_core::Result<()> {
     eliot_plugin::acp::host::run(host::vendor()?).await

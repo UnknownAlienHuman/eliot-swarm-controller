@@ -33,7 +33,13 @@ fn has_provider_fragment(profile: &Value) -> bool {
 }
 
 pub(crate) fn runs_profile_command(profile: &Value) -> bool {
-    profile.get("auth_integration").and_then(Value::as_str) == Some("opencode")
+    profile.get("auth_integration").and_then(Value::as_str)
+        == Some(
+            crate::settings::load_or_defaults()
+                .auth
+                .integration
+                .as_str(),
+        )
         && !has_provider_fragment(profile)
 }
 
@@ -97,7 +103,7 @@ async fn read_console(profile: &Value, environment: &Value) -> Result<Value> {
         crate::native::usage::usage_windows(&info),
         "OpenCode Console usage",
     )?;
-    reply["details"]["integration"] = json!("opencode");
+    reply["details"]["integration"] = json!(crate::settings::load_or_defaults().auth.integration);
     reply["details"]["consoleWindows"] = json!(crate::native::usage::scoped_budget_windows(&info));
     if serde_json::to_vec(&reply["details"]).is_ok_and(|encoded| {
         encoded.len() > eliot_core::api::harness::MAX_HARNESS_QUOTA_DETAILS_BYTES
@@ -113,8 +119,9 @@ async fn read_console(profile: &Value, environment: &Value) -> Result<Value> {
 pub(crate) fn quota_evidence(details: &Value, model: Option<&str>) -> Option<QuotaEvidence> {
     let model = model?;
     let (provider, _) = eliot_plugin::session::split_provider_model(model)?;
+    let integration = crate::settings::load_or_defaults().auth.integration;
     match details.get("integration").and_then(Value::as_str) {
-        Some("opencode") => {
+        Some(value) if value == integration => {
             let applicable: Vec<_> = details
                 .get("consoleWindows")?
                 .as_array()?
@@ -124,7 +131,7 @@ pub(crate) fn quota_evidence(details: &Value, model: Option<&str>) -> Option<Quo
                         return None;
                     }
                     let mapping = match window.get("coverage")?.as_str()? {
-                        "all" if provider == "opencode" => QuotaMapping::Group("console"),
+                        "all" if provider == integration => QuotaMapping::Group("console"),
                         "models"
                             if window
                                 .get("models")?
