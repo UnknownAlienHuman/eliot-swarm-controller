@@ -86,12 +86,6 @@ impl DesktopApp {
             || self.startup_error.is_some()
     }
 
-    /// The daemon is being asked whether it runs, or is down: a read's
-    /// transport error is not the owner's news yet.
-    pub(super) fn link_unsure(&self) -> bool {
-        self.link.probing || self.daemon_down()
-    }
-
     /// The main area shows the link's state (could not start, or stopped by
     /// its Owner) instead of the conversation.
     pub(super) fn link_view_shown(&self) -> bool {
@@ -242,7 +236,12 @@ impl DesktopApp {
         // Keep that destination so reconnect can replace its page from Store.
         if !matches!(
             self.main,
-            Main::Conversation | Main::Inbox | Main::Project | Main::Task
+            Main::Conversation
+                | Main::Now
+                | Main::Finished
+                | Main::Inbox
+                | Main::Project
+                | Main::Task
         ) {
             self.main = Main::Conversation;
             self.reprime_fields(context);

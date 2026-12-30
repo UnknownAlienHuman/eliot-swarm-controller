@@ -54,6 +54,7 @@ mod link_ui;
 mod menu_ui;
 mod monitor_ui;
 mod move_ui;
+mod now_ui;
 pub(crate) mod page_ui;
 mod pane_ui;
 mod picker_ui;
@@ -128,6 +129,8 @@ struct UiProject {
     /// Git monitoring has no current observation (`project.list`'s
     /// `git_refreshing`): the Git data above is the last known.
     git_refreshing: bool,
+    /// Its work goes to a forge: a real project, not a scratch copy.
+    publishes: bool,
     /// The registered folder is gone.
     missing: bool,
     /// Launch policy use in the last 24 hours (`project.list`).
@@ -387,6 +390,8 @@ struct DesktopApp {
     launch: launch_ui::LaunchState,
     chat: chat_ui::ChatState,
     monitor: monitor_ui::MonitorState,
+    /// Now and Finished: the Tasks read.
+    now: now_ui::NowState,
     /// The Owner inbox: its items and the navigation's counts.
     inbox: inbox_ui::InboxState,
     /// The Usage popover's holds and when the limits were read.
@@ -408,7 +413,6 @@ struct DesktopApp {
     /// Dialog epochs handed out by [`Self::start_bulk`]: each dialog's
     /// replies carry the epoch of the dialog that started them (#682).
     bulk_seq: u64,
-    missing_cleanup: HashMap<String, bulk_ui::MissingCleanup>,
     /// The path whose last open in Explorer failed, and why (shown under
     /// that path's row).
     revealed: Option<(String, String)>,
@@ -446,6 +450,7 @@ fn load_projects_blocking(data_dir: &Path) -> Fallible<Vec<UiProject>> {
             .map(|registration| UiProject {
                 missing: folder_missing(&nav::display_path(&registration.checkout)),
                 workspace: registration.checkout,
+                publishes: registration.git.is_some(),
                 common_dir: registration.repo_common_dir,
                 profiles: registration.profiles,
                 origin: registration.origin,
@@ -870,7 +875,6 @@ impl Component for DesktopApp {
                         f64::from(window.width)
                     }),
                     widths.sidebar,
-                    false,
                     widths.pane,
                 )
             },
@@ -881,7 +885,7 @@ impl Component for DesktopApp {
             prime_after: 0,
             ledger: MutationLedger::default(),
             in_flight_key: None,
-            main: Main::Conversation,
+            main: Main::Now,
             panel: Panel::Closed,
             settings_page: Page::General,
             configure: configure_ui::ConfigureState::default(),
@@ -919,8 +923,7 @@ impl Component for DesktopApp {
                 search_ref: ElementRef::new(),
                 found: Default::default(),
                 pace: live::Pace::default(),
-                sidebar_collapsed: false,
-                overlay_open: false,
+                pane_open: true,
                 history: Default::default(),
                 place_read: None,
                 place_epoch: 0,
@@ -977,6 +980,7 @@ impl Component for DesktopApp {
                 preview: Default::default(),
             },
             monitor: monitor_ui::MonitorState::default(),
+            now: now_ui::NowState::default(),
             inbox: inbox_ui::InboxState::default(),
             usage: usage_ui::UsageState::default(),
             triggers: triggers_ui::TriggersState::default(),
@@ -988,7 +992,6 @@ impl Component for DesktopApp {
             bulk: None,
             goal: goal_ui::GoalState::default(),
             bulk_seq: 0,
-            missing_cleanup: HashMap::new(),
             revealed: None,
             reveal_epoch: 0,
         };
@@ -1012,7 +1015,6 @@ impl Component for DesktopApp {
     }
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
-        let here = self.location();
         match message {
             Message::RestartWindow => self.restart_window(context),
             Message::WindowRestarted(reply) => match reply {
@@ -1068,10 +1070,6 @@ impl Component for DesktopApp {
             Message::RevealFinished(epoch, item, result) => {
                 self.reveal_finished(epoch, item, result)
             }
-        }
-        // A place opened from the compact window's navigation pane closes it.
-        if self.nav.overlay_open && self.location() != here {
-            self.nav.overlay_open = false;
         }
         self.record_location();
         crate::vendor_sign_in::set_daemon_down(self.daemon_down());

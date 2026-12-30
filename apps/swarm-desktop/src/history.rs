@@ -72,10 +72,6 @@ impl<T: Clone + PartialEq> History<T> {
         !self.back.is_empty()
     }
 
-    pub fn can_forward(&self) -> bool {
-        !self.forward.is_empty()
-    }
-
     /// Forget `place` wherever it is kept (a deleted task), so back and
     /// forward never step onto it; the current place stays.
     pub fn forget(&mut self, place: &T) {

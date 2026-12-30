@@ -178,6 +178,14 @@ const INDEX: &[(Page, &str, &str)] = &[
 ];
 
 impl Page {
+    pub(super) fn of_label(label: &str) -> Option<Self> {
+        GROUPS
+            .iter()
+            .flat_map(|(_, pages)| pages.iter())
+            .copied()
+            .find(|page| page.label() == label)
+    }
+
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::General => "General",
@@ -198,7 +206,7 @@ impl Page {
         }
     }
 
-    fn glyph(self) -> &'static str {
+    pub(super) fn glyph(self) -> &'static str {
         match self {
             Self::General => controls::glyph::SLIDERS,
             Self::Shortcuts => controls::glyph::KEYBOARD,
@@ -2059,65 +2067,16 @@ impl DesktopApp {
         }
     }
 
-    /// The Settings navigation's rows (the sidebar's place, see
-    /// `settings_nav`): the pages in their groups, or, while searching,
-    /// the settings that match with the page each is on.
-    pub(super) fn settings_rows(&self, context: &mut ViewContext<Self>) -> Vec<KeyedView> {
-        let mut rows = Vec::new();
+    /// The Settings pages the pane lists, or the settings a search finds.
+    pub(super) fn settings_pages(&self) -> Vec<(Page, &'static str)> {
         if !self.settings.query.trim().is_empty() {
-            let found = search_settings(&self.settings.query);
-            rows.push(KeyedView::new("found", nav_label("Results")));
-            if found.is_empty() {
-                rows.push(KeyedView::new(
-                    "none",
-                    controls::secondary("No setting matches. Try another word.")
-                        .text_wrapping(TextWrapping::Wrap)
-                        .margin(Thickness::xy(tokens::spacing::ROW, 0.0)),
-                ));
-            }
-            for (page, name) in found {
-                rows.push(KeyedView::new(
-                    format!("found:{name}"),
-                    controls::row(false)
-                        .automation_name(format!("{name}, in {}", page.label()))
-                        .on_click(
-                            context.message(Message::Settings(SettingsMsg::PageSelected(page))),
-                        )
-                        .content(controls::row_content(
-                            Some(page.glyph()),
-                            name,
-                            // The page, unless the setting carries its name.
-                            if name == page.label() {
-                                ""
-                            } else {
-                                page.label()
-                            },
-                            None,
-                        )),
-                ));
-            }
-            return rows;
+            return search_settings(&self.settings.query);
         }
-        for (group, pages) in GROUPS {
-            rows.push(KeyedView::new(format!("group:{group}"), nav_label(group)));
-            for page in pages {
-                let selected = *page == self.settings_page;
-                rows.push(KeyedView::new(
-                    format!("{}:{selected}", page.label()),
-                    controls::row(selected)
-                        .automation_name(if selected {
-                            format!("{} (shown)", page.label())
-                        } else {
-                            page.label().to_owned()
-                        })
-                        .on_click(
-                            context.message(Message::Settings(SettingsMsg::PageSelected(*page))),
-                        )
-                        .content(controls::nav_content(page.glyph(), page.label(), &[])),
-                ));
-            }
-        }
-        rows
+        GROUPS
+            .iter()
+            .flat_map(|(_, pages)| pages.iter())
+            .map(|page| (*page, page.label()))
+            .collect()
     }
 
     /// The shown Settings page: its title, then its groups, in one centred
@@ -2481,9 +2440,4 @@ impl DesktopApp {
             ]))
             .into()
     }
-}
-
-/// A settings navigation group label: the sidebar's section row.
-fn nav_label(text: &str) -> View {
-    controls::section_row(text)
 }

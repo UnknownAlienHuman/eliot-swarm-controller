@@ -29,6 +29,12 @@ const SNOOZE: &str = "snooze";
 /// An inspection result is shown up to this many characters.
 const MAX_RESULT_CHARS: usize = 4_000;
 
+impl From<InboxMsg> for Message {
+    fn from(msg: InboxMsg) -> Self {
+        Self::Inbox(msg)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum InboxMsg {
     /// Owner counts and executable diagnostics from the sidebar's status read.
@@ -308,12 +314,6 @@ fn kind_word(kind: OwnerInboxKind) -> &'static str {
     }
 }
 
-/// A kind's count in the navigation ("2 requests").
-fn kind_count(kind: OwnerInboxKind, count: usize) -> String {
-    let (one, many) = kind_nouns(kind);
-    eliot_core::count_words(count as u64, one, many)
-}
-
 /// A kind's item in words, one and many ("unconfirmed command").
 fn kind_nouns(kind: OwnerInboxKind) -> (&'static str, &'static str) {
     match kind {
@@ -331,20 +331,6 @@ fn kind_nouns(kind: OwnerInboxKind) -> (&'static str, &'static str) {
         OwnerInboxKind::TriggerWait => ("disabled trigger", "disabled triggers"),
         OwnerInboxKind::HarnessAuth => ("sign-in", "sign-ins"),
         OwnerInboxKind::CleanupWorktrees => ("cleanup sweep", "cleanup sweeps"),
-    }
-}
-
-/// The navigation's counter: every kind with items, "Nothing waiting" else.
-pub(super) fn counts_line(counts: &BTreeMap<OwnerInboxKind, usize>) -> String {
-    let parts: Vec<String> = counts
-        .iter()
-        .filter(|(_, count)| **count > 0)
-        .map(|(kind, count)| kind_count(*kind, *count))
-        .collect();
-    if parts.is_empty() {
-        "Nothing waiting".to_owned()
-    } else {
-        parts.join(" · ")
     }
 }
 
@@ -400,7 +386,168 @@ fn reason_ok(reason: &str) -> bool {
     !reason.trim().is_empty() && reason.len() <= 1024
 }
 
+/// One thing the owner can do: what happened in a sentence and the button
+/// that does it. An item without such a button is not shown.
+pub(super) struct Need {
+    pub(super) key: String,
+    pub(super) task: Option<String>,
+    pub(super) title: String,
+    pub(super) sentence: String,
+    pub(super) age_ms: i64,
+    pub(super) button: String,
+    pub(super) message: Message,
+    /// Where its row leads.
+    pub(super) open: Message,
+    /// The button was pressed.
+    pub(super) busy: bool,
+}
+
+/// The Task an item is about.
+fn item_task(item: &OwnerInboxItem) -> Option<String> {
+    if item.kind != OwnerInboxKind::TaskWait {
+        return None;
+    }
+    let ulid = |part: &&str| part.len() == 26 && part.bytes().all(|b| b.is_ascii_alphanumeric());
+    item.recommended
+        .iter()
+        .chain(&item.choices)
+        .find_map(|action| action.args.get("task_id")?.as_str().map(str::to_owned))
+        .or_else(|| item.subject.split(':').find(ulid).map(str::to_owned))
+}
+
+/// The button and the sentence for one choice of an item.
+fn need_words(item: &OwnerInboxItem, choice: &str) -> (&'static str, &'static str) {
+    use OwnerInboxKind as Kind;
+    match (item.kind, choice) {
+        (_, "answer") => (
+            "Answer",
+            "The agent has a question and waits for your answer.",
+        ),
+        (_, "sign_in") => (
+            "Sign in",
+            "You are signed out. Sign in so that its agents can work again.",
+        ),
+        (Kind::HarnessRequest, _) => ("Approve", "The agent asks for your permission to go on."),
+        (Kind::TaskWait, "resume_task") => (
+            "Continue",
+            "This task was stopped. Continue starts it from where it was.",
+        ),
+        (Kind::TaskWait, "edit_task_goal") => (
+            "Change the task",
+            "The task cannot go on as it is written. Change what you ask for.",
+        ),
+        (_, "keep_workspace") => (
+            "Keep the files",
+            "The work is over and its files are still there. Decide whether to keep them.",
+        ),
+        (_, "approve_removal") => (
+            "Remove the files",
+            "The work is over and its files are saved in Git. The copy on this computer can go.",
+        ),
+        (Kind::TaskWait, choice) if choice.starts_with("approve") => (
+            "Approve",
+            "The task waits for your approval. After it, the work goes on by itself.",
+        ),
+        (_, choice) if choice.starts_with("cancel") => {
+            ("Discard", "This cannot go on by itself. Discard ends it.")
+        }
+        (Kind::Hold, _) => (
+            "Work again",
+            "The provider refused to work. When the cause is fixed, let its agents work again.",
+        ),
+        (Kind::Agent, _) => (
+            "Try again",
+            "The agent stopped with an error. Try again continues the chat.",
+        ),
+        (Kind::Stuck, _) => (
+            "Check again",
+            "Cleaning up after finished work did not end. Check again finishes it; no work is lost.",
+        ),
+        (Kind::WorkNotInGit, _) => (
+            "Save the work",
+            "An agent left work that is not saved in Git yet.",
+        ),
+        (Kind::TriggerWait, _) => ("Try again", "An automation is switched off after an error."),
+        _ => (
+            "Try again",
+            "The last step ended without a clear result. Try again finds out and goes on.",
+        ),
+    }
+}
+
 impl DesktopApp {
+    /// What waits for the owner, the longest first.
+    pub(super) fn needs(&self) -> Vec<Need> {
+        let mut needs: Vec<Need> = self
+            .inbox
+            .items()
+            .iter()
+            .filter_map(|item| self.need(item))
+            .collect();
+        needs.sort_by_key(|need| std::cmp::Reverse(need.age_ms));
+        needs
+    }
+
+    fn need(&self, item: &OwnerInboxItem) -> Option<Need> {
+        let quiet = |action: &&eliot_core::api::OwnerAction| {
+            !["inspect", "reject", "pause"]
+                .iter()
+                .any(|word| action.choice.starts_with(word))
+        };
+        let action = item.recommended.iter().chain(&item.choices).find(quiet)?;
+        let task = item_task(item);
+        let agent = subject_agent(&item.subject);
+        let title = match (&task, agent, item.kind) {
+            (Some(task), ..) => self.task_title(task).unwrap_or("Task").to_owned(),
+            (None, Some(agent), _) => self.agent_title(agent),
+            (None, None, OwnerInboxKind::HarnessAuth | OwnerInboxKind::HarnessCheck) => {
+                crate::picker::harness_label(&item.subject).to_owned()
+            }
+            (None, None, OwnerInboxKind::Stuck) => "Cleaning up".to_owned(),
+            _ => kind_title(item.kind).to_owned(),
+        };
+        let reference = OwnerInboxItemRef {
+            kind: item.kind,
+            subject: item.subject.clone(),
+            revision: item.revision.clone(),
+        };
+        let open_task =
+            |task: &String| Message::Shell(ShellMsg::Task(task_ui::TaskMsg::Open(task.clone())));
+        let open = match (&task, agent) {
+            (Some(task), _) => open_task(task),
+            (None, Some(agent)) => Message::Inbox(InboxMsg::OpenAgent(agent.to_owned())),
+            (None, None) => Message::Shell(ShellMsg::PlaceOpened(page_ui::Place::Inbox)),
+        };
+        let (button, sentence) = need_words(item, &action.choice);
+        // A choice that needs the owner's words or a second look is made
+        // where the work is shown.
+        let asks = action.confirmation.is_some()
+            || action
+                .args
+                .as_object()
+                .is_some_and(|args| args.values().any(serde_json::Value::is_null));
+        let message = match action.choice.as_str() {
+            "sign_in" => InboxMsg::AuthLogin(item.subject.clone(), item.revision.clone()).into(),
+            "answer" => open.clone(),
+            _ if asks => open.clone(),
+            choice => {
+                InboxMsg::Decide(reference.clone(), choice.to_owned(), button.to_owned()).into()
+            }
+        };
+        Some(Need {
+            key: item.cursor(),
+            title,
+            sentence: sentence.to_owned(),
+            age_ms: item.age_ms,
+            button: button.to_owned(),
+            busy: self.inbox.deciding.contains(&cursor(&reference))
+                || self.decision_waiting(&reference, &action.choice),
+            message,
+            open,
+            task,
+        })
+    }
+
     pub(super) fn inbox_update(&mut self, msg: InboxMsg, context: &ComponentContext<Self>) {
         match msg {
             InboxMsg::Status(read) => {

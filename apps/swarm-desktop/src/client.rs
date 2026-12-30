@@ -24,13 +24,12 @@ use eliot_core::api::auth_login::{
     NativeAuthHelperRequest, NativeAuthOperation,
 };
 use eliot_core::api::{
-    AgentListRequest, AgentListResponse, AgentResultRequest, AgentResultResponse, ArchivedFilter,
-    ChatOrganizationRequest, ChatOrganizationResponse, Checked, CleanupApplyRequest,
-    CleanupApplyResponse, CleanupJobState, CleanupJobStatus, CleanupPlan, CleanupPlanRequest,
-    CleanupStatusRequest, CommandGetRequest, DaemonStatusRequest, DaemonStatusResponse,
-    DiagnoseRequest, EventsBoundsRequest, EventsFilter, EventsReadRequest, EventsReadResponse,
-    EventsSubscribeRequest, EventsSubscribeResponse, GenerationBoundary, LaunchQueueListRequest,
-    LaunchQueueView, OrgGroupView,
+    AgentResultRequest, AgentResultResponse, ArchivedFilter, ChatOrganizationRequest,
+    ChatOrganizationResponse, Checked, CleanupApplyRequest, CleanupApplyResponse, CleanupJobState,
+    CleanupJobStatus, CleanupPlan, CleanupPlanRequest, CleanupStatusRequest, CommandGetRequest,
+    DaemonStatusRequest, DaemonStatusResponse, DiagnoseRequest, EventsBoundsRequest, EventsFilter,
+    EventsReadRequest, EventsReadResponse, EventsSubscribeRequest, EventsSubscribeResponse,
+    GenerationBoundary, LaunchQueueListRequest, LaunchQueueView, OrgGroupView,
 };
 use eliot_core::{Command, Error, Result};
 use futures_util::StreamExt;
@@ -111,114 +110,6 @@ pub async fn call<R: Checked>(data_dir: &Path, request: &R) -> Result<R::Reply> 
                 invalid_reply(R::METHOD, &error.message)
             }
         })
-}
-
-/// The request's own check and the call: the reply as the daemon sent it.
-async fn call_raw<R: Checked>(data_dir: &Path, request: &R) -> Result<Value> {
-    request.check()?;
-    let params = serde_json::to_value(request).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            format!("{} request could not be encoded", R::METHOD),
-        )
-    })?;
-    eliot_client::client_call(data_dir, R::METHOD, params).await
-}
-
-/// A fleet row the row-by-row check changed: shown without its observation
-/// (`kept`) or left out, and why.
-#[derive(Clone, Debug)]
-pub struct RowNote {
-    pub id: String,
-    pub kept: bool,
-    pub text: String,
-}
-
-/// One `agent.list` page checked row by row, for the Monitor's fleet (#826):
-/// the page as a whole (its cursor and totals over the keys of every row
-/// sent, `validate_response_page` and `validate_response_state_totals`) must
-/// pass, but one row's fault does not discard the others. A row whose
-/// observation does not decode or does not belong (`validate_row` passes
-/// once the observation is set aside) is kept without it; a row that fails
-/// otherwise is left out. Each such row is named in the notes returned.
-pub async fn list_agents_by_row(
-    data_dir: &Path,
-    params: &AgentListRequest,
-) -> Result<(AgentListResponse, Vec<RowNote>)> {
-    let method = AgentListRequest::METHOD;
-    let mut raw = call_raw(data_dir, params).await?;
-    let mut notes = Vec::new();
-    let mut reply: AgentListResponse =
-        match eliot_core::api::discovery::decode_reply(method, &mut raw) {
-            Ok(reply) => reply,
-            Err(_) => {
-                // A row whose observation does not decode loses it; the page
-                // is decoded again and anything else that does not decode
-                // still fails it.
-                if let Some(rows) = raw.get_mut("agents").and_then(Value::as_array_mut) {
-                    for row in rows.iter_mut() {
-                        if eliot_core::api::discovery::decode_reply_payload::<
-                            eliot_core::api::AgentListRow,
-                        >(row)
-                        .is_err()
-                            && let Some(fields) = row.as_object_mut()
-                            && fields.remove("observation").is_some()
-                        {
-                            let id = fields.get("id").and_then(Value::as_str).unwrap_or("?");
-                            notes.push(RowNote {
-                                id: id.to_owned(),
-                                kept: true,
-                                text: format!("{id}: its observation did not decode"),
-                            });
-                        }
-                    }
-                }
-                eliot_core::api::discovery::decode_reply(method, &mut raw)
-                    .map_err(|error| invalid_reply(method, &format!("its fields: {error}")))?
-            }
-        };
-    let keys: Vec<(String, i64)> = reply
-        .agents
-        .iter()
-        .map(|row| (row.summary.id.clone(), row.summary.updated_at))
-        .collect();
-    params
-        .validate_response_page(&reply, &keys)
-        .and_then(|()| params.validate_response_state_totals(&reply))
-        .map_err(|error| invalid_reply(method, &error.message))?;
-    let mut kept = Vec::with_capacity(reply.agents.len());
-    for (index, mut row) in std::mem::take(&mut reply.agents).into_iter().enumerate() {
-        let Err(error) = params.validate_row(&row, index) else {
-            kept.push(row);
-            continue;
-        };
-        // The same check with the observation the row carries: when that
-        // passes, the observation was the row's only fault.
-        let without = AgentListRequest {
-            observations: row.observation.is_some(),
-            ..params.clone()
-        };
-        if without.validate_row(&row, index).is_ok() {
-            row.observation = None;
-            notes.push(RowNote {
-                id: row.summary.id.clone(),
-                kept: true,
-                text: format!(
-                    "{}: shown without its observation ({})",
-                    row.summary.id, error.message
-                ),
-            });
-            kept.push(row);
-        } else {
-            notes.push(RowNote {
-                id: row.summary.id.clone(),
-                kept: false,
-                text: format!("{}: left out ({})", row.summary.id, error.message),
-            });
-        }
-    }
-    reply.agents = kept;
-    Ok((reply, notes))
 }
 
 /// A daemon reply that does not match what was asked (`what`): its own code

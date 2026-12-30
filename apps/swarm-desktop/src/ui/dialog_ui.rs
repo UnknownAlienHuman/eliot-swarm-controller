@@ -23,6 +23,7 @@ const GOAL: u8 = 10;
 const PROJECT: u8 = 11;
 const TASK_DECISION: u8 = 12;
 const WINDOW_CLOSE: u8 = 13;
+const RENAME: u8 = 14;
 
 pub(super) fn surface(
     context: &mut ViewContext<DesktopApp>,
@@ -96,6 +97,8 @@ impl DesktopApp {
             8
         } else if self.settings.daemon_confirm.is_some() {
             9
+        } else if self.menu.renaming.is_some() {
+            RENAME
         } else if self.goal.open.is_some() {
             GOAL
         } else if self.assignment.dialog.is_some() {
@@ -136,7 +139,7 @@ impl DesktopApp {
     }
 
     pub(super) fn focus_dialog(&self, epoch: u64, tries: u8, context: &ComponentContext<Self>) {
-        if matches!(self.dialog.kind, 0 | WINDOW_CLOSE) || self.dialog.epoch != epoch {
+        if matches!(self.dialog.kind, 0 | WINDOW_CLOSE | RENAME) || self.dialog.epoch != epoch {
             return;
         }
         let later = context.sender();
@@ -195,6 +198,7 @@ impl DesktopApp {
             7 => self.fresh_confirmed(false, context),
             8 => self.inbox_update(inbox_ui::InboxMsg::BulkConfirmed(false), context),
             9 => self.settings_update(SettingsMsg::DaemonConfirmed(false), context),
+            RENAME => self.menu.renaming = None,
             GOAL => self.goal_update(goal_ui::GoalMsg::Closed, context),
             PROJECT => self.assign_update(assignment_ui::AssignMsg::Closed, context),
             TASK_DECISION => {
@@ -203,6 +207,75 @@ impl DesktopApp {
             WINDOW_CLOSE if !self.close_busy => self.closing = None,
             _ => {}
         }
+    }
+
+    /// A new name for a chat or a project, or a chat's tags.
+    pub(super) fn rename_dialog(&self, context: &mut ViewContext<Self>) -> Option<ContentDialog> {
+        let (target, typed) = self.menu.renaming.as_ref()?;
+        let field = |index: usize, text: &str| {
+            TextBox::new()
+                .text(text)
+                .on_text_changed(crate::views::text_edits(
+                    context.callback(move |text| Message::Menu(MenuMsg::TagChanged(index, text))),
+                ))
+        };
+        let (title, fields): (_, Vec<View>) = if matches!(target, menu_ui::Target::Tags(_)) {
+            let tags = &self.menu.tag_fields;
+            let mut fields: Vec<View> = tags
+                .iter()
+                .enumerate()
+                .map(|(index, tag)| {
+                    let field = field(index, tag).automation_name(format!("Tag {}", index + 1));
+                    if index == 0 {
+                        field.element_ref(&self.menu.rename_ref).into()
+                    } else {
+                        field.into()
+                    }
+                })
+                .collect();
+            let new = field(tags.len(), "")
+                .placeholder_text("New tag")
+                .automation_name("New tag");
+            fields.push(if tags.is_empty() {
+                new.element_ref(&self.menu.rename_ref).into()
+            } else {
+                new.into()
+            });
+            ("Tags", fields)
+        } else {
+            let name = TextBox::new()
+                .element_ref(&self.menu.rename_ref)
+                .text(typed)
+                .automation_name("Name")
+                .on_text_changed(crate::views::text_edits(
+                    context.callback(|text| Message::Menu(MenuMsg::RenameChanged(text))),
+                ));
+            ("Rename", vec![name.into()])
+        };
+        Some(
+            ContentDialog::new()
+                .is_open(true)
+                .title(title)
+                .primary_button_text("Save")
+                .close_button_text("Cancel")
+                .default_button(ContentDialogButton::Primary)
+                .on_closed(context.callback(|answer| {
+                    Message::Menu(if answer == ContentDialogResult::Primary {
+                        MenuMsg::RenameCommitted
+                    } else {
+                        MenuMsg::RenameCancelled
+                    })
+                }))
+                .content(
+                    StackPanel::new()
+                        .spacing(tokens::spacing::SM)
+                        .keyed_children(
+                            fields.into_iter().enumerate().map(|(index, field)| {
+                                KeyedView::new(format!("field:{index}"), field)
+                            }),
+                        ),
+                ),
+        )
     }
 
     pub(super) fn window_close_dialog(

@@ -61,7 +61,8 @@ impl DesktopApp {
             Main::Project
             | Main::Task
             | Main::Inbox
-            | Main::Agents
+            | Main::Now
+            | Main::Finished
             | Main::Automations
             | Main::Settings => String::new(),
         };

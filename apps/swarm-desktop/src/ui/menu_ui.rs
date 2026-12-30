@@ -402,13 +402,10 @@ pub(super) enum MenuMsg {
     /// The row menu of this epoch closed without a choice: give its row
     /// the keyboard back.
     ReturnFocus(u64),
-    Hovered(Option<String>),
     RenameChanged(String),
     /// The tag editor's field at this index changed (the index past the
     /// last tag is the new-tag field).
     TagChanged(usize, String),
-    /// The tag editor's remove button at this index.
-    TagRemoved(usize),
     RenameCommitted,
     RenameCancelled,
     /// The confirmation's answer (true: go ahead).
@@ -492,7 +489,6 @@ pub(super) struct MenuState {
     shown: bool,
     /// An item of the last menu asked for was chosen.
     picked: bool,
-    pub(super) hovered: Option<String>,
     /// The sidebar row holding keyboard focus (`crate::elements`).
     pub(super) focused: Option<String>,
     /// The target being renamed and the text typed so far.
@@ -679,7 +675,6 @@ impl DesktopApp {
                     crate::startup::note("row menu closed: its row could not take focus back");
                 }
             }
-            MenuMsg::Hovered(agent) => self.menu.hovered = agent,
             MenuMsg::RenameChanged(text) => {
                 if let Some((_, typed)) = self.menu.renaming.as_mut() {
                     *typed = text;
@@ -691,11 +686,6 @@ impl DesktopApp {
                     *field = text;
                 } else if index == fields.len() && !text.is_empty() {
                     fields.push(text);
-                }
-            }
-            MenuMsg::TagRemoved(index) => {
-                if index < self.menu.tag_fields.len() {
-                    self.menu.tag_fields.remove(index);
                 }
             }
             MenuMsg::RenameCommitted => {

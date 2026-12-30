@@ -43,18 +43,10 @@ pub mod glyph {
     pub const MORE_VERTICAL: &str = MORE;
     /// Info.
     pub const INFO: &str = "\u{E946}";
-    /// Mail.
-    pub const INBOX: &str = "\u{E715}";
     /// Cancel.
     pub const CLOSE: &str = "\u{E711}";
-    /// Back.
-    pub const BACK: &str = "\u{E72B}";
     /// Forward.
     pub const FORWARD: &str = "\u{E72A}";
-    /// ClosePane.
-    pub const HIDE_SIDEBAR: &str = "\u{E89F}";
-    /// OpenPane.
-    pub const SHOW_SIDEBAR: &str = "\u{E8A0}";
     /// ChevronRight.
     pub const CHEVRON_RIGHT: &str = "\u{E76C}";
     /// ChevronLeft.
@@ -135,6 +127,8 @@ pub mod glyph {
     /// Flag.
     pub const GOAL: &str = "\u{E7C1}";
     /// Sync.
+    pub const REVIEW: &str = "\u{E7B3}";
+    /// Merge.
     pub const MERGE: &str = "\u{E895}";
     /// Refresh.
     pub const REFRESH: &str = "\u{E72C}";
@@ -152,12 +146,8 @@ pub mod glyph {
     pub const WIDE_PANE: &str = "\u{E90C}";
     /// PageAdd.
     pub const NEW_FILE: &str = "\u{EA1A}";
-    /// Library.
-    pub const INVENTORY: &str = "\u{E8F1}";
     /// Replay.
     pub const RESTART: &str = "\u{EF3B}";
-    /// Code.
-    pub const DIFF: &str = "\u{E943}";
     /// History.
     pub const HISTORY: &str = "\u{E81C}";
     /// CheckList.
@@ -228,16 +218,6 @@ pub fn section_title(value: impl Into<String>) -> TextBlock {
 /// A section label ("Projects", "Chats").
 pub fn section_label(value: impl Into<String>) -> TextBlock {
     text(value, style::LABEL).automation_heading_level(AutomationHeadingLevel::Level3)
-}
-
-/// The sidebar's section label row: the label at the rows' content edge.
-pub fn section_row(value: &str) -> View {
-    Border::new()
-        .min_height(height::CONTROL)
-        .padding(Thickness::xy(spacing::ROW, 0.0))
-        .margin(Thickness::new(0.0, spacing::INSET, 0.0, 0.0))
-        .content(section_label(value.to_owned()).vertical_alignment(VerticalAlignment::Center))
-        .into()
 }
 
 /// A card (§4.1): the theme's card background and stroke on the container
@@ -498,15 +478,6 @@ pub fn command_content(glyph: &str, label: &str, pending: bool) -> View {
         .into()
 }
 
-/// The New task button: the sidebar's main action, an accent button.
-pub fn new_task_button() -> Button {
-    Button::new()
-        .style(ButtonStyle::Accent)
-        .min_height(height::NEW_TASK)
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .horizontal_content_alignment(HorizontalAlignment::Stretch)
-}
-
 /// A nav, project, task or list row: a full-width subtle button; the
 /// selection takes the card background under the button's own states.
 /// Give it [`row_content`], [`nav_content`] or [`sidebar_row`].
@@ -561,42 +532,6 @@ pub fn row_content(
             .into()
     };
     row_grid(glyph.map(icon), text, trailing.into(), spacing::ROW)
-}
-
-/// A nav row's content: its icon, its label and its trailing status, one
-/// part per line ("1 working" over "1 needs attention"), as the Codex
-/// sidebar shows one status per row rather than a sentence. The label is
-/// the row's name and keeps its width; the parts take the star cell at the
-/// right and trim only when the sidebar is too narrow for one of them.
-pub fn nav_content(glyph: &str, label: &str, parts: &[String]) -> View {
-    if parts.is_empty() {
-        return row_content(Some(glyph), label, "", None);
-    }
-    let lines: Vec<KeyedView> = parts
-        .iter()
-        .map(|part| {
-            KeyedView::new(
-                part.clone(),
-                secondary(part.clone())
-                    .horizontal_alignment(HorizontalAlignment::Right)
-                    .text_trimming(TextTrimming::CharacterEllipsis),
-            )
-        })
-        .collect();
-    Grid::new()
-        .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
-        .column_spacing(spacing::ROW)
-        .children((
-            icon(glyph),
-            text(label.to_owned(), style::BODY)
-                .grid_column(1)
-                .vertical_alignment(VerticalAlignment::Center),
-            StackPanel::new()
-                .grid_column(2)
-                .vertical_alignment(VerticalAlignment::Center)
-                .keyed_children(lines),
-        ))
-        .into()
 }
 
 /// A chip: a default button (`.content(chip_content(..))` last, then a
@@ -689,19 +624,6 @@ pub fn chip_row(chips: Vec<View>) -> View {
         .into()
 }
 
-/// Whether chips with these labels fit on one line in `room` DIPs: each
-/// chip's icon, gap and padding plus its words at the chip type's average
-/// advance (an estimate; Reactor 0.101 has no wrap panel to measure with).
-pub fn chips_fit(labels: &[&str], room: f64) -> bool {
-    const ADVANCE: f64 = 7.0;
-    let chrome = icon_size::SMALL + spacing::CHIP_GAP + 2.0 * spacing::INSET;
-    let words: f64 = labels
-        .iter()
-        .map(|label| label.chars().count() as f64 * ADVANCE + chrome)
-        .sum();
-    words + spacing::CHIP_GAP * labels.len().saturating_sub(1) as f64 <= room
-}
-
 /// A composer's chip lines (Home's and a conversation's alike): one
 /// [`chip_row`] while the card has its full width, else two, the first
 /// with the larger half (Reactor 0.101 has no wrap panel), so no chip is
@@ -741,12 +663,6 @@ pub fn segmented(segments: Vec<KeyedView>) -> View {
         .horizontal_alignment(HorizontalAlignment::Left)
         .keyed_children(segments)
         .into()
-}
-
-/// The search field of a pane or page: the native text box (its
-/// placeholder names what it searches).
-pub fn search_field(field: TextBox) -> View {
-    field.vertical_alignment(VerticalAlignment::Center).into()
 }
 
 /// A small icon: inline beside caption text, in a status pill.
@@ -821,16 +737,6 @@ pub fn file_chip_content(glyph: &str, name: &str) -> View {
         None,
         spacing::XS,
     )
-}
-
-/// A suggestion card on Home: a default button with its icon and label at
-/// the left; it fills its row's height, so a card whose label takes two
-/// lines does not stand taller than the cards beside it.
-pub fn suggestion() -> Button {
-    Button::new()
-        .min_height(height::SUGGESTION)
-        .vertical_alignment(VerticalAlignment::Stretch)
-        .horizontal_content_alignment(HorizontalAlignment::Left)
 }
 
 /// The owner's message (§3.3): a neutral card surface at the right.
@@ -1075,19 +981,6 @@ pub fn badge(text: &str) -> View {
         .into()
 }
 
-/// A counter (the Inbox count): WinUI's `InfoBadge`.
-pub fn count_badge(count: usize) -> View {
-    InfoBadge::new()
-        .value(i32::try_from(count).unwrap_or(i32::MAX))
-        .vertical_alignment(VerticalAlignment::Center)
-        .into()
-}
-
-/// A sidebar row's trailing word, age or shortcut (Caption).
-pub fn trailing(value: impl Into<String>) -> TextBlock {
-    text(value, style::TRAILING).vertical_alignment(VerticalAlignment::Center)
-}
-
 /// A task row's `+N −M` (Caption); the signs carry the meaning.
 pub fn diff_counts(insertions: u64, deletions: u64) -> View {
     StackPanel::new()
@@ -1146,18 +1039,6 @@ impl RowMark {
             eliot_core::AgentTone::None => None,
         }
     }
-
-    /// The mark's own name for a screen reader, when the row gives no more
-    /// precise word (`Lost`, `Provider hold`).
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Working => "Working",
-            Self::Waiting => "Waiting",
-            Self::Idle => "Idle",
-            Self::Queued => "Queued",
-            Self::Failed => "Failed",
-        }
-    }
 }
 
 /// The view of a row's state mark in its slot: `word` names it for a
@@ -1190,71 +1071,6 @@ pub fn row_mark(mark: RowMark, word: &str) -> View {
         .vertical_alignment(VerticalAlignment::Center)
         .maybe_content(content)
         .automation_name(word)
-        .into()
-}
-
-/// A sidebar row's content: the leading mark or icon, the label (Body;
-/// Body Strong when selected) and the trailing view; a worker `indent`s
-/// past its manager's mark, its label at the kid size. `tone` recolors the
-/// label alone.
-pub fn sidebar_row(
-    leading: impl Into<Option<View>>,
-    label: &str,
-    selected: bool,
-    indent: f64,
-    kid: bool,
-    tone: Option<ThemeBrush>,
-    trailing: impl Into<Option<View>>,
-) -> View {
-    let mut title = text(
-        label.to_owned(),
-        if selected {
-            style::EMPHASIZED
-        } else {
-            style::BUTTON
-        },
-    )
-    .vertical_alignment(VerticalAlignment::Center)
-    .text_trimming(TextTrimming::CharacterEllipsis);
-    if kid {
-        title = title.font_size(style::KID_SIZE);
-    }
-    if let Some(tone) = tone {
-        title = title.foreground(tone);
-    }
-    Grid::new()
-        .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-        .column_spacing(spacing::SM)
-        .children((
-            Border::new()
-                .vertical_alignment(VerticalAlignment::Center)
-                .maybe_content(leading.into()),
-            title.grid_column(1),
-            Border::new()
-                .grid_column(2)
-                .vertical_alignment(VerticalAlignment::Center)
-                .maybe_content(trailing.into()),
-        ))
-        .into()
-}
-
-/// A section label row: the label, its actions at the end.
-pub fn section_label_row(value: &str, actions: impl Into<Option<View>>) -> View {
-    Border::new()
-        .min_height(height::CONTROL)
-        .padding(Thickness::new(spacing::ROW, 0.0, spacing::XS, 0.0))
-        .content(
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Auto])
-                .children((
-                    section_label(value.to_owned()).vertical_alignment(VerticalAlignment::Center),
-                    Border::new()
-                        .grid_column(1)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .maybe_content(actions.into()),
-                )),
-        )
         .into()
 }
 

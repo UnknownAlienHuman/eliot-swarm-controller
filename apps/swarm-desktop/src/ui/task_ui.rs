@@ -119,9 +119,10 @@ impl DesktopApp {
                 _ => {}
             }
         }
-        if self.main == Main::Inbox {
-            self.refresh_inbox_page(context);
+        if tasks {
+            self.read_work(context);
         }
+        self.refresh_inbox_page(context);
         self.read_inbox_counts(context);
         if tasks || self.main == Main::Inbox {
             self.read_pending_decisions(context);

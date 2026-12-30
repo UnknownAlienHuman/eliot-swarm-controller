@@ -7,13 +7,9 @@
 
 use eliot_core::ErrorCode;
 
-use super::sidebar_ui::{
-    AgentsEntry, InboxEntry, PlaceEntry, Renaming, SearchField, SidebarInput, TaskEntry,
-};
 use super::*;
-use crate::controls::StatusTone;
 use crate::monitor::LIST_PERIOD_MS;
-use crate::nav::{Branch, Checkout, Fleet, Row, Shown};
+use crate::nav::{Branch, Checkout, Shown};
 use crate::settings::{Startup, ThemeChoice};
 use crate::shortcuts::{Input, Shortcut};
 
@@ -26,8 +22,10 @@ pub(super) enum Main {
     Task,
     /// The Owner inbox: what waits for the owner's decision.
     Inbox,
-    /// The fleet: every Agent as a tree, with the summary and autonomy.
-    Agents,
+    /// Who works on what, what waits for the owner, what is finished today.
+    Now,
+    /// The finished Tasks of the last week and the ended chats.
+    Finished,
     /// Accepted scheduled and event triggers.
     Automations,
     Settings,
@@ -46,7 +44,7 @@ pub(super) enum Location {
     /// A project page, by its sidebar key.
     Project(String),
     Task(String),
-    /// Inbox, Agents or Automations.
+    /// Now, Needs you, Finished or Automations.
     Place(page_ui::Place),
     Settings(settings_ui::Page),
 }
@@ -190,6 +188,7 @@ pub(super) enum ShellMsg {
     /// An inbox read that replied with the sidebar's refresh.
     Inbox(super::inbox_ui::InboxMsg),
     Task(super::task_ui::TaskMsg),
+    Now(super::now_ui::NowMsg),
     /// A sidebar-search page (`agent.list` with `query`): its read epoch,
     /// the query it answers, whether it appends, and the page.
     SearchLoaded(u64, String, bool, Fallible<AgentPage>),
@@ -197,21 +196,14 @@ pub(super) enum ShellMsg {
     AgentOpened(UiAgent),
     /// A project's new-task button: a new task in this checkout.
     ProjectPicked(String),
-    /// A project's name: open its page, its tasks unfolded in the sidebar.
-    /// Carries the checkout and the section key.
-    ProjectOpened(String, String),
     /// Back or Forward's read of one Agent by id: the step's epoch, its
     /// direction, the Agent and what the daemon said.
     PlaceRead(u64, bool, String, Box<MutationResult<UiAgent>>),
     /// A project's chevron: collapse or expand the project (its section key).
     ProjectToggled(String),
-    /// A project's "Show N older" row: unfold or fold its older tasks.
-    OlderToggled(String),
     /// The attention row: list only the Agents that need attention, or all.
     /// The search box's text (typed, or a suggestion WinUI wrote into it).
     SearchChanged(String),
-    /// Open the Search row into its field (true), or close and clear it.
-    SearchToggled(bool),
     /// A search suggestion chosen (clicked, or reached with the arrows).
     SearchChosen(String),
     /// A chord, a popover key or Enter from the window's key handler.
@@ -231,29 +223,19 @@ pub(super) enum ShellMsg {
     /// The foreground watch stopped (window closing): nothing to do.
     ForegroundWatchEnded,
     RefreshRequested,
-    /// The new-task view (the app title, New task, Ctrl+N).
-    NewTask,
     /// One step back or forward through the places visited.
     Back,
-    Forward,
     MoreAgentsRequested,
-    /// The search's Show more row: the next page of the server's matches.
-    MoreSearchRequested,
     SettingsOpened,
     /// Open Settings at one page (the sidebar's Automations and Usage).
     SettingsPage(settings_ui::Page),
     /// Open Inbox, Agents or Automations in the main card (the sidebar's
     /// places).
     PlaceOpened(page_ui::Place),
-    /// The Projects label's +: Settings › Projects, and its folder picker
-    /// once the settings document is read.
-    AddProject,
     /// The Usage popover's Refresh: read the limits and holds again.
     UsageRefresh,
     /// `provider.holds` for the Usage popover.
     HoldsLoaded(Box<Fallible<eliot_core::api::ProviderHoldsResponse>>),
-    /// The Settings navigation's search field.
-    SettingsSearch(String),
     /// The Settings navigation's Back row: the conversation again.
     SettingsClosed,
     PanelToggled(Panel),
@@ -264,14 +246,10 @@ pub(super) enum ShellMsg {
     PanelsResized(split_ui::PanelWidths),
     /// Settings › Appearance: the default panel widths again.
     PanelsReset,
-    /// The compact window's navigation pane closed (light dismiss).
-    OverlayClosed,
     ThemeChosen(ThemeChoice),
     StartupChosen(Startup),
     /// The re-created editors of this re-prime exist: give them their text.
     FieldsPrimed(u64),
-    /// Expand (true) or collapse an Agent's children.
-    ExpandToggled(String, bool),
     /// Read revision, manager id and its direct-children page.
     BranchLoaded(u64, String, Fallible<AgentPage>),
     /// The preferences written to `[desktop]` (or not).
@@ -282,8 +260,12 @@ pub(super) enum ShellMsg {
     AlertDismissed,
     /// Re-read the listed Agents (states, Recents order).
     ListTick,
-    /// Hide the sidebar to a rail of icons, or show it again.
+    /// Fold the navigation pane, or open it again.
     SidebarToggled,
+    /// WinUI folded or opened the pane.
+    PaneOpened(bool),
+    /// An item of the navigation pane, by its tag.
+    NavChosen(String),
 }
 
 impl ShellMsg {
@@ -309,8 +291,6 @@ impl ShellMsg {
 
 /// Re-check for the empty editor render one frame later.
 const PRIME_RETRY_MS: u64 = 16;
-/// The sidebar's padding around its rows.
-const SIDEBAR_PADDING: f64 = tokens::spacing::SM;
 /// Focus attempts for Ctrl+K and for focus held back until the window is
 /// the foreground window, and the wait between them: right after a cold
 /// start or an activation WinUI refuses focus until the content is ready.
@@ -417,10 +397,8 @@ pub(super) struct ShellState {
     /// Sidebar refreshes in a row with a failed read (or with no daemon
     /// answering): each waits longer, a clean one starts over.
     pub(super) pace: live::Pace,
-    /// The sidebar is hidden to its rail (this session).
-    pub(super) sidebar_collapsed: bool,
-    /// A compact window's sidebar is open in the navigation pane.
-    pub(super) overlay_open: bool,
+    /// The navigation pane is open (folded to its icons otherwise).
+    pub(super) pane_open: bool,
     /// The places visited, for Back and Forward.
     pub(super) history: crate::history::History<Location>,
     /// The Back or Forward step waiting for its Agent's read.
@@ -895,7 +873,10 @@ impl DesktopApp {
                     Err(error) => self.alert(format!("Search not read: {error}")),
                 }
             }
-            ShellMsg::SidebarToggled => self.toggle_sidebar(),
+            ShellMsg::SidebarToggled => self.nav.pane_open = !self.nav.pane_open,
+            ShellMsg::PaneOpened(open) => self.nav.pane_open = open,
+            ShellMsg::NavChosen(tag) => self.nav_chosen(&tag, context),
+            ShellMsg::Now(msg) => self.now_update(msg, context),
             ShellMsg::AgentOpened(agent) => {
                 // A match beyond the loaded pages joins them, so it stays in
                 // its project once the search closes.
@@ -916,17 +897,6 @@ impl DesktopApp {
             }
             ShellMsg::ProjectPicked(checkout) => {
                 if self.can_launch_here(&checkout) {
-                    self.pick_project(&checkout);
-                    self.new_task(context);
-                }
-            }
-            ShellMsg::ProjectOpened(checkout, key) => {
-                if self.nav.collapsed.remove(&key) {
-                    self.collapsed_projects_changed(context);
-                }
-                // A checkout whose group the daemon has not returned yet
-                // has no page to show: it opens a new task there.
-                if !self.open_project(&key, context) && self.can_launch_here(&checkout) {
                     self.pick_project(&checkout);
                     self.new_task(context);
                 }
@@ -974,15 +944,6 @@ impl DesktopApp {
                     }
                 }
             }
-            ShellMsg::ExpandToggled(id, expand) => {
-                if expand {
-                    if self.nav.expanded.insert(id.clone()) {
-                        self.load_branch(&id, context);
-                    }
-                } else if self.nav.expanded.remove(&id) {
-                    self.prune_branches();
-                }
-            }
             ShellMsg::BranchLoaded(revision, id, page) => {
                 if let Some(branch) = self.nav.branches.get_mut(&id) {
                     branch.complete_read(revision, || match page {
@@ -1024,17 +985,10 @@ impl DesktopApp {
                     self.start_snapshot(context);
                 }
             }
-            ShellMsg::NewTask => self.new_task(context),
             ShellMsg::Back => self.step(false, context),
-            ShellMsg::Forward => self.step(true, context),
             ShellMsg::MoreAgentsRequested => {
                 if let Some(after) = self.nav.agents_next.clone() {
                     self.load_agents(context, Some(after));
-                }
-            }
-            ShellMsg::MoreSearchRequested => {
-                if let Some(after) = self.nav.found.next.clone() {
-                    self.load_search(context, Some(after));
                 }
             }
             ShellMsg::SettingsOpened => self.open_settings(None, context),
@@ -1042,20 +996,11 @@ impl DesktopApp {
             ShellMsg::PlaceOpened(place) => self.open_place(place, context),
             ShellMsg::UsageRefresh => self.read_usage(context),
             ShellMsg::HoldsLoaded(reply) => self.holds_loaded(*reply),
-            ShellMsg::AddProject => {
-                self.open_settings(Some(settings_ui::Page::Projects), context);
-                if self.settings.is_read() {
-                    self.settings_update(SettingsMsg::ProjectBrowse, context);
-                }
-            }
-            ShellMsg::SettingsSearch(text) => self.settings.query = text,
             ShellMsg::SettingsClosed => {
                 // A preset's picker does not follow the owner out.
                 self.close_popover();
-                if self.main != Main::Conversation {
-                    self.main = Main::Conversation;
-                    self.reprime_fields(context);
-                }
+                self.settings.query.clear();
+                self.open_place(page_ui::Place::Now, context);
             }
             // The pressed header toggle, the pane's Close and a panel's
             // shortcut close the pane, leaving Full view.
@@ -1067,8 +1012,8 @@ impl DesktopApp {
                 panel => self.choose_panel(panel, context),
             },
             ShellMsg::Layout(layout) => {
-                if layout.class != split_ui::SizeClass::Compact {
-                    self.nav.overlay_open = false;
+                if layout.class != self.layout.class {
+                    self.nav.pane_open = layout.class != split_ui::SizeClass::Compact;
                 }
                 self.layout = layout;
             }
@@ -1094,7 +1039,6 @@ impl DesktopApp {
                     self.save_preferences(context);
                 }
             }
-            ShellMsg::OverlayClosed => self.nav.overlay_open = false,
             // The list reports the value it shows when it is built: only a
             // change saves. WinUI redraws in the new theme by itself.
             ShellMsg::ThemeChosen(theme) if theme != self.prefs.theme => {
@@ -1141,21 +1085,8 @@ impl DesktopApp {
                 self.collapsed_projects_changed(context);
                 self.prune_branches();
             }
-            ShellMsg::OlderToggled(key) => {
-                if !self.nav.unfolded.remove(&key) {
-                    self.nav.unfolded.insert(key);
-                }
-                self.prune_branches();
-            }
-            ShellMsg::SearchToggled(open) => {
-                if open {
-                    self.nav.search.open = true;
-                    self.focus_search(FOCUS_TRIES, context);
-                } else {
-                    self.nav.search = Search::default();
-                    self.clear_found();
-                    self.refresh_search();
-                }
+            ShellMsg::SearchChanged(text) if self.main == Main::Settings => {
+                self.settings.query = text;
             }
             ShellMsg::SearchChanged(text) => {
                 self.nav.search.text = text.clone();
@@ -1246,13 +1177,7 @@ impl DesktopApp {
                         self.focus_search(FOCUS_TRIES, context)
                     }
                     Shortcut::Settings => self.open_settings(None, context),
-                    Shortcut::Sidebar
-                        if self.main != Main::Settings
-                            || self.layout.class == split_ui::SizeClass::Compact =>
-                    {
-                        self.toggle_sidebar()
-                    }
-                    Shortcut::Sidebar => {}
+                    Shortcut::Sidebar => self.nav.pane_open = !self.nav.pane_open,
                     found @ (Shortcut::Terminal | Shortcut::Changes | Shortcut::Details) => {
                         let wanted = match found {
                             Shortcut::Changes => Panel::Changes,
@@ -1347,13 +1272,7 @@ impl DesktopApp {
                 // sidebar cadence. A healthy subscription chains its own pages.
                 self.load_attention_reports(context);
                 self.nav.batch = Some(Vec::new());
-                // While the Agents page shows, its fleet read (the Monitor's
-                // chain) feeds the sidebar's rows instead (`take_fleet_rows`),
-                // unless it could not account for a listed row.
-                if self.preferences_loaded
-                    && !self.nav.agents_loading
-                    && (self.main != Main::Agents || self.nav.head_due)
-                {
+                if self.preferences_loaded && !self.nav.agents_loading {
                     self.refresh_head(context);
                 }
                 // An open search re-reads its first page too, so a match
@@ -1366,6 +1285,9 @@ impl DesktopApp {
                 }
                 if self.preferences_loaded {
                     self.load_queue(context);
+                }
+                if self.usage.stale() && !self.settings.quotas_reading() {
+                    self.read_usage(context);
                 }
                 // Refreshing Git metadata and an open launch policy's
                 // counter follow the daemon.
@@ -1437,7 +1359,8 @@ impl DesktopApp {
             Main::Project => Location::Project(self.project.key.clone()),
             Main::Task => Location::Task(self.task.id.clone()),
             Main::Inbox => Location::Place(page_ui::Place::Inbox),
-            Main::Agents => Location::Place(page_ui::Place::Agents),
+            Main::Now => Location::Place(page_ui::Place::Now),
+            Main::Finished => Location::Place(page_ui::Place::Finished),
             Main::Automations => Location::Place(page_ui::Place::Automations),
             Main::Conversation => match self.selected_agent_id() {
                 Some(agent) => Location::Agent(agent),
@@ -1457,16 +1380,6 @@ impl DesktopApp {
     /// Keep the place shown now in the history (after every update, so
     /// every way of getting somewhere counts: a row, a search, a menu, a
     /// shortcut, archiving the open chat).
-    /// Show or hide the sidebar: a compact window opens it in the
-    /// navigation pane, a wider one hides it to its rail.
-    fn toggle_sidebar(&mut self) {
-        if self.layout.class == split_ui::SizeClass::Compact {
-            self.nav.overlay_open = !self.nav.overlay_open;
-        } else {
-            self.nav.sidebar_collapsed = !self.nav.sidebar_collapsed;
-        }
-    }
-
     pub(super) fn record_location(&mut self) {
         if let Some(place) = self.location() {
             self.nav.history.visit(place);
@@ -1579,7 +1492,8 @@ impl DesktopApp {
         self.close_popover();
         let main = match place {
             page_ui::Place::Inbox => Main::Inbox,
-            page_ui::Place::Agents => Main::Agents,
+            page_ui::Place::Now => Main::Now,
+            page_ui::Place::Finished => Main::Finished,
             page_ui::Place::Automations => Main::Automations,
         };
         if self.panel != Panel::Closed {
@@ -1594,13 +1508,7 @@ impl DesktopApp {
                 self.read_inbox(context);
                 self.read_inbox_counts(context);
             }
-            page_ui::Place::Agents => {
-                self.start_monitor(context);
-                self.read_liveness(context);
-                if self.monitor.autonomy.report.is_none() {
-                    self.read_autonomy(0, context);
-                }
-            }
+            page_ui::Place::Now | page_ui::Place::Finished => {}
             page_ui::Place::Automations => {
                 self.load_triggers(context);
             }
@@ -1806,6 +1714,7 @@ impl DesktopApp {
         }
         self.monitor
             .data
+            .tree
             .rows
             .iter()
             .find(|row| row.id == agent)
@@ -1909,16 +1818,9 @@ impl DesktopApp {
         });
     }
 
-    /// Put the keyboard in the search box; from Settings, close them first.
+    /// Put the keyboard in the search box of the title bar.
     /// A refused or unbound focus is tried again, `tries` times in all.
     fn focus_search(&mut self, tries: u8, context: &ComponentContext<Self>) {
-        if self.main != Main::Conversation {
-            self.main = Main::Conversation;
-            self.reprime_fields(context);
-        }
-        // The search box lives in the full sidebar.
-        self.nav.sidebar_collapsed = false;
-        self.nav.overlay_open = self.layout.class == split_ui::SizeClass::Compact;
         let Some(left) = tries.checked_sub(1) else {
             return;
         };
@@ -2060,16 +1962,6 @@ impl DesktopApp {
             agent.apply_detail_state(&id, detail.agent().generation, detail.agent().state);
         }
         self.reconcile_incidents();
-    }
-
-    /// A compact window shows the rail and opens the sidebar (or the
-    /// Settings navigation in its place) in the navigation pane (§6.2);
-    /// a wider one hides the sidebar to its rail by choice, never the
-    /// Settings navigation.
-    fn rail_shown(&self) -> bool {
-        !self.link_view_shown()
-            && (self.layout.class == split_ui::SizeClass::Compact
-                || (self.main != Main::Settings && self.nav.sidebar_collapsed))
     }
 
     /// The right panel belongs to the conversation: Settings shows two
@@ -2396,51 +2288,6 @@ impl DesktopApp {
         self.nav.list_totals = Some(totals);
     }
 
-    /// The Agents page's fleet read (live rows) and its stopped rows feed
-    /// the sidebar while that page shows, instead of a second list read:
-    /// attention rows join the list as the attention read's would, and any
-    /// other row updates a row already listed. Archived rows stay out
-    /// unless Show archived lists them. A listed row the fleet left out, or
-    /// one whose live state the fleet read whole without it, is not left
-    /// with its old state: the next poll reads the sidebar's own first page,
-    /// which says what it is now.
-    pub(super) fn take_fleet_rows(&mut self, fleet: monitor::SidebarRows) {
-        let monitor::SidebarRows {
-            rows,
-            left_out,
-            whole,
-        } = fleet;
-        let read: HashSet<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-        if self.nav.agents.iter().any(|agent| {
-            !read.contains(agent.id.as_str())
-                && (left_out.contains(&agent.id) || whole.contains(&agent.state))
-        }) {
-            self.nav.head_due = true;
-        }
-        let mut changed = false;
-        for row in rows {
-            if row.archived && !self.nav.show_archived {
-                continue;
-            }
-            match self.nav.agents.iter_mut().find(|agent| agent.id == row.id) {
-                Some(known) => {
-                    if *known != row {
-                        *known = row;
-                        changed = true;
-                    }
-                }
-                None if ATTENTION_STATES.contains(&row.state) => {
-                    self.nav.agents.push(row);
-                    changed = true;
-                }
-                None => {}
-            }
-        }
-        if changed {
-            self.refresh_search();
-        }
-    }
-
     /// The fleet cursor survives selection changes and a hidden window.
     pub(super) fn load_attention_reports(&mut self, context: &ComponentContext<Self>) {
         let Ok(data_dir) = self.data_dir.clone() else {
@@ -2573,14 +2420,6 @@ impl DesktopApp {
             .reconcile_incidents(rows, monitor_visible, crate::handoff::now_ms());
     }
 
-    /// The open attention report of a sidebar row's Agent (the Monitor's).
-    fn reported(&self, agent: &UiAgent) -> Option<&monitor::Incident> {
-        self.monitor
-            .data
-            .incident_of(&agent.id, agent.generation)
-            .filter(|_| !agent.native_child && agent.state != eliot_core::AgentState::Stopped)
-    }
-
     /// The window: sidebar, main area and the optional right panel.
     pub(super) fn shell_view(&self, context: &mut ViewContext<Self>) -> View {
         context.window_title("Eliot Swarm");
@@ -2606,6 +2445,7 @@ impl DesktopApp {
             .theme(window_theme(self.prefs.theme));
         // The saved place and size, restored by Reactor before the first
         // show (`window_place`).
+        let visuals = visuals.backdrop(SystemBackdrop::Mica);
         context.window_visuals(match self.initial_bounds {
             Some(bounds) => visuals.initial_placement(bounds),
             None => visuals,
@@ -2618,58 +2458,18 @@ impl DesktopApp {
             // place, which keeps its transcript (see `chat_view`).
             _ => self.chat_view(context),
         };
-        // Settings always shows its navigation; tasks may hide the sidebar
-        // to its rail.
-        let rail = self.rail_shown();
         // The pane docks beside the main area, or lies over it (Full view,
         // or a window too narrow to dock it; see `split_ui`).
         let pane: Option<View> = self.panel_shown().then(|| self.panel_view(context));
-        // Settings replaces the sidebar with its own navigation. While the
-        // daemon screen shows, the sidebar keeps the last list it had,
-        // dimmed, and takes no pointer input. A compact window opens the
-        // sidebar over the main area, its rail staying in place.
-        let compact = self.layout.class == split_ui::SizeClass::Compact;
-        let overlay: Option<View> = (rail && compact && self.nav.overlay_open).then(|| {
-            if self.main == Main::Settings {
-                self.settings_nav(context)
-            } else {
-                View::component::<sidebar_ui::Sidebar>(self.sidebar_input(context))
-            }
-        });
-        let side: View = match self.main {
-            _ if rail => self.rail_view(context),
-            Main::Settings => self.settings_nav(context),
-            _ => View::component::<sidebar_ui::Sidebar>(self.sidebar_input(context)),
-        };
-        let side: View = if self.link_view_shown() && self.main != Main::Settings {
-            Grid::new()
-                .automation_name("Tasks and places (the last list, while Swarm is not reachable)")
-                .children((
-                    Border::new()
-                        .opacity(tokens::state::DISABLED_CONTENT)
-                        .content(side),
-                    Border::new().background(Brush::Solid(Color::transparent())),
-                ))
-                .into()
-        } else {
-            side
-        };
-        let shell = View::component::<split_ui::SplitShell>(split_ui::SplitInput {
-            side: split_ui::Built::new(side),
-            mode: if rail {
-                split_ui::Side::Rail
-            } else {
-                split_ui::Side::Panel
-            },
-            overlay: overlay.map(split_ui::Built::new),
+        let page = View::component::<split_ui::SplitShell>(split_ui::SplitInput {
             main: split_ui::Built::new(main),
             pane: pane.map(split_ui::Built::new),
             over: !self.pane_docked(),
             widths: self.panel_widths(),
             on_layout: context.callback(|layout| Message::Shell(ShellMsg::Layout(layout))),
             on_widths: context.callback(|widths| Message::Shell(ShellMsg::PanelsResized(widths))),
-            on_overlay_closed: context.callback(|_: bool| Message::Shell(ShellMsg::OverlayClosed)),
         });
+        let shell = self.frame(page, context);
         // One cell: the window, the row-menu button that carries the
         // sidebar's menu flyout and the attach chooser's button; the
         // confirmation dialog is attached to it (a Reactor 0.101 dialog is
@@ -2689,6 +2489,8 @@ impl DesktopApp {
             self.inbox_confirmation(context)
         } else if self.settings.daemon_confirm.is_some() {
             Some(self.daemon_confirmation(context))
+        } else if self.menu.renaming.is_some() {
+            self.rename_dialog(context)
         } else if let Some(dialog) = self.goal_dialog(context) {
             Some(dialog)
         } else if self.assignment.dialog.is_some() {
@@ -2758,7 +2560,7 @@ impl DesktopApp {
 
     /// The sidebar's sections now: a search's matches flat in their
     /// projects, else every loaded row nested in its project.
-    fn sections_now(&self, checkouts: &[Checkout]) -> Vec<nav::Section> {
+    pub(super) fn sections_now(&self, checkouts: &[Checkout]) -> Vec<nav::Section> {
         let filtered = !self.nav.search.query.trim().is_empty();
         // A search lists what it found (the server's matches across every
         // Agent, plus the loaded rows matching while it reads).
@@ -2803,335 +2605,6 @@ impl DesktopApp {
             checkouts: section.checkouts,
             collapsed: section.collapsed,
         })
-    }
-
-    /// The sidebar's rows as the window reads them ([`sidebar_ui::Sidebar`]
-    /// draws them): the projects with their tasks nested inside them, a
-    /// search's matches flat in their projects, the owner's names, the
-    /// Monitor's reports and each row's age and work line, read now.
-    fn sidebar_input(&self, context: &mut ViewContext<Self>) -> SidebarInput {
-        let fleet = Fleet::of_totals(self.nav.list_totals.as_deref());
-        let query = self.nav.search.query.trim().to_owned();
-        let checkouts = self.checkouts();
-        let filtered = !query.is_empty();
-        // A search lists what it found (the server's matches across every
-        // Agent, plus the loaded rows matching while it reads), flat in
-        // their projects.
-        let sections = self.sections_now(&checkouts);
-        let empty = if !sections.is_empty() {
-            None
-        } else if self.nav.agents_loading || (filtered && self.nav.found.loading) {
-            Some("Loading…")
-        } else if filtered {
-            Some("No matching tasks. Clear the search to see all.")
-        } else {
-            Some("No projects yet. Start a task with New task, or add one in Settings › Projects.")
-        };
-        let now = crate::handoff::now_ms();
-        let places = sections
-            .into_iter()
-            .map(|mut section| {
-                let name = self
-                    .prefs
-                    .display_name(&format!("project:{}", section.key))
-                    .map_or_else(|| section.name.clone(), str::to_owned);
-                // A renamed worktree shows the owner's name for it.
-                let subproject = section.subproject.as_deref().map(|subproject| {
-                    nav::subproject_key(&section.checkout, &checkouts)
-                        .and_then(|key| self.prefs.display_name(&format!("project:{key}")))
-                        .unwrap_or(subproject)
-                        .to_owned()
-                });
-                let key = nav::path_key(&section.checkout);
-                let opens = section.key != nav::OTHER_LOCATIONS
-                    && checkouts
-                        .iter()
-                        .any(|checkout| !checkout.missing && nav::path_key(&checkout.path) == key);
-                let registered = section
-                    .missing
-                    .then(|| {
-                        self.nav
-                            .projects
-                            .iter()
-                            .find(|project| nav::path_key(&project.workspace) == key)
-                            .map(|project| project.id.clone())
-                    })
-                    .flatten();
-                let tasks = std::mem::take(&mut section.rows)
-                    .into_iter()
-                    .map(|row| self.task_entry(row, now))
-                    .collect();
-                PlaceEntry {
-                    selected: self.main == Main::Project && self.project.key == section.key,
-                    section,
-                    name,
-                    subproject,
-                    opens,
-                    registered,
-                    tasks,
-                }
-            })
-            .collect();
-        // Show more pages the list shown: the server's matches while
-        // searching, the recent history otherwise.
-        let (loaded, total, more, reading) = if filtered {
-            (
-                self.nav.found.rows.len(),
-                self.nav.found.total,
-                self.nav.found.query == query && self.nav.found.next.is_some(),
-                self.nav.found.appending,
-            )
-        } else {
-            (
-                self.nav.agents.len(),
-                self.nav.agents_total,
-                self.nav.agents_next.is_some(),
-                self.nav.paging,
-            )
-        };
-        SidebarInput {
-            can_back: self.nav.history.can_back(),
-            can_forward: self.nav.history.can_forward(),
-            page: (self.main == Main::Settings).then_some(self.settings_page),
-            place: match self.main {
-                Main::Inbox => Some(page_ui::Place::Inbox),
-                Main::Agents => Some(page_ui::Place::Agents),
-                Main::Automations => Some(page_ui::Place::Automations),
-                _ => None,
-            },
-            search: self.nav.search.open.then(|| SearchField {
-                text: self.nav.search.text.clone(),
-                results: self
-                    .nav
-                    .search
-                    .results
-                    .iter()
-                    .map(|(label, _)| label.clone())
-                    .collect(),
-                field: self.nav.search_ref.clone(),
-            }),
-            filtered,
-            hovered: self.menu.hovered.clone(),
-            focused: self.menu.focused.clone(),
-            // While the daemon is checked or restarted, its notice speaks for
-            // the reads it failed.
-            errors: if self.link_unsure() {
-                Vec::new()
-            } else {
-                self.nav
-                    .organization
-                    .errors
-                    .iter()
-                    .chain(&self.nav.organization.queue_errors)
-                    .cloned()
-                    .collect()
-            },
-            empty,
-            places,
-            more: (more && loaded < total)
-                .then(|| (format!("Show more ({loaded} of {total})"), !reading)),
-            show_archived: self.nav.show_archived,
-            agents: AgentsEntry {
-                parts: fleet.map_or_else(Vec::new, |fleet| {
-                    fleet.compact(self.nav.agents_total, self.nav.archived)
-                }),
-                summary: fleet.map_or_else(
-                    || "counts not read yet".to_owned(),
-                    |fleet| fleet.summary(self.nav.agents_total, self.nav.archived),
-                ),
-                open: self.main == Main::Agents,
-            },
-            inbox: InboxEntry {
-                counts: super::inbox_ui::counts_line(&self.inbox.counts),
-                total: self.inbox.total(),
-                open: self.main == Main::Inbox,
-            },
-            usage: self.usage_row(context),
-            renaming: self.menu.renaming.as_ref().map(|(target, typed)| Renaming {
-                target: target.clone(),
-                typed: typed.clone(),
-                tags: self.menu.tag_fields.clone(),
-                field: self.menu.rename_ref.clone(),
-            }),
-            bulk_idle: self.bulk.is_none(),
-            send: context.forward(),
-        }
-    }
-
-    /// One task row as the sidebar shows it now.
-    fn task_entry(&self, row: Row, now: i64) -> TaskEntry {
-        let agent = &row.agent;
-        let reported = self.reported(agent).map(|incident| {
-            (
-                if incident.no_code() {
-                    "No code"
-                } else {
-                    "Stuck"
-                },
-                incident.words(now),
-            )
-        });
-        let work = agent
-            .work
-            .as_ref()
-            .filter(|_| reported.is_none() && agent.running() && !agent.native_child)
-            .map(|work| {
-                (
-                    crate::monitor::work_line(work, now),
-                    crate::monitor::work_words(work, now),
-                )
-            });
-        TaskEntry {
-            selected: self.main == Main::Conversation
-                && self.nav.selection.agent.as_deref() == Some(agent.id.as_str()),
-            label: self.agent_label(agent),
-            reported,
-            work,
-            age: nav::short_age(now, agent.updated_at),
-            row,
-        }
-    }
-
-    /// The hidden sidebar's rail: show the sidebar, New task, then at the
-    /// bottom Agents (the fleet view, with the fleet's most urgent dot) and
-    /// Settings.
-    fn rail_view(&self, context: &mut ViewContext<Self>) -> View {
-        let pad = SIDEBAR_PADDING;
-        let fleet = Fleet::of_totals(self.nav.list_totals.as_deref());
-        let summary = fleet.map_or_else(
-            || "counts not read yet".to_owned(),
-            |fleet| fleet.summary(self.nav.agents_total, self.nav.archived),
-        );
-        let fleet = fleet.unwrap_or_default();
-        let tone = if fleet.attention > 0 {
-            Some(StatusTone::Attention)
-        } else if fleet.running > 0 {
-            Some(StatusTone::Active)
-        } else {
-            None
-        };
-        // The dot sits on the button's corner, clear of the icon.
-        let dot: Option<View> = tone.map(|tone| {
-            Border::new()
-                .horizontal_alignment(HorizontalAlignment::Right)
-                .vertical_alignment(VerticalAlignment::Top)
-                .margin(Thickness::new(
-                    0.0,
-                    tokens::spacing::ROW_GAP,
-                    tokens::spacing::ROW_GAP,
-                    0.0,
-                ))
-                .maybe_content(controls::status_mark(tone, tokens::layout::DOT))
-                .into()
-        });
-        let button = |glyph: &str, name: String, message: Message| {
-            controls::icon_button()
-                .automation_name(name)
-                .on_click(context.message(message))
-                .content(controls::icon(glyph))
-        };
-        let top = StackPanel::new()
-            .margin(Thickness::new(
-                pad,
-                tokens::layout::SIDEBAR_PADDING,
-                pad,
-                0.0,
-            ))
-            .spacing(tokens::spacing::ROW_GAP)
-            .children((
-                button(
-                    controls::glyph::SHOW_SIDEBAR,
-                    "Show sidebar (Ctrl+B)".to_owned(),
-                    Message::Shell(ShellMsg::SidebarToggled),
-                )
-                .tooltip("Show sidebar (Ctrl+B)"),
-                button(
-                    controls::glyph::NEW_TASK,
-                    "New task (Ctrl+N)".to_owned(),
-                    Message::Shell(ShellMsg::NewTask),
-                ),
-            ));
-        let open = self.main == Main::Agents;
-        let bottom = StackPanel::new()
-            .grid_row(1)
-            .vertical_alignment(VerticalAlignment::Bottom)
-            .margin(Thickness::new(
-                pad,
-                0.0,
-                pad,
-                tokens::layout::SIDEBAR_PADDING,
-            ))
-            .spacing(tokens::spacing::ROW_GAP)
-            .children((
-                Grid::new().keyed_children(crate::views::slots([
-                    Some(
-                        button(
-                            controls::glyph::HUB,
-                            format!(
-                                "Agents: {summary} ({})",
-                                if open { "open" } else { "closed" }
-                            ),
-                            Message::Shell(ShellMsg::PlaceOpened(page_ui::Place::Agents)),
-                        )
-                        .into(),
-                    ),
-                    dot,
-                ])),
-                button(
-                    controls::glyph::SETTINGS,
-                    "Settings".to_owned(),
-                    Message::Shell(ShellMsg::SettingsOpened),
-                ),
-            ));
-        Grid::new()
-            .rows([GridLength::Auto, GridLength::STAR])
-            .children((top, bottom))
-            .into()
-    }
-
-    /// Settings in the sidebar's place (the Codex settings navigation), on
-    /// the sidebar's rows: a Back row, the pill search field that finds
-    /// settings across the pages, then the pages under section labels.
-    fn settings_nav(&self, context: &mut ViewContext<Self>) -> View {
-        let pad = SIDEBAR_PADDING;
-        let top = StackPanel::new()
-            .margin(Thickness::new(pad, tokens::spacing::SM, pad, 0.0))
-            .spacing(tokens::spacing::SM)
-            .children((
-                controls::row(false)
-                    .automation_name("Back to tasks")
-                    .on_click(context.message(Message::Shell(ShellMsg::SettingsClosed)))
-                    .content(controls::nav_content(
-                        controls::glyph::BACK,
-                        "Back to tasks",
-                        &[],
-                    )),
-                controls::search_field(
-                    TextBox::new()
-                        .text(self.settings.query.clone())
-                        .placeholder_text("Search settings")
-                        .automation_name("Search settings")
-                        .on_text_changed(crate::views::text_edits(
-                            context.callback(|text| Message::Shell(ShellMsg::SettingsSearch(text))),
-                        )),
-                ),
-            ));
-        let rows = self.settings_rows(context);
-        Grid::new()
-            .rows([GridLength::Auto, GridLength::STAR])
-            .children((
-                top,
-                ScrollViewer::new()
-                    .grid_row(1)
-                    .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                    .content(
-                        StackPanel::new()
-                            .margin(Thickness::new(pad, 0.0, pad, pad))
-                            .spacing(tokens::spacing::ROW_GAP)
-                            .keyed_children(rows),
-                    ),
-            ))
-            .into()
     }
 
     /// Show a short notice above the composer (refusals, uncertain

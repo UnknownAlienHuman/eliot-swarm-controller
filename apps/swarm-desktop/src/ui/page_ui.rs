@@ -11,8 +11,9 @@ use eliot_core::AgentState;
 /// Where a page leads, for the sidebar's places and Back/Forward.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Place {
+    Now,
     Inbox,
-    Agents,
+    Finished,
     Automations,
 }
 
@@ -132,47 +133,6 @@ pub(super) fn kv_text(key: &str, value: impl Into<String>) -> View {
             .text_wrapping(TextWrapping::Wrap)
             .is_text_selection_enabled(true),
     )
-}
-
-/// A stat (`.stat`): the number in `title-large`, its label under it.
-/// `tip` says where the number comes from (or why it is partial).
-pub(super) fn stat(value: impl Into<String>, label: &str, tip: Option<String>) -> View {
-    let value = value.into();
-    let body = StackPanel::new()
-        .automation_name(format!("{label}: {value}"))
-        .children((
-            controls::text(value, tokens::page::STAT),
-            controls::secondary(label.to_owned()).text_wrapping(TextWrapping::Wrap),
-        ));
-    match tip {
-        Some(tip) => body.tooltip(tip),
-        None => body.into(),
-    }
-}
-
-/// A stat in its own panel (the Agents summary).
-pub(super) fn stat_panel(stat: View) -> View {
-    panel(tokens::spacing::SM, vec![KeyedView::new("stat", stat)])
-}
-
-/// Equal columns of `views`, 16 DIPs apart (`.grid3`, `.grid4`).
-pub(super) fn grid(views: Vec<View>) -> View {
-    let columns: Vec<GridLength> = views.iter().map(|_| GridLength::STAR).collect();
-    let cells: Vec<KeyedView> = views
-        .into_iter()
-        .enumerate()
-        .map(|(index, view)| {
-            KeyedView::new(
-                format!("cell:{index}"),
-                Border::new().grid_column(index as i32).content(view),
-            )
-        })
-        .collect();
-    Grid::new()
-        .columns(columns)
-        .column_spacing(tokens::spacing::MD)
-        .keyed_children(cells)
-        .into()
 }
 
 /// The two columns of the project page and Automations (`.cols`): three
@@ -364,26 +324,4 @@ pub(super) fn quiet(value: impl Into<String>) -> View {
     controls::secondary(value)
         .text_wrapping(TextWrapping::Wrap)
         .into()
-}
-
-/// A segmented choice (`.group`: By state / By project, 24 hours /
-/// 7 days): one segment per label, the selected one filled.
-pub(super) fn choice(labels: &[(&str, bool, Callback<()>)]) -> View {
-    let segments: Vec<KeyedView> = labels
-        .iter()
-        .map(|(label, selected, click)| {
-            KeyedView::new(
-                format!("{label}:{selected}"),
-                controls::segment(*selected)
-                    .automation_name(if *selected {
-                        format!("{label} (chosen)")
-                    } else {
-                        (*label).to_owned()
-                    })
-                    .on_click(click.clone())
-                    .content(controls::segment_label(label)),
-            )
-        })
-        .collect();
-    controls::segmented(segments)
 }

@@ -18,7 +18,6 @@
 //! › Usage) opens, and on Refresh. The row keeps the last reading and says
 //! nothing before the first one.
 
-use super::launch_ui::Pop;
 use super::*;
 use eliot_core::api::ProviderHoldsResponse;
 
@@ -33,53 +32,15 @@ pub(super) struct UsageState {
     pub(super) read_at: Option<i64>,
 }
 
-/// Where the owner is, for [`usage_harness`].
-pub(super) enum UsagePlace<'a> {
-    /// A chat is open: its Agent's harness.
-    Agent(&'a str),
-    /// A project page, by its sidebar key.
-    Project(&'a str),
-    /// Home or any other page.
-    Fleet,
-}
+/// Reading the limits starts each maker's own app, so the pane's bars are
+/// read twice an hour.
+const STALE_MS: i64 = 30 * 60 * 1000;
 
-/// The harness whose limit the Usage row shows: the limit active where the
-/// owner is, not the tightest one (owner, 2026-11-26). An open chat shows
-/// its Agent's harness; a project page the harness with the most running
-/// Agents there, else (a tie, or none running) its most recently active
-/// Agent's; any other page the harness with the most running Agents in
-/// the fleet, else `next`, the harness the composer launches next.
-pub(super) fn usage_harness<'a>(
-    place: UsagePlace<'a>,
-    agents: &'a [nav::UiAgent],
-    next: Option<&'a str>,
-) -> Option<&'a str> {
-    match place {
-        UsagePlace::Agent(harness) => Some(harness),
-        UsagePlace::Project(key) => {
-            let mine = agents
-                .iter()
-                .filter(|agent| nav::group_key(agent.organization.as_deref()) == key);
-            busiest(mine.clone()).or_else(|| {
-                mine.max_by_key(|agent| agent.updated_at)
-                    .map(|agent| agent.harness.as_str())
-            })
-        }
-        UsagePlace::Fleet => busiest(agents.iter()).or(next),
+impl UsageState {
+    pub(super) fn stale(&self) -> bool {
+        self.read_at
+            .is_none_or(|at| crate::handoff::now_ms() - at >= STALE_MS)
     }
-}
-
-/// The harness with the most running Agents; `None` when none runs or two
-/// harnesses tie.
-fn busiest<'a>(agents: impl Iterator<Item = &'a nav::UiAgent>) -> Option<&'a str> {
-    let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
-    for agent in agents.filter(|agent| agent.running()) {
-        *counts.entry(agent.harness.as_str()).or_default() += 1;
-    }
-    let top = counts.values().copied().max()?;
-    let mut leaders = counts.into_iter().filter(|(_, count)| *count == top);
-    let (harness, _) = leaders.next()?;
-    leaders.next().is_none().then_some(harness)
 }
 
 impl DesktopApp {
@@ -125,124 +86,6 @@ impl DesktopApp {
                 .as_ref()
                 .is_some_and(|source| source.harness == harness)
         })
-    }
-
-    /// The harness the Usage row speaks for, where the owner is now.
-    fn row_harness(&self) -> Option<String> {
-        let open = self.selected_agent_id().and_then(|id| {
-            self.nav
-                .agents
-                .iter()
-                .find(|agent| agent.id == id)
-                .map(|agent| agent.harness.clone())
-                .or_else(|| {
-                    self.chat
-                        .detail
-                        .as_ref()
-                        .filter(|detail| detail.agent().id == id)
-                        .map(|detail| detail.agent().harness.clone())
-                })
-        });
-        let place = match (self.main, &open) {
-            (Main::Conversation, Some(harness)) => UsagePlace::Agent(harness),
-            // An open chat speaks only for its own Agent: until its harness
-            // is known, no number (never the fleet's).
-            (Main::Conversation, None) if self.selected_agent_id().is_some() => return None,
-            (Main::Project, _) => UsagePlace::Project(&self.project.key),
-            _ => UsagePlace::Fleet,
-        };
-        let next = self.starting_harness();
-        usage_harness(place, &self.nav.agents, next.as_deref()).map(str::to_owned)
-    }
-
-    /// The footer's Usage row (`Sidebar.dc.html`): the static Usage mark
-    /// (§4.2: no row draws a progress ring; critical under 20 % left or on
-    /// hold), "Usage" and one line for [`Self::row_harness`]: "Claude Code
-    /// 62% left" from its tightest window, "Claude Code on hold", or
-    /// "Claude Code quota unknown" when its read reports no window (never
-    /// another harness's number); before the first reading, no line. It
-    /// carries the Usage popover while that is open.
-    pub(super) fn usage_row(&self, context: &mut ViewContext<Self>) -> View {
-        let harness = self.row_harness();
-        let window = harness
-            .as_deref()
-            .and_then(|harness| self.settings.quotas.get(harness))
-            .and_then(|read| read.as_ref().ok())
-            .and_then(crate::quota::tightest);
-        let held = harness
-            .as_deref()
-            .is_some_and(|harness| self.harness_hold(harness).is_some());
-        let word = match harness.as_deref() {
-            None => String::new(),
-            Some(harness) => {
-                let label = crate::picker::harness_label(harness);
-                match &window {
-                    _ if held => format!("{label} on hold"),
-                    Some(window) => format!("{label} {}% left", window.remaining),
-                    None if self.usage.read_at.is_some() => format!("{label} quota unknown"),
-                    None => String::new(),
-                }
-            }
-        };
-        let low = held
-            || window
-                .as_ref()
-                .is_some_and(|window| (window.remaining as f64) < crate::controls::QUOTA_LOW);
-        let open = self.launch.open == Some(Pop::Quotas);
-        // A static mark; the line beside it carries the share left.
-        let mark: View = if low {
-            controls::critical_icon(controls::glyph::USAGE, tokens::icon::ROW)
-        } else {
-            controls::icon(controls::glyph::USAGE)
-        };
-        // No line once read: no harness speaks here (nothing runs, and
-        // Auto has no previewed pick).
-        let spoken = match self.usage.read_at {
-            _ if !word.is_empty() => format!("Usage: {word}"),
-            None => "Usage: limits not read yet".to_owned(),
-            Some(_) => "Usage".to_owned(),
-        };
-        let row = controls::row(open)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .horizontal_content_alignment(HorizontalAlignment::Stretch)
-            .automation_name(format!(
-                "{spoken} ({})",
-                if open { "open" } else { "show limits" }
-            ))
-            .on_click(context.callback(|()| Message::Launch(LaunchMsg::Toggle(Pop::Quotas))));
-        let content = controls::sidebar_row(
-            View::from(Border::new().width(tokens::icon::ROW).content(mark)),
-            "Usage",
-            open,
-            0.0,
-            false,
-            None,
-            if word.is_empty() {
-                None
-            } else {
-                Some(controls::trailing(word).into())
-            },
-        );
-        let row = self.anchored_popover(
-            row,
-            content,
-            open.then_some(Pop::Quotas),
-            FlyoutPlacement::RightEdgeAlignedBottom,
-            context,
-        );
-        // Keyed by its colors (a button's resources apply when its
-        // template does) and by whether its flyout is attached; while it
-        // is open the key holds, so a reading that lands meanwhile never
-        // re-creates the button under its open flyout (which would close
-        // it).
-        let key = if open {
-            "usage:open".to_owned()
-        } else {
-            format!("usage:{low}")
-        };
-        Grid::new()
-            .keyed_children(vec![KeyedView::new(key, row)])
-            .into()
     }
 
     /// The Usage popover (`Hold.dc.html`): "Usage" with when the limits
