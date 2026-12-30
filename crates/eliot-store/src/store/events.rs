@@ -454,36 +454,6 @@ pub(crate) fn bind_task_data(
     Ok(())
 }
 
-// Like a native warning, the first receipt keeps its identity and sequence.
-// Only new journal-bound rows have a replaceable usage annotation.
-pub(crate) fn update_child_usage(
-    tx: &Transaction<'_>,
-    runtime: &core::CommandScope,
-    data: &Value,
-    encoded: &str,
-) -> Result<bool> {
-    Ok(db!(tx.execute(
-        "UPDATE events SET data=CASE
-           WHEN json_extract(data,'$.usage_frame')>json_extract(?7,'$.usage_frame') THEN data
-           ELSE json_set(data,
-               '$.usage_frame', ?7 -> '$.usage_frame',
-               '$.state', ?7 -> '$.state',
-               '$.outcome', ?7 -> '$.outcome',
-               '$.effective_model', ?7 -> '$.effective_model',
-               '$.usage', ?7 -> '$.usage',
-               '$.usage_incomplete', json(CASE WHEN json_type(data,'$.usage_incomplete')='true'
-                   THEN 'true' ELSE ?7 -> '$.usage_incomplete' END)) END
-         WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3 AND runtime_id=?4
-           AND native_id IS NOT NULL AND kind='turn.native_child_usage' AND source='runtime' AND family='turn'
-           AND json_extract(data,'$.child_session_id')=?5 AND json_extract(data,'$.child_turn_id')=?6
-           AND json_extract(data,'$.scope.op_id')=json_extract(?7,'$.scope.op_id')
-           AND json_extract(data,'$.turn_id')=json_extract(?7,'$.turn_id')
-           AND json_extract(data,'$.usage_frame') IS NOT NULL",
-        params![runtime.task,runtime.r#gen,runtime.attempt_id,runtime.op_id,
-            data["child_session_id"].as_str(),data["child_turn_id"].as_str(),encoded]
-    )) != 0)
-}
-
 pub(crate) fn insert_bound_task_event(
     tx: &Transaction<'_>,
     mut event: EventInsert<'_>,
@@ -492,7 +462,9 @@ pub(crate) fn insert_bound_task_event(
     current: bool,
     encoded: Option<&str>,
 ) -> Result<Event> {
-    event.cause = trigger_checkpoints::task_event_cause(tx, &scope.task)?;
+    if event.cause.is_none() {
+        event.cause = trigger_checkpoints::task_event_cause(tx, &scope.task)?;
+    }
     let stored = insert_event_inner(tx, event, encoded)?;
     db!(tx.execute(
         "UPDATE events
@@ -523,6 +495,15 @@ pub(crate) fn encode_event_data(data: &Value) -> Result<String> {
 }
 
 pub(crate) fn insert_event(tx: &Transaction<'_>, event: EventInsert<'_>) -> Result<Event> {
+    if matches!(
+        event.kind,
+        "turn.started" | "turn.completed" | "turn.notice" | "turn.unknown"
+    ) && let Some(id) = event.agent
+        && let Some(scope) = task_attempts::agent_task_scope_on(tx, id)?
+    {
+        let current = task_attempts::require_current_task_scope_on(tx, &scope).is_ok();
+        return insert_task_native_event(tx, event, &scope, &scope.op_id, current);
+    }
     insert_event_inner(tx, event, None)
 }
 

@@ -5,17 +5,15 @@ use super::*;
 pub(crate) fn analyst_report_repair_on(conn: &Connection, task: &str) -> Result<Option<String>> {
     Ok(db!(conn
         .query_row(
-            "SELECT i.op_id FROM tasks t
+            "SELECT a.stop_op_id FROM tasks t
          JOIN task_analysis_subjects s ON s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
-         JOIN task_runtime_intents i ON i.task_id=t.id AND i.rev=t.rev AND i.gen=t.gen
+         JOIN task_attempts a ON a.task_id=t.id AND a.authorized_rev=t.rev AND a.gen=t.gen
          WHERE t.id=?1 AND t.status='held' AND t.held_reason='analysis'
            AND s.closed_at IS NULL AND s.verdict IS NULL AND s.analyst_attempt_id IS NULL
            AND s.executor_attempt_id=t.current_attempt_id
-           AND i.kind='stop' AND i.state='confirmed_absent' AND i.source_state='closed'
-           AND CASE WHEN json_valid(i.reason) THEN
-             json_extract(i.reason,'$.analysis_packet_digest')=s.packet_digest
-             AND json_type(i.reason,'$.analysis_repair_pending')='true' ELSE 0 END
-         ORDER BY i.updated_at DESC,i.op_id DESC LIMIT 1",
+           AND a.status='stopped' AND a.role='analyst' AND a.stop_reason='missing_report'
+           AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind='task.analyst_repaired' AND json_extract(e.data,'$.stop_id')=a.stop_op_id)
+         ORDER BY a.updated_at DESC,a.attempt_id DESC LIMIT 1",
             [task],
             |row| row.get(0),
         )
@@ -140,9 +138,9 @@ pub(crate) fn task_owner_wait_on(
             .and_then(|s| s.parse::<i64>().ok());
         let (rev, raw): (i64, Option<String>) = db!(conn.query_row(
             "SELECT t.rev,json_extract(e.data,'$.provider_restriction') FROM tasks t
-             LEFT JOIN task_runtime_intents i ON i.op_id=?2 AND i.task_id=t.id AND i.rev=t.rev AND i.gen=t.gen
+             LEFT JOIN task_attempts a ON a.stop_op_id=?2 AND a.task_id=t.id AND a.authorized_rev=t.rev AND a.gen=t.gen
              LEFT JOIN events e ON e.seq=?3 AND e.task_id=t.id AND e.task_rev=t.rev AND e.task_gen=t.gen
-               AND e.attempt_id=i.attempt_id AND e.current=1 AND e.source='runtime' AND e.native_id IS NOT NULL
+               AND e.attempt_id=a.attempt_id AND e.current=1 AND e.source='runtime' AND e.native_id IS NOT NULL
                AND e.kind='turn.completed' AND json_extract(e.data,'$.outcome')='failure'
                AND json_extract(e.data,'$.origin')='provider' AND json_type(e.data,'$.provider_restriction')='object'
              WHERE t.id=?1",
@@ -231,12 +229,6 @@ pub(crate) fn task_owner_wait_on(
                     .get(0))
             );
             wait.owner_action = Some(infra_fixed_owner_action(task, rev));
-            if let Some(deadline) = task_infra_probe_deadline_on(conn, task)? {
-                wait.next_at_ms = Some(deadline);
-                wait.owner_action = None;
-                wait.next_step =
-                    "Swarm will recheck the approved origin/main base before another claim.".into();
-            }
         }
         if wait.next_at_ms.is_none()
             && let Some(retry) = task_infra_retry_on(conn, task)?
@@ -307,7 +299,7 @@ pub(crate) fn task_owner_wait_on(
         }
         wait.next_step = format!("Evidence: {detail}\n\n{}", wait.next_step);
     } else if reason != "queued" {
-        let mut detail: String = db!(conn.query_row(
+        let detail: String = db!(conn.query_row(
             "SELECT CASE ?2
                 WHEN 'infra' THEN 'An infrastructure receipt requires attention.'
                 WHEN 'provider' THEN COALESCE('Provider hold ' || t.provider_wait_scope || '.',
@@ -324,27 +316,6 @@ pub(crate) fn task_owner_wait_on(
             params![task, reason],
             |row| row.get(0),
         ));
-        if reason == "infra" {
-            let last: Option<String> = conn
-                .query_row(
-                    "SELECT json_extract(i.reason,'$.wait.detail')
-                     FROM task_runtime_intents i JOIN tasks t ON t.id=i.task_id
-                     WHERE i.task_id=?1 AND i.kind='start' AND i.gen=t.gen
-                       AND json_valid(i.reason)
-                       AND json_extract(i.reason,'$.wait.detail') IS NOT NULL
-                     ORDER BY i.updated_at DESC,i.op_id DESC LIMIT 1",
-                    [task],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            if let Some(last) = last {
-                detail.push_str(&format!(" Last launch failure: {last}"));
-                if let Some(action) = &mut wait.owner_action {
-                    action.push_str(&format!(" Last recorded failure: {last}"));
-                }
-            }
-        }
         wait.next_step = format!("Evidence: {detail}\n\n{}", wait.next_step);
     }
     Ok(wait)

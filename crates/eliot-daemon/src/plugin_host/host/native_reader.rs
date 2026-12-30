@@ -85,7 +85,6 @@ impl ReaderOpen {
 enum ReaderPurpose {
     Metadata,
     Catalogue { deadline: Instant },
-    TaskTurn,
     ExternalDiscovery,
 }
 
@@ -139,26 +138,6 @@ impl PluginHost {
             profile,
             environment,
             ReaderPurpose::Catalogue { deadline },
-        )
-        .await
-    }
-
-    pub(super) async fn open_task_turn_reader(
-        &self,
-        key: &AgentKey,
-        scope: ExecutionScope,
-        harness: &str,
-        profile: &Value,
-        environment: &Value,
-    ) -> ReaderOpen {
-        // Terminal readback uses the verified native store without an inference route.
-        self.open_reader_with_policy(
-            key,
-            Some(scope),
-            harness,
-            profile,
-            environment,
-            ReaderPurpose::TaskTurn,
         )
         .await
     }

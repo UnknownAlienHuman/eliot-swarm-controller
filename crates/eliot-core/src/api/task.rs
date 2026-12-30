@@ -389,6 +389,26 @@ pub struct TaskInterruptRequest {
     pub attempt_id: String,
 }
 
+/// The desktop's original steer request omits the optional interrupt flag.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSteerParams {
+    #[serde(flatten)]
+    pub request: TaskSteerRequest,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupt: bool,
+}
+
+impl TaskSteerParams {
+    pub fn validate(&self) -> Result<()> {
+        self.request.validate()
+    }
+
+    pub fn validate_response(&self, reply: &TaskTurnControlReceipt) -> Result<()> {
+        self.request.validate_response(reply)
+    }
+}
+
 impl TaskSteerRequest {
     pub fn validate(&self) -> Result<()> {
         validate_task_turn_scope(&self.scope())?;

@@ -553,7 +553,7 @@ impl Store {
             .connection
             .query_row(
                 "SELECT w.repo_path,w.worktree_path FROM integration_steps s
-             JOIN task_attempt_custody c ON c.task_id=s.task_id AND c.gen=s.gen
+             JOIN task_attempts c ON c.task_id=s.task_id AND c.gen=s.gen
                AND c.attempt_id=json_extract(s.input,'$.scope.attempt_id')
              JOIN workspaces w ON w.id=c.workspace_id
              WHERE s.id=?1 AND s.kind='cleanup'",

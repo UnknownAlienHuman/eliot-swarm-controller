@@ -111,23 +111,6 @@ impl Directory {
         fs::create_dir(&path).map_err(io)?;
         Self::open(&path)
     }
-    pub(crate) fn create_private_child(&self, name: &str) -> Result<Self> {
-        plain(name)?;
-        let path = self.path.join(name);
-        #[cfg(windows)]
-        if !crate::platform::windows::create_private_directory(&path)? {
-            return Err(refused());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&path)
-                .map_err(io)?;
-        }
-        Self::open(&path)
-    }
     pub(crate) fn open_chat_child(&self, name: &str) -> Result<Option<Self>> {
         plain(name)?;
         let path = self.path.join(name);

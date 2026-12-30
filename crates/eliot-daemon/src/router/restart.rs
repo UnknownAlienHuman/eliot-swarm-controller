@@ -26,7 +26,6 @@ struct Work {
 impl Router {
     fn drain_work(&self, details: bool) -> Result<Work> {
         let s = self.inner.store.readers().snapshot()?;
-        use eliot_core::AttemptStatus::{Running, Starting, Stopping};
         use eliot_store::TaskPublicationWork::*;
         let mut work = Work::default();
         let mut tasks = std::collections::BTreeMap::new();
@@ -87,27 +86,9 @@ impl Router {
                     "expected_generation":a.generation,"expected_turn_id":a.active_turn,"args":{"force":false}}));
             }
         }
-        if active {
-            let root = crate::workspaces::task_cleanup_root_key(&self.inner.data_root);
-            let mut scopes = s.task_runtime_recovery_intents()?;
-            for id in s.task_controller_keys(now_ms(), &root)? {
-                if let Some((scope, _)) = s.next_task_runtime_intent(&id, i64::MAX)? {
-                    scopes.push(scope);
-                }
-            }
-            for scope in scopes {
-                if let Some(i) = s.task_runtime_intent(&scope)?
-                    && matches!(i.attempt.status, Starting | Running | Stopping)
-                    && (!i.owner_wait || i.process_identity.is_some())
-                {
-                    tasks.insert(scope.task, "Attempt");
-                }
-            }
-            if tasks.is_empty() && work.names.is_empty() {
-                work.names
-                    .push("Turn or Attempt awaiting confirmation".into());
-            }
-        }
+        // Live Task execution is represented by its Agent row and is already
+        // included in the ordinary Agent stop list above. Only Task-owned
+        // publication/check work remains a separate shutdown concern here.
         for (id, kind) in tasks {
             let (mut task, def) = s.task_definition(&id)?;
             task.set_title(&def.goal, &policy);

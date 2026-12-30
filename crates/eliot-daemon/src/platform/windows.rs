@@ -354,14 +354,6 @@ pub(crate) fn replace_file_once(source: &Path, target: &Path) -> std::io::Result
     }
 }
 
-/// The loader's boot sequence, not the GUID of its boot entry.
-pub(crate) fn host_boot_id() -> Option<u32> {
-    // SAFETY: Windows maps KUSER_SHARED_DATA read-only at this fixed user
-    // address. BootId is an aligned ULONG at offset 0x2c4 (ntddk.h).
-    let boot = unsafe { std::ptr::without_provenance::<u32>(0x7ffe_0000 + 0x2c4).read_volatile() };
-    (boot != 0).then_some(boot)
-}
-
 /// Writes the preexisting marker for ordinary Windows process and daemon records.
 pub(crate) fn legacy_host_boot_id() -> &'static str {
     static BOOT_MARKER: OnceLock<String> = OnceLock::new();
@@ -931,29 +923,11 @@ impl Drop for Job {
 /// nothing to terminate. Returns false only when the name is absent; a live
 /// Job must be observed empty within the bounded wait or the outcome is unknown.
 pub(crate) fn terminate_named_generation_job(name: &str) -> Result<bool> {
-    terminate_named_job(name, JobTermination::Generation)
+    terminate_named_job(name)
 }
 
-/// Terminate one recorded TaskAttempt Job only when its exact plugin root is
-/// still a member. Descendants may also be present; the Job name plus the
-/// exact root birth identity binds that whole contained family.
-pub(crate) fn terminate_named_task_job(
-    name: &str,
-    expected: &eliot_core::ProcessIdentity,
-) -> Result<bool> {
-    terminate_named_job(name, JobTermination::Task(expected))
-}
-
-enum JobTermination<'a> {
-    Generation,
-    Task(&'a eliot_core::ProcessIdentity),
-}
-
-fn terminate_named_job(name: &str, target: JobTermination<'_>) -> Result<bool> {
-    let (label, job_kind) = match target {
-        JobTermination::Generation => ("recorded custody Job Object", "generation"),
-        JobTermination::Task(_) => ("recorded Task custody Job Object", "Task"),
-    };
+fn terminate_named_job(name: &str) -> Result<bool> {
+    let label = "recorded custody Job Object";
     let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
     // JOB_OBJECT_TERMINATE (0x0008) plus the query-only rights from
     // Job::observer; neither is exported by windows-sys 0.61.2.
@@ -967,37 +941,6 @@ fn terminate_named_job(name: &str, target: JobTermination<'_>) -> Result<bool> {
         } else {
             Err(io_error(&format!("open {label}"), error))
         };
-    }
-    if let JobTermination::Task(expected) = target {
-        let verified = job_members(handle).and_then(|(members, complete)| {
-            if !complete {
-                return Err(Error::new(
-                    ErrorCode::ProcessCustodyUnproven,
-                    "Task Job membership is incomplete; no process was terminated",
-                ));
-            }
-            if members.is_empty() {
-                return Ok(false);
-            }
-            let member = if members.contains(&expected.pid) {
-                let process = verified_process(expected.pid, expected.start_time, 0)?;
-                process_in_job(&process, handle)?
-            } else {
-                false
-            };
-            if !member {
-                return Err(Error::new(
-                    ErrorCode::ProcessCustodyUnproven,
-                    "Task Job does not contain the exact recorded plugin root; no process was terminated",
-                ));
-            }
-            Ok(true)
-        });
-        if !matches!(verified, Ok(true)) {
-            // SAFETY: this function owns the handle and has not dispatched termination.
-            unsafe { CloseHandle(handle) };
-            return verified;
-        }
     }
     // SAFETY: handle was opened above and is not shared.
     let terminated = unsafe { TerminateJobObject(handle, 1) } != 0;
@@ -1025,7 +968,7 @@ fn terminate_named_job(name: &str, target: JobTermination<'_>) -> Result<bool> {
     if !empty {
         return Err(Error::new(
             ErrorCode::Unknown,
-            format!("terminated {job_kind} Job did not confirm empty before its deadline"),
+            "terminated custody Job did not confirm empty before its deadline",
         ));
     }
     Ok(true)

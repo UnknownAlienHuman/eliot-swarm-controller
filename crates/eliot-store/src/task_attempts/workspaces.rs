@@ -3,6 +3,79 @@
 use super::*;
 
 impl Store {
+    /// Read the Workspace attached to this Attempt from the shared custody
+    /// view. The Attempt row owns the binding; this is only a projection.
+    pub fn task_workspace_custody(
+        &self,
+        scope: &CommandScope,
+    ) -> Result<Option<TaskWorkspaceCustody>> {
+        self.ensure_committed_reads()?;
+        Self::task_workspace_custody_on(&self.connection, scope)
+    }
+
+    /// Read the Agent-owned Attempt and its Workspace projection together.
+    pub(crate) fn task_workspace_custody_on(
+        conn: &Connection,
+        scope: &CommandScope,
+    ) -> Result<Option<TaskWorkspaceCustody>> {
+        type WorkspaceRow = (
+            String,
+            Option<String>,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let row: Option<WorkspaceRow> = db!(conn
+            .query_row(
+                "SELECT t.project_id,c.workspace_json,c.workspace_state,
+                    c.workspace_ready,c.workspace_process_json,a.stop_proof_json,a.wip_json
+             FROM task_attempts a JOIN tasks t ON t.id=a.task_id
+             JOIN task_custody_with_workspace c
+               ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+             WHERE a.task_id=?1 AND a.gen=?2 AND a.attempt_id=?3",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |row| Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?
+                )),
+            )
+            .optional());
+        let Some((project_id, raw, state, ready, process, stop_proof, wip)) = row else {
+            return Ok(None);
+        };
+        let Some(raw) = raw else { return Ok(None) };
+        let start = task_start_scope_on(conn, &scope.attempt_id)?;
+        let Some(attempt) = load_task_attempt_on(conn, &scope.task, scope.attempt_id.clone())?
+        else {
+            return Ok(None);
+        };
+        let readback: TaskWorkspaceReadback = tasks::decode(&raw)?;
+        let task_definition = db!(conn.query_row("SELECT p.definition FROM export_pending p JOIN tasks t ON t.id=p.task_id AND t.rev=p.rev WHERE t.id=?1",[&scope.task],|r|r.get::<_,String>(0)).optional()).as_deref().map(tasks::decode).transpose()?;
+        let workspace_process = process.as_deref().map(tasks::decode).transpose()?;
+        let stop_proof = stop_proof.as_deref().map(tasks::decode).transpose()?;
+        let wip = wip.as_deref().map(tasks::decode).transpose()?;
+        Ok(Some(TaskWorkspaceCustody {
+            scope: start,
+            project_id,
+            attempt,
+            preparation: Some(readback.preparation),
+            handoff: readback.handoff,
+            ready: ready != 0,
+            state,
+            workspace_process,
+            task_definition,
+            stop_proof,
+            wip,
+        }))
+    }
+
     /// Read in one committed snapshot for the current managed executor Workspace.
     /// It does not admit a checkpoint, freeze an origin or authorize a send.
     pub fn task_checkpoint_watch(&self, task: &str) -> Result<Option<TaskCheckpointWatch>> {
@@ -53,6 +126,50 @@ impl Store {
     ) -> Result<Option<TaskIntegrationRework>> {
         self.ensure_committed_reads()?;
         task_integration_rework_on(&self.connection, scope)
+    }
+
+    /// Save the exact Git snapshot after the Task Agent has stopped. The
+    /// Attempt, rather than a runtime intent, owns this handoff evidence.
+    pub fn plan_task_wip(&mut self, start: &CommandScope, wip: &TaskWip) -> Result<()> {
+        self.task_write(|tx| {
+            let workspace = read_workspace(tx, start)?;
+            if workspace.scope != *start
+                || !workspace.ready
+                || workspace.attempt.role != AttemptRole::Executor
+                || !launch::task_writer_stopped_on(tx, &start.attempt_id)?
+            {
+                return Err(stale_workspace());
+            }
+            transitions::record_wip_tx(tx, start, encode_json(wip)?)
+        })
+    }
+
+    /// Read the original start fence and WIP snapshot for a stopped Attempt.
+    pub fn task_wip_source(&self, scope: &CommandScope) -> Result<(CommandScope, Option<TaskWip>)> {
+        self.ensure_committed_reads()?;
+        let start = task_start_scope_on(&self.connection, &scope.attempt_id)?;
+        if start.task != scope.task
+            || start.r#gen != scope.r#gen
+            || scope.execution_scope() != start.execution_scope()
+        {
+            return Err(stale_workspace());
+        }
+        let (status, wip): (AttemptStatus, Option<String>) = db!(self.connection.query_row(
+            "SELECT status,wip_json FROM task_attempts
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+            params![scope.task, scope.r#gen, scope.attempt_id],
+            |row| Ok((read_task_enum(row, 0)?, row.get(1)?)),
+        ));
+        if !matches!(status, AttemptStatus::Stopping | AttemptStatus::Lost)
+            || !super::launch::task_writer_stopped_on(&self.connection, &scope.attempt_id)?
+        {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Task Agent stop is not confirmed",
+            ));
+        }
+        let wip = wip.as_deref().map(tasks::decode).transpose()?;
+        Ok((start, wip))
     }
 
     pub fn reserve_task_workspace(
@@ -152,7 +269,7 @@ impl Store {
                     params![source.task, source.r#gen, source.attempt_id],
                     |row| row.get(0),
                 ).map_err(sql_error!())?;
-                let retained: TaskWorkspaceReadback = runtime::decode_runtime_json(&raw)?;
+                let retained: TaskWorkspaceReadback = tasks::decode(&raw)?;
                 // Keep the original Workspace record for readback, but release its
                 // cleanup and writer custody in the same commit as the successor.
                 workspace::settle_task_cleanup_workspace_tx(tx, source, None, true, now)?;
@@ -205,7 +322,7 @@ impl Store {
             .query_row(
                 "SELECT e.definition FROM export_pending e
                  WHERE e.task_id=?1 AND e.rev=?4 AND EXISTS (
-                   SELECT 1 FROM task_runtime_intents i WHERE i.task_id=e.task_id
+                   SELECT 1 FROM task_assignment_history i WHERE i.task_id=e.task_id
                      AND i.gen=?2 AND i.attempt_id=?3 AND i.rev=e.rev
                      AND i.kind IN ('start','revision_changed')
                  )",
@@ -213,7 +330,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional());
-        definition.as_deref().map(decode_runtime_json).transpose()
+        definition.as_deref().map(tasks::decode).transpose()
     }
 
     /// Accept a closed mutator and authoritative Git readback of an absent
@@ -243,12 +360,15 @@ impl Store {
                 if let Some(identity) = worktree_identity {
                     let retained: Option<String> = db!(tx.query_row(
                         "SELECT json_extract(outcome,'$.worktree_identity') FROM workspaces
-                         WHERE id=(SELECT workspace_id FROM task_attempt_custody WHERE attempt_id=?1)",
-                        [&scope.attempt_id], |row| row.get(0),
+                         WHERE id=(SELECT workspace_id FROM task_attempts WHERE attempt_id=?1)",
+                        [&scope.attempt_id],
+                        |row| row.get(0),
                     ));
                     if retained.as_deref() != Some(identity) {
-                        return Err(Error::new(ErrorCode::IdentityChanged,
-                            "Task Workspace identity cannot be replaced after confirmation"));
+                        return Err(Error::new(
+                            ErrorCode::IdentityChanged,
+                            "Task Workspace identity cannot be replaced after confirmation",
+                        ));
                     }
                 }
                 return Ok(());
@@ -267,23 +387,11 @@ impl Store {
         now: i64,
     ) -> Result<()> {
         self.task_write(|tx| {
-            let intent = load_task_runtime_intent_on(tx, stop)?.ok_or_else(stale_workspace)?;
-            if intent.intent_kind != TaskIntentKind::Stop
-                || !matches!(
-                    intent.dispatch_state,
-                    TaskDispatchState::Planned
-                        | TaskDispatchState::Sending
-                        | TaskDispatchState::Unknown
-                )
-                || !matches!(
-                    intent.attempt.status,
-                    AttemptStatus::Stopping | AttemptStatus::Lost
-                )
-                || intent
-                    .workspace
-                    .as_ref()
-                    .and_then(|workspace| workspace.workspace_process.as_ref())
-                    != workspace_process
+            let workspace = read_workspace(tx, stop)?;
+            if !matches!(
+                workspace.attempt.status,
+                AttemptStatus::Stopping | AttemptStatus::Lost
+            ) || workspace.workspace_process.as_ref() != workspace_process
             {
                 return Err(stale_workspace());
             }
@@ -296,25 +404,20 @@ pub(crate) fn task_cleanup_workspace_on(
     conn: &Connection,
     scope: &CommandScope,
 ) -> Result<(TaskWorkspaceCustody, Option<String>, bool)> {
-    let intent = load_task_runtime_intent_on(conn, scope)?.ok_or_else(stale_workspace)?;
-    let custody = intent.workspace.ok_or_else(stale_workspace)?;
+    let custody = read_workspace(conn, scope)?;
     if custody.scope != *scope {
         return Err(stale_workspace());
     }
-    let (archive, unresolved): (Option<String>, bool) = db!(conn.query_row(
-            "SELECT c.workspace_archive_oid, EXISTS (
-                 SELECT 1 FROM task_runtime_intents i WHERE i.task_id=c.task_id
-                   AND i.gen=c.gen AND i.attempt_id=c.attempt_id
-                   AND i.state IN ('planned','sending','unknown') AND i.kind IN ('start','resume','stop','readback','revision_changed'))
-             FROM task_custody_with_workspace c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
-            params![scope.task, scope.r#gen, scope.attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
-        ));
+    let archive = db!(conn.query_row(
+        "SELECT workspace_archive_oid FROM task_custody_with_workspace WHERE attempt_id=?1",
+        [&scope.attempt_id],
+        |row| row.get(0)
+    ));
     let quiescent = custody.ready
         && custody.state == "ready"
         && (custody.attempt.status != AttemptStatus::Lost
             || custody.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
-        && workspace_writer_stopped(&custody, intent.process_identity.as_ref())
-        && !unresolved;
+        && workspace_writer_stopped(conn, &custody)?;
     Ok((custody, archive, quiescent))
 }
 
@@ -326,13 +429,13 @@ pub(crate) fn task_workspace_custody_page_on(
 ) -> Result<Vec<TaskWorkspaceCustodyRow>> {
     let (task, generation, attempt) = after.unwrap_or(("", 0, ""));
     let scopes = conn.prepare(
-        "SELECT (SELECT i.scope_json FROM task_runtime_intents i
+        "SELECT (SELECT i.scope_json FROM task_assignment_history i
                  WHERE i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'
                  ORDER BY i.created_at,i.op_id LIMIT 1)
          FROM task_custody_with_workspace c JOIN tasks t ON t.id=c.task_id
          WHERE c.workspace_json IS NOT NULL AND (c.task_id,c.gen,c.attempt_id)>(?1,?2,?3)
            AND (?4 IS NULL OR t.project_id=?4)
-           AND EXISTS (SELECT 1 FROM task_runtime_intents i
+           AND EXISTS (SELECT 1 FROM task_assignment_history i
                  WHERE i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start')
          ORDER BY c.task_id,c.gen,c.attempt_id LIMIT ?5",
     ).map_err(sql_error!())?.query_map(params![task, generation, attempt, project, workspace_page_size(limit)?], |row| row.get::<_, Option<String>>(0))
@@ -346,14 +449,16 @@ pub(crate) fn task_workspace_custody_page_on(
         .flatten()
         .map(|encoded| {
             let scope = parse_workspace_scope(&encoded)?;
-            let intent = load_task_runtime_intent_on(conn, &scope)?.ok_or_else(stale_workspace)?;
-            let custody = intent.workspace.ok_or_else(stale_workspace)?;
+            let custody = read_workspace(conn, &scope)?;
             Ok(TaskWorkspaceCustodyRow {
                 project_id: custody.project_id.clone(),
                 scope,
+                attempt_status: custody.attempt.status,
+                process_identity: match &custody.stop_proof {
+                    Some(TaskStopProof::ProcessExited { identity, .. }) => Some(identity.clone()),
+                    _ => None,
+                },
                 custody,
-                attempt_status: intent.attempt.status,
-                process_identity: intent.process_identity.clone(),
             })
         })
         .collect()
@@ -361,7 +466,7 @@ pub(crate) fn task_workspace_custody_page_on(
 
 fn workspace_predecessor(
     conn: &Connection,
-    start: &TaskRuntimeIntent,
+    start: &WorkspaceAssignment,
 ) -> Result<Option<TaskWorkspaceCustody>> {
     if start.attempt.role != AttemptRole::Executor || start.scope.r#gen <= 1 {
         return Ok(None);
@@ -373,10 +478,10 @@ fn workspace_predecessor(
     let source: Option<(i64, Option<String>, bool)> = db!(conn
         .query_row(
             "SELECT a.gen,
-                    (SELECT i.scope_json FROM task_runtime_intents i
+                    (SELECT i.scope_json FROM task_assignment_history i
                      WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
                        AND i.kind='start' ORDER BY i.created_at,i.rev,i.op_id LIMIT 1),
-                    EXISTS(SELECT 1 FROM task_runtime_intents i
+                    EXISTS(SELECT 1 FROM task_assignment_history i
                       WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
                         AND (i.state IN ('sending','unknown')
                             OR (i.kind IN ('start','stop') AND i.state='planned')))
@@ -428,10 +533,9 @@ fn workspace_predecessor(
         }
         return Ok(None);
     }
-    let source = load_task_runtime_intent_on(conn, &prior)?.ok_or_else(unproven)?;
-    let workspace = source.workspace.ok_or_else(unproven)?;
+    let workspace = read_workspace(conn, &prior)?;
     if has_open_effect
-        || !workspace_writer_stopped(&workspace, source.process_identity.as_ref())
+        || !workspace_writer_stopped(conn, &workspace)?
         || !workspace.ready
         || workspace.state != "ready"
         || workspace.scope != prior
@@ -445,63 +549,41 @@ fn workspace_predecessor(
     Ok(Some(workspace))
 }
 
-fn workspace_writer_stopped(
-    workspace: &TaskWorkspaceCustody,
-    process: Option<&ProcessIdentity>,
-) -> bool {
-    let status = workspace.attempt.status;
-    if !matches!(
-        status,
+fn workspace_writer_stopped(conn: &Connection, workspace: &TaskWorkspaceCustody) -> Result<bool> {
+    Ok(matches!(
+        workspace.attempt.status,
         AttemptStatus::Stopped | AttemptStatus::Parked | AttemptStatus::Lost
-    ) {
-        return false;
-    }
-    match (&workspace.stop_proof, process) {
-        (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) => {
-            identity == recorded
-        }
-        (Some(TaskStopProof::ConfirmedAbsent { .. }), None) => true,
-        // A refused launch can reach Lost without a separate Stop receipt.
-        (None, None) => {
-            status == AttemptStatus::Lost
-                && workspace.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
-        }
-        _ => false,
-    }
+    ) && launch::task_writer_stopped_on(conn, &workspace.attempt.id)?)
+}
+
+struct WorkspaceAssignment {
+    scope: CommandScope,
+    project_id: String,
+    attempt: TaskAttempt,
+    workspace: Option<TaskWorkspaceCustody>,
 }
 
 fn planned_workspace_intent(
     conn: &Connection,
     scope: &CommandScope,
     _now: i64,
-) -> Result<TaskRuntimeIntent> {
-    scope.validate()?;
-    let intent = load_task_runtime_intent_on(conn, scope)?.ok_or_else(stale_workspace)?;
-    let state = conn
-        .query_row(
-                "SELECT status,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
-            params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-                |row| Ok((read_task_enum::<TaskStatus>(row, 0)?, row.get::<_, Option<String>>(1)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    if intent.intent_kind != TaskIntentKind::Start
-        || intent.dispatch_state != TaskDispatchState::Planned
-        || intent.attempt.status != AttemptStatus::Starting
-        || intent.attempt.authorized_rev != scope.rev
-        || state.is_none_or(|(status, reason)| {
-            !intent.attempt.role.matches_task(status, reason.as_deref())
-        })
-    {
-        return Err(stale_workspace());
-    }
-    if intent.attempt.role == AttemptRole::Manager {
+) -> Result<WorkspaceAssignment> {
+    require_current_task_scope_on(conn, scope)?;
+    let attempt = load_task_attempt_on(conn, &scope.task, scope.attempt_id.clone())?
+        .ok_or_else(stale_workspace)?;
+    let workspace = Store::task_workspace_custody_on(conn, scope)?;
+    if attempt.role == AttemptRole::Manager {
         require_task_manager_authority(conn, &scope.task, &scope.attempt_id)?;
     }
-    Ok(intent)
+    Ok(WorkspaceAssignment {
+        scope: scope.clone(),
+        project_id: task_summary(conn, &scope.task)?.project_id,
+        attempt,
+        workspace,
+    })
 }
 
-fn require_unstarted_workspace(intent: TaskRuntimeIntent) -> Result<()> {
+fn require_unstarted_workspace(intent: WorkspaceAssignment) -> Result<()> {
     if !intent.workspace.is_some_and(|workspace| {
         workspace.state == "reserved"
             && workspace.preparation.is_some()
@@ -513,14 +595,12 @@ fn require_unstarted_workspace(intent: TaskRuntimeIntent) -> Result<()> {
 }
 
 fn read_workspace(conn: &Connection, scope: &CommandScope) -> Result<TaskWorkspaceCustody> {
-    load_task_runtime_intent_on(conn, scope)?
-        .and_then(|intent| intent.workspace)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Task Workspace custody is missing",
-            )
-        })
+    Store::task_workspace_custody_on(conn, scope)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task Workspace custody is missing",
+        )
+    })
 }
 
 fn parse_workspace_scope(encoded: &str) -> Result<CommandScope> {
@@ -578,40 +658,35 @@ pub(crate) fn task_checkpoint_watch_on(
     conn: &Connection,
     task: &str,
 ) -> Result<Option<TaskCheckpointWatch>> {
-    type WatchRow = (i64, i64, String, String, String, String, String);
+    type WatchRow = (i64, i64, String, String, String, String);
     let row: Option<WatchRow> = db!(conn.query_row(
-        "SELECT t.rev,t.gen,a.attempt_id,t.project_id,s.scope_json,c.workspace_json,c.process_identity_json
+        "SELECT t.rev,t.gen,a.attempt_id,t.project_id,s.scope_json,c.workspace_json
          FROM tasks t
          JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
          JOIN task_custody_with_workspace c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
-         JOIN task_runtime_intents s ON s.op_id=(SELECT i.op_id FROM task_runtime_intents i
+         JOIN task_assignment_history s ON s.op_id=(SELECT i.op_id FROM task_assignment_history i
             WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id AND i.kind='start'
             ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1)
          WHERE t.id=?1 AND t.kind='change' AND t.status='running'
            AND a.role='executor' AND a.status='running' AND a.authorized_rev=t.rev
-           AND s.state='applied' AND s.source_state='open' AND c.process_identity_json IS NOT NULL
+           AND s.state='applied' AND EXISTS(SELECT 1 FROM agents g WHERE g.attempt_id=a.attempt_id AND g.token IS NOT NULL)
            AND json_extract(s.scope_json,'$.op_id')=s.op_id AND json_extract(s.scope_json,'$.rev')=s.rev
            AND c.stop_proof_json IS NULL AND c.workspace_id='task:'||a.attempt_id
            AND c.workspace_ready=1 AND c.workspace_state='ready'
-           AND NOT EXISTS(SELECT 1 FROM task_remote_runtimes r
-               WHERE r.swarm_task_id=a.task_id AND r.gen=a.gen AND r.attempt_id=a.attempt_id)
-           AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i
+           AND NOT EXISTS(SELECT 1 FROM task_assignment_history i
                WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
                  AND i.kind='stop' AND i.state IN ('planned','sending','unknown'))",
-        [task], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
+        [task], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
     ).optional());
-    let Some((revision, generation, attempt, project_id, scope_json, workspace_json, process_json)) =
-        row
-    else {
+    let Some((revision, generation, attempt, project_id, scope_json, workspace_json)) = row else {
         return Ok(None);
     };
     if crate::tasks::integration_control_pending(conn, task)? {
         return Ok(None);
     }
-    let runtime: CommandScope = runtime::decode_runtime_json(&scope_json)?;
+    let runtime: CommandScope = tasks::decode(&scope_json)?;
     runtime.validate()?;
-    let process: core::ProcessIdentity = runtime::decode_runtime_json(&process_json)?;
-    let workspace: TaskWorkspaceReadback = runtime::decode_runtime_json(&workspace_json)?;
+    let workspace: TaskWorkspaceReadback = tasks::decode(&workspace_json)?;
     let input = &workspace.preparation;
     let branch = runtime.workspace_branch(AttemptRole::Executor);
     if runtime.task != task
@@ -620,9 +695,6 @@ pub(crate) fn task_checkpoint_watch_on(
         || runtime.rev > revision
         || input.project != project_id
         || input.requested_branch != branch
-        || process.pid == 0
-        || process.start_time == 0
-        || process.host_boot_id.is_empty()
         || !ulid::Ulid::from_string(task).is_ok_and(|id| id.to_string() == task)
     {
         return Ok(None);
@@ -755,7 +827,7 @@ impl Store {
         let Some(encoded) = encoded else {
             return Ok(None);
         };
-        let workspace: TaskWorkspaceReadback = runtime::decode_runtime_json(&encoded)?;
+        let workspace: TaskWorkspaceReadback = tasks::decode(&encoded)?;
         Ok(workspace
             .worktree_identity
             .filter(|_| workspace.preparation.worktree_path == path))

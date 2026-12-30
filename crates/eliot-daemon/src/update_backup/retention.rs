@@ -4,8 +4,8 @@ use crate::{
     platform::data_dir::{OperatorLock, lock_retention},
     rpc_latency::{RetentionWait, StoreHandle},
 };
+use eliot_core::ExecutionScope;
 use eliot_core::api::OwnerWait;
-use eliot_core::{AttemptStatus, CommandScope, ExecutionScope};
 use serde_json::Value;
 use std::io::Seek;
 
@@ -197,18 +197,19 @@ fn settle_journal_retention(
     retention_ms: i64,
     policy: &eliot_core::SecretPolicy,
 ) -> Result<()> {
-    let retained_since = fs::symlink_metadata(plugins.join(name))
+    let expired = fs::symlink_metadata(plugins.join(name))
         .and_then(|metadata| metadata.modified())
-        .ok();
-    let wait = match retire_chain(root, plugins, name, last_part, store) {
+        .ok()
+        .is_none_or(|since| {
+            since.elapsed().unwrap_or_default().as_millis() >= retention_ms.max(0) as u128
+        });
+    let wait = match retire_chain(root, plugins, name, last_part, store, expired) {
         // A retired journal leaves no wait behind: the Envelope was only the
         // sweep cursor, never an Owner item.
         Ok(()) => return store.sync_wait(name, None),
         Err(error) if error.code == ErrorCode::OperatorBusy => return Err(error),
         Err(error) if error.code == ErrorCode::Busy => return Ok(()),
-        Err(error) if retained_since.is_none_or(|since| {
-            since.elapsed().unwrap_or_default().as_millis() >= retention_ms.max(0) as u128
-        }) =>
+        Err(error) if expired =>
         {
             OwnerWait {
                 reason: policy.redact_bounded(&format!("Runtime journal {name} is retained. {}", error.message), 1024),
@@ -309,7 +310,6 @@ fn restore_points(root: &Path) -> Result<BTreeMap<String, [PartIdentity; 2]>> {
 struct ReceiptKeys {
     commands: BTreeSet<String>,
     sources: BTreeMap<(String, i64, String), BTreeSet<String>>,
-    task_commands: Vec<journal::Sending>,
 }
 
 impl ReceiptKeys {
@@ -347,7 +347,7 @@ impl ReceiptKeys {
     }
 
     fn recheck(&self, store: &Store, binding: &Binding, revision: [u8; 32]) -> Result<()> {
-        let start = require_runtime_exit(store, binding)?;
+        require_runtime_exit(store, binding)?;
         let changed = || {
             Error::new(
                 ErrorCode::Busy,
@@ -356,12 +356,6 @@ impl ReceiptKeys {
         };
         if self.revision(store, binding)? != revision {
             return Err(changed());
-        }
-        // Turn control can depend on a terminal fact outside the start's own source.
-        for command in &self.task_commands {
-            if !prove_runtime_command(store, binding, start.as_ref(), command, true)? {
-                return Err(changed());
-            }
         }
         Ok(())
     }
@@ -373,6 +367,7 @@ fn retire_chain(
     name: &str,
     last_part: Option<u64>,
     store: &RetentionStore<'_>,
+    expired: bool,
 ) -> Result<()> {
     // Do not start a new proof during an update. This probe grants no
     // authority to mutate; every append and retirement enters separately.
@@ -404,6 +399,27 @@ fn retire_chain(
         }
         return store.sync_wait(name, None);
     }
+    if !resuming {
+        let mut base = lock_base(&path)?;
+        let binding = Binding::read(&mut base)?;
+        if matches!(binding.scope, ExecutionScope::TaskAttempt { .. }) {
+            // Migration 249 closed these writers. No Agent receipts exist for them.
+            if !expired {
+                return Ok(());
+            }
+            if binding.path(plugins)? != path {
+                return Err(restore_gap(
+                    "Task journal filename differs from its binding",
+                ));
+            }
+            let _operator = lock_retention(root)?;
+            for part in (0..=last_part).rev() {
+                fs::remove_file(part_path(plugins, name, part))
+                    .map_err(|error| io_error("remove old Task journal", error))?;
+            }
+            return sync_directory(plugins);
+        }
+    }
     // Discovery grants no custody. Compare both files of every restore point
     // again under the operator lock before each ACK or retirement.
     let coverage = restore_points(root)?;
@@ -427,7 +443,6 @@ fn retire_chain(
         }
         (receipt, None)
     } else {
-        drop(lock_base(&path)?);
         let hashes = (0..=last_part)
             .map(|part| hash_part(&part_path(plugins, name, part), &mut budget))
             .collect::<Result<_>>()?;
@@ -498,7 +513,7 @@ fn retire_chain(
         if let Some((keys, revision)) = live.as_ref() {
             keys.recheck(snapshot, &receipt.binding, *revision)
         } else {
-            require_runtime_exit(snapshot, &receipt.binding).map(|_| ())
+            require_runtime_exit(snapshot, &receipt.binding)
         }
     })?;
     recheck_files(resuming.then_some(&receipt))?;
@@ -532,7 +547,6 @@ fn prove_retirement(
     begin_repair: Option<&BeginRepair<'_>>,
 ) -> Result<Option<(Binding, ReceiptKeys)>> {
     let path = plugins.join(name);
-    let mut start = None;
     let witness = std::cell::OnceCell::new();
     let keys = std::cell::RefCell::new(ReceiptKeys::default());
     let mut repaired_ack = false;
@@ -548,7 +562,7 @@ fn prove_retirement(
                             "Runtime journal filename differs from its original binding",
                         ));
                     }
-                    start = require_runtime_exit(store, binding)?;
+                    require_runtime_exit(store, binding)?;
                     for backup in backups {
                         require_runtime_exit(&backup.store, binding)
                             .map_err(|error| backup_blocker(backup, error))?;
@@ -560,7 +574,7 @@ fn prove_retirement(
                 }
                 RestoreRecord::Command(command) => {
                     let require = |store| {
-                        if !prove_runtime_command(store, binding, start.as_ref(), command, true)? {
+                        if !prove_runtime_command(store, binding, command, true)? {
                             return Err(restore_gap(format!(
                                 "Missing terminal receipt for {} operation {}",
                                 command.method, command.op_id
@@ -572,14 +586,10 @@ fn prove_retirement(
                     for backup in backups {
                         require(&backup.store).map_err(|error| backup_blocker(backup, error))?;
                     }
-                    let mut keys = keys.borrow_mut();
-                    keys.commands.insert(command.op_id.clone());
-                    if start.is_some() && begin_repair.is_some() {
-                        keys.task_commands.push(command.clone());
-                    }
+                    keys.borrow_mut().commands.insert(command.op_id.clone());
                 }
                 RestoreRecord::Source {
-                    frame,
+                    frame: _,
                     batch,
                     receipt,
                 } => {
@@ -590,7 +600,7 @@ fn prove_retirement(
                             "Missing original Store receipt for source {source} batch {id}"
                         ))
                     };
-                    let live_ack = runtime_source_ack(store, start.as_ref(), batch, frame)?
+                    let live_ack = runtime_source_ack(store, batch)?
                         .filter(|ack| {
                             range.is_none_or(|range| (ack.first_seq, ack.last_seq) == range)
                         })
@@ -605,7 +615,7 @@ fn prove_retirement(
                                 )),
                             ));
                         }
-                        let ack = runtime_source_ack(&backup.store, start.as_ref(), batch, frame)
+                        let ack = runtime_source_ack(&backup.store, batch)
                             .map_err(|error| backup_blocker(backup, error))?;
                         if !ack.is_some_and(|ack| {
                             ack.cursor == live_ack.cursor
@@ -644,38 +654,26 @@ fn prove_retirement(
     Ok(Some((binding, keys)))
 }
 
-fn require_runtime_exit(store: &Store, binding: &Binding) -> Result<Option<CommandScope>> {
+fn require_runtime_exit(store: &Store, binding: &Binding) -> Result<()> {
     let identity = format!("{:?}, start {}", binding.scope, binding.start_op_id);
-    let start = prove_runtime_start(store, binding, &identity)?;
-    let closed = match &binding.scope {
-        ExecutionScope::AgentGeneration {
-            agent_id,
-            generation,
-        } => {
-            let ended = store.get_agent(agent_id)?.is_some_and(|agent| {
-                agent.generation > *generation
-                    || (agent.generation == *generation && agent.state.is_terminal())
-            });
-            ended && store.has_owned_exit_and_reader_drain(agent_id, *generation)?
-        }
-        ExecutionScope::TaskAttempt { .. } => {
-            let scope = start.as_ref().expect("verified Task start");
-            store.task_source_runtime(scope)?.as_ref() == Some(scope)
-                && store.task_runtime_intent(scope)?.is_some_and(|intent| {
-                    intent.attempt.status == AttemptStatus::Stopped
-                        && intent.workspace.as_ref().is_some_and(|workspace| {
-                            matches!(&workspace.stop_proof, Some(eliot_store::TaskStopProof::ProcessExited { identity, .. })
-                                if intent.process_identity.as_ref() == Some(identity))
-                        })
-                })
-        }
+    let ExecutionScope::AgentGeneration {
+        agent_id,
+        generation,
+    } = &binding.scope
+    else {
+        return Ok(());
     };
-    if !closed {
+    prove_runtime_start(store, binding, &identity)?;
+    let ended = store.get_agent(agent_id)?.is_some_and(|agent| {
+        agent.generation > *generation
+            || (agent.generation == *generation && agent.state.is_terminal())
+    });
+    if !ended || !store.has_owned_exit_and_reader_drain(agent_id, *generation)? {
         return Err(restore_gap(format!(
             "Missing terminal custody receipt for {identity}"
         )));
     }
-    Ok(start)
+    Ok(())
 }
 
 fn backup_blocker(point: &RuntimeRestorePoint, error: Error) -> Error {
@@ -696,7 +694,7 @@ fn require_receipt_coverage(
         // cleanup completes. Apply the same closed-start check on both paths.
         let binding = &receipt.binding;
         let identity = format!("{:?}, start {}", binding.scope, binding.start_op_id);
-        let (_, closed) = restore_runtime_binding(store, binding, &identity)?;
+        let closed = restore_runtime_binding(store, binding, &identity)?;
         if !closed {
             return Err(restore_gap(format!(
                 "Restore point {id} does not prove the Runtime was already retired"

@@ -270,13 +270,13 @@ impl Store {
         let mut wip = self
             .connection
             .prepare_cached(
-                "SELECT i.gen,json_extract(i.wip_json,'$.commit'),
+                "SELECT a.gen,json_extract(a.wip_json,'$.commit'),
                             json_extract(c.workspace_json,'$.repo_common_dir')
-                 FROM task_runtime_intents i
+                 FROM task_attempts a
                  JOIN task_custody_with_workspace c USING (task_id, gen, attempt_id)
-                 WHERE i.task_id=?1 AND i.kind='stop' AND i.state='confirmed_absent'
-                   AND i.wip_json IS NOT NULL AND c.workspace_json IS NOT NULL
-                 ORDER BY i.gen DESC,i.updated_at DESC,i.op_id DESC LIMIT 1",
+                 WHERE a.task_id=?1 AND a.status IN ('stopped','failed','lost')
+                   AND a.wip_json IS NOT NULL AND c.workspace_json IS NOT NULL
+                 ORDER BY a.gen DESC,a.updated_at DESC LIMIT 1",
             )
             .map_err(sql_error!())?;
         let mut merged = self

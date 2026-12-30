@@ -8,115 +8,21 @@ fn task_fact_digest(
     canonical::digest(&json!({ "kind": method, "scope": scope, "request": request }))
 }
 
-pub(super) fn validate_task_credential_digest(digest: &str) -> Result<()> {
-    if !core::is_lowercase_hex(digest, 64) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "Task Attempt credential digest must be lowercase SHA-256",
-        ));
-    }
-    Ok(())
-}
-
 impl Store {
-    /// Authenticate the stable Attempt credential, then resolve the currently
-    /// acknowledged input. A legacy rotated credential still names its own ACK.
-    pub fn task_credential_scope(&self, digest: &str) -> Result<CommandScope> {
-        validate_task_credential_digest(digest)?;
-        self.ensure_committed_reads()?;
-        Self::task_credential_scope_on(&self.connection, digest)
+    pub fn task_credential_scope(&self, agent: &str) -> Result<CommandScope> {
+        Self::task_credential_scope_on(&self.connection, agent)
     }
 
-    pub(super) fn task_credential_scope_on(
-        connection: &Connection,
-        digest: &str,
-    ) -> Result<CommandScope> {
-        let row: Option<(String, String, i64, i64, String)> = connection
-            .query_row(
-                "SELECT acknowledged.op_id,t.id,t.rev,t.gen,a.attempt_id
-                 FROM task_runtime_intents credential
-                 JOIN tasks t ON t.id=credential.task_id AND t.gen=credential.gen
-                    AND t.current_attempt_id=credential.attempt_id
-                 JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
-                    AND a.attempt_id=t.current_attempt_id
-                 JOIN task_runtime_intents acknowledged
-                    ON acknowledged.task_id=t.id AND acknowledged.gen=t.gen
-                    AND acknowledged.attempt_id=a.attempt_id AND acknowledged.rev=t.rev
-                 WHERE credential.credential_digest=?1
-                   AND (credential.kind='start' AND credential.state IN ('sending','unknown','applied')
-                        OR credential.kind='revision_changed' AND credential.state='applied')
-                   AND (acknowledged.op_id=credential.op_id OR
-                        acknowledged.kind='revision_changed' AND acknowledged.state='applied'
-                        AND CASE WHEN json_valid(acknowledged.reason)
-                            THEN json_extract(acknowledged.reason,'$.revision_input') END=1
-                        AND EXISTS(SELECT 1 FROM task_runtime_intents runtime
-                            WHERE runtime.op_id=acknowledged.source_runtime_id AND runtime.source_state='open'
-                              AND runtime.op_id=COALESCE(credential.source_runtime_id,credential.op_id)))
-                   AND NOT EXISTS(
-                       SELECT 1 FROM task_runtime_intents newer
-                       WHERE newer.task_id=t.id AND newer.gen=t.gen AND newer.attempt_id=a.attempt_id
-                         AND newer.rev=t.rev AND newer.kind IN ('start','revision_changed')
-                         AND (newer.created_at,newer.op_id)>(acknowledged.created_at,acknowledged.op_id))
-                 LIMIT 1",
-                [digest],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        let Some((op_id, task, rev, r#gen, attempt_id)) = row else {
-            // A live edit bumps the Task revision while the same Attempt stays
-            // current; the old turn must end before the new input arrives. A
-            // replaced or stopped Attempt keeps the opaque denial below so a
-            // foreign credential learns nothing.
-            let edited: Option<i64> = connection
-                .query_row(
-                    "SELECT t.rev FROM task_runtime_intents credential
-                     JOIN tasks t ON t.id=credential.task_id AND t.gen=credential.gen
-                        AND t.current_attempt_id=credential.attempt_id
-                     JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
-                        AND a.attempt_id=t.current_attempt_id
-                     WHERE credential.credential_digest=?1 AND credential.kind='start'
-                       AND t.rev>credential.rev AND a.authorized_rev=t.rev
-                       AND t.status IN ('claimed','running')
-                       AND a.status IN ('starting','running')
-                     LIMIT 1",
-                    [digest],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            if let Some(rev) = edited {
-                return Err(Error::new(
-                    ErrorCode::StaleRevision,
-                    format!(
-                        "Task was edited to revision {rev}; nothing was accepted. End this turn now so the new definition can be delivered.",
-                    ),
-                ));
-            }
-            return Err(Error::new(
+    pub(super) fn task_credential_scope_on(conn: &Connection, agent: &str) -> Result<CommandScope> {
+        let scope = task_agent_scope_on(conn, agent)?.ok_or_else(|| {
+            Error::new(
                 ErrorCode::AuthenticationFailed,
-                "Task Attempt credential is not authorized",
-            ));
-        };
-        let scope = CommandScope {
-            op_id,
-            task,
-            rev,
-            r#gen,
-            attempt_id,
-        };
-        require_current_task_scope_on(connection, &scope)?;
+                "Task Agent generation has ended",
+            )
+        })?;
+        require_current_task_scope_on(conn, &scope)?;
         Ok(scope)
     }
-
     pub fn task_fact_replay_scope(
         &self,
         credential_digest: &str,
@@ -133,31 +39,15 @@ impl Store {
         method: &str,
         request: &TaskFactRequest,
     ) -> Result<Option<CommandScope>> {
-        let mut statement = db!(conn.prepare_cached(
-            "SELECT scope.scope_json,a.digest FROM task_admissions a
-             JOIN task_runtime_intents credential ON credential.task_id=a.task_id
-                  AND credential.gen=json_extract(a.receipt,'$.scope.gen')
-                  AND credential.attempt_id=json_extract(a.receipt,'$.scope.attempt_id')
-             JOIN task_runtime_intents scope ON scope.task_id=credential.task_id
-                  AND scope.gen=credential.gen AND scope.attempt_id=credential.attempt_id
-                  AND scope.rev=json_extract(a.receipt,'$.scope.rev')
-             WHERE a.id=?1 AND a.method=?2 AND a.principal='task-runtime'
-               AND credential.credential_digest=?3 AND scope.kind IN ('start','revision_changed')",
-        ));
-        let rows = db!(statement
-            .query_map(params![request.id, method, credential_digest], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-            }));
-        for row in rows {
-            let (raw, digest) = db!(row);
-            let scope = runtime::decode_runtime_json::<CommandScope>(&raw)?;
-            if task_fact_digest(&scope, method, request)?.as_slice() == digest {
-                return Ok(Some(scope));
-            }
-        }
-        Ok(None)
+        let Some(scope) = task_agent_scope_on(conn, credential_digest)? else {
+            return Ok(None);
+        };
+        let digest = task_fact_digest(&scope, method, request)?;
+        let recorded:bool=db!(conn.query_row(
+           "SELECT EXISTS(SELECT 1 FROM task_admissions WHERE id=?1 AND method=?2 AND digest=?3 AND task_id=?4)",
+           params![request.id,method,digest,scope.task],|r|r.get(0)));
+        Ok(recorded.then_some(scope))
     }
-
     /// Admit one authenticated runtime fact and append its scoped Event in the
     /// same Store transaction as the idempotent receipt.
     pub fn submit_task_fact(
@@ -186,17 +76,7 @@ impl Store {
                         "Task Attempt credential changed before submission",
                     ));
                 }
-                let revision_required: bool = db!(tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM task_runtime_intents
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND state='applied'
-                       AND kind='revision_changed' AND
-                       CASE WHEN json_valid(reason) THEN json_extract(reason,'$.revision_input') END=1)",
-                    params![scope.task, scope.r#gen, scope.attempt_id],
-                    |row| row.get(0),
-                ));
-                if request.rev.is_some_and(|rev| rev != scope.rev)
-                    || (revision_required && request.rev.is_none())
-                {
+                if request.rev.is_some_and(|rev|rev!=scope.rev) || (scope.rev>1 && request.rev.is_none()) {
                     return Err(Error::new(ErrorCode::StaleRevision,
                         format!("Task result must name acknowledged revision {}", scope.rev)));
                 }
@@ -286,4 +166,20 @@ impl Store {
             Ok(Change { value, events })
         })
     }
+}
+
+pub(super) fn task_agent_scope_on(conn: &Connection, key: &str) -> Result<Option<CommandScope>> {
+    let Some((agent, generation)) = key.split_once('#') else {
+        return Ok(None);
+    };
+    let id = parse_agent_id(agent)?;
+    let live: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND generation=?2 AND token IS NOT NULL)",
+        params![id, generation],
+        |r| r.get(0)
+    ));
+    if !live {
+        return Ok(None);
+    }
+    agent_task_scope_on(conn, id)
 }

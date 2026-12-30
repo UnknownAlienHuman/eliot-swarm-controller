@@ -223,12 +223,7 @@ pub(super) const TASK_PEERS: &str = "
     FROM tasks t JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
       AND a.attempt_id=t.current_attempt_id AND a.authorized_rev=t.rev
       AND a.status IN ('starting','running')
-    JOIN task_runtime_intents i ON i.op_id=(
-        SELECT candidate.op_id FROM task_runtime_intents candidate
-        WHERE candidate.task_id=t.id AND candidate.gen=t.gen AND candidate.attempt_id=a.attempt_id
-          AND candidate.rev=t.rev AND candidate.kind IN ('start','revision_changed')
-        ORDER BY candidate.created_at DESC,candidate.op_id DESC LIMIT 1
-    ) AND (i.state='applied' OR (i.kind='start' AND i.state IN ('sending','unknown')))";
+    JOIN agents g ON g.attempt_id=a.attempt_id AND g.token IS NOT NULL";
 
 pub(super) fn peer_role_matches(row: &rusqlite::Row<'_>) -> Result<bool> {
     let role: eliot_core::AttemptRole =

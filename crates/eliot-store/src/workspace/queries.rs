@@ -429,25 +429,7 @@ impl Store {
         }
 
         // Materialize Task start, stop and WIP evidence for the same Workspace rows.
-        let task_tables_exist = ["task_attempts", "task_attempt_custody"]
-            .into_iter()
-            .map(|table| {
-                connection
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                        [table],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(sql_error!())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if task_tables_exist[0] != task_tables_exist[1] {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Task workspace custody schema is incomplete",
-            ));
-        }
-        if task_tables_exist[0] {
+        if db!(connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_attempts')",[],|row|row.get::<_,bool>(0))){
             let export_pending_exists: bool = connection
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='export_pending')",

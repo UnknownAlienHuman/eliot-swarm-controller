@@ -1370,13 +1370,10 @@ fn publication_removal_on(conn: &Connection, row: &GitResource) -> Result<Public
            AND x.attempt_id=COALESCE(CASE WHEN p.task_id=t.id THEN json_extract(p.input,'$.author.attempt_id')
                     ELSE json_extract(p.input,'$.train.members[#-1].candidate.author.attempt_id') END,
                     json_extract(p.input,'$.scope.attempt_id'))
-         JOIN task_attempt_custody c ON c.task_id=x.task_id AND c.gen=x.gen AND c.attempt_id=x.attempt_id
-         JOIN workspaces w ON w.id=c.workspace_id AND w.agent IS NULL AND w.repo_common_dir=p.common_dir
+         JOIN workspaces w ON w.id=x.workspace_id AND w.agent IS NULL AND w.repo_common_dir=p.common_dir
          WHERE a.id=?1 AND p.id=?2 AND t.id=?3 AND p.new_oid=?4 AND p.observed_oid=p.new_oid
            AND x.status IN ('stopped','parked','lost') AND w.target_generation=a.generation
            AND (x.status<>'lost' OR x.native_work='confirmed_absent')
-           AND NOT EXISTS (SELECT 1 FROM task_runtime_intents i WHERE i.task_id=x.task_id
-                AND i.gen=x.gen AND i.attempt_id=x.attempt_id AND i.state IN ('planned','sending','unknown'))
            AND p.state='done' AND p.outcome IN ('published','checkpoint_published') AND p.sender_armed=0 AND p.sender_process IS NULL
            AND (a.generation<t.gen OR t.status IN ('done','cancelled'))
            AND (?7 OR (w.phase='removed' AND EXISTS (

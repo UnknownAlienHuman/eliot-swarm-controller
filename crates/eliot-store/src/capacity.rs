@@ -248,7 +248,7 @@ fn restart_resume_base_eligibility() -> String {
 #[derive(Clone, Copy)]
 pub(super) struct StartupRecovery {
     pub through: i64,
-    resume: bool,
+    pub(super) resume: bool,
 }
 
 /// An exact retained generation that can still Resume keeps priority even
@@ -1041,13 +1041,11 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// Whether any managed Agent turn or Task attempt is in flight, including
+    /// Whether any managed Agent turn is in flight, including
     /// a dispatched turn-starting command whose turn is not yet observed, an
     /// unknown turn of a live generation, and an unresolved send whose
     /// turn has not been associated. Reads only indexed Agent state, open
-    /// commands, unknown turns and Task attempt status. A Task attempt that
-    /// only waits for an Owner decision is not in flight; a live process, an
-    /// open send or an active stop still is.
+    /// commands and unknown turns. Tasks use the same Agent state as chats.
     pub fn has_active_work(&self) -> Result<bool> {
         self.connection
             .query_row(
@@ -1067,49 +1065,7 @@ impl Store {
                                JOIN commands c ON c.target = a.id AND c.generation = a.generation
                                WHERE a.state = 'idle' AND a.observe_only = 0
                                  AND c.state IN ('accepted', 'queued', 'dispatched', 'unknown')
-                                 AND c.state = 'unknown' AND c.verb = 'send' AND c.turn_id IS NULL)
-                     OR EXISTS(SELECT 1 FROM task_attempts a INDEXED BY task_attempts_account_occupied
-                               WHERE a.status IN ('starting', 'running', 'stopping', 'lost')
-                                 AND a.status <> 'lost'
-                                 -- Power only; capacity is still reserved.
-                                 -- Each operation independently observed family exit.
-                                 -- The redundant 'lost' value matches the partial
-                                 -- index predicate verbatim so SQLite can prove
-                                 -- the index applies; it changes no outcome.
-                                 AND NOT (a.status='stopping' AND EXISTS(
-                                   SELECT 1 FROM tasks t JOIN task_attempt_custody c
-                                     ON c.task_id=t.id AND c.gen=t.gen AND c.attempt_id=t.current_attempt_id
-                                   WHERE t.id=a.task_id AND t.gen=a.gen AND t.current_attempt_id=a.attempt_id
-                                     AND t.status='cancelled' AND c.stop_proof_json IS NULL
-                                     AND c.process_identity_json IS NOT NULL
-                                     AND c.custody_namespace=(SELECT namespace FROM custody_binding WHERE singleton=1)
-                                     AND NOT EXISTS(SELECT 1 FROM task_remote_runtimes r
-                                       WHERE r.swarm_task_id=t.id AND r.gen=t.gen AND r.attempt_id=c.attempt_id)
-                                     AND NOT EXISTS(SELECT 1 FROM task_runtime_intents p
-                                       WHERE p.task_id=t.id AND p.gen=t.gen AND p.attempt_id=c.attempt_id
-                                         AND p.kind='start' AND p.state IN ('planned','sending','unknown'))
-                                     AND (SELECT COUNT(DISTINCT p.kind) FROM task_runtime_intents p
-                                       WHERE p.task_id=t.id AND p.gen=t.gen AND p.attempt_id=c.attempt_id
-                                         AND ((p.kind='start' AND p.state='applied' AND p.source_state='open')
-                                           OR (p.kind='stop' AND p.state='unknown'))
-                                         AND CASE WHEN json_valid(p.reason)
-                                           THEN json_extract(p.reason,'$.wait.owner_wait') IS 1 END)=2))
-                                 -- An Attempt whose start waits for the Owner runs
-                                 -- nothing: parking proved no sender and no Runtime
-                                 -- Job, dispatch holds all its intents, and no
-                                 -- Runtime process is recorded.
-                                 AND NOT (
-                                   EXISTS(SELECT 1 FROM task_runtime_intents p
-                                          WHERE p.state IN ('planned','sending','unknown')
-                                            AND p.state <> 'planned'
-                                            AND p.task_id = a.task_id AND p.gen = a.gen
-                                            AND p.attempt_id = a.attempt_id AND p.kind = 'start'
-                                            AND (CASE WHEN json_valid(p.reason)
-                                                 THEN json_extract(p.reason, '$.wait.owner_wait') END) IS 1)
-                                   AND NOT EXISTS(SELECT 1 FROM task_attempt_custody c
-                                          WHERE c.task_id = a.task_id AND c.gen = a.gen
-                                            AND c.attempt_id = a.attempt_id
-                                            AND c.process_identity_json IS NOT NULL)))",
+                                 AND c.state = 'unknown' AND c.verb = 'send' AND c.turn_id IS NULL)",
                 [],
                 |row| row.get(0),
             )
@@ -1377,24 +1333,12 @@ pub(super) fn reserve_tx(
     }))
 }
 
-// Admission and release must agree even for Lost Attempts with no native work.
-macro_rules! occupied_attempt {
-    () => {
-        "status IN ('starting','running','stopping','lost')
-         AND NOT (budget_charge='released' AND native_work='confirmed_absent')"
-    };
-}
-
 pub(super) fn attempt_account_tx(tx: &Transaction<'_>, id: &str) -> Result<Option<String>> {
-    tx.prepare_cached(concat!(
-        "SELECT json_extract(route_binding_json,'$.account_id') FROM task_attempts
-         WHERE attempt_id=?1 AND ",
-        occupied_attempt!()
-    ))
-    .map_err(sql_error!())?
-    .query_row([id], |row| row.get(0))
-    .optional()
-    .map_err(sql_error!())
+    tx.prepare_cached("SELECT routing_account FROM agents WHERE attempt_id=?1")
+        .map_err(sql_error!())?
+        .query_row([id], |row| row.get(0))
+        .optional()
+        .map_err(sql_error!())
 }
 
 pub(super) fn released_attempt_tx(
@@ -1412,7 +1356,10 @@ pub(super) fn released_attempt_tx(
     account_release_tx(tx, &account, now).map(Some)
 }
 
-/// Reservations, process-only generations and Attempts are disjoint.
+/// Reservations and process-only generations are disjoint. Tasks count only
+/// through their linked Agent row, never again as a Task Attempt reservation.
+/// A linked replacement can discount only its exact reservation; its process
+/// witnesses still match that reservation and must not put it back in the count.
 pub(super) fn require_account_room(
     conn: &Connection,
     account: &str,
@@ -1425,18 +1372,28 @@ pub(super) fn require_account_room(
     } else {
         limits.max_live - limits.reserve
     };
-    let (agent, generation, attempt) = match requested {
+    let requested_agent = match requested {
         Some(CapacityIdentity::AgentGeneration {
             agent_id,
             generation,
-        }) => (Some(agent_id), Some(generation), None),
-        Some(CapacityIdentity::TaskAttempt(id)) => (None, None, Some(id)),
-        None => (None, None, None),
+        }) => Some((*agent_id, *generation)),
+        Some(CapacityIdentity::TaskAttempt(id)) => conn
+            .query_row(
+                "SELECT id,generation FROM agents WHERE attempt_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error!())?,
+        None => None,
     };
+    let (agent, generation) = requested_agent.map_or((None, None), |(agent, generation)| {
+        (Some(agent), Some(generation))
+    });
     // Keep the Account on the outer loop. In binary order '#'..'$' spans
     // exactly one Agent's owner prefix, including all retained generations.
     let mut statement = conn
-        .prepare_cached(concat!(
+        .prepare_cached(
             "WITH reservations AS NOT MATERIALIZED (
                  SELECT id, capacity_generation AS generation FROM agents
                  WHERE routing_account = :account AND capacity_generation IS NOT NULL
@@ -1446,10 +1403,6 @@ pub(super) fn require_account_room(
                  WHERE a.routing_account = :account AND p.state IN ('running','unknown')
                    AND p.owner >= 'agent:a' || a.id || '#' AND p.owner < 'agent:a' || a.id || '$'
                    AND gen IS NOT a.capacity_generation
-             ), attempts AS NOT MATERIALIZED (
-                 SELECT attempt_id FROM task_attempts
-                 WHERE json_extract(route_binding_json,'$.account_id') = :account
-                   AND ", occupied_attempt!(), "
              )
              SELECT CASE
                  WHEN :agent IS NOT NULL AND EXISTS (
@@ -1457,17 +1410,13 @@ pub(super) fn require_account_room(
                      UNION ALL
                      SELECT 1 FROM process_only WHERE id = :agent AND gen = :generation
                  ) THEN 1
-                 WHEN :attempt IS NOT NULL AND EXISTS (
-                     SELECT 1 FROM attempts WHERE attempt_id = :attempt
-                 ) THEN 1
                  ELSE (SELECT count(*) FROM (
                      SELECT 1 FROM reservations
-                     UNION ALL SELECT 1 FROM attempts
                      UNION ALL SELECT 1 FROM (SELECT DISTINCT id, gen FROM process_only)
                      LIMIT :allowance
                  )) < :allowance
              END",
-        ))
+        )
         .map_err(sql_error!())?;
     let room: bool = statement
         .query_row(
@@ -1476,7 +1425,6 @@ pub(super) fn require_account_room(
                 ":allowance": i64::try_from(allowance).unwrap_or(i64::MAX),
                 ":agent": agent,
                 ":generation": generation,
-                ":attempt": attempt,
             },
             |row| row.get(0),
         )

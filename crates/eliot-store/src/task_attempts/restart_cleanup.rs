@@ -8,8 +8,7 @@ macro_rules! released_task_workspace {
         "((t.status IN ('done','cancelled') OR
             (c.gen<t.gen AND (a.role<>'executor' OR EXISTS (
                 SELECT 1 FROM task_attempts newer
-                JOIN task_attempt_custody nc USING(task_id,gen,attempt_id)
-                JOIN workspaces nw ON nw.id=nc.workspace_id
+                JOIN workspaces nw ON nw.id=newer.workspace_id
                 WHERE newer.task_id=c.task_id AND newer.gen>c.gen AND newer.gen<=t.gen
                   AND newer.role='executor' AND nw.phase='ready'
                   AND nw.agent IS NULL AND nw.target_generation=newer.gen))
@@ -88,41 +87,13 @@ macro_rules! cleanup_gate_park {
     };
 }
 
-// An ordinary cleanup cannot settle this Attempt's parked Start or its
-// independently scheduled Stop. Either blocks task_cleanup_workspace_on.
 macro_rules! custody_blocked_cleanup {
     () => {
-        concat!("(", ordinary_cleanup_park!("agent_not_quiescent"), "
-           AND j.sender_started IS 0 AND c.stop_proof_json IS NULL
-           AND t.status='cancelled' AND t.gen=c.gen AND t.current_attempt_id IS c.attempt_id
-           AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.reason')
-               IS 'task_custody_unproven'
-           AND ((c.process_identity_json IS NULL
-             AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.next_at_ms') IS NULL
-             AND EXISTS (SELECT 1 FROM task_runtime_intents parked
-               WHERE parked.state IN ('planned','sending','unknown') AND parked.state<>'planned'
-                 AND parked.task_id=c.task_id AND parked.gen=c.gen AND parked.attempt_id=c.attempt_id
-                 AND parked.kind='start'
-                 AND (CASE WHEN json_valid(parked.reason)
-                           THEN json_extract(parked.reason,'$.wait.owner_wait') END) IS 1))
-           OR (c.process_identity_json IS NOT NULL
-             AND json_extract(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.owner_action') IS NULL
-             AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes rr
-               WHERE rr.swarm_task_id=c.task_id AND rr.gen=c.gen AND rr.attempt_id=c.attempt_id)
-             AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
-               WHERE pending.task_id=c.task_id AND pending.gen=c.gen AND pending.attempt_id=c.attempt_id
-                 AND pending.kind='start' AND pending.state IN ('planned','sending','unknown'))
-             -- The Stop itself must either own the wait after family exit
-             -- or have a real retry clock, even when overdue.
-             AND EXISTS (SELECT 1 FROM task_runtime_intents stop
-               WHERE stop.state IN ('planned','sending','unknown') AND stop.state='unknown'
-                 AND stop.task_id=c.task_id AND stop.gen=c.gen AND stop.attempt_id=c.attempt_id
-                 AND stop.kind='stop' AND CASE WHEN json_valid(stop.reason) THEN
-                   json_extract(stop.reason,'$.wait.owner_wait') IS 1 OR (
-                     json_type(t.counters,'$.waits.task-custody:' || c.attempt_id || '.value.next_at_ms') IS 'integer'
-                     AND json_type(stop.reason,'$.wait.retry_at_ms') IS 'integer'
-                     AND json_extract(stop.reason,'$.wait.retry_at_ms')>stop.updated_at)
-                   END))))")
+        concat!(
+            "(",
+            ordinary_cleanup_park!("agent_not_quiescent"),
+            " AND j.sender_started IS 0 AND EXISTS (SELECT 1 FROM task_attempts active WHERE active.attempt_id=c.attempt_id AND active.status IN ('starting','running','stopping')))"
+        )
     };
 }
 
@@ -161,7 +132,7 @@ macro_rules! task_workspace_cleanups {
     FROM task_custody_with_workspace c
     JOIN tasks t ON t.id=c.task_id
     JOIN task_attempts a ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
-    JOIN task_runtime_intents i ON ", $start, "
+    JOIN task_assignment_history i ON ", $start, "
     LEFT JOIN integration_steps j ON j.id=(
         SELECT s.id FROM integration_steps s WHERE s.task_id=t.id AND s.gen=c.gen AND s.kind='cleanup'
           AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id
@@ -176,7 +147,7 @@ macro_rules! task_workspace_cleanups {
           AND json_extract(retained.admissions,'$.restart_clean_release') IS NOT NULL
       ) OR EXISTS (
         SELECT 1 FROM task_attempts successor
-        JOIN task_runtime_intents next_start ON next_start.task_id=successor.task_id
+        JOIN task_assignment_history next_start ON next_start.task_id=successor.task_id
           AND next_start.gen=successor.gen AND next_start.attempt_id=successor.attempt_id
           AND next_start.kind='start' AND next_start.state='planned' AND next_start.rev=t.rev
         JOIN task_custody_with_workspace successor_c ON successor_c.task_id=successor.task_id
@@ -218,7 +189,7 @@ macro_rules! task_workspace_cleanups {
                   AND json_extract(e.data,'$.scope.attempt_id')=s.analyst_attempt_id
                   AND json_extract(e.data,'$.verdict_id')=json_extract(s.verdict,'$.request.id')
                   AND json_extract(e.data,'$.status')='ready')))
-          AND NOT EXISTS (SELECT 1 FROM task_runtime_intents pending
+          AND NOT EXISTS (SELECT 1 FROM task_assignment_history pending
             WHERE pending.task_id=c.task_id AND pending.gen=c.gen AND pending.attempt_id=c.attempt_id
               AND pending.kind IN ('start','stop','readback','revision_changed')
               AND pending.state IN ('planned','sending','unknown'))
@@ -230,7 +201,7 @@ macro_rules! task_workspace_cleanups {
 
 pub(crate) const TASK_WORKSPACE_CLEANUPS: &str = task_workspace_cleanups!(
     "i.op_id=(
-        SELECT s.op_id FROM task_runtime_intents s WHERE s.task_id=c.task_id AND s.gen=c.gen
+        SELECT s.op_id FROM task_assignment_history s WHERE s.task_id=c.task_id AND s.gen=c.gen
           AND s.attempt_id=c.attempt_id AND s.kind='start' ORDER BY s.created_at,s.rev,s.op_id LIMIT 1)"
 );
 
@@ -248,33 +219,14 @@ pub(crate) fn task_restart_clean_release_eligible_on(
     task_rev: i64,
 ) -> Result<bool> {
     prior_scope.validate()?;
-    let Some(prior) = runtime::load_task_runtime_intent_on(conn, prior_scope)? else {
-        return Ok(false);
-    };
-    let Some(workspace) = prior.workspace.as_ref() else {
+    let Some(workspace) = Store::task_workspace_custody_on(conn, prior_scope)? else {
         return Ok(false);
     };
     if workspace.scope != *prior_scope
-        || prior.intent_kind != TaskIntentKind::Start
-        || workspace.attempt.role != AttemptRole::Executor
         || !workspace.ready
-        || workspace.state != "ready"
-        || !(matches!(
-            prior.attempt.status,
-            AttemptStatus::Stopped | AttemptStatus::Parked
-        ) || prior.attempt.status == AttemptStatus::Lost
-            && prior.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
+        || workspace.attempt.role != AttemptRole::Executor
+        || !launch::task_writer_stopped_on(conn, &prior_scope.attempt_id)?
     {
-        return Ok(false);
-    }
-    let stopped = match (&workspace.stop_proof, &prior.process_identity) {
-        (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) => {
-            identity == recorded
-        }
-        (Some(TaskStopProof::ConfirmedAbsent { .. }), None) => true,
-        _ => false,
-    };
-    if !stopped {
         return Ok(false);
     }
     let Some(input) = workspace.preparation.as_ref() else {
@@ -284,17 +236,14 @@ pub(crate) fn task_restart_clean_release_eligible_on(
     let Some(binding) = binding else {
         return Ok(false);
     };
-    if binding.branch.is_none()
-        || !binding.matches_workspace(input, &input.base_oid)
-        || prior.project_id != workspace.project_id
-    {
+    if binding.branch.is_none() || !binding.matches_workspace(input, &input.base_oid) {
         return Ok(false);
     }
 
     let current: Option<(i64, i64, String, String, Option<String>)> = db!(conn
         .query_row(
             "SELECT t.rev,t.gen,t.current_attempt_id,t.status,
-           (SELECT i.scope_json FROM task_runtime_intents i
+           (SELECT i.scope_json FROM task_assignment_history i
             WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=t.current_attempt_id
               AND i.kind='start' AND i.state='planned' AND i.rev=t.rev
             ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1)
@@ -318,7 +267,7 @@ pub(crate) fn task_restart_clean_release_eligible_on(
     {
         return Ok(false);
     }
-    let replacement_scope: CommandScope = runtime::decode_runtime_json(&scope_json)?;
+    let replacement_scope: CommandScope = tasks::decode(&scope_json)?;
     if replacement_scope.task != prior_scope.task
         || replacement_scope.rev != rev
         || replacement_scope.r#gen != generation
@@ -326,16 +275,18 @@ pub(crate) fn task_restart_clean_release_eligible_on(
     {
         return Ok(false);
     }
-    let Some(replacement) = runtime::load_task_runtime_intent_on(conn, &replacement_scope)? else {
+    let Some(replacement) = load_task_attempt_on(
+        conn,
+        &replacement_scope.task,
+        replacement_scope.attempt_id.clone(),
+    )?
+    else {
         return Ok(false);
     };
-    if replacement.intent_kind != TaskIntentKind::Start
-        || replacement.dispatch_state != TaskDispatchState::Planned
-        || replacement.attempt.role != AttemptRole::Executor
-        || replacement.attempt.status != AttemptStatus::Starting
-        || replacement.attempt.authorized_rev != rev
-        || replacement.project_id != prior.project_id
-        || replacement.workspace.is_some()
+    if replacement.role != AttemptRole::Executor
+        || replacement.status != AttemptStatus::Starting
+        || replacement.authorized_rev != rev
+        || Store::task_workspace_custody_on(conn, &replacement_scope)?.is_some()
         || !analysis::restart_clean_applied_on(conn, &replacement_scope, prior_scope.r#gen)?
     {
         return Ok(false);
@@ -357,7 +308,7 @@ pub(crate) fn task_restart_clean_release_eligible_on(
         return Ok(false);
     }
     let open_effect: bool = db!(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
+        "SELECT EXISTS(SELECT 1 FROM task_assignment_history i
          WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3
            AND i.kind IN ('start','stop','readback','revision_changed')
            AND i.state IN ('planned','sending','unknown'))",
@@ -389,7 +340,7 @@ pub(crate) fn task_restart_clean_release_authorization_on(
     }
     let successor_scope_json: Option<String> = db!(conn
         .query_row(
-            "SELECT i.scope_json FROM tasks t JOIN task_runtime_intents i
+            "SELECT i.scope_json FROM tasks t JOIN task_assignment_history i
            ON i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=t.current_attempt_id
          WHERE t.id=?1 AND t.rev=?2 AND t.status IN ('claimed','running')
            AND i.kind='start' AND i.state='planned' AND i.rev=t.rev
@@ -401,7 +352,7 @@ pub(crate) fn task_restart_clean_release_authorization_on(
     let Some(successor_scope_json) = successor_scope_json else {
         return Ok(None);
     };
-    let successor_scope: CommandScope = runtime::decode_runtime_json(&successor_scope_json)?;
+    let successor_scope: CommandScope = tasks::decode(&successor_scope_json)?;
     let verdict: Option<(i64, String, String)> = db!(conn
         .query_row(
             "SELECT s.gen,s.analyst_attempt_id,json_extract(s.verdict,'$.request.id')
@@ -451,33 +402,14 @@ pub(crate) fn task_restart_clean_release_authorization_valid_on(
     {
         return Ok(false);
     }
-    let Some(prior) = runtime::load_task_runtime_intent_on(conn, prior_scope)? else {
-        return Ok(false);
-    };
-    let Some(workspace) = prior.workspace.as_ref() else {
+    let Some(workspace) = Store::task_workspace_custody_on(conn, prior_scope)? else {
         return Ok(false);
     };
     if workspace.scope != *prior_scope
-        || prior.intent_kind != TaskIntentKind::Start
-        || workspace.attempt.role != AttemptRole::Executor
         || !workspace.ready
-        || workspace.state != "ready"
-        || !(matches!(
-            prior.attempt.status,
-            AttemptStatus::Stopped | AttemptStatus::Parked
-        ) || prior.attempt.status == AttemptStatus::Lost
-            && prior.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent)
+        || workspace.attempt.role != AttemptRole::Executor
+        || !launch::task_writer_stopped_on(conn, &prior_scope.attempt_id)?
     {
-        return Ok(false);
-    }
-    let stopped = match (&workspace.stop_proof, &prior.process_identity) {
-        (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) => {
-            identity == recorded
-        }
-        (Some(TaskStopProof::ConfirmedAbsent { .. }), None) => true,
-        _ => false,
-    };
-    if !stopped {
         return Ok(false);
     }
     let Some(input) = workspace.preparation.as_ref() else {
@@ -486,21 +418,11 @@ pub(crate) fn task_restart_clean_release_authorization_valid_on(
     let Some(binding) = super::tasks::task_launch_binding_on(conn, &prior_scope.task)? else {
         return Ok(false);
     };
-    if binding.branch.is_none()
-        || !binding.matches_workspace(input, &input.base_oid)
-        || prior.project_id != workspace.project_id
-    {
+    if binding.branch.is_none() || !binding.matches_workspace(input, &input.base_oid) {
         return Ok(false);
     }
-    let Some(successor) =
-        runtime::load_task_runtime_intent_on(conn, &authorization.successor_scope)?
-    else {
-        return Ok(false);
-    };
-    if successor.intent_kind != TaskIntentKind::Start
-        || successor.attempt.role != AttemptRole::Executor
-        || successor.project_id != prior.project_id
-        || successor.workspace.is_some()
+    let successor = &authorization.successor_scope;
+    if Store::task_workspace_custody_on(conn, successor)?.is_some()
         || !analysis::restart_clean_applied_on(
             conn,
             &authorization.successor_scope,
@@ -532,7 +454,7 @@ pub(crate) fn task_restart_clean_release_authorization_valid_on(
         |row| row.get(0),
     ));
     let open_effect: bool = db!(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
+        "SELECT EXISTS(SELECT 1 FROM task_assignment_history i
          WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3
            AND i.kind IN ('start','stop','readback','revision_changed')
            AND i.state IN ('planned','sending','unknown'))",

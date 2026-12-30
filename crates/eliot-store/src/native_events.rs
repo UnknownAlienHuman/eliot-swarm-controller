@@ -549,6 +549,27 @@ pub(super) fn persist_effects(
     };
     let mut command_events = Vec::new();
     let mut provider_events = Vec::new();
+    if native_event.kind == "session.ready"
+        && let Some(assignment) = task_attempts::agent_task_scope_on(tx, agent_num)?
+    {
+        provider_events.extend(task_attempts::agent_start_result_tx(
+            tx,
+            &assignment,
+            None,
+            now,
+        )?);
+    }
+    if native_event.kind == "turn.unknown"
+        && native_event.data["reason"] == core::limits::NATIVE_TERMINAL_UNCONFIRMED_REASON
+        && let Some(assignment) = task_attempts::agent_task_scope_on(tx, agent_num)?
+    {
+        provider_events.extend(task_attempts::lost_assignment_tx(
+            tx,
+            &assignment,
+            true,
+            now,
+        )?);
+    }
     if native_event.kind == "turn.usage" {
         persist_late_turn_usage(scope)?;
     }
@@ -634,6 +655,16 @@ pub(super) fn persist_effects(
                             status.as_deref(),
                         )
                     });
+                    if terminal_outcome == TurnOutcome::Success
+                        && let Some(assignment) = task_attempts::agent_task_scope_on(tx, agent_num)?
+                    {
+                        provider_events.extend(task_attempts::settle_observed_report_tx(
+                            tx,
+                            &assignment,
+                            turn_id,
+                            now,
+                        )?);
+                    }
                     command_events.extend(settle_acknowledged_interrupts_tx(
                         tx,
                         agent_num,

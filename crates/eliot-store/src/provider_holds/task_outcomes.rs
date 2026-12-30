@@ -12,11 +12,13 @@ pub(crate) fn task_route_hold_on(
         "SELECT scope,retry_after FROM provider_holds
          WHERE (scope IN (?1,?2) OR mapped_scope IN (?1,?2))
            AND NOT EXISTS (
-             SELECT 1 FROM task_runtime_intents probe
-             JOIN tasks t ON t.id=probe.task_id AND t.rev=probe.rev AND t.gen=probe.gen
-                 AND t.current_attempt_id=probe.attempt_id AND t.status='running'
-             WHERE probe.op_id=provider_holds.task_probe_op AND probe.scope_json=?3
-               AND probe.state IN ('planned','sending','applied')
+             SELECT 1 FROM task_attempts probe
+             JOIN tasks t ON t.id=probe.task_id AND t.rev=probe.authorized_rev
+                 AND t.gen=probe.gen AND t.current_attempt_id=probe.attempt_id
+                 AND t.status='running'
+             WHERE probe.start_op_id=provider_holds.task_probe_op
+               AND json_extract(?3,'$.task')=probe.task_id
+               AND json_extract(?3,'$.attempt_id')=probe.attempt_id
            )
          ORDER BY CASE WHEN scope=?1 OR mapped_scope=?1 THEN 0 ELSE 1 END,
                   scope LIMIT 1",
@@ -190,10 +192,10 @@ pub(crate) fn read_task_turn_outcomes(
     let mut statement = connection
         .prepare_cached(
             "SELECT seq,data FROM events WHERE seq>?1 AND kind='turn.completed'
-          AND source='runtime' AND task_id IS NOT NULL AND native_id IS NOT NULL
+          AND (source='runtime' OR agent IS NOT NULL) AND task_id IS NOT NULL AND native_id IS NOT NULL
          UNION ALL
          SELECT seq,json_set(data,'$.outcome','failure') FROM events
-          WHERE seq>?1 AND kind='turn.notice' AND source='runtime'
+          WHERE seq>?1 AND kind='turn.notice' AND (source='runtime' OR agent IS NOT NULL)
             AND task_id IS NOT NULL AND native_id IS NOT NULL AND current=1
             AND json_extract(data,'$.kind')='error' AND json_extract(data,'$.origin')='provider'
             AND json_type(data,'$.will_retry')='false'
@@ -217,25 +219,6 @@ pub(crate) fn read_task_turn_outcomes(
         Ok((seq, outcome))
     })
     .collect()
-}
-
-pub(crate) fn task_turn_start_receipt_pending(
-    tx: &Connection,
-    turn: &TaskTurnOutcome,
-) -> Result<bool> {
-    tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
-         JOIN task_attempt_custody c ON c.attempt_id=i.attempt_id
-         JOIN tasks t ON t.id=i.task_id
-         WHERE i.op_id=?1 AND ((c.turn_start_state='sending' AND c.turn_id IS NULL)
-           OR (c.turn_id<>?3 AND EXISTS (SELECT 1 FROM task_detector_steers s
-               WHERE s.attempt_id=i.attempt_id AND s.state='sending')))
-           AND t.current_attempt_id=i.attempt_id AND t.rev=?2
-           AND c.process_identity_json IS NOT NULL AND c.stop_proof_json IS NULL)",
-        params![turn.runtime_id, turn.scope.rev, turn.turn_id],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
 }
 
 pub(crate) fn record_task_launch_hold_tx(
@@ -273,8 +256,8 @@ pub(crate) fn record_task_launch_hold_tx(
     let retry_after = if spawn_refused {
         let refused_starts = tx
             .query_row(
-                "SELECT COUNT(*) FROM task_runtime_intents
-             WHERE task_id=?1 AND kind='start' AND state='refused'",
+                "SELECT COUNT(*) FROM task_attempts
+             WHERE task_id=?1 AND status='lost'",
                 [task],
                 |row| row.get(0),
             )
@@ -302,15 +285,6 @@ pub(crate) fn record_task_launch_hold_tx(
     })
 }
 
-pub(crate) fn settle_absent_task_probe_tx(
-    tx: &Transaction<'_>,
-    hold: &str,
-    scope: &core::CommandScope,
-    now: i64,
-) -> Result<core::Event> {
-    reschedule_task_probe_tx(tx, hold, scope, false, &task_probe_policy(tx)?, now, None)
-}
-
 pub(crate) fn apply_task_turn_outcome_tx(
     tx: &Transaction<'_>,
     seq: i64,
@@ -322,31 +296,26 @@ pub(crate) fn apply_task_turn_outcome_tx(
     // MIN(seq) otherwise favors walking all turn.started events in seq order.
     let route: Option<(String, bool, bool, i64, Option<i64>, bool)> = tx.query_row(
         "SELECT a.route_binding_json,
-           t.status='running' AND a.role='executor' AND t.rev=?6 AND t.gen=i.gen
-             AND t.current_attempt_id IS i.attempt_id AND a.authorized_rev=t.rev,
-           a.role IN ('manager','reviewer','analyst') AND t.rev=?6 AND t.gen=i.gen
-             AND t.current_attempt_id IS i.attempt_id AND a.authorized_rev=t.rev
+           t.status='running' AND a.role='executor' AND t.rev=?6 AND t.gen=a.gen
+             AND t.current_attempt_id IS a.attempt_id AND a.authorized_rev=t.rev,
+           a.role IN ('manager','reviewer','analyst') AND t.rev=?6 AND t.gen=a.gen
+             AND t.current_attempt_id IS a.attempt_id AND a.authorized_rev=t.rev
              AND a.status='running' AND (
                (a.role='manager' AND t.status='held' AND t.held_reason='children')
                OR (a.role='reviewer' AND t.status='review')
                OR (a.role='analyst' AND t.status='held' AND t.held_reason='analysis')),
-           i.created_at,
+           a.updated_at,
            (SELECT MIN(e.seq) FROM events e INDEXED BY events_task_runtime_native
-            WHERE e.task_id=i.task_id AND e.task_gen=i.gen
-            AND e.attempt_id=i.attempt_id AND e.runtime_id=i.op_id AND e.source='runtime'
+            WHERE e.task_id=a.task_id AND e.task_gen=a.gen
+            AND e.attempt_id=a.attempt_id AND e.runtime_id=a.start_op_id AND (e.source='runtime' OR e.agent IS NOT NULL)
             AND e.kind='turn.started' AND e.current=1 AND e.native_id IS NOT NULL
             AND json_extract(e.data,'$.turn_id')=?5),
-           c.attempt_id IS NOT NULL
-         FROM task_runtime_intents i
-         JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
-         JOIN tasks t ON t.id=i.task_id
-         LEFT JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
-           AND ((c.turn_id=?5 AND c.turn_start_state='applied')
-             OR (c.turn_id IS NULL AND c.turn_start_state='unknown' AND ?7=i.op_id
-               AND EXISTS(SELECT 1 FROM provider_holds WHERE task_probe_op=i.op_id)))
-         WHERE i.op_id=?1 AND i.task_id=?2 AND i.gen=?3 AND i.attempt_id=?4 AND i.kind='start'",
-        params![outcome.runtime_id, scope.task, scope.r#gen, scope.attempt_id,
-            outcome.turn_id, scope.rev, scope.op_id],
+           EXISTS(SELECT 1 FROM agents g WHERE g.attempt_id=a.attempt_id)
+         FROM task_attempts a
+         JOIN tasks t ON t.id=a.task_id
+         WHERE a.start_op_id=?1 AND a.task_id=?2 AND a.gen=?3 AND a.attempt_id=?4",
+         params![outcome.runtime_id, scope.task, scope.r#gen, scope.attempt_id,
+             outcome.turn_id, scope.rev],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
     ).optional().map_err(sql_error!())?;
     let Some((route, current, auxiliary, started_at, start_seq, bound)) = route else {
@@ -515,16 +484,12 @@ pub(crate) fn held_executors_on(conn: &Connection) -> Result<Vec<(core::CommandS
     // the redundant IN list matches the partial index predicate verbatim,
     // which is what lets SQLite prove the index applies.
     let mut statement = db!(conn.prepare_cached(
-        "SELECT i.op_id,t.id,t.rev,t.gen,a.attempt_id,a.route_binding_json
-         FROM task_attempts a INDEXED BY task_attempts_account_occupied
+        "SELECT a.start_op_id,t.id,t.rev,t.gen,a.attempt_id,a.route_binding_json
+         FROM task_attempts a
          JOIN tasks t ON t.id=a.task_id AND t.gen=a.gen AND t.current_attempt_id=a.attempt_id
            AND t.rev=a.authorized_rev
-         JOIN task_runtime_intents i ON i.op_id=(
-             SELECT op_id FROM task_runtime_intents
-              WHERE task_id=a.task_id AND gen=a.gen AND attempt_id=a.attempt_id
-               AND kind='start' AND state='applied' ORDER BY created_at DESC,op_id DESC LIMIT 1)
-         WHERE a.role='executor' AND a.status='running' AND t.status='running'
-           AND a.status IN ('starting','running','stopping','lost')"
+          WHERE a.role='executor' AND a.status='running' AND t.status='running'
+            AND a.start_op_id IS NOT NULL"
     ));
     let mut rows = db!(statement.query([]));
     let mut affected = Vec::new();

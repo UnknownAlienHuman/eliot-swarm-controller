@@ -125,13 +125,7 @@ pub(super) fn settled_plan_child_subtree_on(
             "SELECT EXISTS(SELECT 1 FROM task_attempts a WHERE a.task_id=?1
               AND NOT (a.status='stopped' OR (a.status='lost' AND a.native_work='confirmed_absent')
                 OR (a.status='parked' AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='done')
-                  AND EXISTS(SELECT 1 FROM task_attempt_custody c
-                    WHERE c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
-                      AND c.stop_proof_json IS NOT NULL))))
-              OR EXISTS(SELECT 1 FROM task_runtime_intents WHERE task_id=?1
-                AND state IN ('planned','sending','unknown')
-                AND NOT (state='planned' AND kind IN ('start','revision_changed')
-                    AND EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='cancelled')))
+                  AND a.stop_proof_json IS NOT NULL)))
               OR EXISTS(SELECT 1 FROM check_runs WHERE task_id=?1 AND status IN ('queued','running'))
               OR EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND (plan_pending_id IS NOT NULL OR status='integrating'))",
             [id],

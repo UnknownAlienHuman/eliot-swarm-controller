@@ -12,12 +12,7 @@ impl Store {
     ) -> Result<Option<TaskRoleAdmission<TaskVerdictSubject>>> {
         self.ensure_committed_reads()?;
         let state = load_task_execution_state_on(&self.connection, task)?;
-        // A live reviewer whose turn ended unknown still holds its slot,
-        // but the admission below stops it first through the ordinary Stop
-        // and reassigns after proof.
-        if !review_slot_available(&self.connection, &state)?
-            && detector::reviewer_unknown_turn_on(&self.connection, &state)?.is_none()
-        {
+        if !review_slot_available(&self.connection, &state)? {
             return Ok(None);
         }
         let review = require_review_input(&self.connection, &state)?;
@@ -41,11 +36,7 @@ impl Store {
     ) -> Result<Vec<Event>> {
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &scope.task)?;
-            // A live reviewer whose turn ended unknown is stopped through
-            // the ordinary Stop first; after proof the admission below
-            // assigns the next independent route. A verdict that arrived
-            // before the stop counts; one after it does not.
-            let mut events = detector::settle_reviewer_turn_unknown_tx(tx, &state, now)?;
+            let mut events = Vec::new();
             if state.rev != scope.rev
                 || state.r#gen != scope.r#gen
                 || !review_slot_available(tx, &state)?
@@ -186,7 +177,7 @@ impl Store {
             )
             .optional());
         let Some(VerdictReceipt::Recorded { verdict, .. }) =
-            receipt.as_deref().map(decode_runtime_json).transpose()?
+            receipt.as_deref().map(tasks::decode).transpose()?
         else {
             return Ok(None);
         };
@@ -511,7 +502,7 @@ pub(crate) fn apply_review_gate_tx(
             task_held_resume_on(
                 tx,
                 &state,
-                &runtime::decode_runtime_json(&raw)?,
+                &tasks::decode(&raw)?,
                 format!("review-rejected-{}", request.id),
                 &format!(
                     "The Owner rejected the result. Address the findings before submitting done again.\n\n{reason}"
@@ -806,7 +797,9 @@ pub(crate) fn resolve_review_stop_tx(
         |row| Ok((row.get(0)?, row.get(1)?)),
     ));
     let escalate = repeated.is_some() || rejects >= 3;
-    let original = load_result_author_runtime(tx, &review.author)?;
+    let original = load_task_attempt_on(tx, &review.author.task, review.author.attempt_id.clone())?;
+    let resumable =
+        task_agent_on(tx, &review.author.attempt_id)?.is_some_and(|a| a.native_ref.is_some());
     let findings = review_findings(
         verdict.request.note.as_deref(),
         verdict.request.evidence.as_deref(),
@@ -817,14 +810,9 @@ pub(crate) fn resolve_review_stop_tx(
         .filter(|runtime| {
             !escalate
                 && !has_children
-                && runtime.attempt.role == AttemptRole::Executor
-                && runtime.attempt.status == AttemptStatus::Parked
-                && runtime
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|workspace| workspace.ready && workspace.stop_proof.is_some())
-                && runtime.native_scope.is_some()
-                && runtime.native_ref.is_some()
+                && runtime.role == AttemptRole::Executor
+                && runtime.status == AttemptStatus::Parked
+                && resumable
         })
         .map(|runtime| {
             let continuation = task_check_continuation_on(
@@ -835,7 +823,7 @@ pub(crate) fn resolve_review_stop_tx(
                     "Address the independent review findings, then submit done again.\n\n{findings}"
                 ),
             )?;
-            Ok::<_, Error>((runtime.attempt, continuation))
+            Ok::<_, Error>((runtime, continuation))
         })
         .transpose()?;
     let transition = reduce_task_execution(
@@ -902,30 +890,6 @@ fn same_finding_on_new_candidate(
         && (previous_base, previous_tree) != (current_base, current_tree)
         && previous.verdict_id != current.verdict_id
         && previous.signature == current.signature
-}
-
-fn load_result_author_runtime(
-    conn: &Connection,
-    author: &CommandScope,
-) -> Result<Option<TaskRuntimeIntent>> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT scope_json FROM task_runtime_intents
-         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='start'
-         ORDER BY created_at DESC,rev DESC,op_id DESC LIMIT 1",
-            params![author.task, author.r#gen, author.attempt_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let Some(raw) = raw else { return Ok(None) };
-    let scope: CommandScope = serde_json::from_str(&raw).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Stored result author start scope is invalid",
-        )
-    })?;
-    runtime::load_task_runtime_intent_on(conn, &scope)
 }
 
 fn review_findings(

@@ -135,10 +135,9 @@ mod writer {
 
     // Callers submit data. One acquisition consumes one operation.
     mod prepared {
-        use eliot_core::{BatchAck, CommandScope, Event, ProcessIdentity, Result, api::OwnerWait};
+        use eliot_core::{CommandScope, Event, Result, api::OwnerWait};
         use eliot_store::{
-            Change, NativeTurnProgress, PreparedTaskSourceBatch, PreparedTaskStop, RetentionBatch,
-            RetentionReport, Store, TaskTurnCapture, TaskWipPlan, TurnStallEvidence,
+            NativeTurnProgress, RetentionBatch, RetentionReport, Store, TaskWip, TurnStallEvidence,
         };
         use std::sync::{Mutex, TryLockError};
 
@@ -147,24 +146,10 @@ mod writer {
             fn commit(self, store: &mut Store, now: i64) -> Result<Self::Output>;
         }
 
-        impl Write for PreparedTaskStop {
-            type Output = Change<bool>;
-            fn commit(self, store: &mut Store, now: i64) -> Result<Self::Output> {
-                store.record_task_stop_proof(self, now)
-            }
-        }
-
-        impl Write for (PreparedTaskSourceBatch<'_>, Option<TaskTurnCapture>) {
-            type Output = Change<BatchAck>;
-            fn commit(self, store: &mut Store, now: i64) -> Result<Self::Output> {
-                store.put_prepared_task_batch(self.0, now, self.1)
-            }
-        }
-
-        impl Write for (&CommandScope, &ProcessIdentity, TaskWipPlan<'_>) {
+        impl Write for (&CommandScope, &TaskWip) {
             type Output = ();
             fn commit(self, store: &mut Store, _: i64) -> Result<()> {
-                store.plan_task_wip(self.0, self.1, self.2)
+                store.plan_task_wip(self.0, self.1)
             }
         }
 
@@ -207,7 +192,6 @@ mod writer {
 
         pub(crate) enum StallSubject<'a> {
             Agent(&'a str, i64),
-            Task(&'a CommandScope),
         }
 
         pub(crate) struct StallWrite<'a, T> {
@@ -240,12 +224,6 @@ mod writer {
                         self.evidence,
                         self.sampled_at,
                     ),
-                    StallSubject::Task(runtime) => store.record_task_turn_stall(
-                        runtime,
-                        &self.turn,
-                        self.evidence,
-                        self.sampled_at,
-                    ),
                 }
             }
         }
@@ -270,7 +248,6 @@ mod writer {
         use std::{
             collections::{BTreeMap, HashSet},
             future::Future,
-            time::Instant,
         };
 
         // The admission gate exposes explicit consistency checks, never a Store
@@ -284,7 +261,6 @@ mod writer {
         // These checks require a healthy writer and autocommit. Run their
         // SQL on a pooled autocommit reader and fence both sides of the read.
         ($s:ident, require_task_workspace_creation, $($arg:ident),*) => { $s.checked_read(|reader| reader.require_task_workspace_creation($($arg),*)) };
-        ($s:ident, check_task_turn_dispatch, $($arg:ident),*) => { $s.checked_read(|reader| reader.check_task_turn_dispatch($($arg),*)) };
         ($s:ident, recover_accepted_admission, $($arg:ident),*) => { $s.checked_read(|reader| reader.recover_accepted_admission($($arg),*)) };
         ($s:ident, next_task_export, $($arg:ident),*) => { $s.checked_read(|reader| reader.next_task_export($($arg),*)) };
         ($s:ident, $name:ident $(, $arg:ident)*) => { $s.snapshot()?.$name($($arg),*) };
@@ -326,14 +302,11 @@ mod writer {
             attention_owner_input_after(agent: &str, generation: i64, turn: &str, after: i64) -> Result<bool>;
             attention_owner_notice_exists(incident_id: &str) -> Result<bool>;
             attention_turn_step(agent: &str, generation: i64, turn: &str, step: &str, reason: Option<&str>) -> Result<Option<(i64, i64)>>;
-            authorize_task_runtime_dispatch(scope: &CommandScope, now: i64) -> Result<bool>;
             cargo_check_target_has_writer(cache_key: &str) -> Result<bool>;
             catalogue_auth_fingerprint() -> Result<String>;
             check_owner_decision(item: &OwnerInboxItemRef, action_id: &str, now: i64) -> Result<()>;
-            check_task_turn_dispatch(admission: &TaskTurnAdmission) -> Result<()>;
             command_still_stuck(subject: &str, reason: &str, now: i64) -> Result<bool>;
             current_workflow_policy() -> Result<AcceptedWorkflowPolicy>;
-            due_task_infra_probe(task: &str, now: i64) -> Result<Option<TaskInfraProbe>>;
             ensure_committed_reads() -> Result<()>;
             event_bounds() -> Result<eliot_core::api::EventsBoundsResponse>;
             #[cfg(windows)]
@@ -386,8 +359,6 @@ mod writer {
             restart_exited_agents(owned: &[(String, i64)]) -> Result<Vec<(String, i64)>>;
             restart_send_parked(id: &str) -> Result<bool>;
             restore_agent_source_ack(prepared: &PreparedSourceBatch, native_producer: Option<(&str, i64)>) -> Result<Option<BatchAck>>;
-            retained_owner_pause_for_stop(scope: &CommandScope, rev: i64) -> Result<bool>;
-            prove_task_stop_turn(scope: &CommandScope) -> Result<()>;
             session_ready_event(agent: &str, generation: i64) -> Result<Option<Event>>;
             superseded_check_writer(task: &str) -> Result<Option<TaskCheckRun>>;
             swarm_mail_receipt_matches_thread(id: &str, thread: &str) -> Result<bool>;
@@ -397,10 +368,6 @@ mod writer {
             task_definition(task_id: &str) -> Result<(TaskSummary, TaskDefinition)>;
             task_request_history(task: &str, rev: i64) -> Result<Option<eliot_store::TaskRequestHistory>>;
             task_execution_projection(task_id: &str) -> Result<(Option<TaskAttempt>, Option<ClaimBlocker>)>;
-            task_input_uses_current_source(scope: &CommandScope) -> Result<bool>;
-            task_runtime_intent(scope: &CommandScope) -> Result<Option<TaskRuntimeIntent>>;
-            task_source_runtime(scope: &CommandScope) -> Result<Option<CommandScope>>;
-            task_launch_binding(task: &str) -> Result<Option<TaskLaunchBinding>>;
             trigger_definition_at(trigger_id: &str, rev: i64) -> Result<TriggerDefinition>;
         }
         /// The only accepted first input is the one prepared for this exact
@@ -568,8 +535,6 @@ mod writer {
         };
     }
         delegated! {
-            admit_task_interrupt(principal: &str, request: &TaskInterruptRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskTurnAdmission>>;
-            admit_task_steer(principal: &str, request: &TaskSteerRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskTurnAdmission>>;
             cancel_task(principal: &str, request: &TaskCancelRequest, policy: &eliot_core::SecretPolicy; now) -> Result<Change<TaskMutationResponse>>;
             decide_task_gate(principal: &str, request: &TaskGateDecisionRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
             edit_task(principal: &str, request: &TaskEditRequest, scope_admission: Result<()>, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
@@ -671,7 +636,6 @@ mod writer {
             advance_context_notes_cursor(seq: i64) -> Result<()>;
             advance_task_infra_retry(task: &str, now: i64) -> Result<Vec<Event>>;
             apply_drained_task_plan(task_id: &str, now: i64) -> Result<Vec<Event>>;
-            apply_task_config(scope: &CommandScope, request: &eliot_core::api::CommandSubmitRequest, qualified_effort: &str, now: i64) -> Result<Change<eliot_core::api::CommandSubmitResponse>>;
             attach_chats(principal: &str, request: &ChatAttachRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
             background_wake_finish(id: &str, generation: i64, command_id: Option<&str>, final_state: &str, now: i64) -> Result<bool>;
             background_wake_mark_delivery_pending(id: &str, generation: i64, command_id: &str, verb: &str) -> Result<bool>;
@@ -680,10 +644,6 @@ mod writer {
             #[cfg(any(windows, target_os = "linux"))]
             arm_detached_task_check(run: &TaskCheckRun, process: &ProcessIdentity) -> Result<()>;
             begin_task_check(task: &str, run: &mut TaskCheckRun, environment_digest: &str, diagnostic_digest: &str, receipt: TaskCheckReceipt, now: i64) -> Result<bool>;
-            begin_task_detector_steer(steer: &TaskDetectorSteer, text: Result<String>, disk_blocker: Option<String>, now: i64) -> Result<Change<Option<eliot_core::TaskAttemptInitialSendParams>>>;
-            begin_task_initial_turn(scope: &CommandScope, turn_op_id: &str, text: Result<String>, now: i64) -> Result<Option<(String, eliot_core::TaskAttemptInitialSendParams)>>;
-            begin_task_start(scope: &CommandScope, sender_boot: Option<String>, now: i64) -> Result<bool>;
-            begin_task_stop(scope: &CommandScope, now: i64) -> Result<Option<CommandState>>;
             begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>, now: i64) -> Result<WorkspaceGitReservation>;
             bind_harness_auth_hold(harness: &str, scope: &str, updated_at: i64) -> Result<()>;
             cancel_handoff_input(principal: &str, request: &CommandCancelRequest, now: i64) -> Result<Change<CommandCancelResponse>>;
@@ -716,7 +676,6 @@ mod writer {
             finish_switch(work: &SwitchWork, facts: &BriefFacts, policy: &eliot_core::SecretPolicy, now: i64) -> Result<Change<SwitchResponse>>;
             group_by_content(principal: &str, request: &ChatGroupRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
             handoff(principal: &str, request: &HandoffRequest, policy: &eliot_core::SecretPolicy, owner_process: Option<&OwnerProcess>, facts: &BriefFacts, now: i64) -> Result<HandoffAdmission>;
-            hold_task_provider_auth(scope: &CommandScope, now: i64) -> Result<Vec<Event>>;
             import_update_commit(attempt: &str, now: i64) -> Result<Option<Event>>;
             launch_project_manager(request: &ProjectAssignmentLaunchRequest, prepared: Result<(CommandSubmission, Option<WorkspacePreparationInput>)>, owner_process: Option<&OwnerProcess>, now: i64) -> Result<(Change<ProjectAssignmentResult>, Option<String>)>;
             var_set(principal: &str, request: &VarSetRequest, now: i64) -> Result<Change<VarSetResponse>>;
@@ -725,12 +684,9 @@ mod writer {
             maintain_task_provider_holds(now: i64, after: Option<String>) -> Result<Change<Option<String>>>;
             mark_lost_with_exit(agent: &str, generation: i64, now: i64, reason: &str, evidence: &AgentLossEvidence) -> Result<Vec<Event>>;
             mark_native_children_unavailable(producer: &str, producer_generation: i64, reason: &str, reader_closed: bool, now: i64) -> Result<Vec<Event>>;
-            mark_task_custody_unknown(scope: &CommandScope, kind: TaskIntentKind, now: i64) -> Result<Vec<Event>>;
             mark_task_infra_fixed(principal: &str, request: &TaskInfraFixedRequest, secrets: &eliot_core::SecretPolicy, now: i64) -> Result<Change<TaskMutationResponse>>;
-            mark_task_start_unknown(scope: &CommandScope, native_work: NativeWorkEvidence, now: i64) -> Result<Change<bool>>;
             note_harness_installed(harness: &str, version: Option<&str>, now: i64) -> Result<bool>;
             note_launch_wait(intent: &PendingLaunch, reason: LaunchWaitReason, route: Option<&str>, rejected: bool) -> Result<()>;
-            note_task_turn_send_failure(input: &eliot_core::TaskAttemptInitialSendParams, turn_op_id: &str, not_dispatched: bool, now: i64) -> Result<bool>;
             observe_processes(agent: &str, generation: i64, records: &[ProcessRecord], now: i64) -> Result<Vec<Event>>;
             observe_workspace_processes(agent: &str, target_generation: i64, snapshot: &ProcessSnapshot, now: i64) -> Result<Vec<Event>>;
             pause_unresolved_launch_probes(now: i64) -> Result<Vec<eliot_core::Event>>;
@@ -746,7 +702,6 @@ mod writer {
             record_integration_squash(id: &str, push_id: &str, new_oid: &str, now: i64) -> Result<(Vec<Event>, Option<String>)>;
             release_expired_integration_review_reservation(task: &str, now: i64) -> Result<Option<Event>>;
             refresh_merge_gates(now: i64) -> Result<Vec<Event>>;
-            plan_task_start_readback(start: &CommandScope, readback_op_id: &str, now: i64) -> Result<TaskRuntimeIntent>;
             prepare_provider_hold_recovery(plan: &ProviderHoldRecovery, now: i64) -> Result<Vec<eliot_core::Event>>;
             edit_project_owner_decision(principal: &str, request: &eliot_core::api::ProjectOwnerDecisionEdit, policy: &eliot_core::SecretPolicy, now: i64) -> Result<eliot_core::api::ProjectOwnerDecisionRevision>;
             project_transfer(request: &ProjectTransferRequest, launch: Option<Result<CommandSubmission>>, policy: &eliot_core::SecretPolicy, owner_process: Option<&OwnerProcess>, now: i64) -> Result<Change<ProjectTransferResult>>;
@@ -804,14 +759,11 @@ mod writer {
             set_source_health(update: SourceHealthUpdate, now: i64) -> Result<Change<SourceHealthUpdate>>;
             set_workspace_process_source_status(agent: &str, target_generation: i64, health: &str, closed: bool, now: i64) -> Result<Vec<Event>>;
             settle(id: &str, state: CommandState, outcome: Option<Value>, now: i64) -> Result<Change<Command>>;
-            settle_pending_aux_report(task_id: &str, now: i64) -> Result<Vec<Event>>;
             settle_historical_turn(captured: &HistoricalTurn, status: TurnResolveStatus, now: i64) -> Result<Vec<Event>>;
             settle_observe_detach(command_id: &str, result: Value, now: i64) -> Result<Change<Command>>;
             settle_recovered_turn(captured: &Agent, binding: &ActiveTurnRecovery, outcome: RecoveredTurn, now: i64) -> Result<Vec<Event>>;
             settle_stop_after_proven_exit(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
             settle_stopped(request: &SettleStoppedRequest, now: i64) -> Result<Change<SettleStoppedResponse>>;
-            settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, pre_native_exit: Option<(&ProcessIdentity, i64, bool)>, native_work: NativeWorkEvidence, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
-            settle_task_start_recovery(observed: &TaskRuntimeIntent, evidence: TaskStartRecovery<'_>, stop_op_id: &str, now: i64) -> Result<Change<bool>>;
             settle_unspawned_start(id: &str, outcome: Value, now: i64) -> Result<Change<Command>>;
             settle_workspace_cancel(stop_command: &str, start_command: &str, target_generation: i64, outcome: WorkspaceCancelOutcome, now: i64) -> Result<Change<WorkspacePreparation>>;
             settle_workspace_creation(command: &str, target_generation: i64, outcome: WorkspaceCreationOutcome, now: i64) -> Result<Change<WorkspacePreparation>>;
@@ -823,6 +775,12 @@ mod writer {
             submit_restart_resume(request: SubmitCommand, continuation_brief: bool, now: i64) -> Result<Admission>;
             submit_task_fact(scope: &CommandScope, credential_digest: &str, kind: TaskFactKind, request: &TaskFactRequest, committed_diff: Result<()>, now: i64) -> Result<Change<TaskFactReceipt>>;
             submit_task_verdict(scope: &CommandScope, credential_digest: &str, request: &TaskVerdictRequest, now: i64) -> Result<Change<TaskMutationResponse>>;
+            control_task_agent(scope:&CommandScope,text:Option<(&str,bool)>,now:i64) -> Result<Admission>;
+            offer_task_mail(task:&str,delivery:&str,now:i64) -> Result<Option<Admission>>;
+            submit_task_agent(scope:&CommandScope,request:SubmitCommand,now:i64) -> Result<Admission>;
+            refuse_task_agent_start(scope:&CommandScope,code:&str,detail:&str,now:i64) -> Result<Vec<Event>>;
+            task_agent_exited(scope:&CommandScope,live_recovery:bool,now:i64) -> Result<Vec<Event>>;
+            finish_task_agent(scope:&CommandScope,now:i64) -> Result<Vec<Event>>;
             submit_with_context(principal: &str, request: CommandSubmission, preparation: Option<WorkspacePreparationInput>, context: SubmissionContext<'_>, now: i64) -> Result<Admission>;
             supersede_stale_task_checks(task: &str, now: i64) -> Result<()>;
             sync_runtime_journal_wait(scope: &eliot_core::ExecutionScope, blocked: bool, now: i64) -> Result<()>;
@@ -869,7 +827,6 @@ mod writer {
             hold_unsent_publication(id: &str, reason: &str, error: &Error;) -> Vec<Event>;
             wait_for_integration_origin(id: &str, reason: &str;) -> Vec<Event>;
             release_interrupted_harness_checks(now: i64) -> Vec<String>;
-            admit_live_task_mail(attached: &CommandScope, delivery: &str;) -> Option<(TaskTurnAdmission, TaskTurnAction)>;
             edit_extension_config(request: &ConfigEditRequest;) -> ConfigGetResponse;
             prepare_settings_history(previous_revision: Option<&str>, current_revision: &str, changed_sections: &[SettingsSection], author: &str; route_update: Option<SettingsRouteUpdate>) -> i64;
             reconcile_project_registrations(principal: &str, inputs: &[ProjectRegistrationInput];) -> bool;
@@ -926,15 +883,11 @@ mod writer {
             background_wake_prune(now: i64, limit: usize) -> usize;
             begin_integration_forge(id: &str, intent: &TaskForgeIntent, observed_main: &str, sender_boot: &str;) -> ();
             begin_task_cleanup_effect(id: &str, effect: TaskCleanupEffect, tip: (&str, Option<&str>, bool), boot: &str; update_accepted: bool) -> Change<bool>;
-            begin_task_stop(scope: &CommandScope;) -> Option<CommandState>;
             begin_git_removal(row: &GitResource, op: &str, boot: &str) -> ();
             bind_git_sender(op: &str, armed: bool, process: Option<&ProcessIdentity>) -> ();
             begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>;) -> WorkspaceGitReservation;
             begin_workspace_setup(command: &str, target_generation: i64, index: usize;) -> Change<WorkspacePreparation>;
             bind_startup_recovery(resume: bool) -> ();
-            bind_task_credential(scope: &CommandScope, digest: &str, instance: Option<&eliot_store::TaskInstanceBinding>) -> ();
-            #[cfg(windows)]
-            settle_task_instance_removal(scope: &CommandScope, binding: &eliot_store::TaskInstanceBinding) -> ();
             block_task_export(task_id: &str, rev: i64, reason: &str, notice_id: &str) -> ();
             claim_release(principal: &str, request: &ClaimReleaseRequest;) -> Change<ClaimReleaseResponse>;
             claim_set(principal: &str, request: &ClaimSetRequest;) -> Change<ClaimSetResponse>;
@@ -947,14 +900,11 @@ mod writer {
             commit_rule_coordination(prepared: PreparedRuleCoordination<'_>, limits: MailLimits;) -> RuleCoordinationDispatch;
             confirm_revoked_task_workspace(stop: &CommandScope, workspace_process: Option<&ProcessIdentity>, present: bool;) -> ();
             confirm_task_workspace(scope: &CommandScope, worktree_identity: Option<&str>;) -> ();
-            decide_task_stop_callback(callback: &TaskStopCallback, live_until: Instant, capture: Option<&TaskTurnCapture>) -> Change<TaskStopDecision>;
-            decide_task_stop_without_capture(callback: &TaskStopCallback, live_until: Instant) -> Option<Change<TaskStopDecision>>;
             defer_git_resource(id: &str, wait: &OwnerWait;) -> ();
             defer_harness_check_profile(harness: &str, reason: &str, now: i64) -> ();
             defer_provider_probe(expected: &ProviderHold; reason: &str) -> Vec<eliot_core::Event>;
             defer_task_cleanup(id: &str, reason: &str;) -> Vec<Event>;
             defer_task_done(task: &str, seq: i64, detail: &str;) -> ();
-            defer_task_runtime_intent(scope: &CommandScope, work: TaskIntentWork, detail: &str;) -> Vec<Event>;
             dispatch_interrupt_stop(interrupt_id: &str, runtime_unavailable: bool;) -> Option<Change<(Agent, Command)>>;
             edit_routes(request: &RoutesEditRequest;) -> Change<RoutesGetResponse>;
             edit_triggers(request: &TriggersEditRequest;) -> TriggersEditResponse;
@@ -969,9 +919,7 @@ mod writer {
             install_plugin_sources(agent: &str, generation: i64, start_command_id: &str, plan: &BTreeMap<String, String>;) -> ();
             mail_ack(principal: &str, request: &MailAckRequest;) -> Change<MailAckResponse>;
             mark_integration_ref_pending(id: &str, pending: bool) -> ();
-            mark_task_custody_unknown(scope: &CommandScope, kind: TaskIntentKind;) -> Vec<Event>;
             observe_processes(agent: &str, generation: i64, records: &[ProcessRecord], now: i64) -> Vec<Event>;
-            open_task_source(runtime: &CommandScope) -> ();
             plan_task_cleanup(candidate: &CommandScope; update_accepted: bool, cleanup_root: &str) -> Option<String>;
             park_task_cleanup_outside_root(id: &str, scope: &CommandScope, root: &str, path: &str;) -> Change<bool>;
             park_missing_task_repository(observed: &eliot_store::TaskCleanupStep;) -> Change<bool>;
@@ -980,7 +928,6 @@ mod writer {
             prune_owner_inbox_snoozes(rows: &[OwnerInboxItemRef];) -> ();
             put_batch(batch: PreparedSourceBatch;) -> BatchCommit;
             queue_worktree_edit_note(event: &Event, paths: &[ContextEditPath];) -> Change<Option<String>>;
-            rearm_task_planned_claims_on_boot(;) -> usize;
             reconcile_no_write_removal(workspace: &WorkspacePreparation, id: &str, proof: RemovalEvidence;) -> Change<bool>;
 
             #[cfg(windows)]
@@ -993,15 +940,8 @@ mod writer {
             record_task_check_stall(id: &str, check_id: &str, quiet_ms: u64, cpu_time_ns: u64, read_bytes: u64, written_bytes: u64, output_bytes: u64;) -> ();
             record_publication_failure(id: &str, reason: Option<&str>, error: &Error;) -> Vec<Event>;
             record_task_tip_archive(row: &GitResource;) -> ();
-            record_task_detector_after_exit(scope: &CommandScope, original: &CommandScope, exited: &ProcessIdentity, steer: &TaskDetectorSteer, turn_id: &str;) -> Vec<Event>;
             record_task_done_observation(submission: &TaskDoneSubmission, observation: TaskDoneObservation;) -> Vec<Event>;
             record_task_export(task_id: &str, rev: i64, oid: &str) -> ();
-            record_task_native_session(scope: &CommandScope, native_scope: &str, native_ref: &str, ready: bool;) -> Change<bool>;
-            record_task_resume(scope: &CommandScope, native_scope: &str, native_ref: &str;) -> Change<bool>;
-            record_task_runtime_process(scope: &CommandScope, identity: &ProcessIdentity;) -> ();
-            record_task_start_recovery_exit(start: &CommandScope, readback: &CommandScope, proof: &TaskStopProof) -> ();
-            record_task_terminal_after_exit(scope: &CommandScope, process: &ProcessIdentity, readback: &TaskTerminalReadback, native_outcome: Option<eliot_core::api::TurnResolveStatus>;) -> Option<Event>;
-            record_task_turn(scope: &CommandScope, turn_op_id: &str, turn_id: &str, stop_op_id: &str;) -> Change<bool>;
             recover_on_restart(runtime_readbacks: &[AgentRuntimeReadback];) -> Vec<Event>;
             reject_conflicting_follower(head_id: &str, ticket: i64, candidate: &TaskPublicationCandidate, main: &str, detail: &str;) -> Vec<Event>;
             release_project_manager(principal: &str, request: &ProjectAssignmentReleaseRequest;) -> Change<ProjectAssignmentResult>;
@@ -1011,7 +951,6 @@ mod writer {
             request_harness_login(harness: &str, revision: Option<&str>, manual: bool, supported: bool;) -> AuthLoginStatus;
             reserve_integration_custody(record: &IntegrationCustody) -> ();
             retain_launch_source_snapshot(id: &str, candidate: &serde_json::Value) -> serde_json::Value;
-            retain_task_stop_exit(scope: &CommandScope, proof: &TaskStopProof) -> ();
             retire_owner_batch(id: &str) -> ();
             select_trigger_slot(checkpoint: &TriggerCheckpointView, cursor: i64, source: TriggerSlotSource, matches: bool) -> Option<TriggerFiringView>;
             set_check_custody_wait(id: &str, waiting: bool;) -> ();
@@ -1022,14 +961,8 @@ mod writer {
             settle_integration_forge(id: &str, outcome: TaskForgeOutcome;) -> (Vec<Event>, Option<String>);
             settle_task_check(task: &str, completed: Option<(&TaskCheckRun, TaskCheckOutcome)>;) -> Vec<Event>;
             settle_task_cleanup_effect(id: &str, applied: bool;) -> Vec<Event>;
-            settle_task_detector_steer(steer: &TaskDetectorSteer, outcome: TaskDispatchState, turn_id: Option<&str>;) -> Vec<Event>;
-            settle_task_infra_probe(probe: &TaskInfraProbe, failure: Option<&str>;) -> Vec<Event>;
             settle_task_integration(id: &str, outcome: IntegrationOutcome, observed_oid: Option<&str>, detail: Option<&str>;) -> Vec<Event>;
-            settle_task_launch_refused(scope: &CommandScope, refusal: TaskLaunchRefusal<'_>, pre_native_exit: Option<(&ProcessIdentity, i64, bool)>, native_work: NativeWorkEvidence, stop_op_id: &str;) -> Change<bool>;
-            settle_task_revision(request: &eliot_core::TaskRevisionChangedParams;) -> ();
-            settle_task_start_adoption(start: &CommandScope, readback: &CommandScope, identity: &ProcessIdentity, session: &eliot_core::TaskNativeSession;) -> Change<bool>;
             settle_trigger(trigger_id: &str, firing: &TriggerFiringView, settlement: TriggerSettlement;) -> ();
-            settle_unsent_task_revision_input(runtime: &CommandScope, scope: &CommandScope, operation: &str, exited: bool;) -> bool;
             settle_work_commit(request: &WorkCommitRequest, item: &OwnerInboxItemRef, proof: &WorkCommitProof;) -> Value;
             settle_workspace_creation(command: &str, target_generation: i64, outcome: WorkspaceCreationOutcome;) -> Change<WorkspacePreparation>;
             settle_workspace_removal(command: &str, target_generation: i64, outcome: WorkspaceRemovalOutcome;) -> Change<WorkspacePreparation>;

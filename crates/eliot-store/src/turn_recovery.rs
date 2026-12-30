@@ -4,8 +4,8 @@ use super::*;
 mod historical;
 mod progress;
 pub use historical::{HistoricalTurn, HistoricalTurnCursor};
+pub(super) use progress::agent_stall_subject;
 pub use progress::{NativeTurnProgress, TurnStallEvidence};
-pub(super) use progress::{agent_stall_subject, task_stall_subject};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ActiveTurnRecovery {

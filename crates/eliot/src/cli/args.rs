@@ -1097,8 +1097,11 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         route: Option<String>,
     },
-    /// Deliver text to the current Task Attempt turn.
+    /// Steer the assigned Agent just like a chat.
     Steer {
+        /// End the current turn and send the text immediately.
+        #[arg(long)]
+        interrupt: bool,
         #[arg(value_name = "TASK_ID")]
         task_id: String,
         #[arg(value_name = "TEXT")]

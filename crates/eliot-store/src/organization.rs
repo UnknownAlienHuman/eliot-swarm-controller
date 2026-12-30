@@ -189,7 +189,7 @@ fn organization_roots(conn: &Connection, project: &str, archived: &str) -> Resul
             "SELECT m.agent FROM organization_membership m INDEXED BY organization_membership_project
              CROSS JOIN agents a ON a.id = m.agent
              WHERE m.project = ?1 AND a.parent IS NULL AND a.observe_only = 0
-               AND a.chat = 0 AND {archived}
+               AND a.chat = 0 AND a.attempt_id IS NULL AND {archived}
              ORDER BY m.agent LIMIT ?2",
         ))
         .map_err(sql_error!())?;
@@ -214,7 +214,7 @@ pub(super) fn retained_root_writers(
     let mut statement = conn
         .prepare_cached(&format!(
             "SELECT a.id FROM agents a WHERE a.parent IS NULL AND a.observe_only=0 AND a.chat=0
-               AND a.id IS NOT ?2
+               AND a.attempt_id IS NULL AND a.id IS NOT ?2
                AND EXISTS (
                    SELECT 1 FROM agents member WHERE member.observe_only=0
                    AND (member.id=a.id OR member.root=a.id)

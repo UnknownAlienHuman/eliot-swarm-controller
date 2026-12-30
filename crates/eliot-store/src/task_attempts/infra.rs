@@ -1,13 +1,12 @@
 //! Recovery of one retained Task infrastructure hold.
 
 use super::super::tasks::{
-    InfraRetry, InfraRetryKind, TASK_INFRA_FIXED_METHOD, TASK_INFRA_PROBES, TaskAdmissionOutcome,
-    admission_response, reset_task_infra_recovery_tx, task_infra_custody_open_on,
-    task_infra_retry_on, task_result_on, write_task_infra_retry_tx,
+    InfraRetry, InfraRetryKind, TASK_INFRA_FIXED_METHOD, TaskAdmissionOutcome, admission_response,
+    reset_task_infra_recovery_tx, task_infra_custody_open_on, task_infra_retry_on, task_result_on,
+    write_task_infra_retry_tx,
 };
-use super::runtime::decode_runtime_json;
 use super::*;
-use eliot_core::api::{ProjectRegistrationView, TaskInfraFixedRequest, TaskResult};
+use eliot_core::api::{TaskInfraFixedRequest, TaskResult};
 
 pub(crate) fn retain_infra_failure_tx(
     tx: &Transaction<'_>,
@@ -34,8 +33,7 @@ pub(crate) fn retain_infra_failure_tx(
     )
 }
 
-// A delivered report request followed by another finished turn is quality
-// evidence for the omission detector. An undelivered request is not.
+// Without a durable report, retain the ordinary Task infrastructure retry.
 pub(super) fn retain_aux_failure_tx(
     tx: &Transaction<'_>,
     attempt: &TaskAttempt,
@@ -47,74 +45,13 @@ pub(super) fn retain_aux_failure_tx(
     {
         return Ok(());
     }
-    let prefix = if attempt.role == AttemptRole::Manager {
-        detector::MANAGER_REQUEST
-    } else {
-        detector::ANALYST_REQUEST
-    };
-    let delivered: bool = db!(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_detector_steers s
-           JOIN task_counter_observations request ON request.source_seq=s.source_seq
-             AND request.attempt_id=s.attempt_id AND request.rev=?2
-           JOIN task_counter_observations o ON o.attempt_id=s.attempt_id
-             AND o.runtime_id=request.runtime_id AND o.native_turn_id<>request.native_turn_id
-             AND o.native_turn_id=s.applied_turn_id AND o.source_seq>s.source_seq
-           JOIN task_runtime_intents i ON i.op_id=?3 || o.source_seq
-             AND i.attempt_id=s.attempt_id AND i.rev=o.rev AND i.kind='stop'
-           WHERE s.attempt_id=?1 AND o.rev=?2 AND s.state='applied' AND s.op_id=?4 || s.source_seq)",
-        params![
-            attempt.id,
-            attempt.authorized_rev,
-            crate::tasks::MISSING_REPORT_STOP,
-            prefix,
-        ],
-        |row| row.get(0),
-    ));
-    if delivered {
-        write_task_infra_retry_tx(tx, &attempt.task, None)
-    } else {
-        retain_infra_failure_tx(tx, &attempt.task, attempt.authorized_rev, kind, now)
-    }
+    retain_infra_failure_tx(tx, &attempt.task, attempt.authorized_rev, kind, now)
 }
 
 pub(super) fn launch_failure_on(conn: &Connection, task: &str) -> Result<Option<(String, String)>> {
     Ok(task_infra_retry_on(conn, task)?
         .filter(|retry| retry.kind == InfraRetryKind::Launch)
         .and_then(|retry| retry.failed_profile))
-}
-
-pub struct TaskInfraProbe {
-    pub scope: CommandScope,
-    pub registration: Option<ProjectRegistrationView>,
-    deadline: i64,
-    reason: String,
-}
-
-fn due_probe(conn: &Connection, task: &str, now: i64) -> Result<Option<TaskInfraProbe>> {
-    let row = db!(conn
-        .query_row(
-            &format!(
-                "SELECT scope_json,project_id,deadline,reason FROM ({TASK_INFRA_PROBES})
-            WHERE task_id=?1 AND closed AND deadline<=?2"
-            ),
-            params![task, now],
-            |row| Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get(2)?,
-                row.get(3)?
-            )),
-        )
-        .optional());
-    row.map(|(scope, project, deadline, reason)| {
-        Ok(TaskInfraProbe {
-            scope: decode_runtime_json(&scope)?,
-            registration: super::super::projects::project_registration_tx(conn, &project)?,
-            deadline,
-            reason,
-        })
-    })
-    .transpose()
 }
 
 impl Store {
@@ -169,45 +106,6 @@ impl Store {
                     events,
                 })
             })
-        })
-    }
-
-    pub fn due_task_infra_probe(&self, task: &str, now: i64) -> Result<Option<TaskInfraProbe>> {
-        self.ensure_committed_reads()?;
-        due_probe(&self.connection, task, now)
-    }
-
-    pub fn settle_task_infra_probe(
-        &mut self,
-        probe: &TaskInfraProbe,
-        failure: Option<&str>,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        self.task_write(|tx| {
-            let Some(current) = due_probe(tx, &probe.scope.task, now)? else { return Ok(Vec::new()) };
-            if current.scope != probe.scope || current.deadline != probe.deadline || current.reason != probe.reason
-                || current.registration.as_ref().map(|p| p.revision) != probe.registration.as_ref().map(|p| p.revision)
-            {
-                return Ok(Vec::new());
-            }
-            if let Some(detail) = failure {
-                let mut reason = TaskIntentReason::read(Some(current.reason))?;
-                let wait = reason.wait.as_mut().ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task infrastructure probe lost its recorded cause"))?;
-                let failures = wait.infra_probe_failures.unwrap_or_default().saturating_add(1);
-                wait.workspace_base = true;
-                wait.infra_probe_failures = Some(failures);
-                wait.retry_at_ms = provider_holds::task_probe_at(now, failures, &provider_holds::task_probe_policy(tx)?);
-                wait.detail = detail.to_owned();
-                write_task_intent_reason_tx(tx, &probe.scope.op_id, &reason)?;
-                return Ok(Vec::new());
-            }
-
-            let request = TaskInfraFixedRequest {
-                id: Ulid::generate().to_string(), task_id: probe.scope.task.clone(), expected_rev: probe.scope.rev,
-            };
-            let response = recover_task_infra_tx(tx, &request, Some(InfraRetryKind::Launch), now)?;
-            let event = insert_task_event(tx, now, TASK_INFRA_FIXED_METHOD, &response.task_id, json!({"task_id":response.task_id,"rev":response.rev,"status":response.status,"probe":probe.scope.op_id}))?;
-            Ok(vec![event])
         })
     }
 
@@ -290,9 +188,13 @@ fn recover_aux_infra_tx(
     if kind == InfraRetryKind::Analysis
         && let Some(stop) = crate::tasks::analyst_report_repair_on(tx, task)?
     {
-        let mut reason = intents::task_intent_reason_on(tx, &stop)?;
-        reason.analysis_repair_pending = Some(false);
-        intents::write_task_intent_reason_tx(tx, &stop, &reason)?;
+        insert_task_event(
+            tx,
+            now,
+            "task.analyst_repaired",
+            task,
+            json!({"task_id":task,"stop_id":stop}),
+        )?;
         write_task_infra_retry_tx(tx, task, None)?;
         crate::tasks::sync_task_wait_tx(tx, task, Some("analysis"), now)?;
         return task_infra_response(tx, request);
@@ -409,7 +311,7 @@ fn recover_task_infra_tx(
             params![task, state.rev],
             |row| row.get::<_, String>(0)
         ));
-        task_held_resume_on(tx, &state, &decode_runtime_json(&definition)?, format!("infra-resume-{}", request.id),
+        task_held_resume_on(tx, &state, &tasks::decode(&definition)?, format!("infra-resume-{}", request.id),
             "The infrastructure hold was cleared. Continue this Task and submit its result again when ready.")?
             .filter(|(attempt, _)| state.current_attempt.as_ref() == Some(attempt) && attempt.authorized_rev == state.rev)
             .map(|(attempt, continuation)| (CommandScope {

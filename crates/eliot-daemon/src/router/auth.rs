@@ -84,66 +84,6 @@ impl Router {
         }
         let mut owner_peer = None;
         let authenticated = match kind {
-            "attempt" => {
-                let digest = eliot_core::api::sha256_hex(credential.as_bytes());
-                let interrupt_digest = digest.clone();
-                let interrupt_method = method.to_owned();
-                let router = self.clone();
-                let method = method.to_owned();
-                let snapshot = self
-                    .read_snapshot(move |store| {
-                        let mut payload = payload;
-                        let caller_field = eliot_core::rpc::task_caller_field(&method);
-                        let caller =
-                            caller_field.and_then(|key| payload.as_object_mut()?.remove(key));
-                        let scope = router.attempt_auth_scope(store, &method, &digest, &payload)?;
-                        if caller_field.is_some() {
-                            let intent = store.task_runtime_intent(&scope)?.ok_or_else(|| {
-                                Error::new(ErrorCode::StaleGeneration, "Task Attempt is unavailable")
-                            })?;
-                            let harness = &intent.attempt.route_binding.harness;
-                            let id = caller
-                                .as_ref()
-                                .and_then(|v| v.get(harness))
-                                .and_then(Value::as_str);
-                            if eliot_core::api::HarnessCapabilities::of(harness)
-                                .task_caller_identity
-                                .is_some()
-                                && (id.is_none() || id != intent.native_ref.as_deref())
-                            {
-                                return Err(Error::new(
-                                    ErrorCode::NotAllowed,
-                                    "Only the main session can submit this result. Report to your parent.",
-                                ));
-                            }
-                        }
-                        Ok((scope, digest, payload))
-                    })
-                    .await;
-                let (scope, digest, payload) = match snapshot {
-                    Ok(authenticated) => authenticated,
-                    Err(error) => {
-                        // A refused stale `task.done` means the executor works
-                        // on while a newer revision waits for its turn end.
-                        // The daemon ends that turn itself; anything else,
-                        // including reads and other refusal reasons, never
-                        // interrupts.
-                        if error.code == ErrorCode::StaleRevision && interrupt_method == "task.done"
-                        {
-                            let router = self.clone();
-                            tokio::spawn(async move {
-                                router.interrupt_stale_task_turn(interrupt_digest).await;
-                            });
-                        }
-                        return Err(error);
-                    }
-                };
-                self.inner
-                    .secrets
-                    .lock_recover()
-                    .insert(credential.to_owned());
-                Ok((Principal::Attempt(scope, digest), payload))
-            }
             "owner" => {
                 if secure_eq(credential, &self.inner.owner_token) {
                     owner_peer = self.inner.plugin_host.authorize_local_owner(peer).await?;
@@ -204,7 +144,8 @@ impl Router {
                 }
                 let lookup_id = id.to_owned();
                 let presented = credential.to_owned();
-                let agent = self
+                let method = method.to_owned();
+                let (agent, principal, payload) = self
                     .read_snapshot(move |store| {
                         let token = store.get_agent_token(&lookup_id, generation)?;
                         if !token
@@ -216,12 +157,31 @@ impl Router {
                                 "Agent credential is invalid or revoked",
                             ));
                         }
-                        store.get_agent(&lookup_id)?.ok_or_else(|| {
+                        let agent = store.get_agent(&lookup_id)?.ok_or_else(|| {
                             Error::new(
                                 ErrorCode::NotFound,
                                 format!("Agent {lookup_id} was not found"),
                             )
-                        })
+                        })?;
+                        let mut payload = payload;
+                        let principal = if store.agent_task_scope(eliot_core::parse_agent_id(&lookup_id)?)?.is_some() {
+                            if let Some(field) = eliot_core::rpc::task_caller_field(&method) {
+                                let caller = payload.as_object_mut().and_then(|args| args.remove(field));
+                                let native = caller.as_ref().and_then(|v| v.get(&agent.harness)).and_then(Value::as_str);
+                                if eliot_core::api::HarnessCapabilities::of(&agent.harness).task_caller_identity.is_some()
+                                    && (native.is_none() || native != agent.native_ref.as_deref())
+                                {
+                                    return Err(Error::new(ErrorCode::NotAllowed,
+                                        "Only the main session can submit this result. Report to your parent."));
+                                }
+                            }
+                            let key = format!("{lookup_id}#{generation}");
+                            let scope = Self::attempt_auth_scope(store, &method, &key, &payload)?;
+                            Principal::Attempt(scope, key)
+                        } else {
+                            Principal::Agent { id: lookup_id, generation }
+                        };
+                        Ok((agent, principal, payload))
                     })
                     .await?;
                 if agent.generation != generation || agent.is_terminal() {
@@ -246,13 +206,7 @@ impl Router {
                         .lock_recover()
                         .insert(credential.to_owned());
                 }
-                Ok((
-                    Principal::Agent {
-                        id: id.to_owned(),
-                        generation,
-                    },
-                    payload,
-                ))
+                Ok((principal, payload))
             }
             _ => Err(Error::new(
                 ErrorCode::NotAllowed,
@@ -263,7 +217,6 @@ impl Router {
     }
 
     fn attempt_auth_scope(
-        &self,
         store: &eliot_store::Store,
         method: &str,
         digest: &str,
@@ -291,18 +244,6 @@ impl Router {
         } else {
             store.task_credential_scope(digest)
         };
-        let current = current.and_then(|scope| {
-            if self.inner.plugin_host.controls_task_attempt(&scope) {
-                Ok(scope)
-            } else if method == "task.verdict" {
-                Err(eliot_store::verdict_assignment_unavailable())
-            } else {
-                Err(Error::new(
-                    ErrorCode::StaleGeneration,
-                    "Task Attempt has no live Runtime",
-                ))
-            }
-        });
         match current {
             Err(error) if method == "task.plan" => {
                 let request = serde_json::from_value::<TaskPlanRequest>(payload.clone())
@@ -556,7 +497,6 @@ fn auth_fields_are_exact(auth: &serde_json::Map<String, Value>, kind: &str) -> b
         "owner" => &["kind", "credential"],
         "remote_mcp" => &["kind", "credential", "remote_call"],
         "agent" => &["kind", "agent_id", "generation", "credential"],
-        "attempt" => &["kind", "credential"],
         _ => return false,
     };
     auth.len() == fields.len() && fields.iter().all(|field| auth.contains_key(*field))

@@ -680,6 +680,28 @@ async fn initialize_runtime(
                     rollback,
                 )?;
                 backup = plan.before_migration(&root, store)?;
+                if (1..249).contains(&source) {
+                    for process in store.legacy_task_processes()? {
+                        #[cfg(windows)]
+                        {
+                            let name = crate::platform::custody::agent_custody_name(
+                                &process.custody_namespace,
+                                &format!("task-{}-{}", process.task_id, process.attempt_id),
+                                process.generation,
+                            );
+                            crate::platform::windows::terminate_named_generation_job(&name)?;
+                            crate::platform::windows::terminate_recorded_process(
+                                process.pid,
+                                process.start_time,
+                            )?;
+                        }
+                        #[cfg(target_os = "linux")]
+                        crate::platform::unix::runtime::terminate_recorded_process(
+                            process.pid,
+                            process.start_time,
+                        )?;
+                    }
+                }
                 Ok(())
             },
         )
@@ -1690,15 +1712,6 @@ async fn shutdown_supervision(
             logging::record(
                 &policy,
                 "daemon.detached_check_inventory_failed",
-                &[],
-                Some(&error),
-            );
-        }
-        #[cfg(windows)]
-        if let Err(error) = router.force_detached_tasks().await {
-            logging::record(
-                &policy,
-                "daemon.detached_task_inventory_failed",
                 &[],
                 Some(&error),
             );

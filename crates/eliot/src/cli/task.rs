@@ -480,6 +480,7 @@ async fn run_command(
             mutate_and_print!(&data_dir, json_output, request)
         }
         TaskCommand::Steer {
+            interrupt,
             task_id,
             text,
             expected_rev,
@@ -494,7 +495,8 @@ async fn run_command(
                 attempt_id,
                 text,
             };
-            submit_turn_control(&data_dir, json_output, &request).await
+            let params = eliot_core::api::TaskSteerParams { request, interrupt };
+            submit_turn_control(&data_dir, json_output, &params).await
         }
         TaskCommand::Interrupt {
             task_id,

@@ -213,6 +213,22 @@ pub(super) fn process_fd(pid: u32) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
+pub(crate) fn terminate_recorded_process(pid: u32, start_time: u64) -> Result<()> {
+    let fd = match process_fd(pid) {
+        Ok(fd) => fd,
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+        Err(error) => return Err(io_error("open Task process pidfd", error)),
+    };
+    if !eliot_client::platform::linux_process::recorded_process_alive(pid, start_time)? {
+        return Ok(());
+    }
+    terminate_pinned(&fd)?;
+    if !DetachedProcess::poll_exit(&fd, 5000)? {
+        return Err(identity_error("The old Task process did not exit"));
+    }
+    Ok(())
+}
+
 pub(crate) struct DetachedProcess {
     identity: ProcessIdentity,
     pidfd: OwnedFd,
@@ -230,14 +246,17 @@ impl DetachedProcess {
 
     /// True means the exact process referenced by this pidfd has exited.
     pub(crate) fn try_wait(&self) -> Result<bool> {
+        Self::poll_exit(&self.pidfd, 0)
+    }
+
+    fn poll_exit(pidfd: &OwnedFd, timeout_ms: i32) -> Result<bool> {
         let mut descriptor = libc::pollfd {
-            fd: self.pidfd.as_raw_fd(),
+            fd: pidfd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: descriptor points to one initialized pollfd and timeout zero
-        // makes this a nonblocking observation.
-        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+        // SAFETY: descriptor points to one initialized pollfd.
+        let result = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
         if result < 0 {
             return Err(io_error(
                 "poll detached Runtime pidfd",

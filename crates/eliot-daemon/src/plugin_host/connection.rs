@@ -41,7 +41,6 @@ struct ClientInner {
     closed: Mutex<Option<Error>>,
     closed_signal: watch::Sender<()>,
     reader_closed: AtomicBool,
-    reader_drained: AtomicBool,
     /// Decoded `events.put` frames that carry an exact turn's native
     /// `turn.completed`. Each entry lives as long as its request's mark (see
     /// `TerminalWrite`).
@@ -105,7 +104,6 @@ impl PluginConnection {
             closed: Mutex::new(None),
             closed_signal,
             reader_closed: AtomicBool::new(false),
-            reader_drained: AtomicBool::new(false),
             terminal_writes: std::sync::Mutex::new(Vec::new()),
         });
         let client = PluginClient {
@@ -149,10 +147,6 @@ impl PluginClient {
     /// Transport EOF/framing failure, never a native session/command outcome.
     pub(crate) fn reader_closed(&self) -> bool {
         self.inner.reader_closed.load(Ordering::Acquire)
-    }
-
-    pub(super) fn reader_drained(&self) -> bool {
-        self.inner.reader_drained.load(Ordering::Acquire)
     }
 
     /// Whether the plugin's own terminal write for this exact turn reached
@@ -601,7 +595,6 @@ async fn reader_loop<R>(
                 );
             }
             None => {
-                client.inner.reader_drained.store(true, Ordering::Release);
                 break Error::new(
                     ErrorCode::Unknown,
                     "plugin output closed while a native outcome may be pending",

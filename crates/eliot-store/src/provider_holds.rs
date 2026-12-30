@@ -51,13 +51,12 @@ pub(super) use terminal::{command_terminal_tx, terminal_tx};
 use writes::{
     TaskHoldEvidence, clear_hold_after_route_success, delete_clearable_hold_tx,
     pause_unknown_probe_tx, record_restriction_tx, record_task_hold_tx, release_probe_claim_tx,
-    release_retired_holds_tx, reschedule_failed_probe_tx, reschedule_task_probe_tx,
-    settle_task_provider_probe_tx,
+    release_retired_holds_tx, reschedule_failed_probe_tx, settle_task_provider_probe_tx,
 };
 pub(super) use writes::{
     arm_task_auth_probes_tx, clear_deleted_probe_claims_tx, delete_verified_auth_holds_tx,
     migrate_route_holds_tx, record_task_provider_cursor_tx, refresh_unknown_task_probes_tx,
-    release_unsent_task_probe_tx, reserve_task_probe_tx,
+    reserve_task_probe_tx,
 };
 
 /// A structured provider refusal decoded from a native error message. The

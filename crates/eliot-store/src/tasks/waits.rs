@@ -38,9 +38,7 @@ const INFRA_TASK_CUSTODY_OPEN: &str = "EXISTS (
         a.status IN ('starting','running','stopping')
         OR (a.status='lost' AND a.native_work<>'confirmed_absent')
         OR c.attempt_id IS NULL OR c.workspace_state NOT IN ('not_reserved','ready','removed')
-        OR (a.status IN ('parked','stopped') AND c.stop_proof_json IS NULL)
-        OR EXISTS (SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id
-            AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned')))))";
+        OR (a.status IN ('parked','stopped') AND c.stop_proof_json IS NULL)))";
 
 // Both timer discovery and consumption use the same revision and custody fence.
 // Only a *closed*, proven-unsent publication may leave infra on this path.
@@ -98,34 +96,6 @@ pub(crate) fn infra_fixed_owner_action(task: &str, rev: i64) -> String {
         "After repairing the reported failure, run `swarm task infra-fixed --task-id {task} --expected-rev {rev} --id <ULID>`."
     )
 }
-
-// Select only the current failed start. A string match supports old holds
-// written before workspace_base was recorded as typed evidence.
-pub(crate) const TASK_INFRA_PROBES: &str = "
-    SELECT t.id AS task_id,t.project_id,i.scope_json,i.reason,
-           CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.wait.retry_at_ms') END AS deadline,
-           a.status IN ('stopped','lost') AND i.state IN ('refused','superseded','confirmed_absent')
-             AND NOT EXISTS(SELECT 1 FROM task_runtime_intents p
-               WHERE p.task_id=t.id AND p.attempt_id=a.attempt_id AND
-                 (p.state IN ('sending','unknown') OR (p.kind='stop' AND p.state='planned'))) AS closed
-    FROM tasks t JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
-      AND a.attempt_id=t.current_attempt_id AND a.authorized_rev=t.rev AND a.role='executor'
-    JOIN task_custody_with_workspace c ON c.task_id=t.id AND c.gen=t.gen AND c.attempt_id=a.attempt_id
-    JOIN task_runtime_intents i ON i.op_id=(
-        SELECT newest.op_id FROM task_runtime_intents newest
-        WHERE newest.task_id=t.id AND newest.gen=t.gen AND newest.attempt_id=a.attempt_id
-          AND newest.rev=t.rev AND newest.kind='start'
-        ORDER BY newest.created_at DESC,newest.op_id DESC LIMIT 1)
-    WHERE t.status='held' AND t.held_reason='infra' AND c.workspace_state='not_reserved'
-      AND (t.prev_status IS NULL OR t.prev_status IN ('ready','claimed'))
-      AND (a.status<>'lost' OR a.native_work='confirmed_absent')
-      AND CASE WHEN json_valid(i.reason) THEN (
-        json_extract(i.reason,'$.wait.workspace_base')=1 OR
-        trim(substr(json_extract(i.reason,'$.wait.detail'),
-          instr(json_extract(i.reason,'$.wait.detail'),':')+1)) IN (
-          'Configure an approved origin publication endpoint for the change Task',
-          'Swarm could not fetch the Project''s approved origin/main'
-        )) ELSE 0 END";
 
 /// `tasks.provider_wait_scope` marker for a Task held by a cyber-policy
 /// refusal. It names no Hold; route Holds use `route:`/`account-id:` scopes.
@@ -447,9 +417,9 @@ pub(super) fn task_result_wait_on(
            AND json_extract(e.data,'$.scope')=json_extract(submitted.data,'$.scope')
            AND COALESCE(json_extract(e.data,'$.submission_seq'),t.done_seq)=t.done_seq
            AND NOT EXISTS (
-               SELECT 1 FROM task_runtime_intents i
-                WHERE i.task_id=t.id AND i.gen=t.gen AND i.kind='start'
-                  AND i.rev>json_extract(submitted.data,'$.scope.rev')
+               SELECT 1 FROM task_attempts a
+                WHERE a.task_id=t.id AND a.gen=t.gen
+                  AND a.authorized_rev>json_extract(submitted.data,'$.scope.rev')
            )
            AND COALESCE(json_extract(e.data,'$.detail'),json_extract(e.data,'$.reason')) IS NOT NULL
          ORDER BY e.seq DESC LIMIT 1",
@@ -512,11 +482,4 @@ pub(crate) fn legacy_task_scope_repaired_on(
                 .iter()
                 .all(|path| *path != ".swarm/task.md" && covers(scope, path))
     }))
-}
-
-pub(crate) fn task_infra_probe_deadline_on(conn: &Connection, task: &str) -> Result<Option<i64>> {
-    Ok(db!(conn.query_row(
-        &format!("SELECT deadline FROM ({TASK_INFRA_PROBES}) WHERE task_id=?1 AND deadline IS NOT NULL"),
-        [task], |row| row.get(0),
-    ).optional()))
 }

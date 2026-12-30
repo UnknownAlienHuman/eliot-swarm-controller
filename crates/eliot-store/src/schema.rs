@@ -138,6 +138,8 @@ const UPGRADES: &[&str] = &[
     "DROP TABLE usage_context_observations;
      CREATE INDEX events_session_usage ON events(agent,generation) WHERE kind='session.usage';",
     include_str!("../migrations/248.sql"),
+    // 249: replace Task runtime intents and custody with Agent-backed state.
+    include_str!("../migrations/249.sql"),
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
@@ -206,8 +208,52 @@ pub(super) fn checked_schema_version(connection: &Connection) -> Result<i64> {
     Ok(current)
 }
 
+fn initialize_base(conn: &Connection) -> Result<()> {
+    // Use exactly the same platform-specific path keys as the organization reads.
+    db!(conn.execute_batch(&format!(
+        include_str!("../migrations/238.sql"),
+        checkout = organization::checkout_key_sql("checkout"),
+        common = organization::checkout_key_sql("repo_common_dir"),
+        group = organization::organization_group(),
+    )));
+    db!(conn.execute(
+        "INSERT INTO store_identity(singleton,id,since_seq) VALUES(1,?1,0)",
+        [Ulid::generate().to_string()],
+    ));
+    Ok(())
+}
+
+pub struct LegacyTaskProcess {
+    pub custody_namespace: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub generation: i64,
+    pub pid: u32,
+    pub start_time: u64,
+}
+
 impl Store {
     pub const SCHEMA_VERSION: i64 = BASE + UPGRADES.len() as i64;
+
+    /// Read before 249 drops Task custody. A stopping Attempt can still own a writer.
+    pub fn legacy_task_processes(&self) -> Result<Vec<LegacyTaskProcess>> {
+        let mut statement = db!(self.connection.prepare(
+            "SELECT c.custody_namespace, a.task_id, a.attempt_id, a.gen,
+                    json_extract(c.process_identity_json, '$.pid'),
+                    json_extract(c.process_identity_json, '$.start_time')
+             FROM task_attempt_custody c JOIN task_attempts a USING(task_id,gen,attempt_id)
+             WHERE c.process_identity_json IS NOT NULL AND c.stop_proof_json IS NULL"
+        ));
+        let rows = db!(statement.query_map([], |row| Ok(LegacyTaskProcess {
+            custody_namespace: row.get(0)?,
+            task_id: row.get(1)?,
+            attempt_id: row.get(2)?,
+            generation: row.get(3)?,
+            pid: row.get(4)?,
+            start_time: row.get::<_, i64>(5)? as u64,
+        })));
+        Ok(db!(rows.collect::<rusqlite::Result<_>>()))
+    }
 
     pub fn recorded_schema_version(&self) -> Result<i64> {
         self.ensure_committed_reads()?;
@@ -219,17 +265,7 @@ impl Store {
             let tx = db!(self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate));
-            // Use exactly the same platform-specific path keys as the organization reads.
-            db!(tx.execute_batch(&format!(
-                include_str!("../migrations/238.sql"),
-                checkout = organization::checkout_key_sql("checkout"),
-                common = organization::checkout_key_sql("repo_common_dir"),
-                group = organization::organization_group(),
-            )));
-            db!(tx.execute(
-                "INSERT INTO store_identity(singleton,id,since_seq) VALUES(1,?1,0)",
-                [Ulid::generate().to_string()],
-            ));
+            initialize_base(&tx)?;
             commit_transaction(tx, &self.write_faulted)?;
         }
         for (version, sql) in (BASE + 1..).zip(UPGRADES) {
@@ -247,4 +283,45 @@ impl Store {
         }
         Ok(())
     }
+}
+
+#[test]
+fn upgrade_reads_running_and_stopping_task_processes_without_exit_proof() {
+    crate::store_regression_tests::register_test_harness_metadata();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upgrade.db");
+    let mut conn = Connection::open(&path).unwrap();
+    let tx = conn.transaction().unwrap();
+    initialize_base(&tx).unwrap();
+    tx.commit().unwrap();
+    conn.execute_batch(
+        "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,budget_root_id,
+            creation_workflow_rev,attempts_left,wall_left_ms,counters,created_at,updated_at)
+         VALUES ('t',1,'running','task','[]','report','direct',0,'[]','t',1,1,0,'{}',1,1);
+         INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,budget_charge,
+            native_work,deadline_ms,route_binding_json,created_at,updated_at)
+         SELECT 't',n,status,1,'executor',n,status,'spent','observed',0,'{}',1,1
+         FROM (SELECT 1 n,'running' status UNION ALL SELECT 2,'stopping' UNION ALL SELECT 3,'stopped');
+         INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
+            process_identity_json,stop_proof_json,updated_at)
+         SELECT task_id,gen,attempt_id,'ns',json_object('pid',10+gen,'start_time',20+gen),
+                CASE WHEN status='stopped' THEN '{}' END,1 FROM task_attempts;"
+    ).unwrap();
+    drop(conn);
+    Store::open_with_observer(
+        &path,
+        |_| {},
+        |store, version| {
+            assert_eq!(version, BASE);
+            let mut processes = store.legacy_task_processes()?;
+            processes.sort_by_key(|p| p.generation);
+            let rows: Vec<_> = processes
+                .iter()
+                .map(|p| (p.attempt_id.as_str(), p.pid, p.start_time))
+                .collect();
+            assert_eq!(rows, [("running", 11, 21), ("stopping", 12, 22)]);
+            Ok(())
+        },
+    )
+    .unwrap();
 }

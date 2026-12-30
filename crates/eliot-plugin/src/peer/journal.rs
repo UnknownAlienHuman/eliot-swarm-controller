@@ -35,6 +35,16 @@ pub struct Binding {
 }
 
 impl Binding {
+    pub fn read(root: &mut File) -> Result<Self> {
+        let length = root.metadata().map_err(|_| journal_io())?.len();
+        let Some((Record::Binding { binding }, _)) = read_frame(root, length, 0, 1)? else {
+            return Err(integrity("Runtime journal starts without a scope binding"));
+        };
+        binding.scope.validate()?;
+        eliot_core::validate_command_id(&binding.start_op_id)?;
+        Ok(binding)
+    }
+
     pub fn path(&self, root: &Path) -> Result<PathBuf> {
         let key = serde_json::to_vec(&self.scope)
             .map_err(|_| integrity("Runtime journal scope could not be encoded"))?;
@@ -250,13 +260,7 @@ impl Journal {
         validate_file(path)?;
         let mut root = private_file().open(path).map_err(|_| journal_io())?;
         root.try_lock().map_err(|_| journal_io())?;
-        let length = root.metadata().map_err(|_| journal_io())?.len();
-        let Some((Record::Binding { binding }, _)) = read_frame(&mut root, length, 0, 1)? else {
-            return Err(integrity("Runtime journal starts without a scope binding"));
-        };
-        binding.scope.validate()?;
-        eliot_core::validate_command_id(&binding.start_op_id)?;
-
+        let binding = Binding::read(&mut root)?;
         let mut state = State::new(root, path, binding);
         prove(&state.binding, RestoreRecord::Start)?;
         state.refresh(Some(&mut RestoreScan {

@@ -1,6 +1,5 @@
 //! Owner authority for executor admission, before a new Attempt exists.
 
-use super::runtime::decode_runtime_json;
 use super::*;
 use crate::tasks::{
     TASK_GATE_DECIDE, TASK_REPLACEMENT_DISK_WAIT, TaskAdmissionOutcome, admission_response,
@@ -16,9 +15,8 @@ use eliot_core::api::{
 mod replacement;
 
 use replacement::{
-    approved_replacement_on, decide_replacement_gate_tx, persist_replacement_authority_tx,
-    replacement_context_on, replacement_current_on, replacement_has_decision_wait,
-    replacement_route_can_approve_on,
+    approved_replacement_on, decide_replacement_gate_tx, replacement_context_on,
+    replacement_current_on, replacement_has_decision_wait, replacement_route_can_approve_on,
 };
 pub(super) use replacement::{
     consume_replacement_gate_tx, refresh_replacement_for_claim_tx, supersede_provider_gate_tx,
@@ -279,7 +277,7 @@ pub(super) fn claim_authority_on(
 ) -> Result<Option<ClaimAuthority>> {
     let raw: Option<String> = db!(conn
         .query_row(
-            "SELECT json_extract(r.receipt,'$.gate_authority') FROM task_runtime_intents i
+            "SELECT json_extract(r.receipt,'$.gate_authority') FROM task_assignment_history i
          JOIN task_admissions r ON r.id=i.op_id AND r.task_id=i.task_id AND r.method='task.claim'
          WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.kind='start'
            AND i.rev<=?4 AND json_extract(r.receipt,'$.attempt.id')=?3
@@ -289,8 +287,7 @@ pub(super) fn claim_authority_on(
         )
         .optional())
     .flatten();
-    let mut authority: Option<ClaimAuthority> =
-        raw.as_deref().map(decode_runtime_json).transpose()?;
+    let mut authority: Option<ClaimAuthority> = raw.as_deref().map(tasks::decode).transpose()?;
     if let (Some(authority), Some(gate)) =
         (&mut authority, read_executor_gate_on(conn, &scope.task)?)
         && gate.retained_start_scope.as_ref() == Some(scope)
@@ -360,48 +357,6 @@ pub(super) fn claim_sender_admitted_on(
         && authority.policy_rev == gate.policy_rev)
 }
 
-pub(super) fn supersede_unsent_start_tx(
-    tx: &Transaction<'_>,
-    intent: &TaskRuntimeIntent,
-    refusal: TaskLaunchRefusal<'_>,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<Option<core::ExecutorGateRevocation>> {
-    let scope = &intent.scope;
-    // A local refusal also covers profile revisions the Store cannot resolve.
-    // Only a successor has an earlier replacement proposal to restore.
-    let local_route = matches!(refusal, TaskLaunchRefusal::LocalRoute(_));
-    if !local_route && claim_sender_admitted_on(tx, scope, &intent.attempt.route_binding)? {
-        return Ok(None);
-    }
-    let authority = claim_authority_on(tx, scope)?;
-    if local_route
-        && authority
-            .as_ref()
-            .is_none_or(|claim| claim.replacement.is_none())
-    {
-        return Ok(None);
-    }
-    let Some(authority) = authority else {
-        return Ok(Some(core::ExecutorGateRevocation::Claim));
-    };
-    if let Some(gate) = authority.gate {
-        events.push(task_gate_event(tx, &gate, "task.gate_superseded", now)?);
-    }
-    if let Some(mut replacement) = authority.replacement {
-        events.push(task_gate_event(
-            tx,
-            &replacement.view,
-            "task.gate_superseded",
-            now,
-        )?);
-        replacement.view.state = TaskGateState::Superseded;
-        persist_replacement_authority_tx(tx, &scope.task, Some(&replacement))?;
-        return Ok(Some(core::ExecutorGateRevocation::Replacement));
-    }
-    Ok(Some(core::ExecutorGateRevocation::Claim))
-}
-
 impl Store {
     /// Resolve an explicit launch route to one currently accepted
     /// Task executor route. Callers must preserve the returned accepted
@@ -439,13 +394,17 @@ impl Store {
         Ok(Some((accepted.routes_rev, route)))
     }
 
-    pub fn executor_start_gate_current(&self, intent: &TaskRuntimeIntent) -> Result<bool> {
+    pub fn executor_start_gate_current(&self, scope: &CommandScope) -> Result<bool> {
         self.ensure_committed_reads()?;
-        claim_sender_admitted_on(
-            &self.connection,
-            &intent.scope,
-            &intent.attempt.route_binding,
-        )
+        let Some(attempt) =
+            load_task_attempt_on(&self.connection, &scope.task, scope.attempt_id.clone())?
+        else {
+            return Ok(false);
+        };
+        if scope.validate_for(&attempt).is_err() {
+            return Ok(false);
+        }
+        claim_sender_admitted_on(&self.connection, scope, &attempt.route_binding)
     }
 
     pub fn select_initial_task_executor_route(
@@ -511,7 +470,7 @@ impl Store {
             .optional()
             .map_err(sql_error!())?;
         if let Some((attempt, raw)) = prior {
-            let binding = decode_runtime_json(&raw)?;
+            let binding = tasks::decode(&raw)?;
             if provider_holds::task_route_hold_on(conn, &binding, None)?.is_some() {
                 return Ok(Some(
                     provider_fallback_routes_on(conn, project, &attempt, "manager")?.candidates,
@@ -684,7 +643,7 @@ fn provider_fallback_routes_on(
             .map_err(sql_error!())?
     };
     for (attempt_id, raw) in prior_attempts {
-        let route: AcceptedRouteBinding = decode_runtime_json(&raw)?;
+        let route: AcceptedRouteBinding = tasks::decode(&raw)?;
         if attempt_id == prior_attempt
             || provider_holds::task_route_hold_on(conn, &route, None)?.is_some()
         {
@@ -1077,7 +1036,7 @@ pub(super) fn read_executor_gate_on(conn: &Connection, task: &str) -> Result<Opt
         "SELECT gate_wait FROM tasks WHERE id=?1 AND json_extract(gate_wait,'$.subject.kind') IN ('claim','replace_executor')",
         [task], |row| row.get(0),
     ).optional());
-    raw.as_deref().map(decode_runtime_json).transpose()
+    raw.as_deref().map(tasks::decode).transpose()
 }
 
 pub(super) fn write_claim_gate_tx(

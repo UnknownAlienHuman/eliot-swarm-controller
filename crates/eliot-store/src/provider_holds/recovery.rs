@@ -560,22 +560,11 @@ pub(super) const UNUSED_ROUTE_HOLD: &str = "WHERE scope=?1 AND task_only=1 AND m
                    AND (a.capacity_generation IS NOT NULL OR a.state NOT IN ('failed','stopped','lost'))
                    AND json_extract(a.profile_snapshot,'$.accepted_route_binding.route_id')=?2)
                AND NOT EXISTS (SELECT 1 FROM task_attempts a
+                   JOIN tasks t ON t.id=a.task_id
                    WHERE json_extract(a.route_binding_json,'$.route_id')=?2
-                     AND NOT EXISTS (
-                       SELECT 1 FROM tasks t JOIN task_attempt_custody c ON c.task_id=t.id
-                       WHERE provider_holds.kind='outage' AND provider_holds.retry_after IS NULL
-                         AND t.id=a.task_id AND t.status IN ('done','cancelled')
-                         AND a.status='stopped' AND c.gen=a.gen AND c.attempt_id=a.attempt_id
-                         AND json_extract(c.stop_proof_json,'$.kind') IN ('process_exited','confirmed_absent')
-                         AND COALESCE(c.turn_start_state,'') NOT IN ('sending','unknown')
-                         AND NOT EXISTS (SELECT 1 FROM task_remote_runtimes r
-                             WHERE r.swarm_task_id=t.id AND r.gen=a.gen AND r.attempt_id=a.attempt_id
-                               AND r.terminal_id IS NULL)
-                         AND NOT EXISTS (SELECT 1 FROM task_runtime_intents i
-                             WHERE i.task_id=t.id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
-                               AND i.state IN ('planned','sending','unknown')
-                               AND NOT (t.status='cancelled' AND i.state='planned'
-                                   AND i.kind IN ('start','revision_changed')))))";
+                     AND (provider_holds.kind<>'outage' OR provider_holds.retry_after IS NOT NULL
+                       OR t.status NOT IN ('done','cancelled') OR a.status<>'stopped'
+                       OR a.stop_proof_json IS NULL OR json_extract(a.stop_proof_json,'$.kind') NOT IN ('process_exited','confirmed_absent')))";
 
 // Necessary for either UNUSED_ROUTE_HOLD or a route-dependent
 // missing_target in orphaned_holds. The latter includes mapped Holds.
@@ -662,18 +651,17 @@ fn retired_outage_requires_terminal_custody_again_at_release() {
     .unwrap();
     let eligible = || removed_route_holds(&tx, &core::api::RoutesDefinition::default()).unwrap();
     assert!(eligible().is_empty());
-    tx.execute_batch(
-        r#"INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,stop_proof_json,updated_at)
-           VALUES ('t',1,'a','task','{"kind":"confirmed_absent","observed_at_ms":2}',2);
-           INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,state,scope_json,created_at,updated_at)
-           VALUES ('edit','t',1,1,'a','revision_changed','planned','{}',1,1);"#,
-    ).unwrap();
+    tx.execute(
+        "UPDATE task_attempts SET stop_proof_json=?1 WHERE task_id='t' AND attempt_id='a'",
+        [r#"{"kind":"confirmed_absent","observed_at_ms":2}"#],
+    )
+    .unwrap();
     let plan = eligible();
     assert_eq!(plan, [(scope, "old".to_owned())]);
     for change in [
         "UPDATE task_attempts SET status='parked'",
-        "UPDATE task_attempts SET status='stopped'; UPDATE task_runtime_intents SET state='unknown'",
-        "UPDATE task_runtime_intents SET state='applied'; UPDATE tasks SET status='running'",
+        "UPDATE task_attempts SET status='stopping'",
+        "UPDATE task_attempts SET status='stopped'; UPDATE tasks SET status='running'",
         "UPDATE tasks SET status='done'; UPDATE provider_holds SET kind='quota'",
     ] {
         tx.execute_batch(change).unwrap();

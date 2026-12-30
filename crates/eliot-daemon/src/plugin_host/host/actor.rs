@@ -1,7 +1,6 @@
 //! One process owner per execution. Control stays selectable while startup or ordinary work waits on I/O.
 
 use super::super::connection::{MAX_PENDING_CALLS, PLUGIN_TRANSPORT_WHERE};
-use super::task_runtime::TaskContext;
 use super::{
     AgentActorConfig, PendingCommandFuture, PendingFailure, PluginClient, PluginCommandCompletion,
     RPC_GRACE, RuntimeControl, RuntimeEffect, RuntimeInbox, RuntimeMessage, STOP_GRACE,
@@ -293,14 +292,7 @@ pub(super) async fn run_agent_inner(
         source_credentials: actor.source_credentials,
         stderr: actor.stderr,
     };
-    *pending_failure = run_runtime(
-        RuntimeOwner::Agent(Box::new(ready)),
-        child,
-        client,
-        event_task,
-        messages,
-    )
-    .await;
+    *pending_failure = run_runtime(Box::new(ready), child, client, event_task, messages).await;
 }
 
 pub(super) struct ReadyAgentActor {
@@ -455,7 +447,6 @@ async fn run_agent_startup(
                             "daemon force could not confirm startup custody termination"))
                     });
                 }
-                _ => unreachable!("Agent startup route"),
             }
             return false;
         }
@@ -729,20 +720,11 @@ fn startup_loss_origin(error: &Error) -> Option<FailureOrigin> {
     }
 }
 
-pub(super) enum RuntimeOwner {
-    Agent(Box<ReadyAgentActor>),
-    Task(Box<TaskContext>, StderrCapture),
-}
-
 /// A second graceful request cannot issue another native shutdown. Keep
 /// consuming control while the first waits on its journal, RPC or child.
-async fn escalation(
-    control: &mut mpsc::Receiver<RuntimeControl>,
-    launch_error: &mut Option<Error>,
-) -> Option<RuntimeControl> {
+async fn escalation(control: &mut mpsc::Receiver<RuntimeControl>) -> Option<RuntimeControl> {
     while let Some(message) = control.recv().await {
         match message {
-            RuntimeControl::LaunchError(error) => *launch_error = Some(*error),
             RuntimeControl::Stop {
                 force,
                 deadlines,
@@ -752,15 +734,6 @@ async fn escalation(
                 let _ = reply.send(Err(Error::new(
                     ErrorCode::NativeNotDispatched,
                     "Runtime is already stopping",
-                )));
-            }
-            RuntimeControl::TaskStop {
-                shutdown: Some(_),
-                reply,
-            } => {
-                let _ = reply.send(Err(Error::new(
-                    ErrorCode::ProcessCustodyUnproven,
-                    "Task Runtime is already stopping",
                 )));
             }
             _ => return Some(message),
@@ -820,37 +793,22 @@ async fn graceful_stop(
 }
 
 /// Start and adoption converge here. The child never leaves this task.
-/// Task exit remains queryable until its controller commits Workspace proof.
 pub(super) async fn run_runtime(
-    owner: RuntimeOwner,
+    agent_actor: Box<ReadyAgentActor>,
     mut child_slot: Option<OwnedChild>,
     client: PluginClient,
     mut event_task: tokio::task::JoinHandle<()>,
     mut messages: RuntimeInbox,
 ) -> Option<PendingFailure> {
-    let (agent_actor, task, mut capture) = match owner {
-        RuntimeOwner::Agent(actor) => (Some(actor), None, None),
-        RuntimeOwner::Task(task, capture) => (None, Some(task), Some(capture)),
-    };
-    let actor = agent_actor.as_deref();
-    let task = task.as_deref();
+    let actor = agent_actor.as_ref();
     let mut failure = None;
     let mut pending_commands = FuturesUnordered::new();
     {
         let client = &client;
         let event_task = &mut event_task;
-        let mut launch_error = None;
-        let mut shutdown_requested = false;
-        let mut exit_code = None;
-        let mut closed = false;
-        let mut observed = false;
-        let mut notify = false;
-        if actor.is_some() {
-            messages.snapshot.add_permits(1);
-        }
+        messages.snapshot.add_permits(1);
         let mut work = Some(Box::pin(drive_dispatch(
             actor,
-            task,
             client,
             messages.work,
             &mut pending_commands,
@@ -859,119 +817,20 @@ pub(super) async fn run_runtime(
         loop {
             let child = child_slot.as_mut().expect("child is taken only on exit");
             let mut reader_result = None;
-            let mut family_exit = false;
             let message = tokio::select! {
                 biased;
                 message = messages.control.recv() => message,
-                () = async {
-                    if let Some(task) = task {
-                        task.wait_for_family(child).await;
-                    } else {
-                        spontaneous_root_wait(child).await;
-                    }
-                }, if !observed && !closed => {
+                () = spontaneous_root_wait(child) => {
                     work.take();
-                    if let Some(actor) = actor {
-                        settle_observed_root_exit(actor, child, event_task, true, None).await;
-                        break;
-                    }
-                    observed = true;
-                    family_exit = true;
-                    notify = true;
-                    None
+                    settle_observed_root_exit(actor, child, event_task, true, None).await;
+                    break;
                 }
-                () = async {
-                    if let Some(task) = task && let Some(state) = task.state.upgrade() {
-                        let _ = state.task_exits.send((task.scope.clone(),task.identity.clone())).await;
-                    }
-                }, if notify => {
-                    notify = false;
-                    continue;
-                }
-                event_result = &mut *event_task, if actor.is_some() => {
+                event_result = &mut *event_task => {
                     reader_result = Some(event_result);
                     None
                 }
                 () = async { work.as_mut().unwrap().await }, if work.is_some() => None,
             };
-            if let Some(task) = task {
-                let (shutdown, mut reply) = match message {
-                    Some(RuntimeControl::LaunchError(error)) => {
-                        launch_error = Some(*error);
-                        continue;
-                    }
-                    Some(RuntimeControl::TaskStop { shutdown, reply }) => {
-                        work.take();
-                        (shutdown, Some(reply))
-                    }
-                    None if family_exit => (None, None),
-                    _ => break,
-                };
-                // EOF alone is not a custody proof. Only an explicit Stop
-                // can signal the family, and detached Linux uses its supervisor.
-                let mut termination = Ok(());
-                let mut force = shutdown.is_none() && reply.is_some();
-                if !closed {
-                    let mut waited = None;
-                    if let Some(scope) = shutdown.as_deref() {
-                        tokio::select! {
-                            biased;
-                            Some(RuntimeControl::TaskStop { reply: urgent, .. }) =
-                                escalation(&mut messages.control, &mut launch_error) => {
-                                // The shutdown caller still needs independent exit proof.
-                                if let Some(first) = reply.replace(urgent) {
-                                    let _ = first.send(Ok(exit_code));
-                                }
-                                force = true;
-                            }
-                            result = async {
-                                if !client.reader_closed() {
-                                    shutdown_requested = true;
-                                    task.shutdown(scope).await;
-                                }
-                                super::wait_owned_plugin_exit(child, STOP_GRACE, STOP_GRACE, None).await
-                            } => waited = Some(result),
-                        }
-                    }
-                    if force && !(cfg!(target_os = "linux") && child.is_detached_runtime()) {
-                        termination = child.terminate();
-                    }
-                    let (exited, status) = match waited {
-                        Some(result) => result,
-                        None => {
-                            super::wait_owned_plugin_exit(child, STOP_GRACE, STOP_GRACE, None).await
-                        }
-                    };
-                    exit_code = status
-                        .and_then(|exit| exit.exit_code)
-                        .and_then(|code| i32::try_from(code).ok())
-                        .or(exit_code);
-                    closed = exited;
-                    if closed && let Some(capture) = capture.take() {
-                        task.log_exit(capture, launch_error.take(), shutdown_requested, exit_code)
-                            .await;
-                    }
-                }
-                if let Some(reply) = reply {
-                    let result = if closed || !force {
-                        Ok(exit_code)
-                    } else {
-                        Err(termination.err().unwrap_or_else(|| {
-                            super::diagnose_error(
-                                Error::new(
-                                    ErrorCode::ProcessCustodyUnproven,
-                                    "Task plugin process family exit has not been proved",
-                                ),
-                                &task.endpoint.stderr,
-                                &task.endpoint.source_credentials,
-                            )
-                        }))
-                    };
-                    let _ = reply.send(result);
-                }
-                continue;
-            }
-            let actor = actor.expect("Agent control route");
             let Some(message) = message else {
                 work.take();
                 settle_observed_root_exit(actor, child, event_task, false, reader_result).await;
@@ -1006,7 +865,7 @@ pub(super) async fn run_runtime(
                     let mut dispatched = false;
                     tokio::select! {
                         biased;
-                        Some(urgent) = escalation(&mut messages.control, &mut launch_error) => {
+                        Some(urgent) = escalation(&mut messages.control) => {
                             // Reconcile the first caller from the same custody and source proof.
                             if let RuntimeControl::Stop { reply, .. } = message {
                                 let code = if dispatched { ErrorCode::Unknown } else { ErrorCode::NativeNotDispatched };
@@ -1020,7 +879,6 @@ pub(super) async fn run_runtime(
                 _ => (message, None),
             };
             match message {
-                RuntimeControl::TaskStop { .. } | RuntimeControl::LaunchError(_) => continue,
                 RuntimeControl::Stop {
                     force,
                     deadlines,
@@ -1182,29 +1040,22 @@ pub(super) async fn run_runtime(
             }
         }
     }
-    if let Some(actor) = actor {
-        settle_agent_actor(actor, &mut pending_commands, &client, &mut failure).await;
-    }
+    settle_agent_actor(actor, &mut pending_commands, &client, &mut failure).await;
     failure
 }
 
-/// Keep chat frame admission FIFO. Task calls have independent frozen
-/// command fences; their acknowledgements may arrive in any order.
+/// Keep command frame admission FIFO.
 async fn drive_dispatch(
-    actor: Option<&ReadyAgentActor>,
-    task: Option<&TaskContext>,
+    actor: &ReadyAgentActor,
     client: &PluginClient,
     mut messages: mpsc::Receiver<RuntimeMessage>,
     pending_commands: &mut FuturesUnordered<PendingCommandFuture>,
     pending_failure: &mut Option<PendingFailure>,
 ) {
-    let chat = || actor.expect("Agent message requires an Agent binding");
-    let mut calls = FuturesUnordered::new();
     let mut command_pending = false;
     loop {
         let message = tokio::select! {
             biased;
-            _ = calls.next(), if !calls.is_empty() => continue,
             completion = pending_commands.next(), if !pending_commands.is_empty() => {
                 if let Some(completion) = completion {
                     if completion.command.verb != "steer" {
@@ -1212,48 +1063,19 @@ async fn drive_dispatch(
                     }
                     complete_plugin_command(
                         completion,
-                        &chat().agent,
-                        &chat().stderr,
-                        &chat().source_credentials,
+                        &actor.agent,
+                        &actor.stderr,
+                        &actor.source_credentials,
                         pending_failure,
                         client.reader_closed(),
                     );
                 }
                 continue;
             }
-            message = messages.recv(), if !command_pending && calls.len() < MAX_PENDING_CALLS => message,
+            message = messages.recv(), if !command_pending => message,
         };
         match message {
             None => return,
-            Some(RuntimeMessage::Task {
-                scope,
-                op_id,
-                method,
-                params,
-                mut reply,
-            }) => {
-                let task = task.expect("Task message requires an Attempt binding");
-                calls.push(async move {
-                    let prepared = tokio::select! {
-                        biased;
-                        () = reply.closed() => return,
-                        result = task.prepare(&scope, &op_id, method, params) => result,
-                    };
-                    let mut reply = reply.into_sender();
-                    let effect = match prepared {
-                        Ok(effect) => effect,
-                        Err(error) => {
-                            let _ = reply.send(Err(error));
-                            return;
-                        }
-                    };
-                    tokio::select! {
-                        biased;
-                        () = reply.closed() => {}
-                        result = task.endpoint.dispatch(effect) => {let _ = reply.send(result);}
-                    }
-                });
-            }
             Some(RuntimeMessage::Command {
                 command,
                 context,
@@ -1267,7 +1089,7 @@ async fn drive_dispatch(
                     stderr,
                     source_credentials,
                     ..
-                } = chat();
+                } = actor;
                 let command = *command;
                 if interrupt_deadline.is_some_and(|until| Instant::now() >= until) {
                     let _ = reply.into_sender().send(Err(Error::new(

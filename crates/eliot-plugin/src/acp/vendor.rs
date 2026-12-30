@@ -147,9 +147,25 @@ impl PlanInput<'_> {
     }
 
     pub fn resume(&self) -> Result<Option<session::ResumeSubject>> {
-        match self.task {
-            Some(task) => Ok(session::task_resume_subject(task)),
-            None => session::agent_resume_subject(self.params, label()),
+        match (
+            self.task,
+            self.params.generation,
+            self.params.resume_from.as_ref(),
+        ) {
+            (Some(task), _, _) => Ok(session::task_resume_subject(task)),
+            // First-generation adoption has a native subject but no earlier Agent stream.
+            (None, 1, Some(subject)) => {
+                let native: eliot_core::TaskNativeSession = serde_json::from_value(subject.clone())
+                    .map_err(|_| Error::new(ErrorCode::Invalid, "Invalid adopted session"))?;
+                native.validate()?;
+                Ok(Some(session::ResumeSubject {
+                    native_scope: native.native_scope,
+                    native_ref: native.native_ref,
+                    retained_turn: None,
+                    retained_turn_unknown: false,
+                }))
+            }
+            _ => session::agent_resume_subject(self.params, label()),
         }
     }
 }

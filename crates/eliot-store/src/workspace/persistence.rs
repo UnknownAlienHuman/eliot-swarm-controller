@@ -470,7 +470,7 @@ pub(crate) fn workspace_mutator(
 ) -> Result<()> {
     require_workspace_change(tx.execute(
         "UPDATE workspaces SET process_json=?4,updated_at=?5
-         WHERE id=(SELECT workspace_id FROM task_attempt_custody WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)
+         WHERE id=(SELECT workspace_id FROM task_attempts WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)
            AND phase='creating' AND process_json IS ?6",
         params![scope.task,scope.r#gen,scope.attempt_id,next.map(encode_json).transpose()?,now,
             prior.map(encode_json).transpose()?],
@@ -494,7 +494,7 @@ pub(crate) fn settle_task_creation(
     require_workspace_change(tx.execute(
         "UPDATE workspaces SET phase=?4,updated_at=?5,
              outcome=CASE WHEN ?6 IS NULL THEN outcome ELSE json_set(outcome,'$.worktree_identity',?6) END
-         WHERE id=(SELECT workspace_id FROM task_attempt_custody WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)
+         WHERE id=(SELECT workspace_id FROM task_attempts WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)
            AND phase IN ('creating','unknown') AND (?7 OR process_json IS NOT NULL)
            AND (?6 IS NULL OR json_extract(outcome,'$.worktree_identity') IS NULL
                 OR json_extract(outcome,'$.worktree_identity')=?6)",
@@ -512,7 +512,7 @@ pub(crate) fn settle_task_cleanup_workspace_tx(
     require_workspace_change(tx.execute(
         "UPDATE workspaces SET archive_oid=coalesce(?4,archive_oid),updated_at=?5,
              phase=CASE WHEN ?6 THEN 'removed' ELSE phase END
-         WHERE id=(SELECT workspace_id FROM task_attempt_custody WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)
+         WHERE id=(SELECT workspace_id FROM task_attempts WHERE task_id=?1 AND gen=?2 AND attempt_id=?3)
            AND phase='ready' AND (?4 IS NULL OR archive_oid IS NULL OR archive_oid=?4)",
         params![scope.task,scope.r#gen,scope.attempt_id,tip,now,removed],
     ))

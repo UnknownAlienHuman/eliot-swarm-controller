@@ -82,7 +82,7 @@ pub(crate) fn load_task_attempt_on(
             .map(read_task_enum_value)
             .transpose()
             .map_err(sql_error!())?,
-        route_binding: runtime::decode_runtime_json(&route)?,
+        route_binding: tasks::decode(&route)?,
     }))
 }
 
@@ -113,10 +113,6 @@ pub(crate) fn persist_task_execution_transition_tx(
             now,
         )?;
     }
-    if transition.state.status == TaskStatus::Cancelled {
-        supersede_cancelled_task_dispatches_tx(tx, &transition.state.task_id, now)?;
-    }
-    corrections::supersede_revoked_corrections_tx(tx, &transition.state.task_id)?;
     let attempt = transition.state.current_attempt.as_ref();
     let before = attempt
         .map(|a| capacity::attempt_account_tx(tx, &a.id))
@@ -130,68 +126,46 @@ pub(crate) fn persist_task_execution_transition_tx(
             "INSERT INTO task_attempts(task_id,gen,attempt_id,authorized_rev,role,n,status,budget_charge,
                  native_work,deadline_ms,route_binding_json,created_at,updated_at,independence)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13)
-             ON CONFLICT(task_id,gen,attempt_id) DO UPDATE SET status=excluded.status,
+             ON CONFLICT(task_id,gen,attempt_id) DO UPDATE SET status=excluded.status,authorized_rev=excluded.authorized_rev,
                  budget_charge=excluded.budget_charge,native_work=excluded.native_work,updated_at=excluded.updated_at",
             params![attempt.task,attempt.r#gen,attempt.id,attempt.authorized_rev,enum_text(attempt.role)?,attempt.n,
                 enum_text(attempt.status)?,"released",enum_text(attempt.native_work)?,
                 attempt.deadline_ms,route_binding,now,attempt.independence.map(enum_text).transpose()?],
         ));
-        let custody_namespace: String = db!(tx.query_row(
-            "SELECT namespace FROM custody_binding WHERE singleton=1",
-            [],
-            |row| row.get(0)
-        ));
-        db!(tx.execute(
-            "INSERT OR IGNORE INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,updated_at)
-             VALUES (?1,?2,?3,?4,?5)",
-            params![attempt.task,attempt.r#gen,attempt.id,custody_namespace,now],
-        ));
     }
     for intent in &transition.intents {
-        let (scope, kind, reason) = match intent {
-            TaskExecutionIntent::Start { scope } => (scope, TaskIntentKind::Start, None),
-            TaskExecutionIntent::Continue { scope, text } => {
-                (scope, TaskIntentKind::Start, Some(text.as_str()))
-            }
-            TaskExecutionIntent::RevisionChanged { scope } => {
-                (scope, TaskIntentKind::RevisionChanged, None)
+        match intent {
+            TaskExecutionIntent::Start { scope } | TaskExecutionIntent::Continue { scope, .. } => {
+                let text = match intent {
+                    TaskExecutionIntent::Continue { text, .. } => Some(text),
+                    _ => None,
+                };
+                db!(tx.execute(
+                    "UPDATE task_attempts SET start_op_id=?2,start_text=?3,
+                       stop_op_id=NULL,stop_reason=NULL,stop_proof_json=NULL,wip_json=NULL WHERE attempt_id=?1",
+                    params![scope.attempt_id,scope.op_id,text],
+                ));
             }
             TaskExecutionIntent::Stop { scope, reason } => {
-                (scope, TaskIntentKind::Stop, Some(reason.as_str()))
+                db!(tx.execute(
+                    "UPDATE task_attempts SET stop_op_id=?2,stop_reason=?3 WHERE attempt_id=?1 AND stop_op_id IS NULL",
+                    params![scope.attempt_id,scope.op_id,reason],
+                ));
             }
-            TaskExecutionIntent::Readback { scope } => {
-                NativeOperation::task(tx, scope, TaskIntentKind::Start)?.transition(
-                    tx,
-                    CommandState::Unknown,
-                    now,
-                )?;
-                continue;
+            TaskExecutionIntent::RevisionChanged { scope } => {
+                db!(tx.execute(
+                    "UPDATE task_attempts SET start_text=?2 WHERE attempt_id=?1",
+                    params![
+                        scope.attempt_id,
+                        format!(
+                            "Read the updated .swarm/task.md and continue at revision {}.",
+                            scope.rev
+                        )
+                    ]
+                ));
             }
-        };
-        let attempt =
-            transition.state.current_attempt.as_ref().ok_or_else(|| {
-                Error::new(ErrorCode::SourceIntegrity, "Task intent has no Attempt")
-            })?;
-        scope.validate_for(attempt)?;
-        // Cancel, owner pause or a late launch receipt can request a stop
-        // from Lost. Keep the original pending proof and operation.
-        if kind == TaskIntentKind::Stop
-            && db!(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM task_runtime_intents
-             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='stop'
-               AND state IN ('planned','sending','unknown') AND op_id<>?4)",
-                params![scope.task, scope.r#gen, scope.attempt_id, scope.op_id],
-                |row| row.get::<_, bool>(0),
-            ))
-        {
-            continue;
+            TaskExecutionIntent::Readback { .. } => {}
         }
-        if matches!(intent, TaskExecutionIntent::Continue { .. })
-            && attempt.status == AttemptStatus::Starting
-        {
-            reset_task_resume_custody_tx(tx, scope, now)?;
-        }
-        insert_task_intent_tx(tx, scope, kind, reason, now)?;
     }
     let mut events: Vec<Event> = transition
         .facts
@@ -281,27 +255,6 @@ pub(crate) fn persist_task_result_transition_tx(
     Ok(events)
 }
 
-fn reset_task_resume_custody_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    now: i64,
-) -> Result<()> {
-    let changed = db!(tx.execute(
-        "UPDATE task_attempt_custody SET process_identity_json=NULL,stop_proof_json=NULL,
-             turn_id=NULL,turn_start_state=NULL,turn_start_op_id=NULL,updated_at=?4
-         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND stop_proof_json IS NOT NULL
-           AND native_scope IS NOT NULL AND native_ref IS NOT NULL",
-        params![scope.task, scope.r#gen, scope.attempt_id, now],
-    ));
-    if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::ProcessCustodyUnproven,
-            "Task continuation requires proven park and a native session",
-        ));
-    }
-    Ok(())
-}
-
 /// Require a scope to name the currently authorized, live Task Attempt.
 ///
 /// This check intentionally allows both `claimed/starting` and
@@ -358,31 +311,6 @@ pub(crate) fn require_current_task_scope_on(conn: &Connection, scope: &CommandSc
     Ok(())
 }
 
-pub(super) fn settle_task_detector_turn_tx(
-    tx: &Transaction<'_>,
-    steer: &TaskDetectorSteer,
-    turn_id: Option<&str>,
-    now: i64,
-) -> Result<()> {
-    if let Some(turn_id) = turn_id {
-        db!(tx.execute(
-            "UPDATE task_attempt_custody SET turn_id=?2,updated_at=?3
-             WHERE attempt_id=?1 AND turn_id=?4 AND EXISTS (
-                SELECT 1 FROM tasks WHERE id=?5 AND rev=?6 AND gen=?7 AND current_attempt_id=?1)",
-            params![
-                steer.scope.attempt_id,
-                turn_id,
-                now,
-                steer.previous_turn_id,
-                steer.scope.task,
-                steer.scope.rev,
-                steer.scope.r#gen
-            ],
-        ));
-    }
-    Ok(())
-}
-
 pub(super) fn authorize_edited_attempt_tx(
     tx: &Transaction<'_>,
     attempt: &TaskAttempt,
@@ -399,401 +327,9 @@ pub(super) fn authorize_edited_attempt_tx(
             now
         ],
     ));
-    intents::supersede_unsent_task_commands(tx, attempt, now)
-}
 
-pub(super) fn begin_task_start_tx(
-    tx: &Transaction<'_>,
-    intent: &TaskRuntimeIntent,
-    now: i64,
-) -> Result<bool> {
-    if !task_start_authority_on(tx, intent)? {
-        return Ok(false);
-    }
-    let scope = &intent.scope;
-    NativeOperation::task(tx, scope, TaskIntentKind::Start)?.transition(
-        tx,
-        CommandState::Dispatched,
-        now,
-    )
-}
-
-fn task_start_authority_on(tx: &Transaction<'_>, intent: &TaskRuntimeIntent) -> Result<bool> {
-    let scope = &intent.scope;
-    if intent.intent_kind != TaskIntentKind::Start
-        || intent.dispatch_state != TaskDispatchState::Planned
-        || !matches!(intent.attempt.status, AttemptStatus::Starting)
-        || intent
-            .workspace
-            .as_ref()
-            .is_none_or(|workspace| !workspace.ready)
-    {
-        return Ok(false);
-    }
-    let current: Option<(TaskStatus, Option<String>, Option<String>)> = tx
-            .query_row(
-                "SELECT status,current_attempt_id,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3",
-                params![scope.task, scope.rev, scope.r#gen],
-                |row| Ok((read_runtime_enum_from_row(row, 0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-    let Some((status, attempt_id, held_reason)) = current else {
-        return Ok(false);
-    };
-    if !intent
-        .attempt
-        .role
-        .matches_task(status, held_reason.as_deref())
-        || attempt_id.as_deref() != Some(scope.attempt_id.as_str())
-    {
-        return Ok(false);
-    }
-    if intent.attempt.role == AttemptRole::Manager {
-        require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
-    }
-    if intent.adopted_attempt {
-        Store::require_task_adoption_project_on(tx, scope)?;
-    }
-    require_bound_executor_start_on(tx, intent)?;
-    if intent.attempt.role == AttemptRole::Executor
-        && !super::admission_gate::claim_sender_admitted_on(
-            tx,
-            scope,
-            &intent.attempt.route_binding,
-        )?
-    {
-        return Err(Error::new(
-            ErrorCode::ProfileError,
-            "Executor Gate basis changed before start",
-        ));
-    }
-    if !task_start_route_current(tx, intent)? {
-        return Err(Error::new(
-            ErrorCode::ProfileError,
-            "Task route or account admission changed before dispatch",
-        ));
-    }
-    Ok(true)
-}
-
-pub(super) fn retain_task_session(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    native_scope: &str,
-    native_ref: &str,
-    now: i64,
-) -> Result<()> {
-    require_native_key(native_scope, "native_scope")?;
-    require_native_key(native_ref, "native_ref")?;
-    let changed_adoption: bool = db!(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_adoption_receipts
-             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-               AND (native_scope!=?4 OR native_ref!=?5))",
-        params![
-            scope.task,
-            scope.r#gen,
-            scope.attempt_id,
-            native_scope,
-            native_ref
-        ],
-        |row| row.get(0),
-    ));
-    if changed_adoption {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Task start receipt does not match its admitted external native session",
-        ));
-    }
-    let matched = db!(tx.execute(
-        "UPDATE task_attempt_custody SET native_scope=?4,native_ref=?5,updated_at=?6
-             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-               AND (native_scope IS NULL OR native_scope=?4)
-               AND (native_ref IS NULL OR native_ref=?5)",
-        params![
-            scope.task,
-            scope.r#gen,
-            scope.attempt_id,
-            native_scope,
-            native_ref,
-            now
-        ],
-    ));
-    if matched != 1 {
-        return Err(Error::new(
-            ErrorCode::IdConflict,
-            "Task Attempt does not own this native session identity",
-        ));
-    }
     Ok(())
 }
-
-impl TaskRuntimeIntent {
-    pub(crate) fn write_send_receipt(
-        &self,
-        tx: &Transaction<'_>,
-        id: &str,
-        state: &str,
-        turn: Option<&str>,
-        now: i64,
-    ) -> Result<bool> {
-        let s = &self.scope;
-        let prior = &self.initial_turn_op_id;
-        Ok(db!(tx.execute(
-            "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state=?5,turn_id=?6,updated_at=?7
-             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND turn_start_op_id IS ?8
-               AND (?5!='sending' OR (native_scope IS NOT NULL AND native_ref IS NOT NULL
-                    AND process_identity_json IS NOT NULL AND COALESCE(turn_start_state,'') NOT IN ('sending','unknown')))",
-            params![s.task, s.r#gen, s.attempt_id, id, state, turn, now, prior]
-        )) == 1)
-    }
-}
-
-fn record_start_native_work_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    native_work: NativeWorkEvidence,
-    now: i64,
-) -> Result<Option<Event>> {
-    let before = capacity::attempt_account_tx(tx, &scope.attempt_id)?;
-    db!(tx.execute(
-        "UPDATE task_attempts SET native_work=CASE
-             WHEN native_work='observed' THEN native_work ELSE ?4 END,updated_at=?5
-         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-        params![
-            scope.task,
-            scope.r#gen,
-            scope.attempt_id,
-            runtime_enum_text(native_work)?,
-            now
-        ],
-    ));
-    capacity::released_attempt_tx(tx, &scope.attempt_id, before, now)
-}
-
-impl Store {
-    pub fn mark_task_start_unknown(
-        &mut self,
-        scope: &CommandScope,
-        native_work: NativeWorkEvidence,
-        now: i64,
-    ) -> Result<Change<bool>> {
-        scope.validate()?;
-        self.task_write(|tx| Self::mark_task_start_unknown_on(tx, scope, native_work, now))
-    }
-
-    pub(super) fn mark_task_start_unknown_on(
-        tx: &Transaction<'_>,
-        scope: &CommandScope,
-        native_work: NativeWorkEvidence,
-        now: i64,
-    ) -> Result<Change<bool>> {
-        if NativeOperation::task(tx, scope, TaskIntentKind::Start)?.transition(
-            tx,
-            CommandState::Unknown,
-            now,
-        )? {
-            let event = super::super::insert_task_event(
-                tx,
-                now,
-                "task.launch_unknown",
-                &scope.task,
-                serde_json::json!({
-                    "task_id": scope.task,
-                    "rev": scope.rev,
-                    "gen": scope.r#gen,
-                    "attempt_id": scope.attempt_id,
-                    "operation_id": scope.op_id,
-                }),
-            )?;
-            let mut events = vec![event];
-            events.extend(record_start_native_work_tx(tx, scope, native_work, now)?);
-            return Ok(Change {
-                value: true,
-                events,
-            });
-        }
-        Ok(Change::without_events(false))
-    }
-
-    pub fn record_task_runtime_process(
-        &mut self,
-        scope: &CommandScope,
-        identity: &ProcessIdentity,
-        now: i64,
-    ) -> Result<()> {
-        scope.validate()?;
-        validate_process_identity(identity)?;
-        self.task_write(|tx| {
-            NativeOperation::task(tx, scope, TaskIntentKind::Start)?
-                .require(&[CommandState::Dispatched, CommandState::Unknown])?;
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT process_identity_json FROM task_attempt_custody
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                    params![scope.task, scope.r#gen, scope.attempt_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error!())?
-                .flatten();
-            if let Some(existing) = existing {
-                let prior: ProcessIdentity = decode_runtime_json(&existing)?;
-                if prior != *identity {
-                    return Err(Error::new(
-                        ErrorCode::IdConflict,
-                        "Task Attempt already has another recorded process identity",
-                    ));
-                }
-                return Ok(());
-            }
-            tx.execute(
-                "UPDATE task_attempt_custody SET process_identity_json=?4,updated_at=?5
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND process_identity_json IS NULL",
-                params![
-                    scope.task,
-                    scope.r#gen,
-                    scope.attempt_id,
-                    encode_runtime_json(identity)?,
-                    now,
-                ],
-            )
-            .map_err(sql_error!())?;
-            Ok(())
-        })
-    }
-
-    pub fn rearm_task_planned_claims_on_boot(&mut self, _now: i64) -> Result<usize> {
-        Ok(0)
-    }
-}
-
-pub(super) fn charge_reserved_attempt_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    now: i64,
-) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE task_attempts SET budget_charge='spent',native_work='observed',updated_at=?4
-         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND budget_charge='reserved'",
-        params![scope.task, scope.r#gen, scope.attempt_id, now],
-    ));
-    Ok(())
-}
-
-pub(super) fn observe_superseded_turn_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    now: i64,
-) -> Result<()> {
-    tx.execute(
-                    "UPDATE task_attempts SET native_work='observed',
-                         budget_charge=CASE WHEN budget_charge='reserved' THEN 'spent' ELSE budget_charge END,
-                         updated_at=?4 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                    params![scope.task, scope.r#gen, scope.attempt_id, now],
-                ).map_err(sql_error!())?;
-    Ok(())
-}
-
-pub(super) fn clear_refused_process_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    absent_proof: &str,
-    encoded_identity: &str,
-    now: i64,
-) -> Result<()> {
-    let changed = tx
-        .execute(
-            "UPDATE task_attempt_custody
-                     SET process_identity_json=NULL,
-                         stop_proof_json=CASE
-                           WHEN native_scope IS NOT NULL AND native_ref IS NOT NULL
-                             AND stop_proof_json IS NOT NULL
-                           THEN stop_proof_json ELSE ?4 END,
-                         updated_at=?5
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                       AND process_identity_json=?6
-                       AND (workspace_id IS NULL OR EXISTS (
-                         SELECT 1 FROM workspaces w WHERE w.id=task_attempt_custody.workspace_id
-                           AND w.phase IN ('ready','removed')))",
-            params![
-                scope.task,
-                scope.r#gen,
-                scope.attempt_id,
-                absent_proof,
-                now,
-                encoded_identity,
-            ],
-        )
-        .map_err(sql_error!())?;
-    if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::ProcessCustodyUnproven,
-            "Task custody changed before native start refusal settled",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn record_stop_proof_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    encoded: &str,
-    now: i64,
-) -> Result<()> {
-    tx.execute(
-        "UPDATE task_attempt_custody SET stop_proof_json=?4,updated_at=?5
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-        params![scope.task, scope.r#gen, scope.attempt_id, encoded, now],
-    )
-    .map_err(sql_error!())?;
-    Ok(())
-}
-
-pub(super) fn clear_recovered_process_tx(
-    tx: &Transaction<'_>,
-    start: &CommandScope,
-    now: i64,
-) -> Result<()> {
-    tx.execute(
-        "UPDATE task_attempt_custody SET stop_proof_json=NULL,process_identity_json=NULL,
-                       updated_at=?4 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-        params![start.task, start.r#gen, start.attempt_id, now],
-    )
-    .map_err(sql_error!())?;
-    Ok(())
-}
-
-pub(super) fn clear_recovered_turn_tx(
-    tx: &Transaction<'_>,
-    start: &CommandScope,
-    stopping_rev: i64,
-    interrupted: bool,
-    now: i64,
-) -> Result<()> {
-    // An accepted turn for this revision can be retained on resume.
-    // An older turn cannot stand in for the edited card's first turn.
-    tx.execute(
-                    "UPDATE task_attempt_custody SET turn_start_op_id=NULL,turn_start_state=NULL,
-                       turn_id=NULL,updated_at=?5
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                       AND (?7 OR ((?4 OR EXISTS (
-                         SELECT 1 FROM task_runtime_intents i
-                         WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.rev=?6
-                           AND i.kind='revision_changed' AND i.state IN ('planned','sending','unknown','applied')
-                       ))
-                       AND NOT EXISTS (
-                         SELECT 1 FROM task_runtime_intents i
-                         WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.rev=?6
-                           AND i.kind='revision_changed' AND i.state='applied'
-                           AND task_attempt_custody.turn_start_op_id='task-turn-' || i.op_id
-                       )))",
-                    params![start.task, start.r#gen, start.attempt_id, start.rev < stopping_rev, now, stopping_rev,
-                        interrupted],
-                ).map_err(sql_error!())?;
-    Ok(())
-}
-
 pub(super) fn renew_parked_attempt_tx(
     tx: &Transaction<'_>,
     task: &str,
@@ -808,31 +344,122 @@ pub(super) fn renew_parked_attempt_tx(
     Ok(())
 }
 
-pub(super) fn clear_parked_process_tx(
-    tx: &Transaction<'_>,
-    task: &str,
-    attempt: &TaskAttempt,
-    now: i64,
-) -> Result<()> {
-    // The terminal receipt that led to the Hold remains committed in events.
-    // Reset only the dispatch slot on this reaped endpoint.
-    db!(tx.execute(
-        "UPDATE task_attempt_custody SET stop_proof_json=NULL,process_identity_json=NULL,
-            turn_id=NULL,turn_start_op_id=NULL,turn_start_state=NULL,updated_at=?3
-         WHERE task_id=?1 AND attempt_id=?2",
-        params![task, attempt.id, now],
-    ));
-    Ok(())
-}
-
 pub(super) fn bind_workspace_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
     now: i64,
 ) -> rusqlite::Result<usize> {
     tx.execute(
-        "UPDATE task_attempt_custody SET workspace_id='task:'||attempt_id,updated_at=?4
+        "UPDATE task_attempts SET workspace_id='task:'||attempt_id,updated_at=?4
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_id IS NULL",
         params![scope.task, scope.r#gen, scope.attempt_id, now],
     )
+}
+
+pub(crate) fn task_start_scope_on(conn: &Connection, attempt_id: &str) -> Result<CommandScope> {
+    Ok(db!(conn.query_row(
+        "SELECT task_id,gen,authorized_rev,start_op_id FROM task_attempts WHERE attempt_id=?1",
+        [attempt_id],
+        |r| Ok(CommandScope {
+            task: r.get(0)?,
+            r#gen: r.get(1)?,
+            rev: r.get(2)?,
+            attempt_id: attempt_id.to_owned(),
+            op_id: r.get(3)?
+        })
+    )))
+}
+
+pub(crate) fn agent_task_scope_on(conn: &Connection, agent: i64) -> Result<Option<CommandScope>> {
+    let id: Option<String> = db!(conn
+        .query_row(
+            "SELECT attempt_id FROM agents WHERE id=?1 AND attempt_id IS NOT NULL",
+            [agent],
+            |r| r.get(0)
+        )
+        .optional());
+    id.map(|id| task_start_scope_on(conn, &id)).transpose()
+}
+
+pub(crate) fn task_agent_on(conn: &Connection, attempt_id: &str) -> Result<Option<Agent>> {
+    let id: Option<i64> = db!(conn
+        .query_row(
+            "SELECT id FROM agents WHERE attempt_id=?1",
+            [attempt_id],
+            |r| r.get(0)
+        )
+        .optional());
+    Ok(id
+        .map(|id| load_agent_by_num(conn, id))
+        .transpose()?
+        .flatten())
+}
+
+impl Store {
+    pub fn agent_task_scope(&self, agent: i64) -> Result<Option<CommandScope>> {
+        agent_task_scope_on(&self.connection, agent)
+    }
+
+    pub fn task_agent(&self, attempt_id: &str) -> Result<Option<Agent>> {
+        task_agent_on(&self.connection, attempt_id)
+    }
+}
+
+pub(super) fn record_wip_tx(
+    tx: &Transaction<'_>,
+    start: &CommandScope,
+    encoded: String,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE task_attempts SET wip_json=?4
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND wip_json IS NULL",
+        params![start.task, start.r#gen, start.attempt_id, encoded],
+    ));
+    if changed == 0 {
+        let saved: Option<String> = db!(tx.query_row(
+            "SELECT wip_json FROM task_attempts WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+            params![start.task, start.r#gen, start.attempt_id],
+            |row| row.get(0),
+        ));
+        if saved.as_deref() != Some(encoded.as_str()) {
+            return Err(Error::new(ErrorCode::Conflict, "Task WIP plan changed"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn request_input_tx(tx: &Transaction<'_>, attempt: &str, text: &str) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_attempts SET start_text=COALESCE(start_text,?2) WHERE attempt_id=?1",
+        params![attempt, text]
+    ));
+    Ok(())
+}
+pub(super) fn input_admitted_tx(tx: &Transaction<'_>, attempt: &str) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_attempts SET start_text=NULL WHERE attempt_id=?1",
+        [attempt]
+    ));
+    Ok(())
+}
+pub(super) fn writer_ended_tx(tx: &Transaction<'_>, attempt: &str, now: i64) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_attempts SET stop_proof_json=?2,
+         history=CASE WHEN wip_json IS NULL THEN history ELSE
+            json_insert(coalesce(history,'{\"wips\":[]}'),'$.wips[#]',json_object(
+                'scope',json_object('task',task_id,'gen',gen,'rev',authorized_rev,
+                    'attempt_id',attempt_id,'op_id',stop_op_id),
+                'status','applied','proof_kind','confirmed_absent','settled_at_ms',?3,
+                'parent_oid',wip_json->>'parent','commit_oid',wip_json->>'commit',
+                'reference','refs/swarm/wip/'||(wip_json->>'commit'))) END
+         WHERE attempt_id=?1",
+        params![
+            attempt,
+            encode_json(&TaskStopProof::ConfirmedAbsent {
+                observed_at_ms: now
+            })?,
+            now
+        ]
+    ));
+    Ok(())
 }

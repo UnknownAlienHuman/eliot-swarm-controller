@@ -24,9 +24,6 @@ pub(crate) struct TaskOwnerWaitRow {
     pub owner_action: Option<String>,
     pub attempt_id: Option<String>,
     pub r#gen: Option<i64>,
-    pub intent_id: Option<String>,
-    pub intent_kind: Option<TaskIntentKind>,
-    pub dispatch_state: Option<TaskDispatchState>,
     pub state_wait: Option<TaskStateWait>,
 }
 
@@ -49,8 +46,7 @@ pub(crate) fn owner_inbox_task_waits(
         "SELECT t.id,t.project_id,t.rev,t.status,
           CASE WHEN t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
             AND json_extract(receipt.receipt,'$.task.status')='ready' THEN receipt.receipt END,
-          attempt.attempt_id,attempt.gen,i.op_id,i.kind,i.state,
-          COALESCE(i.updated_at,t.updated_at),i.reason,
+          attempt.attempt_id,attempt.gen,t.updated_at,
           CASE WHEN manager.value IS NOT NULL THEN json_extract(manager.value,'$.reason')
             WHEN t.status='held' AND t.held_reason='provider' AND t.provider_wait_scope='cyber_policy'
               THEN COALESCE(json_extract(t.counters,'$.wait.value.reason'),'cyber_policy_route')
@@ -77,49 +73,8 @@ pub(crate) fn owner_inbox_task_waits(
         LEFT JOIN events pending ON pending.seq=CASE WHEN t.status='running' THEN (
           SELECT e.seq {} AND t.id=attempt.task_id ORDER BY e.seq DESC LIMIT 1
         ) END
-        LEFT JOIN task_runtime_intents i ON i.op_id=(
-          -- Both page and detail seek the current Attempt on task_runtime_intents_task_scope.
-          -- Materializing candidates first includes all historical applied starts on a page.
-          SELECT ri.op_id FROM task_runtime_intents ri
-          WHERE ri.task_id=t.id AND ri.gen=t.gen AND ri.attempt_id=attempt.attempt_id AND (
-            (ri.kind='stop' AND ri.state='sending') OR (ri.state='unknown' AND NOT (
-              ri.kind='stop' AND attempt.status='stopped'
-              AND EXISTS (
-                SELECT 1 FROM task_remote_runtimes rr
-                WHERE rr.swarm_task_id=ri.task_id AND rr.gen=ri.gen
-                  AND rr.attempt_id=ri.attempt_id
-                  AND rr.task_id IS NOT NULL AND rr.session_id IS NOT NULL
-                  AND rr.terminal_id IS NOT NULL
-                  AND rr.state_class IN ('terminal_ok','terminal_fail','terminal_cancel')
-              )
-            ))
-            OR (CASE WHEN json_valid(ri.reason)
-                    THEN json_extract(ri.reason,'$.wait.retry_at_ms') END > ri.updated_at
-                AND (ri.state IN ('planned','sending')
-                     OR (ri.kind='revision_changed' AND ri.state='applied' AND ri.rev=t.rev)
-                     -- A settled Attempt keeps the original Start diagnostic, not its retry.
-                     OR (ri.kind='start' AND ri.state='applied'
-                         AND NOT (t.status IN ('done','cancelled') AND attempt.status IN ('stopped','parked')
-                           AND EXISTS (SELECT 1 FROM task_attempt_custody c
-                             WHERE c.task_id=ri.task_id AND c.gen=ri.gen AND c.attempt_id=ri.attempt_id
-                               AND c.stop_proof_json IS NOT NULL))
-                         AND (attempt.status='starting'
-                           OR CASE WHEN json_valid(ri.reason)
-                              THEN json_extract(ri.reason,'$.wait.recover_start') END = 1))
-                     ))
-          )
-          -- A parked start is already shown by its durable, unscheduled
-          -- custody item. Its stored retry timestamp is not an active timer.
-          AND NOT (ri.kind='start'
-            AND CASE WHEN json_valid(ri.reason)
-                THEN json_extract(ri.reason,'$.wait.owner_wait') IS 1 ELSE 0 END
-            AND json_extract(t.counters,'$.waits.task-custody:' || ri.attempt_id || '.value.reason')
-                IS 'task_custody_unproven'
-            AND json_extract(t.counters,'$.waits.task-custody:' || ri.attempt_id || '.value.next_at_ms')
-                IS NULL)
-          ORDER BY ri.kind='stop' DESC,ri.updated_at DESC,ri.op_id LIMIT 1)
         WHERE {filter}
-          AND (i.op_id IS NOT NULL OR t.status='held'
+          AND (t.status='held'
                OR pending.seq IS NOT NULL OR (t.status='running' AND h.task_probe_op IS NOT NULL)
                OR t.status='queued'
                OR (t.status IN ('review','integrating','checking') AND json_extract(t.counters,'$.wait') IS NOT NULL) OR
@@ -140,20 +95,16 @@ pub(crate) fn owner_inbox_task_waits(
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<i64>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, i64>(10)?,
-                row.get::<_, Option<String>>(11)?,
-                row.get::<_, Option<String>>(12)?
+                row.get::<_, i64>(7)?,
+                row.get::<_, Option<String>>(8)?
                     .map(|reason| {
                         Ok::<_, rusqlite::Error>(TaskStateWait {
                             reason,
-                            saved: row.get(13)?,
-                            manager: row.get(17)?,
-                            since_ms: row.get(14)?,
-                            hold_due_ms: row.get(15)?,
-                            hold_probe_active: row.get(16)?,
+                            saved: row.get(9)?,
+                            manager: row.get(13)?,
+                            since_ms: row.get(10)?,
+                            hold_due_ms: row.get(11)?,
+                            hold_probe_active: row.get(12)?,
                         })
                     })
                     .transpose()?,
@@ -173,11 +124,7 @@ pub(crate) fn owner_inbox_task_waits(
                 receipt,
                 attempt_id,
                 generation,
-                intent_id,
-                intent_kind,
-                dispatch_state,
                 changed_at_ms,
-                intent_reason,
                 state_wait,
             )| {
                 let outcome = receipt
@@ -196,10 +143,6 @@ pub(crate) fn owner_inbox_task_waits(
                 let transition = outcome
                     .as_ref()
                     .and_then(|value| value.blocker_transition.clone());
-                let wait = TaskIntentReason::read(intent_reason)?.wait;
-                let unresolved_custody = dispatch_state.as_deref() == Some("unknown");
-                let waiting_on_runtime = intent_id.is_some();
-                let stopping = intent_kind.as_deref() == Some("stop");
                 Ok(TaskOwnerWaitRow {
                     task_id,
                     project_id,
@@ -209,48 +152,20 @@ pub(crate) fn owner_inbox_task_waits(
                     blocking_ids: blocker
                         .as_ref()
                         .map_or_else(Vec::new, |value| value.blocking_ids.clone()),
-                    retry_at_ms: wait.as_ref().map(|wait| wait.retry_at_ms)
-                        .or_else(|| stopping.then(|| changed_at_ms.saturating_add(Store::TASK_RECHECK_MS)))
-                        .or_else(|| blocker.as_ref().and_then(|value| value.retry_at_ms)),
-                    detail: wait.map(|wait| wait.detail)
-                        .or_else(|| blocker.as_ref().and_then(|value| value.detail.clone())),
+                    retry_at_ms: blocker.as_ref().and_then(|value| value.retry_at_ms),
+                    detail: blocker.and_then(|value| value.detail),
                     transition_key: transition
                         .as_ref()
-                        .map(|value| value.transition_key.clone())
-                        .or(intent_id.clone()),
+                        .map(|value| value.transition_key.clone()),
                     changed_at_ms: transition
                         .as_ref()
                         .map_or(changed_at_ms, |value| value.changed_at_ms),
-                    next_step: if stopping {
-                        "Swarm will recheck the original Runtime for proof that it stopped.".to_owned()
-                    } else if unresolved_custody {
-                        "Swarm will recheck the original Runtime and exact turn, including retained native history when available. The Workspace and account slot stay reserved until custody closes."
-                            .to_owned()
-                    } else if waiting_on_runtime {
-                        "Swarm will recheck the blocked operation after its retry delay.".to_owned()
-                    } else {
-                        transition
-                            .as_ref()
-                            .map_or_else(String::new, |value| value.next_step.clone())
-                    },
-                    owner_action: if waiting_on_runtime {
-                        None
-                    } else {
-                        transition.and_then(|value| value.owner_action)
-                    },
+                    next_step: transition
+                        .as_ref()
+                        .map_or_else(String::new, |value| value.next_step.clone()),
+                    owner_action: transition.and_then(|value| value.owner_action),
                     attempt_id,
                     r#gen: generation,
-                    intent_id,
-                    intent_kind: intent_kind
-                        .as_deref()
-                        .map(read_task_enum_value)
-                        .transpose()
-                        .map_err(sql_error!())?,
-                    dispatch_state: dispatch_state
-                        .as_deref()
-                        .map(read_task_enum_value)
-                        .transpose()
-                        .map_err(sql_error!())?,
                     state_wait,
                 })
             },
@@ -263,16 +178,14 @@ impl Store {
         self.ensure_committed_reads()?;
         let choice: Option<(String, core::api::TaskStopStatus, Option<String>, Option<i64>)> =
             self.connection.query_row(
-                "SELECT i.scope_json,i.state,i.reason,
-                        CASE WHEN i.state IN ('confirmed_absent','applied')
-                             THEN json_extract(c.stop_proof_json,'$.observed_at_ms') END
-                 FROM tasks t JOIN task_runtime_intents i INDEXED BY task_runtime_intents_task_scope
-                   ON i.task_id=t.id AND i.kind='stop'
-                 LEFT JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+                "SELECT h.scope_json,h.state,h.reason,
+                        json_extract(a.stop_proof_json,'$.observed_at_ms')
+                 FROM tasks t JOIN task_assignment_history h ON h.task_id=t.id AND h.kind='stop'
+                 LEFT JOIN task_attempts a ON a.task_id=h.task_id AND a.gen=h.gen AND a.attempt_id=h.attempt_id
                  WHERE t.id=?1 AND (
-                   i.attempt_id=t.current_attempt_id
-                   OR (t.current_attempt_id IS NULL AND i.gen=t.gen))
-                 ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
+                   h.attempt_id=t.current_attempt_id
+                   OR (t.current_attempt_id IS NULL AND h.gen=t.gen))
+                 ORDER BY h.created_at DESC,h.op_id DESC LIMIT 1",
                 [task],
                 |row| Ok((row.get(0)?, read_task_enum(row, 1)?, row.get(2)?, row.get(3)?)),
             ).optional().map_err(sql_error!())?;
@@ -287,7 +200,7 @@ impl Store {
                 Ok(core::api::TaskStopView {
                     scope,
                     status,
-                    reason: TaskIntentReason::read(reason)?.reason,
+                    reason,
                     proof_at_ms,
                 })
             })

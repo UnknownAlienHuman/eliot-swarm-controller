@@ -78,9 +78,7 @@ impl Store {
     pub fn task_provider_maintenance_pending(&self) -> Result<bool> {
         self.ensure_committed_reads()?;
         let turns = provider_holds::read_task_turn_outcomes(&self.connection)?;
-        if let Some((_, turn)) = turns.first()
-            && !provider_holds::task_turn_start_receipt_pending(&self.connection, turn)?
-        {
+        if !turns.is_empty() {
             return Ok(true);
         }
         Ok(
@@ -120,9 +118,6 @@ impl Store {
                 .map(|row| (false, row))
                 .chain(turns.iter().map(|row| (true, row)))
             {
-                if live && provider_holds::task_turn_start_receipt_pending(tx, turn)? {
-                    break;
-                }
                 let change =
                     provider_holds::apply_task_turn_outcome_tx(tx, *seq, turn, &policy, now)?;
                 events.extend(change.events);
@@ -212,8 +207,7 @@ impl Store {
                     &format!(
                         "SELECT a.route_binding_json, CASE WHEN h.scope IS NULL THEN (
                     SELECT probe.scope FROM provider_holds probe
-                    JOIN task_runtime_intents i ON i.op_id=probe.task_probe_op
-                    WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=a.attempt_id
+                    WHERE probe.task_probe_op=a.start_op_id
                     ORDER BY probe.scope LIMIT 1) END
                     {} AND t.id=?4 AND h.scope IS ?5",
                         provider_holds::recoverable_provider_tasks()
@@ -228,12 +222,8 @@ impl Store {
             if hold.is_none() {
                 let active_hold = match pending_probe {
                     Some(scope) => Some(scope),
-                    None => provider_holds::task_route_hold_on(
-                        tx,
-                        &runtime::decode_runtime_json(&raw)?,
-                        None,
-                    )?
-                    .map(|(scope, _)| scope),
+                    None => provider_holds::task_route_hold_on(tx, &tasks::decode(&raw)?, None)?
+                        .map(|(scope, _)| scope),
                 };
                 if let Some(scope) = active_hold {
                     super::tasks::set_provider_wait_tx(tx, task, Some(&scope))?;
@@ -252,63 +242,6 @@ impl Store {
             continue_task_provider_tx(tx, task, hold, now)
         })
     }
-}
-
-impl Store {
-    /// Hold the retained route after the attached adapter proved the input was
-    /// refused before dispatch. There is no native turn to settle.
-    pub fn hold_task_provider_auth(
-        &mut self,
-        scope: &CommandScope,
-        now: i64,
-    ) -> Result<Vec<Event>> {
-        if self.task_runtime_intent(scope)?.is_some_and(|intent| {
-            intent.intent_kind == TaskIntentKind::Start
-                && matches!(
-                    intent.dispatch_state,
-                    TaskDispatchState::Sending | TaskDispatchState::Applied
-                )
-                && intent.attempt.status == AttemptStatus::Starting
-        }) {
-            return self
-                .settle_task_launch_refused(
-                    scope,
-                    TaskLaunchRefusal::Provider(core::ProviderRestrictionKind::Auth),
-                    None,
-                    NativeWorkEvidence::Unknown,
-                    &Ulid::generate().to_string(),
-                    now,
-                )
-                .map(|change| change.events);
-        }
-        self.task_write(|tx| hold_running_task_provider_auth_tx(tx, scope, now))
-    }
-}
-
-pub(super) fn hold_running_task_provider_auth_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    now: i64,
-) -> Result<Vec<Event>> {
-    let state = load_task_execution_state_on(tx, &scope.task)?;
-    let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
-        state.status == TaskStatus::Running
-            && scope.validate_for(attempt).is_ok()
-            && attempt.status == AttemptStatus::Running
-    }) else {
-        return Ok(Vec::new());
-    };
-    let hold = provider_holds::record_task_launch_hold_tx(
-        tx,
-        &scope.task,
-        &attempt.route_binding,
-        core::ProviderRestrictionKind::Auth,
-        false,
-        now,
-    )?;
-    let mut events = hold.events;
-    events.extend(enter_task_provider_hold_tx(tx, scope, &hold.value, now)?);
-    Ok(events)
 }
 
 pub(crate) fn enter_task_provider_hold_tx(
@@ -338,42 +271,20 @@ pub(crate) fn enter_task_provider_hold_tx(
 }
 
 impl Store {
-    /// An adoption with no native work stays parked until its Hold clears.
-    pub(super) fn retained_route_candidate(&self, task: &str) -> Result<Option<TaskRuntimeIntent>> {
-        self.ensure_committed_reads()?;
-        let conn = &self.connection;
-        let Some(intent) = retained_route_wait_on(conn, task)? else {
-            return Ok(None);
-        };
-        let route = &intent.attempt.route_binding;
-        // A legacy refused resume may need a different account. Check
-        // capacity for the old account only if we actually resume it.
-        if !intent.retained_resume
-            && (!definitions::route_current(conn, route)?
-                || provider_holds::task_route_hold_on(conn, route, None)?.is_some()
-                || !continuation_ready_on(conn, task, &intent.attempt, true)?)
-        {
-            return Ok(None);
-        }
-        Ok(Some(intent))
-    }
-
     pub fn continue_task_retained_route(
         &mut self,
         refused: &CommandScope,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.task_write(|tx| {
-            let Some(intent) = retained_route_wait_on(tx, &refused.task)? else {
+            let Some((scope, attempt)) = retained_route_wait_on(tx, &refused.task)? else {
                 return Ok(Vec::new());
             };
-            if intent.scope != *refused
-                || !definitions::route_current(tx, &intent.attempt.route_binding)?
-            {
+            if scope != *refused || !definitions::route_current(tx, &attempt.route_binding)? {
                 return Ok(Vec::new());
             }
             let state = load_task_execution_state_on(tx, &refused.task)?;
-            continue_settled_task_tx(tx, &state, &intent.attempt, None, true, now)
+            continue_settled_task_tx(tx, &state, &attempt, None, true, now)
         })
     }
 }
@@ -381,36 +292,32 @@ impl Store {
 pub(super) fn retained_route_wait_on(
     conn: &Connection,
     task: &str,
-) -> Result<Option<TaskRuntimeIntent>> {
-    let raw: Option<String> = db!(conn
+) -> Result<Option<(CommandScope, TaskAttempt)>> {
+    let attempt_id: Option<String> = db!(conn
         .query_row(
-            "SELECT i.scope_json FROM tasks t
-             JOIN task_runtime_intents i ON i.task_id=t.id AND i.gen=t.gen AND i.rev<=t.rev
-                AND i.attempt_id=t.current_attempt_id AND i.kind='start' AND i.state='refused'
-             JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=i.attempt_id
+            "SELECT a.attempt_id FROM tasks t
+             JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
                 AND a.authorized_rev=t.rev AND a.status='parked' AND a.role='executor'
              WHERE t.id=?1 AND t.status='held'
                 AND t.held_reason IN ('blocked:route_missing','blocked:route_qualification')
                 AND (a.native_work='observed' OR (a.native_work='confirmed_absent' AND EXISTS(
                     SELECT 1 FROM task_adoption_receipts ar WHERE ar.task_id=t.id AND ar.gen=t.gen
                       AND ar.attempt_id=a.attempt_id AND ar.state='admitted')))
-             ORDER BY i.rev DESC,i.created_at DESC,i.op_id DESC LIMIT 1",
+             LIMIT 1",
             [task],
             |row| row.get(0),
         )
         .optional());
-    let Some(raw) = raw else {
+    let Some(attempt_id) = attempt_id else {
         return Ok(None);
     };
-    let scope = runtime::decode_runtime_json(&raw)?;
-    let intent = runtime::load_task_runtime_intent_on(conn, &scope)?;
-    Ok(intent.filter(|intent| {
-        intent.retained_resume
-            || (intent.external_adoption.is_some()
-                && intent.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
-                && intent.process_identity.is_none()
-                && intent.initial_turn_state.is_none())
-    }))
+    let Some(attempt) = load_task_attempt_on(conn, task, attempt_id.clone())? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        super::task_start_scope_on(conn, &attempt_id)?,
+        attempt,
+    )))
 }
 
 /// Stop the refused executor through the ordinary provider-hold transition,
@@ -517,8 +424,11 @@ fn continuation_ready_on(
     adopted: bool,
 ) -> Result<bool> {
     let blocked: bool = db!(conn.query_row(
-        "SELECT (NOT ?3 AND NOT EXISTS(SELECT 1 FROM task_attempt_custody
-            WHERE task_id=?1 AND attempt_id=?2 AND native_ref IS NOT NULL AND stop_proof_json IS NOT NULL))
+        "SELECT (NOT ?3 AND NOT EXISTS(SELECT 1 FROM task_attempts a
+            LEFT JOIN agents g ON g.attempt_id=a.attempt_id
+            WHERE a.task_id=?1 AND a.attempt_id=?2
+              AND a.native_work='observed' AND a.stop_proof_json IS NOT NULL
+              AND (g.id IS NULL OR g.native_ref IS NOT NULL)))
           OR EXISTS(SELECT 1 FROM tasks t WHERE id=?1 AND EXISTS (
             SELECT 1 FROM json_each(t.depends) dep
             WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done'))) ",
@@ -591,7 +501,6 @@ fn continue_settled_task_tx(
     if let Some(hold) = probe_hold {
         super::provider_holds::reserve_task_probe_tx(tx, hold, &scope, now)?;
     }
-    transitions::clear_parked_process_tx(tx, task, attempt, now)?;
 
     Ok(events)
 }

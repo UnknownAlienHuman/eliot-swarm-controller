@@ -887,6 +887,12 @@ pub(super) fn authorize(
     args: &Value,
     target: Option<i64>,
 ) -> Result<()> {
+    if principal == "owner"
+        && let Some(id) = target
+        && task_attempts::agent_task_scope_on(conn, id)?.is_some()
+    {
+        return Ok(());
+    }
     if matches!(verb, "mail.send" | "attention.emit" | "attach" | "detach") {
         return Ok(());
     }

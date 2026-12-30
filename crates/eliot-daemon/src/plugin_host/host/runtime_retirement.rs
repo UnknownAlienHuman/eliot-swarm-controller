@@ -64,15 +64,7 @@ impl PluginHost {
             generation,
         };
         let result = self
-            .terminate_detached_runtime(
-                &scope,
-                &namespace,
-                id,
-                generation,
-                &identity,
-                #[cfg(windows)]
-                None,
-            )
+            .terminate_detached_runtime(&scope, &namespace, id, generation, &identity)
             .await;
         if let Err(error) = result {
             // The stop path already opened the scope's wait. Only custody

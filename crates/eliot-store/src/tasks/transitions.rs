@@ -80,7 +80,6 @@ pub(crate) fn task_wait_owner_on(
     let sql = match kind {
         "task-cleanup" | "task-custody" => "SELECT task_id FROM task_attempts WHERE attempt_id=?1",
         "task-check" => "SELECT task_id FROM check_runs WHERE id=?1",
-        "task-steer" => "SELECT task_id FROM task_detector_steers WHERE op_id=?1",
         _ => return Ok(Some(key.to_owned())),
     };
     conn.query_row(sql, [key], |row| row.get(0))
@@ -176,11 +175,8 @@ impl Store {
                 "UPDATE tasks AS t SET current_attempt_id=NULL
                  WHERE t.status='done' AND t.current_attempt_id IS NOT NULL
                    AND EXISTS (SELECT 1 FROM task_attempts a
-                     JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
                      WHERE a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
-                       AND a.role='reviewer' AND a.status='stopped' AND c.stop_proof_json IS NOT NULL)
-                   AND NOT EXISTS (SELECT 1 FROM task_runtime_intents i
-                     WHERE i.attempt_id=t.current_attempt_id AND i.state IN ('planned','sending','unknown'))",
+                       AND a.role='reviewer' AND a.status='stopped' AND a.stop_proof_json IS NOT NULL)",
                 [],
             ));
             Ok(())

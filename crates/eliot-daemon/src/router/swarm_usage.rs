@@ -35,6 +35,10 @@ impl Router {
         }
         let agent = match (principal, remote) {
             (Principal::Agent { id, generation }, None) => Some((id.as_str(), *generation)),
+            (Principal::Attempt(_, key), None) => {
+                let (id, generation) = key.split_once('#')?;
+                Some((id, generation.parse().ok()?))
+            }
             (Principal::Owner, Some(remote))
                 if remote.call_id == call_id && remote.mcp_request_id.is_some() =>
             {
