@@ -263,7 +263,7 @@ impl Store {
         if reason == HandoffReason::ProviderHold {
             let Some(hold) = provider_holds::handoff_provider_holds(db, &agent)?
                 .into_iter()
-                .min_by_key(|h| h.held_since)
+                .min_by_key(|h| h.updated_at)
             else {
                 return Ok(None);
             };

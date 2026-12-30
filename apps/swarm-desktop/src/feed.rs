@@ -177,7 +177,6 @@ pub struct Projection {
     pub detail: crate::monitor::DetailUpdate,
     pub goal: Result<Option<eliot_core::api::GoalView>, String>,
     pub decisions: Result<Vec<eliot_core::api::OwnerInboxItem>, String>,
-    pub holds: Vec<eliot_core::ProviderHold>,
     pub waiting: Vec<(String, Result<Option<InputFailure>, String>)>,
 }
 
@@ -216,14 +215,6 @@ async fn projection(data_dir: &Path, agent: &str, hints: Hints) -> Fallible<Proj
         } else {
             Ok(Vec::new())
         };
-    let holds = if detail.provider_hold.is_some() {
-        crate::config_client::provider_holds(data_dir)
-            .await
-            .map(|reply| reply.holds)
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
     let diagnose_loss = matches!(current.state, AgentState::Lost | AgentState::Failed)
         && !current.observe_only
         && hints.diagnosed != Some(current.generation);
@@ -248,7 +239,6 @@ async fn projection(data_dir: &Path, agent: &str, hints: Hints) -> Fallible<Proj
         .await,
         goal,
         decisions,
-        holds,
         waiting,
     })
 }

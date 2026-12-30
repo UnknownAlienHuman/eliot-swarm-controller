@@ -703,7 +703,7 @@ uncertain effects (`handoff`) and [work not recorded in Git](monitoring.md#work-
 (`work_not_in_git`). Recommendations
 are derived from retained facts. Every item carries either a recommended action or instructions with the
 exact Owner command: owner-required holds name
-`swarm provider clear-hold <scope> --corrective-evidence <evidence>`,
+`swarm provider clear-hold <scope>`,
 unknown turns name
 `swarm turn resolve <agent> --generation <n> --turn-id <turn> --status <status> --reason "<verified evidence>"`,
 and unknown commands name `swarm cmd resolve`. Send `owner.decide` with the item kind,
@@ -987,10 +987,7 @@ current wait reason for an active turn; Store clears that projection when native
 progress is newer than the hold's `updated_at`. Retry/reconnect notices are likewise
 omitted when the active turn has newer native progress. When idle, a failed provider
 notice is omitted after its matching hold is cleared; a new turn uses its own binding.
-`AgentProviderHold.retry_after` reports a known provider reset; `next_probe_at` reports
-the persisted automatic probe time when no reset is known; `held_since` preserves the
-start of the uninterrupted hold across retries. The status line shows the hold age and
-known reset or next probe without implying replay of an unknown native effect.
+`AgentProviderHold.retry_at` is the next time the route can accept real work.
 `agent.list` resolves all distinct holds for the selected page in one indexed scope
 query and resolves native notices in one page-scoped query over the existing event
 index. `agent.get` uses the same projection for its single Agent. Neither read adds a
@@ -1139,7 +1136,7 @@ Each summary carries identity, state,
 current turn, progress age, the last terminal outcome with its turn and
 retained usage where available, child activity for native observed children,
 and the last controller-observed write time. `provider_hold` reports the
-applicable frozen account/profile hold without its shared scope or probe command;
+applicable route, reason and retry time;
 `native_notice` reports a retry/reconnect/error fact with exact generation, turn and
 observation time. Both are absent when no retained fact applies. The notice follows
 the active turn or, after settlement, the latest terminal turn, so an older generation
@@ -1272,9 +1269,9 @@ change that scope. `project.overview` reports live harnesses, active turns, queu
 work and retained unknown reservations as distinct counts.
 
 Ordinary direct launches and explicit `launch.enqueue` requests try admission
-immediately. Only a full Account creates a durable wait. The
-[router](../../crates/eliot-daemon/src/router/launch_queue.rs) retries those waits
-per Account. A deferred direct reply has `state=queued`, a `launch_intent` in
+immediately. If no permitted route is free, the shared controller queues
+the launch until a slot opens or a provider deadline expires. The reason
+includes the account or provider and optional `retry_at` in Unix milliseconds. A deferred direct reply has `state=queued`, a `launch_intent` in
 `outcome`, and null Agent, generation and linked command. Use
 `swarm launch-queue ID` to inspect the wait.
 The CLI prints the intent unless `--wait` requests settlement. Desktop
@@ -1299,7 +1296,7 @@ must be a JSON object; explicit `null` or another type is `invalid`. Absent expe
 remain absent. All six response members remain present, including nullable binding,
 outcome and linked-command values; `fanout` is not part of the current response. A
 selector parent reply carries no agent, generation, or linked command. A retained `verb:"run"` command is targetless: `target`, generation/turn/request bindings are absent
-or `null`, and `probe` is false. Fresh `run` submission is refused; Run execution has retired.
+or `null`. Fresh `run` submission is refused; Run execution has retired.
 See the retired [automation contract](automation.md#frozen-script-inputs) for the historical shape. A `verb:"answer"` request
 carries its replies in `args` as the shared
 [`AnswerArgs`](../../crates/eliot-core/src/requests.rs); Store admission parses that
@@ -1337,8 +1334,8 @@ with the original input reads back the original recipient set.
 
 `verb:\"configure\"` switches a live Agent's model and/or effort for its next
 turn without touching the frozen profile snapshot. `target` is required and
-`expected_generation` is optional; `selector`, `expected_turn_id`,
-`request_id` and `probe` are `invalid` on this verb. `args` carries only
+`expected_generation` is optional; `selector`, `expected_turn_id` and
+`request_id` are `invalid` on this verb. `args` carries only
 `model` and/or `effort` (at least one; JSON `null` means absent). Any other
 field is `unsupported`, while authority-adjacent fields (`permissions`,
 `approval`, `mcp`, `env`, `route`/`route_binding`, `account` and the
@@ -1425,11 +1422,9 @@ normalization and frozen fields, including key presence, and never hashes a
 reserialized projection of those selectors.
 
 The request accepts one tree selector instead of a target: `selector:"tree:<agent>"`
-with `send` or `stop`, no `target`, and no generation/turn/request/probe binding;
+with `send` or `stop`, no `target`, and no generation/turn/request binding;
 anything else combining a selector is `invalid`, other verbs with a selector are
-`unsupported`, and unknown selector kinds are `unsupported`. The optional `probe`
-intent defaults to false; false is omitted on the wire, and true is
-valid only for `send`. It is control metadata, never native input text or arguments.
+`unsupported`, and unknown selector kinds are `unsupported`.
 `provider_held` is a pre-effect rejection (CLI exit 3); queued sends also recheck the
 hold at dispatch before native I/O. Over-limit hierarchy admission reads `fanout_limit`
 (CLI exit 3) and persists nothing.
@@ -2054,64 +2049,10 @@ source marker.
 Optional `after` and `limit` select the page; the response provides `holds` and
 `next`. The canonical Core `ProviderHoldsRequest`/`ProviderHoldsResponse` DTOs own
 the wire shape.
-`swarm status` shows the first page of held scopes, each hold's age,
-and any scheduled retry or probe. JSON adds the age in milliseconds and a
-continuation cursor for `swarm provider holds` when the status page is full.
-`provider.clear_hold` is an owner-only idempotent write using
-`ProviderClearHoldRequest`/`ProviderClearHoldResponse`. The corrective evidence is a
-closed enum: `credentials_updated`, `configuration_updated`, or `owner_verified`;
-free text is invalid. Its expected-probe binding is compare-and-swap, including explicit
-null to mean no probe claim. A stale probe binding or an unresolved probe
-prevents the clear. See the canonical
-[Core API DTOs](../../crates/eliot-core/src/api/provider.rs) rather than duplicating
-their field list.
-
-A provider scope comes from the frozen explicitly selected account, otherwise the
-exact profile. A shared adopted proxy does not identify a provider account.
-A held scope gates launch/send
-before native I/O and is rechecked when queued work dispatches. Bounded maintenance removes a
-rate-limit/quota hold at or after its known `retry_after` and publishes the automatic
-lift. Launch with linked input and
-resume with new text are gated as sends. Reads, request replies, interrupt
-and stop remain available. Plain resume remains available for account and
-ordinary profile holds. A `model:<profile>` mismatch hold also gates plain
-resume and carries both model IDs in `source.model_mismatch`. At initial
-admission, `provider_held` rejects before binding
-and creates no command row; that ID may be submitted again after the hold is resolved.
-An already queued command that becomes held is rejected at dispatch under its existing
-binding, before native I/O.
-
-An explicit `send --probe` can claim an eligible rate-limit/quota hold through ordinary
-SEND authorization and exact target/scope/generation checks. Once an unknown-reset
-hold reaches `next_probe_at`, routing can select its profile for a fresh launch
-with input. Store commits the launch and claims its linked SEND as the sole probe
-in the same transaction. A launch without input still requires an unheld scope.
-Routing preview reports eligibility for a launch with input.
-
-Daemon maintenance also probes Codex profiles through the ordinary launch/SEND path for one fixed
-minimal request in a private chat with no project, registered worktree, or user task.
-Its frozen profile snapshot restricts permissions to read-only, disables approval and
-native subagents, selects minimal MCP with an empty allow list, and marks the internal
-probe mode. The Codex adapter skips the Swarm skill, shell/web/workspace instructions,
-and Agent credentials for that mode. Store atomically binds that linked SEND as the sole
-probe for its frozen provider scope before native spawn. The daemon-only outer launch
-marker carries the exact scope and is rejected on public submissions. The probe flag
-stays Store metadata. Native input is the launch's supplied text or the fixed
-maintenance prompt.
-
-A provider-supplied `retry_after` is a known reset: maintenance clears a held
-rate-limit/quota row at or after that timestamp and records the lift event. A hold with
-no reset persists `next_probe_at` and a completed-probe count, beginning at one minute
-and backing off to five and then thirty minutes. Each admitted probe and known terminal
-result is a provider event. A successful exact-turn native completion with no new
-restriction clears the hold. A known failure releases only the exact probe claim,
-retains the hold and schedules its next bounded attempt. Unknown command or turn
-outcomes are never replayed and prevent further automatic probes. When background
-preparation is deferred, a fresh launch remains eligible at the persisted deadline.
-Deleting an Agent whose explicit probe command is settled releases that probe binding
-back to the conservative held restriction instead of dropping it. Auth and
-ModelRemoved holds require owner correction and are not probe-eligible. Provider
-restriction facts are defined in [monitoring](monitoring.md#provider-holds).
+Each route reports a reason and an optional `retry_at`. No extra turn
+is sent to test it. The next real success removes the restriction.
+`provider.clear_hold` takes the Owner's mutation id and scope.
+See [monitoring](monitoring.md#provider-holds).
 
 ## Handoff methods
 
@@ -3072,7 +3013,7 @@ swarm git-status A [--generation N]
 swarm patch-digest A [--generation N]
 swarm diff A [--generation N] [--source uncommitted|branch|last-turn] [--path P]
 swarm edits A [--generation N] [--after PATH] [--limit N]
-swarm send A TEXT [--probe] [--source PATH]... [--wait [--timeout-seconds N] | --wait-seconds N] [--generation N]
+swarm send A TEXT [--source PATH]... [--wait [--timeout-seconds N] | --wait-seconds N] [--generation N]
 swarm steer A TEXT [--interrupt] [--generation N] [--turn ID]
 swarm inject A TEXT --point soonest|next_input|turn_safe_point|active_turn [--generation N] [--turn ID] [--expires-at-ms MS] [--wait]
 swarm project broadcast PROJECT TEXT
@@ -3112,7 +3053,7 @@ swarm chat detach CHAT...
 swarm chat tag AGENT... [--tag TAG]... [--revision REV]...
 swarm chat group AGENT --generation N --turn-id ID --revision REV --rule TAG=LITERAL [--rule TAG=LITERAL ...] [--replace-manual-tags]
 swarm provider holds [--after SCOPE] [--limit N]
-swarm provider clear-hold SCOPE --corrective-evidence credentials_updated|configuration_updated|owner_verified [--expected-probe-command ID]
+swarm provider clear-hold SCOPE
 swarm project assignment claim PROJECT [AGENT] [--generation N] [--revision REVISION] [--remote INSTANCE --grant-revision REV]
 swarm project assignment launch PROJECT --profile P [--adopt-worktree PATH] [--no-policy REASON] [--goal-json JSON_OBJECT]
 swarm task manager-start --task-id TASK --expected-rev REV

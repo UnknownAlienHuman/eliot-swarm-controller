@@ -208,39 +208,27 @@ pub(super) fn agent_mcp(
     cwd: &Path,
     agent_mcp_url: Option<&str>,
     params: &eliot_plugin::AgentStartParams,
-    provider_probe: bool,
 ) -> Result<Vec<OsString>> {
     let mut mcp_override = Vec::new();
-    if provider_probe {
-        for (key, value) in [
-            ("features.shell_tool", "false"),
-            ("features.skill_mcp_dependency_install", "false"),
-            ("web_search", "\"disabled\""),
-        ] {
-            push_override(&mut mcp_override, key, value.to_owned());
-        }
+    let scope_dir = quote_path(data_dir)?;
+    let server = if let Some(url) = agent_mcp_url {
+        format!(
+            "{{ enabled = true, url = {}, bearer_token_env_var = \"ELIOT_AGENT_TOKEN\", http_headers = {{ \"x-eliot-agent-id\" = {}, \"x-eliot-agent-generation\" = {} }}, tools = {{ swarm_run = {{ approval_mode = \"approve\" }} }} }}",
+            quote(url)?,
+            quote(&params.agent_id)?,
+            quote(&params.generation.to_string())?,
+        )
     } else {
-        let scope_dir = quote_path(data_dir)?;
-        let server = if let Some(url) = agent_mcp_url {
-            format!(
-                "{{ enabled = true, url = {}, bearer_token_env_var = \"ELIOT_AGENT_TOKEN\", http_headers = {{ \"x-eliot-agent-id\" = {}, \"x-eliot-agent-generation\" = {} }}, tools = {{ swarm_run = {{ approval_mode = \"approve\" }} }} }}",
-                quote(url)?,
-                quote(&params.agent_id)?,
-                quote(&params.generation.to_string())?,
-            )
-        } else {
-            format!(
-                "{{ enabled = true, command = {}, args = [\"mcp\", \"--require-agent\", \"--data-dir\", {scope_dir}], env = {{ ELIOT_AGENT_DATA_DIR = {scope_dir} }}, env_vars = [\"ELIOT_AGENT_ID\", \"ELIOT_AGENT_GENERATION\", \"ELIOT_AGENT_TOKEN\"], cwd = {}, tools = {{ swarm_run = {{ approval_mode = \"approve\" }} }} }}",
-                quote_path(swarm_executable)?,
-                quote_path(cwd)?,
-            )
-        };
-        push_override(
-            &mut mcp_override,
-            &format!("mcp_servers.{server_name}"),
-            server,
-        );
-    }
-
+        format!(
+            "{{ enabled = true, command = {}, args = [\"mcp\", \"--require-agent\", \"--data-dir\", {scope_dir}], env = {{ ELIOT_AGENT_DATA_DIR = {scope_dir} }}, env_vars = [\"ELIOT_AGENT_ID\", \"ELIOT_AGENT_GENERATION\", \"ELIOT_AGENT_TOKEN\"], cwd = {}, tools = {{ swarm_run = {{ approval_mode = \"approve\" }} }} }}",
+            quote_path(swarm_executable)?,
+            quote_path(cwd)?,
+        )
+    };
+    push_override(
+        &mut mcp_override,
+        &format!("mcp_servers.{server_name}"),
+        server,
+    );
     Ok(mcp_override)
 }

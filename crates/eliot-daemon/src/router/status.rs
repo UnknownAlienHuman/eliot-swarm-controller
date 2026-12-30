@@ -114,7 +114,6 @@ impl Router {
                     store.count_queued_commands()?,
                     store.list_unsettled_commands(STATUS_BLOCKER_MAX)?,
                     store.count_unsettled_commands()?,
-                    store.provider_probe_attention(STATUS_BLOCKER_MAX)?,
                     store.list_harness_checks()?,
                 ))
             })
@@ -129,7 +128,6 @@ impl Router {
             queued_commands_count,
             unsettled_commands,
             unsettled_total,
-            provider_probe_attention,
             harness_checks,
         ) = snapshot
             .await
@@ -232,7 +230,6 @@ impl Router {
             unreadable_task_waits,
             command_without_dispatcher: Some(command_without_dispatcher),
             build_identity: Some(crate::build_identity::current().clone()),
-            provider_probe_attention,
             state: if mode == "open" { "running" } else { mode }.to_owned(),
             admission: mode.to_owned(),
             agents: usize::try_from(agent_count)

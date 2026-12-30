@@ -152,7 +152,6 @@ pub fn declaration() -> HarnessCapabilities {
         native_access_bounds: Some(native_access_bounds),
         workspace_write_commit_roots: true,
         effort: true,
-        provider_probe: true,
         provider_response_withholding: true,
         turn_completed_reports_effective_model: true,
         provider_response_route_identity: Some(response_route_identity),

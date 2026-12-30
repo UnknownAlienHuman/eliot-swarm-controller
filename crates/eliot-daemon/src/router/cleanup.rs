@@ -2,7 +2,6 @@
 use super::*;
 use crate::platform::script_file::{cleanup::remove_dir_all, measurement::DirectoryWalk};
 use eliot_core::{ErrorCode, api::*};
-use futures_util::StreamExt as _;
 use std::path::{Path, PathBuf};
 
 mod apply;
@@ -60,39 +59,6 @@ impl Router {
         if self.is_force_requested() {
             return Err(Error::new(ErrorCode::Interrupted, "cleanup interrupted"));
         }
-        Ok(())
-    }
-
-    pub(in crate::router) async fn recover_custody_pages<
-        K: Default + Copy + Send + 'static,
-        F: Future<Output = ()>,
-    >(
-        &self,
-        shutdown: &tokio::sync::watch::Receiver<bool>,
-        page: impl Fn(&eliot_store::Store, K, usize) -> Result<Vec<(K, String)>> + Copy + Send + 'static,
-        recover: impl Fn(String) -> F,
-    ) -> Result<()> {
-        let mut after = K::default();
-        let mut pending = futures_util::stream::FuturesUnordered::new();
-        while !*shutdown.borrow() {
-            let next = self.read_snapshot(move |store| page(store, after, PAGE_MAX));
-            tokio::pin!(next);
-            let rows = loop {
-                tokio::select! {
-                    rows = &mut next => break rows?,
-                    _ = pending.next(), if !pending.is_empty() => {}
-                }
-            };
-            let Some((last, _)) = rows.last() else { break };
-            after = *last;
-            for (_, id) in rows {
-                if *shutdown.borrow() {
-                    break;
-                }
-                pending.push(recover(id));
-            }
-        }
-        while pending.next().await.is_some() {}
         Ok(())
     }
 

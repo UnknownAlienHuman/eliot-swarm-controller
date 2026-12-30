@@ -47,7 +47,8 @@ impl Router {
         let mut response = evidence.response;
         response.reserve_readback = reserve_readback;
         if let Some(snapshot) = snapshot {
-            response.effective_reserve_percent = 0;
+            response.effective_reserve_percent =
+                snapshot["quota_reserve_percent"].as_u64().unwrap_or(0) as u8;
             if evidence.route_verified && quota_fresh(response.fetched_at_ms, response.ttl_ms, now)
             {
                 let windows = quota_usage_windows(&response, now);
@@ -70,6 +71,46 @@ impl Router {
         }
         response.validate()?;
         RpcReply::encode_internal(response, "quota encoding failed")
+    }
+
+    /// Automatic work leaves the configured percentage to the Owner.
+    pub(in crate::router) async fn quota_reserve_wait(
+        &self,
+        name: &str,
+        snapshot: &Value,
+        deadline: Instant,
+    ) -> Option<Error> {
+        let reserve = snapshot["quota_reserve_percent"]
+            .as_f64()
+            .filter(|percent| *percent > 0.)?;
+        let harness = snapshot["harness"].as_str()?;
+        let quota = self
+            .quota_for_snapshot(
+                harness.to_owned(),
+                Some(snapshot.clone()),
+                name.to_owned(),
+                deadline,
+            )
+            .await
+            .ok()?;
+        let now = now_ms();
+        let projection = projected_quota(&quota, snapshot["model"].as_str(), now)?;
+        if projection.mapping == QuotaMapping::Unmapped
+            || projection.headroom.max_used? < 100. - reserve
+        {
+            return None;
+        }
+        let at = projection
+            .headroom
+            .reset_ms
+            .unwrap_or_else(|| now.saturating_add(catalog::CATALOG_TTL_MS as i64));
+        Some(
+            Error::new(
+                ErrorCode::ProviderHeld,
+                format!("{name}: {reserve}% quota reserved for the Owner"),
+            )
+            .with_launch_wait(format!("{name} ({harness})"), Some(at)),
+        )
     }
 
     pub(super) async fn harness_quota_until(
@@ -603,11 +644,11 @@ pub(crate) use eliot_core::api::harness::QuotaMapping;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct QuotaHeadroom {
     pub max_used: Option<f64>,
+    pub reset_ms: Option<i64>,
 }
 
-/// Scoped native evidence and the time used to settle a retained quota hold.
+/// Fresh allowance for a model on this account.
 pub(crate) struct QuotaProjection {
-    pub observed_at_ms: i64,
     pub exhausted: bool,
     pub available: bool,
     pub mapping: QuotaMapping,
@@ -697,7 +738,6 @@ pub(crate) fn projected_quota(
         }
     };
     Some(QuotaProjection {
-        observed_at_ms: response.fetched_at_ms,
         exhausted,
         available,
         mapping,
@@ -727,7 +767,10 @@ fn quota_headroom<'a>(
         else {
             continue;
         };
-        headroom.max_used = Some(headroom.max_used.map_or(used, |prior| prior.max(used)));
+        if headroom.max_used.is_none_or(|prior| used > prior) {
+            headroom.max_used = Some(used);
+            headroom.reset_ms = window.reset_ms;
+        }
     }
     headroom
 }

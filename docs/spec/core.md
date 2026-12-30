@@ -437,24 +437,9 @@ Profile {
 Model/effort are native values. Display requested/effective values separately. The frozen
 profile snapshot carries the optional shared Core [`RouteBinding`](../../crates/eliot-core/src/routing.rs).
 Admission checks the selected Account's live limit and reserve. Reservations survive restart when closure is
-uncertain and release only after the owned generation is proven closed. Provider holds
-are durable local scope state, separate from capacity caps and vendor entitlement. The
-canonical Core types (`ProviderRestrictionKind`, `ProviderRestriction`,
-`ProviderHoldState`, `ProviderHold`) in
-[`routing.rs`](../../crates/eliot-core/src/routing.rs) define their shared shapes.
-A hold is created only from an optional structured restriction on an exact
-generation/turn-bound controlled `turn.completed`; generic errors, native-error text,
-HTTP status, and vendor catalog metadata are not restriction evidence.
-RateLimit and Quota may use the explicit probe path; Auth and ModelRemoved require owner
-correction and cannot be cleared by a probe or elapsed time. Native Codex classification
-is limited to the three pinned structured codes and four typed 429 variants in
-[monitoring](monitoring.md#provider-holds); there is no 404 or message-text model-removal
-classification.
-
-`SubmitCommand` and persisted `Command` carry probe intent as a default-false field.
-False is omitted from serialization so legacy request bytes and digests remain unchanged.
-True is valid only for SEND and is not added to native text or arguments. The Store
-persists the intent in the new command column with default 0.
+uncertain and release only after the owned generation is proven closed. [Provider limits](monitoring.md#provider-holds) are separate from parallel capacity.
+A route carries a reason and a retry time. After the deadline the next real
+turn tests it; a successful turn clears it. Signed-out harnesses wait for sign-in.
 
 A non-empty `model` field reported by a native `assistant` message in the `message.completed`
 event updates only `Agent.effective.model` within that event's handler, after existing
@@ -808,7 +793,7 @@ codes, never from message text. Exit codes ride alongside (`exit_code`, plus an
 | Missing executable; OS, disk, network or external credential failure | `environment` |
 | Native harness refusal, including an unavailable model without upstream evidence | `harness` |
 | Structured upstream rate, quota, auth or model error | `provider` |
-| Structured provider usage-policy refusal of the request, such as Codex `cyberPolicy`; never an outage, Hold or breaker failure | `provider_policy` |
+| Structured provider usage-policy refusal of the request, such as Codex `cyberPolicy`; never an outage or Hold | `provider_policy` |
 | Observed contradiction of a documented harness protocol | `harness_contract_mismatch`, with `docs/harnesses/<h>.md#section` |
 | Insufficient evidence | `unknown`, stating the missing evidence |
 

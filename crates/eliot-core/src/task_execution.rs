@@ -689,10 +689,6 @@ pub enum TaskExecutionEvent {
     },
     ProviderContinue {
         scope: CommandScope,
-        trial: bool,
-    },
-    ProviderTrialRefused {
-        scope: CommandScope,
     },
     RetainedRouteBlocked {
         scope: CommandScope,
@@ -894,7 +890,6 @@ pub enum TaskExecutionFact {
     },
     ProviderContinued {
         scope: CommandScope,
-        trial: bool,
     },
     RetainedRouteBlocked {
         scope: CommandScope,
@@ -1097,7 +1092,6 @@ lifecycle_rules! {
         ATTEMPT_PROVIDER_RESUME: [Parked] "provider_continue" ["same_spent_attempt"] => Some(AttemptStatus::Starting);
         ATTEMPT_ROUTE_WAIT: [Starting] "route_wait" ["retained_start_refused_before_dispatch"] => Some(AttemptStatus::Parked);
         ATTEMPT_ROUTE_RESUME: [Parked] "route_restored" ["retained_route_current"] => Some(AttemptStatus::Starting);
-        ATTEMPT_PROVIDER_PROBE_ABSENT: [Starting] "provider_probe_refused" ["probe_effect_absent"] => Some(AttemptStatus::Parked);
         ATTEMPT_CANCEL_PARKED: [Parked] "cancel" ["parked_custody_is_closed"] => Some(AttemptStatus::Stopped);
         ATTEMPT_INFRA_RELEASE_PARK: [Parked] "infra_fixed" ["parked_fresh_claim"] => Some(AttemptStatus::Stopped);
         ATTEMPT_OWNER_RELEASE_PARK: [Parked] "owner_resume" ["parked_fresh_claim"] => Some(AttemptStatus::Stopped);
@@ -1710,15 +1704,14 @@ pub fn reduce_task_execution(
                 scope: scope.clone(),
             });
         }
-        TaskExecutionEvent::ProviderContinue { scope, trial } => {
+        TaskExecutionEvent::ProviderContinue { scope } => {
             if state.held_reason.as_deref() != Some("provider") {
                 return Err(invalid_transition(
                     "provider continuation requires held(provider)",
                 ));
             }
             let attempt = current_attempt_mut(&mut state, scope)?;
-            if !trial
-                && attempt.status == AttemptStatus::Lost
+            if attempt.status == AttemptStatus::Lost
                 && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
             {
                 PROVIDER_RECLAIM.apply_task(&mut state)?;
@@ -1731,15 +1724,6 @@ pub fn reduce_task_execution(
             }
             state.held_reason = None;
             facts.push(TaskExecutionFact::ProviderContinued {
-                scope: scope.clone(),
-                trial: *trial,
-            });
-        }
-        TaskExecutionEvent::ProviderTrialRefused { scope } => {
-            PROVIDER_HOLD.apply_task(&mut state)?;
-            let attempt = current_attempt_mut(&mut state, scope)?;
-            ATTEMPT_PROVIDER_PROBE_ABSENT.apply(&mut attempt.status)?;
-            facts.push(TaskExecutionFact::ProviderHeld {
                 scope: scope.clone(),
             });
         }

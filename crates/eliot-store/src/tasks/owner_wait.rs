@@ -61,6 +61,28 @@ pub(crate) fn task_owner_wait_on(
         }
     }
     let mut wait = task_owner_wait(reason);
+    if reason == "provider" {
+        if let Some((profile, harness, kind, at)) = db!(conn
+            .query_row(
+                "SELECT json_extract(a.route_binding_json,'$.process_profile_id'),
+                    json_extract(a.route_binding_json,'$.harness'),h.kind,h.retry_at
+             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+             JOIN provider_holds h ON h.scope=t.provider_wait_scope WHERE t.id=?1",
+                [task],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get(3)?
+                ))
+            )
+            .optional())
+        {
+            wait.next_step = format!("Waiting for {profile} ({harness}): {kind}.");
+            wait.next_at_ms = at;
+        }
+        return Ok(wait);
+    }
     if reason == "done_pending" {
         if let Some((due, detail)) = db!(conn.query_row(
             &format!("SELECT {TASK_DONE_DUE},CASE WHEN json_extract(t.counters,'$.done_wait.seq')=e.seq
@@ -302,8 +324,6 @@ pub(crate) fn task_owner_wait_on(
         let detail: String = db!(conn.query_row(
             "SELECT CASE ?2
                 WHEN 'infra' THEN 'An infrastructure receipt requires attention.'
-                WHEN 'provider' THEN COALESCE('Provider hold ' || t.provider_wait_scope || '.',
-                    'The selected route could not start or continue.')
                 WHEN 'dependency' THEN COALESCE('Waiting for ' || (
                     SELECT GROUP_CONCAT(dep.value, ', ') FROM json_each(t.depends) dep
                     WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done')

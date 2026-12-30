@@ -10,8 +10,8 @@ use eliot_core::{Result, SecretPolicy};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
-/// Cadence for scanning provider resets and due probes.
-const PROVIDER_HOLD_INTERVAL: Duration = Duration::from_secs(1);
+/// Cadence for recovery and context expiry.
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
 /// Cadence for discovering automatic handoffs.
 const AUTOMATIC_HANDOFF_INTERVAL: Duration = Duration::from_secs(5);
 /// Cadence of the power poll that re-asserts the request while work is in
@@ -28,7 +28,6 @@ pub(super) async fn run(
     router: crate::router::Router,
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let reactions_enabled = initial.attention.provider_refusal.enabled;
     tokio::try_join!(
         run_retention(
             store.clone(),
@@ -44,8 +43,7 @@ pub(super) async fn run(
             data_root,
             router.clone(),
             Arc::clone(&policy),
-            shutdown.clone(),
-            reactions_enabled
+            shutdown.clone()
         ),
         run_harness_check_maintenance(router.clone(), Arc::clone(&policy), shutdown.clone()),
         run_historical_turn_reconciliation(router.clone(), Arc::clone(&policy), shutdown.clone()),
@@ -234,16 +232,12 @@ async fn run_provider_maintenance(
     router: crate::router::Router,
     policy: Arc<SecretPolicy>,
     mut shutdown: watch::Receiver<bool>,
-    reactions_enabled: bool,
 ) -> Result<()> {
-    let mut provider_ticker = tokio::time::interval(PROVIDER_HOLD_INTERVAL);
-    provider_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut recovery_ticker = tokio::time::interval(RECOVERY_INTERVAL);
+    recovery_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut handoff_ticker = tokio::time::interval(AUTOMATIC_HANDOFF_INTERVAL);
     handoff_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Track preparation as well as dispatch. A slow quota read, route check
-    // or probe cleanup can overlap later ticks without duplicating its work.
     let mut workers = tokio::task::JoinSet::new();
-    let mut probes = std::collections::HashMap::<_, tokio::task::AbortHandle>::new();
     let mut handoffs = std::collections::HashMap::<i64, tokio::task::AbortHandle>::new();
     while !*shutdown.borrow() {
         tokio::select! {
@@ -270,7 +264,7 @@ async fn run_provider_maintenance(
                     Err(error) => logging::record(&policy, "daemon.automatic_handoffs_failed", &[], Some(&error)),
                 }
             }
-            _ = provider_ticker.tick() => {
+            _ = recovery_ticker.tick() => {
                 // Each writer lease publishes its final fault state before
                 // release. A fault racing this check is picked up next tick.
                 let (recovered, writer_faulted) = if store.last_write_faulted() {
@@ -300,36 +294,6 @@ async fn run_provider_maintenance(
                 }
                 if let Err(error) = router.expire_next_input_contexts().await {
                     logging::record(&policy, "daemon.context_expiry_failed", &[], Some(&error));
-                }
-                probes.retain(|_, task| !task.is_finished());
-                match router.maintain_provider_holds(reactions_enabled).await {
-                    Ok(due) => {
-                        for (key, work) in due {
-                            probes.entry(key.clone()).or_insert_with(|| {
-                                let router = router.clone();
-                                let shutdown = shutdown.clone();
-                                workers.spawn(async move {
-                                    router.run_provider_probe(key, work, reactions_enabled, shutdown).await
-                                })
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        logging::record(
-                            &policy,
-                            "daemon.provider_hold_maintenance_failed",
-                            &[
-                                ("producer", "daemon.provider_maintenance"),
-                                ("method", "provider.hold.maintenance"),
-                            ],
-                            Some(&error),
-                        );
-                    }
-                }
-                if reactions_enabled
-                    && let Err(error) = router.notify_provider_attention().await
-                {
-                    logging::record(&policy, "daemon.provider_notice_failed", &[], Some(&error));
                 }
             }
             Some(joined) = workers.join_next(), if !workers.is_empty() => {
@@ -417,8 +381,6 @@ async fn run_retention(
             break;
         }
         if recovery.is_empty() {
-            let router = router.clone();
-            let shutdown = shutdown.clone();
             // Boot runs its own pass after accepted command recovery.
             if !boot {
                 let router = router.clone();
@@ -428,10 +390,6 @@ async fn run_retention(
                 });
             }
             boot = false;
-            recovery.spawn(async move {
-                router.recover_ended_provider_probes(&shutdown).await?;
-                Ok(())
-            });
         }
         match config::load_daemon_config(&data_root) {
             Ok(reloaded) => {

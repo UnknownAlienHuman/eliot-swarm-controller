@@ -140,6 +140,7 @@ const UPGRADES: &[&str] = &[
     include_str!("../migrations/248.sql"),
     // 249: replace Task runtime intents and custody with Agent-backed state.
     include_str!("../migrations/249.sql"),
+    include_str!("../migrations/250.sql"),
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
@@ -302,8 +303,23 @@ fn upgrade_reads_running_and_stopping_task_processes_without_exit_proof() {
          SELECT task_id,gen,attempt_id,'ns',json_object('pid',10+gen,'start_time',20+gen),
                 CASE WHEN status='stopped' THEN '{}' END,1 FROM task_attempts;"
     ).unwrap();
+    let request =
+        core::SubmitCommand::submit("chat".into(), None, "launch", json!({"text":"resume me"}));
+    conn.execute("INSERT INTO writes(id,principal,method,payload_digest,result,created_at)
+        VALUES('chat','owner','launch.enqueue',x'00',json_object('id','chat','state','queued','project',''),2)",[]).unwrap();
+    conn.execute(
+        "INSERT INTO launch_intents(id,project,request,owner_automation) VALUES('chat','',?1,1)",
+        [encode_json(&request).unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO provider_holds(scope,kind,state,updated_at,retry_after)
+        VALUES('profile:held','rate_limit','held',1,?1)",
+        [i64::MAX],
+    )
+    .unwrap();
     drop(conn);
-    Store::open_with_observer(
+    let store = Store::open_with_observer(
         &path,
         |_| {},
         |store, version| {
@@ -319,4 +335,9 @@ fn upgrade_reads_running_and_stopping_task_processes_without_exit_proof() {
         },
     )
     .unwrap();
+    let (intent, restored) = store.pending_launch("chat").unwrap().unwrap();
+    assert!(intent.metadata.owner_automation);
+    assert_eq!(restored.args, request.args);
+    let page = store.list_provider_holds(None, 10).unwrap();
+    assert_eq!(page.holds[0].retry_at, Some(i64::MAX));
 }

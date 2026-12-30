@@ -11,7 +11,7 @@ use eliot_core::{
     AcceptedRouteBinding, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason,
     CommandScope, Error, ErrorCode, Event, Result, SubmitCommand, TaskAttempt,
 };
-use eliot_store::{GitParkReason, TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput};
+use eliot_store::{GitParkReason, TaskClaimCandidate, TaskClaimInput};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
@@ -138,6 +138,13 @@ impl Router {
                 };
                 bus.publish(&events);
             }
+            Some(Action::Provider) => {
+                if self.inner.attention.provider_refusal.enabled
+                    && let Some(mut store) = self.task_claim_admission().await
+                {
+                    bus.publish(&store.continue_provider_task(task_id, now_ms())?);
+                }
+            }
             Some(Action::Retained(intent)) => self.reconcile_retained_route(&intent).await?,
             Some(Action::Replace(task)) => self.reconcile_task_executor_replacement(task).await?,
             Some(Action::Claim(task)) => self.claim_ready_task(task).await?,
@@ -166,11 +173,13 @@ impl Router {
     ) -> Result<()> {
         self.ensure_disk_reserve_for_new_claim(&candidate.project_id)
             .await?;
-        let choices = self.task_independent_route_choices(
-            &candidate.project_id,
-            &candidate.author_route,
-            candidate.author_family.as_deref(),
-        )?;
+        let choices = self
+            .independent_task_routes(
+                &candidate.project_id,
+                &candidate.author_route,
+                candidate.author_family.as_deref(),
+            )
+            .await?;
 
         let Some(mut store) = self.task_claim_admission().await else {
             return Ok(());
@@ -199,11 +208,13 @@ impl Router {
         };
         self.ensure_disk_reserve_for_new_claim(&admission.route.project_id)
             .await?;
-        let choices = self.task_independent_route_choices(
-            &admission.route.project_id,
-            &admission.route.executor,
-            admission.route.executor_family.as_deref(),
-        )?;
+        let choices = self
+            .independent_task_routes(
+                &admission.route.project_id,
+                &admission.route.executor,
+                admission.route.executor_family.as_deref(),
+            )
+            .await?;
 
         let Some(mut store) = self.task_claim_admission().await else {
             return Ok(());
@@ -229,11 +240,13 @@ impl Router {
         };
         self.ensure_disk_reserve_for_new_claim(&admission.project_id)
             .await?;
-        let choices = self.task_independent_route_choices(
-            &admission.project_id,
-            &admission.executor,
-            admission.executor_family.as_deref(),
-        )?;
+        let choices = self
+            .independent_task_routes(
+                &admission.project_id,
+                &admission.executor,
+                admission.executor_family.as_deref(),
+            )
+            .await?;
         let (task, rev, r#gen) = admission.subject.coordinates();
         let scope = CommandScope {
             task: task.to_owned(),
@@ -249,22 +262,6 @@ impl Router {
         let events = store.admit_task_reviewer(&scope, &admission.subject, &choices, now_ms())?;
         self.publish_locked(&events);
         Ok(())
-    }
-
-    fn task_independent_route_choices(
-        &self,
-        project: &str,
-        author: &AcceptedRouteBinding,
-        family: Option<&str>,
-    ) -> Result<Vec<TaskAnalysisRoute>> {
-        Ok(self
-            .independent_task_routes(project, author, family)?
-            .into_iter()
-            .map(|candidate| TaskAnalysisRoute {
-                binding: candidate.binding,
-                independence: candidate.independence,
-            })
-            .collect())
     }
 
     async fn defer_task_reconcile(
@@ -455,7 +452,6 @@ impl Router {
             expected_turn_id: None,
             selector: None,
             request_id: None,
-            probe: false,
             trusted_review_labels: None,
         };
         let admission = store
@@ -535,15 +531,14 @@ impl Router {
     }
 
     async fn claim_ready_task(&self, task: TaskClaimCandidate) -> Result<()> {
-        let mut blocked = Vec::new();
         let input = self
-            .task_claim_input(&task, Some(AttemptRole::Executor), Some(&mut blocked))
+            .task_claim_input(&task, Some(AttemptRole::Executor))
             .await?;
         self.prepare_task_routing().await?;
         let Some(mut store) = self.task_claim_admission().await else {
             return Ok(());
         };
-        let change = store.claim_task(input, blocked, now_ms())?;
+        let change = store.claim_task(input, now_ms())?;
         self.publish_locked(&change.events);
         Ok(())
     }
@@ -605,7 +600,6 @@ impl Router {
                 op_id: operation_id(),
                 attempt_id: operation_id(),
                 route_binding: Some(binding),
-                prior_routes: Vec::new(),
                 external_blockers: Vec::new(),
             },
         ))
@@ -637,7 +631,7 @@ impl Router {
             .read(|snapshot| snapshot.task_cyber_policy_refusal(&task.task_id))?;
         let (input, events) = {
             let input = self
-                .task_claim_input(&task, Some(AttemptRole::Executor), None)
+                .task_claim_input(&task, Some(AttemptRole::Executor))
                 .await?;
             self.prepare_task_routing().await?;
             let Some(mut store) = self.task_claim_admission().await else {
@@ -744,7 +738,7 @@ impl Router {
     ) -> Result<TaskManagerStartResponse> {
         let caller = principal.map(Principal::admission_caller);
         let input = self
-            .task_claim_input(task, (!needs_owner).then_some(AttemptRole::Manager), None)
+            .task_claim_input(task, (!needs_owner).then_some(AttemptRole::Manager))
             .await?;
         let mut store = self
             .task_claim_admission()
@@ -755,12 +749,11 @@ impl Router {
         Ok(change.value)
     }
 
-    // Store rechecks the choice, capacity and Holds at claim.
+    // Select the first project-allowed route that is currently available.
     async fn task_claim_input(
         &self,
         task: &TaskClaimCandidate,
         role: Option<AttemptRole>,
-        mut claim_waits: Option<&mut Vec<AcceptedRouteBinding>>,
     ) -> Result<TaskClaimInput> {
         let mut input = TaskClaimInput {
             task_id: task.task_id.clone(),
@@ -768,7 +761,6 @@ impl Router {
             op_id: operation_id(),
             attempt_id: operation_id(),
             route_binding: None,
-            prior_routes: Vec::new(),
             external_blockers: Vec::new(),
         };
         let Some(role) = role else {
@@ -802,14 +794,9 @@ impl Router {
         };
         match routes {
             Ok(routes) if routes.is_empty() => {
-                if claim_waits.is_none() {
-                    let mut store = self.inner.store.admission().await;
-                    let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
-                    self.publish_locked(&events);
-                    if store.task_manager_provider_held(&task.task_id)? {
-                        return Ok(input);
-                    }
-                }
+                let mut store = self.inner.store.admission().await;
+                let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
+                self.publish_locked(&events);
                 input.external_blockers.push(ClaimBlocker {
                         reason: ClaimBlockerReason::Definition,
                         blocking_ids: vec![task.project_id.clone()],
@@ -817,7 +804,7 @@ impl Router {
                         detail: Some(if role == AttemptRole::Executor {
                             "Check the Task class in Settings > Routing. Add a Project-allowed profile with a matching Task route, concrete model and account. Provider replacements need a later profile in the same class.".into()
                         } else {
-                            "Configure a unique highest-priority Project manager route and its fallbacks.".into()
+                            "Configure a Project manager route and its fallbacks.".into()
                         }),
                     });
             }
@@ -836,12 +823,7 @@ impl Router {
                         .store
                         .read(|store| store.task_route_blocker(&binding))?
                     {
-                        if let Some(waits) = claim_waits.as_deref_mut() {
-                            waits.push(binding);
-                        } else {
-                            input.prior_routes.push(binding);
-                            route_errors.push(blocker);
-                        }
+                        route_errors.push(blocker);
                         continue;
                     }
                     if role == AttemptRole::Executor {
@@ -850,21 +832,13 @@ impl Router {
                             .filter(|error| error.reason == ClaimBlockerReason::Definition)
                             .collect();
                     }
-                    if let Some(waits) = claim_waits.as_deref_mut()
-                        && !waits.is_empty()
-                    {
-                        waits.push(binding);
-                    } else {
-                        input.route_binding = Some(binding);
-                    }
+                    input.route_binding = Some(binding);
                     return Ok(input);
                 }
                 input.external_blockers = route_errors;
-                if claim_waits.is_none() {
-                    let mut store = self.inner.store.admission().await;
-                    let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
-                    self.publish_locked(&events);
-                }
+                let mut store = self.inner.store.admission().await;
+                let events = store.activate_task_provider_wait(&task.task_id, now_ms())?;
+                self.publish_locked(&events);
             }
             Err(error) => input
                 .external_blockers
@@ -892,6 +866,14 @@ impl Router {
     }
 
     fn task_claim_route_error(&self, id: String, error: &Error) -> ClaimBlocker {
+        if let Some(wait) = error.launch_wait() {
+            return ClaimBlocker {
+                reason: ClaimBlockerReason::Hold,
+                blocking_ids: vec![id],
+                retry_at_ms: wait.retry_at,
+                detail: Some(error.message.to_string()),
+            };
+        }
         let error = error.clone().sanitized(&self.secret_policy_snapshot());
         let detail = format!("{}: {}", error.code, error.message);
         ClaimBlocker {
@@ -916,15 +898,24 @@ impl Router {
         route: &RouteDefinition,
         routes_rev: i64,
     ) -> Result<AcceptedRouteBinding> {
-        let (revision, profile) = self.task_route_profile(route, None)?;
-        if let Some(profile) = profile {
-            crate::adhoc::resolve_profile_command(
+        let (revision, mut profile) = self.task_route_profile(route, None)?;
+        profile["model"] = json!(route.model);
+        if let Some(error) = self
+            .quota_reserve_wait(
                 route.process_profile_id(),
-                &route.harness,
-                profile["cmd"].as_str(),
+                &profile,
+                std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET,
             )
-            .await?;
+            .await
+        {
+            return Err(error);
         }
+        crate::adhoc::resolve_profile_command(
+            route.process_profile_id(),
+            &route.harness,
+            profile["cmd"].as_str(),
+        )
+        .await?;
         Ok(route.binding(routes_rev, revision))
     }
 
@@ -940,11 +931,11 @@ impl Router {
         Ok(revision == binding.process_profile_rev)
     }
 
-    fn task_route_profile(
+    pub(in crate::router) fn task_route_profile(
         &self,
         route: &RouteDefinition,
         previous: Option<&str>,
-    ) -> Result<(String, Option<Value>)> {
+    ) -> Result<(String, Value)> {
         let snapshot = self.route_profile_snapshot(&route.harness, route.process_profile_id())?;
         if snapshot["harness"].as_str() != Some(route.harness.as_str()) {
             return Err(Error::new(
@@ -953,7 +944,7 @@ impl Router {
             ));
         }
         let revision = eliot_core::api::process_profile_revision(&snapshot, previous)?;
-        Ok((revision, Some(snapshot)))
+        Ok((revision, snapshot))
     }
 }
 

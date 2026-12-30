@@ -677,7 +677,6 @@ impl Router {
             expected_generation: Some(candidate.generation),
             expected_turn_id: None,
             request_id: None,
-            probe: false,
             trusted_review_labels: None,
         };
         let prepared = self.prepare_submission(request, &Principal::Owner).await?;

@@ -398,7 +398,7 @@ pub(crate) const FIRST_OWNER_MESSAGE_PREDICATE: &str = "
     AND trim(json_extract(c.args, '$.text'),
              char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,
                   8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)) <> ''
-    AND (c.verb = 'launch' AND json_type(c.args, '$._provider_probe') IS NULL
+    AND (c.verb = 'launch'
          OR c.verb = 'send' AND json_type(c.args, '$.notice_kind') IS NULL
          AND (c.parent_command IS NULL OR c.link_kind = 'selector'
               OR c.link_kind = 'handoff' AND EXISTS (
@@ -1053,7 +1053,6 @@ impl Store {
         // Settle only the exact pre-Git creation cancellation after restart
         // has reconciled both dispatched commands and Agent custody.
         workspace::recover_workspace_cancellations(&tx, now, &mut events)?;
-        events.extend(provider_holds::recover_removed_route_holds_tx(&tx, now)?);
         commit_transaction(tx, &self.write_faulted)?;
         Ok(events)
     }

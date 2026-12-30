@@ -268,7 +268,6 @@ pub(crate) struct CommandInsert<'a> {
     pub(crate) ordinal: Option<i64>,
     pub(crate) turn_id: Option<&'a str>,
     pub(crate) request_id: Option<&'a str>,
-    pub(crate) probe: bool,
     pub(crate) verb: &'a str,
     pub(crate) args: &'a Value,
     pub(crate) state: CommandState,
@@ -300,7 +299,6 @@ impl<'a> CommandInsert<'a> {
             ordinal: None,
             turn_id: None,
             request_id: None,
-            probe: request.probe,
             verb: &request.verb,
             args: &request.args,
             state: CommandState::Accepted,
@@ -331,7 +329,6 @@ impl<'a> CommandInsert<'a> {
             ordinal: None,
             turn_id: None,
             request_id: None,
-            probe: false,
             verb: &request.verb,
             args: &request.args,
             state: CommandState::Accepted,
@@ -359,7 +356,6 @@ stored_row!(CommandRecordRaw, command_record_from_row, {
     outcome: Option<String>,
     created_at: i64,
     updated_at: i64,
-    probe: bool,
     selector: Option<String>,
     config_revision: i64,
     payload_digest: Vec<u8>,
@@ -371,16 +367,6 @@ stored_row!(CommandRecordRaw, command_record_from_row, {
     assignment_usage: Option<String>,
     children_pruned: bool,
 });
-
-impl CommandRecordRaw {
-    pub(crate) fn is_probe_send(&self, agent: i64, generation: i64) -> bool {
-        self.probe
-            && self.verb == "send"
-            && self.target == Some(agent)
-            && self.generation == Some(generation)
-            && matches!(self.state.as_str(), "accepted" | "queued")
-    }
-}
 
 pub(crate) fn command_from_raw(raw: CommandRecordRaw) -> Result<CommandRecord> {
     let target = raw.target;
@@ -406,7 +392,6 @@ pub(crate) fn command_from_raw(raw: CommandRecordRaw) -> Result<CommandRecord> {
             outcome: raw.outcome.as_deref().map(decode_json).transpose()?,
             created_at: raw.created_at,
             updated_at: raw.updated_at,
-            probe: raw.probe,
             config_revision: raw.config_revision,
             config: None,
         },
@@ -606,14 +591,12 @@ pub(crate) fn admit_linked_send(
     parent: &str,
     (agent, generation): (i64, i64),
     text: &str,
-    probe: bool,
     now: i64,
 ) -> Result<(String, Event)> {
     let agent_id = format_agent_id(agent);
     let mut request = SubmitCommand::new(format!("{parent}/send"), "send");
     request.args = json!({"text": text});
     request.expected_generation = Some(generation);
-    request.probe = probe;
     check_rpc_frame(
         "agent.command",
         &json!({
@@ -628,7 +611,6 @@ pub(crate) fn admit_linked_send(
         "target": agent_id,
         "verb": "send",
         "args": request.args,
-        "probe": probe,
         "expected_generation": generation,
         "expected_turn_id": Value::Null,
     }))?;
@@ -690,10 +672,10 @@ pub(crate) fn insert_command(
         "INSERT INTO commands(
              id, principal, method, payload_digest, target, expected_generation,
              generation, expected_turn_id, parent_command, link_kind, ordinal,
-             turn_id, request_id, verb, args, state, outcome, created_at, updated_at, probe, cause,
+             turn_id, request_id, verb, args, state, outcome, created_at, updated_at, cause,
              selector, config_revision
          ) VALUES (
-             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 0
+             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 0
          )",
         params![
             command.id,
@@ -715,7 +697,6 @@ pub(crate) fn insert_command(
             outcome,
             command.created_at,
             command.updated_at,
-            command.probe,
             cause,
             command.selector,
         ],
@@ -767,7 +748,7 @@ pub(crate) fn update_command_state(
         ));
     }
     write_command_state(tx, id, state, outcome, generation, now)?;
-    provider_holds::command_terminal_tx(tx, id, previous, state, now)
+    Ok(())
 }
 
 pub(crate) fn retain_interrupt_ack_tx(tx: &Transaction<'_>, id: &str, ack: &Value) -> Result<()> {

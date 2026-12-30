@@ -502,7 +502,6 @@ fn install_command_watches(db: &Connection) -> Result<CommandWatches> {
             "command_id,cleaned",
             "NEW.command_id",
         ),
-        ("provider_holds", "probe_command", "NEW.probe_command"),
         (
             "goals",
             "agent,mode,generation,state",
@@ -540,7 +539,7 @@ struct SubtreeMember {
     turn_state: Option<String>,
     turn: Option<String>,
     workspace_ref: bool,
-    probe_ref: bool,
+
     goal_ref: bool,
     config_ref: bool,
     first_owner_message_ref: bool,
@@ -1096,7 +1095,7 @@ fn command_set_protection(members: &[SubtreeMember], cutoff: i64) -> Option<&'st
         .any(|m| m.state == "unknown" || m.turn_state.as_deref() == Some("unknown"))
     {
         Some("unknown_outcome")
-    } else if members.iter().any(|m| m.workspace_ref || m.probe_ref) {
+    } else if members.iter().any(|m| m.workspace_ref) {
         Some("custody")
     } else if members
         .iter()
@@ -1361,7 +1360,7 @@ fn command_tree_query(tree: &str) -> String {
                   OR EXISTS(SELECT 1 FROM projects p WHERE p.launch_command = c.id)
                   OR EXISTS(SELECT 1 FROM git_integration_custody j
                             WHERE j.command_id = c.id AND j.cleaned = 0)),
-                EXISTS(SELECT 1 FROM provider_holds h WHERE h.probe_command = c.id),
+
                 EXISTS(
                     SELECT 1 FROM goals g
                     WHERE g.agent = c.target AND g.mode = 'eliot'
@@ -1385,12 +1384,12 @@ fn subtree_member(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubtreeMember> {
         created_at: row.get(3)?,
         turn_state: row.get(4)?,
         workspace_ref: row.get(5)?,
-        probe_ref: row.get(6)?,
-        goal_ref: row.get(7)?,
-        config_ref: row.get(8)?,
-        first_owner_message_ref: row.get(9)?,
-        parent: row.get(10)?,
-        turn: row.get(11)?,
+
+        goal_ref: row.get(6)?,
+        config_ref: row.get(7)?,
+        first_owner_message_ref: row.get(8)?,
+        parent: row.get(9)?,
+        turn: row.get(10)?,
     })
 }
 
@@ -1504,7 +1503,7 @@ pub(super) fn write_candidates(recheck: bool) -> String {
            AND NOT EXISTS (
                SELECT 1 FROM commands c WHERE c.id=writes.effect_id
                  AND c.state IN ('accepted','queued','dispatched','unknown')
-               UNION ALL SELECT 1 FROM launch_intents WHERE id=writes.effect_id
+               UNION ALL SELECT 1 FROM writes w WHERE w.id=writes.effect_id AND w.method IN ('launch.enqueue','command.submit.launch') AND json_type(w.result,'$.queued')='object'
                UNION ALL SELECT 1 FROM owner_decision_batches WHERE id=writes.id
                UNION ALL SELECT 1 FROM trigger_checkpoints WHERE pending_id=writes.effect_id
                UNION ALL SELECT 1 FROM writes w WHERE w.settled_at IS NULL AND w.effect_id=writes.effect_id

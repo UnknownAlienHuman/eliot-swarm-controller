@@ -58,7 +58,6 @@ pub fn declaration() -> HarnessCapabilities {
             budget_seconds: Some(60),
             ..ModelReaderOptions::default()
         },
-        account_wide_quota: true,
         quota_readback: Some(NativeQuotaReadback {
             method: "usage --json",
             unsupported_note: Some(

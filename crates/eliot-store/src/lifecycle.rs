@@ -412,11 +412,10 @@ impl Store {
         if matches!(state, CommandState::Rejected | CommandState::Failed)
             && (is_start_verb(&record.command.verb) || record.command.verb == "send")
             && let Some(agent) = target
-            && let Some(scope) = task_attempts::agent_task_scope_on(tx, agent)?
         {
             events.extend(task_attempts::agent_command_failed_tx(
                 tx,
-                &scope,
+                agent,
                 &record.command,
                 now,
             )?);
@@ -1554,7 +1553,6 @@ fn cancel_resume_linked_input_tx(
         || input.turn_id.is_some()
         || input.request_id.is_some()
         || input.selector.is_some()
-        || input.probe
     {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,

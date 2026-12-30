@@ -869,11 +869,23 @@ pub fn wait_reason_words(reason: &LaunchWaitReason) -> String {
             Some(("account", account)) => format!("Account {account} capacity is full"),
             _ => "launch capacity is full".to_owned(),
         },
-        "provider_held" => format!("{} is on hold at the provider", reason.scope),
+        "provider_held" => {
+            return match reason.retry_at {
+                Some(at) => format!(
+                    "Waiting for {} until {}",
+                    reason.scope,
+                    crate::config_view::local_time(at)
+                ),
+                None => format!("Sign in to use {}", reason.scope),
+            };
+        }
         "transfer_in_progress" => "a project transfer is in progress".to_owned(),
         "workspace_unavailable" => "the workspace is unavailable".to_owned(),
         code => eliot_core::reason_words(code),
     };
+    if capacity && reason.changed_by == "automatic" {
+        return format!("{what}; waiting for a free slot");
+    }
     let what_changes = if capacity { "the limit" } else { "this" };
     let who = match reason.changed_by.as_str() {
         "owner" => format!("the Owner can change {what_changes}"),

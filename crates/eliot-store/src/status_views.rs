@@ -10,7 +10,6 @@ pub(super) struct AgentStatusLookup {
     pub(super) active_turn: Option<String>,
     pub(super) last_progress_at: Option<i64>,
     pub(super) provider_scopes: Vec<String>,
-    pub(super) model_hold_scopes: Vec<String>,
 }
 
 pub(super) struct AgentStatusProjection {
@@ -36,7 +35,6 @@ impl Store {
             generation: agent.generation,
             active_turn: agent.active_turn.clone(),
             last_progress_at,
-            model_hold_scopes: provider_holds::model_hold_scopes(&provider_scopes, &agent.profile),
             provider_scopes,
         };
         let mut projections = self.project_agent_statuses(std::slice::from_ref(&lookup))?;
@@ -58,17 +56,11 @@ impl Store {
 
         let scopes: Vec<String> = lookups
             .iter()
-            .flat_map(|lookup| {
-                lookup
-                    .provider_scopes
-                    .iter()
-                    .chain(&lookup.model_hold_scopes)
-                    .cloned()
-            })
+            .flat_map(|lookup| lookup.provider_scopes.iter().cloned())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let holds = self.agent_provider_holds(&scopes)?;
+        let holds = self.provider_holds_for_scopes(&scopes)?;
         let notices = native_events::agent_native_notices(&self.connection, lookups)?;
         if notices.len() != lookups.len() {
             return Err(Error::new(
@@ -81,24 +73,20 @@ impl Store {
             .iter()
             .zip(notices)
             .map(|(lookup, native_notice)| {
-                let mut provider_hold = lookup
-                    .model_hold_scopes
+                let provider_hold = lookup
+                    .provider_scopes
                     .iter()
                     .find_map(|scope| holds.get(scope))
-                    .or_else(|| {
-                        lookup
-                            .provider_scopes
-                            .iter()
-                            .find_map(|scope| holds.get(scope))
-                    })
-                    .cloned();
-                if let Some(hold) = &mut provider_hold {
-                    hold.waiting_for_active_turn = lookup.active_turn.is_some()
-                        && hold.state == core::ProviderHoldState::Probing
-                        && !lookup
-                            .last_progress_at
-                            .is_some_and(|progress| progress > hold.updated_at);
-                }
+                    .map(|hold| core::api::AgentProviderHold {
+                        scope: hold.scope.clone(),
+                        kind: hold.kind,
+                        retry_at: hold.retry_at,
+                        updated_at: hold.updated_at,
+                        waiting_for_active_turn: lookup.active_turn.is_some()
+                            && lookup
+                                .last_progress_at
+                                .is_none_or(|progress| progress <= hold.updated_at),
+                    });
                 let native_notice = native_notice
                     .filter(|read| {
                         lookup.active_turn.is_some()

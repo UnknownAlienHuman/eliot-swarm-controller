@@ -9,11 +9,10 @@ use super::support::{
 use eliot_core::api::{
     MAX_PROJECT_OWNER_WORDS_BYTES, ProjectOverviewRequest, ProjectOverviewResponse,
     ProjectOwnerDecisionEdit, ProjectOwnerDecisionGet, ProjectOwnerDecisionsCurrent,
-    ProjectRegistrationView, ProviderClearHoldRequest, ProviderCorrectiveEvidence,
-    ProviderHoldsRequest,
+    ProjectRegistrationView, ProviderClearHoldRequest, ProviderHoldsRequest,
     discovery::{ProjectGetRequest, ProjectListViewRequest},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::PathBuf;
 
 pub(crate) async fn run_provider(
@@ -27,19 +26,10 @@ pub(crate) async fn run_provider(
             let request = ProviderHoldsRequest { after, limit };
             read_and_print!(&data_dir, json_output, request)
         }
-        ProviderCommand::ClearHold(ProviderClearHoldArgs {
-            scope,
-            corrective_evidence,
-            expected_probe_command,
-        }) => {
-            let corrective_evidence: ProviderCorrectiveEvidence =
-                serde_json::from_value(Value::String(corrective_evidence))
-                    .map_err(|_| Failure::new(2, "invalid provider corrective evidence"))?;
+        ProviderCommand::ClearHold(ProviderClearHoldArgs { scope }) => {
             let request = ProviderClearHoldRequest {
                 id: mutation_id(id)?,
                 scope,
-                corrective_evidence,
-                expected_probe_command,
             };
             mutate_and_print!(&data_dir, json_output, request)
         }

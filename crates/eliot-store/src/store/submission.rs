@@ -76,7 +76,6 @@ impl Store {
             || request.expected_generation.is_none()
             || request.expected_turn_id.is_some()
             || request.request_id.is_some()
-            || request.probe
             || request.selector.is_some()
             || !(promptless || noted)
             || (continuation_brief && !noted)
@@ -263,7 +262,7 @@ impl Store {
             restart_queue::validate_new_send(submission.request())?;
         }
         let request = submission.request();
-        if remote_managers::is_remote(principal) && (request.selector.is_some() || request.probe) {
+        if remote_managers::is_remote(principal) && request.selector.is_some() {
             return Err(Error::new(
                 ErrorCode::NotAllowed,
                 "remote managers require a single explicit target",
@@ -347,7 +346,6 @@ impl Store {
             || request.expected_generation.is_some()
             || request.expected_turn_id.is_some()
             || request.request_id.is_some()
-            || request.probe
         {
             return Err(Error::new(
                 ErrorCode::Invalid,

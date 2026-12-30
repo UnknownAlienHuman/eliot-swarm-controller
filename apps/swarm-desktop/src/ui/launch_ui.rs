@@ -451,11 +451,9 @@ impl DesktopApp {
             });
             // The Agent's account or profile under a hold: every row says
             // so (its next turn waits for the provider).
-            let held = detail
-                .reply
-                .provider_hold
-                .as_ref()
-                .is_some_and(|hold| hold.state == eliot_core::ProviderHoldState::Held);
+            let held = detail.reply.provider_hold.as_ref().is_some_and(|hold| {
+                hold.active(crate::handoff::now_ms()) && !hold.waiting_for_active_turn
+            });
             for row in &mut rows {
                 if let Row::Choice(item) = row {
                     if preview.is_some() {

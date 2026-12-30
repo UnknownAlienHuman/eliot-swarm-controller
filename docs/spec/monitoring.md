@@ -919,158 +919,13 @@ evidence remain Owner decisions. Commit ancestry alone cannot settle dirty work.
 
 ## Provider holds
 
-Provider holds are durable local coordination state. Their view and restriction shapes
-are the shared Core [`ProviderHold` and `ProviderRestriction` DTOs](../../crates/eliot-core/src/routing.rs);
-keep the serialized field catalog in Core. Derive scope from the frozen launch identity
-and profile snapshot: harness and configured account name when present, otherwise the
-exact profile name. A shared proxy does not establish a provider-hold scope.
-A per-turn restriction applies to the admitted account or profile.
-Never infer a vendor account from credentials, endpoint responses or model metadata.
-Existing `proxy:*` hold rows remain query-visible. Upgrade attributes an older account
-hold to its harness when the retained refusal proves it. At daemon startup, an
-unclaimed legacy hold can also use the named account's configured profiles when
-they identify one harness. An unattributed account hold keeps its old scope and
-requires Owner clearance. Status and the Owner inbox report the missing harness
-attribution. The hold does not gate new work or schedule probes.
+`provider.holds` lists active route restrictions. A provider reset or exponential
+backoff determines `retry_at`; the next real turn can run after that time.
+Success clears the restriction. Signed-out harnesses offer Sign in once.
+The Owner can also use `swarm provider clear-hold SCOPE`.
 
-Every harness reports confirmed native quota and rate-limit refusals through the
-same structured restriction on its exact generation- and turn-bound controlled
-`turn.completed` (#941). The adapter translates the vendor's code, HTTP status
-and reset time when available. The Store consumes the structured fact and owns hold
-policy. Generic failures, diagnostics, and model-catalog responses cannot create
-a hold. `swarm status` shows the scope, the latest recorded refusal's harness and
-available code and HTTP status, and the vendor reset time or next probe schedule.
-
-The Codex adapter recognizes three exact structured codes:
-`rateLimitExceeded` maps to rate-limit, `usageLimitExceeded` to quota, and
-`unauthorized` to auth. Four typed `codexErrorInfo` variants map to rate-limit only
-when their typed `httpStatusCode` is 429: `httpConnectionFailed`,
-`responseStreamConnectionFailed`, `responseStreamDisconnected`, and
-`responseTooManyFailedAttempts`. A bare HTTP status is not enough; only these exact
-typed variants with `httpStatusCode:429` map to rate-limit. `ModelRemoved` remains a
-valid structured Core restriction kind, but the
-Codex 0.161 classifier does not infer it from an unrecognized native variant, HTTP 404
-or message text.
-
-A hold is `Held` or `Probing`. It blocks new provider-backed launch/send/steer work in
-that scope, including queued dispatch. A launch with linked input must reject before either effect.
-Resume without new text, readback, request replies, interrupt and stop remain available.
-Resume with text is a linked send and remains gated. Steer remains bound to its exact
-active turn and generation.
-
-Legacy Muse model mismatch holds remain scoped to the profile.
-The hold has no timer or probe budget. One Owner inbox item tracks it
-until the Owner clears it or launch, send, steer or resume preparation
-observes a changed installed Muse build or native settings file. A hold
-recorded without a readable revision clears on the first readable revision,
-allowing a single new attempt. An unreadable current revision keeps the hold.
-The next action uses ordinary admission and dispatch gates.
-
-The [Owner quota reserve](configuration.md#owner-quota-reserve-872) is a separate
-daemon admission policy for new automatic launches. It uses fresh passive quota
-readback and the existing routing and launch wait paths. Skipping a candidate on
-reserve or unknown quota creates no provider hold, consumes no probe claim and
-does not affect work already admitted.
-
-Rate-limit and quota holds permit at most one SEND probe claim per frozen provider
-scope in Store. An explicit `probe=true` SEND uses ordinary authorization and exact
-target/scope/generation fences. With no known reset and an eligible deadline,
-a fresh launch with input can claim its linked SEND as the probe. Routing reconsiders
-the scope at that deadline. Admission commits the claim before native spawn and
-dispatch rechecks the exact launch and SEND binding.
-
-Daemon maintenance also probes Codex profiles
-through the same SEND admission and native dispatch path, with a fixed minimal prompt
-in an isolated private chat that has no project, registered worktree, or user task.
-Its frozen profile snapshot sets `_provider_probe=true`, `permissions=read-only`,
-`approval_policy=never`, `native_subagents=deny`, `mcp=minimal`, and `mcp_allow=[]`.
-The native adapter skips the Swarm skill, shell/web/workspace instructions and Agent
-credentials for this mode. Its linked SEND claim and launch commit atomically before
-native spawn. The outer internal launch marker carries the frozen scope and cannot
-be submitted by a client.
-
-A provider-supplied `retry_after` is a known reset time when it is later than the
-Store's current time and at most eight days ahead. `provider.hold_updated` records
-`reset_ignored` for elapsed or out-of-range deadlines. Those refusals use the same
-backoff as a refusal without a reset unless a valid reset is already active.
-Refusals from already admitted turns can extend an active reset deadline.
-Bounded maintenance removes a held
-rate-limit/quota row at or after that deadline and records `provider.hold_cleared` (#828).
-An unresolved `Probing` claim is never cleared by time. When no reset is supplied, the
-Store persists `next_probe_at` and the completed-probe count. The initial probe is due
-after one minute. Known failed probes back off to five minutes and then thirty minutes.
-Probing never stops on a count: it continues at the thirty-minute backoff until
-the hold clears.
-A provider-supplied reset still clears the hold when due.
-For due Muse subscription-quota holds, maintenance reads the native allowance
-through the shared [quota path](api.md). Fresh account-wide headroom observed
-after the refusal clears the exact unchanged hold and wakes Account launch admission.
-The ordinary resume and handoff paths then see the released scope. A failed,
-stale or exhausted read keeps the hold and defers the next background check.
-This check needs the refusing generation's verified route and replaces
-automatic model probes for these holds. Unresolved probes remain fenced.
-Passive release requires an account-wide or model-bound quota source; the
-Store repeats that capability check and requires fresh provider evidence newer
-than the exact unchanged hold. Codex sparse account-window observations can
-decorate quota readbacks for routing and display. Store pages the matching
-updates oldest first in bounded pages from the read bound, at most sixteen
-pages of sixty-four rows, and the daemon applies the complete range, so every
-window contributes its latest value when the range fits. A truncated range
-marks every projected window unknown instead of applying a partial range.
-A projection requires an
-object-valued full read. Codex has no retained quota capability and cannot use
-passive quota-readback release. Codex holds
-retain the existing reset-deadline and explicit Owner correction paths; when a
-probe is due, the native SEND probe owns quota-based release.
-Each admitted probe records `provider.hold_probe_started` and known
-completion records `provider.hold_probe_finished`. A successful exact-turn native
-completion with no restriction clears the hold. A known failure keeps the hold,
-records the reason, releases only its claim and persists the next backoff.
-Startup sweeps ended
-maintenance Agents. Once the exact Agent's custody drains, an unresolved automatic
-probe releases its claim, records `provider.hold_probe_outcome_unknown` and pauses
-automation for Owner review. Maintenance also pauses a task-bearing launch's exact
-unresolved probe once the bound generation ends and its native custody drains, or
-after the Owner resolves the exact inactive turn. It preserves the Agent, turn and
-workspace. An uncertain probe is never replayed.
-Probe cleanup waits for the reader and process to exit. It does not need an artifact record.
-If a minimal request cannot be prepared safely for the frozen profile, the daemon
-paces background preparation with a five-minute defer. The persisted deadline
-for a fresh launch and the admission budget stay available. A maintenance probe
-that exceeds the turn wait budget stops its owned Agent
-and retains the claim if the exact native outcome is unknown. When retention has
-pruned a probe's admission event, the terminal
-scan fails with `source_integrity` instead of clearing the hold on incomplete history;
-the owner corrects the stuck hold with the existing `provider clear-hold`.
-
-Auth and ModelRemoved holds are not probe-eligible and do not expire automatically. An
-owner clears them with one of the closed corrective evidence values:
-`credentials_updated`, `configuration_updated` or `owner_verified`.
-Clear uses a same-scope compare-and-swap against the expected probe command, including
-explicit null; it cannot clear an unresolved probe. The mutation ID binds the clear
-request, so an exact retry returns the retained result and changed evidence conflicts.
-
-`agent.list` and `agent.get` project a profile model hold first, or the
-hold matching that Agent's frozen account or profile, as
-`AgentProviderHold { kind, state, retry_after, updated_at,
-waiting_for_active_turn, next_probe_at, held_since }`; shared scope and probe-command
-identity remain on the owner-only provider-hold read. They also project
-the latest `turn.notice`, or the latest failed terminal `native_error`, as
-`AgentNativeNotice { generation, turn_id, kind, message, truncated, observed_at }`.
-The notice must match the row's generation and active or most recent turn. These views
-read the existing hold row and committed native events; they add no timer or polling
-source. A retry/reconnect notice is omitted from an active turn once native progress is
-newer than the notice. `waiting_for_active_turn` is true for a probing hold only while
-the active turn has no native progress newer than that hold's `updated_at`; the hold
-itself remains visible because it still gates future dispatch in the matching scope.
-When an Agent is idle, a failed provider notice is omitted after its matching hold has
-been cleared. A newly started turn is projected only against its own turn binding.
-`retry_after` is the provider's known reset. `next_probe_at` is shown as the next
-automatic probe time when the reset is unknown. Neither field promises replay of an
-uncertain probe.
-The desktop uses the existing daemon attention incident for its attention tone:
-the configured no-progress window (default 900 seconds) and source-health triggers are
-unchanged.
+`agent.list` and `agent.get` report the reason, deadline, update time and
+whether the active turn is waiting. See [routing](../swarm/implementation/routing.md).
 
 ## Liveness
 
@@ -1255,7 +1110,7 @@ are per kind under [daemon attention](configuration.md#automatic-attention-setti
 | `no_progress` | Read native status, queue one short question for the bound turn, and route one attention notice. With `interrupt = true`, wait another full quiet window before interrupting and routing the notice. A newer Owner send or steer bound to that turn vetoes the automatic interrupt. |
 | `no_code_progress` | Ask once with the duration since the last worktree change and the available tool and message counts, then route one attention notice. |
 | Process loss | After exact custody exit and reader drain, reopen the retained session once, after delivering its loss notice. For an active turn, read the exact native history and keep the turn unknown when no terminal is proven. A proven-undispatched direct SEND waits for Resume to reopen its exact native session and keeps its original command ID. The same loss path handles retained active-turn losses at startup and honors `on_restart = "hold"`. Every label of one plugin exit without a session terminal qualifies: `root_exited`, `stream_eof_without_session_terminal` or `plugin_owner_closed_without_session_terminal`, whichever the host observed first. Other unresolved work stays fenced. |
-| Provider refusal | Keep the existing provider hold, opt-in next-preset routing and bounded due probes. If a probe stays unresolved, send one Owner notice. |
+| Provider refusal | Wait for the route deadline or use the configured fallback. |
 
 | Repeated command failure | Three matching failures of the same command and output in one turn put one concise fact and question into that turn. |
 | `children_unattended` | Queue one report for the manager. |
@@ -1306,7 +1161,7 @@ and native current state, one key at a time:
 - `agent:<id>`: custody, attach/snapshot, open commands/input/turn/request, source owners;
 - `workspace:<id>`: target generation, phase/readback without repeating unknown setup;
 - `service:<name>`: adopted/managed service state;
-- `provider:<scope>`: hold/probe state;
+- `provider:<scope>`: route deadline and reason;
 - `git:<worktree>`: rebuild current facts;
 - rule, timer and mail keys: their owning projections.
 

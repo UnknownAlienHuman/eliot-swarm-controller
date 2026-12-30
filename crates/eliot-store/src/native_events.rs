@@ -684,15 +684,6 @@ pub(super) fn persist_effects(
                         &mut provider_events,
                     )?;
                 }
-                if command_id.is_some() || native_event.kind == "turn.completed" {
-                    provider_events.extend(provider_holds::terminal_tx(
-                        scope.tx,
-                        scope.next_agent,
-                        effect,
-                        scope.native_event,
-                        scope.now,
-                    )?);
-                }
             }
             Effect::SessionUsageUpdated { usage } => {
                 persist_session_usage_snapshot(
@@ -966,14 +957,7 @@ pub(super) fn native_wake_cancellation(
     turn_id: &str,
 ) -> Result<Option<core::NativeWakeCancellation>> {
     let (reason, message) = match provider_holds::require_unheld_tx(tx, agent) {
-        Err(error) if error.code == ErrorCode::ProviderHeld => {
-            let reason = if error.failure_where.as_deref() == Some("provider.model_mismatch") {
-                "model_mismatch"
-            } else {
-                "provider_held"
-            };
-            (reason, *error.message)
-        }
+        Err(error) if error.code == ErrorCode::ProviderHeld => ("provider_held", *error.message),
         Err(error) => return Err(error),
         Ok(()) => {
             let suppressed = load_agent_record(tx, agent_num)?

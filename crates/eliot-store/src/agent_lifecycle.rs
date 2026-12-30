@@ -51,7 +51,6 @@ fn current_agent_tree_tx(
         "SELECT c.id,c.state,c.generation FROM commands c WHERE c.target=?1
            AND (c.state IN ('accepted','queued','dispatched') OR (c.state='unknown' AND NOT ?2))
            AND NOT {UNDISPATCHED_SWARM_NOTE_SQL}
-           AND NOT (?3 AND c.state='unknown' AND (c.verb IN ('launch','stop') OR (c.verb='send' AND c.probe=1)))
          ORDER BY c.created_at,c.id LIMIT 1"
     );
     let mut agents = Vec::with_capacity(members.len());
@@ -77,13 +76,12 @@ fn current_agent_tree_tx(
         let detached_observer = row.observe_only
             && row.origin == core::AgentOrigin::External
             && row.state == AgentState::Unknown;
-        let probe_cleanup = archived.is_none() && row.is_automatic_provider_probe();
         let check_cleanup = archived.is_none() && row.is_harness_check();
         let allowed = if archived.is_some() {
             idle || row.state.is_terminal() || detached_observer
         } else {
             matches!(row.state, AgentState::Stopped | AgentState::Failed)
-                || ((probe_cleanup || check_cleanup) && row.state == AgentState::Lost)
+                || (check_cleanup && row.state == AgentState::Lost)
                 || detached_observer
         };
         if !allowed {
@@ -115,19 +113,6 @@ fn current_agent_tree_tx(
         }
         project_transfer::require_deletable(tx, &row)?;
         workspace::require_workspace_owner_deletable(tx, &row)?;
-        if probe_cleanup {
-            let bound: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM provider_holds h JOIN commands c ON c.id=h.probe_command
-                               WHERE c.target=?1)",
-                [num], |r| r.get(0),
-            ).map_err(sql_error!())?;
-            if bound {
-                return Err(Error::new(
-                    ErrorCode::Busy,
-                    "provider probe hold is still bound",
-                ));
-            }
-        }
         if let Some(turn) = row.active_turn.as_deref() {
             return Err(Error::new(
                 ErrorCode::Busy,
@@ -155,7 +140,7 @@ fn current_agent_tree_tx(
         let command: Option<(String, String, Option<i64>)> = tx
             .prepare_cached(&blocking_command_sql)
             .map_err(sql_error!())?
-            .query_row(params![num, allow_drained_unknowns, probe_cleanup,], |r| {
+            .query_row(params![num, allow_drained_unknowns], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .optional()
@@ -178,16 +163,9 @@ fn current_agent_tree_tx(
         let turn: Option<(String, String, i64)> = tx
             .query_row(
                 "SELECT t.turn_id,t.state,t.generation FROM turns t WHERE t.agent=?1
-             AND (t.state='running' OR (t.state='unknown' AND NOT ?3))
-             AND NOT (?2 AND t.state='unknown' AND EXISTS(
-                 SELECT 1 FROM commands c WHERE c.target=t.agent AND c.generation=t.generation
-                   AND c.turn_id=t.turn_id AND c.verb='send' AND c.probe=1))
+             AND (t.state='running' OR (t.state='unknown' AND NOT ?2))
              ORDER BY t.generation,t.turn_id LIMIT 1",
-                params![
-                    num,
-                    probe_cleanup,
-                    allow_drained_unknowns || ended_observation
-                ],
+                params![num, allow_drained_unknowns || ended_observation],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
@@ -537,12 +515,6 @@ fn delete_tree_tx(tx: &Transaction<'_>, members: &[i64], now: i64) -> Result<Vec
     // Preserve existing mutation receipts. Create retry tombstones only
     // for commands whose identities would otherwise disappear.
     delete_db!(retain_deleted_command_write_tombstones(tx, now));
-    // A deleted probe binding is proven settled (the tree guard above admits
-    // no live or unknown command), so its claim falls back to the
-    // conservative held restriction instead of violating the held/probing
-    // CHECK or silently dropping the restriction. Genuinely unknown ongoing
-    // probes never reach this statement: they block the delete above.
-    delete_db!(provider_holds::clear_deleted_probe_claims_tx(tx, now));
     // A deleted holder passes the worktree on to its own successor, so an
     // earlier source in the chain never regains a worktree someone else holds.
     for _ in 0..64 {

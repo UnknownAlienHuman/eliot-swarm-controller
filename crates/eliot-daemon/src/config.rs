@@ -1430,6 +1430,8 @@ struct ProfileEntry {
     #[serde(default)]
     account: Option<String>,
     #[serde(default)]
+    quota_reserve_percent: u8,
+    #[serde(default)]
     cmd: Option<String>,
     #[serde(default)]
     model: Option<String>,
@@ -3044,6 +3046,15 @@ fn bind_route(
             ErrorCode::ProfileError,
         )
     };
+    if entry.quota_reserve_percent > 100 {
+        return Err(fail(
+            "quota_reserve_percent",
+            "expected a percentage from 0 to 100",
+        ));
+    }
+    if entry.quota_reserve_percent > 0 {
+        snapshot["quota_reserve_percent"] = json!(entry.quota_reserve_percent);
+    }
     if let Some(account_name) = entry.account.as_deref() {
         validate_profile_name(account_name)
             .map_err(|_| fail("account", "invalid account reference"))?;

@@ -1854,7 +1854,7 @@ impl Store {
                     params![agent_num, batch.generation, scope, reference]
                 ));
             }
-            let (effects, hold_events) = persist_effects(
+            let (effects, mut hold_events) = persist_effects(
                 tx,
                 &effects,
                 agent_num,
@@ -1863,6 +1863,9 @@ impl Store {
                 native_event,
                 &next,
             )?;
+            if !observed {
+                hold_events.extend(provider_holds::observe_turn_tx(tx, &next, &stored, now)?);
+            }
             if let Some(event) = provider_response_route_event_tx(
                 tx,
                 &next,

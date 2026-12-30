@@ -96,26 +96,25 @@ impl DesktopApp {
         let retry = agent
             .as_ref()
             .is_some_and(|agent| self.chat.pending_retry.contains_key(agent));
-        let primary =
-            match (agent.clone(), detail) {
-                (Some(agent), _) if retry => Primary::Retry(agent),
-                (Some(agent), Some(detail)) if detail.resumable() => {
-                    Primary::Resume(agent, detail.agent().generation)
-                }
-                (Some(_), None) if reading == Some(RowMode::Resume) => Primary::ReadingResume,
-                (Some(_), None) if reading == Some(RowMode::Running) => Primary::ReadingRunning,
-                (Some(agent), detail) => Primary::Turn {
-                    running: turn,
-                    held: detail.is_some_and(|detail| {
-                        detail.agent().active_turn.is_none()
-                            && detail.reply.provider_hold.as_ref().is_some_and(|hold| {
-                                hold.state == eliot_core::ProviderHoldState::Held
-                            })
-                    }),
-                    agent,
-                },
-                (None, _) => Primary::Start,
-            };
+        let primary = match (agent.clone(), detail) {
+            (Some(agent), _) if retry => Primary::Retry(agent),
+            (Some(agent), Some(detail)) if detail.resumable() => {
+                Primary::Resume(agent, detail.agent().generation)
+            }
+            (Some(_), None) if reading == Some(RowMode::Resume) => Primary::ReadingResume,
+            (Some(_), None) if reading == Some(RowMode::Running) => Primary::ReadingRunning,
+            (Some(agent), detail) => Primary::Turn {
+                running: turn,
+                held: detail.is_some_and(|detail| {
+                    detail.agent().active_turn.is_none()
+                        && detail.reply.provider_hold.as_ref().is_some_and(|hold| {
+                            hold.active(crate::handoff::now_ms()) && !hold.waiting_for_active_turn
+                        })
+                }),
+                agent,
+            },
+            (None, _) => Primary::Start,
+        };
         // The command this composer sent is still being confirmed: its
         // action shows the pending ring (§9.4) until the reply settles it.
         // A retry reuses the original action's key (`retry_pending`), and a

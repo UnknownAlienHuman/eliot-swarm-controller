@@ -112,7 +112,7 @@ impl Store {
         detail: &str,
         now: i64,
     ) -> Result<Vec<Event>> {
-        self.task_write(|tx| agent_start_result_tx(tx, scope, Some((code, detail)), now))
+        self.task_write(|tx| agent_start_result_tx(tx, scope, Some((code, detail, None)), now))
     }
 
     pub fn task_agent_exited(
@@ -155,7 +155,7 @@ impl Store {
 
 pub(crate) fn agent_command_failed_tx(
     tx: &Transaction<'_>,
-    scope: &CommandScope,
+    agent_id: i64,
     command: &Command,
     now: i64,
 ) -> Result<Vec<Event>> {
@@ -164,25 +164,51 @@ pub(crate) fn agent_command_failed_tx(
         .as_str()
         .or_else(|| outcome["reason"].as_str())
         .unwrap_or("launch_failed");
-    if command.verb == "send" && !auth_refusal(code) {
+    let kind = provider_error(code);
+    if command.verb == "send" && kind.is_none() {
         return Ok(Vec::new());
     }
-    let detail = outcome["message"].as_str().unwrap_or(code);
-    agent_start_result_tx(tx, scope, Some((code, detail)), now)
+    let retry = outcome["retry_after"].as_i64();
+    if let Some(scope) = agent_task_scope_on(tx, agent_id)? {
+        let detail = outcome["message"].as_str().unwrap_or(code);
+        return agent_start_result_tx(tx, &scope, Some((code, detail, retry)), now);
+    }
+    let Some(kind) = kind else {
+        return Ok(Vec::new());
+    };
+    let Some(agent) = load_agent_by_num(tx, agent_id)? else {
+        return Ok(Vec::new());
+    };
+    let scope = provider_holds::route_scope(tx, &agent)?;
+    provider_holds::record_route_failure_tx(
+        tx,
+        &scope,
+        kind,
+        core::ProviderHoldSource::from_code(&agent.harness, code),
+        retry,
+        now,
+        None,
+    )
 }
 
-fn auth_refusal(code: &str) -> bool {
-    matches!(
-        code,
-        "auth_required" | "authentication_failed" | "provider_unauthorized"
-    )
+fn provider_error(code: &str) -> Option<core::ProviderRestrictionKind> {
+    use eliot_core::ProviderRestrictionKind::*;
+    match code {
+        "auth_required" | "authentication_failed" | "provider_unauthorized" => Some(Auth),
+        "quota_exhausted" => Some(Quota),
+        "rate_limited" => Some(RateLimit),
+        "model_unavailable" | "native_model_unavailable" => Some(ModelRemoved),
+        "model_mismatch" => Some(ModelMismatch),
+        "native_spawn_refused" | "native_spawn" => Some(Outage),
+        _ => None,
+    }
 }
 
 /// The Agent owns startup. Admission reserves a generation, not a successful launch.
 pub(crate) fn agent_start_result_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
-    refusal: Option<(&str, &str)>,
+    refusal: Option<(&str, &str, Option<i64>)>,
     now: i64,
 ) -> Result<Vec<Event>> {
     use eliot_core::ProviderRestrictionKind as Restriction;
@@ -190,7 +216,7 @@ pub(crate) fn agent_start_result_tx(
     let Some(attempt) = state.current_attempt.as_ref().filter(|a| {
         (a.status == AttemptStatus::Starting
             || (a.status == AttemptStatus::Running
-                && refusal.is_some_and(|(code, _)| auth_refusal(code))))
+                && refusal.is_some_and(|(code, ..)| provider_error(code).is_some())))
             && scope.validate_for(a).is_ok()
             && a.role
                 .matches_task(state.status, state.held_reason.as_deref())
@@ -198,42 +224,25 @@ pub(crate) fn agent_start_result_tx(
         return Ok(Vec::new());
     };
     let mut events = Vec::new();
-    let event = if let Some((code, detail)) = refusal {
+    let event = if let Some((code, detail, retry)) = refusal {
         let stopped = task_writer_stopped_on(tx, &scope.attempt_id)?;
         let retained = attempt.native_work == NativeWorkEvidence::Observed;
-        let kind = match code {
-            code if auth_refusal(code) => Some(Restriction::Auth),
-            "quota_exhausted" => Some(Restriction::Quota),
-            "rate_limited" => Some(Restriction::RateLimit),
-            "model_unavailable" | "native_model_unavailable" => Some(Restriction::ModelRemoved),
-            "model_mismatch" => Some(Restriction::ModelMismatch),
-            "native_spawn_refused" | "native_spawn" => Some(Restriction::Outage),
-            _ => None,
-        };
+        let kind = provider_error(code);
         if let Some(kind) = kind {
-            let hold = provider_holds::record_task_launch_hold_tx(
+            let hold = attempt.route_binding.scope()?;
+            events.extend(provider_holds::record_route_failure_tx(
                 tx,
-                &scope.task,
-                &attempt.route_binding,
+                &hold,
                 kind,
-                kind == Restriction::Outage,
+                core::ProviderHoldSource::from_code(&attempt.route_binding.harness, code),
+                retry,
                 now,
-            )?;
-            if kind == Restriction::Auth {
-                crate::auth_login::bind_task_auth_holds_tx(
-                    tx,
-                    &attempt.route_binding.harness,
-                    Some(&hold.value),
-                )?;
-            }
-            events.extend(hold.events);
+                None,
+            )?);
             if attempt.status == AttemptStatus::Running {
                 if attempt.role == AttemptRole::Executor {
                     events.extend(providers::enter_task_provider_hold_tx(
-                        tx,
-                        scope,
-                        &hold.value,
-                        now,
+                        tx, scope, &hold, now,
                     )?);
                 } else {
                     let event = TaskExecutionEvent::Recover {
@@ -249,7 +258,7 @@ pub(crate) fn agent_start_result_tx(
                 return Ok(events);
             }
             if attempt.role == AttemptRole::Executor {
-                tasks::set_provider_wait_tx(tx, &scope.task, Some(&hold.value))?;
+                tasks::set_provider_wait_tx(tx, &scope.task, Some(&hold))?;
             }
         } else {
             use tasks::InfraRetryKind;
@@ -526,7 +535,6 @@ fn admit_control(
         expected_turn_id: (!idle).then(|| turn.clone()),
         selector: None,
         request_id: None,
-        probe: false,
         trusted_review_labels: None,
         verb: verb.into(),
         args,
@@ -700,9 +708,7 @@ fn parked_executor_from_before_migration_launches_in_its_workspace() {
             )
             .unwrap();
         if reason == "provider" {
-            store
-                .continue_due_provider_task(&scope.task, None, true, now)
-                .unwrap();
+            store.continue_provider_task(&scope.task, now).unwrap();
         } else {
             let definition = json!({"project_id":"project","source_request":"task","goal":"report",
                 "criteria":["C1: report"],"scope":[],"kind":"report"});
@@ -740,88 +746,45 @@ fn parked_executor_from_before_migration_launches_in_its_workspace() {
 }
 
 #[test]
-fn only_the_reserved_task_start_can_probe_a_held_route() -> Result<()> {
-    let id = || Ulid::generate().to_string();
-    let now = Ulid::generate().timestamp_ms() as i64;
-    for resume in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let (mut store, scope, launch) = assignment(root.path());
-        let mut other = launch.clone();
-        other.id = id();
-        let other_workspace = tempfile::tempdir().unwrap();
-        other.args["workspace"] = json!(other_workspace.path());
-        let request = if resume {
-            let first = store.submit_task_agent(&scope, launch, now)?;
-            store.dispatch(&first.command.id, now)?;
-            db!(store.connection.execute_batch(
-                "UPDATE commands SET state='applied';
-                 UPDATE agents SET state='stopped',capacity_generation=NULL,
-                    native_scope='test',native_ref='session';"
-            ));
-            let mut request = SubmitCommand::submit(
-                id(),
-                first.command.target,
-                "resume",
-                json!({"text":"Continue."}),
-            );
-            request.expected_generation = Some(1);
-            request
-        } else {
-            launch
-        };
-        let conn = &store.connection;
-        let attempt = load_task_attempt_on(conn, &scope.task, scope.attempt_id)?.unwrap();
-        let hold = attempt.route_binding.scope()?;
-        db!(conn.execute(
-            "UPDATE tasks SET status='held',held_reason='provider',provider_wait_scope=?1",
-            [&hold],
-        ));
-        db!(conn.execute(
-            "UPDATE task_attempts SET status='parked',native_work='observed',
-             stop_proof_json='{}',workspace_id='task:'||attempt_id",
-            [],
-        ));
-        db!(conn.execute(
-            "INSERT INTO provider_holds(scope,kind,state,updated_at,next_probe_at,task_only)
-             VALUES (?1,'outage','held',1,2,1)",
-            [&hold],
-        ));
-        store.continue_due_provider_task(&scope.task, Some(&hold), true, now)?;
-        let (start, _) = store.task_agent_work(&scope.task)?.unwrap();
-        assert_eq!(
-            provider_holds::task_probe_scope_on(&store.connection, &start.op_id)?,
-            Some(hold)
-        );
-        assert_eq!(
-            store.submit("owner", other, now).unwrap_err().code,
-            ErrorCode::ProviderHeld
-        );
-        let admitted = store.submit_task_agent(&start, request, now)?;
-        assert!(admitted.is_new);
-        if resume {
-            store.dispatch_resume(&admitted.command.id, now, |_| Ok(None))?;
-        } else {
-            store.dispatch(&admitted.command.id, now)?;
-        }
-        db!(store
-            .connection
-            .execute("UPDATE agents SET state='idle'", []));
-        store.settle(&admitted.command.id, CommandState::Applied, None, now)?;
-        let send = admitted.linked_command.unwrap();
-        let dispatched =
-            store.dispatch_with_context(&send.id, now, |_, _, text| Ok(text.to_owned()))?;
-        assert_eq!(dispatched.value.command.state, CommandState::Dispatched);
-    }
-    Ok(())
-}
-
-#[test]
 fn assigned_agent_uses_launch_and_owns_the_writer() {
     let root = tempfile::tempdir().unwrap();
     let (mut store, scope, request) = assignment(root.path());
     let workspace = root.path().to_string_lossy();
     let id = || Ulid::generate().to_string();
     let now = Ulid::generate().timestamp_ms() as i64;
+    let chat = SubmitCommand::submit(
+        id(),
+        None,
+        "launch",
+        json!({"chat":true,"profile":"r","text":"hello"}),
+    );
+    let wait = core::api::LaunchWaitReason {
+        code: "capacity_unavailable".into(),
+        scope: "account:a".into(),
+        changed_by: "automatic".into(),
+        retry_at: None,
+    };
+    store
+        .enqueue_launch(
+            "owner",
+            &chat,
+            chat.clone(),
+            "",
+            Default::default(),
+            false,
+            wait,
+            now,
+        )
+        .unwrap();
+    let work = store
+        .ready_work(&[scope.task.clone()].into_iter().collect(), false)
+        .unwrap();
+    assert_eq!(
+        work,
+        vec![(scope.task.clone(), false), (chat.id.clone(), true)]
+    );
+    let (_, queued) = store.pending_launch(&chat.id).unwrap().unwrap();
+    assert_eq!(queued.args, chat.args);
     let admitted = store.submit_task_agent(&scope, request, now).unwrap();
     assert!(
         !admitted
@@ -895,10 +858,26 @@ fn assigned_agent_uses_launch_and_owns_the_writer() {
             assert_eq!(state.held_reason.as_deref(), Some("provider"));
         }
         let binding = &state.current_attempt.unwrap().route_binding;
-        assert!(
-            provider_holds::task_route_hold_on(&tx, binding, None)
+        let (key, deadline) = provider_holds::task_route_hold_on(&tx, binding)
+            .unwrap()
+            .unwrap();
+        assert_eq!(deadline, (code != "auth_required").then_some(now + 60_000));
+        assert_eq!(
+            provider_holds::require_unheld_tx(&tx, &agent)
+                .unwrap_err()
+                .code,
+            ErrorCode::ProviderHeld
+        );
+        if deadline.is_some() {
+            tx.execute("UPDATE route_limits SET retry_at=0 WHERE scope=?1", [&key])
+                .unwrap();
+            provider_holds::require_unheld_tx(&tx, &agent).unwrap();
+        }
+        assert_eq!(
+            provider_holds::clear_route_tx(&tx, &key, now)
                 .unwrap()
-                .is_some()
+                .len(),
+            1
         );
     }
     for (review, unknown, reason) in [

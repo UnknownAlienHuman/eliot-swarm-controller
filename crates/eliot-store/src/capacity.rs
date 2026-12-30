@@ -167,8 +167,7 @@ const UPDATE_ROSTER: &str = "FROM agents a
     LEFT JOIN workspaces w ON w.agent = a.id AND w.target_generation = a.generation
         AND w.phase = 'removed'
     WHERE a.observe_only=0 AND a.archived=0 AND a.generation>0
-    AND json_type(a.profile_snapshot,'$._harness_check') IS NULL
-    AND json_extract(a.profile_snapshot,'$._provider_probe') IS NOT 1";
+    AND json_type(a.profile_snapshot,'$._harness_check') IS NULL";
 
 // A handoff or a definitive pre-dispatch refusal visible in Owner Inbox
 // leaves no automatic Resume to try.
@@ -195,7 +194,6 @@ fn restart_resume_base_eligibility() -> String {
         r#"
     a.observe_only = 0 AND a.archived = 0
     AND {RESTART_CHECKOUT_ELIGIBLE}
-    AND json_extract(a.profile_snapshot, '$._provider_probe') IS NOT 1
     AND json_type(a.profile_snapshot, '$._harness_check') IS NULL
     AND a.state IN ('lost', 'stopped') AND a.active_turn IS NULL
     AND NOT EXISTS (SELECT 1 FROM broken_native_sessions b
@@ -646,7 +644,6 @@ impl Store {
                AND NOT EXISTS (SELECT 1 FROM agent_successors handed WHERE handed.agent = a.id)
                AND COALESCE(TRIM(a.native_scope), '') <> ''
                AND COALESCE(TRIM(a.native_ref), '') <> ''
-               AND json_extract(a.profile_snapshot, '$._provider_probe') IS NOT 1
                AND NOT EXISTS (
                    SELECT 1 FROM commands c WHERE c.target = a.id
                    AND c.generation = e.generation
@@ -1302,11 +1299,15 @@ pub(super) fn reserve_tx(
 }
 
 pub(super) fn attempt_account_tx(tx: &Transaction<'_>, id: &str) -> Result<Option<String>> {
-    tx.prepare_cached("SELECT routing_account FROM agents WHERE attempt_id=?1")
-        .map_err(sql_error!())?
-        .query_row([id], |row| row.get(0))
-        .optional()
-        .map_err(sql_error!())
+    tx.prepare_cached(
+        "SELECT routing_account FROM agents WHERE attempt_id=?1
+        UNION ALL SELECT json_extract(route_binding_json,'$.account_id') FROM task_attempts
+        WHERE attempt_id=?1 AND status='starting' LIMIT 1",
+    )
+    .map_err(sql_error!())?
+    .query_row([id], |row| row.get(0))
+    .optional()
+    .map_err(sql_error!())
 }
 
 pub(super) fn released_attempt_tx(
@@ -1324,10 +1325,8 @@ pub(super) fn released_attempt_tx(
     account_release_tx(tx, &account, now).map(Some)
 }
 
-/// Reservations and process-only generations are disjoint. Tasks count only
-/// through their linked Agent row, never again as a Task Attempt reservation.
-/// A linked replacement can discount only its exact reservation; its process
-/// witnesses still match that reservation and must not put it back in the count.
+/// A starting Task occupies its account until the Agent takes over the slot.
+/// An Agent and its processes count once per generation.
 pub(super) fn require_account_room(
     conn: &Connection,
     account: &str,
@@ -1340,63 +1339,36 @@ pub(super) fn require_account_room(
     } else {
         limits.max_live - limits.reserve
     };
-    let requested_agent = match requested {
+    let (agent, generation, attempt) = match requested {
         Some(CapacityIdentity::AgentGeneration {
             agent_id,
             generation,
-        }) => Some((*agent_id, *generation)),
-        Some(CapacityIdentity::TaskAttempt(id)) => conn
-            .query_row(
-                "SELECT id,generation FROM agents WHERE attempt_id=?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?,
-        None => None,
+        }) => (Some(*agent_id), Some(*generation), None),
+        Some(CapacityIdentity::TaskAttempt(id)) => (None, None, Some(id)),
+        None => (None, None, None),
     };
-    let (agent, generation) = requested_agent.map_or((None, None), |(agent, generation)| {
-        (Some(agent), Some(generation))
-    });
-    // Keep the Account on the outer loop. In binary order '#'..'$' spans
-    // exactly one Agent's owner prefix, including all retained generations.
-    let mut statement = conn
-        .prepare_cached(
-            "WITH reservations AS NOT MATERIALIZED (
-                 SELECT id, capacity_generation AS generation FROM agents
-                 WHERE routing_account = :account AND capacity_generation IS NOT NULL
-             ), process_only AS NOT MATERIALIZED (
-                 SELECT a.id, CAST(substr(p.owner, length('agent:a' || a.id || '#') + 1) AS INTEGER) AS gen
-                 FROM agents a CROSS JOIN processes p INDEXED BY processes_live_owner
-                 WHERE a.routing_account = :account AND p.state IN ('running','unknown')
-                   AND p.owner >= 'agent:a' || a.id || '#' AND p.owner < 'agent:a' || a.id || '$'
-                   AND gen IS NOT a.capacity_generation
-             )
-             SELECT CASE
-                 WHEN :agent IS NOT NULL AND EXISTS (
-                     SELECT 1 FROM reservations WHERE id = :agent AND generation = :generation
-                     UNION ALL
-                     SELECT 1 FROM process_only WHERE id = :agent AND gen = :generation
-                 ) THEN 1
-                 ELSE (SELECT count(*) FROM (
-                     SELECT 1 FROM reservations
-                     UNION ALL SELECT 1 FROM (SELECT DISTINCT id, gen FROM process_only)
-                     LIMIT :allowance
-                 )) < :allowance
-             END",
+    let mut stmt = db!(conn.prepare_cached(
+        "WITH occupied(id,generation) AS (
+          SELECT id,capacity_generation FROM agents
+           WHERE routing_account=:account AND capacity_generation IS NOT NULL
+          UNION
+          SELECT a.id,CAST(substr(p.owner,length('agent:a'||a.id||'#')+1) AS INTEGER)
+           FROM agents a CROSS JOIN processes p INDEXED BY processes_live_owner
+           WHERE a.routing_account=:account AND p.state IN ('running','unknown')
+             AND p.owner>='agent:a'||a.id||'#' AND p.owner<'agent:a'||a.id||'$'
         )
-        .map_err(sql_error!())?;
-    let room: bool = statement
-        .query_row(
-            rusqlite::named_params! {
-                ":account": account,
-                ":allowance": i64::try_from(allowance).unwrap_or(i64::MAX),
-                ":agent": agent,
-                ":generation": generation,
-            },
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
+        SELECT EXISTS(SELECT 1 FROM occupied o JOIN agents a USING(id)
+                 WHERE (o.id=:agent AND o.generation=:generation) OR a.attempt_id=:attempt)
+          OR (SELECT count(*) FROM occupied) + (
+            SELECT count(*) FROM task_attempts t
+             WHERE status='starting' AND json_extract(route_binding_json,'$.account_id')=:account
+               AND attempt_id IS NOT :attempt
+               AND NOT EXISTS(SELECT 1 FROM agents a WHERE a.attempt_id=t.attempt_id)
+          ) < :allowance"
+    ));
+    let room:bool=db!(stmt.query_row(rusqlite::named_params!{
+        ":account":account,":agent":agent,":generation":generation,":attempt":attempt,":allowance":allowance as i64,
+    },|r|r.get(0)));
     if room {
         return Ok(());
     }
@@ -1408,15 +1380,8 @@ pub(super) fn require_account_room(
     ))
 }
 
-/// A retained generation can also report capacity_unavailable. Only the
-/// Account bound above can create a new launch intent.
 pub fn account_wait(error: &Error) -> Option<core::api::LaunchWaitReason> {
-    let account = error.wait_account()?;
-    (error.code == ErrorCode::CapacityUnavailable).then(|| core::api::LaunchWaitReason {
-        code: error.code.as_str().to_owned(),
-        scope: format!("account:{account}"),
-        changed_by: "owner".into(),
-    })
+    error.launch_wait().cloned()
 }
 
 pub(super) fn migrate_account_bindings_tx(
@@ -1471,9 +1436,8 @@ impl Store {
         profile: &str,
         harness: &str,
         snapshot: &Value,
-        probe_at: Option<i64>,
     ) -> Result<Option<Error>> {
-        self.routing_refusal_with_reserve(profile, harness, snapshot, probe_at, false, None)
+        self.routing_refusal_with_reserve(profile, harness, snapshot, false, None)
     }
 
     pub fn routing_refusal_with_reserve(
@@ -1481,7 +1445,6 @@ impl Store {
         profile: &str,
         harness: &str,
         snapshot: &Value,
-        probe_at: Option<i64>,
         interactive_owner_launch: bool,
         replacement: Option<&Agent>,
     ) -> Result<Option<Error>> {
@@ -1501,7 +1464,7 @@ impl Store {
                     Error::new(ErrorCode::Internal, "route binding could not be encoded")
                 })?;
         }
-        if let Err(error) = provider_holds::launch_probe(&self.connection, &candidate, probe_at) {
+        if let Err(error) = provider_holds::require_unheld_tx(&self.connection, &candidate) {
             return if error.code == ErrorCode::ProviderHeld {
                 Ok(Some(error))
             } else {

@@ -5,11 +5,11 @@ use super::support::{Failure, mutate_and_print, mutation_id, print_value, respon
 use crate::mcp;
 use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
 use eliot_core::ErrorCode;
+use eliot_core::ProviderHold;
 use eliot_core::api::{
     AutomaticCleanupPolicy, DaemonShutdownRequest, DaemonShutdownResponse, DaemonStatusRequest,
     DaemonStatusResponse, MaintenanceRunRequest, ProviderHoldsRequest, ShutdownMode, StatusBlocker,
 };
-use eliot_core::{ProviderHold, ProviderHoldState};
 use serde_json::Value;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -539,14 +539,7 @@ fn provider_hold_values(holds: &[ProviderHold], now_ms: i64) -> Result<Value, Fa
         return Err(Failure::new(4, "provider.holds response is invalid"));
     };
     for (row, hold) in rows.iter_mut().zip(holds) {
-        if eliot_core::is_unattributed_provider_hold(&hold.scope) {
-            row["owner_clear_reason"] = json!(eliot_core::UNATTRIBUTED_PROVIDER_HOLD_REASON);
-        }
-        row["age_ms"] = if hold.held_since > 0 {
-            json!(now_ms.saturating_sub(hold.held_since).max(0))
-        } else {
-            Value::Null
-        };
+        row["age_ms"] = json!(now_ms.saturating_sub(hold.updated_at).max(0));
     }
     Ok(values)
 }
@@ -558,13 +551,9 @@ fn print_provider_holds(holds: &[ProviderHold], now_ms: i64) {
     }
     outln!("Provider holds ({}):", holds.len());
     for hold in holds {
-        let age = if hold.held_since > 0 {
-            let age_ms = now_ms.saturating_sub(hold.held_since).max(0);
-            let age_ms = u64::try_from(age_ms).unwrap_or(u64::MAX);
-            eliot_core::elapsed_milliseconds_words(age_ms)
-        } else {
-            "unknown".to_owned()
-        };
+        let age_ms = now_ms.saturating_sub(hold.updated_at).max(0);
+        let age_ms = u64::try_from(age_ms).unwrap_or(u64::MAX);
+        let age = eliot_core::elapsed_milliseconds_words(age_ms);
         let source = hold.source.as_ref().map_or_else(
             || "source unknown".to_owned(),
             |source| {
@@ -579,10 +568,9 @@ fn print_provider_holds(holds: &[ProviderHold], now_ms: i64) {
             },
         );
         outln!(
-            "  {} · {} {} · held {} · {} · {}",
+            "  {} · {} · updated {} ago · {} · {}",
             hold.scope,
             hold.kind.as_str(),
-            hold.state.as_str(),
             age,
             source,
             provider_hold_schedule(hold, now_ms),
@@ -591,32 +579,14 @@ fn print_provider_holds(holds: &[ProviderHold], now_ms: i64) {
 }
 
 fn provider_hold_schedule(hold: &ProviderHold, now_ms: i64) -> String {
-    if eliot_core::is_unattributed_provider_hold(&hold.scope) {
-        return format!(
-            "needs Owner clear ({})",
-            eliot_core::UNATTRIBUTED_PROVIDER_HOLD_REASON
-        );
-    }
-    match (hold.state, hold.retry_after) {
-        (ProviderHoldState::Probing, Some(at)) => {
-            return format!("probe settling · reset {}", provider_timestamp(at));
-        }
-        (ProviderHoldState::Probing, None) => return "probe settling".to_owned(),
-        (ProviderHoldState::Held, _) => {}
-    }
-    let (action, at) = match (hold.retry_after, hold.next_probe_at) {
-        (Some(at), _) => ("reset", Some(at)),
-        (None, Some(at)) => ("probe", Some(at)),
-        (None, None) => ("retry/probe", None),
-    };
-    let Some(at) = at else {
-        return "no retry/probe scheduled".to_owned();
+    let Some(at) = hold.retry_at else {
+        return "Sign in".to_owned();
     };
     let timestamp = provider_timestamp(at);
     if at <= now_ms {
-        format!("{action} due since {timestamp}")
+        format!("retry due since {timestamp}")
     } else {
-        format!("next {action} {timestamp}")
+        format!("retry at {timestamp}")
     }
 }
 

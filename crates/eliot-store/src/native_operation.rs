@@ -42,7 +42,6 @@ impl<'a> NativeOperation<'a> {
                     db!(set_command_turn_id(tx, turn, id));
                 }
                 write_command_state(tx, id, next, outcome, *generation, now)?;
-                provider_holds::command_terminal_tx(tx, id, prior, next, now)?;
             }
         }
         Ok(true)

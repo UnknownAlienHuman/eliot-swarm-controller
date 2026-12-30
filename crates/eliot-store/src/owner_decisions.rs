@@ -932,7 +932,6 @@ fn complete_action(action: &mut OwnerAction, supplied: Option<&Map<String, Value
             "workspace.verify_work_commit" => {
                 (&mut action.args, supplied, &["retained_ref", "commit"])
             }
-            "provider.clear_hold" => (&mut action.args, supplied, &["corrective_evidence"]),
             "command.submit" if approval || action.args["verb"] == "answer" => {
                 let supplied = match supplied {
                     Some(args) if args.contains_key("args") && args.len() == 1 => Some(

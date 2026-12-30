@@ -9,9 +9,6 @@ pub struct TaskClaimInput {
     pub op_id: String,
     pub attempt_id: String,
     pub route_binding: Option<AcceptedRouteBinding>,
-    /// Resolved earlier choices for transaction-local Hold and capacity rechecks.
-    #[serde(skip)]
-    pub prior_routes: Vec<AcceptedRouteBinding>,
     pub external_blockers: Vec<ClaimBlocker>,
 }
 
@@ -25,11 +22,9 @@ pub struct TaskClaimOutcome {
     pub claim_blockers: Vec<ClaimBlocker>,
     /// Current persisted blocker transition; stays stable for repeated equal blockers.
     pub blocker_transition: Option<TaskClaimBlockerTransition>,
-    /// Present only when this claim changed the blocker and created a new notice.
-    pub new_blocker_notice: Option<TaskClaimBlockerTransition>,
     pub facts: Vec<TaskExecutionFact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) gate_authority: Option<admission_gate::ClaimAuthority>,
+    pub(super) replacement: Option<admission_gate::ReplacementAuthority>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,17 +252,6 @@ impl Store {
                 blockers.push(changed);
             } else if let Some(blocker) = task_account_blocker_on(tx, route, None)? {
                 blockers.push(blocker);
-            } else if !admission_gate::executor_choice_current_on(
-                tx,
-                &input.task_id,
-                &definition.project_id,
-                input,
-                route,
-            )? {
-                return Err(Error::new(
-                    ErrorCode::Conflict,
-                    "Executor choice changed before claim",
-                ));
             }
         } else if input.external_blockers.is_empty() {
             blockers.push(blocker(
@@ -310,9 +294,7 @@ impl Store {
             && blockers.is_empty()
             && !gate
                 .as_ref()
-                .map(|gate| admission_gate::approved_claim_matches(gate, input))
-                .transpose()?
-                .unwrap_or(false)
+                .is_some_and(|gate| gate.view.state == core::api::TaskGateState::Approved)
         {
             if gate.is_none() {
                 gate_events.push(admission_gate::open_claim_gate_tx(
@@ -373,18 +355,6 @@ impl Store {
                 owner_action,
             }
         });
-        let gate_authority = (transition.state.status == TaskStatus::Claimed)
-            .then(|| {
-                admission_gate::claim_authority(
-                    tx,
-                    &summary,
-                    workflow_rev.unwrap_or_default(),
-                    input,
-                    gate.as_ref(),
-                    replacement,
-                )
-            })
-            .transpose()?;
         let mut events = if transition.state != current {
             if let Some(workflow_rev) = workflow_rev {
                 super::tasks::pin_task_workflow_tx(tx, &input.task_id, workflow_rev)?;
@@ -430,15 +400,9 @@ impl Store {
             attempt: transition.state.current_attempt,
             claim_blocker: primary.cloned(),
             claim_blockers: blockers,
-            new_blocker_notice: blocker_transition
-                .as_ref()
-                .filter(|wait| {
-                    prior.is_none() && wait.owner_action.is_some() && wait.retry_at_ms.is_none()
-                })
-                .cloned(),
             blocker_transition,
             facts: transition.facts,
-            gate_authority,
+            replacement: replacement.filter(|_| transition.state.status == TaskStatus::Claimed),
         };
         super::tasks::insert_task_admission_tx(
             tx,

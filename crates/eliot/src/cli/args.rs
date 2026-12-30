@@ -122,7 +122,7 @@ pub(crate) enum CliCommand {
     /// Serve one generic { method, params } MCP tool over stdio (default) or loopback StreamableHTTP.
     #[command(name = "mcp")]
     Mcp(McpArgs),
-    /// Inspect provider holds or clear one with owner corrective evidence.
+    /// Inspect provider holds or clear one.
     Provider(ProviderArgs),
     /// Read owner-registered project authority.
     Project(ProjectArgs),
@@ -694,9 +694,6 @@ pub(crate) struct SendArgs {
     /// Wait this many seconds for the exact input outcome.
     #[arg(long, conflicts_with = "timeout_seconds", value_name = "SECONDS")]
     pub(crate) wait_seconds: Option<u64>,
-    /// Explicitly claim one eligible provider-hold probe for this send.
-    #[arg(long)]
-    pub(crate) probe: bool,
     #[command(flatten)]
     pub(crate) generation: GenerationArgs,
     #[arg(long, default_value_t = DEFAULT_WAIT_SECONDS, value_name = "SECONDS")]
@@ -2140,7 +2137,7 @@ pub(crate) struct ClaimReleaseArgs {
 pub(crate) enum ProviderCommand {
     /// Read one bounded page of durable provider holds.
     Holds(ProviderHoldsArgs),
-    /// Clear a provider hold with exact owner corrective evidence.
+    /// Allow work on a restricted route again.
     ClearHold(ProviderClearHoldArgs),
 }
 
@@ -2156,14 +2153,6 @@ pub(crate) struct ProviderHoldsArgs {
 pub(crate) struct ProviderClearHoldArgs {
     #[arg(value_name = "SCOPE")]
     pub(crate) scope: String,
-    #[arg(
-        long,
-        value_name = "EVIDENCE",
-        value_parser = ["credentials_updated", "configuration_updated", "owner_verified"]
-    )]
-    pub(crate) corrective_evidence: String,
-    #[arg(long, value_name = "ID")]
-    pub(crate) expected_probe_command: Option<String>,
 }
 
 #[derive(Subcommand)]

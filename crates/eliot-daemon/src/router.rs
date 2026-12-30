@@ -37,7 +37,6 @@ mod project_assignment;
 mod project_broadcast;
 mod project_discovery;
 mod projects;
-mod provider_resilience;
 mod recovery;
 mod resolution;
 mod restart;
@@ -75,7 +74,6 @@ pub(crate) use auth_login::is_interactive_desktop_refusal;
 pub(crate) use command_admission::PreparedSubmission;
 pub(crate) use context_notes::run_context_notes;
 pub(crate) use harness_check::HarnessCheckCleanupScan;
-pub(crate) use launch_queue::LaunchDrains;
 pub(crate) use settlement::SettlementPayload;
 pub(crate) use state::{Router, RpcLogContext};
 pub(crate) use triggers::run_trigger_scheduler;
@@ -94,9 +92,6 @@ pub type DesktopLaunch = (
 );
 #[cfg(windows)]
 pub(crate) static DESKTOP: OnceLock<DesktopLaunch> = OnceLock::new();
-
-// Account wait scope (or a singleton intent ID) and interactive reserve class.
-type LaunchGroup = (String, bool);
 
 use agent_reads::FleetObservationCache;
 use auth::{authorize_command, authorize_rpc_method};

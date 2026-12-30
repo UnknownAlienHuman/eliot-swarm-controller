@@ -3,8 +3,8 @@
 use crate::api::AgentConfigView;
 use crate::{
     CommandVerb, Error, ErrorCode, HARNESS_CHECK_LAUNCH_ARG, NativeChildActivity,
-    PROVIDER_PROBE_LAUNCH_ARG, RemoteCallContext, Result, RoutingDecision, TurnUsage,
-    WorkspacePhase, api, context, empty_object, ids,
+    RemoteCallContext, Result, RoutingDecision, TurnUsage, WorkspacePhase, api, context,
+    empty_object, ids,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -196,19 +196,9 @@ impl Agent {
             )
     }
 
-    pub fn is_automatic_provider_probe(&self) -> bool {
-        self.chat
-            && !self.observe_only
-            && api::HarnessCapabilities::of(&self.harness).provider_probe
-            && self.project.is_empty()
-            && self.parent.is_none()
-            && self.profile_snapshot.get(PROVIDER_PROBE_LAUNCH_ARG)
-                == Some(&serde_json::Value::Bool(true))
-    }
-
     /// A daemon-owned harness self-check Agent (#932 item 3): a root chat
     /// with no project, carrying the check's harness and installed version
-    /// in its frozen snapshot. Like a provider probe it owns no production
+    /// in its frozen snapshot. It owns no production
     /// work and is deleted when its check ends.
     pub fn is_harness_check(&self) -> bool {
         self.chat
@@ -360,8 +350,6 @@ pub struct Command {
     pub outcome: Option<Value>,
     pub created_at: i64,
     pub updated_at: i64,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub probe: bool,
     /// Configuration revision the command was admitted or dispatched under:
     /// 0 runs under the frozen profile snapshot, otherwise the exact
     /// `agent_config` revision for its retained generation. Trailing field;
@@ -645,8 +633,6 @@ pub struct SubmitCommand {
     pub expected_turn_id: Option<String>,
     #[serde(default)]
     pub request_id: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub probe: bool,
     /// Internal-only context metadata. Serde skip keeps it out of the command
     /// wire schema; Store admission persists it only for a bound review rule.
     #[serde(skip)]

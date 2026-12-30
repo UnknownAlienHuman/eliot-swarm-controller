@@ -114,7 +114,7 @@ impl Store {
         request: &RoutesEditRequest,
         now: i64,
     ) -> Result<Change<RoutesGetResponse>> {
-        let mut events = Vec::new();
+        let events = Vec::new();
         let rev = self.edit_definition(
             ROUTES,
             &request.id,
@@ -133,9 +133,7 @@ impl Store {
                 }
                 if revision == 1 {
                     capacity::migrate_account_bindings_tx(tx, definition)?;
-                    provider_holds::migrate_route_holds_tx(tx, revision, definition)?;
                 }
-                events = provider_holds::release_removed_route_holds_tx(tx, definition, now)?;
                 Ok(())
             },
         )?;
@@ -278,7 +276,6 @@ impl Store {
                 }
                 routes.validate()?;
                 capacity::migrate_account_bindings_tx(&tx, &routes)?;
-                provider_holds::migrate_route_holds_tx(&tx, 1, &routes)?;
                 insert_definition(&tx, ROUTES, 1, &routes)?;
             }
         }
@@ -404,10 +401,6 @@ pub(super) fn accept_profile_routes_tx(
         ));
     }
     insert_definition(tx, ROUTES, next_revision(current)?, definition)
-}
-
-pub(super) fn routes_revision(conn: &Connection) -> Result<i64> {
-    revision(conn, ROUTES)
 }
 
 fn revision(conn: &Connection, kind: &str) -> Result<i64> {
@@ -651,8 +644,7 @@ pub(super) fn resolve_route(
     agent: &Agent,
 ) -> Result<AcceptedRouteBinding> {
     let model = profile_model(&agent.profile_snapshot);
-    // Authority changes have their own admission checks. The automatic probe
-    // uses narrower authority while keeping the same executable and route.
+    // Authority changes have their own admission checks.
     let frozen = frozen_binding(agent)?;
     let process_profile_rev = core::api::process_profile_revision(
         &agent.profile_snapshot,
@@ -681,11 +673,8 @@ pub(super) fn resolve_route(
             .find(|route| route.id == original.route_id)
         {
             // Task profiles are bound before executable discovery fills in cmd.
-            // Their Agents and provider probes keep that configured revision.
-            if (agent.is_automatic_provider_probe()
-                || (original.process_profile_rev != process_profile_rev
-                    && task_attempts::agent_task_scope_on(conn, parse_agent_id(&agent.id)?)?
-                        .is_some()))
+            if (original.process_profile_rev != process_profile_rev
+                && task_attempts::agent_task_scope_on(conn, parse_agent_id(&agent.id)?)?.is_some())
                 && original.harness == agent.harness
                 && original.process_profile_id == agent.profile
                 && model == Some(original.model.as_str())

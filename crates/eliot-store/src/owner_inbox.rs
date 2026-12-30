@@ -3,8 +3,8 @@
 use crate::context::UNDISPATCHED_SWARM_NOTE_SQL;
 use crate::tasks::enum_text;
 use eliot_core::api::{
-    LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem, OwnerInboxKind, OwnerWait,
-    SwarmLiveness, TaskGateState, TaskGateSubject, TaskVerdictSubject,
+    LaunchIntentView, OwnerAction, OwnerInboxItem, OwnerInboxKind, OwnerWait, SwarmLiveness,
+    TaskGateState, TaskGateSubject, TaskVerdictSubject,
 };
 use eliot_core::liveness::{self, LivenessObject, Mover};
 use eliot_core::{ErrorCode, GitPathStatus};
@@ -2222,42 +2222,6 @@ fn archived_worktree_keeps_its_fenced_removal_visible() {
     std::fs::remove_file(path).unwrap();
 }
 
-// Collect once per Inbox read. Waits and claim receipts store exact scopes;
-// an active execution identifies its route by the full binding, not its name.
-fn work_hold_scopes(db: &Connection) -> eliot_core::Result<std::collections::HashSet<String>> {
-    let mut stmt = db
-        .prepare_cached(
-            "SELECT t.provider_wait_scope,a.route_binding_json
-         FROM tasks t LEFT JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
-         WHERE t.status NOT IN ('done','cancelled')
-         UNION ALL
-         SELECT ids.value,NULL FROM tasks t JOIN task_admissions r ON r.id=(
-             SELECT id FROM task_admissions WHERE task_id=t.id AND method='task.claim'
-             ORDER BY created_at DESC,id DESC LIMIT 1)
-         JOIN json_each(r.receipt,'$.claim_blockers') b JOIN json_each(b.value,'$.blocking_ids') ids
-         WHERE t.status='ready' AND json_extract(r.receipt,'$.task.rev')=t.rev AND ids.type='text'
-         UNION ALL
-         SELECT NULL,json_extract(profile_snapshot,'$.accepted_route_binding') FROM agents
-         WHERE archived=0 AND observe_only=0 AND state NOT IN ('stopped','failed','lost')
-           AND json_type(profile_snapshot,'$.accepted_route_binding')='object'
-           AND json_extract(profile_snapshot,'$._provider_probe') IS NOT 1",
-        )
-        .map_err(sql_error!())?;
-    let mut rows = stmt.query([]).map_err(sql_error!())?;
-    let mut scopes = std::collections::HashSet::new();
-    while let Some(row) = rows.next().map_err(sql_error!())? {
-        if let Some(scope) = row.get::<_, Option<String>>(0).map_err(sql_error!())? {
-            scopes.insert(scope);
-        }
-        if let Some(raw) = row.get::<_, Option<String>>(1).map_err(sql_error!())?
-            && let Ok(binding) = serde_json::from_str::<eliot_core::AcceptedRouteBinding>(&raw)
-        {
-            scopes.insert(binding.scope()?);
-        }
-    }
-    Ok(scopes)
-}
-
 fn project_holds(
     db: &Connection,
     now: i64,
@@ -2265,165 +2229,66 @@ fn project_holds(
     stats: &mut SwarmLiveness,
     bindings: &[&dyn ToSql],
 ) -> eliot_core::Result<()> {
+    // The harness login already has an Inbox action. Otherwise offer one per maker.
     let mut stmt = projection_query(db,
-        "SELECT h.scope,h.kind,h.retry_after,h.probe_command,h.state,h.held_since,h.next_probe_at,
-                h.automatic_probes,h.probe_outcome_unknown,
-                h.updated_at,
-                COALESCE((SELECT MAX(e.seq) FROM events e WHERE CAST(json_extract(e.data,'$.scope') AS TEXT)=h.scope
-                  AND e.kind IN ('provider.hold_updated','provider.hold_probe_started',
-                    'provider.hold_probe_outcome_unknown','provider.hold_cleared','provider.hold_probe_deferred')),0),
-                EXISTS(SELECT 1 FROM commands c WHERE c.id=h.probe_command AND c.state IN ('accepted','queued','dispatched')),
-                h.source, h.task_probe_op IS NOT NULL, h.task_only,
-                (SELECT json_extract(e.data,'$.reason') FROM events e WHERE e.kind='provider.hold_recovery_needs_owner'
-                 AND e.ts>=h.updated_at AND json_extract(e.data,'$.scope')=h.scope ORDER BY seq DESC LIMIT 1),
-                (SELECT json_extract(e.data,'$.refusal') FROM events e WHERE e.kind='provider.hold_probe_finished'
-                 AND e.ts=h.updated_at AND json_extract(e.data,'$.scope')=h.scope ORDER BY seq DESC LIMIT 1)
-         FROM provider_holds h
-          WHERE h.state IN ('held','probing')",
+        "SELECT scope,kind,source,retry_at,updated_at FROM provider_holds h
+         WHERE (kind!='auth' OR (
+            NOT EXISTS(SELECT 1 FROM harness_auth WHERE resolved=0 AND harness=json_extract(h.source,'$.harness'))
+            AND scope=(SELECT min(scope) FROM provider_holds other WHERE other.kind='auth'
+                AND json_extract(other.source,'$.harness') IS json_extract(h.source,'$.harness'))))",
         "h.scope=?1", bindings)?;
     let mut rows = db!(stmt.query(bindings));
-    let mut work_scopes = None;
     while let Some(row) = db!(rows.next()) {
-        let scope: String = db!(row.get(0));
-        let raw_kind: String = db!(row.get(1));
-        let retry: Option<i64> = db!(row.get(2));
-        let probe_command: Option<String> = db!(row.get(3));
-        let raw_state: String = db!(row.get(4));
-        let since: i64 = db!(row.get(5));
-        let next_probe: Option<i64> = db!(row.get(6));
-        let attempts: i64 = db!(row.get(7));
-        let unknown: bool = db!(row.get(8));
-        let updated: i64 = db!(row.get(9));
-        let seq: i64 = db!(row.get(10));
-        let probe_active: bool = db!(row.get(11));
-        let source: Option<String> = db!(row.get(12));
-        let task_probe: bool = db!(row.get(13));
-        let task_only: bool = db!(row.get(14));
-        let recovery_reason: Option<String> = db!(row.get(15));
-        let refusal: Option<String> = db!(row.get(16));
-        let state = serde_json::from_value(Value::String(raw_state))
-            .map_err(|_| crate::Error::new(ErrorCode::Corrupt, "invalid provider hold state"))?;
-        if !unknown
-            && state == eliot_core::ProviderHoldState::Held
-            && (task_only || scope.starts_with("route:"))
-        {
-            let scopes = match &work_scopes {
-                Some(scopes) => scopes,
-                None => work_scopes.insert(work_hold_scopes(db)?),
-            };
-            if !scopes.contains(&scope) {
-                continue;
-            }
-        }
-        let kind = serde_json::from_value(Value::String(raw_kind)).map_err(|_| {
-            crate::Error::new(ErrorCode::Corrupt, "invalid provider restriction kind")
-        })?;
-        let reset_at = next_probe.or(retry);
-        let missing_target = recovery_reason.as_deref() == Some("probe_target_unavailable")
-            && state == eliot_core::ProviderHoldState::Held
-            && next_probe.is_some_and(|due| due <= now)
-            && retry.is_none()
-            && probe_command.is_none()
-            && !task_probe
-            && !unknown;
-        let unattributed = eliot_core::is_unattributed_provider_hold(&scope);
-        let needs_owner = unattributed
-            || unknown
-            || missing_target
-            || (state == eliot_core::ProviderHoldState::Probing && !probe_active && !task_probe)
-            || (state == eliot_core::ProviderHoldState::Held && reset_at.is_none());
+        let hold = super::provider_holds::read_hold(row)?;
         let result = liveness::mover(
             &LivenessObject::Hold {
-                state,
-                kind,
-                since,
-                owner_item: needs_owner,
-                probe_active,
-                reset_at,
+                kind: hold.kind,
+                since: hold.updated_at,
+                retry_at: hold.retry_at,
             },
             now,
         );
         tally(stats, &result);
-        if !needs_owner || (task_probe && !unknown) {
+        if hold.retry_at.is_some() {
             continue;
         }
-        let mut choices = vec![action("inspect", "provider.holds", json!({}))];
-        if state == eliot_core::ProviderHoldState::Held
-            && probe_command.is_none()
-            && !task_probe
-            && !unknown
-        {
-            choices.push(action(
+        let mut choices = vec![
+            action("inspect", "provider.holds", json!({})),
+            action(
                 "clear_hold",
                 "provider.clear_hold",
-                json!({
-                    "scope":scope, "corrective_evidence":null, "expected_probe_command":null
-                }),
+                json!({"scope":hold.scope}),
+            ),
+        ];
+        let mut next_step = "Sign in to the provider.".to_owned();
+        if let Some(source) = hold.source {
+            next_step = format!("Sign in to {}.", source.harness);
+            choices.push(action(
+                "sign_in_provider",
+                "auth.login",
+                json!({"harness":source.harness,"revision":null}),
             ));
         }
-        {
-            let source = source
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(|_| {
-                    crate::Error::new(ErrorCode::Corrupt, "invalid provider Hold source")
-                })?;
-            let hold = eliot_core::ProviderHold {
-                scope: scope.clone(),
-                kind,
-                source,
-                retry_after: retry,
-                next_probe_at: next_probe,
-                probe_command,
-                state,
-                updated_at: updated,
-                held_since: since,
-                automatic_probes: u32::try_from(attempts).unwrap_or_default(),
-                probe_outcome_unknown: unknown,
-            };
-            let mut wait = super::provider_holds::hold_owner_wait(&hold);
-            if let Some(mismatch) = hold.source.as_ref().and_then(|s| s.model_mismatch.as_ref()) {
-                wait.reason = mismatch.reason();
-            }
-            if missing_target {
-                wait.next_step =
-                    "An eligible Task can try this route. No standalone probe was available."
-                        .into();
-            } else if !unknown
-                && kind == eliot_core::ProviderRestrictionKind::Breaker
-                && reset_at.is_none()
-                && let Some(message) = refusal
-            {
-                wait.next_step = format!("Provider refused this route again: {message}");
-            }
-            if kind == eliot_core::ProviderRestrictionKind::Auth
-                && state == eliot_core::ProviderHoldState::Held
-                && !unknown
-                && !task_probe
-                && next_probe.is_none()
-                && let Some(source) = hold.source.as_ref()
-            {
-                choices.push(action(
-                    "sign_in_provider",
-                    "auth.login",
-                    json!({"harness":source.harness,"revision":null}),
-                ));
-            }
-            let mut projected = item(
-                OwnerInboxKind::Hold,
-                scope,
-                json!([updated, seq, &wait]).to_string(),
-                now,
-                since,
-                &wait.reason,
-                None,
-                choices,
-            );
-            projected.outcome_unknown = unknown;
-            apply_owner_wait(&mut projected, wait);
-            items.push(projected);
-        }
+        let mut projected = item(
+            OwnerInboxKind::Hold,
+            hold.scope,
+            hold.updated_at.to_string(),
+            now,
+            hold.updated_at,
+            hold.kind.as_str(),
+            None,
+            choices,
+        );
+        apply_owner_wait(
+            &mut projected,
+            OwnerWait {
+                reason: hold.kind.as_str().into(),
+                next_step: next_step.clone(),
+                next_at_ms: None,
+                owner_action: Some(next_step),
+            },
+        );
+        items.push(projected);
     }
     Ok(())
 }
@@ -2874,9 +2739,9 @@ fn project_launch_intents(
 ) -> eliot_core::Result<()> {
     let mut stmt = projection_query(
         db,
-        "SELECT q.id,w.created_at,w.result,q.route
-         FROM launch_intents q JOIN writes w ON w.id=q.id WHERE 1",
-        "q.id=?1",
+        "SELECT id,created_at,json_remove(result,'$.queued') FROM writes
+         WHERE method IN ('launch.enqueue','command.submit.launch') AND json_extract(result,'$.state')='queued'",
+        "id=?1",
         bindings,
     )?;
     let mut rows = db!(stmt.query(bindings));
@@ -2884,50 +2749,40 @@ fn project_launch_intents(
         let id: String = db!(row.get(0));
         let since: i64 = db!(row.get(1));
         let raw_view: String = db!(row.get(2));
-        let route: Option<String> = db!(row.get(3));
-        let view: LaunchIntentView = serde_json::from_str(&raw_view).map_err(|e| {
-            crate::Error::new(
-                ErrorCode::Corrupt,
-                format!("invalid launch intent result: {e}"),
-            )
-        })?;
-        let command_active = view.command_id.is_some();
-        let owner_linked = view
-            .reason
-            .as_ref()
-            .is_some_and(|reason| reason.changed_by == "owner");
-        let result = liveness::mover(
-            &LivenessObject::LaunchIntent {
-                state: view.state.clone(),
-                since,
-                command_active: command_active || view.state == LaunchIntentState::Queued,
-                owner_item: owner_linked,
-            },
-            now,
-        );
-        tally(stats, &result);
-        let projection = if owner_linked {
-            Some((
-                OwnerInboxKind::LaunchQueue,
-                "launch_queue_waits_for_owner_change",
-            ))
-        } else if let Mover::Stuck { reason } = result {
-            Some((OwnerInboxKind::Stuck, reason))
-        } else {
-            None
-        };
-        if let Some((kind, reason)) = projection {
-            items.push(item(
-                kind,
-                format!("launch:{id}"),
-                format!("{since}:{raw_view}:{route:?}"),
+        let view: LaunchIntentView = crate::decode_typed_json(&raw_view)?;
+        let Some(wait) = view.reason else { continue };
+        tally(
+            stats,
+            &liveness::mover(
+                &LivenessObject::LaunchIntent {
+                    state: view.state,
+                    since,
+                    command_active: true,
+                    owner_item: wait.changed_by == "owner",
+                },
                 now,
-                since,
-                reason,
-                None,
-                vec![action("inspect", "launch.intent.get", json!({"id":id}))],
-            ));
-        }
+            ),
+        );
+        let mut launch = item(
+            OwnerInboxKind::LaunchQueue,
+            format!("launch:{id}"),
+            format!("{since}:{raw_view}"),
+            now,
+            since,
+            &wait.code,
+            None,
+            vec![action("inspect", "launch.intent.get", json!({"id":id}))],
+        );
+        apply_owner_wait(
+            &mut launch,
+            OwnerWait {
+                reason: wait.code,
+                next_step: format!("Waiting for {}.", wait.scope),
+                next_at_ms: wait.retry_at,
+                owner_action: None,
+            },
+        );
+        items.push(launch);
     }
     Ok(())
 }
@@ -3002,14 +2857,11 @@ fn project_task_owner_wait(
             .as_deref()
             .map(super::tasks::decode::<OwnerWait>)
             .transpose()?;
-        // Held evidence (custody or probe) may change between
-        // transitions. Preserve a more specific wait recorded by its controller.
         let mut wait = match saved {
             Some(wait)
-                if !current.hold_probe_active
-                    && (current.manager
-                        || row.status != TaskStatus::Held
-                        || wait.reason != current.reason) =>
+                if (current.manager
+                    || row.status != TaskStatus::Held
+                    || wait.reason != current.reason) =>
             {
                 wait
             }
@@ -3025,13 +2877,6 @@ fn project_task_owner_wait(
                 live
             }
         };
-        if wait.reason == "provider" {
-            wait.next_at_ms = current.hold_due_ms.or(wait.next_at_ms);
-        }
-        if current.hold_probe_active {
-            wait.next_step = "Read the result of the current provider probe.".to_owned();
-            wait.owner_action = None;
-        }
         // The queue fence can change without a Task transition.
         if row.status == TaskStatus::Queued
             && wait.reason == "queued"

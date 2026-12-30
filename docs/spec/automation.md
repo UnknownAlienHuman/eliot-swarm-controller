@@ -421,8 +421,7 @@ Owner event rules can request native `compact` on the captured generation of an
 idle Codex or OpenCode Agent. The adapter proves native completion before
 the command settles Applied. Switch actions bind the source generation and
 the retained task of the captured turn, then use the ordinary switch and handoff
-worker. A provider probe uses the ordinary `send` action with `probe = true`
-and the exact held Agent. It shares the existing hold claim and settlement.
+worker.
 
 `approve`, `deny` and `answer` are event-only request replies and require
 `on.event = "request.opened"`. Each binds `expected_turn_id` to the captured event's
@@ -464,9 +463,7 @@ grant does not authorize it. Revalidate current project authority and the captur
 Agent/generation binding before effects. STEER uses the existing Router control path,
 including its harness capability, text validation, provider-hold and exact active-turn
 checks; it supplies input to that captured turn, without starting a new turn. An applied
-STEER does not assert task completion. When retention has pruned a hold's probe accepted
-event, that hold's terminal scan fails with `source_integrity` instead of clearing on
-incomplete history; the owner corrects it with the existing `provider clear-hold`.
+STEER does not assert task completion.
 See [Store command admission and dispatch](../../crates/eliot-store/src/lib.rs).
 
 Each committed event retains its event-time subject snapshot (or absence) and any
@@ -609,13 +606,8 @@ The ordinary command ID remains the timer child ID, preserving exact same-ID rep
 
 Routing selects an eligible installed candidate using the
 [routing policy](configuration.md#routing-policy-s3). Waiting automatic role launches
-re-evaluate candidate capacity and provider holds. They also evaluate quota reserve
-and unknown readback when configured. An explicit profile keeps its model, account
-and route binding. Store checks admission history, Account
-capacity, disk and provider holds in the launch transaction. Only a full Account
-creates a launch intent. Each Account retries its waits independently when
-capacity is released. An already-dispatched or unknown command retains its
-reservation until verified closure.
+re-evaluate allowed candidates on release and at the provider deadline.
+A full account or a provider restriction queues the launch alongside Tasks.
 
 A completed Codex turn can carry the typed `provider_response_withheld_fact`, whose
 optional `reset_at` is an absolute Unix timestamp in milliseconds supplied and

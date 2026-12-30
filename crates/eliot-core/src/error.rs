@@ -83,7 +83,7 @@ pub enum FailureOrigin {
     Provider,
     /// The provider refused the request under a usage policy named by a
     /// structured code. This classifies the request, not the route: it is
-    /// never an outage, a Hold or a breaker failure.
+    /// never an outage, or a Hold.
     ProviderPolicy,
     Environment,
     Unknown,
@@ -157,12 +157,10 @@ impl AdmissionRefusal {
             .with_origin(origin, evidence)
     }
 
-    /// Only a full Account can defer a launch. Other capacity refusals
-    /// (such as a retained generation) carry no Account identity.
     pub fn account_capacity(account: &str, message: impl Into<String>) -> Error {
-        let mut error = Self::Capacity.error(message);
-        error.local.get_or_insert_default().wait_account = Some(account.into());
-        error
+        Self::Capacity
+            .error(message)
+            .with_launch_wait(format!("account:{account}"), None)
     }
 
     /// Mark a typed refusal at the router's admission preflight call site,
@@ -546,7 +544,6 @@ error_codes! {
     ProjectPathUnverified => "project_path_unverified",
     ProtectedContent => "protected_content",
     ProviderHeld => "provider_held",
-    ProviderProbeArtifactUnknown => "provider_probe_artifact_unknown",
     ProviderRouteWithheld => "provider_route_withheld",
     ProviderUnauthorized => "provider_unauthorized",
     QuotaExhausted => "quota_exhausted",
@@ -748,7 +745,7 @@ struct RpcErrorCode {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LocalErrorDetails {
     rpc_code: Option<RpcErrorCode>,
-    wait_account: Option<Box<str>>,
+    launch_wait: Option<crate::api::LaunchWaitReason>,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -936,9 +933,23 @@ impl Error {
         }
     }
 
-    /// Only a local Account capacity check can supply a launch wait.
-    pub fn wait_account(&self) -> Option<&str> {
-        self.local.as_ref()?.wait_account.as_deref()
+    pub fn with_launch_wait(mut self, scope: String, retry_at: Option<i64>) -> Self {
+        self.local.get_or_insert_default().launch_wait = Some(crate::api::LaunchWaitReason {
+            code: self.code.as_str().into(),
+            scope,
+            retry_at,
+            changed_by: if self.code == ErrorCode::ProviderHeld && retry_at.is_none() {
+                "owner"
+            } else {
+                "automatic"
+            }
+            .into(),
+        });
+        self
+    }
+
+    pub fn launch_wait(&self) -> Option<&crate::api::LaunchWaitReason> {
+        self.local.as_ref()?.launch_wait.as_ref()
     }
 
     pub fn with_persistence_failure(mut self) -> Self {
@@ -1022,7 +1033,6 @@ impl Error {
             crate::ProviderRestrictionKind::Auth => ErrorCode::ProviderUnauthorized,
             crate::ProviderRestrictionKind::ModelRemoved => ErrorCode::ModelUnavailable,
             crate::ProviderRestrictionKind::ModelMismatch => ErrorCode::ModelMismatch,
-            crate::ProviderRestrictionKind::Breaker => ErrorCode::ProviderHeld,
             crate::ProviderRestrictionKind::Outage => ErrorCode::ProviderHeld,
         };
         Self::new(
@@ -1036,7 +1046,6 @@ impl Error {
                     crate::ProviderRestrictionKind::ModelRemoved =>
                         "no longer serves the model for",
                     crate::ProviderRestrictionKind::ModelMismatch => "changed the model for",
-                    crate::ProviderRestrictionKind::Breaker => "held the route for",
                     crate::ProviderRestrictionKind::Outage => "could not serve the request for",
                 }
             ),

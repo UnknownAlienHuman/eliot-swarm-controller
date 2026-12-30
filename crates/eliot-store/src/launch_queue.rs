@@ -11,10 +11,7 @@ use eliot_core::api::{
 
 const METHOD: &str = "launch.enqueue";
 
-// enqueue_launch is the only launch_intents writer that inserts rows. It
-// records either METHOD or DIRECT. Both Task launch methods instead write
-// JSON null in writes and a receipt in task_admissions. launch_intent builds
-// their Admitted view on read, so neither can have an Account wait here.
+// A queued request lives in the same durable write receipt as its public view.
 macro_rules! queued_launch_filter {
     () => {
         "method IN ('launch.enqueue','command.submit.launch')
@@ -26,56 +23,16 @@ pub struct PendingLaunch {
     pub direct: bool,
     pub view: LaunchIntentView,
     pub principal: String,
-    pub route: Option<String>,
+    pub metadata: LaunchMetadata,
+}
+
+#[derive(serde::Deserialize)]
+pub struct LaunchMetadata {
     pub owner_automation: bool,
     parent_generation: Option<i64>,
     assignment_epoch: Option<i64>,
-    remote: Option<core::RemoteCallContext>,
+    remote_context: Option<core::RemoteCallContext>,
     owner_process: Option<OwnerProcess>,
-}
-
-fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
-    serde_json::from_str(value)
-        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid stored launch intent"))
-}
-
-fn retained<T: serde::de::DeserializeOwned>(
-    conn: &Connection,
-    id: &str,
-    principal: &str,
-    method: &str,
-    digest: &[u8],
-) -> Result<Option<T>> {
-    if let Some((owner, kind, old_digest, result)) = write_binding(conn, id)? {
-        if owner != principal || kind != method || old_digest != digest {
-            return Err(Error::new(
-                ErrorCode::IdConflict,
-                "mutation id is bound to another write",
-            ));
-        }
-        return Ok(Some(decode(&result)?));
-    }
-    if command_binding(conn, id)?.is_some() {
-        return Err(Error::new(
-            ErrorCode::IdConflict,
-            "mutation id is bound to another write",
-        ));
-    }
-    Ok(None)
-}
-
-fn insert_receipt(
-    tx: &Transaction<'_>,
-    id: &str,
-    principal: &str,
-    method: &str,
-    digest: &[u8],
-    result: &impl serde::Serialize,
-    now: i64,
-) -> Result<()> {
-    validate_id_age(id, now)?;
-    let result_json = encode_json(result)?;
-    insert_write_tx(tx, id, principal, method, digest, &result_json, now)
 }
 
 impl Store {
@@ -87,7 +44,7 @@ impl Store {
         self.ensure_committed_reads()?;
         match write_binding(&self.connection, id)? {
             Some((owner, method, _, result)) if method == DIRECT && owner == principal => {
-                decode(&result).map(Some)
+                decode_typed_json(&result).map(Some)
             }
             _ => Ok(None),
         }
@@ -112,7 +69,7 @@ impl Store {
                 "direct launch id is bound to another request",
             ));
         }
-        decode(&result).map(Some)
+        decode_typed_json(&result).map(Some)
     }
 
     /// Pin the first materialized source snapshot for all later retries.
@@ -121,43 +78,14 @@ impl Store {
         id: &str,
         candidate: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let stored: Option<String> = tx
-                .query_row(
-                    "SELECT request FROM launch_intents WHERE id=?1",
-                    [id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error!())?;
-            let Some(stored) = stored else {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "launch intent is no longer queued",
-                ));
-            };
-            let mut request: SubmitCommand = decode(&stored)?;
-            if let Some(snapshot) = request.args.get(LAUNCH_SOURCE_SNAPSHOT_ARG) {
-                let snapshot = snapshot.clone();
-                commit_transaction(tx, &self.write_faulted)?;
-                return Ok(snapshot);
-            }
-            request.args[LAUNCH_SOURCE_SNAPSHOT_ARG] = candidate.clone();
-            tx.execute(
-                "UPDATE launch_intents SET request=?1 WHERE id=?2",
-                params![encode_json(&request)?, id],
-            )
-            .map_err(sql_error!())?;
-            commit_transaction(tx, &self.write_faulted)?;
-            Ok(candidate.clone())
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        self.task_write(|tx| {
+            let raw:String=db!(tx.query_row(
+                "UPDATE writes SET result=json_insert(result,'$.queued.request.args._queued_source_snapshot',json(?2))
+                 WHERE id=?1 AND json_type(result,'$.queued')='object'
+                 RETURNING json_extract(result,'$.queued.request.args._queued_source_snapshot')",
+                params![id,encode_json(candidate)?],|r|r.get(0)));
+            decode_json(&raw)
+        })
     }
 
     pub fn replay_launch_intent(
@@ -167,7 +95,7 @@ impl Store {
     ) -> Result<Option<LaunchIntentView>> {
         self.ensure_committed_reads()?;
         let digest = admission::command_payload_digest(&request.command())?;
-        retained(&self.connection, &request.id, principal, METHOD, &digest)
+        replay_owner_write(&self.connection, principal, &request.id, METHOD, &digest)
     }
 
     /// An explicit enqueue keeps its own receipt ID even when a slot is free.
@@ -181,15 +109,12 @@ impl Store {
         context: SubmissionContext<'_>,
         now: i64,
     ) -> Result<(LaunchIntentView, Option<Admission>)> {
-        self.ensure_writer_healthy()?;
         context.validate(principal)?;
-        let result = (|| {
+        let policy = self.remote_manager_policy.clone();
+        let limits = self.hierarchy_limits;
+        self.task_write(|tx| {
             let digest = admission::command_payload_digest(&original.command())?;
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            if let Some(view) = retained(&tx, &original.id, principal, METHOD, &digest)? {
+            if let Some(view) = replay_owner_write(tx, principal, &original.id, METHOD, &digest)? {
                 return Ok((view, None));
             }
             submission.request.id = Ulid::generate().to_string();
@@ -197,9 +122,9 @@ impl Store {
                 submission.request.args["_automatic_launch"] = Value::Bool(true);
             }
             let admission = Self::submit_one_command_tx(
-                &tx,
-                self.hierarchy_limits,
-                self.remote_manager_policy.as_deref(),
+                tx,
+                limits,
+                policy.as_deref(),
                 principal,
                 submission,
                 preparation,
@@ -208,10 +133,10 @@ impl Store {
                 None,
                 now,
             )?;
-            let project = admitted_project(&tx, &admission)?;
+            let project = admitted_project(tx, &admission)?;
             if !project.is_empty() {
                 project_assignment::queued_launch_epoch(
-                    &tx,
+                    tx,
                     principal,
                     &project,
                     &admission.command.args,
@@ -225,12 +150,18 @@ impl Store {
                 task_id: None,
                 reason: None,
             };
-            insert_receipt(&tx, &original.id, principal, METHOD, &digest, &view, now)?;
-            commit_transaction(tx, &self.write_faulted)?;
+            validate_id_age(&original.id, now)?;
+            insert_write_tx(
+                tx,
+                &original.id,
+                principal,
+                METHOD,
+                &digest,
+                &encode_json(&view)?,
+                now,
+            )?;
             Ok((view, Some(admission)))
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 
     #[allow(
@@ -248,24 +179,20 @@ impl Store {
         reason: LaunchWaitReason,
         now: i64,
     ) -> Result<LaunchIntentView> {
-        self.ensure_writer_healthy()?;
         context.validate(principal)?;
-        let result = (|| {
+        let policy = self.remote_manager_policy.clone();
+        self.task_write(|tx| {
             let digest = admission::command_payload_digest(original)?;
             let method = if direct { DIRECT } else { METHOD };
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            if let Some(view) = retained(&tx, &original.id, principal, method, &digest)? {
+            if let Some(view) = replay_owner_write(tx, principal, &original.id, method, &digest)? {
                 return Ok(view);
             }
             if method == DIRECT {
                 validate_launch_binding(original)?;
-                validate_external_call_id(&tx, &original.id, now)?;
+                validate_external_call_id(tx, &original.id, now)?;
                 remote_managers::check_command(
-                    &tx,
-                    self.remote_manager_policy.as_deref(),
+                    tx,
+                    policy.as_deref(),
                     principal,
                     "launch",
                     None,
@@ -275,14 +202,14 @@ impl Store {
             }
             core::api::LaunchCommandArgs::require_current_folder_intake(&request.args)?;
             // Recheck the retained caller generation and parent authority at the writer.
-            hierarchy::resolve_launch_parent(&tx, principal, &request.args)?;
-            let parent_generation = parent_generation(&tx, &request)?;
+            hierarchy::resolve_launch_parent(tx, principal, &request.args)?;
+            let parent_generation = parent_generation(tx, &request)?;
             let assignment_epoch = if project.is_empty() {
                 None
             } else {
-                project_transfer::require_no_intent(&tx, project)?;
+                project_transfer::require_no_intent(tx, project)?;
                 Some(project_assignment::queued_launch_epoch(
-                    &tx,
+                    tx,
                     principal,
                     project,
                     &request.args,
@@ -296,41 +223,26 @@ impl Store {
                 task_id: None,
                 reason: Some(reason),
             };
-            // Direct command IDs already passed the external-call age
-            // check. Only explicit enqueue uses the shorter write window.
-            if method == DIRECT {
-                insert_write_tx(
-                    &tx,
-                    &original.id,
-                    principal,
-                    method,
-                    &digest,
-                    &encode_json(&view)?,
-                    now,
-                )?;
-            } else {
-                insert_receipt(&tx, &original.id, principal, method, &digest, &view, now)?;
+            if !direct {
+                validate_id_age(&original.id, now)?;
             }
-            tx.execute(
-                "INSERT INTO launch_intents(id,project,request,parent_generation,assignment_epoch,remote_context,owner_process,owner_automation)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![
-                    original.id,
-                    project,
-                    encode_json(&request)?,
-                    parent_generation,
-                    assignment_epoch,
-                    context.remote.map(encode_json).transpose()?,
-                    context.owner_process.map(encode_json).transpose()?,
-                    context.owner_automation,
-                ],
-            )
-            .map_err(sql_error!())?;
-            commit_transaction(tx, &self.write_faulted)?;
+            let mut result = serde_json::to_value(&view)
+                .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
+            result["queued"] = json!({
+                "request":request,"parent_generation":parent_generation,"assignment_epoch":assignment_epoch,
+                "remote_context":context.remote,"owner_process":context.owner_process,"owner_automation":context.owner_automation,
+            });
+            insert_write_tx(
+                tx,
+                &original.id,
+                principal,
+                method,
+                &digest,
+                &encode_json(&result)?,
+                now,
+            )?;
             Ok(view)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 
     pub fn launch_intent(&self, principal: &str, id: &str) -> Result<LaunchIntentView> {
@@ -370,7 +282,7 @@ impl Store {
                 "launch intent was not found",
             ));
         }
-        let view: LaunchIntentView = decode(&result)?;
+        let view: LaunchIntentView = decode_typed_json(&result)?;
         if principal != "owner"
             && principal != owner
             && crate::overview::queue_detail_access(&self.connection, principal)?.as_deref()
@@ -384,109 +296,59 @@ impl Store {
         Ok(view)
     }
 
-    /// Snapshot IDs only. Interactive Owners can use reserve, so they can
-    /// progress even when automatic work on the same Account is waiting.
-    /// Pre-upgrade intents with no Account yet are resolved independently.
-    pub fn launch_accounts(
+    /// A single ordered pass over woken Tasks and waiting chat launches.
+    pub fn ready_work(
         &self,
-    ) -> Result<std::collections::HashMap<(String, bool), Vec<String>>> {
-        self.ensure_committed_reads()?;
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT q.id, json_extract(w.result, '$.reason.scope'),
-                    w.principal='owner' AND NOT q.owner_automation
-             FROM launch_intents q JOIN writes w USING (id) ORDER BY q.rowid",
-            )
-            .map_err(sql_error!())?;
-        let mut groups = std::collections::HashMap::<_, Vec<String>>::new();
-        let mut rows = statement.query([]).map_err(sql_error!())?;
-        while let Some(row) = rows.next().map_err(sql_error!())? {
-            let id: String = row.get(0).map_err(sql_error!())?;
-            let scope: Option<String> = row.get(1).map_err(sql_error!())?;
-            let interactive: bool = row.get(2).map_err(sql_error!())?;
-            let key = scope
-                .filter(|s| s.starts_with("account:"))
-                .unwrap_or_else(|| id.clone());
-            groups.entry((key, interactive)).or_default().push(id);
-        }
-        Ok(groups)
-    }
-
-    /// Start with the indexed wait receipts. A queue-first scan would inspect
-    /// every unrelated intent even when this Account has no waiters.
-    pub fn launch_account_ids(&self, scope: &str, interactive: bool) -> Result<Vec<String>> {
-        self.ensure_committed_reads()?;
-        let mut statement = self
-            .connection
-            .prepare_cached(concat!(
-                "SELECT q.id FROM writes w INDEXED BY queued_launch_scope
-                 CROSS JOIN launch_intents q ON q.id=w.id WHERE ",
-                queued_launch_filter!(),
-                " AND json_extract(w.result,'$.reason.scope')=?1
-                  AND (w.principal='owner' AND NOT q.owner_automation)=?2
-                 ORDER BY q.rowid",
-            ))
-            .map_err(sql_error!())?;
-        statement
-            .query_map(params![scope, interactive], |row| row.get(0))
-            .map_err(sql_error!())?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(sql_error!())
+        tasks: &std::collections::HashSet<String>,
+        shared: bool,
+    ) -> Result<Vec<(String, bool)>> {
+        let mut stmt = db!(self.connection.prepare_cached(concat!(
+            "SELECT id,0 AS chat,created_at FROM tasks WHERE id IN (SELECT value FROM json_each(?1))
+               OR (?2 AND (status IN ('ready','review') OR (status='held' AND held_reason IN
+                   ('gate:claim','gate:replace_executor','provider','analysis','children','blocked:route_missing','blocked:route_qualification'))))
+             UNION ALL SELECT id,1,created_at FROM writes WHERE ",queued_launch_filter!(),
+            " ORDER BY created_at,id")));
+        let rows = db!(
+            stmt.query_map(params![encode_json(tasks)?, shared], |r| Ok((
+                r.get(0)?,
+                r.get(1)?
+            )))
+        );
+        Ok(db!(rows.collect::<rusqlite::Result<_>>()))
     }
 
     pub fn pending_launch(&self, id: &str) -> Result<Option<(PendingLaunch, SubmitCommand)>> {
         self.ensure_committed_reads()?;
-        let mut statement = self.connection.prepare_cached(
-            "SELECT w.result,w.principal,q.request,w.method,q.route,q.parent_generation,q.assignment_epoch,q.remote_context,q.owner_process,q.owner_automation
-             FROM launch_intents q JOIN writes w USING (id) WHERE q.id=?1",
-        ).map_err(sql_error!())?;
-        let rows = statement
-            .query_map([id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get(9)?,
-                ))
-            })
-            .map_err(sql_error!())?;
-        rows.map(|row| {
-            let (
-                view,
-                principal,
-                request,
-                method,
-                route,
-                parent_generation,
-                assignment_epoch,
-                remote,
-                owner_process,
-                owner_automation,
-            ) = row.map_err(sql_error!())?;
-            Ok((
+        let Some((principal, method, _, raw)) = write_binding(&self.connection, id)? else {
+            return Ok(None);
+        };
+        if method != DIRECT && method != METHOD {
+            return Ok(None);
+        }
+        #[derive(serde::Deserialize)]
+        struct Stored {
+            #[serde(flatten)]
+            view: LaunchIntentView,
+            queued: Option<Queued>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Queued {
+            request: SubmitCommand,
+            #[serde(flatten)]
+            metadata: LaunchMetadata,
+        }
+        let Stored { view, queued } = decode_typed_json(&raw)?;
+        Ok(queued.map(|queued| {
+            (
                 PendingLaunch {
                     direct: method == DIRECT,
-                    view: decode(&view)?,
+                    view,
                     principal,
-                    route,
-                    owner_automation,
-                    parent_generation,
-                    assignment_epoch,
-                    remote: remote.as_deref().map(decode).transpose()?,
-                    owner_process: owner_process.as_deref().map(decode).transpose()?,
+                    metadata: queued.metadata,
                 },
-                decode(&request)?,
-            ))
-        })
-        .next()
-        .transpose()
+                queued.request,
+            )
+        }))
     }
 
     pub fn admit_launch_intent(
@@ -496,14 +358,11 @@ impl Store {
         preparation: Option<WorkspacePreparationInput>,
         now: i64,
     ) -> Result<Admission> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
+        let policy = self.remote_manager_policy.clone();
+        let limits = self.hierarchy_limits;
+        self.task_write(|tx| {
             let request = &mut submission.request;
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            if parent_generation(&tx, request)? != intent.parent_generation {
+            if parent_generation(tx, request)? != intent.metadata.parent_generation {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,
                     "queued launch parent generation changed",
@@ -512,12 +371,12 @@ impl Store {
             let project = &intent.view.project;
             if !project.is_empty() {
                 let epoch = project_assignment::queued_launch_epoch(
-                    &tx,
+                    tx,
                     &intent.principal,
                     project,
                     &request.args,
                 )?;
-                if epoch != intent.assignment_epoch.unwrap_or_default() {
+                if epoch != intent.metadata.assignment_epoch.unwrap_or_default() {
                     return Err(Error::new(
                         ErrorCode::StaleAssignment,
                         "queued launch project assignment changed after enqueue",
@@ -526,7 +385,7 @@ impl Store {
             }
             if intent.direct {
                 request.id.clone_from(&intent.view.id);
-                if !reserved_direct_launch(&tx, &intent.principal, request)? {
+                if !reserved_direct_launch(tx, &intent.principal, request)? {
                     return Err(Error::new(
                         ErrorCode::IdConflict,
                         "direct launch reservation changed",
@@ -536,58 +395,51 @@ impl Store {
             } else {
                 request.id = Ulid::generate().to_string();
             }
-            if intent.owner_automation {
+            if intent.metadata.owner_automation {
                 request.args["_automatic_launch"] = Value::Bool(true);
             }
             let admission = Self::submit_one_command_tx(
-                &tx,
-                self.hierarchy_limits,
-                self.remote_manager_policy.as_deref(),
+                tx,
+                limits,
+                policy.as_deref(),
                 &intent.principal,
                 submission,
                 preparation,
-                intent.remote.as_ref(),
-                intent.owner_process.as_ref(),
+                intent.metadata.remote_context.as_ref(),
+                intent.metadata.owner_process.as_ref(),
                 None,
                 now,
             )?;
-            if admitted_project(&tx, &admission)? != *project {
+            if admitted_project(tx, &admission)? != *project {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "queued launch project changed",
                 ));
             }
-            settle_intent(&tx, intent, &admission)?;
-            commit_transaction(tx, &self.write_faulted)?;
+            settle_intent(tx, intent, &admission)?;
             Ok(admission)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 
     pub fn note_launch_wait(
         &mut self,
         intent: &PendingLaunch,
         reason: LaunchWaitReason,
-        route: Option<&str>,
         rejected: bool,
     ) -> Result<()> {
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            let mut view = intent.view.clone();
+        self.task_write(|tx| {
             if rejected {
+                let mut view = intent.view.clone();
                 view.state = LaunchIntentState::Rejected;
+                view.reason = Some(reason);
+                return record_launch_intent_write_result(tx, &view);
             }
-            view.reason = Some(reason);
-            write_intent_state(&tx, &view, route)?;
-            commit_transaction(tx, &self.write_faulted)
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+            db!(tx.execute(
+                "UPDATE writes SET result=json_set(result,'$.reason',json(?2)) WHERE id=?1",
+                params![intent.view.id, encode_json(&reason)?]
+            ));
+            Ok(())
+        })
     }
 
     pub fn launch_queue(
@@ -599,14 +451,14 @@ impl Store {
         let access = crate::overview::queue_detail_access(&self.connection, principal)?;
         let mut statement = self
             .connection
-            .prepare(
-                "SELECT 'i:' || q.id AS key,w.result
-             FROM launch_intents q JOIN writes w USING (id)
-             WHERE (?3 OR w.principal=?4 OR q.project=?5)
-               AND (?1 IS NULL OR q.project=?1)
-               AND (?2 IS NULL OR 'i:' || q.id > ?2)
-             ORDER BY key LIMIT 129",
-            )
+            .prepare(concat!(
+                "SELECT 'i:' || id AS key,result FROM writes WHERE ",
+                queued_launch_filter!(),
+                " AND (?3 OR principal=?4 OR json_extract(result,'$.project')=?5)
+               AND (?1 IS NULL OR json_extract(result,'$.project')=?1)
+               AND (?2 IS NULL OR 'i:' || id > ?2)
+             ORDER BY key LIMIT 129"
+            ))
             .map_err(sql_error!())?;
         let mut rows = statement
             .query(params![
@@ -617,26 +469,22 @@ impl Store {
                 access
             ])
             .map_err(sql_error!())?;
-        let mut output = LaunchQueueView {
-            interactive: Vec::new(),
-            assignments: Vec::new(),
-            next_after: None,
-        };
+        let mut interactive = Vec::new();
         let mut last = None;
-        for count in 0..=128 {
-            let Some(row) = rows.next().map_err(sql_error!())? else {
-                break;
-            };
-            if count == 128 {
-                output.next_after = last;
-                break;
+        while let Some(row) = db!(rows.next()) {
+            if interactive.len() == 128 {
+                return Ok(LaunchQueueView {
+                    interactive,
+                    next_after: last,
+                });
             }
-            let key: String = row.get(0).map_err(sql_error!())?;
-            let payload: String = row.get(1).map_err(sql_error!())?;
-            output.interactive.push(decode(&payload)?);
-            last = Some(key);
+            last = Some(db!(row.get(0)));
+            interactive.push(decode_typed_json(&db!(row.get::<_, String>(1)))?);
         }
-        Ok(output)
+        Ok(LaunchQueueView {
+            interactive,
+            next_after: None,
+        })
     }
 }
 
@@ -666,7 +514,7 @@ fn settle_intent(
     view.state = LaunchIntentState::Admitted;
     view.command_id = Some(admission.command.id.clone());
     view.reason = None;
-    write_intent_state(tx, &view, None)
+    record_launch_intent_write_result(tx, &view)
 }
 
 /// Only a live reservation can be converted into its original
@@ -680,8 +528,7 @@ fn reserved_direct_launch(
         return Ok(false);
     }
     tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM launch_intents q JOIN writes w USING(id)
-                       WHERE q.id=?1 AND w.principal=?2 AND w.method=?3)",
+        "SELECT EXISTS(SELECT 1 FROM writes w WHERE json_type(w.result,'$.queued')='object' AND w.id=?1 AND w.principal=?2 AND w.method=?3)",
         params![request.id, principal, DIRECT],
         |row| row.get(0),
     )
@@ -727,32 +574,14 @@ fn parent_generation(conn: &Connection, request: &SubmitCommand) -> Result<Optio
     Ok(Some(agent.generation))
 }
 
-fn write_intent_state(
-    tx: &Transaction<'_>,
-    view: &LaunchIntentView,
-    route: Option<&str>,
-) -> Result<()> {
-    let changed = match view.state {
-        LaunchIntentState::Queued => tx.execute(
-            "UPDATE launch_intents SET route=COALESCE(route,?2) WHERE id=?1",
-            params![view.id, route],
-        ),
-        _ => tx.execute("DELETE FROM launch_intents WHERE id=?1", [&view.id]),
-    }
-    .map_err(sql_error!())?;
-    if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "launch intent is no longer queued",
-        ));
-    }
-    record_launch_intent_write_result(tx, view)
-}
-
 pub(super) fn queue_usage(conn: &Connection, project: Option<&str>) -> Result<usize> {
     let total: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM launch_intents WHERE ?1 IS NULL OR project=?1",
+            concat!(
+                "SELECT COUNT(*) FROM writes WHERE ",
+                queued_launch_filter!(),
+                " AND (?1 IS NULL OR json_extract(result,'$.project')=?1)"
+            ),
             [project],
             |row| row.get(0),
         )

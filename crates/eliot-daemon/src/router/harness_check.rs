@@ -235,7 +235,7 @@ impl Router {
         });
         // A daemon-owned root chat with no project, registered workspace,
         // sources, or user task. The model can only affect its private chat
-        // directory. Hermetic like a provider probe, except the scenario
+        // directory. The scenario
         // needs one native tool call, so MCP stays minimal while native
         // tools stay available.
         authorize_command(&Principal::Owner, &mut request)
@@ -287,7 +287,7 @@ impl Router {
         let refusal = self
             .inner
             .store
-            .read(|reader| reader.routing_refusal(profile, harness, snapshot, None))
+            .read(|reader| reader.routing_refusal(profile, harness, snapshot))
             .map_err(|error| (Box::new(error), "launch"))?;
         if let Some(error) = refusal
             && error.code == ErrorCode::ProviderHeld
@@ -478,7 +478,6 @@ impl Router {
 
     /// True when the check profile's provider scope is currently held: a
     /// mid-run turn failure under a fresh hold is quota, not harness failure.
-    /// The probe time stays empty so the read binds no SEND.
     async fn check_held_for_drive(&self, work: &HarnessCheckWork) -> bool {
         let snapshot = match self.resolve_profile_cached(&work.profile) {
             Ok(snapshot) => snapshot,
@@ -486,7 +485,7 @@ impl Router {
         };
         self.inner
             .store
-            .read(|reader| reader.routing_refusal(&work.profile, &work.harness, &snapshot, None))
+            .read(|reader| reader.routing_refusal(&work.profile, &work.harness, &snapshot))
             .ok()
             .flatten()
             .is_some_and(|refusal| refusal.code == ErrorCode::ProviderHeld)

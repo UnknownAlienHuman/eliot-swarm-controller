@@ -311,8 +311,6 @@ impl DesktopApp {
             .agents
             .iter()
             .filter(|agent| !agent.native_child && agent.parent.is_none())
-            // Swarm asks a model that failed whether it answers again.
-            .filter(|agent| agent.title != eliot_core::PROVIDER_PROBE_PROMPT)
     }
 
     /// What is in work: first what somebody works on, then what waits for

@@ -34,9 +34,6 @@ pub(super) fn command_semantic_payload(request: &SubmitCommand, mut args: Value)
     if let Some(selector) = request.selector.as_deref() {
         payload["selector"] = Value::String(selector.to_owned());
     }
-    if request.probe {
-        payload["probe"] = Value::Bool(true);
-    }
     if let Some(request_id) = request.request_id.as_deref() {
         payload["request_id"] = Value::String(request_id.to_owned());
     }
@@ -158,11 +155,10 @@ fn submit_selector_tx(
     if request.expected_generation.is_some()
         || request.expected_turn_id.is_some()
         || request.request_id.is_some()
-        || request.probe
     {
         return Err(Error::new(
             ErrorCode::Invalid,
-            "a selector command takes no generation, turn, request, or probe binding",
+            "a selector command takes no generation, turn, or request binding",
         ));
     }
     if !matches!(request.verb.as_str(), "send" | "stop") {
@@ -342,7 +338,7 @@ pub(super) fn admit_send_member(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
-    provider_holds::require_model_unheld(tx, agent)?;
+    provider_holds::require_unheld_tx(tx, agent)?;
     let agent_num = parse_agent_id(&agent.id)?;
     if agent.archived {
         return Err(Error::new(
@@ -417,14 +413,6 @@ pub(super) fn admit_send_member(
             )
         },
         json!({"command_id": request.id, "verb": "send"}),
-    )?);
-    events.extend(provider_holds::admit_send_tx(
-        tx,
-        agent,
-        &request.id,
-        request.probe,
-        None,
-        now,
     )?);
     Ok(())
 }
@@ -506,12 +494,6 @@ fn submit_head_tx(
         return Err(Error::new(
             ErrorCode::Invalid,
             "command args must be a JSON object",
-        ));
-    }
-    if request.probe && request.verb != "send" {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "provider probes are allowed only for SEND commands",
         ));
     }
     // Bound durable admission data here. Host checks the completed start
@@ -674,14 +656,6 @@ fn admit_launch_tx(
     use eliot_core::api::LaunchCommandArgs;
     let launch = LaunchCommandArgs::read(&request.args)?;
     let chat = launch.chat.unwrap_or(false);
-    let provider_probe_scope = launch.provider_probe.as_deref();
-    if request.args.get(core::PROVIDER_PROBE_LAUNCH_ARG).is_some() && provider_probe_scope.is_none()
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "provider probe launch marker must name its frozen provider scope",
-        ));
-    }
     let parent = parent_link.as_ref();
     let delegated = parent.filter(|parent| parent.launched_by_agent);
     let scope = match parent {
@@ -967,25 +941,7 @@ fn admit_launch_tx(
     let agent_id = format_agent_id(agent_num);
     let agent = load_agent_by_num(tx, agent_num)?
         .ok_or_else(|| Error::new(ErrorCode::Internal, "new launch Agent disappeared"))?;
-    let probe_linked_send = if let Some(scope) = provider_probe_scope {
-        // Private chat admission above already requires an Owner root without preparation.
-        if !chat
-            || text != Some(core::PROVIDER_PROBE_PROMPT)
-            || request
-                .args
-                .get("registered_project")
-                .is_some_and(|value| !value.is_null())
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "provider probes require an isolated daemon-owned chat launch",
-            ));
-        }
-        provider_holds::require_automatic_probe_due_tx(tx, &agent, scope, now)?;
-        true
-    } else {
-        provider_holds::launch_probe(tx, &agent, text.as_ref().map(|_| now))?
-    };
+    provider_holds::require_unheld_tx(tx, &agent)?;
     if request
         .args
         .get(project_assignment::MANAGER_LAUNCH_ARG)
@@ -1053,26 +1009,9 @@ fn admit_launch_tx(
     )?);
 
     if let Some(text) = text {
-        let (linked_id, event) = admit_linked_send(
-            tx,
-            principal,
-            &request.id,
-            (agent_num, 1),
-            text,
-            probe_linked_send,
-            now,
-        )?;
+        let (linked_id, event) =
+            admit_linked_send(tx, principal, &request.id, (agent_num, 1), text, now)?;
         events.push(event);
-        if probe_linked_send {
-            events.extend(provider_holds::admit_send_tx(
-                tx,
-                &agent,
-                &linked_id,
-                true,
-                Some(1),
-                now,
-            )?);
-        }
         Ok(Some(linked_id))
     } else {
         Ok(None)
@@ -1165,22 +1104,13 @@ fn prepare_implicit_resume_send_tx(
     let Some(agent) = load_agent_by_num(tx, agent_num)? else {
         return Ok(false);
     };
-    provider_holds::require_model_unheld(tx, &agent)?;
+    provider_holds::require_unheld_tx(tx, &agent)?;
     if !matches!(agent.state, AgentState::Lost | AgentState::Stopped)
         || request.args["notice_kind"] == "mail"
     {
         return Ok(false);
     }
 
-    if request.probe {
-        return Err(implicit_resume_guidance(
-            Error::new(
-                ErrorCode::Unsupported,
-                "provider probes cannot be combined with implicit resume",
-            ),
-            &agent.id,
-        ));
-    }
     if !super::pending_command_ids(tx, agent_num, agent.generation)?.is_empty()
         || super::has_unknown_gate(tx, agent_num)?
     {
@@ -1348,7 +1278,7 @@ pub(super) fn require_resume_admission_tx(
 ) -> Result<()> {
     let agent_num = parse_agent_id(&agent.id)?;
     super::native_session_failure::require_usable(tx, agent)?;
-    provider_holds::require_model_unheld(tx, agent)?;
+    provider_holds::require_unheld_tx(tx, agent)?;
     if agent.archived && !explicit_owner_resume {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -1517,7 +1447,6 @@ fn admit_resume_tx(
             &request.id,
             (agent_num, next_generation),
             &text,
-            false,
             now,
         )?;
         events.push(event);
@@ -1540,7 +1469,6 @@ fn admit_configure_tx(
     if request.selector.is_some()
         || request.expected_turn_id.is_some()
         || request.request_id.is_some()
-        || request.probe
     {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -1678,7 +1606,6 @@ fn admit_compact_tx(
         || request.expected_turn_id.is_some()
         || request.request_id.is_some()
         || request.selector.is_some()
-        || request.probe
         || request.args != json!({})
     {
         return Err(Error::new(
@@ -2041,7 +1968,6 @@ pub(super) fn admit_control_tx(
             &request.id,
             (agent_num, agent.generation),
             text,
-            false,
             now,
         )?;
         events.push(event);
@@ -2422,8 +2348,8 @@ fn submit_tx_mode(
     };
 
     let interactive_owner_launch = request.verb == "launch"
+        && matches!(start, StartAdmission::Ordinary)
         && principal == "owner"
-        && request.args.get(core::PROVIDER_PROBE_LAUNCH_ARG).is_none()
         && request
             .args
             .get(project_assignment::MANAGER_LAUNCH_ARG)
