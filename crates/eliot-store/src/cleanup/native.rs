@@ -729,8 +729,6 @@ fn retired_agent_quiescent(connection: &Connection, agent: &Agent) -> Result<boo
              ) AND NOT EXISTS(
                  SELECT 1 FROM commands WHERE target=?1
                    AND state IN ('accepted','queued','dispatched','unknown')
-             ) AND NOT EXISTS(
-                 SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown')
              )",
             [agent_num],
             |row| row.get(0),

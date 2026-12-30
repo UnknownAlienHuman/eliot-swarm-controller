@@ -229,11 +229,7 @@ pub(crate) fn require_workspace_owner_deletable(tx: &Transaction<'_>, agent: &Ag
     if let Some(workspace) = load_workspace(tx, parse_agent_id(&agent.id)?)?
         && workspace.phase != WorkspacePhase::Removed
     {
-        cleanup::require_workspace_unreserved(
-            tx,
-            &workspace.worktree_path,
-            Some(&workspace.repo_common_dir),
-        )?;
+        cleanup::require_workspace_unreserved(tx, &workspace.worktree_path)?;
         if project_assignment::workspace_path_bound(tx, &workspace.worktree_path)? {
             return Err(Error::new(
                 ErrorCode::WorkspacePathBound,
@@ -338,11 +334,7 @@ fn check_workspace_removal(
     skip_writer_custody: bool,
     next_check: &mut Option<i64>,
 ) -> Result<()> {
-    cleanup::require_workspace_unreserved(
-        connection,
-        &workspace.worktree_path,
-        Some(&workspace.repo_common_dir),
-    )?;
+    cleanup::require_workspace_unreserved(connection, &workspace.worktree_path)?;
     // A worktree bound to a current project assignment is never removed,
     // borrowed or not: release the assignment first.
     if assignment_overlaps_workspace(connection, &workspace.worktree_path)? {

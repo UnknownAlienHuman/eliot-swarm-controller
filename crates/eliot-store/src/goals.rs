@@ -1,9 +1,7 @@
 //! Historical Agent Goal readback after the Task cutover.
 
 use super::*;
-use eliot_core::api::{
-    GoalCounters, GoalDefinition, GoalMarkerState, GoalMode, GoalRoundMarker, GoalStatus, GoalView,
-};
+use eliot_core::api::{GoalCounters, GoalDefinition, GoalMode, GoalStatus, GoalView};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -55,7 +53,6 @@ fn goal_view_on(connection: &Connection, row: GoalRow) -> Result<GoalView> {
             .transferred_turns
             .saturating_add(turn_count.saturating_sub(counters.turns_at_set)),
     );
-    let round_marker = display_goal_marker(connection, row.agent_num, &row.mode, row.generation)?;
     let cost_status = goal_cost_status(&row.definition, &counters);
     Ok(GoalView {
         agent: format!("a{}", row.agent_num),
@@ -84,37 +81,9 @@ fn goal_view_on(connection: &Connection, row: GoalRow) -> Result<GoalView> {
             .as_ref()
             .and_then(|base| base.observed_at),
         last_round_key: row.last_round_key,
-        round_marker,
+        round_marker: None,
         updated_at: row.updated_at,
     })
-}
-
-/// A retained running marker has no live driver. Its outcome remains unknown.
-fn display_goal_marker(
-    connection: &Connection,
-    agent_num: i64,
-    mode: &str,
-    generation: i64,
-) -> Result<Option<GoalRoundMarker>> {
-    let burned: Option<(i64, String, i64, i64)> = connection
-        .query_row(
-            "SELECT round_key, round_key_kind, revision, updated_at FROM goal_markers
-             WHERE agent = ?1 AND mode = ?2 AND generation = ?3
-             ORDER BY updated_at DESC, round_key DESC LIMIT 1",
-            params![agent_num, mode, generation],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    Ok(
-        burned.map(|(round_key, kind, revision, updated_at)| GoalRoundMarker {
-            round_key: format!("{kind}:{round_key}"),
-            generation,
-            revision,
-            state: GoalMarkerState::Unknown,
-            updated_at,
-        }),
-    )
 }
 
 fn load_goal_row(connection: &Connection, agent_num: i64, mode: &str) -> Result<Option<GoalRow>> {

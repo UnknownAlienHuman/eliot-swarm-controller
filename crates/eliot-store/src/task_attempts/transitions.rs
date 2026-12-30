@@ -435,11 +435,7 @@ fn task_start_authority_on(tx: &Transaction<'_>, intent: &TaskRuntimeIntent) -> 
         .as_ref()
         .and_then(|workspace| workspace.preparation.as_ref())
     {
-        crate::cleanup::require_workspace_unreserved(
-            tx,
-            &preparation.worktree_path,
-            Some(&preparation.repo_common_dir),
-        )?;
+        crate::cleanup::require_workspace_unreserved(tx, &preparation.worktree_path)?;
     }
     let current: Option<(TaskStatus, Option<String>, Option<String>)> = tx
             .query_row(

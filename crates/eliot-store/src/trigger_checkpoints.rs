@@ -570,9 +570,6 @@ pub enum TriggerSlotSource {
     Cron,
     /// A surviving event row: floor and presence are proven here.
     Event,
-    /// A compacted event row: the caller already proved the tombstone, so
-    /// only the floor is rechecked and no source row is bound.
-    CompactedEvent,
 }
 
 impl Store {
@@ -613,8 +610,6 @@ impl Store {
 
     /// Advance a nonmatching Event page or reserve one matching Event/cron
     /// slot. A concurrent config edit wins the revision/cursor comparison.
-    /// A compacted firing keeps the original admission ID: its digest is the
-    /// event firing's for the same trigger, revision and sequence.
     pub fn select_trigger_slot(
         &mut self,
         checkpoint: &TriggerCheckpointView,
@@ -658,12 +653,6 @@ impl Store {
                     } else if !tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM events WHERE seq=?1)", [cursor], |row| row.get::<_, bool>(0),
                     ).map_err(sql_error!())? {
-                        return Err(Error::new(ErrorCode::HistoryGap, "trigger Event history is missing"));
-                    }
-                }
-                TriggerSlotSource::CompactedEvent => {
-                    let floor = retention::coverage_pruned_through(tx)?;
-                    if checkpoint.cursor < floor {
                         return Err(Error::new(ErrorCode::HistoryGap, "trigger Event history is missing"));
                     }
                 }

@@ -247,40 +247,6 @@ fn restart_resume_base_eligibility() -> String {
     )
 }
 
-// Closing historical checker custody can reopen the native session. The
-// burned key still fences the Goal itself in advance_resume_tx.
-fn restart_goal_blocker_predicate() -> String {
-    format!(
-        r#"(g.state = 'running'
-               OR (g.state = 'unknown' AND NOT (
-                   ({RESTART_CLEAN_IDLE_SESSION}) IS TRUE
-                   AND g.generation < a.generation AND g.custody_closed = 1
-                   AND EXISTS (
-                       SELECT 1 FROM events checker
-                       WHERE checker.agent = g.agent AND checker.generation = g.generation
-                         AND checker.source = 'daemon' AND checker.ts = g.updated_at
-                         AND (checker.kind = 'goal.check_custody_closed'
-                           OR (checker.kind = 'goal.check_custody_asserted'
-                               AND json_extract(checker.data, '$.principal') = 'owner'))
-                         AND json_extract(checker.data, '$.mode') = g.mode
-                         AND json_extract(checker.data, '$.revision') = g.revision
-                         AND json_extract(checker.data, '$.round_key') =
-                             (g.round_key_kind || ':' || g.round_key)
-                   )
-               )))"#
-    )
-}
-
-fn restart_resume_eligibility() -> String {
-    format!(
-        "{} AND NOT EXISTS (
-             SELECT 1 FROM goal_markers g WHERE g.agent = a.id AND {}
-         )",
-        restart_resume_base_eligibility(),
-        restart_goal_blocker_predicate(),
-    )
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct StartupRecovery {
     pub through: i64,
@@ -298,7 +264,7 @@ pub(super) fn startup_resume_pending(
     let Some(startup) = startup else {
         return Ok(false);
     };
-    let eligibility = restart_resume_eligibility();
+    let eligibility = restart_resume_base_eligibility();
     let query = format!(
         "SELECT EXISTS(SELECT 1 FROM agents a {RESTART_RESUME_EVENT}
          WHERE a.id = ?1 AND a.generation = ?2 AND restart.seq <= ?5
@@ -456,7 +422,7 @@ pub(super) fn require_restart_resume_candidate_tx(
     startup_through: Option<i64>,
 ) -> Result<()> {
     let agent_num = parse_agent_id(agent)?;
-    let eligibility = restart_resume_eligibility();
+    let eligibility = restart_resume_base_eligibility();
     let query = format!(
         "SELECT EXISTS(SELECT 1 FROM agents a {RESTART_RESUME_EVENT}
          WHERE a.id = ?1 AND a.generation = ?2 AND {eligibility}
@@ -714,10 +680,6 @@ impl Store {
                AND NOT EXISTS (
                    SELECT 1 FROM pending_requests r WHERE r.agent = a.id
                    AND r.state = 'pending'
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM goal_markers g WHERE g.agent = a.id
-                   AND g.state IN ('running', 'unknown')
                ))",
                 params![
                     event_seq,
@@ -738,49 +700,6 @@ impl Store {
     /// the Agent's wider journal.
     pub fn restart_resume_blocked(&self, agent: &str, generation: i64) -> Result<Option<Value>> {
         restart_resume_blocked_on(&self.connection, parse_agent_id(agent)?, generation, 0)
-    }
-
-    /// Name a Goal fence even when it excludes the Agent before scheduling.
-    pub fn restart_goal_custody_blocker(
-        &self,
-        agent: &str,
-        generation: i64,
-    ) -> Result<Option<String>> {
-        let query = format!(
-            "SELECT g.generation, g.mode, g.revision, g.round_key_kind || ':' || g.round_key,
-                    g.state
-             FROM goal_markers g CROSS JOIN agents a ON a.id = g.agent {RESTART_RESUME_EVENT}
-             WHERE g.agent = ?1 AND a.generation = ?2
-               AND ({RESTART_CLEAN_IDLE_SESSION}) AND {} AND {}
-             ORDER BY g.generation DESC, g.revision DESC, g.round_key DESC LIMIT 1",
-            restart_resume_base_eligibility(),
-            restart_goal_blocker_predicate(),
-        );
-        let agent = parse_agent_id(agent)?;
-        self.connection
-            .query_row(
-                &query,
-                params![agent, generation, encode_json(&core::api::SUPPORTED_HARNESSES)?],
-                |row| {
-                    let bound = row.get::<_, i64>(0)?;
-                    let mode = row.get::<_, String>(1)?;
-                    let revision = row.get::<_, i64>(2)?;
-                    let round = row.get::<_, String>(3)?;
-                    let state = row.get::<_, String>(4)?;
-                    let reason = if state == "running" {
-                        "checker round is still marked running"
-                    } else if bound >= generation {
-                        "burned checker round belongs to the generation being reopened"
-                    } else {
-                        "exact Goal checker custody closure is unproven"
-                    };
-                    Ok(format!(
-                        "Automatic Resume is fenced by {mode} Goal revision {revision}, generation {bound}, round {round}: {reason}."
-                    ))
-                },
-            )
-            .optional()
-            .map_err(sql_error!())
     }
 
     /// Current namespace, bound to this Store identity and canonical data dir.
@@ -1076,7 +995,7 @@ impl Store {
             None => (0, 0),
         };
         let interrupted_work = RESTART_INTERRUPTED_WORK;
-        let eligibility = restart_resume_eligibility();
+        let eligibility = restart_resume_base_eligibility();
         let linked_launch_input_valid = RESTART_LINKED_LAUNCH_INPUT_VALID;
         // When loss delivery is enabled it owns the interrupted process-loss
         // cohort on startup as well, so Resume cannot precede the notice.

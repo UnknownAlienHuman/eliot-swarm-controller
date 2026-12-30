@@ -656,11 +656,7 @@ fn planned_workspace_intent(
         .as_ref()
         .and_then(|workspace| workspace.preparation.as_ref())
     {
-        crate::cleanup::require_workspace_unreserved(
-            conn,
-            &preparation.worktree_path,
-            Some(&preparation.repo_common_dir),
-        )?;
+        crate::cleanup::require_workspace_unreserved(conn, &preparation.worktree_path)?;
     }
     let state = conn
         .query_row(

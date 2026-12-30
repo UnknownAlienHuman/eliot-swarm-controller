@@ -1565,8 +1565,7 @@ pub(super) fn restore_needs_refs(db: &Connection) -> Result<bool> {
     // without retaining the deleted Agent or blocking unrelated worktrees.
     db.query_row(
         &format!(
-            "SELECT EXISTS(SELECT 1 FROM checkpoint_restore_intents)
-            OR EXISTS(SELECT 1 FROM writes WHERE principal='owner' AND {UNKNOWN_RESTORE})"
+            "SELECT EXISTS(SELECT 1 FROM writes WHERE principal='owner' AND {UNKNOWN_RESTORE})"
         ),
         [],
         |row| row.get(0),
@@ -1596,7 +1595,6 @@ pub(super) fn write_candidates(plans: &str, recheck: bool) -> String {
                UNION ALL SELECT 1 FROM launch_intents WHERE id=writes.effect_id
                UNION ALL SELECT 1 FROM owner_decision_batches WHERE id=writes.id
                UNION ALL SELECT 1 FROM trigger_checkpoints WHERE pending_id=writes.effect_id
-               UNION ALL SELECT 1 FROM checkpoint_restore_intents WHERE id=writes.effect_id
                -- Split arms stay sargable: the prefix arm seeks the
                -- messages_unread_effect expression index and the exact arm
                -- seeks the delivery_id index. The OR form scanned the whole

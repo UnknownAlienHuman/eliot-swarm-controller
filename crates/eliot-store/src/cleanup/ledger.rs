@@ -3029,11 +3029,7 @@ impl Store {
         }
         for (index, item) in plan.items.iter().enumerate() {
             if attempted(item)
-                && let Err(error) = require_workspace_unreserved(
-                    tx,
-                    &item.artifact.path,
-                    item.artifact.git.as_ref().map(|git| git.common.as_str()),
-                )
+                && let Err(error) = require_workspace_unreserved(tx, &item.artifact.path)
             {
                 if mode != CleanupAdmission::Automatic || error.code != ErrorCode::Busy {
                     return Err(error);

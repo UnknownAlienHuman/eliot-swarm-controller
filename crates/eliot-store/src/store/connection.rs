@@ -442,7 +442,6 @@ impl Store {
         store.migrate(current)?;
         store.index_cleanup_plans()?;
         store.bind_custody_namespace(path)?;
-        workspace::reconcile_checkpoint_restores(&mut store)?;
         on_phase(StoreOpenPhase::Migrated);
         Ok(store)
     }

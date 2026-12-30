@@ -56,6 +56,23 @@ const UPGRADES: &[&str] = &[
      DROP TABLE temp.checkout_recovery;
      DROP TABLE goal_check_history;
      DROP TABLE route_qualifications;",
+    // 241: the four remaining writerless tables of backlog 3.4. A retained
+    // row in three of them is live evidence (an unresolved restore fence, a
+    // burned Goal round, a compaction tombstone), so refuse the upgrade with
+    // the step 240 guard shape instead of dropping it silently. Restore
+    // points are only settle candidates for those intents; with no intent
+    // rows the proof is inert, so their rows go with the table.
+    "CREATE TEMP TABLE dead_table_rows (
+         pending INTEGER CONSTRAINT refuse_unsettled_dead_tables CHECK (pending = 0)
+     );
+     INSERT INTO dead_table_rows SELECT EXISTS(SELECT 1 FROM checkpoint_restore_intents)
+         OR EXISTS(SELECT 1 FROM goal_markers)
+         OR EXISTS(SELECT 1 FROM event_compaction_coverage);
+     DROP TABLE temp.dead_table_rows;
+     DROP TABLE checkpoint_restore_intents;
+     DROP TABLE git_checkpoint_restore_points;
+     DROP TABLE goal_markers;
+     DROP TABLE event_compaction_coverage;",
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {

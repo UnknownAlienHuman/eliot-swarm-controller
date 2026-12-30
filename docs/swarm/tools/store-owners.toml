@@ -189,12 +189,6 @@ legacy_writers = []
 callers = ["src/router.rs", "src/router/organization.rs"]
 
 [[table]]
-name = "checkpoint_restore_intents"
-owner = "src/workspace/legacy_restore.rs"
-legacy_writers = []
-callers = ["src/daemon.rs"]
-
-[[table]]
 name = "child_cleanup"
 owner = "src/child_cleanup.rs"
 legacy_writers = []
@@ -281,12 +275,6 @@ legacy_writers = []
 callers = ["src/plugin_host/host.rs", "src/router/cleanup/ownership.rs"]
 
 [[table]]
-name = "event_compaction_coverage"
-owner = "src/event_coverage.rs"
-legacy_writers = []
-callers = ["src/router/triggers.rs"]
-
-[[table]]
 name = "event_prune_coverage"
 owner = "src/event_coverage.rs"
 legacy_writers = []
@@ -337,12 +325,6 @@ name = "generation_releases"
 owner = "src/capacity.rs"
 legacy_writers = []
 callers = ["src/restart_capacity.rs", "src/plugin_host/host.rs"]
-
-[[table]]
-name = "git_checkpoint_restore_points"
-owner = "src/agent_lifecycle.rs"
-legacy_writers = []
-callers = []
 
 [[table]]
 name = "git_checkpoints"
@@ -396,21 +378,6 @@ name = "git_workspaces"
 owner = "src/git.rs"
 legacy_writers = []
 callers = ["src/monitor.rs"]
-
-[[table]]
-name = "goal_markers"
-owner = "src/agent_lifecycle.rs"
-legacy_writers = []
-callers = [
-    "src/router/wait.rs",
-    "src/router/command.rs",
-    "src/router/diagnose.rs",
-    "src/router/goals.rs",
-    "src/router/insertion_facts.rs",
-    "src/router/owner_inbox.rs",
-    "src/router/task_card.rs",
-    "src/router/work_truth.rs",
-]
 
 [[table]]
 name = "goals"

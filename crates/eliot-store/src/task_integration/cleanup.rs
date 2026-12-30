@@ -989,11 +989,7 @@ fn require_cleanup_writers_closed(tx: &Transaction<'_>, step: &TaskCleanupStep) 
         .as_ref()
         .ok_or_else(cleanup_integrity)?;
     let workspace = &preparation.worktree_path;
-    crate::cleanup::require_workspace_unreserved(
-        tx,
-        workspace,
-        Some(&preparation.repo_common_dir),
-    )?;
+    crate::cleanup::require_workspace_unreserved(tx, workspace)?;
     crate::work_truth::require_workspace_agents_idle(tx, workspace, None)?;
     if Store::has_open_git_sources_within_on(tx, workspace)? {
         return Err(Error::new(

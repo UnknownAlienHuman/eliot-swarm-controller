@@ -5624,15 +5624,6 @@ why = "No checkpoint restore receipts remain; the live uncommitted-work projecti
 src = "checked"
 
 [[entry]]
-path = "crates/eliot-store/src/workspace/legacy_restore.rs"
-fate = "keep"
-stage = 12
-target = "operations.md"
-take = "Fence inherited restores and settle exact original successes on writable open."
-why = "Supported Store upgrades retain checkpoint reservations across writer retirement."
-src = "checked"
-
-[[entry]]
 path = "crates/eliot-store/src/workspace.rs"
 fate = "keep"
 stage = 0

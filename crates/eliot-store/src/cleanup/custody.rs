@@ -203,8 +203,6 @@ impl Store {
                  WHEN EXISTS(SELECT 1 FROM commands WHERE target=?1 AND state IN ('accepted','queued','dispatched','unknown'))
                      THEN 'unresolved_command'
                  WHEN EXISTS(SELECT 1 FROM turns WHERE agent=?1 AND state='running') THEN 'active_turn'
-                 WHEN EXISTS(SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown'))
-                     THEN 'unsettled_goal'
                  WHEN ?2 IS NOT NULL THEN 'capacity_held' END",
             params![agent_num, agent.capacity_generation],
             |row| row.get(0),
@@ -706,17 +704,19 @@ impl Store {
             return Ok(Some("agent_not_terminal".to_owned()));
         }
         if owned_child {
-            let hold: Option<String> = self.connection.query_row(
-                "SELECT CASE
+            let hold: Option<String> = self
+                .connection
+                .query_row(
+                    "SELECT CASE
                    WHEN ?2 IS NOT NULL THEN 'capacity_held'
                    WHEN EXISTS(SELECT 1 FROM processes INDEXED BY processes_live_owner
                       WHERE state IN ('running','unknown') AND
                       (owner GLOB 'agent:a'||?1||'#*' OR owner GLOB 'workspace:a'||?1||'#*'))
-                      THEN 'unproven_process'
-                   WHEN EXISTS(SELECT 1 FROM goal_markers WHERE agent=?1 AND state IN ('running','unknown'))
-                      THEN 'unsettled_goal' END",
-                params![agent_num, capacity_generation], |row| row.get(0),
-            ).map_err(sql_error!())?;
+                      THEN 'unproven_process' END",
+                    params![agent_num, capacity_generation],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error!())?;
             if hold.is_some() {
                 return Ok(hold);
             }
@@ -772,7 +772,6 @@ impl Store {
                        AND source NOT IN ('daemon','os','git','workspace_process'))
               OR EXISTS(SELECT 1 FROM commands WHERE state IN ('accepted','queued','dispatched','unknown'))
               OR EXISTS(SELECT 1 FROM turns WHERE state IN ('running','unknown'))
-              OR EXISTS(SELECT 1 FROM goal_markers)
               OR EXISTS(SELECT 1 FROM artifacts WHERE json_extract(body,'$.state')='unknown')",
             [], |r|r.get(0),
         ).map_err(sql_error!())?;

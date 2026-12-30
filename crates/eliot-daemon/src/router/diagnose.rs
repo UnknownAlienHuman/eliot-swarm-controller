@@ -390,12 +390,6 @@ impl Router {
             unresolved.push(message.to_owned());
             restart_fences.push((message.to_owned(), "resume_blocked"));
         }
-        if row.is_terminal()
-            && let Some(reason) = store.restart_goal_custody_blocker(agent, generation)?
-        {
-            unresolved.push(reason.clone());
-            restart_fences.push((reason, "goal_custody_blocked"));
-        }
         if let Some(choice) = row.profile_choice.as_ref()
             && (!choice.skipped.is_empty() || choice.provider_failover.is_some())
         {
