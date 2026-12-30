@@ -12,7 +12,7 @@ use eliot_core::api::{
 };
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     path::{Path, PathBuf},
 };
 
@@ -249,10 +249,6 @@ pub(super) struct ProjectEntry {
     actions: Vec<String>,
     #[serde(default)]
     git: Option<core::api::ProjectGitView>,
-    #[serde(default)]
-    interpreters: BTreeMap<String, toml::Value>,
-    #[serde(default)]
-    run_env: Vec<String>,
     /// Explicit argv run after a debounced file edit to format the Agent worktree.
     #[serde(default)]
     format: Vec<String>,
@@ -311,29 +307,6 @@ pub(super) fn project_registrations_in(
     for (id, spanned) in &config.projects {
         let entry = spanned.get_ref();
         let offset = spanned.span().start;
-        if entry.actions.iter().any(|action| action.trim() == "run")
-            || !entry.interpreters.is_empty()
-            || !entry.run_env.is_empty()
-        {
-            return Err(core::Error::new(
-                ErrorCode::Unsupported,
-                format!(
-                    "project `{id}` has legacy Run authority; move supported work to an accepted Task or message trigger"
-                ),
-            ));
-        }
-        if entry
-            .actions
-            .iter()
-            .any(|action| action.trim() == "git.publish")
-        {
-            return Err(core::Error::new(
-                ErrorCode::Unsupported,
-                format!(
-                    "project `{id}` still grants retired `git.publish` authority. Remove the grant after settling legacy publication and use the Task workflow merge Gate."
-                ),
-            ));
-        }
         if validate_profile_name(id).is_err() {
             return Err(config_error_at(
                 source,
@@ -469,7 +442,7 @@ fn normalize_project_allowlist(
     let mut seen = HashSet::with_capacity(values.len());
     for raw in values {
         let value = raw.trim();
-        if field == "actions" && value == "git.fetch" {
+        if field == "actions" && matches!(value, "git.fetch" | "run" | "git.publish") {
             continue;
         }
         if !allowed(value) {
