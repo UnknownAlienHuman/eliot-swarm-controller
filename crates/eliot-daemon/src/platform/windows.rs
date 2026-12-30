@@ -18,8 +18,8 @@ use eliot_client::platform::windows::{
     check_private_file_shape, current_user_sid_string, ensure_current_owner, filetime_ticks,
     interactive_session, observed_process_state, open_observed_process, open_security_handle,
     private_security_descriptor, recorded_process_alive, reject_reparse, try_acquire_global_event,
-    validate_current_user_acl, validate_private_root, validate_store_file_acl,
-    validate_store_file_acl_before_root_repair, verbatim_file_path, verified_process, wide_path,
+    validate_current_user_acl, validate_private_root, validate_store_file_acl_before_root_repair,
+    verbatim_file_path, verified_process, wide_path,
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -267,7 +267,7 @@ pub(crate) fn ensure_private_file(path: &Path) -> Result<()> {
 /// shape that has only an inherited full-access entry for its current owner.
 pub(crate) fn validate_store_file(path: &Path) -> Result<()> {
     check_private_file_shape(path)?;
-    validate_store_file_acl(path)
+    validate_current_user_acl(path, false)
 }
 
 /// Only the parent repair may proceed with an inherited read-only grant.
