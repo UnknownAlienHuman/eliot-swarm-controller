@@ -140,9 +140,6 @@ pub struct NativeTurnError {
     pub codex_error_info: Option<serde_json::Value>,
 }
 
-const CYBER_POLICY_ERROR: &str = "cyberPolicy";
-
-const PROVIDER_RESPONSE_WITHHELD_SUFFIX: &str = "re approved for Daybreak Blue, but this response cannot be shown as this session was not authenticated with one of your authorized hardware keys. Please re-authenticate with your hardware key and try your request again.";
 pub(crate) const WITHHELD_LEGACY_EVIDENCE: &str = "text_fallback";
 
 pub(crate) fn response_withheld_fact_from_message(
@@ -152,7 +149,7 @@ pub(crate) fn response_withheld_fact_from_message(
         .trim()
         .strip_prefix("You")?
         .strip_prefix(['\'', '’'])?;
-    (suffix == PROVIDER_RESPONSE_WITHHELD_SUFFIX).then(|| {
+    (suffix == crate::settings::load_or_defaults().errors.withheld_suffix).then(|| {
         ProviderResponseWithheldFact::new(
             ProviderResponseWithheldDetection::ExactNativeMessage,
             None,
@@ -170,9 +167,10 @@ pub(crate) fn attach_response_withheld_fact(
 }
 
 pub(crate) fn history_missing_tool_output(message: &str) -> bool {
+    let settings = crate::settings::load_or_defaults();
     let Some(call) = message
         .trim()
-        .strip_prefix("Custom tool call output is missing for call id ")
+        .strip_prefix(&settings.errors.history_missing_prefix)
     else {
         return false;
     };
@@ -185,7 +183,13 @@ pub(crate) fn history_missing_tool_output(message: &str) -> bool {
 
 impl NativeTurnError {
     pub(crate) fn is_cyber_policy_refusal(&self) -> bool {
-        self.code() == Some(CYBER_POLICY_ERROR)
+        self.code()
+            == Some(
+                crate::settings::load_or_defaults()
+                    .errors
+                    .cyber_policy_code
+                    .as_str(),
+            )
     }
 
     pub(crate) fn response_withheld_fact(&self) -> Option<ProviderResponseWithheldFact> {
@@ -201,36 +205,45 @@ impl NativeTurnError {
 
     pub(crate) fn http_failure(&self) -> Option<(&str, u16)> {
         let (kind, data) = self.codex_error_info.as_ref()?.as_object()?.iter().next()?;
-        match kind.as_str() {
-            "httpConnectionFailed"
-            | "responseStreamConnectionFailed"
-            | "responseStreamDisconnected"
-            | "responseTooManyFailedAttempts" => {
-                Some((kind, u16::try_from(data["httpStatusCode"].as_u64()?).ok()?))
-            }
-            _ => None,
+        if crate::settings::load_or_defaults()
+            .errors
+            .http_failure_kinds
+            .iter()
+            .any(|known| known == kind)
+        {
+            Some((kind, u16::try_from(data["httpStatusCode"].as_u64()?).ok()?))
+        } else {
+            None
         }
     }
 
     pub(crate) fn failure_origin(&self) -> eliot_core::FailureOrigin {
         use eliot_core::FailureOrigin::*;
+        let errors = crate::settings::load_or_defaults().errors;
         match self.code() {
-            Some(CYBER_POLICY_ERROR) => ProviderPolicy,
-            Some(
-                "rateLimitExceeded"
-                | "usageLimitExceeded"
-                | "unauthorized"
-                | "modelNotFound"
-                | "serverOverloaded"
-                | "internalServerError",
-            ) => Provider,
+            Some(code) if code == errors.cyber_policy_code => ProviderPolicy,
+            Some(code)
+                if errors
+                    .provider_error_codes
+                    .iter()
+                    .any(|known| known == code) =>
+            {
+                Provider
+            }
             _ if matches!(self.http_failure(), Some((_, 400..600))) => Provider,
             _ => Harness,
         }
     }
 
     pub(crate) fn ambiguous_response_429(&self) -> bool {
-        self.http_failure() == Some(("responseTooManyFailedAttempts", 429))
+        self.http_failure()
+            == Some((
+                crate::settings::load_or_defaults()
+                    .errors
+                    .too_many_attempts_kind
+                    .as_str(),
+                429,
+            ))
     }
 
     pub(crate) fn provider_restriction(&self) -> Option<ProviderRestriction> {
@@ -246,10 +259,11 @@ impl NativeTurnError {
             );
         }
         let code = self.code()?;
+        let errors = crate::settings::load_or_defaults().errors;
         let kind = match code {
-            "rateLimitExceeded" => ProviderRestrictionKind::RateLimit,
-            "usageLimitExceeded" => ProviderRestrictionKind::Quota,
-            "unauthorized" => ProviderRestrictionKind::Auth,
+            code if code == errors.rate_limit_code => ProviderRestrictionKind::RateLimit,
+            code if code == errors.usage_limit_code => ProviderRestrictionKind::Quota,
+            code if code == errors.unauthorized_code => ProviderRestrictionKind::Auth,
             _ => return None,
         };
         Some(ProviderRestriction {
@@ -261,11 +275,22 @@ impl NativeTurnError {
     }
 
     pub(crate) fn task_provider_restriction(&self) -> Option<ProviderRestriction> {
-        if self.code() == Some("modelNotFound") {
+        if self.code()
+            == Some(
+                crate::settings::load_or_defaults()
+                    .errors
+                    .model_not_found_code
+                    .as_str(),
+            )
+        {
             return Some(ProviderRestriction {
                 kind: ProviderRestrictionKind::ModelRemoved,
                 retry_after: None,
-                code: Some("modelNotFound".into()),
+                code: Some(
+                    crate::settings::load_or_defaults()
+                        .errors
+                        .model_not_found_code,
+                ),
                 http_status: None,
             });
         }
@@ -273,7 +298,7 @@ impl NativeTurnError {
     }
 
     pub(crate) fn upstream_request_refused(&self) -> bool {
-        !matches!(self.http_failure(), Some(("responseStreamDisconnected", _)))
+        !matches!(self.http_failure(), Some((kind, _)) if kind == crate::settings::load_or_defaults().errors.stream_disconnected_kind)
             && self.provider_restriction().is_some()
     }
 }

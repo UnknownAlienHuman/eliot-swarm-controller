@@ -1,0 +1,117 @@
+# Original values for everything this plugin knows about Muse.
+# The owner overrides individual keys under [harness.muse] in
+# config.toml; this document is the fallback for every key not written
+# there. Keep it in step with the built-in dictionaries in
+# capabilities.rs and profile_config.rs, which seed the capability
+# declaration.
+
+[install]
+launcher_dir = "C:\\Tools\\MuseCode"
+version_files = ["muse-version", ".muse-version"]
+searched_version_file = ".muse-version"
+exe_stem = "muse"
+payload_prefix = "muse-bin-"
+payload_suffix = ".exe"
+payload_max_version_chars = 64
+max_directory_entries = 128
+channel_file = ".muse-channel"
+channels = ["muse-stable", "muse-canary"]
+channel_max_bytes = 64
+
+[launch]
+args = ["acp", "--trust-workspace"]
+model_flag = "--model"
+contributor_suffix = "-contributor"
+contributor_mode_flag = "--contributor-mode"
+contributor_mode_value = "on"
+effort_config_flag = "-c"
+effort_config_key = "reasoning_effort"
+disable_sandbox_flag = "--disable-sandbox"
+default_permissions = "workspace-write"
+full_access_permissions = "danger-full-access"
+scope_prefix = "muse-home:"
+shell_identity_disabled_env = "ELIOT_SHELL_IDENTITY_DISABLED"
+shell_identity_disabled_value = "1"
+eliot_home_env = "ELIOT_HOME"
+
+[dictionaries]
+approvals = ["onRequest", "promptUnmatched", "denyUnmatched", "allowAll"]
+permissions = ["workspace-write", "danger-full-access"]
+efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+
+[files]
+data_home_env = "XDG_DATA_HOME"
+config_home_env = "XDG_CONFIG_HOME"
+home_env = "HOME"
+userprofile_env = "USERPROFILE"
+local_share_path = [".local", "share"]
+config_fallback_dir = ".config"
+muse_dir = "muse"
+settings_file = "settings.json"
+max_settings_bytes = 1048576
+
+[models]
+args = ["exec", "--list-models"]
+timeout_secs = 15
+max_output_bytes = 65536
+catalog_dir = "model-catalog"
+catalog_file = "6d657461__p746268.json"
+rows_field = "rows"
+model_id_field = "model_id"
+default_field = "is_default"
+effort_variants_field = "reasoning_effort_variants"
+effort_tier_field = "tier"
+display_label_field = "display_label"
+contributor_label_suffix = " (Contributor)"
+
+[quota]
+args = ["usage", "--json"]
+timeout_secs = 12
+max_output_bytes = 8192
+credential_backend_env = "TBH_CREDENTIAL_BACKEND"
+credential_backend_file_value = "file"
+login_env = "MUSE_LOGIN"
+login_value = "0"
+no_auto_update_env = "MUSE_NO_AUTO_UPDATE"
+no_auto_update_value = "1"
+channel_env = "MUSE_CHANNEL"
+strip_env_prefixes = ["MUSE_", "TBH_"]
+logged_out_text = "not logged in: run `muse login` first"
+usage_error_prefix = "muse usage: "
+schema_field = "schemaVersion"
+schema_version = 1
+allowance_field = "allowance"
+reason_field = "reason"
+used_percent_field = "usedPercent"
+resets_at_field = "resetsAtMs"
+as_of_field = "asOfMs"
+tier_field = "tier"
+source_field = "source"
+mint_source = "mint"
+source_fallback = "usage --json"
+tier_max_chars = 128
+reason_max_chars = 512
+logged_out_prefixes = ["not logged in", "logged out"]
+logged_out_words = ["notloggedin", "loggedout", "auth required", "authrequired"]
+
+[[quota.windows]]
+label = "5-hour"
+key = "window"
+duration_mins = 300
+
+[[quota.windows]]
+label = "Weekly"
+key = "weekly"
+duration_mins = 10080
+
+[env]
+alternate_route = [
+    "MUSE_AUTH_PATH",
+    "MUSE_CONFIG_DIR",
+    "MUSE_API_KEY",
+    "MUSE_BASE_URL",
+    "META_API_KEY",
+    "META_BASE_URL",
+    "TBH_API_KEY",
+    "TBH_BASE_URL",
+]

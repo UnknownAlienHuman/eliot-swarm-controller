@@ -18,15 +18,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Vendor launcher directory the native Muse payload installs under.
-pub const LAUNCHER_DIR: &str = r"C:\Tools\MuseCode";
-
-/// Version-file names read inside the launcher directory, in order.
-pub const LAUNCHER_VERSION_FILES: &[&str] = &["muse-version", ".muse-version"];
-
-/// The launcher directory is small; refuse fallback discovery if it has
-/// grown beyond this bound instead of selecting from a partial enumeration.
-const MAX_LAUNCHER_DIRECTORY_ENTRIES: usize = 128;
+// The vendor launcher directory, its version-file names and the
+// directory-size bound for fallback discovery are settings: see
+// `settings::Install` (`[harness.muse] install.*`).
 
 /// The Muse install declaration read by shared install code.
 pub fn discovery() -> InstallDiscovery {
@@ -66,25 +60,27 @@ pub(crate) fn model_hold_settings_path(
             .and_then(|(_, value)| value.as_str())
             .filter(|value| !value.is_empty())
     };
-    let directory = if let Some(path) = lookup("XDG_CONFIG_HOME") {
+    let files = &crate::settings::load_or_defaults().files;
+    let directory = if let Some(path) = lookup(&files.config_home_env) {
         PathBuf::from(path)
     } else {
-        Path::new(lookup("HOME").or_else(|| lookup("USERPROFILE"))?).join(".config")
+        Path::new(lookup(&files.home_env).or_else(|| lookup(&files.userprofile_env))?)
+            .join(&files.config_fallback_dir)
     };
     directory
         .is_absolute()
-        .then(|| directory.join("muse").join("settings.json"))
+        .then(|| directory.join(&files.muse_dir).join(&files.settings_file))
 }
 
 pub(crate) fn model_hold_revision_for_path(path: &Path) -> Option<String> {
-    const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+    let max_settings_bytes = crate::settings::load_or_defaults().files.max_settings_bytes;
     let settings = match File::open(path) {
         Ok(file) => {
             let mut bytes = Vec::new();
-            file.take(MAX_SETTINGS_BYTES + 1)
+            file.take(max_settings_bytes + 1)
                 .read_to_end(&mut bytes)
                 .ok()?;
-            if bytes.len() as u64 > MAX_SETTINGS_BYTES {
+            if bytes.len() as u64 > max_settings_bytes {
                 return None;
             }
             Some(core::api::sha256_hex(&bytes))
@@ -103,15 +99,24 @@ fn payload_version(path: &Path) -> Option<String> {
     if !cfg!(windows) {
         return None;
     }
-    let (expected, version) = manifest_payload(Path::new(LAUNCHER_DIR))?;
+    let settings = crate::settings::load_or_defaults();
+    let (expected, version) =
+        manifest_payload(Path::new(&settings.install.launcher_dir), &settings.install)?;
     path.to_str()?
         .eq_ignore_ascii_case(expected.to_str()?)
         .then_some(version)
 }
 
-fn manifest_payload(directory: &Path) -> Option<(PathBuf, String)> {
-    let version = launcher_manifest_version(directory, LAUNCHER_VERSION_FILES)?;
-    let path = directory.join(format!("muse-bin-{version}.exe"));
+fn manifest_payload(
+    directory: &Path,
+    install: &crate::settings::Install,
+) -> Option<(PathBuf, String)> {
+    let version_files: Vec<&str> = install.version_files.iter().map(String::as_str).collect();
+    let version = launcher_manifest_version(directory, &version_files)?;
+    let path = directory.join(format!(
+        "{}{}{}",
+        install.payload_prefix, version, install.payload_suffix
+    ));
     fs::symlink_metadata(&path)
         .ok()?
         .is_file()
@@ -119,15 +124,19 @@ fn manifest_payload(directory: &Path) -> Option<(PathBuf, String)> {
 }
 
 pub(crate) fn candidate_paths() -> core::Result<Vec<PathBuf>> {
+    let settings = crate::settings::load()?;
     if cfg!(windows) {
-        candidate_paths_windows(Path::new(LAUNCHER_DIR))
+        candidate_paths_windows(Path::new(&settings.install.launcher_dir), &settings.install)
     } else {
-        candidate_paths_unix("muse", &[], not_found_error)
+        candidate_paths_unix(&settings.install.exe_stem, &[], not_found_error)
     }
 }
 
-fn candidate_paths_windows(launcher_dir: &Path) -> core::Result<Vec<PathBuf>> {
-    if let Some((native, _)) = manifest_payload(launcher_dir) {
+fn candidate_paths_windows(
+    launcher_dir: &Path,
+    install: &crate::settings::Install,
+) -> core::Result<Vec<PathBuf>> {
+    if let Some((native, _)) = manifest_payload(launcher_dir, install) {
         return Ok(vec![native]);
     }
 
@@ -144,17 +153,19 @@ fn candidate_paths_windows(launcher_dir: &Path) -> core::Result<Vec<PathBuf>> {
     let entries = fs::read_dir(launcher_dir).map_err(|_| refusal("directory is unavailable"))?;
     let mut selected = None;
     for (index, entry) in entries.enumerate() {
-        if index == MAX_LAUNCHER_DIRECTORY_ENTRIES {
+        if index == install.max_directory_entries {
             return Err(refusal("inventory exceeds the discovery bound"));
         }
         let entry = entry.map_err(|_| refusal("inventory could not be read"))?;
         let name = entry.file_name().to_ascii_lowercase();
         let is_payload = name
             .to_str()
-            .and_then(|name| name.strip_prefix("muse-bin-"))
-            .and_then(|suffix| suffix.strip_suffix(".exe"))
+            .and_then(|name| name.strip_prefix(install.payload_prefix.as_str()))
+            .and_then(|suffix| suffix.strip_suffix(install.payload_suffix.as_str()))
             .is_some_and(|suffix| {
-                !suffix.is_empty() && suffix.len() <= 64 && !suffix.chars().any(char::is_control)
+                !suffix.is_empty()
+                    && suffix.len() <= install.payload_max_version_chars
+                    && !suffix.chars().any(char::is_control)
             });
         if !is_payload {
             continue;
@@ -174,15 +185,16 @@ fn candidate_paths_windows(launcher_dir: &Path) -> core::Result<Vec<PathBuf>> {
 }
 
 fn searched_locations() -> Vec<String> {
+    let settings = crate::settings::load_or_defaults();
     if cfg!(windows) {
         vec![
-            Path::new(LAUNCHER_DIR)
-                .join(".muse-version")
+            Path::new(&settings.install.launcher_dir)
+                .join(&settings.install.searched_version_file)
                 .to_string_lossy()
                 .into_owned(),
         ]
     } else {
-        unix_candidate_locations("muse", &[])
+        unix_candidate_locations(&settings.install.exe_stem, &[])
     }
 }
 

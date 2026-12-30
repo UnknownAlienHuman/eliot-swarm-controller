@@ -59,69 +59,91 @@ pub(crate) fn provider_config(
     model: Option<&str>,
     fragment: Option<&LocalProvider>,
 ) -> serde_json::Value {
-    let mut document = match fragment {
-        None => serde_json::json!({
-            "$schema": "https://opencode.ai/config.json",
-        }),
-        Some(fragment) => serde_json::json!({
-            "$schema": "https://opencode.ai/config.json",
-            "providers": (typed_provider_json(fragment)),
-        }),
-    };
-    if let Some(model) = model {
-        document["model"] = serde_json::Value::String(model.to_owned());
+    let settings = crate::settings::load_or_defaults();
+    let lp = &settings.local_provider;
+    let mut document = serde_json::Map::new();
+    document.insert(
+        lp.schema_key.clone(),
+        serde_json::Value::String(settings.files.schema_url.clone()),
+    );
+    if let Some(fragment) = fragment {
+        document.insert(
+            lp.providers_key.clone(),
+            typed_provider_json(fragment, &settings),
+        );
     }
-    document
+    if let Some(model) = model {
+        document.insert(
+            lp.model_key.clone(),
+            serde_json::Value::String(model.to_owned()),
+        );
+    }
+    serde_json::Value::Object(document)
 }
 
-fn typed_provider_json(provider: &LocalProvider) -> serde_json::Value {
+fn typed_provider_json(
+    provider: &LocalProvider,
+    settings: &crate::settings::OpencodeSettings,
+) -> serde_json::Value {
+    let lp = &settings.local_provider;
     let mut models = serde_json::Map::new();
     for model in &provider.models {
         let mut entry = serde_json::Map::new();
         entry.insert(
-            "name".to_owned(),
+            lp.name_key.clone(),
             serde_json::Value::String(model.id.clone()),
         );
         let mut limit = serde_json::Map::new();
         if let Some(context) = model.context_limit {
-            limit.insert("context".to_owned(), serde_json::json!(context));
+            limit.insert(lp.context_key.clone(), serde_json::json!(context));
         }
         if let Some(output) = model.output_limit {
-            limit.insert("output".to_owned(), serde_json::json!(output));
+            limit.insert(lp.output_key.clone(), serde_json::json!(output));
         }
         if !limit.is_empty() {
-            entry.insert("limit".to_owned(), serde_json::Value::Object(limit));
+            entry.insert(lp.limit_key.clone(), serde_json::Value::Object(limit));
         }
         if let Some(efforts) = &model.efforts {
             let variants = efforts
                 .iter()
-                .map(|effort| serde_json::json!({"id": effort, "body": {"reasoning_effort": effort}}))
+                .map(|effort| {
+                    let mut body = serde_json::Map::new();
+                    body.insert(lp.reasoning_effort_key.clone(), serde_json::json!(effort));
+                    let mut variant = serde_json::Map::new();
+                    variant.insert(lp.variant_id_key.clone(), serde_json::json!(effort));
+                    variant.insert(lp.variant_body_key.clone(), serde_json::Value::Object(body));
+                    serde_json::Value::Object(variant)
+                })
                 .collect();
-            entry.insert("variants".to_owned(), serde_json::Value::Array(variants));
+            entry.insert(lp.variants_key.clone(), serde_json::Value::Array(variants));
         }
         models.insert(model.id.clone(), serde_json::Value::Object(entry));
     }
-    let mut settings = serde_json::Map::new();
-    settings.insert(
-        "baseURL".to_owned(),
+    let mut inner = serde_json::Map::new();
+    inner.insert(
+        lp.base_url_key.clone(),
         serde_json::Value::String(provider.base_url.clone()),
     );
     if let Some(name) = provider.api_key_env.as_deref() {
-        settings.insert(
-            "apiKey".to_owned(),
-            serde_json::Value::String(format!("{{env:{name}}}")),
+        inner.insert(
+            lp.api_key_key.clone(),
+            serde_json::Value::String(lp.api_key_template.replace("{name}", name)),
         );
     }
-    serde_json::json!({
-        provider.id.clone(): {
-            "package": provider.package.clone(),
-            "settings": settings,
-            "models": models,
-        }
-    })
+    let mut entry = serde_json::Map::new();
+    entry.insert(
+        lp.package_key.clone(),
+        serde_json::json!(provider.package.clone()),
+    );
+    entry.insert(lp.settings_key.clone(), serde_json::Value::Object(inner));
+    entry.insert(lp.models_key.clone(), serde_json::Value::Object(models));
+    let mut root = serde_json::Map::new();
+    root.insert(provider.id.clone(), serde_json::Value::Object(entry));
+    serde_json::Value::Object(root)
 }
 
 pub(crate) fn stable_store_dir(store_root: &Path, agent_id: &str) -> Result<PathBuf> {
+    let settings = crate::settings::load()?;
     if !store_root.is_absolute() || store_root.as_os_str().is_empty() {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -129,7 +151,7 @@ pub(crate) fn stable_store_dir(store_root: &Path, agent_id: &str) -> Result<Path
         ));
     }
     if agent_id.is_empty()
-        || agent_id.len() > 64
+        || agent_id.len() > settings.archive.max_agent_id_bytes
         || !agent_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
@@ -139,5 +161,7 @@ pub(crate) fn stable_store_dir(store_root: &Path, agent_id: &str) -> Result<Path
             "OpenCode Agent id cannot name a stable session store",
         ));
     }
-    Ok(store_root.join(format!("opencode-{agent_id}")).join("data"))
+    Ok(store_root
+        .join(format!("{}{agent_id}", settings.archive.stable_dir_prefix))
+        .join(&settings.archive.stable_data_dir))
 }

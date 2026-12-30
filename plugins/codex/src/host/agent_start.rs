@@ -105,9 +105,11 @@ impl CodexPlugin {
         session
             .native_client
             .call(
-                "thread/unarchive",
+                &crate::settings::load_or_defaults()
+                    .protocol
+                    .thread_unarchive_method,
                 json!({"threadId":binding.native_ref}),
-                Instant::now() + RPC_TIMEOUT,
+                Instant::now() + rpc_timeout(),
             )
             .await?;
         Ok(json!(binding))
@@ -214,7 +216,7 @@ impl CodexPlugin {
             "Codex",
             "app-server",
             "thread",
-            RPC_TIMEOUT,
+            rpc_timeout(),
         )
         .await
         {
@@ -269,7 +271,7 @@ impl CodexPlugin {
         let mut events = state.lock().await;
         let response = match session
             .native_client
-            .call(method, request, Instant::now() + RPC_TIMEOUT)
+            .call(method, request, Instant::now() + rpc_timeout())
             .await
         {
             Ok(value) => value,
@@ -317,7 +319,7 @@ impl CodexPlugin {
                 .call(
                     "skills/extraRoots/set",
                     json!({"extraRoots":[skill::skill_root(&plan.data_dir).join("skills")]}),
-                    Instant::now() + RPC_TIMEOUT,
+                    Instant::now() + rpc_timeout(),
                 )
                 .await
                 .map_err(|e| e.with_code(ErrorCode::SkillUnavailable))?;

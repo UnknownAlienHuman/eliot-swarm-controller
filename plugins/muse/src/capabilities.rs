@@ -10,17 +10,19 @@ use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
 use serde_json::Value;
 
-const MUSE_PERMISSION_VALUES: &[&str] = &["workspace-write", "danger-full-access"];
-
-pub fn declaration() -> HarnessCapabilities {
-    HarnessCapabilities {
-        steer_next_turn: true,
-        task_external_adoption: cfg!(windows),
-        catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("meta"),
-        instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
-        native_route: NativeRoute::FixedCredential("ambient"),
-        profile: ProfileCapabilities {
-            fields: &[
+/// The profile dictionaries are settings, not constants: the owner can
+/// extend them under `[harness.muse]` in `config.toml` without a rebuild.
+/// `HarnessCapabilities` holds `&'static` slices, so the first read is
+/// cached for the process lifetime by leaking its strings once.
+fn profile_fields() -> &'static [ProfileFieldDeclaration] {
+    static FIELDS: std::sync::OnceLock<&'static [ProfileFieldDeclaration]> =
+        std::sync::OnceLock::new();
+    FIELDS.get_or_init(|| {
+        let dictionaries = crate::settings::load_or_defaults().dictionaries;
+        let approvals = leak_values(dictionaries.approvals);
+        let permissions = leak_values(dictionaries.permissions);
+        Box::leak(
+            vec![
                 ProfileFieldDeclaration {
                     key: "effort",
                     label: "Effort",
@@ -30,16 +32,36 @@ pub fn declaration() -> HarnessCapabilities {
                 ProfileFieldDeclaration {
                     key: "approval",
                     label: "Approval",
-                    values: &crate::MUSE_APPROVALS,
+                    values: approvals,
                     use_catalogue_efforts: false,
                 },
                 ProfileFieldDeclaration {
                     key: "permissions",
                     label: "Permissions",
-                    values: MUSE_PERMISSION_VALUES,
+                    values: permissions,
                     use_catalogue_efforts: false,
                 },
-            ],
+            ]
+            .into_boxed_slice(),
+        )
+    })
+}
+
+fn leak_values(values: Vec<String>) -> &'static [&'static str] {
+    let strings: &'static [String] = Box::leak(values.into_boxed_slice());
+    let values: Vec<&'static str> = strings.iter().map(String::as_str).collect();
+    Box::leak(values.into_boxed_slice())
+}
+
+pub fn declaration() -> HarnessCapabilities {
+    HarnessCapabilities {
+        steer_next_turn: true,
+        task_external_adoption: cfg!(windows),
+        catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("meta"),
+        instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
+        native_route: NativeRoute::FixedCredential("ambient"),
+        profile: ProfileCapabilities {
+            fields: profile_fields(),
             named_profile: Some(crate::profile_config::MAPPING),
             environment: eliot_core::api::harness::ProfileEnvironment {
                 auth_scope: &["MUSE_AUTH_PATH", "META_API_KEY"],

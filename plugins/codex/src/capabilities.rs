@@ -9,17 +9,118 @@ use eliot_core::api::{HarnessCapabilities, InputTokenAccounting};
 use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
 use serde_json::Value;
+use std::sync::OnceLock;
 
 const ROUTE_ACCOUNT_KEY: &str = "account";
 const ROUTE_BINDING_KEY: &str = "route_binding";
-const CODEX_LOGIN_ENV: &str = "CODEX_HOME";
 pub(crate) const SEND_SOURCE_GATE_LOCATION: &str = "plugin.codex.command.send";
 pub(crate) const SEND_SOURCE_GATE_EVIDENCE: &str = "send gate refused on event-source failure";
 const ROUTE_KIND_RESPONSES: &str = "codex_responses";
 const ROUTE_KIND_CHATGPT: &str = "codex_chatgpt";
-const CODEX_PROXY_SELECTOR_ENV_NAMES: &[&str] = &["CODEX_HOME", "CODEX_SQLITE_HOME"];
-const CODEX_PERMISSION_VALUES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
-const CODEX_APPROVAL_VALUES: &[&str] = &["never", "on-request"];
+
+fn leak_str(value: &str) -> &'static str {
+    Box::leak(value.to_owned().into_boxed_str())
+}
+
+fn leak_strs(values: &[String]) -> &'static [&'static str] {
+    Box::leak(
+        values
+            .iter()
+            .map(|value| leak_str(value))
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    )
+}
+
+/// The declaration is registered before the data directory is known,
+/// so its fields must be `'static`. It reads the same
+/// `[harness.codex]` settings as every other call site: the first
+/// read is cached and leaked into the static slices the core types
+/// hold, so no dictionary literal lives here a second time.
+struct Declared {
+    reserved_providers: &'static [&'static str],
+    version_prefixes: &'static [&'static str],
+    env_names: &'static [&'static str],
+    home_paths: &'static [&'static str],
+    executable_stems: &'static [&'static str],
+    endpoint_keys: &'static [&'static str],
+    account_identity_keys: &'static [(&'static str, &'static str)],
+    catalogue_provider: &'static str,
+    private_directory: &'static str,
+    guard_file: &'static str,
+    state_selector: &'static str,
+    rate_limits_method: &'static str,
+    unsupported_note: &'static str,
+    quota_note: &'static str,
+    fields: &'static [ProfileFieldDeclaration],
+    read_only_markers: &'static [(&'static str, &'static str)],
+}
+
+fn declared() -> &'static Declared {
+    static DECLARED: OnceLock<Declared> = OnceLock::new();
+    DECLARED.get_or_init(|| {
+        let settings = crate::settings::load_or_defaults();
+        let dictionaries = &settings.dictionaries;
+        let permissions = leak_strs(&dictionaries.permissions);
+        let approval_policies = leak_strs(&dictionaries.approval_policies);
+        let plan_mode = leak_str(&dictionaries.collaboration_modes[1]);
+        Declared {
+            reserved_providers: leak_strs(&settings.route.reserved_providers),
+            version_prefixes: leak_strs(&settings.install.version_prefixes),
+            env_names: leak_strs(&[
+                settings.files.home_env.clone(),
+                settings.files.sqlite_home_env.clone(),
+            ]),
+            home_paths: leak_strs(std::slice::from_ref(&settings.files.home_dir)),
+            executable_stems: leak_strs(std::slice::from_ref(&settings.install.exe_stem)),
+            endpoint_keys: leak_strs(std::slice::from_ref(&settings.install.name)),
+            account_identity_keys: Box::leak(Box::new([
+                ("codex_home", leak_str(&settings.files.home_env)),
+                (
+                    "codex_sqlite_home",
+                    leak_str(&settings.files.sqlite_home_env),
+                ),
+            ])),
+            catalogue_provider: leak_str(&settings.route.catalogue_provider),
+            private_directory: leak_str(&settings.files.private_directory),
+            guard_file: leak_str(&settings.files.guard_file),
+            state_selector: leak_str(&settings.files.sqlite_home_env),
+            rate_limits_method: leak_str(&settings.protocol.rate_limits_method),
+            unsupported_note: leak_str(&format!(
+                "Installed Codex app-server does not support {}",
+                settings.protocol.rate_limits_method
+            )),
+            quota_note: leak_str(&format!(
+                "Codex {}; provider read-only values",
+                settings.protocol.rate_limits_method
+            )),
+            fields: Box::leak(
+                vec![
+                    ProfileFieldDeclaration {
+                        key: "effort",
+                        label: "Effort",
+                        values: &COMMON_EFFORTS,
+                        use_catalogue_efforts: true,
+                    },
+                    ProfileFieldDeclaration {
+                        key: "permissions",
+                        label: "Permissions",
+                        values: permissions,
+                        use_catalogue_efforts: false,
+                    },
+                    ProfileFieldDeclaration {
+                        key: "approval_policy",
+                        label: "Approval policy",
+                        values: approval_policies,
+                        use_catalogue_efforts: false,
+                    },
+                ]
+                .into_boxed_slice(),
+            ),
+            read_only_markers: Box::leak(Box::new([("collaboration_mode", plan_mode)])),
+        }
+    })
+}
 
 /// Extracts only the nonsecret fields declared above and in Codex's frozen
 /// route binding. Core owns canonical serialization and digesting.
@@ -39,8 +140,9 @@ fn response_route_identity(snapshot: &Value) -> Option<Value> {
         });
         serde_json::json!([ROUTE_KIND_RESPONSES, account, origin, path, key_env])
     } else {
+        let login_env = crate::settings::load_or_defaults().files.home_env;
         let login_home = snapshot
-            .pointer(&format!("/pass_env_values/{CODEX_LOGIN_ENV}"))
+            .pointer(&format!("/pass_env_values/{login_env}"))
             .and_then(Value::as_str)
             .filter(|path| !path.is_empty())
             .map(eliot_core::workspace_path_key);
@@ -53,7 +155,7 @@ fn response_route_identity(snapshot: &Value) -> Option<Value> {
 }
 
 pub(super) fn is_route_selector_env_name(name: &str) -> bool {
-    CODEX_PROXY_SELECTOR_ENV_NAMES.iter().any(|selector| {
+    declared().env_names.iter().any(|selector| {
         if cfg!(windows) {
             name.eq_ignore_ascii_case(selector)
         } else {
@@ -62,7 +164,12 @@ pub(super) fn is_route_selector_env_name(name: &str) -> bool {
     })
 }
 
+fn quota_note(_: &Value) -> &'static str {
+    declared().quota_note
+}
+
 pub fn declaration() -> HarnessCapabilities {
+    let declared = declared();
     HarnessCapabilities {
         task_caller_identity: Some(("threadId", "CODEX_THREAD_ID")),
         windows_powershell_custody: true,
@@ -72,49 +179,25 @@ pub fn declaration() -> HarnessCapabilities {
             location: SEND_SOURCE_GATE_LOCATION,
             origin_evidence: SEND_SOURCE_GATE_EVIDENCE,
         }],
-        catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("openai"),
+        catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed(
+            declared.catalogue_provider,
+        ),
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
         native_route: NativeRoute::ResponsesProxy {
-            endpoint_keys: &["codex"],
-            reserved_providers: &[
-                "openai",
-                "amazon-bedrock",
-                "amazon-bedrock-runtime",
-                "ollama",
-                "lmstudio",
-                "ollama-chat",
-            ],
+            endpoint_keys: declared.endpoint_keys,
+            reserved_providers: declared.reserved_providers,
         },
         profile: ProfileCapabilities {
-            fields: &[
-                ProfileFieldDeclaration {
-                    key: "effort",
-                    label: "Effort",
-                    values: &COMMON_EFFORTS,
-                    use_catalogue_efforts: true,
-                },
-                ProfileFieldDeclaration {
-                    key: "permissions",
-                    label: "Permissions",
-                    values: CODEX_PERMISSION_VALUES,
-                    use_catalogue_efforts: false,
-                },
-                ProfileFieldDeclaration {
-                    key: "approval_policy",
-                    label: "Approval policy",
-                    values: CODEX_APPROVAL_VALUES,
-                    use_catalogue_efforts: false,
-                },
-            ],
-            read_only_markers: &[("collaboration_mode", "plan")],
+            fields: declared.fields,
+            read_only_markers: declared.read_only_markers,
             named_profile: Some(crate::profile_config::MAPPING),
             launch_model_scope: eliot_core::api::harness::LaunchModelScope::FixedRoute,
             environment: eliot_core::api::harness::ProfileEnvironment {
-                auth_scope: CODEX_PROXY_SELECTOR_ENV_NAMES,
-                cleanup_roots: CODEX_PROXY_SELECTOR_ENV_NAMES,
-                protected_env: CODEX_PROXY_SELECTOR_ENV_NAMES,
-                protected_home_paths: &[".codex"],
-                protected_cleanup_names: &[".codex"],
+                auth_scope: declared.env_names,
+                cleanup_roots: declared.env_names,
+                protected_env: declared.env_names,
+                protected_home_paths: declared.home_paths,
+                protected_cleanup_names: declared.home_paths,
                 ..Default::default()
             },
             script_wrapper_cmd: true,
@@ -128,14 +211,12 @@ pub fn declaration() -> HarnessCapabilities {
         },
         quota_readback: Some(NativeQuotaReadback {
             runs_profile_command: Some(|_| true),
-            method: "account/rateLimits/read",
-            unsupported_note: Some(
-                "Installed Codex app-server does not support account/rateLimits/read",
-            ),
+            method: declared.rate_limits_method,
+            unsupported_note: Some(declared.unsupported_note),
             ..quota_readback(
                 crate::discovery::quota_evidence,
                 crate::discovery::quota_usage_windows,
-                |_| "Codex account/rateLimits/read; provider read-only values",
+                quota_note,
             )
         }),
         external_route: Some(|profile, _| {
@@ -162,14 +243,11 @@ pub fn declaration() -> HarnessCapabilities {
         requires_pass_env: true,
         frozen_store_environment: Some(eliot_core::api::harness::FrozenStoreEnvironment {
             display_name: "Codex",
-            selectors: CODEX_PROXY_SELECTOR_ENV_NAMES,
-            state_selector: "CODEX_SQLITE_HOME",
-            account_identity_keys: &[
-                ("codex_home", "CODEX_HOME"),
-                ("codex_sqlite_home", "CODEX_SQLITE_HOME"),
-            ],
-            private_directory: "codex-home",
-            guard_file: "config.toml",
+            selectors: declared.env_names,
+            state_selector: declared.state_selector,
+            account_identity_keys: declared.account_identity_keys,
+            private_directory: declared.private_directory,
+            guard_file: declared.guard_file,
             binding_refusal: "Codex on a private stand requires its stand-owned SQLite root and original home selection; launch a fresh Agent if the retained binding differs",
         }),
         native_discovery: true,
@@ -184,9 +262,9 @@ pub fn declaration() -> HarnessCapabilities {
         observed_families: eliot_core::OBSERVED_ROLLOUT_FAMILIES,
         observed_live_families: eliot_core::OBSERVED_ROLLOUT_FAMILIES,
         native_child_families: NATIVE_CHILD_FAMILIES,
-        executable_stems: &["codex"],
+        executable_stems: declared.executable_stems,
         detached_runtime: true,
-        version_prefixes: &["codex-cli", "codex"],
+        version_prefixes: declared.version_prefixes,
         input_token_accounting: InputTokenAccounting::IncludesCacheReads,
         ..HarnessCapabilities::default()
     }

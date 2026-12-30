@@ -51,6 +51,7 @@ fn owner_rules_meta(_: &InitializeResult, _: Option<&str>) -> Result<Option<Valu
 /// configured provider's advertised model ids, read without a session.
 fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
     async move {
+        let settings = crate::settings::load()?;
         let program = required_native_cmd(
             &snapshot,
             "Qwen Code model.list requires a frozen native cmd",
@@ -72,12 +73,20 @@ fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
             .filter(|(name, _)| !profile.iter().any(|(key, _)| same(key, name)))
             .collect();
         environment.extend(profile);
+        let mut probe_args = vec![entry.into_os_string()];
+        probe_args.extend(
+            settings
+                .models
+                .args
+                .iter()
+                .map(|arg| std::ffi::OsString::from(arg.as_str())),
+        );
         let replies = eliot_plugin::acp::probe::exchange(
             program.as_os_str(),
-            &[entry.into_os_string(), "--acp".into()],
+            &probe_args,
             &environment,
             &std::env::temp_dir(),
-            &[("qwen/status/workspace/providers", json!({}))],
+            &[(settings.models.method.as_str(), json!({}))],
             "Qwen Code",
         )
         .await?;
@@ -97,7 +106,7 @@ fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .find(|option| option["id"] == crate::profile::EFFORT_OPTION);
+                    .find(|option| option["id"] == settings.protocol.effort_option);
                 if let Some(effort) = effort {
                     let values: Vec<&str> = effort["options"]
                         .as_array()

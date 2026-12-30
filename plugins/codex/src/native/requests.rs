@@ -122,7 +122,12 @@ pub(crate) fn reply_for(request: &PendingRequest, verb: &str, args: &Value) -> R
                     "Invalid Codex approval choice",
                 ));
             }
-            Ok(json!({"decision":if verb=="approve"{"accept"}else{"decline"}}))
+            let decisions = crate::settings::load_or_defaults()
+                .protocol
+                .approval_decisions;
+            Ok(
+                json!({"decision":if verb=="approve"{decisions[0].clone()}else{decisions[1].clone()}}),
+            )
         }
         ("user_input", "answer") => {
             let answers = AnswerArgs::parse(args)?;

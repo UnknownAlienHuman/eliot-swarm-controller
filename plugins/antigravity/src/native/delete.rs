@@ -5,17 +5,10 @@
 //! store files are never touched.
 
 use std::ffi::{OsStr, OsString};
-use std::time::Duration;
 use tokio::time::Instant;
 
 use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use eliot_plugin::native_cli::{BoundedReadLabels, run_bounded_status};
-
-/// How long the clean child may run before it is killed and reaped.
-pub(crate) const DELETE_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Output cap for the clean call: one status line is expected.
-const MAX_DELETE_BYTES: usize = 64 * 1024;
 
 /// Run `agy conversations clean <id> --yes` with the frozen native exe.
 /// Exit success deletes; the documented not-found refusal proves absence.
@@ -27,8 +20,9 @@ pub(crate) async fn run_conversation_clean(
     secrets: &[String],
     deadline: Instant,
 ) -> Result<()> {
+    let settings = crate::settings::load()?;
     if conversation_id.is_empty()
-        || conversation_id.len() > 512
+        || conversation_id.len() > settings.delete.max_id_len
         || conversation_id.chars().any(char::is_control)
     {
         return Err(Error::new(
@@ -46,12 +40,14 @@ pub(crate) async fn run_conversation_clean(
         reason = "This command deletes one retained Antigravity conversation."
     )]
     let mut command = tokio::process::Command::new(program);
+    let mut args: Vec<&str> = settings.delete.args.iter().map(String::as_str).collect();
+    args.push(conversation_id);
     command
-        .args(["conversations", "clean", "--yes", conversation_id])
+        .args(&args)
         .envs(environment.iter().map(|(name, value)| (name, value)));
     let outcome = run_bounded_status(
         command,
-        MAX_DELETE_BYTES,
+        settings.delete.max_bytes,
         deadline,
         &BoundedReadLabels {
             start: "Antigravity conversation clean could not start",
@@ -77,10 +73,12 @@ pub(crate) async fn run_conversation_clean(
     if outcome.success {
         return Ok(());
     }
-    if outcome
-        .stderr
-        .contains(&format!("conversation \"{conversation_id}\" not found"))
-    {
+    if outcome.stderr.contains(
+        &settings
+            .delete
+            .not_found_template
+            .replace("{id}", conversation_id),
+    ) {
         return Ok(());
     }
     Err(Error::new(

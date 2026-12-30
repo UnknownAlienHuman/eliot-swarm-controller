@@ -16,10 +16,14 @@ use eliot_plugin::{
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+/// Static copy for the vendor declaration; keep in step with
+/// `protocol.steer_turn_refusal` in `harness-defaults.toml`.
 pub(crate) const STEER_TURN_REFUSAL: &str =
     "Antigravity steer does not match the exact active prompt";
 
-/// Native file mutation tool names documented by the AGY CLI.
+/// Native file mutation tool names documented by the AGY CLI. Static
+/// copy for the vendor declaration; keep in step with
+/// `protocol.file_edit_tools` in `harness-defaults.toml`.
 const NATIVE_FILE_EDIT_TOOLS: &[&str] = &[
     "write_file",
     "write_to_file",
@@ -63,23 +67,22 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
 /// no structured quota error. Match the whole assembled answer only; never
 /// search arbitrary model prose for this phrase.
 fn quota_warning_hint(text: &str) -> Option<Value> {
+    let protocol = crate::settings::load_or_defaults().protocol;
     let text = text.trim();
-    let text = text.strip_prefix("⚠ ").unwrap_or(text);
+    let text = text
+        .strip_prefix(&protocol.quota_warning_prefix)
+        .unwrap_or(text);
     let suffix = text
-        .strip_prefix(
-            "Individual quota reached. Please upgrade your subscription to increase your limits.",
-        )
-        .or_else(|| {
-            text.strip_prefix(
-                "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits.",
-            )
-        })?;
+        .strip_prefix(&protocol.quota_individual_text)
+        .or_else(|| text.strip_prefix(&protocol.quota_third_party_text))?;
     let mut hint = json!({
         "kind": "quota_exhausted",
         "source": "text_warning",
     });
     if !suffix.is_empty() {
-        let duration = suffix.strip_prefix(" Resets in ")?.strip_suffix('.')?;
+        let duration = suffix
+            .strip_prefix(&protocol.quota_resets_prefix)?
+            .strip_suffix('.')?;
         if let Some(delay) = reset_delay_ms(duration) {
             hint["retry_after_ms"] = json!(delay);
         }
@@ -109,17 +112,30 @@ fn stop_outcome(reason: &str, has_error: bool) -> TurnOutcome {
     if has_error {
         return TurnOutcome::Failure;
     }
-    match reason.to_ascii_uppercase().as_str() {
-        "NO_TOOL_CALL" | "MODEL_STOP" => TurnOutcome::Success,
-        "USER_CANCELED" => TurnOutcome::Interrupted,
-        "ERROR"
-        | "MAX_STEPS_EXCEEDED"
-        | "MAX_INVOCATIONS"
-        | "MAX_FORCED_INVOCATIONS"
-        | "MAX_TOKEN_BUDGET_EXCEEDED" => TurnOutcome::Failure,
+    let protocol = crate::settings::load_or_defaults().protocol;
+    let reason = reason.to_ascii_uppercase();
+    if protocol
+        .stop_success_reasons
+        .iter()
+        .any(|known| known == &reason)
+    {
+        TurnOutcome::Success
+    } else if protocol
+        .stop_interrupted_reasons
+        .iter()
+        .any(|known| known == &reason)
+    {
+        TurnOutcome::Interrupted
+    } else if protocol
+        .stop_failure_reasons
+        .iter()
+        .any(|known| known == &reason)
+    {
+        TurnOutcome::Failure
+    } else {
         // A custom hook or injected response may end execution without
         // establishing whether the work completed.
-        _ => TurnOutcome::Interrupted,
+        TurnOutcome::Interrupted
     }
 }
 
@@ -133,9 +149,10 @@ fn owner_rules_session_meta(
     let Some(owner_rules) = owner_rules else {
         return Ok(None);
     };
+    let protocol = crate::settings::load_or_defaults().protocol;
     if init
         .agent_capabilities
-        .pointer("/_meta/antigravity/systemPrompt/append")
+        .pointer(&protocol.owner_rules_pointer)
         != Some(&Value::Bool(true))
     {
         return Err(Error::new(
@@ -144,8 +161,8 @@ fn owner_rules_session_meta(
         ));
     }
     Ok(Some(json!({
-        "antigravity": {
-            "systemPrompt": {"append": owner_rules}
+        protocol.owner_rules_root.clone(): {
+            protocol.owner_rules_section.clone(): {protocol.owner_rules_leaf.clone(): owner_rules}
         }
     })))
 }
@@ -163,7 +180,7 @@ fn resolve_configure_target(
 }
 
 /// Read-only native model catalogue: the frozen snapshot `cmd` with exact
-/// argv `models`, bounded by [`crate::native::MODELS_TIMEOUT`] and the
+/// argv `models`, bounded by the settings models timeout and the
 /// output cap, with the launch path's environment construction. `agy models`
 /// names no default, so `default` stays null.
 fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
@@ -175,10 +192,11 @@ fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
         let environment = eliot_plugin::acp::env::reader_environment(&snapshot)?;
         // The catalogue errors are static typed strings (stderr is discarded),
         // so there is no native text to redact.
+        let timeout = std::time::Duration::from_secs(crate::settings::load()?.models.timeout_secs);
         let models = crate::native::run_models(
             std::ffi::OsStr::new(program),
             &environment.variables,
-            Instant::now() + crate::native::MODELS_TIMEOUT,
+            Instant::now() + timeout,
         )
         .await?;
         Ok(json!({"models": models, "default": Value::Null}))
@@ -193,11 +211,14 @@ fn native_delete(
     credential: String,
 ) -> BoxFuture<'static, Result<Value>> {
     async move {
-        if params
-            .native_scope
-            .as_deref()
-            .is_some_and(|scope| scope.contains(crate::profile::ISOLATED_GEMINI_SCOPE))
-        {
+        if params.native_scope.as_deref().is_some_and(|scope| {
+            scope.contains(
+                crate::settings::load_or_defaults()
+                    .launch
+                    .isolated_scope_marker
+                    .as_str(),
+            )
+        }) {
             // Isolated sessions live in a Swarm-managed `--gemini-dir` the
             // conversations CLI cannot address (no dir flag, home-scoped
             // store). Refuse before any native effect; the isolated data stays
@@ -212,12 +233,13 @@ fn native_delete(
             "Antigravity native.delete requires a frozen native cmd",
         )?;
         let environment = eliot_plugin::acp::env::reader_environment(&params.profile)?;
+        let timeout = std::time::Duration::from_secs(crate::settings::load()?.delete.timeout_secs);
         crate::native::run_conversation_clean(
             std::ffi::OsStr::new(program),
             &environment.variables,
             &params.native_ref,
             std::slice::from_ref(&credential),
-            Instant::now() + crate::native::DELETE_TIMEOUT,
+            Instant::now() + timeout,
         )
         .await?;
         Ok(json!({"deleted": true}))

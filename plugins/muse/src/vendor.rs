@@ -95,28 +95,39 @@ struct Plan {
 
 // Same data directory and scope as existing Muse sessions, without opening a session.
 fn home(env: &[(OsString, OsString)]) -> Result<PathBuf> {
-    let get = |key| {
+    home_with(env, &crate::settings::load()?.files)
+}
+
+fn home_with(env: &[(OsString, OsString)], files: &crate::settings::Files) -> Result<PathBuf> {
+    let get = |key: &str| {
         unique_environment_value(env, key)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
     };
-    get("XDG_DATA_HOME")
+    get(&files.data_home_env)
         .or_else(|| {
-            get("HOME")
-                .or_else(|| get("USERPROFILE"))
-                .map(|p| p.join(".local").join("share"))
+            get(&files.home_env)
+                .or_else(|| get(&files.userprofile_env))
+                .map(|p| {
+                    files
+                        .local_share_path
+                        .iter()
+                        .fold(p, |path, segment| path.join(segment))
+                })
         })
-        .map(|p| p.join("muse"))
+        .map(|p| p.join(&files.muse_dir))
         .ok_or_else(|| Error::new(ErrorCode::ProfileError, "Muse data directory unavailable"))
 }
 
 fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
+    let settings = crate::settings::load()?;
     let profile = input.profile()?;
     let field = |name| optional_profile_text(profile, name, "Muse");
     let model = input.params.model_override.clone().or(field("model")?);
     let effort = input.params.effort_override.clone().or(field("effort")?);
     let approval = field("approval")?;
-    let permissions = field("permissions")?.unwrap_or_else(|| "workspace-write".into());
+    let permissions =
+        field("permissions")?.unwrap_or_else(|| settings.launch.default_permissions.clone());
     let (mut env, mcp) = input.environment(profile.get("pass_env"))?;
     let path = home(&env.variables)?.to_string_lossy().into_owned();
     let path = if cfg!(windows) {
@@ -124,7 +135,11 @@ fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
     } else {
         path
     };
-    let scope = format!("muse-home:{:016x}", eliot_core::fnv1a64(&path));
+    let scope = format!(
+        "{}{:016x}",
+        settings.launch.scope_prefix,
+        eliot_core::fnv1a64(&path)
+    );
     let resume = input.resume()?;
     if resume.as_ref().is_some_and(|r| r.native_scope != scope) {
         return Err(Error::new(
@@ -133,27 +148,38 @@ fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
         ));
     }
     if let Some(task) = input.task {
-        env.variables
-            .push(("ELIOT_SHELL_IDENTITY_DISABLED".into(), "1".into()));
+        env.variables.push((
+            settings.launch.shell_identity_disabled_env.clone().into(),
+            settings.launch.shell_identity_disabled_value.clone().into(),
+        ));
         if profile.get("pass_agent_identity_to_shell") != Some(&Value::Bool(false)) {
             env.variables.extend_from_slice(mcp.environment());
-            env.variables
-                .push(("ELIOT_HOME".into(), task.task_data_root.clone().into()));
+            env.variables.push((
+                settings.launch.eliot_home_env.clone().into(),
+                task.task_data_root.clone().into(),
+            ));
         }
     }
 
-    let mut args = vec!["acp".into(), "--trust-workspace".into()];
+    let mut args: Vec<OsString> = settings.launch.args.iter().map(OsString::from).collect();
     if let Some(id) = model.as_deref() {
-        args.extend(["--model".into(), OsString::from(id)]);
-        if id.ends_with("-contributor") {
-            args.extend(["--contributor-mode".into(), "on".into()]);
+        args.extend([
+            settings.launch.model_flag.clone().into(),
+            OsString::from(id),
+        ]);
+        if id.ends_with(&settings.launch.contributor_suffix) {
+            args.extend([
+                settings.launch.contributor_mode_flag.clone().into(),
+                settings.launch.contributor_mode_value.clone().into(),
+            ]);
         }
     }
     if let Some(value) = effort.as_deref() {
-        if ![
-            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-        ]
-        .contains(&value)
+        if !settings
+            .dictionaries
+            .efforts
+            .iter()
+            .any(|known| known == value)
         {
             return Err(Error::new(
                 ErrorCode::ProfileError,
@@ -161,12 +187,12 @@ fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
             ));
         }
         args.extend([
-            "-c".into(),
-            format!("reasoning_effort={}", json!(value)).into(),
+            settings.launch.effort_config_flag.clone().into(),
+            format!("{}={}", settings.launch.effort_config_key, json!(value)).into(),
         ]);
     }
-    if permissions == "danger-full-access" {
-        args.push("--disable-sandbox".into());
+    if permissions == settings.launch.full_access_permissions {
+        args.push(settings.launch.disable_sandbox_flag.clone().into());
     }
     Ok(Box::new(Plan {
         launch: NativeLaunch {
@@ -242,6 +268,7 @@ impl AcpPlan for Plan {
 
 fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
     async move {
+        let settings = crate::settings::load()?;
         let cmd = required_native_cmd(&snapshot, "Muse model.list requires a native executable")?;
         let env = target_environment(
             snapshot.get("target_environment"),
@@ -257,11 +284,11 @@ fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
         command
             .env_clear()
             .envs(env.variables.iter().cloned())
-            .args(["exec", "--list-models"]);
+            .args(&settings.models.args);
         let output = run_bounded_utf8(
             command,
-            65536,
-            tokio::time::Instant::now() + Duration::from_secs(15),
+            settings.models.max_output_bytes,
+            tokio::time::Instant::now() + Duration::from_secs(settings.models.timeout_secs),
             &BoundedReadLabels {
                 start: "Cannot start Muse",
                 deadline: "Muse model list timed out",
@@ -272,14 +299,14 @@ fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
         .await?;
         // The CLI lists public ids only. Its Meta/TBH catalogue also contains
         // contributor selectors, display labels and per-model effort choices.
-        let cache = home(&env.variables)?
-            .join("model-catalog")
-            .join("6d657461__p746268.json");
+        let cache = home_with(&env.variables, &settings.files)?
+            .join(&settings.models.catalog_dir)
+            .join(&settings.models.catalog_file);
         let cache: Value = std::fs::read(cache)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let rows = cache["rows"]
+        let rows = cache[settings.models.rows_field.as_str()]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
@@ -288,8 +315,11 @@ fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
             .map(str::trim)
             .filter(|id| valid_model_id(id))
             .collect();
-        for id in rows.iter().filter_map(|r| r["model_id"].as_str()) {
-            if id.ends_with("-contributor") && !ids.contains(&id) {
+        for id in rows
+            .iter()
+            .filter_map(|r| r[settings.models.model_id_field.as_str()].as_str())
+        {
+            if id.ends_with(&settings.launch.contributor_suffix) && !ids.contains(&id) {
                 ids.push(id);
             }
         }
@@ -298,21 +328,27 @@ fn model_list(snapshot: Value) -> BoxFuture<'static, Result<Value>> {
         for id in ids {
             let row = rows
                 .iter()
-                .find(|r| r["model_id"] == id)
+                .find(|r| r[settings.models.model_id_field.as_str()] == id)
                 .unwrap_or(&Value::Null);
-            let marked = row["is_default"] == true;
+            let marked = row[settings.models.default_field.as_str()] == true;
             if marked {
                 default = Some(id);
             }
-            let efforts = row["reasoning_effort_variants"].as_array().map(|v| {
-                v.iter()
-                    .filter_map(|e| e["tier"].as_str())
-                    .collect::<Vec<_>>()
-            });
+            let efforts = row[settings.models.effort_variants_field.as_str()]
+                .as_array()
+                .map(|v| {
+                    v.iter()
+                        .filter_map(|e| e[settings.models.effort_tier_field.as_str()].as_str())
+                        .collect::<Vec<_>>()
+                });
             let label = id
-                .strip_suffix("-contributor")
-                .map(|base| format!("{base} (Contributor)"))
-                .or_else(|| row["display_label"].as_str().map(str::to_owned));
+                .strip_suffix(settings.launch.contributor_suffix.as_str())
+                .map(|base| format!("{base}{}", settings.models.contributor_label_suffix))
+                .or_else(|| {
+                    row[settings.models.display_label_field.as_str()]
+                        .as_str()
+                        .map(str::to_owned)
+                });
             models.push(json!({"id":id,"display_name":label,"default":marked,"efforts":efforts}));
         }
         Ok(json!({"models":models,"default":default}))

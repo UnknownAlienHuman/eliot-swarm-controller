@@ -23,7 +23,9 @@ use tokio::time::Instant;
 
 /// Read OpenCode's catalogue in an isolated host-owned model-reader directory.
 pub(crate) async fn model_list(instance: &Path, raw: &Value) -> Result<Value> {
-    let snapshot = model_catalogue_profile(raw, false, "opencode", "OpenCode", true)?;
+    let settings = crate::settings::load()?;
+    let snapshot =
+        model_catalogue_profile(raw, false, &settings.auth.integration, "OpenCode", true)?;
     let params: ModelListParams = serde_json::from_value(raw.clone())
         .map_err(|_| Error::new(ErrorCode::Invalid, "OpenCode model.list params are invalid"))?;
     let program = required_native_cmd(
@@ -73,14 +75,14 @@ pub(crate) async fn model_list(instance: &Path, raw: &Value) -> Result<Value> {
         return Ok(json!({"models": models, "default": Value::Null, "provenance": "preview"}));
     }
 
-    let until = Instant::now() + std::time::Duration::from_secs(30);
-    let config_home = base.join("config");
+    let until = Instant::now() + std::time::Duration::from_secs(settings.models.read_timeout_secs);
+    let config_home = base.join(&settings.files.private_config_dir);
     let data_home = base.join("data");
     let store = SessionStore::fresh(profile.get("pass_env"));
     let scoped = model.is_some() || store == SessionStore::Environment;
     let data_home = store.data_home(&data_home);
     if scoped {
-        let config_dir = config_home.join("opencode");
+        let config_dir = config_home.join(&settings.files.config_dir_name);
         for dir in std::iter::once(config_dir.as_path()).chain(data_home) {
             std::fs::create_dir_all(dir).map_err(|_| {
                 Error::new(
@@ -90,7 +92,7 @@ pub(crate) async fn model_list(instance: &Path, raw: &Value) -> Result<Value> {
             })?;
         }
         std::fs::write(
-            config_dir.join("opencode.jsonc"),
+            config_dir.join(&settings.files.config_file),
             provider_config(model.as_deref(), None).to_string(),
         )
         .map_err(|_| {
@@ -142,11 +144,17 @@ pub(crate) async fn model_list(instance: &Path, raw: &Value) -> Result<Value> {
 
 /// ACP supplies the model selector and efforts for the selected model only.
 pub(crate) fn session_models(options: &[ConfigOption]) -> Vec<eliot_core::api::HarnessModelEntry> {
-    let Some(model_option) = options.iter().find(|option| option.id == "model") else {
+    let settings = crate::settings::load_or_defaults();
+    let Some(model_option) = options
+        .iter()
+        .find(|option| option.id == settings.launch.model_option)
+    else {
         return Vec::new();
     };
     let selected = model_option.current_value_str();
-    let effort_option = options.iter().find(|option| option.id == "effort");
+    let effort_option = options
+        .iter()
+        .find(|option| option.id == settings.launch.effort_option);
     let efforts = effort_option
         .map(ConfigOption::option_values)
         .map(|values| {
@@ -181,20 +189,18 @@ fn valid_model_id(id: &str) -> bool {
 
 /// Older local-provider snapshots need a new profile before they can run.
 fn retained_eliot_local_migration(profile: &serde_json::Map<String, Value>) -> Option<Error> {
-    let has_old_fields = [
-        "provider_base_url",
-        "backend",
-        "api_key_env",
-        "context_limit",
-        "output_limit",
-        "provider_package",
-    ]
-    .iter()
-    .any(|field| profile.contains_key(*field));
+    let settings = crate::settings::load_or_defaults();
+    let has_old_fields = settings
+        .local_provider
+        .retired_fields
+        .iter()
+        .any(|field| profile.contains_key(field.as_str()));
     let is_eliot_local = profile
         .get("model")
         .and_then(Value::as_str)
-        .is_some_and(|model| model.split('/').next().unwrap_or("") == "eliot-local");
+        .is_some_and(|model| {
+            model.split('/').next().unwrap_or("") == settings.local_provider.legacy_provider_id
+        });
     if has_old_fields || is_eliot_local {
         Some(Error::new(
             ErrorCode::ProfileError,

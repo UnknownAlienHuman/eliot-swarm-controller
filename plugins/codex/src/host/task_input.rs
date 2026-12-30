@@ -53,10 +53,12 @@ impl CodexPlugin {
                     session
                         .client
                         .call(
-                            "turn/steer",
+                            &crate::settings::load_or_defaults()
+                                .protocol
+                                .turn_steer_method,
                             json!({"threadId":session.native_ref,"expectedTurnId":command.turn_id,
                     "input":super::agent_commands::input(text)}),
-                            Instant::now() + RPC_TIMEOUT,
+                            Instant::now() + rpc_timeout(),
                         )
                         .await
                 }
@@ -69,7 +71,13 @@ impl CodexPlugin {
                     {
                         session
                             .client
-                            .call("turn/interrupt", params, Instant::now() + RPC_TIMEOUT)
+                            .call(
+                                &crate::settings::load_or_defaults()
+                                    .protocol
+                                    .turn_interrupt_method,
+                                params,
+                                Instant::now() + rpc_timeout(),
+                            )
                             .await
                     } else {
                         Err(Error::new(ErrorCode::Unknown, "Interrupt already sent"))
@@ -174,7 +182,13 @@ impl CodexPlugin {
         let previous = session.event_turn.send_replace(TaskEventTurn::Pending);
         let reply = match session
             .client
-            .call("turn/start", json!(request), Instant::now() + RPC_TIMEOUT)
+            .call(
+                &crate::settings::load_or_defaults()
+                    .protocol
+                    .turn_start_method,
+                json!(request),
+                Instant::now() + rpc_timeout(),
+            )
             .await
         {
             Err(error)

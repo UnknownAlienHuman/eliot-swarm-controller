@@ -6,29 +6,26 @@ use eliot_core::api::harness::{QuotaEvidence, QuotaWindowBounds};
 use eliot_plugin::quota;
 use serde_json::Value;
 
-const ALTERNATE_ROUTE: &[&str] = &[
-    "MUSE_AUTH_PATH",
-    "MUSE_CONFIG_DIR",
-    "MUSE_API_KEY",
-    "MUSE_BASE_URL",
-    "META_API_KEY",
-    "META_BASE_URL",
-    "TBH_API_KEY",
-    "TBH_BASE_URL",
-];
-
 pub(crate) fn route_refusal(profile: &Value, environment: &Value) -> Option<&'static str> {
+    let settings = crate::settings::load_or_defaults();
+    let alternate_route_names: Vec<&str> = settings
+        .env
+        .alternate_route
+        .iter()
+        .map(String::as_str)
+        .collect();
     let alternate_route = profile.get("api_key_env").is_some_and(Value::is_string)
-        || eliot_plugin::quota::has_nonempty_env_marker(environment, ALTERNATE_ROUTE)
+        || eliot_plugin::quota::has_nonempty_env_marker(environment, &alternate_route_names)
         || environment
             .as_object()
             .into_iter()
             .flatten()
             .any(|(name, value)| {
-                name.eq_ignore_ascii_case("TBH_CREDENTIAL_BACKEND")
-                    && value
-                        .as_str()
-                        .is_some_and(|backend| !matches!(backend, "" | "file"))
+                name.eq_ignore_ascii_case(&settings.quota.credential_backend_env)
+                    && value.as_str().is_some_and(|backend| {
+                        !matches!(backend, "")
+                            && backend != settings.quota.credential_backend_file_value
+                    })
             });
     alternate_route.then_some("Muse allowance requires the profile's native file-backed sign-in")
 }
@@ -52,6 +49,8 @@ pub(crate) async fn read(
     if let Some(reason) = route_refusal(&params.profile, &params.environment) {
         return Err(quota::environment(reason));
     }
+    let settings = crate::settings::load()?;
+    let quota_settings = &settings.quota;
     let binary = crate::install::verified_quota_binary()?;
     let environment = params
         .environment
@@ -70,24 +69,34 @@ pub(crate) async fn read(
         .env_clear()
         .envs(environment.iter().filter_map(|(name, value)| {
             let upper = name.to_ascii_uppercase();
-            if upper.starts_with("MUSE_") || upper.starts_with("TBH_") {
+            if quota_settings
+                .strip_env_prefixes
+                .iter()
+                .any(|prefix| upper.starts_with(prefix.as_str()))
+            {
                 return None;
             }
             value.as_str().map(|value| (name, value))
         }))
-        .env("TBH_CREDENTIAL_BACKEND", "file")
-        .env("MUSE_LOGIN", "0")
-        .env("MUSE_NO_AUTO_UPDATE", "1")
-        .args(["usage", "--json"]);
+        .env(
+            &quota_settings.credential_backend_env,
+            &quota_settings.credential_backend_file_value,
+        )
+        .env(&quota_settings.login_env, &quota_settings.login_value)
+        .env(
+            &quota_settings.no_auto_update_env,
+            &quota_settings.no_auto_update_value,
+        )
+        .args(&quota_settings.args);
     if let Some(channel) = crate::install::installed_channel() {
-        command.env("MUSE_CHANNEL", channel);
+        command.env(&quota_settings.channel_env, channel);
     }
-    const LOGGED_OUT: &str = "not logged in: run `muse login` first";
+    let logged_out = quota_settings.logged_out_text.as_str();
     const FAILED_EXIT: &str = "Muse allowance process returned an error";
     match run_bounded_with_stderr(
         command,
-        8192,
-        Instant::now() + Duration::from_secs(12),
+        quota_settings.max_output_bytes,
+        Instant::now() + Duration::from_secs(quota_settings.timeout_secs),
         &BoundedReadLabels {
             start: "Muse allowance process could not start",
             deadline: "Muse allowance read timed out",
@@ -98,18 +107,18 @@ pub(crate) async fn read(
     )
     .await
     {
-        Ok(bytes) => project(&bytes),
+        Ok(bytes) => project(&bytes, quota_settings),
         Err(error)
             if error.message.as_str() == FAILED_EXIT
                 && error.diagnostics.iter().any(|diagnostic| {
-                    diagnostic
-                        .snapshot
-                        .text
-                        .lines()
-                        .any(|line| line.trim().strip_prefix("muse usage: ") == Some(LOGGED_OUT))
+                    diagnostic.snapshot.text.lines().any(|line| {
+                        line.trim()
+                            .strip_prefix(quota_settings.usage_error_prefix.as_str())
+                            == Some(logged_out)
+                    })
                 }) =>
         {
-            Err(unavailable(LOGGED_OUT))
+            Err(unavailable(logged_out, quota_settings))
         }
         Err(mut error) => {
             error.diagnostics.clear();
@@ -119,19 +128,22 @@ pub(crate) async fn read(
 }
 
 #[cfg(windows)]
-fn project(bytes: &[u8]) -> eliot_core::Result<Value> {
+fn project(bytes: &[u8], settings: &crate::settings::Quota) -> eliot_core::Result<Value> {
     use eliot_core::api::harness::QuotaWindow;
     use serde_json::json;
 
     let usage: Value = serde_json::from_slice(bytes)
         .map_err(|_| quota::provider("Muse returned an invalid allowance response"))?;
-    if usage["schemaVersion"].as_u64() != Some(1) {
+    if usage[settings.schema_field.as_str()].as_u64() != Some(settings.schema_version) {
         return Err(quota::provider("Muse returned an unknown allowance schema"));
     }
-    let allowance = &usage["allowance"];
-    if let Some(reason) = [&usage["reason"], &allowance["reason"]]
-        .into_iter()
-        .find(|reason| !reason.is_null())
+    let allowance = &usage[settings.allowance_field.as_str()];
+    if let Some(reason) = [
+        &usage[settings.reason_field.as_str()],
+        &allowance[settings.reason_field.as_str()],
+    ]
+    .into_iter()
+    .find(|reason| !reason.is_null())
     {
         let reason = reason
             .as_str()
@@ -139,20 +151,24 @@ fn project(bytes: &[u8]) -> eliot_core::Result<Value> {
             .filter(|text| !text.is_empty());
         return Err(unavailable(
             reason.unwrap_or("Muse reported no subscription allowance"),
+            settings,
         ));
     }
-    let windows: Vec<_> = [("5-hour", "window", 300), ("Weekly", "weekly", 10_080)]
-        .into_iter()
-        .filter_map(|(label, key, mins)| {
-            let window = &allowance[key];
-            let used_percent = window["usedPercent"]
+    let windows: Vec<_> = settings
+        .windows
+        .iter()
+        .filter_map(|definition| {
+            let window = &allowance[definition.key.as_str()];
+            let used_percent = window[settings.used_percent_field.as_str()]
                 .as_f64()
                 .filter(|used| used.is_finite() && *used >= 0.0)?;
             Some(QuotaWindow {
-                label: label.to_owned(),
+                label: definition.label.clone(),
                 used_percent,
-                resets_at_ms: window["resetsAtMs"].as_i64().filter(|at| *at >= 0),
-                window_duration_mins: Some(mins),
+                resets_at_ms: window[settings.resets_at_field.as_str()]
+                    .as_i64()
+                    .filter(|at| *at >= 0),
+                window_duration_mins: Some(definition.duration_mins),
             })
         })
         .collect();
@@ -161,40 +177,52 @@ fn project(bytes: &[u8]) -> eliot_core::Result<Value> {
             "Muse reported no subscription allowance windows",
         ));
     }
-    let source = if allowance["source"].as_str() == Some("mint") {
-        "mint"
+    let source = if allowance[settings.source_field.as_str()].as_str()
+        == Some(settings.mint_source.as_str())
+    {
+        settings.mint_source.as_str()
     } else {
-        "usage --json"
+        settings.source_fallback.as_str()
     };
     let mut details = json!({
         "state":"ready", "origin":"provider", "source":source, "windows":windows,
     });
-    if let Some(at) = allowance["asOfMs"].as_i64().filter(|at| *at >= 0) {
+    if let Some(at) = allowance[settings.as_of_field.as_str()]
+        .as_i64()
+        .filter(|at| *at >= 0)
+    {
         details["observedAtMs"] = json!(at);
     }
-    if let Some(tier) = allowance["tier"].as_str().filter(|value| {
-        !value.trim().is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
-    }) {
+    if let Some(tier) = allowance[settings.tier_field.as_str()]
+        .as_str()
+        .filter(|value| {
+            !value.trim().is_empty()
+                && value.len() <= settings.tier_max_chars
+                && !value.chars().any(char::is_control)
+        })
+    {
         details["tier"] = json!(tier);
     }
     Ok(json!({"details":details}))
 }
 
 #[cfg(windows)]
-fn unavailable(reason: &str) -> eliot_core::Error {
+fn unavailable(reason: &str, settings: &crate::settings::Quota) -> eliot_core::Error {
     let normalized = reason.to_ascii_lowercase().replace(['_', '-'], " ");
-    if normalized.starts_with("not logged in")
-        || normalized.starts_with("logged out")
-        || matches!(
-            normalized.as_str(),
-            "notloggedin" | "loggedout" | "auth required" | "authrequired"
-        )
+    if settings
+        .logged_out_prefixes
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix.as_str()))
+        || settings.logged_out_words.contains(&normalized)
     {
         return quota::environment("Muse usage requires native sign-in")
             .with_code(eliot_core::ErrorCode::AuthRequired);
     }
     let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    let reason = eliot_core::bound_chars(&eliot_core::redact_secret_shapes(&reason), 512);
+    let reason = eliot_core::bound_chars(
+        &eliot_core::redact_secret_shapes(&reason),
+        settings.reason_max_chars,
+    );
     quota::provider("Muse subscription allowance unavailable").with_message(reason)
 }
 

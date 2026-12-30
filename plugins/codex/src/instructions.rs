@@ -37,11 +37,12 @@ fn project_doc_max_bytes(profile: &Value) -> u64 {
     profile
         .as_object()
         .and_then(project_doc_override)
-        .unwrap_or(DEFAULT_PROJECT_DOC_MAX_BYTES)
+        .unwrap_or_else(|| {
+            crate::settings::load_or_defaults()
+                .instructions
+                .default_max_bytes
+        })
 }
-
-/// Codex CLI's documented default for project instructions.
-const DEFAULT_PROJECT_DOC_MAX_BYTES: u64 = 32 * 1024;
 
 /// The native override shared by the launch report and Codex argv.
 pub(super) fn project_doc_override(profile: &Map<String, Value>) -> Option<u64> {

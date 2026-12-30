@@ -1,0 +1,177 @@
+# Original values for everything this plugin knows about OpenCode.
+# The owner overrides individual keys under [harness.opencode] in
+# config.toml; this document is the fallback for every key not written
+# there. Keep it in step with the built-in dictionaries in
+# capabilities.rs, which seed the capability declaration.
+
+[launch]
+args = ["acp"]
+standalone_flag = "--standalone"
+debug_group = "debug"
+agents_operation = "agents"
+api_group = "api"
+config_get_operation = "config.get"
+session_list_method = "session/list"
+session_delete_method = "session/delete"
+effort_option = "effort"
+model_option = "model"
+mode_option = "mode"
+
+[auth]
+args = ["auth", "list", "--format", "json", "--standalone"]
+credential_type = "credential"
+integration = "opencode"
+
+[models]
+canonical_args = ["models", "--standalone"]
+list_args = ["api", "model.list", "--standalone"]
+read_timeout_secs = 30
+canonical_max_bytes = 524288
+list_max_bytes = 2097152
+max_models = 1024
+provider_id_field = "providerID"
+data_field = "data"
+name_field = "name"
+variants_field = "variants"
+variant_id_field = "id"
+max_variant_id_bytes = 128
+
+[usage]
+args = ["api", "experimental.usage.limits", "--standalone"]
+deadline_secs = 20
+max_bytes = 524288
+max_budgets = 64
+rolling_label = "5-hour"
+rolling_minutes = 300
+weekly_label = "Weekly"
+weekly_minutes = 10080
+monthly_label = "Monthly"
+monthly_minutes = 43200
+budget_label_prefix = "Console "
+scoped_budget_label = "Console budget"
+default_budget_period = "budget"
+
+[archive]
+envelope_secs = 18
+max_session_id_bytes = 512
+database_path_args = ["debug", "paths", "db"]
+database_path_max_bytes = 16384
+native_scope_prefix = "opencode-native-store:"
+isolated_scope_prefix = "opencode-store:"
+environment_scope_prefix = "opencode-env-store:"
+login_scope_prefix = "opencode-login-store:"
+legacy_database_dir = "native-login"
+legacy_database_subdir = "opencode"
+legacy_database_file = "opencode.db"
+stable_dir_prefix = "opencode-"
+stable_data_dir = "data"
+max_agent_id_bytes = 64
+
+[files]
+config_dir_name = "opencode"
+config_file = "opencode.jsonc"
+schema_url = "https://opencode.ai/config.json"
+agents_file = "AGENTS.md"
+skills_dir = "skills"
+private_config_dir = "config"
+project_config_files = ["opencode.json", "opencode.jsonc"]
+project_dir = ".opencode"
+max_project_ancestors = 32
+store_state_extension = "state"
+
+[env]
+config = "OPENCODE_CONFIG"
+config_dir = "OPENCODE_CONFIG_DIR"
+config_content = "OPENCODE_CONFIG_CONTENT"
+project_disable = "OPENCODE_CONFIG_PROJECT_DISABLE"
+project_disable_value = "1"
+database = "OPENCODE_DB"
+password = "OPENCODE_PASSWORD"
+session_id = "OPENCODE_SESSION_ID"
+xdg_config_home = "XDG_CONFIG_HOME"
+xdg_data_home = "XDG_DATA_HOME"
+xdg_state_home = "XDG_STATE_HOME"
+xdg_cache_home = "XDG_CACHE_HOME"
+local_provider_overrides = [
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_CONFIG_DIR",
+    "OPENCODE_CONFIG_PROJECT_DISABLE",
+]
+mcp_credential_names = ["ELIOT_TASK_CREDENTIAL", "ELIOT_AGENT_TOKEN"]
+mcp_challenge = "ELIOT_MCP_CHALLENGE"
+
+[protocol]
+child_session_meta = "opencode/child-session"
+compaction_meta = "opencode/compaction"
+retry_meta = "opencode/retry"
+provider_prefix = "provider."
+provider_auth = "provider.auth"
+provider_rate_limit = "provider.rate-limit"
+provider_quota_names = [
+    "provider.quota",
+    "provider.free-limit",
+    "provider.chatgpt-limit",
+    "provider.go-limit",
+    "provider.budget-limit",
+    "provider.model-budget-limit",
+]
+provider_transport = "provider.transport"
+provider_timeout = "provider.timeout"
+provider_no_route = "provider.no-route"
+session_service = "session"
+model_unavailable_prefix = "Model unavailable: "
+retry_after_field = "retryAfterMs"
+auth_error_code = -32000
+session_error_code = -32603
+
+[install]
+exe_stem = "opencode"
+shim_file = "opencode.cmd"
+exe_file = "opencode.exe"
+package_segments = ["node_modules", "@opencode", "cli"]
+bin_dir = "bin"
+npm_dir = "npm"
+arch_packages = [
+    ["node_modules", "@opencode", "cli-windows-x64"],
+    ["node_modules", "@opencode", "cli-windows-x64-baseline"],
+]
+unix_opt_root = "/opt/opencode/.opencode/bin"
+home_dir = ".opencode"
+home_bin_dir = "bin"
+not_found_message = "opencode native executable was not found; searched {}"
+
+[local_provider]
+schema_key = "$schema"
+providers_key = "providers"
+model_key = "model"
+name_key = "name"
+limit_key = "limit"
+context_key = "context"
+output_key = "output"
+variants_key = "variants"
+variant_id_key = "id"
+variant_body_key = "body"
+reasoning_effort_key = "reasoning_effort"
+base_url_key = "baseURL"
+api_key_key = "apiKey"
+api_key_template = "{{env:{name}}}"
+package_key = "package"
+settings_key = "settings"
+models_key = "models"
+max_variants_per_model = 64
+max_provider_id_bytes = 64
+max_model_id_bytes = 256
+max_effort_bytes = 128
+max_package_bytes = 214
+max_key_env_bytes = 256
+max_safe_integer = 9007199254740991
+retired_fields = [
+    "provider_base_url",
+    "backend",
+    "api_key_env",
+    "context_limit",
+    "output_limit",
+    "provider_package",
+]
+legacy_provider_id = "eliot-local"

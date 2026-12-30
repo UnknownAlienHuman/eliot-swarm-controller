@@ -18,18 +18,24 @@ use eliot_plugin::{
 };
 use serde_json::{Value, json};
 
-/// Qwen Code approval modes (`session/set_config_option` `mode`).
-pub const QWEN_MODES: [&str; 5] = ["plan", "default", "auto-edit", "auto", "yolo"];
+/// "must be a, b, or c" for a settings dictionary.
+pub(crate) fn must_be(values: &[String]) -> String {
+    match values {
+        [] => "must be set".to_owned(),
+        [only] => format!("must be {only}"),
+        _ => format!(
+            "must be {}, or {}",
+            values[..values.len() - 1].join(", "),
+            values[values.len() - 1]
+        ),
+    }
+}
 
-/// Effort values a profile may name. The selected model must advertise the
-/// value in its `reasoning_effort` options before any write proceeds.
-pub const QWEN_EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
-
-pub(crate) const MODEL_OPTION: &str = "model";
 pub(crate) const EFFORT_OPTION: &str = "reasoning_effort";
 const LABEL: &str = "Qwen Code";
 
 pub(crate) struct Plan {
+    settings: crate::settings::QwenSettings,
     launch: NativeLaunch,
     policy: SecretPolicy,
     model: Option<String>,
@@ -50,6 +56,8 @@ pub(crate) fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
 
 impl Plan {
     fn build(input: &PlanInput<'_>) -> Result<Self> {
+        let settings = crate::settings::load()?;
+        let dictionaries = &settings.dictionaries;
         let params = input.params;
         let task = input.task;
         let profile = input.profile()?;
@@ -57,21 +65,21 @@ impl Plan {
         let effort = optional_profile_text(profile, "effort", LABEL)?;
         if effort
             .as_deref()
-            .is_some_and(|effort| !QWEN_EFFORTS.contains(&effort))
+            .is_some_and(|effort| !dictionaries.efforts.iter().any(|known| known == effort))
         {
             return Err(Error::new(
                 ErrorCode::ProfileError,
-                "Qwen Code effort must be none, low, medium, high, xhigh, or max",
+                format!("Qwen Code effort {}", must_be(&dictionaries.efforts)),
             ));
         }
         let mode = optional_profile_text(profile, "mode", LABEL)?;
         if mode
             .as_deref()
-            .is_some_and(|mode| !QWEN_MODES.contains(&mode))
+            .is_some_and(|mode| !dictionaries.modes.iter().any(|known| known == mode))
         {
             return Err(Error::new(
                 ErrorCode::ProfileError,
-                "Qwen Code mode must be plan, default, auto-edit, auto, or yolo",
+                format!("Qwen Code mode {}", must_be(&dictionaries.modes)),
             ));
         }
         let mcp_policy = McpPolicy::parse_snapshot(profile)?;
@@ -83,14 +91,19 @@ impl Plan {
             )
         })?;
         let program = PathBuf::from(program);
+        let entry_extension = Path::new(&settings.files.entry_file)
+            .extension()
+            .and_then(|extension| extension.to_str());
         if program
             .file_stem()
             .and_then(|stem| stem.to_str())
-            .is_some_and(|stem| stem.eq_ignore_ascii_case("qwen"))
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(&settings.install.exe_stem))
             || program
                 .extension()
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("js"))
+                .is_some_and(|extension| {
+                    entry_extension.is_some_and(|known| extension.eq_ignore_ascii_case(known))
+                })
         {
             return Err(Error::new(
                 ErrorCode::ProfileError,
@@ -108,7 +121,7 @@ impl Plan {
             params, LABEL,
         )?);
         let (environment, swarm_mcp) = input.environment(profile.get("pass_env"))?;
-        let scope = native_scope(&environment.variables)?;
+        let scope = native_scope(&settings, &environment.variables)?;
         let resume = input.resume()?;
         if resume
             .as_ref()
@@ -120,7 +133,7 @@ impl Plan {
             ));
         }
         let resume = resume.map(|subject| subject.native_ref);
-        let args = native_args(&entry, task.is_some(), mcp_policy, &mcp_allow);
+        let args = native_args(&settings, &entry, task.is_some(), mcp_policy, &mcp_allow);
         // A retained configure overlay realigns a resumed session; otherwise
         // the frozen profile values apply. Advertised values pass verbatim.
         let effective_base = params
@@ -131,7 +144,7 @@ impl Plan {
         let effective_level = params.effort_override.clone().or_else(|| effort.clone());
         if effective_level
             .as_deref()
-            .is_some_and(|level| !QWEN_EFFORTS.contains(&level))
+            .is_some_and(|level| !dictionaries.efforts.iter().any(|known| known == level))
         {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -139,6 +152,7 @@ impl Plan {
             ));
         }
         Ok(Self {
+            settings,
             launch: NativeLaunch {
                 program: program.into_os_string(),
                 args,
@@ -163,16 +177,31 @@ impl Plan {
 /// `<cli-entry.js> --acp`. A Task records its chat so the same native session
 /// can be resumed after a stop or daemon restart. Minimal MCP keeps only the
 /// scoped Swarm server and the profile's allow list.
-fn native_args(entry: &Path, task: bool, mcp: McpPolicy, allow: &[String]) -> Vec<OsString> {
-    let mut args = vec![entry.as_os_str().to_owned(), OsString::from("--acp")];
+fn native_args(
+    settings: &crate::settings::QwenSettings,
+    entry: &Path,
+    task: bool,
+    mcp: McpPolicy,
+    allow: &[String],
+) -> Vec<OsString> {
+    let mut args = vec![entry.as_os_str().to_owned()];
+    args.extend(
+        settings
+            .launch
+            .args
+            .iter()
+            .map(|arg| OsString::from(arg.as_str())),
+    );
     if task {
-        args.push(OsString::from("--chat-recording"));
+        args.push(OsString::from(&settings.launch.chat_recording_flag));
     }
     if mcp == McpPolicy::Minimal {
         for name in
             std::iter::once(WORKER_SWARM_MCP_SERVER_NAME).chain(allow.iter().map(String::as_str))
         {
-            args.push(OsString::from("--allowed-mcp-server-names"));
+            args.push(OsString::from(
+                &settings.launch.allowed_mcp_server_names_flag,
+            ));
             args.push(OsString::from(name));
         }
     }
@@ -180,7 +209,10 @@ fn native_args(entry: &Path, task: bool, mcp: McpPolicy, allow: &[String]) -> Ve
 }
 
 /// The native session store: `QWEN_HOME`, else `~/.qwen`.
-fn native_scope(environment: &[(OsString, OsString)]) -> Result<String> {
+fn native_scope(
+    settings: &crate::settings::QwenSettings,
+    environment: &[(OsString, OsString)],
+) -> Result<String> {
     let lookup = |name: &str| {
         environment
             .iter()
@@ -195,12 +227,15 @@ fn native_scope(environment: &[(OsString, OsString)]) -> Result<String> {
             .or_else(|| std::env::var_os(name))
             .filter(|value| !value.is_empty())
     };
-    let home = lookup("QWEN_HOME")
+    let files = &settings.files;
+    let home = lookup(&files.home_env)
         .map(PathBuf::from)
         .or_else(|| {
-            lookup("USERPROFILE")
-                .or_else(|| lookup("HOME"))
-                .map(|home| PathBuf::from(home).join(".qwen"))
+            files
+                .home_fallback_envs
+                .iter()
+                .find_map(|name| lookup(name))
+                .map(|home| PathBuf::from(home).join(&files.home_dir))
         })
         .ok_or_else(|| {
             Error::new(
@@ -213,7 +248,8 @@ fn native_scope(environment: &[(OsString, OsString)]) -> Result<String> {
         .to_string_lossy()
         .into_owned();
     Ok(format!(
-        "qwen-home:{}",
+        "{}{}",
+        files.scope_prefix,
         if cfg!(windows) {
             home.to_lowercase()
         } else {
@@ -277,9 +313,14 @@ impl AcpPlan for Plan {
                 "Qwen Code ACP session advertised no config options",
             )
         })?;
-        for (id, category) in [(MODEL_OPTION, "model"), (EFFORT_OPTION, "thought_level")] {
-            if let Some(option) = options.iter().find(|option| option.id == id)
-                && (option.category.as_deref() != Some(category) || option.kind != "select")
+        let protocol = &self.settings.protocol;
+        for (id, category) in [
+            (&protocol.model_option, &protocol.model_category),
+            (&protocol.effort_option, &protocol.effort_category),
+        ] {
+            if let Some(option) = options.iter().find(|option| &option.id == id)
+                && (option.category.as_deref() != Some(category.as_str())
+                    || option.kind != protocol.select_kind)
             {
                 return Err(Error::new(
                     ErrorCode::Unknown,
@@ -288,7 +329,7 @@ impl AcpPlan for Plan {
             }
         }
         let (current_model, models) =
-            advertised_current(session, MODEL_OPTION).ok_or_else(|| {
+            advertised_current(session, &self.settings.protocol.model_option).ok_or_else(|| {
                 Error::new(
                     ErrorCode::Unknown,
                     "Qwen Code ACP session did not prove its model selector",
@@ -305,10 +346,10 @@ impl AcpPlan for Plan {
         } else {
             self.effective_base.clone()
         };
-        let thought_level = self
-            .effective_level
-            .clone()
-            .or_else(|| advertised_current(session, EFFORT_OPTION).map(|(current, _)| current));
+        let thought_level = self.effective_level.clone().or_else(|| {
+            advertised_current(session, &self.settings.protocol.effort_option)
+                .map(|(current, _)| current)
+        });
         Ok(json!({
             "protocol_version": init.protocol_version,
             "native_version": init.agent_info.as_ref().and_then(|info| info.get("version")),
@@ -329,10 +370,13 @@ impl AcpPlan for Plan {
     fn config_writes(&self) -> Vec<(String, String)> {
         let mut writes = Vec::new();
         if !self.effective_base.is_empty() {
-            writes.push((MODEL_OPTION.to_owned(), self.effective_base.clone()));
+            writes.push((
+                self.settings.protocol.model_option.clone(),
+                self.effective_base.clone(),
+            ));
         }
         if let Some(level) = self.effective_level.clone() {
-            writes.push((EFFORT_OPTION.to_owned(), level));
+            writes.push((self.settings.protocol.effort_option.clone(), level));
         }
         writes
     }
@@ -359,6 +403,7 @@ pub(crate) fn resolve_configure_target(
     current_base: &str,
     current_level: Option<&str>,
 ) -> Result<ConfigureTarget> {
+    let settings = crate::settings::load()?;
     let args = args.as_object().ok_or_else(|| {
         Error::new(
             ErrorCode::Invalid,
@@ -385,13 +430,22 @@ pub(crate) fn resolve_configure_target(
     };
     let level = match args.get("effort") {
         None | Some(Value::Null) => current_level.map(str::to_owned),
-        Some(Value::String(effort)) if QWEN_EFFORTS.contains(&effort.as_str()) => {
+        Some(Value::String(effort))
+            if settings
+                .dictionaries
+                .efforts
+                .iter()
+                .any(|known| known == effort) =>
+        {
             Some(effort.clone())
         }
         _ => {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Qwen Code configure effort must be none, low, medium, high, xhigh, or max",
+                format!(
+                    "Qwen Code configure effort {}",
+                    must_be(&settings.dictionaries.efforts)
+                ),
             ));
         }
     };
@@ -433,18 +487,25 @@ fn profile_fields(
     snapshot: &mut serde_json::Map<String, Value>,
 ) -> eliot_core::api::native_profile::NativeProfileResult<()> {
     use eliot_plugin::capabilities::{reject_unmapped_native_fields, validated_native_choice};
+    // The dictionaries are settings: a mode or effort the owner added
+    // under [harness.qwen-code] validates here without a rebuild. On a
+    // broken override the original dictionary keeps working and the
+    // fallible reads report the bad key.
+    let dictionaries = crate::settings::load_or_defaults().dictionaries;
+    let efforts: Vec<&str> = dictionaries.efforts.iter().map(String::as_str).collect();
+    let modes: Vec<&str> = dictionaries.modes.iter().map(String::as_str).collect();
     let effort = validated_native_choice(
         "effort",
         entry.effort,
-        &QWEN_EFFORTS,
-        "must be none, low, medium, high, xhigh, or max",
+        &efforts,
+        &must_be(&dictionaries.efforts),
         ErrorCode::ProfileError,
     )?;
     let mode = validated_native_choice(
         "mode",
         entry.mode,
-        &QWEN_MODES,
-        "must be plan, default, auto-edit, auto, or yolo",
+        &modes,
+        &must_be(&dictionaries.modes),
         ErrorCode::ProfileError,
     )?;
     let no_mapping = "Qwen Code has no mapping for this preset; use mode";

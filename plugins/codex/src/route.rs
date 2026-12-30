@@ -10,8 +10,6 @@ use std::{
     path::Path,
 };
 
-pub(super) const CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
-
 pub(super) enum CodexRoute {
     Direct,
     Responses(RouteBinding),
@@ -31,10 +29,10 @@ impl CodexRoute {
         Ok(Self::Responses(binding))
     }
 
-    pub(super) fn provider(&self) -> &str {
+    pub(super) fn provider(&self) -> String {
         match self {
-            Self::Direct => "openai",
-            Self::Responses(binding) => &binding.name,
+            Self::Direct => crate::settings::load_or_defaults().route.direct_provider,
+            Self::Responses(binding) => binding.name.clone(),
         }
     }
 
@@ -43,17 +41,28 @@ impl CodexRoute {
     }
 
     pub(super) fn args(&self) -> Result<Vec<OsString>> {
+        let settings = crate::settings::load()?;
         let mut args = Vec::new();
-        push_override(&mut args, "model_provider", quote(self.provider())?);
+        push_override(
+            &mut args,
+            &settings.launch.model_provider_key,
+            quote(&self.provider())?,
+        );
         match self {
-            Self::Direct => push_override(&mut args, "openai_base_url", quote(CHATGPT_BASE_URL)?),
+            Self::Direct => push_override(
+                &mut args,
+                &settings.launch.openai_base_url_key,
+                quote(&settings.route.chatgpt_base_url)?,
+            ),
             Self::Responses(binding) => {
                 let model_catalog_url = models_catalog_url(&binding.provider_base_url);
                 let mut provider = format!(
-                    "{{ name = {}, base_url = {}, model_catalog_url = {}, wire_api = \"responses\", requires_openai_auth = false",
+                    "{{ name = {}, base_url = {}, model_catalog_url = {}, wire_api = {}, requires_openai_auth = {}",
                     quote(&binding.name)?,
                     quote(&binding.provider_base_url)?,
                     quote(&model_catalog_url)?,
+                    quote(&settings.route.wire_api)?,
+                    settings.route.requires_openai_auth,
                 );
                 if let Some(name) = &binding.client_key_env_name {
                     provider.push_str(&format!(", env_key = {}", quote(name)?));
@@ -63,12 +72,12 @@ impl CodexRoute {
                 // splits override paths on literal dots before decoding.
                 push_override(
                     &mut args,
-                    "model_providers",
+                    &settings.launch.model_providers_key,
                     format!("{{ {} = {provider} }}", quote(&binding.name)?),
                 );
             }
         }
-        args.extend(["app-server", "--listen", "stdio://"].map(OsString::from));
+        args.extend(settings.launch.args.iter().map(OsString::from));
         Ok(args)
     }
 
@@ -133,22 +142,35 @@ pub(super) fn worker_overrides(
     limit: Option<u64>,
 ) -> Result<Vec<OsString>> {
     let mut args = Vec::new();
+    let settings = crate::settings::load()?;
     if let Some(limit) = limit {
-        push_override(&mut args, "project_doc_max_bytes", limit.to_string());
+        push_override(
+            &mut args,
+            &settings.launch.project_doc_max_bytes_key,
+            limit.to_string(),
+        );
     }
     for id in plugins {
-        push_override(&mut args, &format!("plugins.{id}.enabled"), "false".into());
+        push_override(
+            &mut args,
+            &format!("plugins.{id}{}", settings.launch.plugins_enabled_suffix),
+            settings.launch.disabled_value.clone(),
+        );
     }
     // Codex validates the transport even when disabling a server.
     for server in servers {
-        let key = format!("mcp_servers.{}", server.name);
+        let key = format!("{}{}", settings.launch.mcp_servers_prefix, server.name);
         if let Some(command) = &server.command {
             push_override(&mut args, &format!("{key}.command"), quote(command)?);
         }
         if let Some(url) = &server.url {
             push_override(&mut args, &format!("{key}.url"), quote(url)?);
         }
-        push_override(&mut args, &format!("{key}.enabled"), "false".into());
+        push_override(
+            &mut args,
+            &format!("{key}{}", settings.launch.plugins_enabled_suffix),
+            settings.launch.disabled_value.clone(),
+        );
     }
     Ok(args)
 }
@@ -163,21 +185,36 @@ fn env_name_matches(actual: &OsStr, expected: &str) -> bool {
 }
 
 pub(super) fn push_override(args: &mut Vec<OsString>, key: &str, value: String) {
-    args.push(OsString::from("-c"));
+    args.push(OsString::from(
+        crate::settings::load_or_defaults().launch.config_flag,
+    ));
     args.push(OsString::from(format!("{key}={value}")));
 }
 
 fn models_catalog_url(provider_base_url: &str) -> String {
-    format!("{}/models", provider_base_url.trim_end_matches('/'))
+    format!(
+        "{}{}",
+        provider_base_url.trim_end_matches('/'),
+        crate::settings::load_or_defaults().route.models_suffix
+    )
 }
 
 pub(super) fn native_subagents_argv(native_subagents: Option<&str>) -> Vec<OsString> {
-    if native_subagents == Some("allow") {
+    let settings = crate::settings::load_or_defaults();
+    if native_subagents == Some(&settings.launch.native_subagents_allow) {
         return Vec::new();
     }
     let mut args = Vec::with_capacity(4);
-    push_override(&mut args, "agents.enabled", "false".to_owned());
-    push_override(&mut args, "features.multi_agent_v2", "false".to_owned());
+    push_override(
+        &mut args,
+        &settings.launch.agents_enabled_key,
+        settings.launch.disabled_value.clone(),
+    );
+    push_override(
+        &mut args,
+        &settings.launch.multi_agent_v2_key,
+        settings.launch.disabled_value.clone(),
+    );
     args
 }
 
@@ -211,23 +248,39 @@ pub(super) fn agent_mcp(
 ) -> Result<Vec<OsString>> {
     let mut mcp_override = Vec::new();
     let scope_dir = quote_path(data_dir)?;
+    let settings = crate::settings::load()?;
+    let m = &settings.agent_mcp;
     let server = if let Some(url) = agent_mcp_url {
         format!(
-            "{{ enabled = true, url = {}, bearer_token_env_var = \"ELIOT_AGENT_TOKEN\", http_headers = {{ \"x-eliot-agent-id\" = {}, \"x-eliot-agent-generation\" = {} }}, tools = {{ swarm_run = {{ approval_mode = \"approve\" }} }} }}",
+            "{{ enabled = true, url = {}, bearer_token_env_var = {}, http_headers = {{ {} = {}, {} = {} }}, tools = {{ {} = {{ approval_mode = {} }} }} }}",
             quote(url)?,
+            quote(&m.token_env)?,
+            quote(&m.id_header)?,
             quote(&params.agent_id)?,
+            quote(&m.generation_header)?,
             quote(&params.generation.to_string())?,
+            m.tool,
+            quote(&m.approval_mode)?,
         )
     } else {
         format!(
-            "{{ enabled = true, command = {}, args = [\"mcp\", \"--require-agent\", \"--data-dir\", {scope_dir}], env = {{ ELIOT_AGENT_DATA_DIR = {scope_dir} }}, env_vars = [\"ELIOT_AGENT_ID\", \"ELIOT_AGENT_GENERATION\", \"ELIOT_AGENT_TOKEN\"], cwd = {}, tools = {{ swarm_run = {{ approval_mode = \"approve\" }} }} }}",
+            "{{ enabled = true, command = {}, args = [{}, {}, {}, {scope_dir}], env = {{ {} = {scope_dir} }}, env_vars = [{}, {}, {}], cwd = {}, tools = {{ {} = {{ approval_mode = {} }} }} }}",
             quote_path(swarm_executable)?,
+            quote(&m.subcommand)?,
+            quote(&m.require_agent_flag)?,
+            quote(&m.data_dir_flag)?,
+            m.data_dir_env,
+            quote(&m.agent_id_env)?,
+            quote(&m.generation_env)?,
+            quote(&m.agent_token_env)?,
             quote_path(cwd)?,
+            m.tool,
+            quote(&m.approval_mode)?,
         )
     };
     push_override(
         &mut mcp_override,
-        &format!("mcp_servers.{server_name}"),
+        &format!("{}{server_name}", settings.launch.mcp_servers_prefix),
         server,
     );
     Ok(mcp_override)

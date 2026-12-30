@@ -30,20 +30,18 @@ use serde_json::Value;
 use tokio::process::Command;
 use tokio::time::Instant;
 
-/// Maximum catalogue ids, mirroring `MAX_HARNESS_MODELS` in Core.
-pub(crate) const MAX_MODELS: usize = 1024;
-
 /// Read canonical CLI membership in the order reported by the installed native binary.
 pub(crate) async fn run_canonical_models(
     program: &OsStr,
     deadline: Instant,
     context: &ReaderContext<'_>,
 ) -> Result<Vec<String>> {
+    let settings = crate::settings::load()?;
     let mut command = context.command(program);
-    command.args(["models", "--standalone"]);
+    command.args(&settings.models.canonical_args);
     let text = run_bounded_utf8(
         command,
-        512 * 1024,
+        settings.models.canonical_max_bytes,
         deadline,
         &BoundedReadLabels {
             start: "OpenCode models could not start",
@@ -62,7 +60,7 @@ pub(crate) async fn run_canonical_models(
             ));
         }
         ids.push(id.to_owned());
-        if ids.len() > MAX_MODELS {
+        if ids.len() > settings.models.max_models {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "OpenCode models catalogue exceeds 1024 entries",
@@ -71,19 +69,6 @@ pub(crate) async fn run_canonical_models(
     }
     Ok(ids)
 }
-
-/// Exact argv for the read-only native model inventory. OpenCode runs this
-/// against the reader's config, selected store and environment.
-pub(crate) fn model_list_argv() -> [&'static str; 3] {
-    ["api", "model.list", "--standalone"]
-}
-
-/// Output cap for the metadata read: the observed inventory is ~320 KiB
-/// UTF-8 (425 entries), so 2 MiB leaves headroom while bounding a
-/// misbehaving child.
-pub(crate) const MAX_MODEL_LIST_BYTES: usize = 2 * 1024 * 1024;
-
-use crate::local_provider::MAX_VARIANTS_PER_MODEL;
 
 /// One catalogue model's presentation label and selectable variant ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,7 +119,7 @@ impl ReaderContext<'_> {
 
 /// Run the frozen native exe with exact argv `api model.list --standalone` and return
 /// one entry per reported model with metadata, in wire
-/// order. Bounded by `deadline` and [`MAX_MODEL_LIST_BYTES`]; like
+/// order. Bounded by `deadline` and the configured cap; like
 /// [`run_models`] this is read-only (no session, no inference) and any
 /// failure is a static typed string naming the `model.list` surface. The
 /// daemon closes this reader's whole family before deciding whether an
@@ -144,11 +129,12 @@ pub(crate) async fn run_model_metadata(
     deadline: Instant,
     context: &ReaderContext<'_>,
 ) -> Result<Vec<NativeModelMetadata>> {
+    let settings = crate::settings::load()?;
     let mut command = context.command(program);
-    command.args(model_list_argv());
+    command.args(&settings.models.list_args);
     let text = run_bounded_utf8(
         command,
-        MAX_MODEL_LIST_BYTES,
+        settings.models.list_max_bytes,
         deadline,
         &BoundedReadLabels {
             start: "OpenCode model.list could not start",
@@ -167,6 +153,8 @@ pub(crate) async fn run_model_metadata(
 /// `variants` to selectable ids in wire order. Entries with an unusable
 /// identity are skipped.
 pub(crate) fn parse_model_list_output(text: &str) -> Result<Vec<NativeModelMetadata>> {
+    let settings = crate::settings::load()?;
+    let m = &settings.models;
     let value: Value = serde_json::from_str(text).map_err(|_| {
         Error::new(
             ErrorCode::NativeReadback,
@@ -174,7 +162,7 @@ pub(crate) fn parse_model_list_output(text: &str) -> Result<Vec<NativeModelMetad
         )
     })?;
     let items = value
-        .get("data")
+        .get(m.data_field.as_str())
         .unwrap_or(&value)
         .as_array()
         .ok_or_else(|| {
@@ -183,7 +171,7 @@ pub(crate) fn parse_model_list_output(text: &str) -> Result<Vec<NativeModelMetad
                 "OpenCode model.list metadata was unreadable",
             )
         })?;
-    if items.len() > MAX_MODELS {
+    if items.len() > m.max_models {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "OpenCode model.list catalogue exceeds 1024 entries",
@@ -192,7 +180,7 @@ pub(crate) fn parse_model_list_output(text: &str) -> Result<Vec<NativeModelMetad
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
         let provider = item
-            .get("providerID")
+            .get(m.provider_id_field.as_str())
             .and_then(Value::as_str)
             .filter(|provider| !provider.is_empty());
         let id = item
@@ -209,12 +197,16 @@ pub(crate) fn parse_model_list_output(text: &str) -> Result<Vec<NativeModelMetad
             continue;
         }
         let display_name = item
-            .get("name")
+            .get(m.name_field.as_str())
             .and_then(Value::as_str)
             .and_then(native_model_display_name)
             .map(str::to_owned);
-        let variants = item.get("variants").and_then(Value::as_array);
-        if variants.is_some_and(|variants| variants.len() > MAX_VARIANTS_PER_MODEL) {
+        let variants = item
+            .get(m.variants_field.as_str())
+            .and_then(Value::as_array);
+        if variants
+            .is_some_and(|variants| variants.len() > settings.local_provider.max_variants_per_model)
+        {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "OpenCode model.list reports too many variants",
@@ -224,12 +216,12 @@ pub(crate) fn parse_model_list_output(text: &str) -> Result<Vec<NativeModelMetad
             let mut ids = Vec::with_capacity(variants.len());
             for variant in variants {
                 let Some(variant) = variant
-                    .get("id")
+                    .get(m.variant_id_field.as_str())
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|variant| {
                         !variant.is_empty()
-                            && variant.len() <= 128
+                            && variant.len() <= m.max_variant_id_bytes
                             && !variant.chars().any(char::is_control)
                             && !variant.chars().any(char::is_whitespace)
                     })

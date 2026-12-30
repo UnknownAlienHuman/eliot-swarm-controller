@@ -14,4 +14,5 @@ eliot-plugin.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+toml.workspace = true
 ulid.workspace = true

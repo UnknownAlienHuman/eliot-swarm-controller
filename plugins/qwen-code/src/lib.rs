@@ -5,6 +5,7 @@
 pub mod capabilities;
 pub mod install;
 mod profile;
+pub mod settings;
 mod vendor;
 
 /// Serve the Qwen Code plugin over stdio.
@@ -20,5 +21,3 @@ pub async fn run_attached_qwen_code(
 ) -> eliot_core::Result<()> {
     eliot_plugin::acp::host::run_attached_runtime(&vendor::VENDOR, binding, requests, daemon).await
 }
-
-pub use profile::{QWEN_EFFORTS, QWEN_MODES};

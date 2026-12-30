@@ -71,7 +71,7 @@ pub(crate) use readback::{find_owned_turn, find_task_detector_turn, read_owned_t
 use crate::discovery::collect_model_pages as discover_models;
 use agent_runtime::{AgentSession, SessionPhase, discard_failed_start, runtime_connection_closed};
 use agent_start::PreparedThread;
-use dispatch::{CodexPlugin, Initialized, RPC_TIMEOUT, wait_events};
+use dispatch::{CodexPlugin, Initialized, rpc_timeout, wait_events};
 use native_setup::{
     SelectedModel, profile_cyber_access_program, require_cyber_access_program,
     verify_catalogue_effort,

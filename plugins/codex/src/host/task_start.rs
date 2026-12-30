@@ -69,7 +69,7 @@ impl TaskSession {
             return Ok(());
         };
         if self.completed_turn.borrow().as_ref() != Some(&turn_id) {
-            let until = Instant::now() + RPC_TIMEOUT;
+            let until = Instant::now() + rpc_timeout();
             let params = json!({"threadId":self.native_ref,"turnId":turn_id});
             self.fact_sink
                 .retain(
@@ -82,7 +82,16 @@ impl TaskSession {
                 .begin_interrupt(&stop.op_id, stop.rev, &params)
                 .await?
             {
-                let _ = self.client.call("turn/interrupt", params, until).await;
+                let _ = self
+                    .client
+                    .call(
+                        &crate::settings::load_or_defaults()
+                            .protocol
+                            .turn_interrupt_method,
+                        params,
+                        until,
+                    )
+                    .await;
             }
             timeout_at(
                 until,
@@ -201,7 +210,7 @@ impl CodexPlugin {
             resume,
         );
         let response = client
-            .call(thread_method, thread_params, Instant::now() + RPC_TIMEOUT)
+            .call(thread_method, thread_params, Instant::now() + rpc_timeout())
             .await?;
 
         let thread = fields.check_thread(&response, &selected, &route, &workspace, resume)?;
@@ -210,7 +219,7 @@ impl CodexPlugin {
         // separate managed reporting path is usable before sending Task input.
         // Concurrent launches can leave the stdio bridge starting for several
         // seconds. Use the shared inventory settle cap within the RPC budget.
-        settle_readiness(Instant::now() + RPC_TIMEOUT, async |deadline| {
+        settle_readiness(Instant::now() + rpc_timeout(), async |deadline| {
             // The final settle observation may land exactly at the cap. Keep
             // the pending evidence instead of dispatching an expired RPC.
             if Instant::now() >= deadline {
@@ -245,7 +254,7 @@ impl CodexPlugin {
             initialized.credential.clone(),
             peer.clone(),
             attachment.peer.clone(),
-            RPC_TIMEOUT,
+            rpc_timeout(),
             "Codex",
         );
         let fact_sink = std::sync::Arc::new(TaskFactSink {

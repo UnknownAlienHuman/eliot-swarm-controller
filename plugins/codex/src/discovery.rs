@@ -21,16 +21,19 @@ use std::{path::Path, time::Duration};
 use tokio::time::Instant;
 
 pub(crate) async fn initialize(client: &NativeClient) -> Result<NativeInitializeResponse> {
+    let settings = crate::settings::load()?;
     let response = client
         .call_unbounded(
-            "initialize",
+            &settings.protocol.initialize_method,
             json!({
-                "clientInfo":{"name":"eliot","version":env!("CARGO_PKG_VERSION")},
+                "clientInfo":{"name":settings.protocol.client_name,"version":env!("CARGO_PKG_VERSION")},
                 "capabilities":{"experimentalApi":true}
             }),
         )
         .await?;
-    client.notify_unbounded("initialized", None).await?;
+    client
+        .notify_unbounded(&settings.protocol.initialized_notification, None)
+        .await?;
     decode(&response, "Invalid Codex initialize response")
 }
 
@@ -51,14 +54,22 @@ impl Reader {
         })
     }
     pub async fn finish(mut self) -> Result<Vec<String>> {
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now()
+            + Duration::from_secs(
+                crate::settings::load_or_defaults()
+                    .timeouts
+                    .reader_finish_secs,
+            );
         self.process.terminate(false, until).await?;
         self.process.await_output_drained(until).await?;
         let mut frames = self.process.take_frames()?;
         let mut deleted = Vec::new();
         while let Some(frame) = frames.try_recv() {
             if let NativeFrame::Notification { method, params } = frame
-                && method == "thread/deleted"
+                && method
+                    == crate::settings::load_or_defaults()
+                        .protocol
+                        .thread_deleted_event
                 && let Some(id) = params["threadId"].as_str()
             {
                 deleted.push(id.to_owned());
@@ -69,7 +80,10 @@ impl Reader {
     pub async fn config(&self, cwd: &Path) -> Result<Value> {
         let response = self
             .client
-            .call_unbounded("config/read", json!({"cwd":cwd}))
+            .call_unbounded(
+                &crate::settings::load()?.protocol.config_read_method,
+                json!({"cwd":cwd}),
+            )
             .await?;
         Ok(response["config"].clone())
     }
@@ -79,9 +93,10 @@ impl Reader {
                 .map_err(|e| Error::new(ErrorCode::NativeScopeUnverified, e.to_string()))
         };
         let home = canonical(Path::new(&self.home))?;
-        let root = match config["sqlite_home"]
+        let settings = crate::settings::load_or_defaults();
+        let root = match config[&settings.files.sqlite_home_key]
             .as_str()
-            .or_else(|| env["CODEX_SQLITE_HOME"].as_str())
+            .or_else(|| env[&settings.files.sqlite_home_env].as_str())
         {
             Some(root) => canonical(&cwd.join(root))?,
             None => home.clone(),
@@ -93,9 +108,10 @@ impl Reader {
             native_scope(&home)
         } else {
             format!(
-                "codex-store:v1:{}",
+                "{}{}",
+                settings.protocol.store_scope_prefix,
                 fingerprint(
-                    json!({"domain":"eliot/codex/discovery/store-scope/v1","home":home,"store":root})
+                    json!({"domain":settings.protocol.store_scope_domain,"home":home,"store":root})
                 )?
             )
         };
@@ -113,9 +129,13 @@ pub(crate) fn pinned_launch(launch: &NativeLaunch, root: &Path) -> Result<Native
         root.to_str()
             .ok_or_else(|| Error::new(ErrorCode::Invalid, "Invalid Codex store path"))?,
     );
+    let settings = crate::settings::load()?;
     launch.args.splice(
         ..0,
-        ["-c".into(), format!("sqlite_home={}", json!(root)).into()],
+        [
+            settings.launch.config_flag.clone().into(),
+            format!("{}={}", settings.files.sqlite_home_key, json!(root)).into(),
+        ],
     );
     Ok(launch)
 }
@@ -125,9 +145,10 @@ pub(crate) fn pinned_launch_for_binding(
     binding: &NativeStoreBinding,
 ) -> Result<NativeLaunch> {
     let mut launch = pinned_launch(launch, Path::new(&binding.root))?;
+    let settings = crate::settings::load_or_defaults();
     for (key, path) in [
-        ("CODEX_HOME", &binding.home),
-        ("CODEX_SQLITE_HOME", &binding.root),
+        (settings.files.home_env.as_str(), &binding.home),
+        (settings.files.sqlite_home_env.as_str(), &binding.root),
     ] {
         launch
             .environment
@@ -171,10 +192,11 @@ pub(crate) async fn collect_model_pages(client: &NativeClient) -> Result<Vec<Nat
     let mut models = Vec::new();
     let mut cursor = None;
     loop {
+        let settings = crate::settings::load()?;
         let reply = client
             .call_unbounded(
-                "model/list",
-                json!({"cursor":cursor,"limit":100,"includeHidden":true}),
+                &settings.protocol.model_list_method,
+                json!({"cursor":cursor,"limit":settings.models.list_limit,"includeHidden":settings.models.include_hidden}),
             )
             .await?;
         let page: NativeModelListResponse = decode(&reply, "Invalid Codex model list")?;
@@ -187,8 +209,9 @@ pub(crate) async fn collect_model_pages(client: &NativeClient) -> Result<Vec<Nat
 }
 
 pub(crate) async fn quota(client: &NativeClient) -> Result<Value> {
+    let settings = crate::settings::load()?;
     let mut rates = client
-        .call_unbounded("account/rateLimits/read", json!({}))
+        .call_unbounded(&settings.protocol.rate_limits_method, json!({}))
         .await?;
     if let Some(fields) = rates.as_object_mut() {
         fields.retain(|k, _| {
@@ -201,7 +224,9 @@ pub(crate) async fn quota(client: &NativeClient) -> Result<Value> {
             )
         });
     }
-    if let Ok(usage) = client.call_unbounded("account/usage/read", json!({})).await
+    if let Ok(usage) = client
+        .call_unbounded(&settings.protocol.usage_method, json!({}))
+        .await
         && let Some(summary) = usage["summary"].as_object()
     {
         let mut tokens = json!({});
@@ -238,8 +263,9 @@ pub(crate) async fn discover(
     if params.native_scope.is_some_and(|s| s != scope) {
         return Err(Error::new(ErrorCode::ScopeMismatch, "Codex store changed"));
     }
-    let response=client.call_unbounded("thread/list",json!({"cursor":params.cursor,"limit":params.limit,"sortKey":"updated_at","sortDirection":"desc",
-    "sourceKinds":["cli","vscode","exec","appServer","subAgent","subAgentReview","subAgentCompact","subAgentThreadSpawn","subAgentOther","unknown"],
+    let settings = crate::settings::load()?;
+    let response=client.call_unbounded(&settings.protocol.thread_list_method,json!({"cursor":params.cursor,"limit":params.limit,"sortKey":settings.dictionaries.sort_key,"sortDirection":settings.dictionaries.sort_direction,
+    "sourceKinds":settings.dictionaries.source_kinds,
     "modelProviders":[],"archived":params.archived,"useStateDbOnly":true})).await?;
     let page: NativeThreadListResponse = decode(&response, "Invalid Codex thread list")?;
     let subjects = page
@@ -275,10 +301,13 @@ fn observed_state(status: NativeDiscoveryStatus) -> &'static str {
     match status {
         NativeDiscoveryStatus::Idle => "idle",
         NativeDiscoveryStatus::Active { active_flags } => {
-            if active_flags
-                .iter()
-                .any(|flag| !matches!(flag.as_str(), "waitingOnApproval" | "waitingOnUserInput"))
-            {
+            if active_flags.iter().any(|flag| {
+                !crate::settings::load_or_defaults()
+                    .dictionaries
+                    .active_waiting_flags
+                    .iter()
+                    .any(|waiting| waiting == flag)
+            }) {
                 "unknown"
             } else if active_flags.is_empty() {
                 "busy"
@@ -327,9 +356,9 @@ pub(crate) fn quota_observation(
     // A notification describes one limit snapshot, not the reader's exact
     // model table. Only the account bucket identifies these two windows.
     if rates["normalModelSlug"].is_string()
-        || rates
-            .get("limitId")
-            .is_some_and(|id| id.as_str() != Some("codex"))
+        || rates.get("limitId").is_some_and(|id| {
+            id.as_str() != Some(crate::settings::load_or_defaults().install.name.as_str())
+        })
     {
         return None;
     }

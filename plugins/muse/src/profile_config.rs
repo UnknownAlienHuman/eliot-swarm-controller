@@ -25,10 +25,16 @@ fn fields(
     entry: &NativeProfileInput<'_>,
     snapshot: &mut JsonMap<String, Value>,
 ) -> NativeProfileResult<()> {
+    // The dictionaries are settings: a mode the owner added under
+    // [harness.muse] validates here without a rebuild. On a broken
+    // override the original dictionary keeps working and the fallible
+    // reads report the bad key.
+    let dictionaries = crate::settings::load_or_defaults().dictionaries;
+    let approvals: Vec<&str> = dictionaries.approvals.iter().map(String::as_str).collect();
     let approval = validated_native_choice(
         "approval",
         entry.approval,
-        &MUSE_APPROVALS,
+        &approvals,
         "must be allowAll, promptUnmatched, onRequest or denyUnmatched",
         ErrorCode::ProfileError,
     )?;
@@ -37,10 +43,15 @@ fn fields(
         entry.collaboration_mode.is_some(),
         "the Muse slice has no collaboration preset mapping",
     )])?;
+    let permission_values: Vec<&str> = dictionaries
+        .permissions
+        .iter()
+        .map(String::as_str)
+        .collect();
     let permissions = validated_native_choice(
         "permissions",
         entry.permissions,
-        &MUSE_PERMISSIONS.map(SandboxPermissions::as_str),
+        &permission_values,
         "the Muse slice supports only workspace-write or danger-full-access",
         ErrorCode::Unsupported,
     )?
@@ -77,12 +88,3 @@ fn fields(
     );
     Ok(())
 }
-
-/// Muse `approval` modes.
-pub const MUSE_APPROVALS: [&str; 4] = ["onRequest", "promptUnmatched", "denyUnmatched", "allowAll"];
-
-/// Muse `permissions`: the subset of the Codex sandbox modes Muse maps.
-pub const MUSE_PERMISSIONS: [SandboxPermissions; 2] = [
-    SandboxPermissions::WorkspaceWrite,
-    SandboxPermissions::DangerFullAccess,
-];

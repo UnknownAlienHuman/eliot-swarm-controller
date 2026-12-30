@@ -22,15 +22,12 @@ use serde_json::Value;
 
 use eliot_plugin::owner_scan as shared_scan;
 
-/// Inherited project config file names the installed server merges, in
-/// read order. Every inherited layer below carries these same file names;
-/// the global/user layers stay neutralized by the isolated per-Agent XDG
-/// roots (verified on 2.2.7).
-pub const PROJECT_CONFIG_FILES: &[&str] = &["opencode.json", "opencode.jsonc"];
-/// Bound on inherited layers walked outward from the workspace. Real trees
-/// are shallow; this only caps degenerate depths so the pre-spawn scan
-/// stays bounded alongside the per-file and total-entry bounds.
-pub const MAX_PROJECT_ANCESTORS: usize = 32;
+// Inherited project config file names the installed server merges are
+// the `files.project_config_files` settings (harness-defaults.toml), in
+// read order; the ancestor bound is `files.max_project_ancestors`. Every
+// inherited layer below carries these same file names; the global/user
+// layers stay neutralized by the isolated per-Agent XDG roots (verified
+// on 2.2.7).
 
 /// Bound for one project config file read: far above real configs, small
 /// enough to keep the pre-spawn scan bounded. Larger, unreadable or
@@ -62,11 +59,12 @@ pub struct ProjectMcpEntry {
 /// (JSONC: comments and trailing commas tolerated) or the start fails
 /// closed with the layer named.
 pub fn scan_project_mcp(workspace: &Path) -> Result<Vec<ProjectMcpEntry>> {
+    let max_ancestors = crate::settings::load()?.files.max_project_ancestors;
     let mut entries = Vec::new();
     let mut layer: Option<&Path> = Some(workspace);
     let mut depth = 0usize;
     while let Some(dir) = layer {
-        if depth > MAX_PROJECT_ANCESTORS {
+        if depth > max_ancestors {
             // Degenerate depth with ancestors still unscanned: succeeding
             // silently would bless layers the scan never saw, so the start
             // fails closed with the bound named.
@@ -92,20 +90,22 @@ pub fn scan_project_mcp(workspace: &Path) -> Result<Vec<ProjectMcpEntry>> {
 /// `.opencode/` project directory. Labels name the layer relative to the
 /// workspace, so a refusal points at the exact file.
 fn scan_layer(dir: &Path, depth: usize, entries: &mut Vec<ProjectMcpEntry>) -> Result<()> {
+    let files = crate::settings::load()?;
+    let project_dir = files.files.project_dir.clone();
     let prefix = "../".repeat(depth);
-    for &file in PROJECT_CONFIG_FILES {
+    for file in &files.files.project_config_files {
         let label = if depth == 0 {
-            file.to_owned()
+            file.clone()
         } else {
             format!("{prefix}{file}")
         };
         read_layer_file(&dir.join(file), label, entries)?;
         let project_label = if depth == 0 {
-            format!(".opencode/{file}")
+            format!("{project_dir}/{file}")
         } else {
-            format!("{prefix}.opencode/{file}")
+            format!("{prefix}{project_dir}/{file}")
         };
-        read_layer_file(&dir.join(".opencode").join(file), project_label, entries)?;
+        read_layer_file(&dir.join(&project_dir).join(file), project_label, entries)?;
     }
     Ok(())
 }

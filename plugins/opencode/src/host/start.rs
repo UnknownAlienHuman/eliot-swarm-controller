@@ -25,6 +25,7 @@ use std::{fs, path::PathBuf};
 use tokio::time::Instant;
 
 struct Plan {
+    settings: crate::settings::OpencodeSettings,
     launch: NativeLaunch,
     policy: SecretPolicy,
     model: Option<String>,
@@ -55,6 +56,7 @@ fn invalid(message: &str) -> Error {
 }
 
 pub(super) fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
+    let settings = crate::settings::load()?;
     let params = input.params;
     ensure_no_start_input(params, LABEL)?;
     let task = input.task.is_some();
@@ -65,7 +67,7 @@ pub(super) fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
             params.source_plan.as_ref(),
         )?;
     }
-    let profile = frozen_start_profile(params, LABEL, "opencode")?;
+    let profile = frozen_start_profile(params, LABEL, &settings.auth.integration)?;
     let program = frozen_start_program(profile, LABEL)?;
     let cwd = without_verbatim_prefix(&frozen_start_workspace(params, LABEL)?);
     let mcp_policy = mcp::policy_from_snapshot(profile)?;
@@ -108,7 +110,7 @@ pub(super) fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
     }
     let provider = models::start_local_provider(profile)?;
     let pass = profile.get("pass_env");
-    if eliot_plugin::session::is_passed_env("OPENCODE_CONFIG_CONTENT", pass) {
+    if eliot_plugin::session::is_passed_env(&settings.env.config_content, pass) {
         return Err(invalid(
             "OpenCode pass_env cannot include OPENCODE_CONFIG_CONTENT; Swarm owns the isolated configuration",
         ));
@@ -139,7 +141,7 @@ pub(super) fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
         .ok_or_else(|| invalid("OpenCode store root has no data directory"))?
         .to_owned();
     let data_dir = stable_store_dir(store_root, &params.agent_id)?;
-    let config_root = input.root.join("config");
+    let config_root = input.root.join(&settings.files.private_config_dir);
     let retained = agent_resume_subject(params, LABEL)?;
     let (scope, resume) = input
         .task
@@ -196,32 +198,35 @@ pub(super) fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
         SwarmMcp::require(&bridge.variables, &params.agent_id, params.generation)?.entry()?
     };
     let config = provider_config(model.as_deref(), provider.as_ref());
+    let e = &settings.env;
     env.variables.retain(|(k, _)| {
         let key = k.to_string_lossy().to_ascii_uppercase();
-        !(key == "XDG_CONFIG_HOME"
-            || (store != SessionStore::Native
-                && matches!(key.as_str(), "XDG_DATA_HOME" | "OPENCODE_DB"))
-            || matches!(
-                key.as_str(),
-                "OPENCODE_CONFIG"
-                    | "OPENCODE_CONFIG_DIR"
-                    | "OPENCODE_CONFIG_CONTENT"
-                    | "OPENCODE_CONFIG_PROJECT_DISABLE"
-            ))
+        !(key == e.xdg_config_home
+            || (store != SessionStore::Native && (key == e.xdg_data_home || key == e.database))
+            || key == e.config
+            || key == e.config_dir
+            || key == e.config_content
+            || key == e.project_disable)
     });
     env.variables
-        .push(("XDG_CONFIG_HOME".into(), config_root.clone().into()));
+        .push((e.xdg_config_home.clone().into(), config_root.clone().into()));
     if let Some(home) = store.data_home(&data_dir) {
-        env.variables.push(("XDG_DATA_HOME".into(), home.into()));
+        env.variables
+            .push((e.xdg_data_home.clone().into(), home.into()));
     }
     if let Some(db) = &database {
-        env.variables.push(("OPENCODE_DB".into(), db.into()));
-        env.variables
-            .push(("XDG_STATE_HOME".into(), db.with_extension("state").into()));
+        env.variables.push((e.database.clone().into(), db.into()));
+        env.variables.push((
+            e.xdg_state_home.clone().into(),
+            db.with_extension(&settings.files.store_state_extension)
+                .into(),
+        ));
     }
     if provider.is_some() || audit {
-        env.variables
-            .push(("OPENCODE_CONFIG_PROJECT_DISABLE".into(), "1".into()));
+        env.variables.push((
+            e.project_disable.clone().into(),
+            e.project_disable_value.clone().into(),
+        ));
     }
     if deny {
         // Inline permissions follow the project layer.
@@ -230,16 +235,24 @@ pub(super) fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
         if audit {
             guard["permissions"] = json!([{"action":"*","resource":"*","effect":"deny"},{"action":"read","resource":".","effect":"allow"}]);
         }
-        env.variables
-            .push(("OPENCODE_CONFIG_CONTENT".into(), guard.to_string().into()));
+        env.variables.push((
+            settings.env.config_content.clone().into(),
+            guard.to_string().into(),
+        ));
     }
     let launch = NativeLaunch {
         program,
-        args: vec!["acp".into()],
+        args: settings
+            .launch
+            .args
+            .iter()
+            .map(|arg| arg.as_str().into())
+            .collect(),
         cwd,
         environment: env.variables,
     };
     Ok(Box::new(Plan {
+        settings,
         launch,
         policy: SecretPolicy::new(env.secrets),
         model,
@@ -278,7 +291,7 @@ impl AcpPlan for Plan {
     }
     fn prepare(&mut self, deadline: Instant) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            let config = self.config_root.join("opencode");
+            let config = self.config_root.join(&self.settings.files.config_dir_name);
             let io = |_| {
                 Error::new(
                     ErrorCode::NativeSpawn,
@@ -287,12 +300,18 @@ impl AcpPlan for Plan {
             };
             fs::create_dir_all(&config).map_err(io)?;
             fs::create_dir_all(&self.data_dir).map_err(io)?;
-            fs::write(config.join("opencode.jsonc"), self.config.to_string()).map_err(io)?;
+            fs::write(
+                config.join(&self.settings.files.config_file),
+                self.config.to_string(),
+            )
+            .map_err(io)?;
             if !self.audit {
                 if let Some(rules) = &self.rules {
-                    fs::write(config.join("AGENTS.md"), rules).map_err(io)?;
+                    fs::write(config.join(&self.settings.files.agents_file), rules).map_err(io)?;
                 }
-                let target = config.join("skills").join(skill::SKILL_NAME);
+                let target = config
+                    .join(&self.settings.files.skills_dir)
+                    .join(skill::SKILL_NAME);
                 fs::create_dir_all(&target).map_err(io)?;
                 for file in [skill::SKILL_FILE, skill::SKILL_REFERENCE_FILE] {
                     let text =
@@ -324,9 +343,14 @@ impl AcpPlan for Plan {
                 .await?;
             self.verify_configuration(&context, deadline).await?;
             if let Some(modes) = &mut self.guarded_modes {
-                let agents =
-                    read_policy(&context, &self.launch.program, "debug", "agents", deadline)
-                        .await?;
+                let agents = read_policy(
+                    &context,
+                    &self.launch.program,
+                    &self.settings.launch.debug_group,
+                    &self.settings.launch.agents_operation,
+                    deadline,
+                )
+                .await?;
                 for agent in agents {
                     if agent["mode"] == "subagent" || agent["hidden"] == true {
                         continue;
@@ -394,12 +418,12 @@ impl AcpPlan for Plan {
                 .find(|o| o.id == id)
                 .and_then(|o| o.current_value_str())
         };
-        let model =
-            current("model").ok_or_else(|| invalid("OpenCode omitted the model selector"))?;
+        let model = current(&self.settings.launch.model_option)
+            .ok_or_else(|| invalid("OpenCode omitted the model selector"))?;
         let deny_verified = if let Some(verified) = &self.guarded_modes {
             let mode = options
                 .iter()
-                .find(|option| option.id == "mode")
+                .find(|option| option.id == self.settings.launch.mode_option)
                 .ok_or_else(|| invalid("OpenCode omitted the agent selector"))?;
             let offered = mode.option_values();
             if offered.is_empty()
@@ -423,7 +447,7 @@ impl AcpPlan for Plan {
             vec![InjectPoint::NextInput]
         };
         Ok(
-            json!({"model":model,"thought_level":current("effort"),"cwd":self.launch.cwd,
+            json!({"model":model,"thought_level":current(&self.settings.launch.effort_option),"cwd":self.launch.cwd,
             "context_points":points,"native_subagents":if deny_verified{"deny"}else{"allow"},
             "goal_audit_read_only":self.audit,"goal_audit_read_only_verified":self.audit && deny_verified,
             "native_subagents_verified":deny_verified,"mcp_policy":self.mcp_policy.as_str(),
@@ -433,9 +457,9 @@ impl AcpPlan for Plan {
     }
     fn config_writes(&self) -> Vec<(String, String)> {
         [
-            ("model", &self.model),
-            ("effort", &self.effort),
-            ("mode", &self.agent),
+            (self.settings.launch.model_option.as_str(), &self.model),
+            (self.settings.launch.effort_option.as_str(), &self.effort),
+            (self.settings.launch.mode_option.as_str(), &self.agent),
         ]
         .into_iter()
         .filter_map(|(k, v)| v.clone().map(|x| (k.to_owned(), x)))
@@ -460,7 +484,14 @@ impl Plan {
         context: &ReaderContext<'_>,
         until: Instant,
     ) -> Result<()> {
-        let docs = read_policy(context, &self.launch.program, "api", "config.get", until).await?;
+        let docs = read_policy(
+            context,
+            &self.launch.program,
+            &self.settings.launch.api_group,
+            &self.settings.launch.config_get_operation,
+            until,
+        )
+        .await?;
         let executable =
             std::env::current_exe().map_err(|_| invalid("Swarm executable unavailable"))?;
         let mut own_config = false;
@@ -471,7 +502,10 @@ impl Plan {
             own_config |= doc["path"].as_str().is_some_and(|path| {
                 eliot_plugin::session::paths_equal(
                     std::path::Path::new(path),
-                    &self.config_root.join("opencode/opencode.jsonc"),
+                    &self
+                        .config_root
+                        .join(&self.settings.files.config_dir_name)
+                        .join(&self.settings.files.config_file),
                 )
             });
             let info = &doc["info"];
@@ -535,11 +569,12 @@ async fn read_policy(
     until: Instant,
 ) -> Result<Vec<Value>> {
     use eliot_plugin::native_cli::{BoundedReadLabels, run_bounded_utf8};
+    let settings = crate::settings::load()?;
     let mut command = context.command(program);
-    command.args([group, operation, "--standalone"]);
+    command.args([group, operation, settings.launch.standalone_flag.as_str()]);
     let raw = run_bounded_utf8(
         command,
-        crate::project_mcp::MAX_PROJECT_CONFIG_BYTES,
+        eliot_plugin::owner_scan::MAX_SCAN_BYTES,
         until,
         &BoundedReadLabels {
             start: "OpenCode configuration reader could not start",

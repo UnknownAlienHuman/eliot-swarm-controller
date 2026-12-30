@@ -27,7 +27,11 @@ impl EventProcessor {
                 .unwrap_or("warning");
             (code, policy.redact_text(message))
         } else {
-            let code = if p["failureReason"] == "reauthenticationRequired" {
+            let code = if p["failureReason"]
+                == crate::settings::load_or_defaults()
+                    .errors
+                    .reauthentication_reason
+            {
                 "mcp_reauthentication_required"
             } else {
                 "mcp_server_startup_failed"

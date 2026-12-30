@@ -77,11 +77,12 @@ pub(super) fn worker_disables(
         }
         servers.push(server.clone());
     }
+    let mcp_settings = crate::settings::load_or_defaults().mcp;
     let mut suppress = |name: &str| {
         if !servers.iter().any(|s| s.name == name) {
             servers.push(EffectiveMcpServer {
                 name: name.into(),
-                command: Some("eliot-disabled".into()),
+                command: Some(mcp_settings.disabled_command.clone()),
                 args: None,
                 url: None,
             });
@@ -91,13 +92,16 @@ pub(super) fn worker_disables(
         suppress(name);
     }
     if let Some(allow) = allow {
-        if !allow.iter().any(|s| s == "codex_apps") {
-            suppress("codex_apps");
+        if !allow.iter().any(|s| s == &mcp_settings.suppressed_server) {
+            suppress(&mcp_settings.suppressed_server.clone());
         }
         for plugin in surface.plugins.iter().filter(|p| p.enabled) {
-            let server = match plugin.id.as_str() {
-                "computer-use@openai-bundled" | "unified-computer-use@openai-bundled" => "cua_repl",
-                "codex-app-tools@openai-bundled" => "codex_app",
+            let server = match mcp_settings
+                .bundled_plugin_ids
+                .iter()
+                .position(|id| id == &plugin.id)
+            {
+                Some(index) => mcp_settings.bundled_server_names[index].as_str(),
                 _ => continue,
             };
             if !allow.iter().any(|s| s == server || *s == plugin.id) {

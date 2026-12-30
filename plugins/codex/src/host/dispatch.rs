@@ -1,6 +1,8 @@
 use super::*;
 
-pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) fn rpc_timeout() -> Duration {
+    crate::settings::rpc_timeout()
+}
 
 pub(super) struct CodexPlugin {
     pub(super) initialized: Option<Initialized>,
@@ -59,7 +61,12 @@ pub(crate) async fn run_attached(
         pending_resume: None,
         task_session: None,
     };
-    let initial = Instant::now() + Duration::from_secs(60);
+    let initial = Instant::now()
+        + Duration::from_secs(
+            crate::settings::load_or_defaults()
+                .timeouts
+                .initialize_deadline_secs,
+        );
     loop {
         let starting = detached && plugin.session.is_none() && plugin.task_session.is_none();
         let worker = plugin
@@ -98,7 +105,7 @@ pub(crate) async fn run_attached(
             None
         };
         let response = client
-            .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
+            .respond(request.id, result, Instant::now() + rpc_timeout())
             .await;
         if shutdown {
             return error.map_or(response, Err);
@@ -219,6 +226,9 @@ impl CodexPlugin {
                 ErrorCode::Invalid,
                 "Invalid Codex reader credentials",
             ));
+        }
+        if let Some(config_file) = &params.config_file {
+            eliot_plugin::harness_settings::set_config_file(config_file.clone());
         }
         let protocol = params.select_protocol()?;
         self.initialized = Some(Initialized {

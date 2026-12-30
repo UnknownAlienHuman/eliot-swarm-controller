@@ -12,8 +12,6 @@ use tokio::time::Instant;
 
 use super::models::ReaderContext;
 
-const NATIVE_SCOPE: &str = "opencode-native-store:";
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionStore {
     Isolated,
@@ -42,12 +40,13 @@ impl SessionStore {
         if self != Self::LegacyLogin {
             return Ok(None);
         }
+        let a = &crate::settings::load()?.archive;
         let database = store_root
             .parent()
             .ok_or_else(scope_unverified)?
-            .join("native-login")
-            .join("opencode")
-            .join("opencode.db");
+            .join(&a.legacy_database_dir)
+            .join(&a.legacy_database_subdir)
+            .join(&a.legacy_database_file);
         if !database.is_file() {
             return Err(Error::new(
                 ErrorCode::NativeScopeUnverified,
@@ -58,11 +57,12 @@ impl SessionStore {
     }
 
     fn private_scope(self, data_dir: &Path) -> String {
+        let a = crate::settings::load_or_defaults().archive;
         let hash = scope_hash(data_dir);
         match self {
-            Self::Isolated => format!("opencode-store:{hash:016x}"),
-            Self::Environment => format!("opencode-env-store:{hash:016x}"),
-            Self::LegacyLogin => format!("opencode-login-store:{hash:016x}"),
+            Self::Isolated => format!("{}{hash:016x}", a.isolated_scope_prefix),
+            Self::Environment => format!("{}{hash:016x}", a.environment_scope_prefix),
+            Self::LegacyLogin => format!("{}{hash:016x}", a.login_scope_prefix),
             Self::Native => unreachable!("native scope also binds the resolved database"),
         }
     }
@@ -72,7 +72,7 @@ impl SessionStore {
             return Err(scope_unverified());
         }
         // The native path is verified with the actual child environment before ACP starts.
-        if scope.starts_with(NATIVE_SCOPE) {
+        if scope.starts_with(&crate::settings::load()?.archive.native_scope_prefix) {
             return Ok(Self::Native);
         }
         [Self::Isolated, Self::Environment, Self::LegacyLogin]
@@ -139,11 +139,12 @@ impl SessionStore {
         context: &ReaderContext<'_>,
         deadline: Instant,
     ) -> Result<PathBuf> {
+        let settings = crate::settings::load()?;
         let mut command = context.command(program);
-        command.args(["debug", "paths", "db"]);
+        command.args(&settings.archive.database_path_args);
         let output = run_bounded_utf8(
             command,
-            16 * 1024,
+            settings.archive.database_path_max_bytes,
             deadline,
             &BoundedReadLabels {
                 start: "OpenCode database path reader could not start",
@@ -163,7 +164,10 @@ impl SessionStore {
 
 fn native_scope(data_dir: &Path, database: &Path) -> String {
     format!(
-        "{NATIVE_SCOPE}{:016x}:{:016x}",
+        "{}{:016x}:{:016x}",
+        crate::settings::load_or_defaults()
+            .archive
+            .native_scope_prefix,
         scope_hash(data_dir),
         scope_hash(database)
     )

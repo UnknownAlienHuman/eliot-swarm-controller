@@ -139,7 +139,7 @@ pub(crate) fn stage_hook_config(
         ));
     }
 
-    let agents_dir = root.join(".agents");
+    let agents_dir = root.join(&crate::settings::load_or_defaults().files.hooks_dir);
     let remove_agents_dir = match fs::create_dir(&agents_dir) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
@@ -180,7 +180,7 @@ pub(crate) fn stage_hook_config(
         }
     };
     bytes.push(b'\n');
-    let path = agents_dir.join("hooks.json");
+    let path = agents_dir.join(&crate::settings::load_or_defaults().files.hooks_file);
     if let Err(error) = eliot_plugin::install::write_new_file(
         &path,
         &bytes,
@@ -211,7 +211,7 @@ pub(crate) fn stage_hook_config(
     // canonical copy fails the start rather than starting an Agent that
     // believes it has no skill.
     let skill_source = skill::skill_dir(data_dir);
-    let skills_dir = agents_dir.join("skills");
+    let skills_dir = agents_dir.join(&crate::settings::load_or_defaults().files.skills_dir);
     let skill_dir = skills_dir.join(skill::SKILL_NAME);
     let mut skill_dirs = Vec::new();
     let mut skill_files = Vec::new();
@@ -273,9 +273,9 @@ pub(crate) fn stage_hook_config(
     // and diagnostics carry a path the native CLI can load. Deriving both
     // from the stripped root keeps the guard consistent by construction.
     let root = without_verbatim_prefix(&root);
-    let agents_dir = root.join(".agents");
-    let path = agents_dir.join("hooks.json");
-    let skills_dir = agents_dir.join("skills");
+    let agents_dir = root.join(&crate::settings::load_or_defaults().files.hooks_dir);
+    let path = agents_dir.join(&crate::settings::load_or_defaults().files.hooks_file);
+    let skills_dir = agents_dir.join(&crate::settings::load_or_defaults().files.skills_dir);
     let skill_dir = skills_dir.join(skill::SKILL_NAME);
     let skill_files = [skill::SKILL_FILE, skill::SKILL_REFERENCE_FILE]
         .into_iter()
@@ -333,7 +333,10 @@ fn hook_command(helper: &Path) -> Result<String> {
             "Antigravity hook executable path contains unqualified command characters",
         ));
     }
-    Ok(format!("{executable} plugin antigravity-hook"))
+    Ok(format!(
+        "{executable} {}",
+        crate::settings::load_or_defaults().files.hook_command_tail
+    ))
 }
 
 fn remove_hook_config(config: &OwnedHookConfig) {

@@ -20,22 +20,38 @@ pub(super) const MAPPING: NativeProfileMapping = NativeProfileMapping {
 
 use eliot_plugin::capabilities::validated_native_choice;
 
+/// "must be a, b, or c" for a settings dictionary.
+pub(crate) fn must_be(values: &[String]) -> String {
+    match values {
+        [] => "must be set".to_owned(),
+        [only] => format!("must be {only}"),
+        _ => format!(
+            "must be {}, or {}",
+            values[..values.len() - 1].join(", "),
+            values[values.len() - 1]
+        ),
+    }
+}
+
 fn fields(
     entry: &NativeProfileInput<'_>,
     snapshot: &mut JsonMap<String, Value>,
 ) -> NativeProfileResult<()> {
+    let dictionaries = crate::settings::load_or_defaults().dictionaries;
+    let efforts: Vec<&str> = dictionaries.efforts.iter().map(String::as_str).collect();
+    let modes: Vec<&str> = dictionaries.modes.iter().map(String::as_str).collect();
     let effort = validated_native_choice(
         "effort",
         entry.effort,
-        &ANTIGRAVITY_EFFORTS,
-        "must be low, medium, high, xhigh, or max",
+        &efforts,
+        &must_be(&dictionaries.efforts),
         ErrorCode::ProfileError,
     )?;
     let mode = validated_native_choice(
         "mode",
         entry.mode,
-        &ANTIGRAVITY_MODES,
-        "must be plan, auto, or accept-edits",
+        &modes,
+        &must_be(&dictionaries.modes),
         ErrorCode::ProfileError,
     )?;
     let no_mapping = "the Antigravity slice has no mapping for this preset";
@@ -70,10 +86,3 @@ fn fields(
     );
     Ok(())
 }
-
-/// Antigravity `mode` values.
-pub const ANTIGRAVITY_MODES: [&str; 3] = ["plan", "auto", "accept-edits"];
-
-/// ACP thought levels supported by the adapter. The selected model must
-/// advertise the requested value before any live selector write proceeds.
-pub const ANTIGRAVITY_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
