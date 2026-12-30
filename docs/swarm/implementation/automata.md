@@ -17,13 +17,6 @@
 
 **Зависит от.** [core.md](core.md) (сущности). Читают: [task-controller.md](task-controller.md), [runtime.md](runtime.md), [integrator.md](integrator.md).
 
-**Статус.** Целевые переходы обновлены 02.12.2026.
-
-
----
-
-## 14. Контракты
-
 ### Состояние задачи (строка Task в Store)
 
 ```toml
@@ -62,6 +55,10 @@ merged_oid = ""
 ```
 
 #### План менеджера
+
+Встроенный `on_event` передаёт менеджеру постоянные ошибки маршрута по причине `definition`, а не по отсутствию срока повтора. Если программы нет, контроллер каждые пять секунд проверяет её и для исполнителя, и для менеджера. Когда программа возвращается, запуск продолжается без правки настроек. Временная нехватка места не дублирует открытое исправление той же ревизии.
+
+Занятость, проба провайдера и единичный отказ ревью не запускают исправление. Отсутствие маршрута менеджера, ревьюера или аналитика даёт одно `task.repair_needed` в начале ожидания. Остальные причины используют существующие события. Приёмка исправления снимает только исходное ожидание, но не паузу владельца.
 
 `definition.mode=direct` — обычная Task, создаётся в ready. `mode=aggregate` допускает только kind=report и создаётся в held(children) с пустым набором детей и plan_ready=false. Такой родитель не получает executor и не считается выполненным из-за пустого списка. Mode сохраняется при обычном edit; перевод direct → aggregate разрешён только принятым split. Цель остаётся Task, отдельного автомата Goal нет.
 
@@ -156,7 +153,7 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `aux_died` | supervisor: старт или Runtime текущего reviewer/analyst/manager завершился ошибкой; также analyst не дал вердикта или manager не дал допустимого плана | review, held |
 | `fallback_available` | scheduler: структурный Hold и явно настроенный fallback route | held |
 | `owner_stop` | владелец: task.stop | НЕФИНАЛЬНЫЕ |
-| `owner_resume` | владелец: task.resume | integrating, held |
+| `owner_resume` | владелец или менеджер проекта: task.resume | integrating, held |
 | `native_progress_stalled` | Runtime: native silence and no verified process-family CPU/IO growth for the shared 30-minute window | running |
 | `no_progress` | детектор | running |
 | `gate_approved` | владелец или auto | held |
@@ -171,4 +168,4 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `reconcile_reachable` | сверка: IntegrationStep.new_oid достижим из origin/main | held |
 | `reconcile_absent` | сверка: эффект шага отсутствует на origin/main | held |
 | `reconcile_step` | интегратор: источник доказал done/failed текущего не-main шага, чей unknown удерживал Task | held |
-| `infra_fixed` | Подтверждение исправления владельцем, успешная сверка причины или срок автоматической пробы временного отказа при закрытой custody и актуальном предмете. | held |
+| `infra_fixed` | Подтверждение ремонта, приёмка задачи на исправление или автоматическая проба после завершения прошлой попытки | held |

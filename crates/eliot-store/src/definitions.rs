@@ -90,6 +90,14 @@ impl Store {
     }
 
     pub fn triggers_definition(&self) -> Result<TriggersGetResponse> {
+        let mut snapshot = self.scheduler_triggers()?;
+        snapshot
+            .checkpoints
+            .retain(|c| c.trigger_id != core::api::REPAIR_TRIGGER);
+        Ok(snapshot)
+    }
+
+    pub fn scheduler_triggers(&self) -> Result<TriggersGetResponse> {
         self.ensure_committed_reads()?;
         let (triggers_rev, definition) = head(&self.connection, TRIGGERS)?;
         Ok(TriggersGetResponse {

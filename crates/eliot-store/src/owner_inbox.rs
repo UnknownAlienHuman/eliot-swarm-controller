@@ -2369,6 +2369,9 @@ fn project_task_owner_waits(
         let full = rows.len() == limit;
         after = rows.last().map(|row| row.task_id.clone());
         for row in rows {
+            if exact.is_none() && row.repair_open == Some(true) {
+                continue;
+            }
             match project_task_owner_wait(db, now, &row) {
                 // Ordinary progress stays in Task detail. A dispatch failure,
                 // uncertain effect or owner gate must never disappear with it.
@@ -2407,7 +2410,7 @@ fn project_task_owner_waits(
     }
 }
 
-fn project_task_owner_wait(
+pub(crate) fn project_task_owner_wait(
     db: &Connection,
     now: i64,
     row: &super::task_attempts::TaskOwnerWaitRow,
@@ -2457,10 +2460,6 @@ fn project_task_owner_wait(
                 "Invalid Task claim blocker reason",
             )
         })?;
-        let owner_action = row
-            .owner_action
-            .as_ref()
-            .filter(|_| row.retry_at_ms.is_none());
         let wait = OwnerWait {
             reason: format!("task_claim_blocked_{}", enum_text(reason)?),
             next_step: if row.next_step.is_empty() {
@@ -2469,7 +2468,7 @@ fn project_task_owner_wait(
                 row.next_step.clone()
             },
             next_at_ms: row.retry_at_ms,
-            owner_action: owner_action.cloned(),
+            owner_action: row.owner_action.clone(),
         };
         (wait, row.changed_at_ms)
     };
@@ -2785,16 +2784,23 @@ fn project_trigger_waits(
         let updated_at: i64 = row.get(1).map_err(sql_error!())?;
         let rev: i64 = db!(row.get(2));
         let reason: String = db!(row.get(3));
-        let wait = OwnerWait {
-            reason: format!(
-                "Trigger {} revision {rev} is held ({reason})",
-                &subject[8..]
-            ),
-            next_step: "Swarm will resume scheduling after a new definition is accepted".into(),
-            next_at_ms: None,
-            owner_action: Some(
-                "Read triggers.get and use triggers.edit to accept a corrected revision".into(),
-            ),
+        let trigger = &subject[8..];
+        let wait = if trigger == eliot_core::api::REPAIR_TRIGGER {
+            OwnerWait {
+                reason: "Some task history is missing.".into(),
+                next_step: "Swarm cannot automatically ask a manager to fix stopped tasks.".into(),
+                next_at_ms: None,
+                owner_action: Some("Check the stopped tasks in this inbox.".into()),
+            }
+        } else {
+            OwnerWait {
+                reason: format!("Trigger {trigger} revision {rev} is held ({reason})"),
+                next_step: "Swarm will resume scheduling after a new definition is accepted".into(),
+                next_at_ms: None,
+                owner_action: Some(
+                    "Read triggers.get and use triggers.edit to accept a corrected revision".into(),
+                ),
+            }
         };
         let mut entry = item(
             OwnerInboxKind::TriggerWait,

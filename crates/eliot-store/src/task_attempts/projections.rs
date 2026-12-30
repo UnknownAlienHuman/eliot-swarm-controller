@@ -23,6 +23,7 @@ pub(crate) struct TaskOwnerWaitRow {
     pub attempt_id: Option<String>,
     pub r#gen: Option<i64>,
     pub state_wait: Option<TaskStateWait>,
+    pub repair_open: Option<bool>,
 }
 
 /// Read one committed wait per Task, keyset ordered by Task id.
@@ -55,8 +56,11 @@ pub(crate) fn owner_inbox_task_waits(
           CASE WHEN pending.seq IS NULL THEN COALESCE(manager.value,json_extract(t.counters,'$.wait.value')) END,
           COALESCE(pending.ts,CASE WHEN manager.value IS NOT NULL THEN json_extract(t.counters,'$.manager_wait.since') END,
                    json_extract(t.counters,'$.wait.since'),t.updated_at),
-          manager.value IS NOT NULL
+          manager.value IS NOT NULL,
+          repair.status NOT IN ('done','cancelled'),json_extract(t.counters,'$.repair.since')
         FROM tasks t
+        LEFT JOIN tasks repair ON repair.id=json_extract(t.counters,'$.repair.id')
+          AND t.rev=json_extract(t.counters,'$.repair.rev')
         LEFT JOIN json_each(t.counters,'$.manager_wait') manager ON manager.key='value'
           AND t.status='held' AND t.held_reason='children' AND t.plan_ready=0
           AND (json_extract(manager.value,'$.reason')<>'gate:manager_claim' OR {TASK_MANAGER_CLAIM_OWNER})
@@ -101,6 +105,8 @@ pub(crate) fn owner_inbox_task_waits(
                         })
                     })
                     .transpose()?,
+                row.get::<_, Option<bool>>(12)?,
+                row.get::<_, Option<i64>>(13)?,
             ))
         })
         .map_err(sql_error!())?;
@@ -119,6 +125,8 @@ pub(crate) fn owner_inbox_task_waits(
                 generation,
                 changed_at_ms,
                 state_wait,
+                repair,
+                repair_since,
             )| {
                 let outcome = receipt
                     .as_deref()
@@ -136,12 +144,25 @@ pub(crate) fn owner_inbox_task_waits(
                 let transition = outcome
                     .as_ref()
                     .and_then(|value| value.blocker_transition.clone());
+                let changed_at_ms = transition
+                    .as_ref()
+                    .map_or(changed_at_ms, |v| v.changed_at_ms);
+                let since = state_wait
+                    .as_ref()
+                    .map_or(changed_at_ms, |wait| wait.since_ms);
+                let claim_reason = blocker.as_ref().map(|value| value.reason);
                 Ok(TaskOwnerWaitRow {
+                    // A temporary blocker can interrupt a ready Task's route wait
+                    // without ending the open repair for this revision.
+                    repair_open: repair.filter(|open| {
+                        repair_since == Some(since)
+                            || *open && claim_reason == Some(ClaimBlockerReason::Definition)
+                    }),
                     task_id,
                     project_id,
                     rev,
                     status,
-                    claim_reason: blocker.as_ref().map(|value| value.reason),
+                    claim_reason,
                     blocking_ids: blocker
                         .as_ref()
                         .map_or_else(Vec::new, |value| value.blocking_ids.clone()),
@@ -150,9 +171,7 @@ pub(crate) fn owner_inbox_task_waits(
                     transition_key: transition
                         .as_ref()
                         .map(|value| value.transition_key.clone()),
-                    changed_at_ms: transition
-                        .as_ref()
-                        .map_or(changed_at_ms, |value| value.changed_at_ms),
+                    changed_at_ms: since,
                     next_step: transition
                         .as_ref()
                         .map_or_else(String::new, |value| value.next_step.clone()),

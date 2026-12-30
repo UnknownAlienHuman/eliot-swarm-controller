@@ -330,7 +330,10 @@ impl Store {
         } else if gate.is_some() {
             transition.state = current.clone();
         }
-        let primary = blockers.first();
+        // A missing route is not actionable until this Task can otherwise start.
+        let primary = blockers
+            .iter()
+            .min_by_key(|b| b.reason == ClaimBlockerReason::Definition);
         let prior = latest_claim_blocker(tx, &transition.state)?
             .filter(|previous| primary.is_some_and(|blocker| same_blocker(previous, blocker)));
         let blocker_transition = primary.map(|blocker| {

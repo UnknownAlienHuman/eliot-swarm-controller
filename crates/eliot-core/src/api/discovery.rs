@@ -713,7 +713,7 @@ macro_rules! swarm_methods {
                 checked, "Pause a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"Owner pause"};
             TaskResume: "task.resume", $crate::api::TaskResumeRequest => $crate::api::TaskControlResponse,
                 true, [Owner, RemoteManager, Agent], true, 30, direct task_resume(request, principal),
-                checked, "Remove the owner pause from a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
+                checked, "Continue a paused or blocked Task, including after repairing a failure with no automatic retry. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskMove: "task.move", $crate::api::TaskMoveRequest => $crate::api::TaskControlResponse,
                 true, [Owner], true, 30, direct task_move(request, principal),
                 checked, "Replace a Task executor at its expected revision, optionally selecting a route. Omit route_id to use policy. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"route_id":"route-1"};

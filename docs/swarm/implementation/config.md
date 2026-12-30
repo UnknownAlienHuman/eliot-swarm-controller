@@ -70,7 +70,6 @@ Ordinary profiles use the Owner session. Swarm rejects unsupported isolation whe
 **Донор:** `crates/eliot-daemon/src/router/catalog.rs` и `crates/eliot-daemon/src/config.rs`.
 Source inspection verified the `process_profile_rev` calculation in `crates/eliot-core/src/api/definitions.rs:73`, the Attempt comparison in `crates/eliot-daemon/src/router/command/task_execution.rs:1817` and the Account check in `crates/eliot-store/src/capacity.rs:1440`.
 Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definitions.rs:1426` and `crates/eliot-store/src/definitions.rs:302`. Admission and checkpoint settlement use `crates/eliot-store/src/trigger_checkpoints.rs:95`. Extension configuration uses `crates/eliot-store/src/definitions.rs` and `crates/eliot-daemon/src/config/settings.rs`. Project registrations live under `[projects.<id>]` (`FileConfig.projects`, `crates/eliot-daemon/src/config.rs:590`); entry fields are `ProjectEntry` (`crates/eliot-daemon/src/config/projects.rs:232-263`). Retired quota keys are ignored legacy fields (`crates/eliot-daemon/src/config.rs:1693-1696`) stripped by settings (`crates/eliot-daemon/src/config/settings.rs:948`); the live reserve is `AccountDefinition.reserve` (`crates/eliot-core/src/api/definitions.rs:676-680`).
-Trigger feedback limitation on main `f0814bc8`: `crates/eliot-daemon/src/router/triggers.rs:331`, `crates/eliot-store/src/trigger_checkpoints.rs:251`, `crates/eliot-store/src/tasks.rs:796` and `crates/eliot-store/src/coordination.rs:2362`.
 | Grant | rev, principal=(iss, sub), projects, methods, expires_utc. Только owner изменяет; default deny для remote, local owner не требует Grant |
 
 Публикация использует обычный Git login владельца. Снятые с поддержки параметры Git игнорируются.
@@ -237,51 +236,11 @@ goal and required workflow checks. Intake binds the brief text to
 for an explicit admission and retain the printed mutation ID for receipt replay.
 [Folder intake and deduplication](task-controller.md#folder-intake)
 
-Before upgrading a Store that uses legacy automation, pause its owner and project
-Rules and folder assignments with the previous release. Reconcile outstanding
-Rule, timer and Run effects by their original command IDs on that release. The
-new daemon refuses cutover while it finds unresolved effects or active legacy
-automation configuration. Keep the legacy data and the previous executable
-available until the new configuration is accepted.
+Встроенная подписка работает без `triggers.toml` и не меняется при его правке. Задача менеджера того же проекта получает причину, попытки, номер события и команду чтения исходной задачи. Проверка наличия программы не мешает передать сбой менеджеру. Проба провайдера, занятая модель, зависимость, вход в аккаунт, пауза или решение владельца не запускают исправление. Подробнее — [Task controller](task-controller.md#flow).
 
-Use cron to schedule Task creation or delivery to a fixed Agent. Use `on_event`
-to admit either action on committed matching Events, with supported equality
-filters. Both use ordinary Task or mail admission.
+Курсор и одно незавершённое срабатывание хранятся в Store. Идентификатор действия зависит от имени подписки, ревизии и времени cron либо номера события. Задача или сообщение и продвижение курсора фиксируются вместе. После перезапуска проверяется результат по тому же идентификатору. Пропуск в истории останавливает подписку. Фильтр по событию не может запустить подписку из собственной цепочки: происхождение наследуют задачи, их потомки и сообщения.
 
-The legacy behavior at `f0814bc8` allowed actions to feed their own matching
-events. In the current scheduler, a matched event with proven ancestry
-cannot reserve a firing for the same trigger or any earlier trigger in
-that chain. A different trigger can still react. Store carries the path through
-Task and runtime events, newly created plan and follow-up children, and mail
-wakes. The wake inherits the trigger IDs of unread deliveries.
-A known source without proof stops the dependent reaction with `history_gap`.
-Historical records without any evidence of origin remain unattributed.
-See the [causal rule](operations.md#триггеры-расписание-и-события).
-
-Move required check and review behavior to the accepted workflow and Project
-policy. Enter a folder's new cron schedule explicitly and keep its assignment
-key and required checks. Interval or one-shot timers, dynamic Rule actions
-and arbitrary executable actions require an explicit replacement or retirement
-decision before switching. The trigger API accepts complete definitions with
-an expected revision and a mutation ID.
-
-The config revision guards replacement of the full definition. A trigger
-keeps its definition revision, cursor and pending ID when an edit leaves that
-trigger unchanged. Before preparing a pending action again, the scheduler
-reads the firing's ordinary admission receipt by ID. Sequences removed by a
-recorded non-destructive compaction resolve per subscription while scanning:
-holes no tombstone can match pass silently, a kind-matching tombstone fires
-once when the filter needs no removed data, and anything else — an
-untombstoned sequence, an unrecorded kind, or a filter needing the removed
-data — holds the revision as a gap.
-
-Идентичность срабатывания — (trigger id, ревизия, плановое время UTC) для cron или (trigger id, ревизия, Event.seq) для события; из неё получается устойчивый admission id. Scheduler хранит в Store курсор и не больше одного pending firing на trigger id. Правка сохраняет прежний pending с исходной ревизией и источником. До отправки pending сохраняется. Обычный Task или Envelope, его admission receipt и продвижение курсора фиксируются одной транзакцией Store. Окончательный отказ продвигает курсор при закрытии pending. После принятия действие принадлежит обычной Task/Delivery. Её последующая предметная неудача не отключает trigger.
-
-`backlog_full` до admission сохраняет pending и повторяется с тем же id после retry_after; `unavailable`, timeout или неизвестный COMMIT сначала сверяются по этому id. Новый id для повтора не создаётся. При неизвестном исходе pending и исходные ссылки сохраняются, trigger не отключается. Исходные definition/template/Event и нужный admission receipt не удаляются retention до закрытия pending; пропуск Event cursor при восстановлении виден как gap и не изображается успешной обработкой. Это не расширяет admission лимиты и не создаёт неограниченную очередь срабатываний.
-
-Постоянный отказ определения/адресата/полномочий отключает только эту принятую ревизию trigger с причиной и уведомлением. Scheduler сохраняет operational disabled reason через Store, а не редактирует owner definition или triggers.toml; owner edit/enable проходит config API и принимает новую ревизию определения; disabled reason старой ревизии не переносится на неё. Новая ревизия не получает старый pending: admission действия в одной Store-транзакции сверяет ожидаемые trigger_id/rev и enabled с текущим определением и checkpoint, а отправленное/unknown сначала сверяется по прежнему id. Если edit/disable зафиксирован раньше admission COMMIT, старый pending закрывается как superseded без действия; если admission был первым, сохраняется его результат. Подтверждённое принятое действие не повторяется от имени новой ревизии; доказанно не принятое старое действие закрывается как superseded. Config edit фиксирует границу Event.seq/UTC: новая ревизия начинает с последующих событий/cron-моментов, без переигрывания старого firing; её dispatch ждёт разрешения единственного прежнего pending. Курсор и исход нового определения не вычисляются из случайного времени рестарта.
-
-При DST выбранные UTC-моменты фиксируются. Пропущенные за downtime, ещё не выбранные интервалы не догоняются без явной политики; уже сохранённый pending от этого не исчезает. Временный отказ одной записи не останавливает остальные триггеры.
+Правка сохраняет ревизию и курсор неизменённой подписки. Изменённая начинает с границы правки, прежнее срабатывание проверяется до следующей отправки. Постоянный отказ настройки отключает только её ревизию. Отказ создать задачу ремонта для одного проекта оставляет исходную причину видимой, не отключая обработку остальных проектов.
 
 ## Шаги подготовки (раздел 11а)
 

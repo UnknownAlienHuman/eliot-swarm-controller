@@ -114,6 +114,26 @@ impl Store {
             if let Some(event) = super::analysis::record_analyst_exit_tx(tx, &state, now)? {
                 return Ok(vec![event]);
             }
+            if tasks::repaired_on(tx, task)? {
+                let request = core::api::TaskResumeRequest {
+                    id: Ulid::generate().to_string(),
+                    task_id: task.to_owned(),
+                    expected_rev: state.rev,
+                };
+                let mut outcome = super::owner_control::resume_tx(tx, &request, now)?;
+                let resumed = insert_task_event(
+                    tx,
+                    now,
+                    TASK_INFRA_FIXED_METHOD,
+                    task,
+                    json!(outcome.response),
+                )?;
+                if outcome.requeue {
+                    tasks::record_task_queue_ticket_tx(tx, task, resumed.seq)?;
+                }
+                outcome.events.push(resumed);
+                return Ok(outcome.events);
+            }
             if !tasks::task_infra_due_on(tx, task, now)? {
                 return Ok(Vec::new());
             }
@@ -209,7 +229,7 @@ fn recover_aux_infra_tx(
     task_infra_response(tx, request)
 }
 
-fn recover_task_infra_tx(
+pub(super) fn recover_task_infra_tx(
     tx: &Transaction<'_>,
     request: &TaskInfraFixedRequest,
     retry_kind: Option<InfraRetryKind>,

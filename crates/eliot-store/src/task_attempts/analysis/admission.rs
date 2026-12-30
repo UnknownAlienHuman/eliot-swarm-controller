@@ -285,8 +285,13 @@ pub(in crate::task_attempts) fn admit_independent_attempt_tx(
         }
         if let Some(wait) = waiting {
             tasks::sync_task_notice_tx(tx, &format!("task:{}", scope.task), Some(&wait), now)?;
-        } else if review.is_some() {
-            tasks::sync_task_wait_tx(tx, &scope.task, Some("review_independent_route"), now)?;
+        } else {
+            let reason = if review.is_some() {
+                "review_independent_route"
+            } else {
+                "analysis_independent_route"
+            };
+            tasks::sync_task_wait_tx(tx, &scope.task, Some(reason), now)?;
         }
         return Ok(Change::without_events(None));
     };

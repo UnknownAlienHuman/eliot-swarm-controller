@@ -344,7 +344,8 @@ impl Store {
                 Some((fence, _)) => TaskManagerAuthority::remote(fence),
                 None => task_manager_authority_on(tx, principal, &candidate.project_id, workflow_rev)?,
             };
-            let mut blocker = input.external_blockers.first().cloned();
+            let mut blocker = input.external_blockers.iter()
+                .min_by_key(|b| b.reason == ClaimBlockerReason::Definition).cloned();
             let mut events = Vec::new();
             let mut attempt = None;
             let needs_owner = manager_claim_needs_owner(&workflow, &authority);

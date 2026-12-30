@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_DEFINITION_ENTRIES: usize = 256;
 pub const MAX_TRIGGERS: usize = 256;
+/// Outside the alphabet of user-defined trigger IDs.
+pub const REPAIR_TRIGGER: &str = "task.repair";
 const MAX_ROUTING_ENTRIES: usize = 512;
 const MAX_ID_BYTES: usize = 128;
 const MAX_TEXT_BYTES: usize = 4096;

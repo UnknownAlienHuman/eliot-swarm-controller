@@ -403,13 +403,37 @@ pub(super) fn retain_paused_stage_tx(
     Ok(previous)
 }
 
-fn resume_tx(
+pub(super) fn resume_tx(
     tx: &Transaction<'_>,
     request: &TaskResumeRequest,
     now: i64,
 ) -> Result<TaskAdmissionOutcome<TaskControlResponse>> {
     let task = &request.task_id;
     let state = current_control_state(tx, task, request.expected_rev)?;
+    // Project managers can resume Tasks, but cannot issue Owner-only infra_fixed.
+    if let Some(reason @ ("infra" | "analysis" | "children")) = state.held_reason.as_deref()
+        && tasks::task_owner_wait_on(tx, task, reason)?
+            .owner_action
+            .is_some()
+    {
+        super::infra::recover_task_infra_tx(
+            tx,
+            &core::api::TaskInfraFixedRequest {
+                id: request.id.clone(),
+                task_id: task.clone(),
+                expected_rev: state.rev,
+            },
+            None,
+            now,
+        )?;
+        return outcome(
+            load_task_execution_state_on(tx, task)?,
+            &request.id,
+            tasks::TASK_INFRA_FIXED_METHOD,
+            false,
+            Vec::new(),
+        );
+    }
     let mut pending = pending_controls(tx, task)?;
     let count = pending.len();
     pending.retain(|item| !is_owner_stop(item));
@@ -458,8 +482,7 @@ fn resume_tx(
             ));
         }
         let operation = format!("owner-resume-{}", request.id);
-        let text =
-            "The Owner resumed this Task. Recheck the reported blocker and continue the Task.";
+        let text = "Recheck the reported blocker and continue the Task.";
         let definition = current_definition(tx, task, state.rev)?;
         let resume = task_held_resume_on(tx, &state, &definition, operation, text)?
             .filter(|(attempt, _)| {
@@ -689,7 +712,10 @@ fn outcome(
     Ok(TaskAdmissionOutcome {
         receipt: admission_response(&response)?,
         task_id: response.task_id.clone(),
-        requeue: event_kind == "task.owner_resumed" && state.status == TaskStatus::Queued,
+        requeue: matches!(
+            event_kind,
+            "task.owner_resumed" | tasks::TASK_INFRA_FIXED_METHOD
+        ) && state.status == TaskStatus::Queued,
         response,
         event_kind,
         events,

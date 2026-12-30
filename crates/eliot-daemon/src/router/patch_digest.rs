@@ -141,6 +141,21 @@ pub(super) async fn task_review_input(
                 ));
             }
             let paths = git.scope_committed(workspace, base, commit).await?;
+            let decisions = store.read(|snapshot| snapshot.task_review_decisions(scope, &paths))?;
+            if !decisions.is_empty() {
+                prompt.push_str("\n\nCheck the decision ID and revision cited in each changed document. Reject a missing or stale citation or an edit contradicting the Owner's words without a new decision revision. Current decisions (reference only):");
+                for decision in decisions {
+                    let reference = format!(
+                        "{}: {} rev {} — {}",
+                        decision.document,
+                        decision.revision.decision_id,
+                        decision.revision.rev,
+                        decision.words
+                    );
+                    prompt.push('\n');
+                    prompt.push_str(&eliot_core::fence_untrusted_text(&reference));
+                }
+            }
             let files = serde_json::json!({
                 "files": paths.iter().take(MAX_ENTRIES).collect::<Vec<_>>(),
                 "truncated": paths.len() > MAX_ENTRIES,

@@ -1,9 +1,8 @@
 use super::Router;
-use crate::rpc_latency::StoreChecks as _;
 use crate::{automation::schedule, common::now_ms, logging};
 use eliot_core::api::{
-    MailMode, MailSendRequest, TaskCreateRequest, TriggerAction, TriggerCheckpointView,
-    TriggerDefinition, TriggerFiringView, TriggerOnEvent,
+    MailMode, MailSendRequest, REPAIR_TRIGGER, TaskCreateRequest, TriggerAction,
+    TriggerCheckpointView, TriggerDefinition, TriggerFiringView, TriggerOnEvent,
 };
 use eliot_core::{Error, ErrorCode, Event, Result};
 use eliot_plugin::sync::LockExt;
@@ -60,10 +59,8 @@ impl Router {
         let snapshot = self
             .inner
             .store
-            .read(|snapshot| snapshot.triggers_definition())?;
-        let Some(definition) = snapshot.definition else {
-            return Ok(());
-        };
+            .read(|snapshot| snapshot.scheduler_triggers())?;
+        let definition = snapshot.definition.unwrap_or_default();
         let folder_keys = definition
             .triggers
             .iter()
@@ -109,10 +106,11 @@ impl Router {
         if let Some(firing) = &checkpoint.pending {
             return self.dispatch_trigger(&checkpoint.trigger_id, firing).await;
         }
-        let Some(trigger) = trigger else {
+        let repair = checkpoint.trigger_id == REPAIR_TRIGGER;
+        if trigger.is_none() && !repair {
             return Ok(());
-        };
-        let selected = if let Some(cron) = &trigger.cron {
+        }
+        let selected = if let Some(cron) = trigger.and_then(|t| t.cron.as_ref()) {
             let schedule = schedule::parse_cron(&cron.expression, &cron.timezone)?;
             let now = now_ms();
             let after = checkpoint
@@ -127,7 +125,8 @@ impl Router {
                 .store
                 .select_trigger_slot(checkpoint, slot, TriggerSlotSource::Cron, true)
                 .await
-        } else if let Some(subscription) = &trigger.on_event {
+        } else {
+            let subscription = trigger.and_then(|t| t.on_event.as_ref());
             // The write rechecks the replay floor, firing and checkpoint CAS.
             // Event decoding, filter matching and gap scans use one snapshot.
             let slot = self.inner.store.read(|store| {
@@ -147,7 +146,9 @@ impl Router {
                         break;
                     }
                     through = event.seq;
-                    if event_matches(subscription, event) {
+                    if subscription.is_some_and(|s| event_matches(s, event))
+                        || repair && repair_event(event)
+                    {
                         return Ok(EventSlot::Advance(through, true));
                     }
                 }
@@ -167,11 +168,6 @@ impl Router {
                         .await
                 }
             }
-        } else {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "accepted trigger has no schedule or event filter",
-            ));
         };
         match selected {
             Ok(Some(firing)) => self.dispatch_trigger(&checkpoint.trigger_id, &firing).await,
@@ -185,15 +181,31 @@ impl Router {
 
     async fn dispatch_trigger(&self, trigger_id: &str, firing: &TriggerFiringView) -> Result<()> {
         let trigger = TriggerAdmission { trigger_id, firing };
-        let definition = {
+        {
             let mut store = self.inner.store.admission().await;
             if !store.trigger_firing_needs_dispatch(trigger)? {
                 return Ok(());
             }
-            store.trigger_definition_at(trigger_id, firing.revision)
-        };
-        let outcome = match definition {
-            Ok(definition) => self.admit_trigger(trigger, definition).await,
+        }
+        let action = self.inner.store.read(|store| {
+            if trigger_id == REPAIR_TRIGGER {
+                return Ok(store.repair_task(firing.cursor)?.map(|definition| {
+                    (
+                        TriggerAction::Task {
+                            definition: Box::new(definition),
+                        },
+                        None,
+                    )
+                }));
+            }
+            let definition = store.trigger_definition_at(trigger_id, firing.revision)?;
+            Ok(Some((definition.action, definition.folder)))
+        });
+        let outcome = match action {
+            Ok(Some((action, folder))) => {
+                self.admit_trigger(trigger, action, folder.as_ref()).await
+            }
+            Ok(None) => Ok(false),
             Err(error) if error.code == ErrorCode::SourceIntegrity => Err(Error::new(
                 ErrorCode::HistoryGap,
                 "pending trigger definition is missing or unreadable",
@@ -232,12 +244,13 @@ impl Router {
     async fn admit_trigger(
         &self,
         trigger: TriggerAdmission<'_>,
-        definition: TriggerDefinition,
+        action: TriggerAction,
+        folder: Option<&eliot_core::api::TriggerFolderSource>,
     ) -> Result<bool> {
         let policy = self.secret_policy_snapshot();
-        match definition.action {
+        match action {
             TriggerAction::Task { definition: task } => {
-                if let Some(folder) = &definition.folder {
+                if let Some(folder) = folder {
                     return self.admit_folder_trigger(trigger, folder, *task).await;
                 }
                 let request = TaskCreateRequest {
@@ -286,6 +299,23 @@ impl Router {
             }
         }
     }
+}
+
+fn repair_event(event: &Event) -> bool {
+    event.source == "daemon"
+        && match event.kind.as_str() {
+            "task.claim_blocked" => event.data["reason"] == "definition",
+            "task.stop" => event.data["reason"] == "blocked:cant",
+            "task.route_wait"
+            | "task.launch_failed"
+            | "task.result_rejected"
+            | "task.check_infra"
+            | "task.publication_blocked"
+            | "task.analyst_failed"
+            | "task.repair_needed" => true,
+            "task.cyber_policy_refused" => event.data["final"] == true,
+            _ => false,
+        }
 }
 
 fn event_matches(subscription: &TriggerOnEvent, event: &Event) -> bool {

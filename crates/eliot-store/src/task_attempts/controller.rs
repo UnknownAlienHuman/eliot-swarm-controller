@@ -134,7 +134,10 @@ impl Store {
                        WHERE t.id=?1 AND a.role='analyst' AND a.status IN ('stopped','lost'))",
                     [task], |row| row.get::<_, bool>(0),
                 ));
-            if analyst_exit || crate::tasks::task_infra_due_on(conn, task, now)? {
+            if analyst_exit
+                || crate::tasks::task_infra_due_on(conn, task, now)?
+                || tasks::repaired_on(conn, task)?
+            {
                 return Ok(Some(Action::Infra));
             }
         }
@@ -301,6 +304,9 @@ impl Store {
                 deadlines(task_id,deadline) AS (
                     SELECT task_id,json_extract(blocker,'$.retry_at_ms') FROM claim_waits
                       WHERE json_extract(blocker,'$.retry_at_ms')>created_at
+                    UNION ALL SELECT t.id,json_extract(t.counters,'$.manager_wait.value.next_at_ms')
+                      FROM tasks t WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0 AND {TASK_MANAGER_AUTO_DUE}
+                        AND json_extract(t.counters,'$.manager_wait.value.next_at_ms') IS NOT NULL {claim_filter}
                     UNION ALL SELECT t.id,json_extract(t.counters,'$.wait.value.next_at_ms') FROM tasks t
                       WHERE (t.status='review' OR (t.status='held' AND t.held_reason='analysis')) {claim_filter}
                         AND json_extract(t.counters,'$.wait.value.reason')='role_route'

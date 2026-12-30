@@ -82,6 +82,31 @@ impl Store {
         Ok((review.subject, review.artifact))
     }
 
+    pub fn task_review_decisions(
+        &self,
+        scope: &CommandScope,
+        documents: &[String],
+    ) -> Result<Vec<core::api::ProjectOwnerDecision>> {
+        let _snapshot = self.begin_projection()?;
+        let mut request = core::api::ProjectOwnerDecisionsCurrent {
+            project: Some(task_summary(&self.connection, &scope.task)?.project_id),
+            after: None,
+        };
+        let mut matches = Vec::new();
+        loop {
+            let page = self.current_project_decisions("owner", &request)?;
+            matches.extend(
+                page.decisions
+                    .into_iter()
+                    .filter(|d| documents.contains(&d.document)),
+            );
+            request.after = page.next_after;
+            if request.after.is_none() {
+                return Ok(matches);
+            }
+        }
+    }
+
     fn assigned_review(&self, scope: &CommandScope, status: AttemptStatus) -> Result<ReviewInput> {
         self.ensure_committed_reads()?;
         let state = load_task_execution_state_on(&self.connection, &scope.task)?;

@@ -436,10 +436,10 @@ impl EventCause {
                 || self.rule.is_some()
                 || self.remote_call.is_some()
                 || self.depth != 0
-                || self
-                    .trigger_path
-                    .iter()
-                    .any(|id| !api::definitions::valid_id(id) || !seen.insert(id))
+                || self.trigger_path.iter().any(|id| {
+                    (id != api::REPAIR_TRIGGER && !api::definitions::valid_id(id))
+                        || !seen.insert(id)
+                })
             {
                 return Err(Error::new(
                     ErrorCode::Invalid,

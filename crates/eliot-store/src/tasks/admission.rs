@@ -398,6 +398,9 @@ impl Store {
         admission.trigger = Some(trigger);
         self.task_write(|tx| {
             admission.commit(tx, |tx| {
+                if trigger.trigger_id == core::api::REPAIR_TRIGGER {
+                    link_repair_tx(tx, trigger.firing)?;
+                }
                 create_task_definition_tx(tx, request, scope_admission, now)
             })
         })

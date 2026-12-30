@@ -333,7 +333,6 @@ mod writer {
             task_definition(task_id: &str) -> Result<(TaskSummary, TaskDefinition)>;
             task_request_history(task: &str, rev: i64) -> Result<Option<eliot_store::TaskRequestHistory>>;
             task_execution_projection(task_id: &str) -> Result<(Option<TaskAttempt>, Option<ClaimBlocker>)>;
-            trigger_definition_at(trigger_id: &str, rev: i64) -> Result<TriggerDefinition>;
         }
         /// The only accepted first input is the one prepared for this exact
         /// generation's retained rules and the command's original text.

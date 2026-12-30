@@ -376,6 +376,14 @@ impl Store {
         before_migration(&store, current)?;
         store.migrate(current)?;
         store.bind_custody_namespace(path)?;
+        db!(store.connection.execute(
+            "INSERT OR IGNORE INTO trigger_checkpoints(trigger_id,revision,cursor,enabled)
+             VALUES (?1,1,?2,1)",
+            params![
+                core::api::REPAIR_TRIGGER,
+                event_high_water(&store.connection)?
+            ],
+        ));
         on_phase(StoreOpenPhase::Migrated);
         Ok(store)
     }

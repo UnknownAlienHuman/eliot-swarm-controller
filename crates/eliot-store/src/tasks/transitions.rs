@@ -107,18 +107,41 @@ pub(crate) fn sync_task_notice_tx(
     let mut wait = wait.cloned();
     if let Some(wait) = &mut wait
         && wait.next_at_ms.is_some()
+        && kind != "task-manager"
     {
         wait.owner_action = None;
     }
     let body = wait.as_ref().map(encode_json).transpose()?;
-    db!(tx.execute(
+    let since: Option<i64> = db!(tx.query_row(
         "UPDATE tasks SET counters=CASE WHEN ?3 IS NULL THEN json_remove(counters,?2)
              ELSE json_set(counters,?2,json_object('value',json(?3),'since',
                CASE WHEN json_extract(counters,?2||'.value.reason')=json_extract(?3,'$.reason')
+                    AND (json_extract(counters,?2||'.value.owner_action') IS NULL)=(json_extract(?3,'$.owner_action') IS NULL)
                     THEN json_extract(counters,?2||'.since') ELSE ?4 END)) END
-             WHERE id=?1 AND json_extract(counters,?2||'.value') IS NOT ?3",
+             WHERE id=?1 AND json_extract(counters,?2||'.value') IS NOT ?3
+             RETURNING json_extract(counters,?2||'.since')",
         params![task, path, body, now],
-    ));
+        |row| row.get(0),
+    ).optional()).flatten();
+    // These waits previously had no event marking the end of automatic recovery.
+    if since == Some(now)
+        && let Some(wait) = wait
+        && wait.owner_action.is_some()
+        && (kind == "task-manager" && wait.reason != "gate:manager_claim"
+            || kind == "task"
+                && matches!(
+                    wait.reason.as_str(),
+                    "review_independent_route" | "analysis_independent_route"
+                ))
+    {
+        insert_task_event(
+            tx,
+            now,
+            "task.repair_needed",
+            key,
+            json!({"task_id":key,"reason":wait.reason}),
+        )?;
+    }
     Ok(())
 }
 

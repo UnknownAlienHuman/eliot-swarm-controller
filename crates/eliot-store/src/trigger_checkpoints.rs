@@ -68,7 +68,9 @@ pub(super) fn accept_revision_tx(
         .collect();
     // A removed trigger keeps its pending firing for receipt readback.
     for id in checkpoints.keys() {
-        if definition.triggers.iter().any(|trigger| &trigger.id == id) {
+        if id == core::api::REPAIR_TRIGGER
+            || definition.triggers.iter().any(|trigger| &trigger.id == id)
+        {
             continue;
         }
         tx.execute(
@@ -109,9 +111,11 @@ pub(super) fn accept_revision_tx(
     )
     .map_err(sql_error!())?;
     let count: i64 = tx
-        .query_row("SELECT COUNT(*) FROM trigger_checkpoints", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT COUNT(*) FROM trigger_checkpoints WHERE trigger_id<>?1",
+            [core::api::REPAIR_TRIGGER],
+            |row| row.get(0),
+        )
         .map_err(sql_error!())?;
     if count > MAX_TRIGGERS as i64 {
         return Err(Error::new(
@@ -660,7 +664,7 @@ impl Store {
                     return hold_tx(tx, trigger_id, firing.revision, ErrorCode::HistoryGap, now);
                 }
                 TriggerSettlement::SourceGap => {}
-                TriggerSettlement::Refused(code) if active => {
+                TriggerSettlement::Refused(code) if active && trigger_id != core::api::REPAIR_TRIGGER => {
                     hold_tx(tx, trigger_id, firing.revision, code, now)?;
                 }
                 _ => {}

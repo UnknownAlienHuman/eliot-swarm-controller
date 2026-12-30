@@ -816,7 +816,7 @@ impl Router {
                         detail: Some(if role == AttemptRole::Executor {
                             "Check the Task class in Settings > Routing. Add a Project-allowed profile with a matching Task route, concrete model and account. Provider replacements need a later profile in the same class.".into()
                         } else {
-                            "Configure a Project manager route and its fallbacks.".into()
+                            "No model is available to plan this work. Choose a model for this project in Settings > Routing.".into()
                         }),
                     });
             }
@@ -888,8 +888,13 @@ impl Router {
         }
         let error = error.clone().sanitized(&self.secret_policy_snapshot());
         let detail = format!("{}: {}", error.code, error.message);
+        // Recheck even a broken profile: its program can return without a settings edit.
         ClaimBlocker {
-            reason: ClaimBlockerReason::Definition,
+            reason: if error.code.is_transient() || error.code == ErrorCode::Conflict {
+                ClaimBlockerReason::Hold
+            } else {
+                ClaimBlockerReason::Definition
+            },
             blocking_ids: vec![id],
             retry_at_ms: Some(now_ms().saturating_add(5_000)),
             detail: Some(eliot_core::api::truncate_bytes(&detail, 512).0.to_owned()),

@@ -350,9 +350,9 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will request a missing verdict once, then check other eligible review paths after the reviewer stops.",
             None,
         ),
-        "review_independent_route" => (
-            "Swarm will retry reviewer admission when an eligible route is free.",
-            None,
+        "review_independent_route" | "analysis_independent_route" => (
+            "No eligible model can independently check this work. Swarm will try again when the settings change.",
+            Some("Make another model available to this project."),
         ),
         "gate:dependency" => (
             "Swarm will use the committed dependency graph until the edit is approved.",

@@ -635,27 +635,29 @@ pub(super) fn same_blocker(previous: &TaskClaimBlockerTransition, next: &ClaimBl
 }
 
 pub(super) fn blocker_next_step(blocker: &ClaimBlocker) -> String {
-    match blocker.retry_at_ms {
-        Some(at) => format!("The scheduler will retry after the recorded wait at {at} ms."),
-        None => match blocker.reason {
-            ClaimBlockerReason::Dependencies => "The scheduler will retry when the listed dependencies finish.".into(),
-            ClaimBlockerReason::PriorCustody => "The scheduler will retry after prior Attempt custody is proven closed.".into(),
-            ClaimBlockerReason::Definition => "The scheduler will retry after the Task definition or Project registration is corrected.".into(),
-            ClaimBlockerReason::Scope => "The scheduler will recheck this earlier claim on its next pass.".into(),
-            ClaimBlockerReason::Capacity => "The scheduler will retry when capacity is available.".into(),
-            ClaimBlockerReason::Hold => "The scheduler will retry when the provider hold clears.".into(),
-            ClaimBlockerReason::DiskReserve => "The scheduler will retry when free disk space reaches the configured reserve.".into(),
-        },
+    if let Some(at) = blocker.retry_at_ms {
+        if blocker.reason == ClaimBlockerReason::Definition {
+            return "Swarm will check again in five seconds and start when the program is available.".into();
+        }
+        return format!("Swarm will retry after the recorded wait at {at} ms.");
     }
+    match blocker.reason {
+        ClaimBlockerReason::Dependencies => "Swarm will retry when the other tasks finish.",
+        ClaimBlockerReason::PriorCustody => "Swarm will wait for the previous agent to stop.",
+        ClaimBlockerReason::Definition => {
+            "Swarm will retry when the task or project settings change."
+        }
+        ClaimBlockerReason::Scope => "Swarm will check again when the files are available.",
+        ClaimBlockerReason::Capacity => "Swarm will retry when a slot is free.",
+        ClaimBlockerReason::Hold => "Swarm will retry when the provider is available.",
+        ClaimBlockerReason::DiskReserve => "Swarm will retry when there is enough disk space.",
+    }
+    .into()
 }
 
 pub(super) fn blocker_owner_action(reason: ClaimBlockerReason) -> Option<String> {
-    match reason {
-        ClaimBlockerReason::Definition => {
-            Some("Review the Task definition and registered Project binding.".into())
-        }
-        _ => None,
-    }
+    (reason == ClaimBlockerReason::Definition)
+        .then(|| "Check the task and the models available to this project.".into())
 }
 
 impl Store {
