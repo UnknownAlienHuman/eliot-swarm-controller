@@ -58,7 +58,7 @@ fn unread_documents(
     // The Agent belongs to one Attempt. Use the committed stream boundary,
     // not the later, asynchronous delivery of its refreshed card.
     let compacted: i64 = db!(tx.query_row(
-        "SELECT coalesce(max(seq),0) FROM events WHERE agent=?1 AND source='stream'
+        "SELECT coalesce(max(seq),0) FROM events INDEXED BY events_agent WHERE agent=?1 AND source='stream'
            AND kind='session.context.compacted'",
         [id],
         |r| r.get(0)
@@ -67,7 +67,7 @@ fn unread_documents(
     let mut covered = BTreeMap::<PathBuf, i64>::new();
     let mut query = db!(tx.prepare_cached(
         "SELECT f.value->>'path', f.value->>'line_start', f.value->>'line_end', f.value->>'eof'
-         FROM events e, json_each(e.data,'$.file_reads') f
+         FROM events e INDEXED BY events_agent, json_each(e.data,'$.file_reads') f
          WHERE e.agent=?1 AND e.seq>?2 AND e.source='stream' AND e.kind='tool.completed'
            AND e.data->>'status'='completed'
            AND (f.value->>'complete'=1 OR f.value->>'line_end' IS NOT NULL)
@@ -102,7 +102,7 @@ fn unread_documents(
     }
     // A queued or refused input has not reached the model.
     let mut inputs = db!(tx.prepare_cached(
-        "SELECT c.args->>'text' FROM events e JOIN commands c ON c.id=e.data->>'command_id'
+        "SELECT c.args->>'text' FROM events e INDEXED BY events_agent JOIN commands c ON c.id=e.data->>'command_id'
          WHERE e.agent=?1 AND e.seq>?2 AND e.source='stream' AND e.kind='turn.started'
            AND c.target=?1 AND instr(c.args->>'text',?3)>0"
     ));
