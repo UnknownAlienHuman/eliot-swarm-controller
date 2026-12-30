@@ -1154,6 +1154,30 @@ fn admit_send_stop_tx(
 /// Reuse ordinary Resume admission for a direct send to an eligible retained
 /// terminal session. The original send digest and ID stay bound to the caller's
 /// request; the persisted command becomes a Resume with one linked fresh SEND.
+/// Where the harness takes no text inside a turn, a steer is a send: the
+/// Agent reads it in its next turn. `interrupt` asks not to wait.
+fn queue_steer_for_next_turn_tx(tx: &Transaction<'_>, request: &mut SubmitCommand) -> Result<()> {
+    if request.verb != "steer" || request.args["interrupt"] == true {
+        return Ok(());
+    }
+    let Some(agent) = request
+        .target
+        .as_deref()
+        .map(|target| load_agent_by_num(tx, parse_agent_id(target)?))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(());
+    };
+    if core::api::HarnessCapabilities::of(&agent.harness).steer_next_turn {
+        let text = core::CommandText::required(&request.args)?.text;
+        request.args = json!({"text": text});
+        request.verb = "send".to_owned();
+        request.expected_turn_id = None;
+    }
+    Ok(())
+}
+
 fn prepare_implicit_resume_send_tx(
     tx: &Transaction<'_>,
     request: &mut SubmitCommand,
@@ -1966,7 +1990,7 @@ pub(super) fn admit_control_tx(
         provider_holds::require_unheld_tx(tx, &agent)?;
         // A safe-point steer waits durably for a hook, so a turn that cannot
         // take it is refused here. Direct-RPC steers settle from their plugin.
-        if agent.steers_at_turn_safe_point() {
+        if agent.steers_at_turn_safe_point() && request.args["interrupt"] != true {
             if request.args.as_object().is_none_or(|args| args.len() != 1) {
                 return Err(Error::new(
                     ErrorCode::Invalid,
@@ -2002,9 +2026,7 @@ pub(super) fn admit_control_tx(
     // Keep the caller's digest, but dispatch only ordinary interrupt and send.
     let interrupt;
     let mut next = None;
-    let request = if request.verb == "steer"
-        && core::api::HarnessCapabilities::of(&agent.harness).interrupt_before_steer
-    {
+    let request = if request.verb == "steer" && request.args["interrupt"] == true {
         next = request.args["text"].as_str();
         interrupt = SubmitCommand {
             verb: "interrupt".into(),
@@ -2317,6 +2339,7 @@ fn submit_tx_mode(
         hierarchy::caller_may_command(tx, &caller, &agent)?;
     }
 
+    queue_steer_for_next_turn_tx(tx, &mut request)?;
     let implicit_resume = prepare_implicit_resume_send_tx(tx, &mut request)?;
 
     let mut events = Vec::new();

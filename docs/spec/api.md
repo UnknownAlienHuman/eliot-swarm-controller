@@ -2016,11 +2016,15 @@ with no bound send. A `send` to it dispatches at once and binds to that turn, so
 names what started such a turn and is absent for a turn started by a `send`.
 
 Steer is bound to the captured generation and active turn and is checked against provider
-holds before acceptance. On Muse the reply names an interrupt and its `linked_command`
+holds before acceptance. With `interrupt: true` the reply names an interrupt and its `linked_command`
 (`ID/send`), an ordinary queued prompt for the same session. On harnesses that deliver `steer` through a direct native RPC,
 submitting to the plugin has a bounded response deadline; if that deadline expires, the
 command settles as `unknown` with a timeout reason and releases the pending call slot
 without repeating the steer or treating timeout as turn completion.
+
+A harness without text input inside a turn (Muse over ACP) reads a `steer` in its next turn.
+`interrupt: true` (`--interrupt`) works on every harness: it ends the running turn and
+sends the text at once.
 
 A session whose plugin declares `steer_delivery: "turn_safe_point"` (Claude) takes `steer`
 at a hook. Its admission also requires `args.text` alone, a live runtime with that hook support, a healthy native stream and no in-flight
@@ -3625,7 +3629,7 @@ swarm patch-digest A [--generation N]
 swarm diff A [--generation N] [--source uncommitted|branch|last-turn] [--path P]
 swarm edits A [--generation N] [--after PATH] [--limit N]
 swarm send A TEXT [--probe] [--source PATH]... [--wait [--timeout-seconds N] | --wait-seconds N] [--generation N]
-swarm steer A TEXT [--generation N] [--turn ID]
+swarm steer A TEXT [--interrupt] [--generation N] [--turn ID]
 swarm inject A TEXT --point soonest|next_input|turn_safe_point|active_turn [--generation N] [--turn ID] [--expires-at-ms MS] [--wait]
 swarm project broadcast PROJECT TEXT
 swarm interrupt|abort A [--generation N] [--turn ID]

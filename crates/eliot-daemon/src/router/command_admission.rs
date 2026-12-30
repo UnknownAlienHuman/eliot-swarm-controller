@@ -1244,7 +1244,7 @@ impl Router {
     /// from their plugin. A read failure here refuses nothing: Store admission
     /// still owns the decision.
     async fn check_safe_point_steer_target(&self, request: &SubmitCommand) -> Result<()> {
-        if request.verb != "steer" {
+        if request.verb != "steer" || request.args["interrupt"] == true {
             return Ok(());
         }
         let Some(target) = request.target.as_deref() else {
