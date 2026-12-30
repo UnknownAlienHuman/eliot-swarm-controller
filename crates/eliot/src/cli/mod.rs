@@ -17,6 +17,7 @@ mod daemon;
 mod definitions;
 pub(crate) mod extension;
 mod git;
+mod local;
 mod local_settings;
 mod operator;
 mod organization;
@@ -217,6 +218,9 @@ pub(crate) fn dispatch(
         CliCommand::Status => Box::pin(daemon::run_status(data_dir, json_output)),
         CliCommand::Autonomy(args) => {
             Box::pin(async move { autonomy::run(args, &data_dir, json_output).await })
+        }
+        CliCommand::Local(args) => {
+            Box::pin(async move { local::run(args, &data_dir, json_output).await })
         }
         CliCommand::Maintenance(args) => {
             Box::pin(daemon::run_maintenance(args, data_dir, json_output))

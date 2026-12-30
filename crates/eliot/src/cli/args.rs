@@ -81,6 +81,8 @@ pub(crate) enum CliCommand {
     Config(DefinitionsArgs),
     /// Run an explicitly configured owner extension in the foreground.
     Extension(ExtensionArgs),
+    /// List, load, unload or stop a local model served for Swarm.
+    Local(LocalArgs),
     /// Read or edit the accepted routes.
     Routes(DefinitionsArgs),
     /// Read or edit the accepted workflow definition.
@@ -384,6 +386,30 @@ pub(crate) enum ExtensionCommand {
         #[arg(last = true, value_name = "ARGS")]
         args: Vec<OsString>,
     },
+}
+
+#[derive(Args)]
+pub(crate) struct LocalArgs {
+    #[command(subcommand)]
+    pub(crate) command: LocalCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum LocalCommand {
+    /// List the local models and their state.
+    Models,
+    /// Start the local server if needed and load one model.
+    Load {
+        #[arg(value_name = "MODEL")]
+        model: String,
+    },
+    /// Unload one model; the server keeps running.
+    Unload {
+        #[arg(value_name = "MODEL")]
+        model: String,
+    },
+    /// Stop the local server the Swarm program started.
+    Stop,
 }
 
 #[derive(Args)]

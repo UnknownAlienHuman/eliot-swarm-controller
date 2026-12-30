@@ -62,11 +62,14 @@ auth_integration = "openrouter"
 pass_env = ["OPENROUTER_API_KEY"]
 
 # OpenCode with a typed local provider (per-Agent `serve` against an
-# already-running OpenAI-compatible endpoint). model is the exact
+# OpenAI-compatible endpoint). model is the exact
 # `provider/model` string. Swarm generates the native provider entry from
-# `local_provider`; api_key_env must be listed in pass_env. An unreachable
-# endpoint surfaces as the native turn error. Managed startup is not
-# supported: start the endpoint yourself and keep it running. Live
+# `local_provider`; api_key_env must be listed in pass_env. When the
+# local-model extension is configured ([extensions] local, see
+# extensions/local-model), the daemon starts the server and loads the
+# model before the Agent starts or resumes, and stops the server it
+# started when the daemon exits; without it, start the endpoint yourself
+# and keep it running. Live
 # qualification with a real coding turn is still required.
 [profiles.opencode-local]
 harness = "opencode"

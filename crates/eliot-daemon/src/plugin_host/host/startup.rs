@@ -104,6 +104,15 @@ impl PluginHost {
                 "Agent profile snapshot must be a JSON object",
             ));
         }
+        // A profile with a local provider talks to a server the local-model
+        // program owns: load its model before the Agent starts or resumes,
+        // and wait until it is loaded. The start waits in the starting
+        // state; a failure refuses this start with the program's own last
+        // line, and the ordinary route rules take it from there. A server
+        // that died since the last start is started again by the same call.
+        if !agent.is_harness_check() {
+            crate::local_model::up_for_agent(&self.state.store, &agent.profile_snapshot).await?;
+        }
         let deadlines = if HarnessCapabilities::for_harness(&agent.harness)
             .is_some_and(|caps| caps.agent_runtime_deadlines)
             && matches!(command.verb.as_str(), "launch" | "resume")

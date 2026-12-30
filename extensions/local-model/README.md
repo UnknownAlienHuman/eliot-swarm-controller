@@ -23,6 +23,9 @@ args = ["--config", "C:/Tools/local-model.json"]
 pass_env = ["PATH", "PATHEXT", "SystemDrive", "windir", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH"]
 ```
 
+On Windows the daemon adds `SystemRoot` itself (a profile may not pass it):
+without it Basalt never answers and `up` reports "basalt did not start".
+
 ## Commands
 
 Every answer is one JSON document; failures are `{"error": "..."}` with exit 1.
@@ -37,3 +40,12 @@ Every answer is one JSON document; failures are `{"error": "..."}` with exit 1.
 The record in `local-model.json` is all the state there is: executable, configuration,
 the fitted context per model, and — while Basalt runs under this tool — its PID and
 start time.
+
+## Daemon
+
+The daemon drives this program for profiles with a `local_provider`: before such an
+Agent starts or resumes it runs `up` for the profile's model and waits for the load;
+when a daemon that loaded a model exits, it runs `down`. The window's buttons and
+`swarm local models|load|unload|stop` run the same commands through the `local.run`
+method. Which extension name, and how long the daemon waits, live in `[daemon.local]`
+of `config.toml`.

@@ -989,6 +989,26 @@ A child-process tree whose wall time, consumed CPU or peak RSS crosses any one
 heavy threshold closes as one `activity.heavy` event (defaults: 30 s wall, 60 s CPU,
 1 GiB RSS). `background_wake_max_wait_secs` (1 to 86,400) bounds an
 [automatic background-process wake](automation.md#automatic-background-process-wake).
+
+### Local models
+
+```toml
+[daemon.local]
+extension = "local"
+up_wait_secs = 1200
+call_wait_secs = 60
+```
+
+A profile with a `local_provider` talks to a server owned by the local-model
+program (the extension named by `extension`, `local` by default; see
+[the extension README](../../extensions/local-model/README.md)). Before such an
+Agent starts or resumes, the daemon runs the program's `up` for the profile's
+model and waits until it is loaded; the same call restarts a server that died.
+When a daemon that loaded a model exits, it runs `down`; the program stops
+only a server whose PID it recorded. `up_wait_secs` bounds one `up` call,
+`call_wait_secs` bounds `models`, `unload` and `down` (each 1 to 86,400). The
+`local.run` method and the `swarm local models|load|unload|stop` commands run
+the same program for the window and the Owner.
 `swarm doctor` shows each installed harness version with its self-check record
 (installed version plus when that version last passed Swarm's own scenario,
 #932) without blocking launch; no version gate pins executable selection.

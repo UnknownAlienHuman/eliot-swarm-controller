@@ -1023,6 +1023,83 @@ pub(crate) struct DaemonConfig {
     /// [`ExternalTimings`].
     #[serde(default)]
     pub(crate) external: ExternalTimings,
+    /// The local-model program the daemon drives for profiles with a
+    /// `local_provider`. See [`LocalConfig`].
+    #[serde(default)]
+    pub(crate) local: LocalConfig,
+}
+
+/// Settings of the local-model integration under `[daemon.local]` in
+/// config.toml. The build carries the original values below; the owner
+/// overrides individual keys and the change applies on the next agent
+/// start or `local.run` call, because the daemon re-reads the file for
+/// every load. The daemon knows only the extension's commands (`models`,
+/// `up`, `unload`, `down`); which server the program drives is its own
+/// business.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct LocalConfig {
+    /// Name of the extension in `[extensions]` whose process profile is
+    /// the local-model program.
+    pub(crate) extension: String,
+    /// Whole budget for one `up` call: starting the server and loading a
+    /// model on this computer takes minutes, not seconds.
+    pub(crate) up_wait_secs: u64,
+    /// Budget for one `models`, `unload` or `down` call.
+    pub(crate) call_wait_secs: u64,
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        Self {
+            extension: "local".to_owned(),
+            up_wait_secs: 1200,
+            call_wait_secs: 60,
+        }
+    }
+}
+
+impl LocalConfig {
+    fn validate(self) -> core::Result<Self> {
+        let name = self.extension.as_str();
+        if !(1..=128).contains(&name.len())
+            || name.starts_with('-')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(core::Error::new(
+                ErrorCode::ProfileError,
+                "config.toml: daemon.local.extension must be an extension name",
+            ));
+        }
+        for (key, value) in [
+            ("up_wait_secs", self.up_wait_secs),
+            ("call_wait_secs", self.call_wait_secs),
+        ] {
+            if !(1..=86_400).contains(&value) {
+                return Err(core::Error::new(
+                    ErrorCode::ProfileError,
+                    format!("config.toml: daemon.local.{key} must be between 1 and 86400 seconds"),
+                ));
+            }
+        }
+        Ok(self)
+    }
+}
+
+/// The local-model settings from the most recent successful daemon
+/// config load in this process, or the original values before the first
+/// load. Refreshed by `load_daemon_config` on every call, like
+/// [`external_timings`].
+static LOCAL_CONFIG: Mutex<Option<LocalConfig>> = Mutex::new(None);
+
+pub(crate) fn local_config() -> LocalConfig {
+    LOCAL_CONFIG
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .unwrap_or_default()
 }
 
 /// Timeouts that depend on the speed of this computer or of another
@@ -1204,6 +1281,7 @@ impl Default for DaemonConfig {
             heavy_rss_bytes: default_heavy_rss_bytes(),
             background_wake_max_wait_secs: default_background_wake_max_wait_secs(),
             external: ExternalTimings::default(),
+            local: LocalConfig::default(),
         }
     }
 }
@@ -1301,6 +1379,7 @@ impl DaemonConfig {
             heavy_rss_bytes: self.heavy_rss_bytes,
             background_wake_max_wait_secs: self.background_wake_max_wait_secs,
             external: self.external.validate()?,
+            local: self.local.validate()?,
         })
     }
 
@@ -2417,6 +2496,9 @@ pub(crate) fn load_daemon_config(data_root: &Path) -> core::Result<DaemonConfig>
         *EXTERNAL_TIMINGS
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(defaults.external);
+        *LOCAL_CONFIG
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(defaults.local.clone());
         return Ok(defaults);
     };
     static LAST_IGNORED_FIELDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -2443,6 +2525,9 @@ pub(crate) fn load_daemon_config(data_root: &Path) -> core::Result<DaemonConfig>
     *EXTERNAL_TIMINGS
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(daemon.external);
+    *LOCAL_CONFIG
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(daemon.local.clone());
     Ok(daemon)
 }
 
