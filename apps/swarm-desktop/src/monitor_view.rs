@@ -289,43 +289,23 @@ pub fn usage_lines(read: &DetailRead) -> Vec<String> {
         Ok(usage) => {
             let turns = &usage.turns;
             if let Some(total) = turns.reported_total() {
-                let qualifier = if turns.turns_missing.total_tokens > 0 {
-                    "reported "
-                } else {
-                    ""
-                };
                 lines.push(format!(
-                    "{} {qualifier}tokens over {}",
+                    "{} tokens over {}",
                     group(total),
                     eliot_core::count_words(turns.turns_counted as u64, "turn", "turns")
                 ));
-                for (name, counter) in [
-                    (
-                        "uncached input",
-                        |t: &eliot_core::api::TurnCounterTotals| t.input_tokens,
-                    ),
-                    ("cached input", |t: &eliot_core::api::TurnCounterTotals| {
-                        t.cache_read_tokens
-                    }),
-                    ("output", |t: &eliot_core::api::TurnCounterTotals| {
-                        t.output_tokens
-                    }),
-                    ("reasoning", |t: &eliot_core::api::TurnCounterTotals| {
-                        t.reasoning_tokens
-                    }),
-                ]
-                    as [(&str, fn(&eliot_core::api::TurnCounterTotals) -> Option<i64>); 4]
-                {
-                    if let Some(count) = turns
-                        .by_scope
-                        .iter()
-                        .filter_map(|scope| counter(&scope.totals))
-                        .reduce(i64::saturating_add)
-                    {
+                let t = &turns.totals;
+                for (name, count) in [
+                    ("uncached input", t.input_tokens),
+                    ("cached input", t.cache_read_tokens),
+                    ("output", t.output_tokens),
+                    ("reasoning", t.reasoning_tokens),
+                ] {
+                    if let Some(count) = count {
                         lines.push(format!("{} {name} tokens", group(count)));
                     }
                 }
-            } else {
+            } else if !turns.unknown {
                 lines.push("No token usage reported yet.".to_owned());
             }
             if usage.observed_native_agents > 0 {
@@ -338,17 +318,8 @@ pub fn usage_lines(read: &DetailRead) -> Vec<String> {
                     )
                 ));
             }
-            if turns.turns_without_usage > 0 {
-                lines.push(format!(
-                    "{} reported no usage",
-                    eliot_core::count_words(turns.turns_without_usage as u64, "turn", "turns")
-                ));
-            }
-            if turns.turns_running_excluded > 0 {
-                lines.push("The running turn counts when it ends.".to_owned());
-            }
-            if !usage.history_complete {
-                lines.push("Older history is not counted.".to_owned());
+            if turns.unknown {
+                lines.push("unknown".to_owned());
             }
             for cost in &usage.sessions.cost_by_unit {
                 let amount = cost.total_amount;

@@ -209,6 +209,7 @@ pub struct AutonomyWaitingItem {
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct AutonomyUsage {
+    pub observed_tokens: Option<u64>,
     pub manager_input_tokens: u64,
     pub executor_input_tokens: u64,
     pub observed_calls: u64,

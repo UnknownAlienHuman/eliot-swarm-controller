@@ -1510,24 +1510,19 @@ mod monitor_detail_refresh_tests {
     }
 
     fn auxiliary(read: AgentGetResponse) -> DetailUpdate {
-        let subtotal = json!({"supplied": 0, "missing": 0, "complete": true});
         let usage = serde_json::from_value(json!({
             "scope": {}, "agents_included": 1, "generations_included": 1,
-            "truncated": false, "history_complete": true, "history_reason": "fixture",
-            "pruned_through": 0,
+            "truncated": false,
             "turns": {
-                "turns_counted": 0, "turns_without_usage": 0, "turns_unknown_excluded": 0,
-                "turns_running_excluded": 0, "turns_missing": eliot_core::api::TurnCounterMissing::default(),
-                "by_scope": []
+                "turns_counted": 0, "totals": eliot_core::api::TurnCounterTotals::default(), "unknown": false
             },
             "sessions": {
-                "snapshots": 0, "generations_without_snapshot": 1,
-                "cumulative_tokens": {
-                    "input_tokens": subtotal, "output_tokens": subtotal,
-                    "cache_read_tokens": subtotal, "cache_write_tokens": subtotal
-                },
-                "cost_by_unit": [], "snapshots_without_cost": 0,
-                "context_occupancy_supplied": 0, "context_capacity_supplied": 0
+                "cumulative_tokens": eliot_core::api::TurnCounterTotals::default(),
+                "cost_by_unit": []
+            },
+            "by_role": {
+                "managers": {"input_tokens": null, "output_tokens": null, "average_context_tokens": null},
+                "executors": {"input_tokens": null, "output_tokens": null, "average_context_tokens": null}
             }
         })).unwrap();
         DetailUpdate {

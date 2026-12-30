@@ -58,8 +58,6 @@ pub struct UiAgent {
     pub title: String,
     /// A native observed child: observe-only, outside Swarm's control.
     pub native_child: bool,
-    /// Tokens the Agent's summary reports ([`AgentSummary::fleet_usage`]).
-    pub tokens: Option<i64>,
     /// A chat without a project (`launch {chat: true}`, k92): listed under
     /// Chats, not under a project.
     pub chat: bool,
@@ -118,7 +116,6 @@ impl UiAgent {
             // The daemon reports child activity only for native observed
             // children.
             native_child: summary.activity.is_some(),
-            tokens: summary.fleet_usage().map(|(tokens, _)| tokens),
             chat: summary.chat,
             archived: summary.archived,
             pending: false,
@@ -152,7 +149,6 @@ impl UiAgent {
                 .and_then(title)
                 .unwrap_or_else(|| format!("{} · {}", agent.harness, agent.profile)),
             native_child: agent.activity.is_some(),
-            tokens: None,
             chat: agent.chat,
             archived: agent.archived,
             pending: false,

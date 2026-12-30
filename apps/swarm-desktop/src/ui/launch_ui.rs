@@ -2169,7 +2169,6 @@ impl LaunchOutcome {
             updated_at: now,
             title: nav::title(&self.text).unwrap_or_else(|| self.agent.clone()),
             native_child: false,
-            tokens: None,
             chat: self.submitted.chat,
             archived: false,
             // The open row renders above the list; the daemon's group

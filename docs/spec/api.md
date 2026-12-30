@@ -465,10 +465,8 @@ generation, epoch and dispatch behavior.
 and an optional `after` cursor. Read one assignment's historical turn usage
 with `swarm project assignment usage PROJECT --epoch EPOCH`. Omit `--epoch`
 to read that project's retained unattributed turns. Each page counts at most
-256 turns and uses the same per-scope counters as `usage.summary`. Pass
-`next_after` as `--after` with the same project and epoch. The response names
-the captured manager incarnation on a nonempty epoch page and reports the
-Store's event retention floor as `pruned_through`.
+256 turns. Pass `next_after` as `--after` with the same project and epoch.
+Nonempty epoch pages name the manager recorded at dispatch.
 
 `project.overview` returns exact fleet totals beside authorized project and
 native-child detail. Each project with authorized detail includes `dirty` and
@@ -1770,20 +1768,12 @@ reports it; null attribution means the native scope is unknown. Message scope is
 a turn or session total, and a populated native total must not be assumed a per-turn or
 per-call total when scope is unknown.
 
-`usage.summary` reads bounded usage totals with explicit coverage over
-exactly one of `agent` (with an optional `generation`; omitted covers all
-retained generations and their registered native descendants), `project`, or `root` (the root Agent and its
-descendants). The same read authorization as the other Agent reads applies:
-an Agent principal sees only what its frozen scope allows. The response
-echoes the scope, reports the included Agent, observed-native Agent and generation counts with explicit
-`truncated`, states `history_complete` with its reason and the
-`pruned_through` watermark, groups turn expenditure by native scope with
-`turns_counted`/`turns_without_usage`/per-counter `turns_missing` (no
-cross-scope totals) plus the excluded unknown/running turns the sums skip,
-and carries session subtotals with their supply gaps and per-unit costs.
-`sessions.snapshots_without_subject` (omitted when zero) counts retained
-snapshots excluded from cumulative token and cost totals for lack of native
-session proof; point-in-time context coverage still includes them.
+`usage.summary` reads one Agent (optionally one generation) and its native
+descendants, a project, or a tree. Only generations visible to the caller
+contribute. `truncated` marks the Agent selector limit. `turns.totals` sums
+reported counters; `turns.unknown` marks missing reports or incomplete totals.
+Session counters and costs by unit are separate, never added to turns.
+
 The swarm_mcp member lists the exact Agent generation and turn with its Swarm
 MCP call and refusal counts. Calls count when tool.started commits; refusals
 count only when the matching tool.completed records an RPC error. Remote HTTP
@@ -1799,27 +1789,9 @@ usage when a retained child of that Agent existed by its completion.
 Archived children and children outside the requested scope can establish
 the role. Only authorized turn usage contributes to the totals.
 
-The role rows report normalized input (uncached input plus cached input once),
-output, and separate sample counts. `input_samples` and `output_samples` count
-completed-turn usage records that supplied those counters. Normalized uncached
-input includes cache writes once; cache writes are not added again as a
-separate counter.
-`average_context_tokens` averages observed `context_used_tokens` values from
-retained `session.usage` events for the authorized Agent generations. Each
-event is one context observation and uses the same role predicate at its
-journal timestamp. `context_observations`,
-`context_samples`, and `context_missing` report total observations,
-valid occupancy samples, and observations without valid occupancy; missing
-values are excluded from the mean, which is rounded down to a whole token.
-Later retained observations are included.
-Adapters that emit no `session.usage` event or omit context occupancy provide no
-sample, so the mean describes observed snapshots rather than every possible
-model call. Event pruning is reflected by `history_complete` and its reason;
-that flag does not measure adapter sampling coverage.
-
-The role aggregates use all retained terminal-turn usage records and
-`session.usage` events in scope, independent of the bounded `first_calls`
-display list.
+Role input includes cache reads and writes once. `average_context_tokens`
+averages valid occupancy from retained `session.usage` events at the role
+observed then. Neither sum nor average depends on the recent-turn lists.
 
 `first_calls` reports known first-call input for exact retained Agent generations
 and turns within that same usage scope, newest completion first.
@@ -2520,7 +2492,7 @@ bound. The optional
 The quota response includes the effective [Owner reserve](configuration.md#owner-quota-reserve-872)
 and `swarm quota` displays it with the recommended setting of 20%. For current
 account-wide windows with known bounds, the command reports retained Swarm
-usage for the selected profile route by Owner and automation, with coverage.
+usage for the selected profile route by Owner and automation.
 The provider reports account-wide percentages. Per-caller usage uses native
 Swarm turn counters because the provider supplies no per-caller quota debit.
 The reserve readback reports unknown when the observed windows map to no model

@@ -366,6 +366,7 @@ pub(super) enum SettingsMsg {
     OpenConfig,
     /// Read every installed harness's quota again.
     UsageRefresh,
+    TodayLoaded(String),
     QuotaLoaded(String, Box<Fallible<HarnessQuotaResponse>>),
     /// Read the managed worktrees again.
     WorktreesRefresh,
@@ -599,6 +600,7 @@ pub(super) struct SettingsState {
     /// Quota per harness, as read.
     pub(super) quotas: BTreeMap<String, Fallible<HarnessQuotaResponse>>,
     quotas_loading: usize,
+    today: Option<String>,
     /// Usage's exact totals; `None` until read.
     fleet: Option<Fallible<config_client::FleetTotals>>,
     fleet_loading: bool,
@@ -1497,7 +1499,9 @@ impl DesktopApp {
             SettingsMsg::OpenConfig => self.open_in_data_dir(&["config.toml"], context),
             SettingsMsg::UsageRefresh => {
                 self.read_usage(context);
+                self.load_today(context);
             }
+            SettingsMsg::TodayLoaded(line) => self.settings.today = Some(line),
             SettingsMsg::QuotaLoaded(harness, reply) => {
                 self.settings.quotas_loading = self.settings.quotas_loading.saturating_sub(1);
                 self.settings.quotas.insert(harness, *reply);
@@ -2004,6 +2008,7 @@ impl DesktopApp {
             Page::Routing | Page::Projects => self.load_profile_list(context),
             Page::Usage => {
                 self.read_usage(context);
+                self.load_today(context);
             }
             Page::Worktrees => self.load_worktrees(context),
             Page::ExternalSessions => {

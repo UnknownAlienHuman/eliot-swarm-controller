@@ -20,8 +20,8 @@ use eliot_core::api::{
     EventsSubscribeRequest, EventsSubscribeResponse, GoalCheckDeadlineSource, HarnessCheckOutcome,
     HarnessDoctorRequest, HarnessDoctorResponse, MAX_SWARM_MCP_TURNS, ObserveHeavyRequest,
     ObserveHeavyResponse, ProfileCommandIssue, ProfileListRequest, ProfileListResponse,
-    SwarmWaitRequest, TaskGetRequest, TurnCounterMissing, UsageCost, UsageSummaryRequest,
-    UsageSummaryResponse, UsageTurn, WaitTurnRef,
+    SwarmWaitRequest, TaskGetRequest, UsageCost, UsageSummaryRequest, UsageSummaryResponse,
+    UsageTurn, WaitTurnRef,
 };
 use eliot_core::api::{AgentSummary, Checked, activity_state_name};
 use eliot_core::{AgentState, Error as CoreError, TurnState};
@@ -555,6 +555,14 @@ fn usage_turn_line(turn: &UsageTurn) -> String {
         .outcome
         .map_or_else(|| "unknown".to_owned(), |outcome| format!("{outcome:?}"));
     let model = turn.model.as_deref().unwrap_or("unknown");
+    if turn.tokens == Default::default() {
+        return format!(
+            "turn {} state {:?} outcome {outcome} model {model} tokens unknown cost {}",
+            turn.turn_id,
+            turn.state,
+            usage_cost(&turn.cost)
+        );
+    }
     format!(
         "turn {} state {:?} outcome {} model {} input {} cached_read {} cached_write {} output {} reasoning {} cost {}",
         turn.turn_id,
@@ -585,28 +593,30 @@ pub(super) fn print_task_usage(task: &str, usage: &eliot_core::api::TaskUsageVie
             attempt.generation,
             wall_time,
         );
-        if let Some(totals) = &attempt.totals {
-            let coverage = if totals.recent_only {
-                "Recent turns"
-            } else {
-                "Retained turns"
-            };
-            outln!(
-                "    {coverage}: {} terminal, reported tokens input={} output={} total={}",
-                totals.terminal_turns,
-                usage_token(totals.tokens.input_tokens),
-                usage_token(totals.tokens.output_tokens),
-                usage_token(totals.tokens.total_tokens),
-            );
-            if let Some(usd) = totals.billed_usd {
-                outln!("    Billed USD {usd:.8}");
-            }
-            if let Some(usd) = totals.estimated_usd {
-                outln!("    Estimated USD {usd:.8}");
-            }
-            if !totals.usd_complete {
-                outln!("    Total USD unknown");
-            }
+        let totals = &attempt.totals;
+        let coverage = if attempt.turns_truncated {
+            "Recent turns"
+        } else {
+            "Retained turns"
+        };
+        outln!(
+            "    {coverage}: {} terminal, reported tokens input={} output={} total={}",
+            totals.terminal_turns,
+            usage_token(totals.tokens.input_tokens),
+            usage_token(totals.tokens.output_tokens),
+            usage_token(totals.tokens.total_tokens),
+        );
+        if totals.unknown && totals.tokens.total_tokens.is_some() {
+            outln!("    unknown");
+        }
+        if let Some(usd) = totals.billed_usd {
+            outln!("    Billed USD {usd:.8}");
+        }
+        if let Some(usd) = totals.estimated_usd {
+            outln!("    Estimated USD {usd:.8}");
+        }
+        if !totals.usd_complete {
+            outln!("    Total USD unknown");
         }
         if attempt.turns.is_empty() {
             outln!("    No retained turns; usage is unknown.");
@@ -2006,11 +2016,7 @@ pub(crate) fn fleet_usage_cell(summary: &AgentSummary) -> String {
     }
 }
 
-/// Readable usage summary for `swarm usage`. Turn scopes never merge: each
-/// row is one native attribution scope with its own subtotals, and `--`
-/// marks a counter no counted turn supplied. Session cumulative counters
-/// carry their coverage; cost sums only within one verbatim unit. `--json`
-/// keeps printing the raw response; this table never replaces it.
+/// Readable usage summary for `swarm usage`. `--json` keeps the full response.
 pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
     let scope = if let Some(agent) = &response.scope.agent {
         match response.scope.generation {
@@ -2025,58 +2031,31 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
         "-".to_owned()
     };
     outln!(
-        "usage {scope} agents {} ({} observed native) generations {} truncated {} history {} (pruned_through {})",
+        "usage {scope} agents {} ({} native) generations {} truncated {}",
         response.agents_included,
         response.observed_native_agents,
         response.generations_included,
         yes_no(response.truncated),
-        if response.history_complete {
-            "complete"
-        } else {
-            "partial"
-        },
-        response.pruned_through,
     );
-    outln!("  {}", response.history_reason);
+    print_turn_totals("turns", &response.turns);
+    let s = &response.sessions.cumulative_tokens;
     outln!(
-        "  turns counted {} with_usage {} without_usage {} excluded unknown {} running {}",
-        response.turns.turns_counted,
-        response.turns.turns_counted - response.turns.turns_without_usage,
-        response.turns.turns_without_usage,
-        response.turns.turns_unknown_excluded,
-        response.turns.turns_running_excluded,
+        "  session cumulative: input {} cached_read {} cached_write {} output {}",
+        counter_cell(s.input_tokens),
+        counter_cell(s.cache_read_tokens),
+        counter_cell(s.cache_write_tokens),
+        counter_cell(s.output_tokens)
     );
-    outln!("  usage by role (input counts cache reads once; cache writes are in normalized input)");
-    outln!(
-        "    context average uses retained session.usage observations; missing values are excluded"
-    );
-    outln!(
-        "    {:<10} {:>12} {:>8} {:>12} {:>8} {:>12} {:>8} {:>8} {:>9}",
-        "ROLE",
-        "INPUT",
-        "INPUT_N",
-        "OUTPUT",
-        "OUTPUT_N",
-        "AVG_CTX/CALL",
-        "CTX_OBS",
-        "CTX_N",
-        "CTX_MISS"
-    );
+    outln!("  by role");
     for (name, role) in [
         ("managers", &response.by_role.managers),
         ("executors", &response.by_role.executors),
     ] {
         outln!(
-            "    {:<10} {:>12} {:>8} {:>12} {:>8} {:>12} {:>8} {:>8} {:>9}",
-            name,
+            "    {name}: input {} output {} average context {}",
             counter_cell(role.input_tokens),
-            role.input_samples,
             counter_cell(role.output_tokens),
-            role.output_samples,
-            counter_cell(role.average_context_tokens),
-            role.context_observations,
-            role.context_samples,
-            role.context_missing,
+            counter_cell(role.average_context_tokens)
         );
     }
     if response.swarm_mcp.is_empty() {
@@ -2138,105 +2117,12 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
             eliot_core::api::MAX_NATIVE_CHILD_TURN_MARKERS
         );
     }
-    outln!(
-        "  {:<14} {:<7} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
-        "SCOPE",
-        "COUNTED",
-        "INPUT",
-        "OUTPUT",
-        "REASON",
-        "THINK",
-        "CACHE_R",
-        "CACHE_W",
-        "TOTAL"
-    );
-    for entry in &response.turns.by_scope {
-        let total = counter_cell(entry.totals.reported_total());
-        let partial = if entry.turns_missing.total_tokens > 0 {
-            "*"
-        } else {
-            ""
-        };
-        outln!(
-            "  {:<14} {:<7} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
-            truncate_cell(&entry.scope, 14),
-            entry.turns_counted,
-            counter_cell(entry.totals.input_tokens),
-            counter_cell(entry.totals.output_tokens),
-            counter_cell(entry.totals.reasoning_tokens),
-            counter_cell(entry.totals.thinking_tokens),
-            counter_cell(entry.totals.cache_read_tokens),
-            counter_cell(entry.totals.cache_write_tokens),
-            format!("{total}{partial}"),
-        );
-    }
-    if response
-        .turns
-        .by_scope
-        .iter()
-        .any(|entry| entry.turns_missing.total_tokens > 0)
-    {
-        outln!("  * partial token count");
-    }
-    outln!(
-        "  turns missing counters: {}",
-        missing_cell(&response.turns.turns_missing)
-    );
-    outln!(
-        "  sessions snapshots {} without_snapshot {} occupancy {} capacity {}",
-        response.sessions.snapshots,
-        response.sessions.generations_without_snapshot,
-        response.sessions.context_occupancy_supplied,
-        response.sessions.context_capacity_supplied,
-    );
-    if response.sessions.snapshots_without_subject > 0 {
-        outln!(
-            "    snapshots excluded from cumulative totals (unknown native subject): {}",
-            response.sessions.snapshots_without_subject
-        );
-    }
-    for (name, subtotal) in [
-        ("input", &response.sessions.cumulative_tokens.input_tokens),
-        ("output", &response.sessions.cumulative_tokens.output_tokens),
-        (
-            "cache_read",
-            &response.sessions.cumulative_tokens.cache_read_tokens,
-        ),
-        (
-            "cache_write",
-            &response.sessions.cumulative_tokens.cache_write_tokens,
-        ),
-    ] {
-        outln!(
-            "    cumulative {name}: total {} supplied {} missing {} complete {}",
-            subtotal
-                .total
-                .map(|total| total.to_string())
-                .as_deref()
-                .unwrap_or("--"),
-            subtotal.supplied,
-            subtotal.missing,
-            yes_no(subtotal.complete),
-        );
-    }
     if response.sessions.cost_by_unit.is_empty() {
-        outln!(
-            "    cost: no attributable total (snapshots without observed cost {})",
-            response.sessions.snapshots_without_cost
-        );
+        outln!("  cost: unknown");
     } else {
         for cost in &response.sessions.cost_by_unit {
-            outln!(
-                "    cost [{}]: {} over {} snapshots",
-                cost.unit,
-                cost.total_amount,
-                cost.snapshots
-            );
+            outln!("  cost [{}]: {}", cost.unit, cost.total_amount);
         }
-        outln!(
-            "    snapshots without observed cost {}",
-            response.sessions.snapshots_without_cost
-        );
     }
     if response.recent_turns.is_empty() {
         outln!("  recent Agent turns: no retained turn provenance");
@@ -2261,23 +2147,36 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
     }
 }
 
+pub(super) fn print_turn_totals(label: &str, turns: &eliot_core::api::TurnExpenditure) {
+    let t = &turns.totals;
+    let total = turns.reported_total();
+    let suffix = if turns.unknown && total.is_some() {
+        " (unknown)"
+    } else {
+        ""
+    };
+    outln!(
+        "  {label}: {} tokens{suffix} ({} turns)",
+        usage_token(total),
+        turns.turns_counted
+    );
+    if total.is_some() {
+        outln!(
+            "    input {} cached_read {} cached_write {} output {} reasoning {} thinking {}",
+            counter_cell(t.input_tokens),
+            counter_cell(t.cache_read_tokens),
+            counter_cell(t.cache_write_tokens),
+            counter_cell(t.output_tokens),
+            counter_cell(t.reasoning_tokens),
+            counter_cell(t.thinking_tokens)
+        );
+    }
+}
+
 pub(crate) fn counter_cell(value: Option<i64>) -> String {
     value
         .map(|value| value.to_string())
         .unwrap_or_else(|| "--".to_owned())
-}
-
-pub(crate) fn missing_cell(missing: &TurnCounterMissing) -> String {
-    format!(
-        "input {} output {} reasoning {} thinking {} cache_read {} cache_write {} total {}",
-        missing.input_tokens,
-        missing.output_tokens,
-        missing.reasoning_tokens,
-        missing.thinking_tokens,
-        missing.cache_read_tokens,
-        missing.cache_write_tokens,
-        missing.total_tokens,
-    )
 }
 
 pub(crate) fn age_cell(age_ms: Option<i64>) -> String {

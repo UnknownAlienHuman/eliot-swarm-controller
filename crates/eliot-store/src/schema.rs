@@ -134,6 +134,9 @@ const UPGRADES: &[&str] = &[
      DROP INDEX pending_cleanup_applies;
      DELETE FROM writes WHERE method IN ('cleanup.apply','cleanup.apply_all','artifact.register','artifact.reconcile');",
     include_str!("../migrations/246.sql"),
+    // 247: read context directly from the retained session events.
+    "DROP TABLE usage_context_observations;
+     CREATE INDEX events_session_usage ON events(agent,generation) WHERE kind='session.usage';",
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {

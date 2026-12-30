@@ -288,7 +288,7 @@ impl Store {
                 generation,
                 wall_ms,
                 reservation_unresolved,
-                totals: Some(totals),
+                totals,
                 turns,
                 turns_truncated,
                 native_child_turns,
@@ -524,7 +524,6 @@ fn task_attempt_usage_turns(
     Vec<core::api::UsageTurn>,
     bool,
 )> {
-    use super::usage::{TURN_COUNTERS, counter_totals, turn_counter};
     use eliot_core::api::{
         AttemptUsageTotals, MAX_ATTEMPT_USAGE_TURNS, TurnCounterTotals, UsageCost, UsageTurn,
     };
@@ -558,9 +557,10 @@ fn task_attempt_usage_turns(
         core::limits::NATIVE_PROGRESS_STALLED_REASON,
         (MAX_ATTEMPT_USAGE_TURNS + 1) as i64,
     ]));
-    let mut totals = AttemptUsageTotals::default();
-    let mut sums = [0; TURN_COUNTERS];
-    let mut supplied = [0; TURN_COUNTERS];
+    let mut totals = AttemptUsageTotals {
+        usd_complete: true,
+        ..Default::default()
+    };
     let mut turns = Vec::new();
     let mut turns_truncated = false;
     while let Some(row) = db!(rows.next()) {
@@ -623,25 +623,21 @@ fn task_attempt_usage_turns(
         {
             cost = UsageCost::Estimate { usd };
         }
+        let tokens = TurnCounterTotals::from_reported(usage.as_ref());
         if state == TurnState::Completed {
             totals.terminal_turns += 1;
-            if let Some(usage) = &usage {
-                for index in 0..TURN_COUNTERS {
-                    if let Some(value) = turn_counter(usage, index).filter(|value| *value >= 0) {
-                        sums[index] += i128::from(value);
-                        supplied[index] += 1;
-                    }
-                }
-            }
+            totals.unknown |= tokens == TurnCounterTotals::default();
+            totals.tokens.add(&tokens);
             match &cost {
                 UsageCost::Estimate { usd } => *totals.estimated_usd.get_or_insert(0.0) += usd,
                 UsageCost::Provider { amount, unit } if unit.eq_ignore_ascii_case("usd") => {
                     *totals.billed_usd.get_or_insert(0.0) += amount;
                 }
-                _ => totals.unpriced_turns += 1,
+                _ => totals.usd_complete = false,
             }
-        } else if state == TurnState::Unknown {
-            totals.unresolved_turns += 1;
+        } else {
+            totals.unknown = true;
+            totals.usd_complete &= state != TurnState::Unknown;
         }
         let outcome = (state == TurnState::Completed).then(|| {
             data["outcome"]
@@ -663,19 +659,15 @@ fn task_attempt_usage_turns(
             state,
             outcome,
             model,
-            tokens: TurnCounterTotals::from_reported(usage.as_ref()),
+            tokens,
             cost,
         });
     }
-    totals.tokens = counter_totals(&sums, &supplied);
-    totals.usd_complete = totals.terminal_turns != 0
-        && totals.unpriced_turns == 0
-        && totals.unresolved_turns == 0
+    totals.usd_complete &= totals.terminal_turns != 0
         && totals.billed_usd.is_none_or(f64::is_finite)
         && totals.estimated_usd.is_none_or(f64::is_finite);
     totals.billed_usd = totals.billed_usd.filter(|usd| usd.is_finite());
     totals.estimated_usd = totals.estimated_usd.filter(|usd| usd.is_finite());
-    totals.recent_only = turns_truncated;
     Ok((totals, turns, turns_truncated))
 }
 

@@ -596,54 +596,6 @@ impl HarnessDoctorRequest {
                 "doctor owner rules check is invalid",
             ));
         }
-        let mut profiles = std::collections::HashSet::new();
-        let mut sampled_turns = 0_usize;
-        for sample in &reply.profile_first_calls {
-            sampled_turns = sampled_turns.saturating_add(sample.sampled_turns);
-            if sample.profile.trim().is_empty()
-                || sample.harness.trim().is_empty()
-                || sample.sampled_turns == 0
-                || sample.average_input_tokens < 0
-                || !profiles.insert((
-                    sample.profile.as_str(),
-                    sample.harness.as_str(),
-                    sample.mcp_policy.as_deref(),
-                ))
-            {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "doctor context sample is invalid",
-                ));
-            }
-        }
-        if sampled_turns > super::usage::PROFILE_FIRST_CALL_WINDOW {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "doctor context sample is oversized",
-            ));
-        }
-        let mut native_child_profiles = std::collections::HashSet::new();
-        let mut native_child_turns = 0_usize;
-        for sample in &reply.profile_native_child_usage {
-            sample.validate()?;
-            native_child_turns = native_child_turns.saturating_add(sample.sampled_turns);
-            if !native_child_profiles.insert((
-                sample.profile.as_str(),
-                sample.harness.as_str(),
-                sample.mcp_policy.as_deref(),
-            )) {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "doctor native-child profiles repeat",
-                ));
-            }
-        }
-        if native_child_turns > super::usage::PROFILE_FIRST_CALL_WINDOW {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "doctor native-child sample is oversized",
-            ));
-        }
         if reply.goal_check_deadlines.len() > super::goals::MAX_GOAL_CHECK_DEADLINE_STATUS {
             return Err(Error::new(
                 ErrorCode::Invalid,

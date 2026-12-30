@@ -698,7 +698,7 @@ Usage отвечает на вопросы: какой provider доступен
 |---|---|
 | Provider summary | Provider/account, window/limit, used/remaining, reset time и freshness, если они реально известны. |
 | Holds | Конкретная причина: rate/quota/auth/model availability; affected scope, clear/reset condition, допустимые Sign in/Switch/Refresh. |
-| Work usage | Agent/project usage с единицами, native source и coverage. Partial/estimated значения помечены. |
+| Work usage | Токены агента и проекта. Без отчёта — unknown. Оценки стоимости отмечены отдельно. |
 | Routing impact | Какие роли/candidates сейчас ограничены; ссылка в Routing. |
 | Capacity | Отдельный краткий блок slots/reservations при необходимости; не складывается с tokens/cost. |
 

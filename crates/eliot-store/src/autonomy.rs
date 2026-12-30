@@ -89,7 +89,7 @@ impl Store {
                         connection,
                         since,
                         until,
-                        fleet.tokens,
+                        &fleet.usage,
                     )?);
                 }
                 let response = AutonomyResponse {

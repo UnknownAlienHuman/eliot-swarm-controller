@@ -438,10 +438,8 @@ carried `agent_message_chunk`/`tool_call`/`tool_call_update` (plus
 `hook.before_model` from `PreInvocation`, whose input is only
 `conversationId`/`invocationNum`/`initialNumSteps`) and no `usage_update`
 kind, so no `session.usage` snapshot was committed (`session_usage: null`)
-and the terminal carried no `usage` (turn `usage: null`, `usage --agent`
-`turns_without_usage 1`, `sessions snapshots 0`,
-`generations_without_snapshot 1`). Text length is never used to estimate
-tokens.
+and the terminal carried no `usage`. Its token count is unknown, never
+estimated from text length.
 Quota exhaustion has no structured signal in the observed ACP response.
 Reproduced 2026-11-17 against installed `agy` 1.5.10 and
 `gemini-4-argon-high`: an `agent_message_chunk` contains only

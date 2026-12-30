@@ -146,36 +146,19 @@ pub(crate) fn decode_session_usage(value: &str, harness: &str) -> Result<Session
         })
 }
 
-/// Fleet fallback for generations whose newest terminal turn carries no
-/// native turn usage (Muse never sends any). Projects the latest retained
-/// session snapshot's cumulative input/output/cache counters into a
-/// session-scoped [`TurnUsage`] so `agent.list` never reads heavy session
-/// spend as no usage. Returns `None` when the snapshot carries no cumulative
-/// counters (context occupancy or cost alone is not usage). Never derives a
-/// total and never presents the result as turn expenditure: the inner scope
-/// is always `"session"`, paired with the summary's `"session"` marker.
+/// Fleet fallback only. Session totals are never charged to a turn.
 pub(crate) fn session_fallback_usage(snapshot: &SessionUsage) -> Option<TurnUsage> {
-    let tokens = snapshot.cumulative_tokens.as_ref()?;
-    if tokens.input_tokens.is_none()
-        && tokens.output_tokens.is_none()
-        && tokens.cache_read_tokens.is_none()
-        && tokens.cache_write_tokens.is_none()
-    {
-        return None;
-    }
-    Some(TurnUsage {
-        scope: Some("session".to_owned()),
-        message_id: None,
-        input_tokens: tokens.input_tokens,
-        output_tokens: tokens.output_tokens,
-        reasoning_tokens: None,
-        thinking_tokens: None,
-        cache_read_tokens: tokens.cache_read_tokens,
-        cache_write_tokens: tokens.cache_write_tokens,
-        total_tokens: None,
-        first_call_input_tokens: None,
-        provider_cost: None,
-    })
+    let t = snapshot.cumulative_tokens.as_ref()?;
+    TurnUsage::from_native(
+        "session",
+        TurnUsage {
+            input_tokens: t.input_tokens,
+            output_tokens: t.output_tokens,
+            cache_read_tokens: t.cache_read_tokens,
+            cache_write_tokens: t.cache_write_tokens,
+            ..Default::default()
+        },
+    )
 }
 
 pub(crate) fn load_turn_record(

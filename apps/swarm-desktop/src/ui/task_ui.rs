@@ -614,13 +614,15 @@ fn details(snapshot: &TaskGetResponse) -> View {
                 if let Some(wall_ms) = usage.wall_ms {
                     value.push_str(&format!(" · {}", monitor::elapsed_label(wall_ms as i64)));
                 }
-                if let Some(totals) = &usage.totals {
-                    if let Some(tokens) = totals.tokens.total_tokens {
-                        value.push_str(&format!(" · {:.1} M tokens", tokens as f64 / 1e6));
-                    }
-                    if let Some(usd) = totals.billed_usd.or(totals.estimated_usd) {
-                        value.push_str(&format!(" · ${usd:.2}"));
-                    }
+                let totals = &usage.totals;
+                if let Some(tokens) = totals.tokens.total_tokens {
+                    value.push_str(&format!(" · {:.1} M tokens", tokens as f64 / 1e6));
+                }
+                if totals.unknown {
+                    value.push_str(" · tokens unknown");
+                }
+                if let Some(usd) = totals.billed_usd.or(totals.estimated_usd) {
+                    value.push_str(&format!(" · ${usd:.2}"));
                 }
             }
             for wip in &attempt.stop_wips {

@@ -3,7 +3,7 @@ use eliot_core::api::{
     DoctorHarnessEntry, HarnessCheckOutcome, HarnessDoctorRequest, HarnessDoctorResponse,
     HeavyAgentTotals, HeavyEpisodeView, MaintenanceRunRequest, MaintenanceRunResponse,
     ObserveHeavyRequest, ObserveHeavyResponse, ProjectCheckConfiguration, ProviderClearHoldRequest,
-    ProviderHoldsRequest, UsageScopeView, UsageSummaryRequest,
+    ProviderHoldsRequest, UsageSummaryRequest,
 };
 
 impl Router {
@@ -324,12 +324,6 @@ impl Router {
         RpcReply::encode_internal(response, "harness doctor could not be encoded")
     }
 
-    /// Bounded usage totals with explicit coverage over one Agent, project
-    /// or tree scope. The Owner reads every retained generation in scope;
-    /// an Agent principal reads only the pairs its frozen control scope
-    /// allows, exactly like the other Agent reads. Scope expansion reuses
-    /// the Store hierarchy bound; truncation and retention coverage stay
-    /// explicit so a partial subtotal never presents as complete.
     pub(super) async fn usage_summary(
         &self,
         params: RpcParams<'_, eliot_core::api::UsageSummaryRequest>,
@@ -343,11 +337,8 @@ impl Router {
             .read_snapshot(move |store| {
                 let principal = &principal;
                 router.reauthorize_remote_on(store, principal, "usage.summary", &params)?;
-                let (pairs, agents_included, truncated) = match principal {
-                    Principal::Owner | Principal::RemoteAccess(..) => {
-                        let resolved = store.resolve_usage_scope(&request)?;
-                        (resolved.pairs, resolved.agents_included, resolved.truncated)
-                    }
+                let caller = match principal {
+                    Principal::Owner | Principal::RemoteAccess(..) => None,
                     Principal::Agent { id, generation } => {
                         if let Some(target) = request.agent.as_deref() {
                             hierarchy::authorize_agent_read(
@@ -359,9 +350,7 @@ impl Router {
                         } else if let Some(root) = request.root.as_deref() {
                             hierarchy::authorize_agent_read(store, principal, root, None)?;
                         }
-                        let resolved =
-                            store.resolve_usage_scope_for_agent(&request, id, *generation)?;
-                        (resolved.pairs, resolved.agents_included, resolved.truncated)
+                        Some((id.as_str(), *generation))
                     }
                     Principal::Attempt(..) | Principal::Swarm(_) => {
                         return Err(Error::new(
@@ -370,23 +359,7 @@ impl Router {
                         ));
                     }
                 };
-                // SQLite data_version and total_changes are connection-local.
-                // Never reuse a writer revision across pooled snapshots.
-                let response = store.summarize_usage(
-                    UsageScopeView {
-                        agent: request.agent.clone(),
-                        generation: request.generation,
-                        project: request.project.clone(),
-                        root: request.root.clone(),
-                    },
-                    &pairs,
-                    agents_included,
-                    truncated,
-                )?;
-                request
-                    .validate_response(&response)
-                    .map_err(|_| Error::new(ErrorCode::Internal, "usage summary is invalid"))?;
-                Ok(response)
+                store.summarize_usage(request, caller)
             })
             .await?;
         RpcReply::encode_internal(response, "usage summary could not be encoded")
