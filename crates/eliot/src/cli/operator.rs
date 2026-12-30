@@ -336,6 +336,39 @@ async fn status_inner(
     Ok(response)
 }
 
+/// What starting and updating read from `daemon.status`: the other daemon may
+/// be of another release, whose full reply this one cannot decode.
+#[derive(serde::Deserialize)]
+struct ReadyStatus {
+    admission: String,
+    store_write_faulted: bool,
+}
+
+async fn ready_status_inner(
+    data_dir: &Path,
+    use_stand_owner: bool,
+) -> Result<ReadyStatus, Failure> {
+    let request = DaemonStatusRequest::default();
+    let call = async {
+        if use_stand_owner {
+            stand_owner_call_typed(data_dir, "daemon.status", &request).await
+        } else {
+            crate::cli::support::call_typed(data_dir, "daemon.status", &request).await
+        }
+    };
+    timeout_at(Instant::now() + Duration::from_secs(3), call)
+        .await
+        .map_err(|_| Failure::new(5, "daemon status timed out"))?
+        .map_err(Failure::for_read)
+}
+
+pub(super) async fn status_admission(data_dir: &Path) -> Option<String> {
+    ready_status_inner(data_dir, false)
+        .await
+        .ok()
+        .map(|status| status.admission)
+}
+
 pub(super) async fn agents(data_dir: &Path) -> Result<BTreeMap<String, AgentSummary>, Failure> {
     agents_inner(data_dir, false).await
 }
@@ -705,7 +738,7 @@ async fn wait_for_ready(
             // Check the published birth against the live process before binding
             // the token that will authorize teardown across daemon replacements.
             if daemon_alive(&current).map_err(Failure::for_read)?
-                && status_inner(data_dir, use_stand_owner)
+                && ready_status_inner(data_dir, use_stand_owner)
                     .await
                     .is_ok_and(|status| status.admission == "open" && !status.store_write_faulted)
             {

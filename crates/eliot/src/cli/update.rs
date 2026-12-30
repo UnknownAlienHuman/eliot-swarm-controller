@@ -1,8 +1,8 @@
 //! Drain the previous release, take one offline snapshot and start its replacement.
 use super::daemon::shutdown_daemon;
 use super::operator::{
-    agents, check_same_daemon, require_running, start_owned, status, wait_for_exit,
-    wait_for_supervised_daemon,
+    agents, check_same_daemon, require_running, start_owned, status, status_admission,
+    wait_for_exit, wait_for_supervised_daemon,
 };
 use super::support::{
     Failure, command_state_result, mutation_id, print_value_or_human, submit_command,
@@ -192,7 +192,7 @@ pub(super) async fn run(
         let cancelled = same && call_shutdown(&root, &cancel).await.is_ok();
         let alive = daemon_alive(&old).map_err(Failure::for_read)?;
         let admission = if !cancelled && same && alive {
-            status(&root).await.ok().map(|s| s.admission)
+            status_admission(&root).await
         } else {
             None
         };
