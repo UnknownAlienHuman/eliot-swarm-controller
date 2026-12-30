@@ -297,7 +297,7 @@ pub(super) fn validate_path(path: &Path, label: &str) -> Result<PathBuf, Failure
     Ok(path.to_path_buf())
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub(in crate::cli) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
@@ -308,7 +308,7 @@ fn registry_error(status: u32) -> Failure {
     )
 }
 
-fn read_value(key: &[u16], name: &[u16]) -> Result<Option<String>, Failure> {
+pub(in crate::cli) fn read_value(key: &[u16], name: &[u16]) -> Result<Option<String>, Failure> {
     let mut data = [0u16; RUN_CHARS + 1];
     let mut bytes = size_of_val(&data) as u32;
     // SAFETY: terminated names, writable buffer with its size in bytes.
@@ -332,7 +332,11 @@ fn read_value(key: &[u16], name: &[u16]) -> Result<Option<String>, Failure> {
     }
 }
 
-fn write_value(key: &[u16], name: &[u16], command: Option<&str>) -> Result<(), Failure> {
+pub(in crate::cli) fn write_value(
+    key: &[u16],
+    name: &[u16],
+    command: Option<&str>,
+) -> Result<(), Failure> {
     // SAFETY: all UTF-16 buffers are terminated and live through the call.
     let status = unsafe {
         if let Some(command) = command {
@@ -356,7 +360,7 @@ fn write_value(key: &[u16], name: &[u16], command: Option<&str>) -> Result<(), F
 }
 
 // Preserve the exact SID + invariant-uppercase canonical path of older releases.
-fn registration_hash(root: &Path, sid: &str) -> Result<String, Failure> {
+pub(in crate::cli) fn registration_hash(root: &Path, sid: &str) -> Result<String, Failure> {
     let path = root
         .to_str()
         .expect("validated path")

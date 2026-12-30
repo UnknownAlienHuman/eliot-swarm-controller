@@ -1057,7 +1057,7 @@ fn check_redirection(path: &Path, creates_shared_state: bool) -> Result<()> {
     Err(Error::new(ErrorCode::NotAllowed, message))
 }
 
-fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
+pub fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;

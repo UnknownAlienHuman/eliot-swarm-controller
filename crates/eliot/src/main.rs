@@ -603,6 +603,7 @@ async fn run_inner(cli: Cli) -> ExitCode {
             if !matches!(
                 command,
                 CliCommand::Daemon(_)
+                    | CliCommand::App(_)
                     | CliCommand::Stand(_)
                     | CliCommand::Status
                     | CliCommand::Autonomy(_)
@@ -642,6 +643,12 @@ async fn run_inner(cli: Cli) -> ExitCode {
                 CliCommand::Daemon(args) => {
                     Box::pin(cli::run_daemon(args, data_dir, json_output, id)).await
                 }
+                #[cfg(windows)]
+                CliCommand::App(args) => {
+                    Box::pin(cli::run_app(args, data_dir, json_output, id)).await
+                }
+                #[cfg(not(windows))]
+                CliCommand::App(_) => Err(Failure::new(2, "app commands require Windows")),
                 command => {
                     let interruptible = !matches!(
                         &command,

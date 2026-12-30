@@ -68,6 +68,7 @@ fn print_update_value(value: &Value, json_output: bool) {
             ("backup_cleanup_error", "Backup cleanup error"),
             ("error", "Error"),
             ("update_error", "Update error"),
+            ("app", "Installed app"),
             ("rollback_error", "Rollback error"),
             ("message", "Note"),
             ("continuation", "Next"),
@@ -444,6 +445,13 @@ async fn run_update(
         sha256: &previous_hash,
         daemon: &old,
         plan,
+        #[cfg(windows)]
+        // A Start Menu launch has no operator record. Stage the installed
+        // companion itself, even when the user has never opened it.
+        desktop: match super::app::installed_binary(&startup_path) {
+            Some(cli) => desktop_binary(&cli, &image_directory)?,
+            None => None,
+        },
         #[cfg(target_os = "linux")]
         container,
         scheduled: scheduled.then_some(&data),
@@ -758,11 +766,28 @@ async fn run_update(
     // Read back the exact update Resume IDs. The replacement can already have
     // admitted them at boot, while older daemons still depend on the CLI.
     let (interruptions, resume_failed) = Box::pin(resume_interrupted(&data_dir, &stopped)).await;
+    // Do not promote a partial health decision to the installed release.
     #[cfg(windows)]
-    let (desktop_result, desktop_failed) =
-        start_companion(&data_dir, desktop.clone(), &working_directory).await;
+    let (desktop_result, desktop_failed, app_report) = if health_uncertain || decision_failed {
+        (None, false, None)
+    } else {
+        let sync = super::app::sync(&startup_path, &launch_binary, &sha256, desktop.as_ref());
+        let mut companion = desktop.clone();
+        let (report, directory) = match &sync {
+            Ok(Some(dir)) => {
+                if let Some((image, _)) = &mut companion {
+                    *image = dir.join("swarm-desktop.exe");
+                }
+                (Some("synced".to_owned()), dir)
+            }
+            Ok(None) => (None, &working_directory),
+            Err(error) => (Some(error.message.clone()), &working_directory),
+        };
+        let (result, failed) = start_companion(&data_dir, companion, directory).await;
+        (result, failed || sync.is_err(), report)
+    };
     #[cfg(not(windows))]
-    let (desktop_result, desktop_failed) = (None::<Value>, false);
+    let (desktop_result, desktop_failed, app_report) = (None::<Value>, false, None::<String>);
     #[cfg(any(windows, target_os = "linux"))]
     let image_cleanup = {
         if desktop_failed || resume_failed || health_uncertain || decision_failed {
@@ -773,6 +798,10 @@ async fn run_update(
                 retained.push(desktop_hash.as_str());
             }
             if let Some(hash) = previous_desktop_hash.as_deref() {
+                retained.push(hash);
+            }
+            #[cfg(windows)]
+            if let Some((_, hash)) = previous.desktop.as_ref() {
                 retained.push(hash);
             }
             super::cleanup::prune_update_images(
@@ -797,7 +826,7 @@ async fn run_update(
         discard_update_backup(&startup_path, backup.id).err()
     };
     let partial = update_failed || backup_cleanup.is_some();
-    let reply = json!({
+    let mut reply = json!({
             "state": if partial { "partial" } else { "ready" },
             "startup_health": startup_health, "restart_id": prepare.id,
             "health_decision_error": health_record["health_decision_error"],
@@ -811,6 +840,9 @@ async fn run_update(
             "agents_before": before, "agents_after": observe_agents(&data_dir, &before).await,
             "continuation": "boot recovery applies the configured on_restart policy",
     });
+    if let Some(report) = app_report {
+        reply["app"] = json!(report);
+    }
     print_update_value(&reply, json_output);
     Ok(u8::from(partial))
 }
@@ -821,6 +853,8 @@ struct PreviousRelease<'a> {
     sha256: &'a str,
     daemon: &'a DaemonInfo,
     plan: UpdatePlan,
+    #[cfg(windows)]
+    desktop: Option<(PathBuf, String)>,
     #[cfg(target_os = "linux")]
     container: bool,
     scheduled: Option<&'a eliot_daemon::DataDir>,
@@ -2128,7 +2162,14 @@ async fn rollback(
             Some(error.message),
         ),
     };
-    let cleanup = if pid.is_some() && !store_restored {
+    #[cfg(windows)]
+    let app_restore = pid.and_then(|_| {
+        let desktop = previous.desktop.as_ref();
+        super::app::sync(path, previous.binary, previous.sha256, desktop).transpose()
+    });
+    #[cfg(not(windows))]
+    let app_restore: Option<Result<PathBuf, Failure>> = None;
+    let cleanup = if pid.is_some() && !store_restored && !matches!(app_restore, Some(Err(_))) {
         match archive_verified_update_backup(path, backup.id) {
             Ok(Some(evidence)) => {
                 rollback_evidence = Some(eliot_core::display_path(&evidence.to_string_lossy()));
@@ -2176,6 +2217,12 @@ async fn rollback(
     if previous.scheduled.is_some() && retained_candidate.is_some() && pid.is_none() {
         reply["binary"] = json!(backup.binary);
         reply["sha256"] = json!(backup.sha256);
+    }
+    if let Some(result) = app_restore {
+        reply["app"] = match result {
+            Ok(_) => json!("restored"),
+            Err(error) => json!(error.message),
+        };
     }
     persist_health_decision(path, backup.restart_id, &mut reply);
     print_update_value(&reply, json_output);
@@ -2532,6 +2579,11 @@ async fn start_companion(
     desktop: Option<(PathBuf, String)>,
     working_directory: &Path,
 ) -> (Option<Value>, bool) {
+    match eliot_daemon::operator::recorded_desktop_running(data_dir) {
+        Ok(false) => return (None, false),
+        Err(error) => return (Some(json!({"reason": error.to_string()})), true),
+        Ok(true) => {}
+    }
     let Some((binary, sha256)) = desktop else {
         return (
             Some(json!({"reason": "release contains no desktop companion"})),

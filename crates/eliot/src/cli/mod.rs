@@ -4,6 +4,8 @@
 #[macro_use]
 pub(crate) mod render;
 mod agents;
+#[cfg(windows)]
+mod app;
 pub(crate) mod args;
 mod auth;
 mod autonomy;
@@ -34,6 +36,8 @@ use self::args::{
     ProjectCommand, StandAction,
 };
 use self::support::Failure;
+#[cfg(windows)]
+pub(crate) use app::run_app;
 pub(crate) use daemon::run_daemon;
 pub(crate) use reads::report_doctor_acl;
 use std::{
@@ -199,8 +203,8 @@ pub(crate) fn dispatch(
         CliCommand::Auth(args) => match args.command {
             AuthCommand::Login { harness } => Box::pin(auth::login(harness, data_dir, json_output)),
         },
-        CliCommand::Daemon(_) => {
-            unreachable!("daemon commands bypass general CLI dispatch")
+        CliCommand::Daemon(_) | CliCommand::App(_) => {
+            unreachable!("local commands bypass general CLI dispatch")
         }
         CliCommand::Mcp(args) => Box::pin(daemon::run_mcp(args, data_dir, json_output)),
         CliCommand::Completion { .. }

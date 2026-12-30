@@ -359,7 +359,7 @@ fn canonical_path(path: &Path, label: &str) -> Result<PathBuf, Failure> {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn canonical_missing_path(path: &Path, label: &str) -> Result<PathBuf, Failure> {
+pub(super) fn canonical_missing_path(path: &Path, label: &str) -> Result<PathBuf, Failure> {
     let mut ancestor = if path.is_absolute() {
         path.to_path_buf()
     } else {

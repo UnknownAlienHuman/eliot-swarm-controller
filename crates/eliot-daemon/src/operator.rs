@@ -567,19 +567,34 @@ fn desktop_record(path: &Path) -> Result<Option<DesktopRecord>> {
     Ok(Some(record))
 }
 
-/// Stop only a desktop previously started by this operator for this data root.
 #[cfg(windows)]
-pub fn stop_desktop(path: &Path) -> Result<()> {
+fn recorded_desktop(path: &Path) -> Result<Option<DesktopProcess>> {
     match desktop_record(path)? {
         Some(DesktopRecord::Starting) => Err(Error::new(
             ErrorCode::ProcessIdentity,
             "previous desktop startup has unresolved process custody",
         )),
-        Some(DesktopRecord::Started(process)) => {
-            crate::platform::windows::close_desktop(process.pid, process.start_time)
-        }
-        None => Ok(()),
+        Some(DesktopRecord::Started(process)) => Ok(Some(process)),
+        None => Ok(None),
     }
+}
+
+/// A shortcut launch has no operator record and is never a restart target.
+#[cfg(windows)]
+pub fn recorded_desktop_running(path: &Path) -> Result<bool> {
+    let Some(process) = recorded_desktop(path)? else {
+        return Ok(false);
+    };
+    eliot_client::platform::windows::recorded_process_alive(process.pid, process.start_time)
+}
+
+/// Stop only a desktop previously started by this operator for this data root.
+#[cfg(windows)]
+pub fn stop_desktop(path: &Path) -> Result<()> {
+    if let Some(process) = recorded_desktop(path)? {
+        crate::platform::windows::close_desktop(process.pid, process.start_time)?;
+    }
+    Ok(())
 }
 
 /// Return the exact companion image digest in the private desktop record.

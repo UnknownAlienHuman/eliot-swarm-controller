@@ -95,6 +95,8 @@ pub(crate) enum CliCommand {
     Triggers(TriggersArgs),
     /// Start, stop or update the local daemon, or manage logon startup.
     Daemon(DaemonArgs),
+    /// Install or uninstall the desktop app for the current user (Windows).
+    App(AppArgs),
     /// Request an Owner-mediated native harness login.
     Auth(AuthArgs),
     #[command(hide = true)]
@@ -1747,6 +1749,23 @@ pub(crate) struct PluginArgs {
     pub(crate) detached_runtime: bool,
     #[command(subcommand)]
     pub(crate) command: PluginCommand,
+}
+
+#[derive(Args)]
+pub(crate) struct AppArgs {
+    #[command(subcommand)]
+    pub(crate) action: AppAction,
+    /// Show the plan without changing OS state.
+    #[arg(long, global = true)]
+    pub(crate) dry_run: bool,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AppAction {
+    /// Install the running release and Start Menu shortcut without enabling autostart.
+    Install,
+    /// Drain the daemon, remove autostart and the app, and keep the data.
+    Uninstall,
 }
 
 #[derive(Args)]
