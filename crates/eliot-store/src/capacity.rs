@@ -1009,13 +1009,16 @@ impl Store {
     }
 
     pub fn has_active_work(&self) -> Result<bool> {
+        // The three states name the partial index: without them this query,
+        // asked every five seconds, reads the whole table.
         self.connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM agents
                                WHERE state IN ('starting', 'busy', 'waiting')
                                  AND observe_only = 0 AND generation > 0)
                      OR EXISTS(SELECT 1 FROM commands
-                               WHERE state = 'dispatched'
+                               WHERE state IN ('accepted', 'queued', 'dispatched')
+                                 AND state = 'dispatched'
                                  AND verb IN ('launch', 'resume', 'send', 'compact'))
 ",
                 [],
