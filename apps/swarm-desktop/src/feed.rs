@@ -14,7 +14,7 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
-use eliot_core::api::{GenerationBoundary, OwnerBulkDecideResponse, OwnerDecideRequest};
+use eliot_core::api::GenerationBoundary;
 use eliot_core::{Event, Turn};
 
 use crate::chat::{Conversation, Coverage, InputFailure, InputText, Invalidation, text_hash};
@@ -89,93 +89,6 @@ impl Refresh {
 
     pub fn finish(&mut self) -> bool {
         matches!(std::mem::take(self), Self::Queued | Self::Superseded)
-    }
-}
-
-/// The daemon's exact admission receipt is the only source of pending
-/// status. An inconclusive read retains any earlier admission.
-pub enum DecisionReceipt {
-    Applied(eliot_core::api::OwnerBulkDecisionApplied),
-    Refused(String),
-    Unknown(String),
-    /// The ID is fenced. Its historical outcome is still unknown.
-    Expired(String),
-}
-
-impl DecisionReceipt {
-    pub fn pending(&self) -> bool {
-        match self {
-            Self::Applied(receipt) => receipt.pending,
-            Self::Refused(_) | Self::Expired(_) => false,
-            Self::Unknown(_) => true,
-        }
-    }
-
-    fn refused(text: &str, uncertain: bool) -> Self {
-        if uncertain {
-            Self::Unknown(text.into())
-        } else {
-            Self::Refused(text.into())
-        }
-    }
-
-    pub fn read(
-        decision: &OwnerDecideRequest,
-        reply: &Fallible<OwnerBulkDecideResponse>,
-        followup: bool,
-        previous: Option<Self>,
-    ) -> Self {
-        let result = match reply {
-            Ok(reply) => reply,
-            Err(error) => {
-                // A transport or decoding failure cannot prove that the daemon
-                // refused any individual item. Keep the original IDs for readback.
-                return if error.code == eliot_core::ErrorCode::IdExpired {
-                    Self::Expired(error.user_message())
-                } else if !followup
-                    && crate::live::classify(&error.code) == crate::live::ErrorClass::Refused
-                {
-                    Self::refused(&error.user_message(), false)
-                } else {
-                    previous.unwrap_or_else(|| {
-                        Self::Unknown("Waiting for Swarm to confirm this decision.".into())
-                    })
-                };
-            }
-        };
-        if let Some(outcome) = result
-            .applied
-            .iter()
-            .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item)
-        {
-            return Self::Applied(outcome.clone());
-        }
-        if let Some(outcome) = result
-            .skipped
-            .iter()
-            .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item)
-        {
-            return Self::refused(
-                &format!(
-                    "{}. Read the current item.",
-                    eliot_core::reason_words(&outcome.reason),
-                ),
-                false,
-            );
-        }
-        // An exact command can become unknown after admission. Only a missing
-        // read leaves the previously confirmed state unchanged.
-        let Some(failure) = result
-            .failed
-            .iter()
-            .find(|entry| entry.mutation_id == decision.id && entry.item == decision.item)
-        else {
-            return previous.unwrap_or_else(|| Self::Unknown("No exact receipt returned.".into()));
-        };
-        match failure.code.as_str() {
-            "id_expired" => Self::Expired(failure.message.clone()),
-            _ => Self::refused(&failure.message, failure.uncertain),
-        }
     }
 }
 

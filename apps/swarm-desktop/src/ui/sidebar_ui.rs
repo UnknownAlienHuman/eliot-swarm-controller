@@ -161,8 +161,8 @@ impl DesktopApp {
         items
     }
 
-    /// The week's limit of each maker that reports one.
-    fn nav_limits(&self) -> Option<View> {
+    /// The week's limit of each maker that reports one; a press shows all.
+    fn nav_limits(&self, context: &mut ViewContext<Self>) -> Option<View> {
         let now = crate::handoff::now_ms();
         let bars: Vec<KeyedView> = crate::picker::HARNESSES
             .iter()
@@ -190,11 +190,20 @@ impl DesktopApp {
             })
             .collect();
         (!bars.is_empty()).then(|| {
-            StackPanel::new()
-                .margin(Thickness::xy(tokens::spacing::MD, tokens::spacing::SM))
-                .spacing(tokens::spacing::INSET)
+            controls::text_button()
+                .margin(Thickness::xy(tokens::spacing::XS, 0.0))
+                .padding(Thickness::xy(tokens::spacing::INSET, tokens::spacing::SM))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .horizontal_content_alignment(HorizontalAlignment::Stretch)
                 .automation_name("Limits of the week")
-                .keyed_children(bars)
+                .on_click(context.message(Message::Shell(ShellMsg::SettingsPage(
+                    settings_ui::Page::Usage,
+                ))))
+                .content(
+                    StackPanel::new()
+                        .spacing(tokens::spacing::INSET)
+                        .keyed_children(bars),
+                )
                 .into()
         })
     }
@@ -264,7 +273,7 @@ impl DesktopApp {
                 SETTINGS,
                 item(SETTINGS, controls::glyph::SETTINGS, "Settings", 0, false),
             )]);
-            if let Some(limits) = self.nav_limits().filter(|_| self.nav.pane_open) {
+            if let Some(limits) = self.nav_limits(context).filter(|_| self.nav.pane_open) {
                 view = view.pane_footer(limits);
             }
         }

@@ -141,6 +141,16 @@ fn profile_mut<'a>(
         .ok_or_else(|| format!("profile {name} is not in the draft"))
 }
 
+/// A preset left behind by a test: named so, never shown (the source has it).
+pub fn test_leftover(name: &str) -> bool {
+    let first = name.split(['-', '_']).next().unwrap_or(name);
+    name.len() > first.len()
+        && matches!(
+            first.trim_end_matches(|c: char| c.is_ascii_digit()),
+            "qa" | "test" | "stage"
+        )
+}
+
 /// Profile names in draft order.
 pub fn profile_names(draft: &str) -> Vec<String> {
     if let Ok(document) = draft.parse::<DocumentMut>() {

@@ -18,8 +18,8 @@
 //! Code and Antigravity name their windows: "Weekly", "Fable weekly") or
 //! else its duration; a model scope from `model`, `modelId` or a
 //! `seven_day_<model>` key. A harness whose read is not `supported` has no
-//! windows. Each window reads as a limit and when it refreshes, like
-//! Codex's usage popover: "Weekly limit", "43% left", "Resets in 5 days".
+//! windows. Each window reads as a person says it: "This week", "43% left,
+//! resets Sunday 19:00".
 
 use eliot_core::api::HarnessQuotaResponse;
 use eliot_core::api::harness::HARNESS_QUOTA_SUPPORTED;
@@ -45,43 +45,57 @@ pub struct Window {
 }
 
 impl Window {
-    /// "resets in 2 h 10 min", or that the time is not reported.
-    pub fn resets_in(&self, now_ms: i64) -> String {
-        match self.until_reset(now_ms) {
-            Some(until) => format!("resets {until}"),
-            None => "reset time not reported".to_owned(),
-        }
-    }
-
-    /// The time from now to the reset: "now", "in 12 min", "in 4 h 2 min",
-    /// "in 3 days"; `None` when the reset time is not reported.
-    pub fn until_reset(&self, now_ms: i64) -> Option<String> {
-        let at = self.resets_at_ms?;
-        let mins = (at - now_ms).max(0) / 60_000;
-        Some(match mins {
-            0 => "now".to_owned(),
-            m if m < 60 => format!("in {m} min"),
-            m if m < DAY_MINS => format!("in {} h {} min", m / 60, m % 60),
-            m => {
-                let days = (m + DAY_MINS - 1) / DAY_MINS;
-                format!("in {days} {}", if days == 1 { "day" } else { "days" })
-            }
-        })
-    }
-
-    /// The limit's name for a row title: "Weekly limit", "5-hour limit",
-    /// "Opus weekly limit" (a model-scoped window leads with its model).
+    /// What the limit counts, for a person: "This week", "5 hours",
+    /// "Gemini, this week".
     pub fn name(&self) -> String {
-        let base = self.label.split(" · ").next().unwrap_or(&self.label);
-        let base = match &self.model {
-            Some(model) => format!("{model} {}", lower_first(base)),
-            None => base.to_owned(),
+        let period = match self.duration_mins {
+            Some(WEEK_MINS) => "This week".to_owned(),
+            Some(DAY_MINS) => "Today".to_owned(),
+            Some(mins) if mins > 0 && mins % DAY_MINS == 0 => format!("{} days", mins / DAY_MINS),
+            Some(mins) if mins > 0 && mins % 60 == 0 => format!("{} hours", mins / 60),
+            Some(mins) if mins > 0 => format!("{mins} minutes"),
+            _ => "Next hours".to_owned(),
         };
-        if base.to_lowercase().ends_with("limit") {
-            base
+        let whose = self.model.clone().unwrap_or_else(|| {
+            self.label
+                .split(' ')
+                .filter(|word| {
+                    let word = word.to_lowercase();
+                    ![
+                        "weekly",
+                        "daily",
+                        "monthly",
+                        "limit",
+                        "usage",
+                        "short-window",
+                    ]
+                    .contains(&word.as_str())
+                        && !word.starts_with(|c: char| c.is_ascii_digit())
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        if whose.is_empty() {
+            period
         } else {
-            format!("{base} limit")
+            format!("{}, {}", sentence(&whose), lower_first(&period))
         }
+    }
+
+    /// "43% left, resets Sunday 19:00".
+    pub fn left(&self, now_ms: i64) -> String {
+        let left = format!("{}% left", self.remaining);
+        let zoned = |at| crate::monitor::local_zoned(at);
+        let (Some(at), Some(now)) = (self.resets_at_ms.and_then(zoned), zoned(now_ms)) else {
+            return left;
+        };
+        let days = at.date().duration_since(now.date()).as_secs() / 86_400;
+        let when = at.strftime(match days {
+            0 => "at %H:%M",
+            1..=6 => "%A %H:%M",
+            _ => "%-d %B %H:%M",
+        });
+        format!("{left}, resets {when}")
     }
 }
 
@@ -111,49 +125,19 @@ pub fn plan(reply: &HarnessQuotaResponse) -> Option<String> {
         return details.get("tier")?.as_str().map(str::to_owned);
     }
     let plan = details.pointer("/rateLimits/planType")?.as_str()?.trim();
+    if plan == "prolite" {
+        return Some("Pro Lite".to_owned());
+    }
     (!plan.is_empty() && plan != "unknown").then(|| sentence(&plan.replace(['_', '-'], " ")))
 }
 
-/// A plain-language status for a read without windows. `label` names the harness.
-pub fn status_line(label: &str, reply: &HarnessQuotaResponse) -> String {
-    let note = reply.note.as_deref().unwrap_or("").trim();
+/// The read was tried and failed, unlike one the maker does not offer.
+pub fn failed(reply: &HarnessQuotaResponse) -> bool {
     let details = reply.details.as_ref();
-    let failed = details
+    details
         .and_then(|details| details.get("state"))
         .and_then(Value::as_str)
-        == Some("error");
-    if failed {
-        if reply.harness == "muse" && !note.is_empty() {
-            // Muse reports some failures as a bare code
-            // (`server_sent_no_usage`): said in words.
-            let note = if note.contains(char::is_whitespace) {
-                note.to_owned()
-            } else {
-                note.replace('_', " ")
-            };
-            return format!("{label}: {note}");
-        }
-        let provider = details
-            .and_then(|details| details.get("origin"))
-            .and_then(Value::as_str)
-            == Some("provider");
-        return match (http_status(note), provider) {
-            (Some(code @ (401 | 403)), _) => {
-                format!("{label}: provider refused the quota read (HTTP {code})")
-            }
-            (Some(code), _) => format!("{label}: provider quota read failed (HTTP {code})"),
-            (None, true) => format!("{label}: provider quota read failed"),
-            (None, false) => format!("{label}: quota not read, the harness could not be asked"),
-        };
-    }
-    if reply.status == eliot_core::api::harness::HARNESS_QUOTA_UNSUPPORTED {
-        return if note.is_empty() {
-            format!("{label}: no quota read is supported")
-        } else {
-            format!("{label}: not supported ({})", note.trim_end_matches('.'))
-        };
-    }
-    format!("{label}: no quota windows reported")
+        == Some("error")
 }
 
 /// "as of 14:05" (local time) for a Muse subscription allowance observation.
@@ -163,16 +147,6 @@ pub fn observed_note(reply: &HarnessQuotaResponse) -> Option<String> {
     }
     crate::monitor::local_zoned(reply.fetched_at_ms)
         .map(|at| format!("as of {}", at.strftime("%H:%M")))
-}
-
-/// The first `HTTP <3 digits>` status in a note.
-fn http_status(note: &str) -> Option<u16> {
-    let at = note.find("HTTP ")? + "HTTP ".len();
-    let digits: String = note[at..]
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    (digits.len() == 3).then(|| digits.parse().ok()).flatten()
 }
 
 /// The windows of a supported quota read: account-wide first, longest

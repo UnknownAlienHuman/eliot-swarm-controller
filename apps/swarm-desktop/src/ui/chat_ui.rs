@@ -1602,7 +1602,7 @@ impl DesktopApp {
             let content = match self.main {
                 Main::Project => self.project_view(context),
                 Main::Task => self.task_view(context),
-                Main::Inbox => self.inbox_view(context),
+                Main::Inbox => self.needs_view(context),
                 Main::Now => self.now_view(context),
                 Main::Finished => self.finished_view(context),
                 Main::Automations => self.triggers_page(context),

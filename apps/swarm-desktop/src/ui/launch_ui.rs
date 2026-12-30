@@ -52,9 +52,6 @@ pub(super) enum Pop {
     Effort,
     /// The usage ring's popover: the tightest limits and Manage usage.
     Usage,
-    /// The sidebar's Usage row: every harness's limits, the holds and
-    /// Open usage settings (`Hold.dc.html`).
-    Quotas,
 }
 
 /// The project popover's "Other folder…": the native folder picker chooses
@@ -134,15 +131,12 @@ pub(super) enum LaunchMsg {
     ManageOpened,
     /// Manage models' search field.
     ManageQuery(String),
-    /// One model's toggle in Manage models.
-    ManageModel {
-        harness: String,
-        provider: String,
-        model: String,
-        visible: bool,
-    },
-    /// A provider group's toggle in Manage models (its key, shown).
+    /// Show exactly these ways to one model, of all its ways.
+    ManageWays(Vec<(crate::picker::Way, bool)>),
+    /// A service's switch (its key, shown).
     ManageGroup(String, bool),
+    /// A maker's models opened or folded against how they are by default.
+    MakerFolded(String, bool),
     /// Collapse or expand a picker or Manage models group (its key).
     GroupToggled(String),
     /// A preset's Model field: open the picker for that preset and harness.
@@ -858,15 +852,17 @@ impl DesktopApp {
                 self.shell_update(ShellMsg::SettingsPage(Page::Models), context);
             }
             LaunchMsg::ManageQuery(text) => self.launch.manage_query = text,
-            LaunchMsg::ManageModel {
-                harness,
-                provider,
-                model,
-                visible,
-            } => {
-                if self.prefs.model_visible(&harness, &provider, &model) != visible {
+            LaunchMsg::ManageWays(ways) => {
+                for (way, visible) in ways {
                     self.prefs
-                        .set_model_visible(&harness, &provider, &model, visible);
+                        .set_model_visible(&way.harness, &way.provider, &way.id, visible);
+                }
+                self.prefs_rev += 1;
+                self.save_preferences(context);
+            }
+            LaunchMsg::MakerFolded(key, changed) => {
+                if self.prefs.group_collapsed(&key) != changed {
+                    self.prefs.toggle_group(&key);
                     self.prefs_rev += 1;
                     self.save_preferences(context);
                 }
@@ -1001,23 +997,6 @@ impl DesktopApp {
     }
 
     fn open_popover(&mut self, pop: Pop, context: &ComponentContext<Self>) {
-        // The sidebar's Usage popover opens wherever the sidebar shows;
-        // opening it reads the limits and holds once (its screen is open).
-        if pop == Pop::Quotas {
-            if self
-                .launch
-                .open
-                .is_some_and(|open| chip_of(open) != chip_of(pop))
-            {
-                crate::flyout::hide(crate::flyout::POPOVER_ANCHOR);
-            }
-            self.launch.preset = None;
-            self.launch.open = Some(pop);
-            self.request_show(context);
-            crate::shortcuts::set_popover(Popover::Panel);
-            self.read_usage(context);
-            return;
-        }
         // The composer for a new task, a preset's Model field in Settings,
         // or the open conversation's composer (its effort popover, model
         // picker and usage).
@@ -1104,7 +1083,6 @@ impl DesktopApp {
                 crate::shortcuts::set_popover(Popover::Picker);
             }
             Pop::Usage => crate::shortcuts::set_popover(Popover::List),
-            Pop::Quotas => {}
         }
         self.ensure_catalog_watch(context);
     }
@@ -1237,7 +1215,7 @@ impl DesktopApp {
             _ => {}
         }
         match pop {
-            Pop::Usage | Pop::Quotas => {}
+            Pop::Usage => {}
             Pop::Effort => {
                 let efforts = self.agent_efforts();
                 let at = self
@@ -2213,7 +2191,6 @@ fn chip_of(pop: Pop) -> u8 {
         Pop::Access => 1,
         Pop::Project => 2,
         Pop::Usage => 3,
-        Pop::Quotas => 5,
     }
 }
 

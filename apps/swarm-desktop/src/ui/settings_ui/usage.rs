@@ -16,213 +16,98 @@ impl DesktopApp {
             })
     }
 
-    /// Settings › Usage, the detail behind the sidebar's Usage popover
-    /// (Antigravity's Models & Usage, Codex's usage settings): Limits with
-    /// when they were read and Refresh; one card per harness (its provider,
-    /// version and plan; each window with its exact reset and the time to
-    /// it; why a quota is unknown; its hold and what clears it); holds of
-    /// no harness; then what Swarm runs now. Storage and retention live in
-    /// Advanced.
-    pub(super) fn usage_page(&self, context: &mut ViewContext<Self>) -> View {
+    /// Every limit of every maker in one place, then the makers that report
+    /// none in one line.
+    pub(super) fn limits_page(&self, context: &mut ViewContext<Self>) -> View {
         let now = crate::handoff::now_ms();
-        let catalog = self
-            .launch
-            .catalog
-            .as_ref()
-            .and_then(|reply| reply.as_ref().ok());
-        let harness_ui = self.harness_ui();
-        let refresh = controls::text_button()
-            .is_enabled(
-                self.settings.quotas_loading == 0
-                    && !self.settings.fleet_loading
-                    && !self.usage.holds_loading,
-            )
-            .automation_name("Refresh the limits")
+        let refresh = Button::new()
+            .is_enabled(!self.settings.quotas_reading() && !self.usage.holds_loading)
+            .automation_name("Read the limits again")
             .on_click(context.message(Message::Settings(SettingsMsg::UsageRefresh)))
-            .content(controls::label("Refresh"));
-        let mut limits = vec![KeyedView::new(
-            "heading",
-            controls::section_heading("Limits", &self.usage_updated(now), Some(refresh.into())),
+            .content("Refresh");
+        let mut items = vec![KeyedView::new(
+            "read",
+            page_ui::toolbar(
+                controls::secondary(self.usage_updated(now)),
+                vec![KeyedView::new("refresh", refresh)],
+            ),
         )];
+        let installed = |harness: &str| {
+            let catalog = self.launch.catalog.as_ref()?.as_ref().ok()?;
+            let entry = catalog
+                .harnesses
+                .iter()
+                .find(|entry| entry.harness == harness)?;
+            Some(entry.installed)
+        };
+        let (mut silent, mut unread) = (Vec::new(), Vec::new());
         for harness in crate::picker::HARNESSES {
-            let entry = catalog.and_then(|reply| {
-                reply
-                    .harnesses
-                    .iter()
-                    .find(|entry| entry.harness == harness)
-            });
-            let label = crate::picker::harness_label(harness);
-            let provider = harness_ui
-                .as_deref()
-                .and_then(|ui| ui.ui_for(harness))
-                .map(|ui| crate::picker::provider_label(ui.catalogue_provider.label(harness, "")))
-                .unwrap_or_default();
-            let title = if provider.eq_ignore_ascii_case(label) || provider.is_empty() {
-                label.to_owned()
-            } else {
-                format!("{label} · {provider}")
-            };
+            let name = crate::picker::harness_label(harness);
             let read = self.settings.quotas.get(harness);
-            let quota = read.and_then(|result| result.as_ref().ok());
-            let observed = quota.and_then(crate::quota::observed_note);
-            let tier = quota
-                .filter(|_| harness == "muse")
-                .and_then(crate::quota::plan);
-            let metadata = [
-                entry.and_then(|entry| entry.version.as_deref()),
-                tier.as_deref(),
-                observed.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-            let mut rows = match (entry, read) {
-                (Some(entry), _) if !entry.installed => vec![KeyedView::new(
-                    "not-installed",
-                    controls::setting_row("Not installed", "", None),
-                )],
-                (_, None) if self.settings.quotas_loading > 0 => vec![KeyedView::new(
-                    "reading",
-                    controls::setting_row("Reading limits…", "", None),
-                )],
-                (_, None) => unknown_limits(""),
-                (_, Some(Err(error))) => unknown_limits(&crate::state::plain_reason(error)),
-                (_, Some(Ok(reply))) => {
-                    let windows = crate::quota::windows(reply);
-                    if windows.is_empty() {
-                        let status = crate::quota::status_line(label, reply);
-                        let note = status
-                            .strip_prefix(label)
-                            .and_then(|status| status.strip_prefix(": "))
-                            .map_or_else(|| status.clone(), crate::quota::sentence);
-                        unknown_limits(&note)
-                    } else {
-                        windows
-                            .iter()
-                            .enumerate()
-                            .map(|(index, window)| {
-                                let name = window.name();
-                                let note = resets_detail(window, now);
-                                KeyedView::new(
-                                    format!("{index}:{name}:{note}:{}", window.remaining),
-                                    controls::setting_row(
-                                        &name,
-                                        &note,
-                                        limit_value(window.remaining),
-                                    ),
-                                )
-                            })
-                            .collect()
-                    }
+            let reply = read.and_then(|read| read.as_ref().ok());
+            let windows = reply.map(crate::quota::windows).unwrap_or_default();
+            let held = self.account_hold(harness);
+            if windows.is_empty() && held.is_none() {
+                match read {
+                    _ if installed(harness) == Some(false) => {}
+                    Some(Ok(reply)) if !crate::quota::failed(reply) => silent.push(name),
+                    Some(_) => unread.push(name),
+                    None => {}
                 }
-            };
-            if let Some(hold) = self.harness_hold(harness) {
-                rows.push(hold_row(hold, &usage_ui::hold_line(hold, now), now));
+                continue;
             }
-            limits.push(KeyedView::new(
-                format!("harness:{harness}:{metadata}"),
-                StackPanel::new().spacing(tokens::spacing::SM).children((
-                    Grid::new()
-                        .columns([GridLength::Auto, GridLength::STAR])
-                        .column_spacing(tokens::spacing::SM)
-                        .margin(Thickness::new(0.0, tokens::spacing::SM, 0.0, 0.0))
-                        .children((
-                            controls::text(title, tokens::text::SMALL_TITLE)
-                                .automation_heading_level(AutomationHeadingLevel::Level3)
-                                .vertical_alignment(VerticalAlignment::Center),
-                            controls::secondary(metadata)
-                                .grid_column(1)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .text_trimming(TextTrimming::CharacterEllipsis),
-                        )),
-                    controls::settings_card(rows),
+            let plan = reply.and_then(crate::quota::plan).unwrap_or_default();
+            let mut rows = vec![KeyedView::new(
+                "name",
+                now_ui::ends_line(page_ui::heading(name), controls::secondary(plan)),
+            )];
+            if let Some(hold) = held {
+                rows.push(KeyedView::new(
+                    "hold",
+                    InfoBar::new()
+                        .is_open(true)
+                        .is_closable(false)
+                        .severity(InfoBarSeverity::Warning)
+                        .title("Its agents cannot work now")
+                        .message(hold_words(hold, now)),
+                ));
+            }
+            for (index, window) in windows.iter().enumerate() {
+                rows.push(KeyedView::new(index, limit(name, window, now)));
+            }
+            items.push(KeyedView::new(
+                harness,
+                page_ui::panel(tokens::spacing::INSET, rows),
+            ));
+        }
+        if items.len() == 1 && self.settings.quotas_reading() {
+            items.push(KeyedView::new(
+                "reading",
+                ProgressBar::new().is_indeterminate(true),
+            ));
+        }
+        for (key, names, words) in [
+            ("silent", silent, "do not report limits."),
+            ("unread", unread, "could not be read now."),
+        ] {
+            if !names.is_empty() {
+                let line = format!("{} {words}", names.join(" and "));
+                items.push(KeyedView::new(key, page_ui::quiet(line)));
+            }
+        }
+        let (tokens_today, reporting) = self.tokens_today();
+        if reporting > 0 {
+            items.push(KeyedView::new(
+                "tokens",
+                page_ui::quiet(format!(
+                    "Chats used {} tokens today.",
+                    group_digits(tokens_today)
                 )),
             ));
         }
-        // Holds no harness card names (an exact-profile or model hold).
-        let others: Vec<KeyedView> = self
-            .holds()
-            .iter()
-            .filter(|hold| {
-                hold.source.as_ref().is_none_or(|source| {
-                    !crate::picker::HARNESSES.contains(&source.harness.as_str())
-                })
-            })
-            .map(|hold| hold_row(hold, &hold.scope, now))
-            .collect();
-        if !others.is_empty() {
-            limits.push(KeyedView::new(
-                "other-holds-title",
-                controls::card_title("Other holds"),
-            ));
-            limits.push(KeyedView::new(
-                "other-holds",
-                controls::settings_card(others),
-            ));
-        }
-        if let Some(Err(error)) = &self.usage.holds {
-            limits.push(KeyedView::new(
-                format!("holds-error:{error}"),
-                controls::secondary(format!(
-                    "Holds not read: {}",
-                    crate::state::plain_reason(error)
-                ))
-                .foreground(ThemeBrush::SystemCritical)
-                .text_wrapping(TextWrapping::Wrap),
-            ));
-        }
-        let loaded = self.nav.agents.len();
-        let (tokens_today, reporting) = self.tokens_today();
-        let fleet = self.settings.fleet.as_ref();
-        let total = fleet.and_then(|fleet| fleet.as_ref().ok().map(|fleet| fleet.agents));
-        let (running_value, running_note) = match fleet {
-            None => ("…".to_owned(), "Counting…".to_owned()),
-            Some(Ok(fleet)) => (
-                format!("{} of {}", fleet.running, fleet.agents),
-                "Working or starting".to_owned(),
-            ),
-            Some(Err(error)) => (
-                "—".to_owned(),
-                format!("Not counted: {}", crate::state::plain_error(error)),
-            ),
-        };
-        // Each Agent reports its whole total; Swarm has no per-day read.
-        let coverage = match total {
-            Some(total) if total > loaded => format!(
-                "Totals of {} active today, among the {loaded} most recent of {total}",
-                agents(reporting)
-            ),
-            _ => format!("Totals of {} active today", agents(reporting)),
-        };
-        let totals = controls::settings_card(vec![
-            KeyedView::new(
-                format!("running:{running_value}:{running_note}"),
-                controls::setting_row(
-                    "Running Agents",
-                    &running_note,
-                    View::from(controls::body(running_value)),
-                ),
-            ),
-            KeyedView::new(
-                format!("tokens:{tokens_today}:{coverage}"),
-                controls::setting_row(
-                    "Tokens today",
-                    &coverage,
-                    View::from(controls::body(group_digits(tokens_today))),
-                ),
-            ),
-        ]);
         StackPanel::new()
             .spacing(tokens::spacing::MD)
-            .children((
-                StackPanel::new()
-                    .spacing(tokens::spacing::SM)
-                    .keyed_children(limits),
-                StackPanel::new()
-                    .spacing(tokens::spacing::SM)
-                    .children((controls::section_heading("Swarm", "", None), totals)),
-            ))
+            .keyed_children(items)
             .into()
     }
 
@@ -245,63 +130,35 @@ impl DesktopApp {
     }
 }
 
-/// "1 Agent", "40 Agents".
-fn agents(count: usize) -> String {
-    format!("{count} {}", if count == 1 { "Agent" } else { "Agents" })
+/// One limit: its name, what is left, until when, and the bar.
+fn limit(maker: &str, window: &crate::quota::Window, now: i64) -> View {
+    let name = window.name();
+    let left = window.left(now);
+    let remaining = window.remaining as f64;
+    StackPanel::new()
+        .spacing(tokens::spacing::XS)
+        .children((
+            now_ui::ends_line(controls::body(name.clone()), controls::body(left.clone())),
+            ProgressBar::new()
+                .maximum(100.0)
+                .value(remaining)
+                .show_error(remaining < controls::QUOTA_LOW)
+                .automation_name(format!("{maker}, {name}: {left}")),
+        ))
+        .into()
 }
 
-fn unknown_limits(note: &str) -> Vec<KeyedView> {
-    vec![KeyedView::new(
-        format!("unknown:{note}"),
-        controls::setting_row("Quota unknown", note, None),
-    )]
-}
-
-/// When a window resets, exactly and from now: "Resets Fri 09:00 · in 3
-/// days"; or that the time is not reported.
-fn resets_detail(window: &crate::quota::Window, now: i64) -> String {
-    match (window.resets_at_ms, window.until_reset(now)) {
-        (Some(at), Some(until)) => format!("Resets {} · {until}", usage_ui::clock(at, now)),
-        _ => crate::quota::sentence(&window.resets_in(now)),
-    }
-}
-
-/// A hold's row: its few words ("On hold until 19:27") or the scope it
-/// holds, why it holds and when Swarm checks again. The words say it is
-/// held; no mark beside them.
-fn hold_row(hold: &eliot_core::ProviderHold, title: &str, now: i64) -> KeyedView {
-    use eliot_core::{ProviderHoldState, ProviderRestrictionKind as Kind};
+/// Why a whole account cannot work and when Swarm tries again.
+fn hold_words(hold: &eliot_core::ProviderHold, now: i64) -> String {
+    use eliot_core::ProviderRestrictionKind as Kind;
     let why = match hold.kind {
-        Kind::RateLimit => "Rate limited",
-        Kind::Quota => "Usage limit reached",
-        Kind::Auth => "Sign-in needed",
-        Kind::ModelRemoved => "Model no longer offered",
-        Kind::ModelMismatch => "Provider served another model",
-        Kind::Outage => "Provider unavailable",
-        Kind::Breaker => "Route paused after repeated failed turns",
+        Kind::RateLimit | Kind::Quota => "The limit is used up.",
+        Kind::Auth => "You are signed out.",
+        _ => "The maker does not answer.",
     };
-    let note = match (hold.state, hold.next_probe_at) {
-        (ProviderHoldState::Probing, _) => format!("{why} · checking now"),
-        (_, Some(at)) => format!("{why} · next check {}", usage_ui::clock(at, now)),
-        _ => why.to_owned(),
-    };
-    KeyedView::new(
-        format!("hold:{}:{title}:{note}", hold.scope),
-        controls::setting_row(title, &note, None),
-    )
-}
-
-/// A limit's share left in words ("21% left"), in the critical color
-/// under [`controls::QUOTA_LOW`]; the words say the share, so no mark
-/// beside them.
-fn limit_value(remaining: i64) -> View {
-    // A low share says so in words too, never by colour alone (§4.2).
-    if (remaining as f64) < controls::QUOTA_LOW {
-        controls::body(format!("{remaining}% left · low"))
-            .foreground(ThemeBrush::SystemCritical)
-            .into()
-    } else {
-        controls::body(format!("{remaining}% left")).into()
+    match hold.retry_after.or(hold.next_probe_at) {
+        Some(at) => format!("{why} Swarm tries again {}.", usage_ui::clock(at, now)),
+        None => why.to_owned(),
     }
 }
 

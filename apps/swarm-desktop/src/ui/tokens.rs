@@ -177,7 +177,6 @@ pub mod layout {
     /// The main card's corner (§4.4 `content.radius`).
     pub const CARD_RADIUS: f64 = super::radius::CONTAINER;
     pub const OFFLINE_WIDTH: f64 = 480.0;
-    pub const USAGE_POPOVER_WIDTH: f64 = 340.0;
     /// The daemon screen's marks.
     pub const MARK: f64 = 22.0;
     /// A row's state-mark slot.
@@ -192,6 +191,8 @@ pub mod layout {
     pub const MOVE_LIST_MAX_HEIGHT: f64 = 320.0;
     pub const ENUM_WIDTH: f64 = 200.0;
     pub const NUMBER_WIDTH: f64 = 120.0;
+    /// The list of ways to a model.
+    pub const WAY_WIDTH: f64 = 256.0;
     pub const LIST_INDENT: f64 = 20.0;
     /// A list item's marker column.
     pub const LIST_MARKER_WIDTH: f64 = 22.0;

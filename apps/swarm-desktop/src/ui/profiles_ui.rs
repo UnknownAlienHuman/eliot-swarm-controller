@@ -9,7 +9,8 @@ use super::*;
 #[derive(Clone, Debug)]
 pub(super) enum ProfilesMsg {
     ProfilesDraftChanged(String),
-    ProfileEditSelected(Option<usize>),
+    /// A preset opened, or closed (None).
+    ProfileEditSelected(Option<String>),
     /// A form dropdown (its index in the selected profile's fields) picked
     /// a choice (None: items replaced).
     ProfileChoicePicked(usize, Option<usize>),
@@ -104,17 +105,10 @@ impl ProfilesEditor {
         edited || self.sent_edit.is_some_and(|rev| rev != self.edit)
     }
 
-    /// Keep the selected preset when the draft still has it, else select
-    /// the first one.
+    /// Close the open preset when the draft no longer has it.
     pub(super) fn select_existing(&mut self) {
         let names = profiles::profile_names(&self.draft);
-        if self
-            .selected
-            .as_ref()
-            .is_none_or(|name| !names.contains(name))
-        {
-            self.selected = names.first().cloned();
-        }
+        self.selected.take_if(|name| !names.contains(name));
     }
 }
 
@@ -132,15 +126,12 @@ impl DesktopApp {
                     self.editor.view = text;
                 }
             }
-            ProfilesMsg::ProfileEditSelected(index) => {
-                let names = profiles::profile_names(&self.editor.draft);
-                if let Some(name) = index.and_then(|index| names.get(index)) {
-                    if self.editor.selected.as_ref() != Some(name) {
-                        self.close_popover();
-                        // A refusal belongs to the change that caused it.
-                        self.editor.field_error = None;
-                    }
-                    self.editor.selected = Some(name.clone());
+            ProfilesMsg::ProfileEditSelected(name) => {
+                if self.editor.selected != name {
+                    self.close_popover();
+                    // A refusal belongs to the change that caused it.
+                    self.editor.field_error = None;
+                    self.editor.selected = name;
                 }
             }
             ProfilesMsg::ProfileChoicePicked(field, index) => {
@@ -320,50 +311,46 @@ impl DesktopApp {
     pub(super) fn autosave_profiles(&mut self, context: &ComponentContext<Self>) {
         self.editor.field_error = None;
         if !self.editor.raw_dirty {
-            self.autosave(settings_ui::Page::Models, context);
+            self.autosave(settings_ui::Page::Presets, context);
         }
     }
 
-    /// A model's name as the catalogue gives it ("GPT-6.1 Sol"), else its
-    /// id (a model the catalogue does not list, such as Claude's aliases).
-    pub(super) fn model_name(&self, harness: &str, model: &str) -> String {
-        match self.launch.catalog.as_ref() {
-            Some(Ok(reply)) => reply
-                .models
-                .iter()
-                .find(|entry| entry.harness == harness && entry.id == model)
-                .map(|entry| {
-                    if harness == "opencode" {
-                        crate::picker::short_model(&entry.display_name).to_owned()
-                    } else {
-                        entry.display_name.clone()
-                    }
-                })
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| model.to_owned()),
-            _ => model.to_owned(),
+    /// A preset in the owner's words: its model, then the way to it, the
+    /// effort and the preset's own name.
+    fn preset_words(&self, name: &str) -> (String, String) {
+        let field = |key: &str| match profiles::field(&self.editor.draft, name, key) {
+            profiles::Field::Simple(value) => Some(value),
+            _ => None,
+        };
+        let harness = field("harness").unwrap_or_default();
+        let (title, mut detail) = match field("model") {
+            Some(model) => {
+                let own = if harness == "codex" {
+                    "openai"
+                } else {
+                    &harness
+                };
+                let provider = model.split_once('/').map_or(own, |(provider, _)| provider);
+                (
+                    crate::picker::model_title(&harness, &model),
+                    crate::picker::way_label(&harness, provider, &model),
+                )
+            }
+            None => {
+                let app = crate::picker::harness_label(&harness).to_owned();
+                (format!("{app}, its own choice"), app)
+            }
+        };
+        if let Some(effort) = field("effort") {
+            detail.push_str(&format!(", {} effort", crate::picker::effort_name(&effort)));
         }
-    }
-
-    /// A preset's line in the presets list: its app, model name and
-    /// effort ("Codex · GPT-6.1 Sol · xhigh"), and whether it can launch.
-    pub(super) fn preset_detail(&self, profile: &eliot_core::api::ProfileSummary) -> String {
-        let mut line = format!(
-            "{} · {} · {}",
-            crate::picker::harness_label(&profile.harness),
-            profile.model.as_deref().map_or_else(
-                || "Default model".to_owned(),
-                |model| self.model_name(&profile.harness, model)
-            ),
-            profile.effort.as_deref().map_or_else(
-                || "default effort".to_owned(),
-                |effort| format!("{effort} effort")
-            )
-        );
-        if !profile.launchable {
-            line.push_str(" · cannot launch now");
+        let saved = self.launch.profile_summaries.iter();
+        match saved.clone().find(|profile| profile.name == name) {
+            Some(profile) if !profile.launchable => detail.push_str(" · cannot start now"),
+            None if !self.launch.profile_summaries.is_empty() => detail.push_str(" · not saved"),
+            _ => {}
         }
-        line
+        (title, format!("{detail} · {name}"))
     }
 
     /// The harness a preset in the draft names.
@@ -424,7 +411,7 @@ impl DesktopApp {
         // app.
         let label = model.as_deref().map_or_else(
             || "Default".to_owned(),
-            |model| self.model_name(&harness, model),
+            |model| crate::picker::model_title(&harness, model),
         );
         let open = self
             .launch
@@ -506,7 +493,7 @@ impl DesktopApp {
                 .profile_command_issues
                 .iter()
                 .find(|issue| self.editor.selected.as_deref() == Some(issue.profile.as_str())),
-            detail: &|profile| self.preset_detail(profile),
+            words: &|name| self.preset_words(name),
             source_open: self.editor.source_open,
             fields,
             model,
@@ -567,6 +554,7 @@ impl DesktopApp {
                 let mut children: Vec<(String, bool)> = profiles::profile_names(draft)
                     .into_iter()
                     .filter(|other| other != name)
+                    .filter(|other| listed.contains(other) || !profiles::test_leftover(other))
                     .map(|other| {
                         let on = listed.contains(&other);
                         (other, on)
