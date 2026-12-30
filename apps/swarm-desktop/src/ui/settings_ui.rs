@@ -23,6 +23,7 @@ mod cloud_mcp;
 mod daemon;
 mod external_sessions;
 mod general;
+mod local;
 mod models;
 mod projects;
 mod routing;
@@ -108,6 +109,11 @@ const INDEX: &[(Page, &str, &str)] = &[
     ),
     (Page::Shortcuts, "Keyboard shortcuts", "keys ctrl hotkey"),
     (Page::Models, "Models", "model selector show hide maker"),
+    (
+        Page::Models,
+        "Models on this computer",
+        "local basalt load unload stop server memory",
+    ),
     (
         Page::Presets,
         "Presets",
@@ -367,6 +373,10 @@ pub(super) enum SettingsMsg {
     /// Read every installed harness's quota again.
     UsageRefresh,
     TodayLoaded(String),
+    /// Load, unload or stop a model on this computer.
+    LocalRequested(eliot_core::api::LocalAction, Option<String>),
+    /// Why the action failed, and the models read after it.
+    LocalRead(Option<String>, Box<Fallible<Vec<local::LocalModel>>>),
     QuotaLoaded(String, Box<Fallible<HarnessQuotaResponse>>),
     /// Read the managed worktrees again.
     WorktreesRefresh,
@@ -599,6 +609,11 @@ pub(super) struct SettingsState {
     pub(super) quotas: BTreeMap<String, Fallible<HarnessQuotaResponse>>,
     quotas_loading: usize,
     today: Option<String>,
+    /// The models on this computer; `None` until read.
+    local: Option<Fallible<Vec<local::LocalModel>>>,
+    /// The running call: its action and model.
+    local_busy: Option<(eliot_core::api::LocalAction, Option<String>)>,
+    local_error: Option<String>,
     /// Usage's exact totals; `None` until read.
     fleet: Option<Fallible<config_client::FleetTotals>>,
     fleet_loading: bool,
@@ -1498,6 +1513,12 @@ impl DesktopApp {
                 self.load_today(context);
             }
             SettingsMsg::TodayLoaded(line) => self.settings.today = Some(line),
+            SettingsMsg::LocalRequested(action, model) => self.local_run(action, model, context),
+            SettingsMsg::LocalRead(error, models) => {
+                self.settings.local_busy = None;
+                self.settings.local_error = error;
+                self.settings.local = Some(*models);
+            }
             SettingsMsg::QuotaLoaded(harness, reply) => {
                 self.settings.quotas_loading = self.settings.quotas_loading.saturating_sub(1);
                 self.settings.quotas.insert(harness, *reply);
@@ -1993,7 +2014,10 @@ impl DesktopApp {
         }
         match self.settings_page {
             Page::General => self.settings_update(SettingsMsg::Logon(None), context),
-            Page::Models => self.load_catalog(context),
+            Page::Models => {
+                self.load_catalog(context);
+                self.local_run(eliot_core::api::LocalAction::Models, None, context);
+            }
             Page::Presets => {
                 self.load_profile_list(context);
                 // Model names for the presets, not their ids.
