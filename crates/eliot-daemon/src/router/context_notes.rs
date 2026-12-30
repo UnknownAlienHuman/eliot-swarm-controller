@@ -226,7 +226,7 @@ pub(crate) async fn run_context_notes(
         if !page.is_empty() {
             let mut page = page.into_iter().peekable();
             while let Some(event) = page.next() {
-                let mut seq = event.seq;
+                let seq = event.seq;
                 let failed = if git_notice_event(&event) {
                     match router
                         .retry_git_base_notice(&event, cursor, &mut shutdown)
@@ -236,23 +236,22 @@ pub(crate) async fn run_context_notes(
                         Err(error) if error.code == ErrorCode::HistoryGap => continue 'consume,
                         result => result?,
                     }
-                } else if !has_context_note_subject(&event) {
-                    // Facts without an Agent generation cannot produce a
-                    // note, notice, or wake. Checkpoint the whole inert run.
-                    while let Some(skipped) = page.next_if(|event| {
-                        !git_notice_event(event) && !has_context_note_subject(event)
-                    }) {
-                        seq = skipped.seq;
-                    }
-                    None
+                } else if router.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
+                    continue 'consume;
                 } else {
-                    if let Err(error) = router.note_committed_fact(&event).await {
-                        crate::logging::record(
+                    match router.note_committed_fact(&event).await {
+                        // Carry no-ops into the next checkpoint, but Git retries
+                        // need the durable cursor immediately before the notice.
+                        Ok(false) if page.peek().is_some_and(|next| !git_notice_event(next)) => {
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(error) => crate::logging::record(
                             &router.secret_policy_snapshot(),
                             "daemon.context_note_fact_failed",
                             &[("seq", &event.seq.to_string()), ("event_kind", &event.kind)],
                             Some(&error),
-                        );
+                        ),
                     }
                     None
                 };
@@ -300,10 +299,6 @@ pub(crate) async fn run_context_notes(
     Ok(())
 }
 
-fn has_context_note_subject(event: &Event) -> bool {
-    event.agent.is_some() && event.generation.is_some()
-}
-
 impl Router {
     pub(crate) async fn expire_next_input_contexts(&self) -> Result<()> {
         let now = now_ms();
@@ -322,44 +317,45 @@ impl Router {
         Ok(())
     }
 
-    async fn note_committed_fact(&self, event: &Event) -> Result<()> {
-        if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Ok(());
+    // Only facts with a possible effect need their own checkpoint.
+    async fn note_committed_fact(&self, event: &Event) -> Result<bool> {
+        if event.agent.is_none() || event.generation.is_none() {
+            return Ok(false);
         }
-        self.note_native_auth_hold(event).await?;
-        self.reconcile_launch_refusal(event).await?;
-        if matches!(
-            event.kind.as_str(),
-            "turn.completed" | "tool.background_ended"
-        ) && event.source == "stream"
-        {
-            // Before the fact-note early return, and without the Store lock held.
-            if let Err(error) = self.maybe_arm_background_wake(event).await {
-                crate::logging::record(
-                    &self.secret_policy_snapshot(),
-                    "daemon.background_wake_arm_failed",
-                    &[("seq", &event.seq.to_string())],
-                    Some(&error),
-                );
+        match (event.source.as_str(), event.kind.as_str()) {
+            ("daemon", "provider.hold_updated") => self.note_native_auth_hold(event).await?,
+            ("daemon", "command.applied" | "command.failed") => {
+                self.reconcile_launch_refusal(event).await?
+            }
+            ("stream", "turn.completed" | "tool.background_ended") => {
+                self.reconcile_launch_refusal(event).await?;
+                if let Err(error) = self.maybe_arm_background_wake(event).await {
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "daemon.background_wake_arm_failed",
+                        &[("seq", &event.seq.to_string())],
+                        Some(&error),
+                    );
+                }
+            }
+            ("stream", "session.context.compacted") => {
+                let mut store = self.inner.store.admission().await;
+                self.queue_task_card_locked(&mut store, event)?;
+            }
+            _ => {
+                let paths = self.outside_worktree_edits(event).await?;
+                if paths.is_empty() {
+                    return Ok(false);
+                }
+                let change = self
+                    .inner
+                    .store
+                    .queue_worktree_edit_note(event, &paths)
+                    .await;
+                self.publish_fact_note(change)?;
             }
         }
-        // Same-native resumes stay silent; only compaction repeats the brief
-        // here, and only a fresh native start uses the resume hook.
-        if event.kind == "session.context.compacted" && event.source == "stream" {
-            let mut store = self.inner.store.admission().await;
-            self.queue_task_card_locked(&mut store, event)?;
-        }
-        let paths = self.outside_worktree_edits(event).await?;
-        if paths.is_empty() {
-            return Ok(());
-        }
-
-        let change = self
-            .inner
-            .store
-            .queue_worktree_edit_note(event, &paths)
-            .await;
-        self.publish_fact_note(change)
+        Ok(true)
     }
 
     async fn retry_git_base_notice(
