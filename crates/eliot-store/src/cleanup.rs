@@ -1,27 +1,54 @@
-//! Finished workspace queries and Git publication references.
+//! Finished Runtime and workspace queries and Git publication references.
 use super::*;
 use crate::coordination::retained_owner_wait;
 use eliot_core::{ErrorCode, api::*};
 impl Store {
+    pub fn runtime_journal_unused(&self, scope: &core::ExecutionScope) -> Result<bool> {
+        match scope {
+            core::ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            } => self.runtime_generation_unused(agent_id, *generation),
+            core::ExecutionScope::TaskAttempt { attempt_id, .. } => {
+                self.task_runtime_unused(attempt_id)
+            }
+        }
+    }
+
+    fn task_runtime_unused(&self, id: &str) -> Result<bool> {
+        let settled: bool = db!(self.connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM task_attempts WHERE attempt_id=?1
+                AND status NOT IN ('stopped','parked'))",
+            [id],
+            |row| row.get(0)
+        ));
+        Ok(settled && self.task_writer_stopped(id)?)
+    }
+
+    fn runtime_generation_unused(&self, id: &str, generation: i64) -> Result<bool> {
+        let num = parse_agent_id(id)?;
+        let finished: bool = db!(self.connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM agents a
+             LEFT JOIN task_attempts t ON t.attempt_id=a.attempt_id
+             WHERE a.id=?1 AND (a.generation<?2 OR a.capacity_generation=?2
+                OR (a.generation=?2 AND a.state NOT IN ('stopped','failed'))
+                OR t.status NOT IN ('stopped','parked')))",
+            params![num, generation],
+            |row| row.get(0)
+        ));
+        Ok(finished
+            && crate::agent_custody::custody_blocker_tx(&self.connection, num, false, None)?
+                .is_none())
+    }
+
     pub fn runtime_temp_unused(&self, owner: &str) -> Result<bool> {
         if let Some(id) = owner.strip_prefix("task-") {
-            return Ok(db!(self.connection.query_row("SELECT NOT EXISTS(SELECT 1 FROM task_attempts WHERE attempt_id=?1 AND status NOT IN ('stopped','parked'))",[id],|row|row.get(0))));
+            return self.task_runtime_unused(id);
         }
         if let Some((id, generation)) = owner.split_once('-')
             && let Ok(generation) = generation.parse::<i64>()
         {
-            let num = parse_agent_id(id)?;
-            return Ok(self.get_agent(id)?.is_none_or(|a| {
-                a.generation > generation
-                    || a.generation == generation
-                        && matches!(a.state, AgentState::Stopped | AgentState::Failed)
-            }) && crate::agent_custody::custody_blocker_tx(
-                &self.connection,
-                num,
-                false,
-                None,
-            )?
-            .is_none());
+            return self.runtime_generation_unused(id, generation);
         }
         // Legacy names do not identify their writer. Wait until all runtimes are idle.
         Ok(owner.parse::<Ulid>().is_ok() && db!(self.connection.query_row(

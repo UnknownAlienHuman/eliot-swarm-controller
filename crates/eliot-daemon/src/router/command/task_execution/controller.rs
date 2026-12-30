@@ -237,17 +237,13 @@ impl TaskQueue {
                                     | "daemon.workspace.remove.writer_custody"
                             )
                         );
-                    // The last owned process exits and the source closes: the
-                    // changed facts an unsettled-writer wait needs. Neither
-                    // is a checkout change, so they need an explicit
-                    // worktree wake.
-                    if matches!(event.kind.as_str(), "process.exited" | "source.closed")
-                        && let Some(agent) = event.agent.clone()
-                    {
-                        wakes.worktrees.insert(agent);
-                    }
-                    if workspace
-                        && !restored
+                    // Writer exit and cancellation can release a removal fence
+                    // without changing the checkout.
+                    if (workspace && !restored
+                        || matches!(
+                            event.kind.as_str(),
+                            "process.exited" | "source.closed" | "command.cancelled"
+                        ))
                         && let Some(agent) = event.agent
                     {
                         wakes.worktrees.insert(agent);

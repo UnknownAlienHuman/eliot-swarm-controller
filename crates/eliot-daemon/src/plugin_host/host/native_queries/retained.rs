@@ -11,16 +11,12 @@ enum SessionQuery {
 impl PluginHost {
     pub(crate) async fn native_subtree_inventory(
         &self,
+        profile: Value,
         agent: &eliot_core::Agent,
         root: &str,
     ) -> Result<Vec<String>> {
-        self.run_native_archive(
-            agent.profile_snapshot.clone(),
-            root,
-            agent,
-            SessionQuery::Inventory,
-        )
-        .await
+        self.run_native_archive(profile, root, agent, SessionQuery::Inventory)
+            .await
     }
 
     pub(crate) async fn archive_native_subtree(
@@ -168,9 +164,7 @@ impl PluginHost {
                 profile,
                 native_ref,
                 agent_id: workspace_bound.then(|| agent.id.clone()),
-                native_scope: workspace_bound
-                    .then(|| agent.native_scope.clone())
-                    .flatten(),
+                native_scope: agent.native_scope.clone(),
                 workspace: workspace_bound.then(|| agent.workspace.clone()).flatten(),
             };
             let request = serde_json::to_value(&request).map_err(|_| {
@@ -221,7 +215,8 @@ impl PluginHost {
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "native.archive was cancelled")),
         };
         let result = result.map_err(|error| {
-            let refused = workspace_bound && error.code == ErrorCode::NativeArchiveRefused;
+            let refused = error.code == ErrorCode::NativeSpawnRefused
+                || workspace_bound && error.code == ErrorCode::NativeArchiveRefused;
             let error = if archive_dispatched
                 && !refused
                 && matches!(query, SessionQuery::Archive | SessionQuery::Subtree(..))

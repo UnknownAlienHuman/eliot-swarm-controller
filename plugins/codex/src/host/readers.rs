@@ -78,7 +78,16 @@ impl CodexPlugin {
                 .ok_or_else(|| Error::new(ErrorCode::ProfileError, "Missing stand store"))?;
             launch = discovery::pinned_launch(&launch, Path::new(path))?;
         }
-        let reader = Reader::open(launch, &target.secrets).await?;
+        let reader = Reader::open(launch, &target.secrets)
+            .await
+            .map_err(|mut error| {
+                if error.code == ErrorCode::NativeSpawnRefused
+                    && let Some(id) = raw["native_ref"].as_str()
+                {
+                    *error.message = format!("Codex session {id}: {}", error.message);
+                }
+                error
+            })?;
         let client = &reader.client;
         let thread = &raw["native_ref"];
         let mut result = match method {

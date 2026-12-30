@@ -62,8 +62,16 @@ impl Router {
             Err(e) => return Err(e),
             _ => {}
         }
-        self.remove_worktree(agent, workspace.target_generation, true)
-            .await?;
+        if let Err(error) = self
+            .remove_worktree(agent, workspace.target_generation, true)
+            .await
+            && !matches!(
+                error.code,
+                ErrorCode::PriorCleanupAttempt | ErrorCode::Dirty | ErrorCode::BadState
+            )
+        {
+            return Err(error);
+        }
         Ok(WorktreeWait::Event)
     }
 

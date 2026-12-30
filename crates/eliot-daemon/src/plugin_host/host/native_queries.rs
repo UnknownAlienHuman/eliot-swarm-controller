@@ -778,7 +778,10 @@ impl PluginHost {
             // native.delete refuses only before any native mutation
             // (protocol guarantee), on every binding: a refusal proves no
             // effect, so it passes through instead of collapsing to Unknown.
-            let refused = error.code == ErrorCode::NativeDeleteRefused;
+            let refused = matches!(
+                error.code,
+                ErrorCode::NativeDeleteRefused | ErrorCode::NativeSpawnRefused
+            );
             let error = if delete_dispatched && !refused {
                 Error::new(
                     ErrorCode::Unknown,

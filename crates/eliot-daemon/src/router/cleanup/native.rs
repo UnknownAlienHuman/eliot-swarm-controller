@@ -1,6 +1,25 @@
 use super::*;
+use eliot_core::api::harness::NativeArchiveBinding;
 
 impl Router {
+    async fn retained_native_profile(&self, agent: &Agent) -> Result<Value> {
+        let mut profile = agent.profile_snapshot.clone();
+        if HarnessCapabilities::of(&agent.harness).native_archive
+            == Some(NativeArchiveBinding::FrozenStore)
+        {
+            // Refresh only the executable. The session belongs to the original store.
+            let current = self
+                .resolve_profile_cached(&agent.profile)
+                .ok()
+                .filter(|p| p["harness"] == agent.harness);
+            let cmd = current.as_ref().and_then(|p| p["cmd"].as_str());
+            let candidate =
+                crate::adhoc::resolve_profile_command(&agent.profile, &agent.harness, cmd).await?;
+            crate::adhoc::write_profile_command_snapshot(&mut profile, candidate)?;
+        }
+        Ok(profile)
+    }
+
     pub(super) async fn delete_native_session(&self, agent: &Agent, subtree: bool) -> Result<()> {
         if !swarm_created_session_agent(agent) {
             return Ok(());
@@ -10,13 +29,14 @@ impl Router {
         };
         let capabilities = HarnessCapabilities::of(&agent.harness);
         let host = &self.inner.plugin_host;
-        if capabilities.native_archive
-            == Some(eliot_core::api::harness::NativeArchiveBinding::Workspace)
-        {
+        let profile = self.retained_native_profile(agent);
+        if capabilities.native_archive == Some(NativeArchiveBinding::Workspace) {
             if agent.workspace_phase == Some(WorkspacePhase::Removed) {
                 return Ok(());
             }
-            let ids = host.native_subtree_inventory(agent, reference).await?;
+            let ids = host
+                .native_subtree_inventory(profile.await?, agent, reference)
+                .await?;
             if !subtree && !ids.is_empty() {
                 return Err(Error::new(
                     ErrorCode::NativeDeleteRefused,
@@ -38,10 +58,10 @@ impl Router {
                     .read(|s| s.agent_native_sessions(&agent.id))?;
                 require_delete_session_scopes(Some(scope), &sessions)?;
             }
-            host.delete_native_session(agent.profile_snapshot.clone(), scope, reference, agent)
+            host.delete_native_session(profile.await?, scope, reference, agent)
                 .await?;
         } else if capabilities.native_archive.is_some() {
-            host.archive_native_session(agent.profile_snapshot.clone(), reference, agent)
+            host.archive_native_session(profile.await?, reference, agent)
                 .await?;
         }
         Ok(())
@@ -60,8 +80,7 @@ pub(in crate::router) fn needs_owner_native_subtree(agent: &Agent) -> bool {
         && agent.state.is_terminal()
         && agent.native_ref.is_some()
         && capabilities.native_delete
-        && capabilities.native_archive
-            == Some(eliot_core::api::harness::NativeArchiveBinding::FrozenStore)
+        && capabilities.native_archive == Some(NativeArchiveBinding::FrozenStore)
 }
 
 fn require_delete_session_scopes(
