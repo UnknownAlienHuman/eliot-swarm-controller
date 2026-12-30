@@ -62,10 +62,6 @@ pub fn swarm_created_acl_shape(path: &Path) -> Result<bool> {
     Ok(inspect_current_user_acl(path, &handle, true, true)?.is_swarm_created())
 }
 
-pub fn validate_store_file_acl(path: &Path) -> Result<()> {
-    inspected_acl(path, false, true)?.validate_store(path)
-}
-
 /// NTFS can drop inherited read grants when repairing the parent. Never
 /// accept write access here, or use this check to authorize opening SQLite.
 pub fn validate_store_file_acl_before_root_repair(path: &Path) -> Result<()> {
@@ -83,7 +79,7 @@ pub fn validate_store_file_acl_before_root_repair(path: &Path) -> Result<()> {
                 }))
         });
     }
-    acl.validate_store(path)
+    acl.problem(path, false).map_or(Ok(()), Err)
 }
 
 fn inspected_acl(path: &Path, directory: bool, require_owner: bool) -> Result<PrivateAcl> {
@@ -121,15 +117,8 @@ impl PrivateAcl {
         self.protected && self.has_owner_entry
     }
 
-    fn validate_store(&self, path: &Path) -> Result<()> {
-        if let Some(error) = self.problem(path, false)
-            && !self.is_unprotected_inherited_owner_only()
-        {
-            return Err(error);
-        }
-        Ok(())
-    }
-
+    /// A file replaced by an editor inherits its rights from the private
+    /// directory: still nobody but the owner can open it.
     fn is_unprotected_inherited_owner_only(&self) -> bool {
         !self.protected
             && !self.null_dacl
@@ -145,6 +134,9 @@ impl PrivateAcl {
     }
 
     pub fn problem(&self, path: &Path, directory: bool) -> Option<Error> {
+        if !directory && self.is_unprotected_inherited_owner_only() {
+            return None;
+        }
         let error = |message| {
             let error = Error::new(ErrorCode::UnsafeDataDir, message);
             if directory {
