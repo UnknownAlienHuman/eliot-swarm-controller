@@ -1,479 +1,162 @@
-use crate::native::types::{
-    NativeApprovalDecision, NativeCommandExecutionRequestApprovalParams,
-    NativeCommandExecutionRequestApprovalResponse, NativeFileChangeRequestApprovalParams,
-    NativeFileChangeRequestApprovalResponse, NativeRequestId, NativeToolRequestUserInputAnswer,
-    NativeToolRequestUserInputParams, NativeToolRequestUserInputResponse,
+use eliot_core::{
+    Error, ErrorCode, PendingRequest, Result,
+    requests::{AnswerArgs, ApprovalArgs, Question, QuestionKind, QuestionOption},
 };
-use eliot_core::ErrorCode;
-use eliot_core::requests::{
-    AnswerArgs, ApprovalChoice, ApprovalDecision, ApprovalRequest, Question, QuestionKind,
-    QuestionOption, QuestionRequest,
-};
-use eliot_core::{Error, PendingRequest, Result};
 use eliot_plugin::session::{decode_native_request, make_pending_request};
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashSet};
+use serde_json::{Value, json};
 
-const COMMAND_APPROVAL: &str = "item/commandExecution/requestApproval";
-const FILE_CHANGE_APPROVAL: &str = "item/fileChange/requestApproval";
-const USER_INPUT: &str = "item/tool/requestUserInput";
-
-/// Describe only the three 0.161 server-request families Eliot can answer.
-/// `transport_id` is retained in details for the later native response write;
-/// the public pending id binds it to the exact thread and active turn.
 pub(crate) fn describe_request(
     method: &str,
     params: &Value,
     transport_id: &Value,
-    expected_thread: &str,
-    active_turn: &str,
+    thread: &str,
+    turn: &str,
 ) -> Result<PendingRequest> {
-    validate_request_scope(expected_thread, active_turn)?;
-    serde_json::from_value::<NativeRequestId>(transport_id.clone()).map_err(|_| {
-        Error::new(
-            ErrorCode::NativeProtocol,
-            "native request id must be a string or int64",
-        )
-    })?;
-
-    match method {
-        COMMAND_APPROVAL => {
-            let params: NativeCommandExecutionRequestApprovalParams =
-                decode_native_request(params, "command approval params are invalid")?;
-            validate_thread_turn(
-                &params.thread_id,
-                &params.turn_id,
-                expected_thread,
-                active_turn,
-            )?;
-            let approval_kind = params.kind.as_deref().unwrap_or("command");
-            if approval_kind != "command" {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
-                    "Codex command approval kind is unsupported",
-                ));
-            }
-            let mut details = Map::new();
-            details.insert("item_id".to_owned(), Value::String(params.item_id));
-            details.insert("started_at_ms".to_owned(), json!(params.started_at_ms));
-            details.insert(
-                "approval_kind".to_owned(),
-                Value::String(approval_kind.to_owned()),
-            );
-            insert_opt_string(&mut details, "command", params.command);
-            insert_opt_string(&mut details, "cwd", params.cwd);
-            insert_opt_string(&mut details, "reason", params.reason);
-            insert_opt_string(&mut details, "approval_id", params.approval_id);
-            if let Some(context) = params.network_approval_context {
-                details.insert("network_approval_context".to_owned(), context);
-            }
-            if let Some(amendment) = params.proposed_execpolicy_amendment {
-                details.insert(
-                    "proposed_execpolicy_amendment".to_owned(),
-                    encode_native(&amendment, "Codex execpolicy proposal could not be encoded")?,
-                );
-            }
-            if let Some(amendments) = params.proposed_network_policy_amendments {
-                details.insert(
-                    "proposed_network_policy_amendments".to_owned(),
-                    encode_native(&amendments, "Codex network proposal could not be encoded")?,
-                );
-            }
-            make_pending(
-                method,
-                transport_id,
-                expected_thread,
-                active_turn,
-                "command_execution_approval",
-                details,
-            )
+    if params["threadId"] != thread || params["turnId"] != turn {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Codex request is outside the active turn",
+        ));
+    }
+    let mut details = json!({"transport_id":transport_id});
+    let kind = match method {
+        "item/commandExecution/requestApproval"
+            if params["kind"].is_null() || params["kind"] == "command" =>
+        {
+            details["command"] = params["command"].clone();
+            details["cwd"] = params["cwd"].clone();
+            "command_execution_approval"
         }
-        FILE_CHANGE_APPROVAL => {
-            let params: NativeFileChangeRequestApprovalParams =
-                decode_native_request(params, "file-change approval params are invalid")?;
-            validate_thread_turn(
-                &params.thread_id,
-                &params.turn_id,
-                expected_thread,
-                active_turn,
-            )?;
-            if params.grant_root.is_some() {
-                return Err(Error::new(
-                    ErrorCode::Unsupported,
-                    "Codex file-change approval with a session permission grant is unsupported",
-                ));
-            }
-            let mut details = Map::new();
-            details.insert("item_id".to_owned(), Value::String(params.item_id));
-            details.insert("started_at_ms".to_owned(), json!(params.started_at_ms));
-            insert_opt_string(&mut details, "reason", params.reason);
-            make_pending(
-                method,
-                transport_id,
-                expected_thread,
-                active_turn,
-                "file_change_approval",
-                details,
-            )
+        "item/fileChange/requestApproval" if params["grantRoot"].is_null() => {
+            "file_change_approval"
         }
-        USER_INPUT => {
-            let params: NativeToolRequestUserInputParams =
-                decode_native_request(params, "user-input request params are invalid")?;
-            validate_thread_turn(
-                &params.thread_id,
-                &params.turn_id,
-                expected_thread,
-                active_turn,
-            )?;
-            let mut seen = HashSet::new();
-            let mut questions = Vec::with_capacity(params.questions.len());
-            for question in params.questions {
-                if question.id.trim().is_empty() || !seen.insert(question.id.clone()) {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Codex user-input request has an empty or duplicate question id",
-                    ));
-                }
-                let mut offered = Map::new();
-                offered.insert("id".to_owned(), Value::String(question.id));
-                offered.insert("is_secret".to_owned(), Value::Bool(question.is_secret));
-                if !question.is_secret {
-                    offered.insert("header".to_owned(), Value::String(question.header));
-                    offered.insert("question".to_owned(), Value::String(question.question));
-                    offered.insert("is_other".to_owned(), Value::Bool(question.is_other));
-                    if let Some(options) = question.options {
-                        let options =
-                            encode_native(&options, "Codex question options could not be encoded")?;
-                        offered.insert("options".to_owned(), options);
+        "item/tool/requestUserInput" => {
+            let questions = params["questions"]
+                .as_array()
+                .ok_or_else(|| Error::new(ErrorCode::NativeProtocol, "Missing Codex questions"))?;
+            let mut offers = Vec::new();
+            for q in questions {
+                let secret = q["isSecret"] == true;
+                let mut options = Vec::new();
+                if !secret && let Some(choices) = q["options"].as_array() {
+                    for choice in choices {
+                        let label: String =
+                            decode_native_request(&choice["label"], "Missing Codex option label")?;
+                        options.push(QuestionOption {
+                            id: label.clone(),
+                            label,
+                            description: choice["description"]
+                                .as_str()
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_owned),
+                        });
                     }
                 }
-                questions.push(Value::Object(offered));
-            }
-            if questions.is_empty() {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Codex user-input request offered no questions",
-                ));
-            }
-            let mut details = Map::new();
-            details.insert("item_id".to_owned(), Value::String(params.item_id));
-            details.insert("is_blocking".to_owned(), Value::Bool(params.is_blocking));
-            details.insert("questions".to_owned(), Value::Array(questions));
-            make_pending(
-                method,
-                transport_id,
-                expected_thread,
-                active_turn,
-                "user_input",
-                details,
-            )
-        }
-        _ => Err(Error::new(
-            ErrorCode::Unsupported,
-            "Codex server request method is unsupported",
-        )),
-    }
-}
-
-/// Build the one-shot native response body for a previously described request.
-pub(crate) fn reply_for(request: &PendingRequest, verb: &str, args: &Value) -> Result<Value> {
-    match (request.kind.as_str(), verb) {
-        ("command_execution_approval", "approve") => {
-            require_approval_args(args, true)?;
-            encode_response(NativeCommandExecutionRequestApprovalResponse {
-                decision: NativeApprovalDecision::Accept,
-            })
-        }
-        ("command_execution_approval", "deny") => {
-            require_approval_args(args, false)?;
-            encode_response(NativeCommandExecutionRequestApprovalResponse {
-                decision: NativeApprovalDecision::Decline,
-            })
-        }
-        ("file_change_approval", "approve") => {
-            require_approval_args(args, true)?;
-            encode_response(NativeFileChangeRequestApprovalResponse {
-                decision: NativeApprovalDecision::Accept,
-            })
-        }
-        ("file_change_approval", "deny") => {
-            require_approval_args(args, false)?;
-            encode_response(NativeFileChangeRequestApprovalResponse {
-                decision: NativeApprovalDecision::Decline,
-            })
-        }
-        ("user_input", "answer") => reply_to_user_input(request, args),
-        _ => Err(Error::new(
-            ErrorCode::Unsupported,
-            "reply verb is unsupported for this native request",
-        )),
-    }
-}
-
-fn offered_questions(details: &Value) -> Result<Vec<OfferedQuestion>> {
-    details
-        .get("questions")
-        .cloned()
-        .and_then(|value| serde_json::from_value(value).ok())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "pending request omitted question offers",
-            )
-        })
-}
-
-fn reply_to_user_input(request: &PendingRequest, args: &Value) -> Result<Value> {
-    let args = AnswerArgs::parse(args)?;
-    let questions = offered_questions(&request.details)?;
-    let offered = questions
-        .iter()
-        .map(|question| (question.id.clone(), question))
-        .collect::<BTreeMap<_, _>>();
-
-    let mut response_answers = BTreeMap::new();
-    for (question_id, answer) in &args.answers {
-        let question = offered.get(question_id).ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "answer names a question that was not offered",
-            )
-        })?;
-        if question.is_secret {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "answers to secret Codex questions are unsupported",
-            ));
-        }
-        let mut strings = Vec::with_capacity(answer.answers.len());
-        for value in &answer.answers {
-            if !question.allows(value) {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "answer is not among the offered options or allowed freeform choice",
-                ));
-            }
-            strings.push(value.clone());
-        }
-        response_answers.insert(
-            question_id.to_owned(),
-            NativeToolRequestUserInputAnswer { answers: strings },
-        );
-    }
-
-    encode_response(NativeToolRequestUserInputResponse {
-        answers: response_answers,
-    })
-}
-
-#[derive(Deserialize, Clone)]
-struct OfferedQuestion {
-    id: String,
-    #[serde(default)]
-    header: Option<String>,
-    #[serde(default)]
-    question: Option<String>,
-    #[serde(default)]
-    is_secret: bool,
-    #[serde(default)]
-    is_other: bool,
-    #[serde(default)]
-    options: Option<Vec<crate::native::types::NativeToolRequestUserInputOption>>,
-}
-
-impl OfferedQuestion {
-    fn allows(&self, answer: &str) -> bool {
-        match self.options.as_deref() {
-            Some(options) if !options.is_empty() => {
-                self.is_other || options.iter().any(|option| option.label == answer)
-            }
-            _ => true,
-        }
-    }
-}
-
-fn insert_opt_string(details: &mut Map<String, Value>, key: &str, value: Option<String>) {
-    if let Some(value) = value {
-        details.insert(key.to_owned(), Value::String(value));
-    }
-}
-
-fn make_pending(
-    method: &str,
-    transport_id: &Value,
-    expected_thread: &str,
-    active_turn: &str,
-    kind: &str,
-    mut details: Map<String, Value>,
-) -> Result<PendingRequest> {
-    let encoded_identity = serde_json::to_string(&(expected_thread, active_turn, transport_id))
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "native request identity could not be encoded",
-            )
-        })?;
-    let id = format!("codex-request:{encoded_identity}");
-    make_pending_request(id, active_turn, kind, || {
-        details.insert("native_method".to_owned(), Value::String(method.to_owned()));
-        details.insert("transport_id".to_owned(), transport_id.clone());
-        details
-    })
-}
-
-fn validate_request_scope(expected_thread: &str, active_turn: &str) -> Result<()> {
-    if expected_thread.trim().is_empty() || active_turn.trim().is_empty() {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "native request has no exact owned thread and active turn",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_thread_turn(
-    actual_thread: &str,
-    actual_turn: &str,
-    expected_thread: &str,
-    active_turn: &str,
-) -> Result<()> {
-    if actual_thread != expected_thread || actual_turn != active_turn {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "native request does not match the owned thread and active turn",
-        ));
-    }
-    Ok(())
-}
-
-fn require_approval_args(args: &Value, approve: bool) -> Result<()> {
-    let args = eliot_plugin::session::approval_reply_args(args)?;
-    if let Some(choice_id) = args.get("choice_id") {
-        let wanted = if approve { "approve" } else { "deny" };
-        if choice_id.as_str() != Some(wanted) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "approval choice_id does not match the reply verb",
-            ));
-        }
-    }
-    if args.contains_key("feedback") {
-        Err(Error::new(
-            ErrorCode::Unsupported,
-            "Codex approvals do not accept feedback",
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-fn encode_response<T: serde::Serialize>(response: T) -> Result<Value> {
-    encode_native(&response, "native request response could not be encoded")
-}
-
-fn encode_native<T: serde::Serialize>(value: &T, message: &str) -> Result<Value> {
-    serde_json::to_value(value).map_err(|_| Error::new(ErrorCode::Internal, message))
-}
-/// Project the retained native offer to its public `request.opened` kind and details.
-pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, Value)> {
-    let details = request.details.as_object().ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "pending request details are not an object",
-        )
-    })?;
-    match request.kind.as_str() {
-        "user_input" => {
-            let offered = offered_questions(&request.details)?;
-            let questions = offered
-                .into_iter()
-                .map(|question| {
-                    let options = question
-                        .options
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|option| QuestionOption {
-                            id: option.label.clone(),
-                            label: option.label,
-                            description: if option.description.trim().is_empty() {
-                                None
-                            } else {
-                                Some(option.description)
-                            },
-                        })
-                        .collect::<Vec<_>>();
-                    let kind = if options.is_empty() {
+                let visible = |key: &str| q[key].as_str().filter(|_| !secret).map(str::to_owned);
+                offers.push(Question {
+                    id: decode_native_request(&q["id"], "Missing Codex question id")?,
+                    kind: if options.is_empty() {
                         QuestionKind::Text
                     } else {
                         QuestionKind::Single
-                    };
-                    Question {
-                        id: question.id.clone(),
-                        kind,
-                        title: question.header,
-                        prompt: question.question,
-                        options,
-                        free_entry: question.is_other || question.is_secret,
-                        is_secret: question.is_secret,
-                        min_selections: None,
-                        max_selections: None,
-                    }
-                })
-                .collect::<Vec<_>>();
-            let details = encode_native(
-                &QuestionRequest { questions },
-                "question public details could not be encoded",
-            )?;
-            Ok(("question".to_owned(), details))
+                    },
+                    title: visible("header"),
+                    prompt: visible("question"),
+                    options,
+                    free_entry: secret || q["isOther"] == true,
+                    is_secret: secret,
+                    min_selections: None,
+                    max_selections: None,
+                });
+            }
+            details["questions"] = json!(offers);
+            "user_input"
         }
-        "command_execution_approval" | "file_change_approval" => {
-            let summary = approval_summary(request.kind.as_str(), details);
-            let details = encode_native(
-                &ApprovalRequest {
-                    summary,
-                    choices: [
-                        ("approve", "Approve", ApprovalDecision::Approve),
-                        ("deny", "Deny", ApprovalDecision::Deny),
-                    ]
-                    .into_iter()
-                    .map(|(id, label, decision)| ApprovalChoice {
-                        id: id.to_owned(),
-                        label: label.to_owned(),
-                        decision,
-                        feedback_allowed: false,
-                        scope: None,
-                    })
-                    .collect(),
-                    feedback_allowed: false,
-                    guard_refusal: None,
-                },
-                "approval public details could not be encoded",
-            )?;
-            Ok(("approval".to_owned(), details))
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Unsupported Codex request",
+            ));
         }
-        _ => Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "pending request kind is neither approval nor user input",
-        )),
-    }
+    };
+    details["reason"] = params["reason"].clone();
+    let id = format!("codex-request:{}", json!([thread, turn, transport_id]));
+    make_pending_request(id, turn, kind, || {
+        std::mem::take(details.as_object_mut().expect("request object"))
+    })
 }
 
-fn approval_summary(kind: &str, details: &Map<String, Value>) -> String {
-    let mut summary = match kind {
-        "command_execution_approval" => "Command execution approval",
-        _ => "File change approval",
+pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, Value)> {
+    let details = &request.details;
+    if request.kind == "user_input" {
+        return Ok(("question".into(), json!({"questions":details["questions"]})));
+    }
+    let mut summary = if request.kind == "command_execution_approval" {
+        "Command execution approval"
+    } else {
+        "File change approval"
     }
     .to_owned();
-    append_summary_field(&mut summary, details, "command", ": ");
-    append_summary_field(&mut summary, details, "cwd", " in ");
-    append_summary_field(&mut summary, details, "reason", " — ");
-    summary
+    for (key, separator) in [("command", ": "), ("cwd", " in "), ("reason", " — ")] {
+        if let Some(value) = details[key].as_str() {
+            summary.push_str(separator);
+            summary.push_str(value);
+        }
+    }
+    Ok((
+        "approval".into(),
+        json!({"summary":summary,"feedback_allowed":false,"choices":[
+            {"id":"approve","label":"Approve","decision":"approve","feedback_allowed":false},
+            {"id":"deny","label":"Deny","decision":"deny","feedback_allowed":false}
+        ]}),
+    ))
 }
 
-fn append_summary_field(summary: &mut String, details: &Map<String, Value>, key: &str, sep: &str) {
-    if let Some(value) = details.get(key).and_then(Value::as_str) {
-        summary.push_str(sep);
-        summary.push_str(value);
+pub(crate) fn reply_for(request: &PendingRequest, verb: &str, args: &Value) -> Result<Value> {
+    match (request.kind.as_str(), verb) {
+        ("command_execution_approval" | "file_change_approval", "approve" | "deny") => {
+            let reply = ApprovalArgs::parse(args)?;
+            if reply.feedback.is_some() || reply.choice_id.as_deref().is_some_and(|id| id != verb) {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "Invalid Codex approval choice",
+                ));
+            }
+            Ok(json!({"decision":if verb=="approve"{"accept"}else{"decline"}}))
+        }
+        ("user_input", "answer") => {
+            let answers = AnswerArgs::parse(args)?;
+            let questions: Vec<Question> =
+                decode_native_request(&request.details["questions"], "Invalid Codex question")?;
+            for (id, answer) in &answers.answers {
+                let question = questions
+                    .iter()
+                    .find(|q| &q.id == id)
+                    .ok_or_else(|| Error::new(ErrorCode::Invalid, "Unknown Codex question"))?;
+                if question.is_secret {
+                    return Err(Error::new(
+                        ErrorCode::SecretInPayload,
+                        "Secret answers are unsupported",
+                    ));
+                }
+                if !question.free_entry
+                    && !question.options.is_empty()
+                    && answer
+                        .answers
+                        .iter()
+                        .any(|value| !question.options.iter().any(|o| o.id == *value))
+                {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "Answer is not among the offered options",
+                    ));
+                }
+            }
+            Ok(json!(answers))
+        }
+        _ => Err(Error::new(
+            ErrorCode::Unsupported,
+            "Unsupported Codex reply",
+        )),
     }
 }

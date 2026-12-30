@@ -1,26 +1,10 @@
 use std::collections::VecDeque;
 
 use serde::Serialize;
-use serde_json::Value;
 
 const MAX_EVENTS: usize = 128;
 const MAX_BYTES: usize = 256 * 1024;
 const OVERFLOW_GAP: &str = "Native early-event buffer exceeded its bound";
-
-/// Native JSON-RPC facts held until the adapter can associate them.
-#[derive(Clone, Serialize)]
-#[serde(untagged)]
-pub enum BufferedRpcFrame {
-    Notification {
-        method: String,
-        params: Value,
-    },
-    Request {
-        id: Value,
-        method: String,
-        params: Value,
-    },
-}
 
 /// Holds early native events in arrival order until the adapter can associate
 /// them. An overflow discards the queue and schedules a source gap.

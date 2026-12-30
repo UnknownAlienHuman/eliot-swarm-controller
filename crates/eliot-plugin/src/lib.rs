@@ -18,7 +18,6 @@ pub mod peer;
 pub mod process_activity;
 pub mod protocol;
 pub mod quota;
-pub mod resume;
 pub mod retry;
 pub mod runtime_progress;
 pub mod session;

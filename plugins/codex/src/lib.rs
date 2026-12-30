@@ -3,13 +3,11 @@
 pub mod capabilities;
 mod discovery;
 mod events;
-mod history;
 mod host;
 pub mod install;
 mod instructions;
 mod mcp;
 mod native;
-mod native_child;
 mod profile_config;
 mod route;
 mod task_hooks;

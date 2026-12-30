@@ -361,7 +361,7 @@ fn require_managed_path_ready_for(
 pub(crate) fn launch_snapshot_with_native_store(
     agent: &Agent,
     expected: &Agent,
-    preparation: &core::ProfileStoreResult,
+    binding: &core::NativeStoreBinding,
     command_id: &str,
 ) -> Result<String> {
     if expected.id != agent.id
@@ -377,7 +377,6 @@ pub(crate) fn launch_snapshot_with_native_store(
             "launch target changed during native store verification",
         ));
     }
-    let binding = &preparation.binding;
     let mut snapshot = agent.profile_snapshot.clone();
     let object = snapshot.as_object_mut().ok_or_else(|| {
         Error::new(
@@ -405,20 +404,6 @@ pub(crate) fn launch_snapshot_with_native_store(
             serde_json::to_value(binding)
                 .map_err(|error| Error::new(ErrorCode::Invalid, error.to_string()))?,
         );
-    }
-    // A child may inherit its parent's frozen profile, including that
-    // parent's launch-only metadata. This fresh generation-zero dispatch
-    // binds its own preparation; retained/uncertain commands cannot enter here.
-    object.remove("native_launch_metadata");
-    if preparation.startup.is_some() || preparation.catalogue_digest.is_some() {
-        let mut metadata = json!({"command_id": command_id});
-        if let Some(startup) = &preparation.startup {
-            metadata["data"] = startup.clone();
-        }
-        if let Some(digest) = &preparation.catalogue_digest {
-            metadata["catalogue_digest"] = json!(digest);
-        }
-        object.insert("native_launch_metadata".to_owned(), metadata);
     }
     let encoded = encode_json(&snapshot)?;
     let mut start = core::AgentStartParams::new(&agent.id, 1, command_id);

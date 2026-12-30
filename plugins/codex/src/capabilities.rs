@@ -178,7 +178,7 @@ pub fn declaration() -> HarnessCapabilities {
         reconcile_unfinished_tools: true,
         native_archive: Some(eliot_core::api::harness::NativeArchiveBinding::FrozenStore),
         native_delete: true,
-        turn_history_readback: Some(eliot_core::api::harness::TurnHistoryReadback::HistoryFile),
+        turn_history_readback: true,
         agent_identity_env: true,
         launch_default_policy: LaunchDefaultPolicy::NativeMarkedDefault,
         guard_refusal_point: Some(InjectPoint::ActiveTurn),

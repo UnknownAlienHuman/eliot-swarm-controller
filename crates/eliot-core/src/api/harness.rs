@@ -64,12 +64,6 @@ pub enum NativeArchiveBinding {
     Workspace,
 }
 
-/// A history reader independent of the owning Runtime's exact-turn snapshot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TurnHistoryReadback {
-    HistoryFile,
-}
-
 /// Inclusive native access bounds from a frozen profile. Levels are read-only
 /// (0), requires approval (1), automatic approval (2) and full access (3).
 pub type NativeAccessBounds = (u8, u8);
@@ -490,7 +484,8 @@ pub struct HarnessCapabilities {
     pub route_client_key_env_selector: Option<RouteClientKeyEnvSelector>,
     /// Failed turns backfill `native_error_message` / `effective_model` on readback.
     pub backfill_failed_turn_readback: bool,
-    pub turn_history_readback: Option<TurnHistoryReadback>,
+    /// The adapter can query historical turns independently of the owning Runtime.
+    pub turn_history_readback: bool,
     pub retired_instance_file: Option<super::RetiredInstanceFile>,
     pub legacy_pre_write_refusals: &'static [LegacyPreWriteRefusal],
     pub oversized_frame_prefixes: &'static [&'static str],
@@ -1127,14 +1122,6 @@ impl ConfigureSupport {
             effort_refusal: capabilities.configure_effort_refusal.map(str::to_owned),
         }
     }
-}
-
-/// A replacement Codex app-server could not prove the retained provider Account.
-pub const CODEX_ACCOUNT_FENCE_LOCATION: &str = "plugin.codex.restart.account_fence";
-
-pub fn is_codex_account_fence(error: &crate::Error) -> bool {
-    error.code == crate::ErrorCode::NativeNotDispatched
-        && error.failure_where.as_deref() == Some(CODEX_ACCOUNT_FENCE_LOCATION)
 }
 
 /// Whether a dispatched `configure` must switch the live native session

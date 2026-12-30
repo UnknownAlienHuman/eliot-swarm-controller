@@ -517,6 +517,7 @@ pub(crate) struct ObserverTurnFactWrite<'a> {
     pub(crate) completed_at: Option<i64>,
     pub(crate) usage: Option<&'a str>,
     pub(crate) message_increment: i64,
+    pub(crate) effective_model: Option<&'a str>,
     pub(crate) agent: i64,
     pub(crate) generation: i64,
     pub(crate) turn_id: &'a str,
@@ -530,8 +531,9 @@ pub(crate) fn update_observer_turn_fact(
         "UPDATE turns SET state = ?1, status = ?2, outcome = COALESCE(?3, outcome),
                               native_status = COALESCE(?4, native_status),
                               final_text = ?5, started_at = ?6, completed_at = ?7,
-                              usage = COALESCE(?8, usage), messages = messages + ?9
-             WHERE agent = ?10 AND generation = ?11 AND turn_id = ?12",
+                              usage = COALESCE(?8, usage), messages = messages + ?9,
+                              effective_model = COALESCE(?10, effective_model)
+             WHERE agent = ?11 AND generation = ?12 AND turn_id = ?13",
         params![
             turn_state_name(write.state),
             write.status,
@@ -542,6 +544,7 @@ pub(crate) fn update_observer_turn_fact(
             write.completed_at,
             write.usage,
             write.message_increment,
+            write.effective_model,
             write.agent,
             write.generation,
             write.turn_id,

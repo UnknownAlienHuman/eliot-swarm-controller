@@ -88,7 +88,7 @@ struct StartInputs {
     resume_source_state: Option<Value>,
 }
 
-type StartBinding = (Agent, eliot_plugin::protocol::ProfileStoreResult);
+type StartBinding = (Agent, eliot_plugin::protocol::NativeStoreBinding);
 
 impl Router {
     pub(super) fn process_command(

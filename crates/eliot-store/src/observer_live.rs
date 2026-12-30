@@ -144,6 +144,12 @@ pub(super) fn persist_turn_fact(
                 turn.final_text = Some(text.to_owned());
             }
             terminal_usage = optional_turn_usage(&event.data)?;
+            if core::api::HarnessCapabilities::of(&agent.harness)
+                .turn_completed_reports_effective_model
+            {
+                turn.effective_model =
+                    optional_text(&event.data, "effective_model")?.map(str::to_owned);
+            }
         }
         "message.completed" => {
             if turn.state != TurnState::Completed
@@ -174,7 +180,7 @@ pub(super) fn persist_turn_fact(
                 usage: usage.as_deref(),
                 config_revision: turn.config_revision,
                 preceded_by: turn.preceded_by.as_deref(),
-                effective_model: None,
+                effective_model: turn.effective_model.as_deref(),
                 native_trigger: None,
             },
         )?;
@@ -191,6 +197,7 @@ pub(super) fn persist_turn_fact(
                 completed_at: turn.completed_at,
                 usage: usage.as_deref(),
                 message_increment: i64::from(event.kind == "message.completed"),
+                effective_model: turn.effective_model.as_deref(),
                 agent: id,
                 generation: agent.generation,
                 turn_id: &turn_id,

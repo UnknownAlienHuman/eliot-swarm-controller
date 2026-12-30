@@ -27,7 +27,8 @@ pub(super) fn prepare(
 ) -> Result<Launch> {
     let resume = match task {
         Some(task) => session::task_resume_subject(task),
-        None => session::stream_start_subject(params, "Claude")?,
+        None => session::ensure_no_start_input(params, "Claude")
+            .and_then(|()| session::agent_resume_subject(params, "Claude"))?,
     };
     let profile = session::frozen_start_profile(params, "Claude", "claude")?;
     let workspace = session::frozen_start_workspace(params, "Claude")?;

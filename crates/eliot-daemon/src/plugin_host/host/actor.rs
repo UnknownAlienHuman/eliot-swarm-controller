@@ -1052,13 +1052,14 @@ async fn drive_dispatch(
     pending_commands: &mut FuturesUnordered<PendingCommandFuture>,
     pending_failure: &mut Option<PendingFailure>,
 ) {
+    let pipelined = |verb: &str| matches!(verb, "steer" | "compact");
     let mut command_pending = false;
     loop {
         let message = tokio::select! {
             biased;
             completion = pending_commands.next(), if !pending_commands.is_empty() => {
                 if let Some(completion) = completion {
-                    if completion.command.verb != "steer" {
+                    if !pipelined(&completion.command.verb) {
                         command_pending = false;
                     }
                     complete_plugin_command(
@@ -1106,7 +1107,7 @@ async fn drive_dispatch(
                 }
                 .await;
                 let reply = reply.into_sender();
-                let steer = command.verb == "steer";
+                let pipeline = pipelined(&command.verb);
                 let complete = move |result| PluginCommandCompletion {
                     command,
                     reply,
@@ -1115,14 +1116,14 @@ async fn drive_dispatch(
                 let error = match effect {
                     Err(error) => error,
                     // Leave transport slots for the read-only snapshot and control.
-                    Ok(_) if steer && pending_commands.len() + 2 >= MAX_PENDING_CALLS => {
+                    Ok(_) if pipeline && pending_commands.len() + 2 >= MAX_PENDING_CALLS => {
                         Error::new(
                             ErrorCode::NativeNotDispatched,
                             "plugin has reached its bounded in-flight request limit",
                         )
                     }
-                    Ok(effect) if steer => {
-                        // Admit frames in order, but a steer need not wait for its ACK.
+                    Ok(effect) if pipeline => {
+                        // Write in order, but let interrupt through while the reply is pending.
                         let (method, params) = effect.into_request();
                         match client.begin_call(method, params).await {
                             Ok(call) => {

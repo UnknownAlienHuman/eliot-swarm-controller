@@ -120,7 +120,7 @@ pub use native_data::{
     MAX_NATIVE_WARNING_BYTES, NATIVE_WARNING_CONTENT_PREFIX, NATIVE_WARNING_EVENT, NativeWarning,
     UNCLASSIFIED_NATIVE_EVENT, is_native_discriminator, validate_unclassified_native_data,
 };
-pub use native_store::{NativeStoreBinding, ProfileStoreResult};
+pub use native_store::NativeStoreBinding;
 pub use observe::{
     ACTIVITY_HEAVY_KIND, ATTENTION_STEP_KIND, AttentionStep, BUILD_WORKER_PROGRAMS,
     CATEGORY_SOURCE_CMDLINE, CATEGORY_SOURCE_IMAGE, CONSOLE_HOST_PROGRAMS, DEFAULT_HEAVY_CPU_SECS,

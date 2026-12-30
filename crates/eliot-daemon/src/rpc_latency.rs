@@ -665,7 +665,7 @@ mod writer {
             detach_chats(principal: &str, request: &ChatDetachRequest, now: i64) -> Result<Change<ChatOrganizationMutationResponse>>;
             dispatch(id: &str, now: i64) -> Result<Change<Command>>;
             dispatch_stop_interrupt(stop_id: &str, now: i64) -> Result<Change<Command>>;
-            dispatch_with_native_store_binding(id: &str, now: i64, expected_agent: &Agent, binding: &eliot_core::ProfileStoreResult) -> Result<Change<Command>>;
+            dispatch_with_native_store_binding(id: &str, now: i64, expected_agent: &Agent, binding: &eliot_core::NativeStoreBinding) -> Result<Change<Command>>;
             enqueue_launch(principal: &str, original: &SubmitCommand, request: SubmitCommand, project: &str, context: SubmissionContext<'_>, direct: bool, reason: LaunchWaitReason, now: i64) -> Result<LaunchIntentView>;
             ensure_git_source(agent: &str, generation: i64, workspace: &str, now: i64) -> Result<Vec<Event>>;
             ensure_process_source(agent: &str, generation: i64, now: i64) -> Result<Vec<Event>>;

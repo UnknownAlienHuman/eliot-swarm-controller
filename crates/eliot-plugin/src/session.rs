@@ -759,7 +759,6 @@ pub fn split_provider_model(model: &str) -> Option<(&str, &str)> {
 pub struct ResumeSubject {
     pub native_scope: String,
     pub native_ref: String,
-    pub retained_turn: Option<String>,
     pub retained_turn_unknown: bool,
 }
 
@@ -778,29 +777,8 @@ pub fn task_resume_subject(task: &eliot_core::TaskAttemptStartParams) -> Option<
     task.native_session.as_ref().map(|native| ResumeSubject {
         native_scope: native.native_scope.clone(),
         native_ref: native.native_ref.clone(),
-        retained_turn: None,
         retained_turn_unknown: false,
     })
-}
-
-/// Codex requires retained stream readback before launching a resume.
-pub fn stream_start_subject(
-    params: &AgentStartParams,
-    harness: &str,
-) -> Result<Option<ResumeSubject>> {
-    ensure_no_start_input(params, harness)?;
-    let subject = agent_resume_subject(params, harness).map_err(|mut error| {
-        if error.code == ErrorCode::Unknown {
-            error.code = ErrorCode::NativeReadback;
-        }
-        error
-    })?;
-    validate_source_plan(
-        harness,
-        &["session", "turn", "message", "tool", "request"],
-        params.source_plan.as_ref(),
-    )?;
-    Ok(subject)
 }
 
 /// Read the optional retained subject from an Agent start.
@@ -937,8 +915,8 @@ pub fn parse_resume_subject(
             format!("{harness} resume readback omitted current_turn"),
         )
     })?;
-    let (retained_turn, retained_turn_unknown) = match current_turn {
-        Value::Null => (None, false),
+    let retained_turn_unknown = match current_turn {
+        Value::Null => false,
         Value::Object(turn) => {
             if !["state", "status", "started_at", "completed_at"]
                 .iter()
@@ -965,19 +943,7 @@ pub fn parse_resume_subject(
                     format!("{harness} resume current_turn summary is incomplete"),
                 ));
             }
-            let turn_id = turn
-                .get("turn_id")
-                .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Unknown,
-                        format!("{harness} resume current_turn omitted its exact turn id"),
-                    )
-                })?
-                .to_owned();
-            let unknown = turn.get("state").and_then(Value::as_str) == Some("unknown");
-            (Some(turn_id), unknown)
+            turn.get("state").and_then(Value::as_str) == Some("unknown")
         }
         _ => {
             return Err(Error::new(
@@ -989,7 +955,6 @@ pub fn parse_resume_subject(
     Ok(ResumeSubject {
         native_scope,
         native_ref,
-        retained_turn,
         retained_turn_unknown,
     })
 }

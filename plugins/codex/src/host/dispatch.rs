@@ -2,14 +2,12 @@ use super::*;
 
 pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Default)]
 pub(super) struct CodexPlugin {
     pub(super) initialized: Option<Initialized>,
     pub(super) session: Option<AgentSession>,
     pub(super) pending_resume: Option<Box<PreparedThread>>,
-    pub(super) failed_start: Option<FailedStart>,
     pub(super) task_session: Option<TaskSession>,
-    pub(super) attachment: Option<eliot_plugin::peer::RuntimeAttachment>,
+    pub(super) attachment: eliot_plugin::peer::RuntimeAttachment,
 }
 
 pub(super) struct Initialized {
@@ -20,34 +18,12 @@ pub(super) struct Initialized {
     pub(super) discovery_only: bool,
 }
 
-/// One start already settled failed: the daemon retires this plugin process
-/// and never re-sends agent.start.
-pub(super) struct FailedStart;
-
-#[derive(Clone, Copy)]
-enum RuntimeStartView {
-    Identity,
-    Replay,
-}
-
-pub(super) async fn wait_task_events(actor: Option<&mut JoinHandle<Result<()>>>) -> Result<()> {
+pub(super) async fn wait_events(actor: Option<&mut JoinHandle<Result<()>>>) -> Result<()> {
     match actor {
         Some(actor) => actor.await.map_err(|_| {
             Error::new(
                 ErrorCode::Unknown,
-                "Task fact source exited without a result",
-            )
-        })?,
-        None => std::future::pending().await,
-    }
-}
-
-async fn wait_agent_deadlines(guard: Option<&mut AgentDeadlineGuard>) -> Result<()> {
-    match guard {
-        Some(guard) => (&mut guard.worker).await.map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                "Codex Agent deadline worker exited without a result",
+                "Codex event source exited without a result",
             )
         })?,
         None => std::future::pending().await,
@@ -69,19 +45,6 @@ pub async fn run_codex() -> Result<()> {
     result
 }
 
-/// The compaction reservation key when this request starts a compact
-/// verb run: preempting it must release the gate it will hold.
-fn compact_reservation_id(request: &RpcRequest) -> Option<String> {
-    if !eliot_plugin::is_compact_command(request) {
-        return None;
-    }
-    request
-        .params
-        .get("command_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-}
-
 pub(crate) async fn run_attached(
     binding: Option<Binding>,
     mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
@@ -90,169 +53,46 @@ pub(crate) async fn run_attached(
 ) -> Result<()> {
     let detached = binding.is_some();
     let mut plugin = CodexPlugin {
-        attachment: Some(attachment.clone()),
-        ..Default::default()
+        attachment: attachment.clone(),
+        initialized: None,
+        session: None,
+        pending_resume: None,
+        task_session: None,
     };
-    let mut pending_request = None;
-    let mut original_start = None;
-    let initial_start_deadline = detached.then(|| Instant::now() + Duration::from_secs(60));
-    'run: loop {
-        let had_task_session = plugin.task_session.is_some();
-        let request = if let Some(request) = pending_request.take() {
-            Some(request)
-        } else {
-            // Started sessions settle through their existing deadline worker
-            // or Task fact actor. Failed and legacy starts may have neither.
-            let no_monitor = plugin
-                .session
-                .as_ref()
-                .is_none_or(|s| s.deadlines.is_none())
-                && plugin
-                    .task_session
-                    .as_ref()
-                    .is_none_or(|s| s.event_actor.is_none());
-            let (agent_transport, agent_deadlines) = plugin
-                .session
-                .as_mut()
-                .map(|session| (&mut session.native.transport, session.deadlines.as_mut()))
-                .unzip();
-            let (task_transport, task_events) = plugin
-                .task_session
-                .as_mut()
-                .map(|session| (&mut session.native.transport, session.event_actor.as_mut()))
-                .unzip();
-            tokio::select! {
-                biased;
-                _ = attachment.wait_for_loss(), if detached && no_monitor => break,
-                _ = eliot_plugin::native_lifecycle::wait_for_native_exit(
-                    agent_transport
-                ) => {
-                    return drain_agent_runtime(plugin.session.as_mut().expect("exit requires an owned child")).await;
-                }
-                result = wait_agent_deadlines(agent_deadlines.flatten()) => {
-                    let session = plugin.session.as_mut().expect("deadline requires an owned session");
-                    return result.and(retire_agent_runtime(session).await);
-                }
-                _ = eliot_plugin::native_lifecycle::wait_for_native_exit(
-                    task_transport
-                ) => {
-                    let mut session = plugin.task_session.take().expect("exit requires an owned child");
-                    return drain_task_runtime(&mut session).await;
-                }
-                result = wait_task_events(task_events.flatten()) => {
-                    if let Some(mut session) = plugin.task_session.take() {
-                        let _ = session.native.terminate(true, Instant::now() + RPC_TIMEOUT).await;
-                    }
-                    return result;
-                }
-                request = requests.recv() => request,
-                () = eliot_plugin::retry::wait_until(initial_start_deadline), if detached && original_start.is_none() => {
-                    break;
-                }
-            }
+    let initial = Instant::now() + Duration::from_secs(60);
+    loop {
+        let starting = detached && plugin.session.is_none() && plugin.task_session.is_none();
+        let worker = plugin
+            .session
+            .as_mut()
+            .filter(|s| s.phase != SessionPhase::Stopped)
+            .map(|s| &mut s.events.worker)
+            .or_else(|| plugin.task_session.as_mut()?.event_actor.as_mut());
+        let incoming = tokio::select! {
+            result = wait_events(worker) => return result,
+            _ = attachment.wait_for_loss(), if starting => break,
+            _ = tokio::time::sleep_until(initial), if starting => break,
+            incoming = requests.recv() => incoming,
         };
-        let Some((request, client)) = request else {
+        let Some((request, client)) = incoming else {
             break;
         };
-        if !detached && attachment.peer.borrow().is_none() {
-            break;
-        }
         if client.is_retired() {
-            if detached {
-                continue;
-            }
-            break;
+            continue;
         }
-        let is_shutdown = request.method == "shutdown";
         let result = if request.method == "runtime.start_readback" {
             plugin.runtime_start_readback(binding.as_ref(), &request.params)
-        } else if let Some(command_id) = compact_reservation_id(&request) {
-            // Boxed (not stack-pinned) so dropping the task on preemption
-            // ends its plugin borrow and the gate cleanup below compiles.
-            let mut task = Box::pin(plugin.dispatch(&request, &client));
-            loop {
-                match eliot_plugin::poll_control(&mut requests, task.as_mut(), |(request, _)| {
-                    eliot_plugin::is_control_request(request)
-                })
-                .await
-                {
-                    eliot_plugin::ControlPoll::Ready(result) => break result,
-                    eliot_plugin::ControlPoll::Preempted(next) => {
-                        drop(task);
-                        if let Some(session) = plugin.session.as_mut() {
-                            let _ = session.events.clear_compaction(command_id).await;
-                        }
-                        let preempted = client
-                            .respond(
-                                request.id.clone(),
-                                Err(Error::new(
-                                    ErrorCode::Busy,
-                                    "compact was preempted by host control; retry the request",
-                                )),
-                                Instant::now() + RPC_TIMEOUT,
-                            )
-                            .await;
-                        if preempted.is_err() && !detached {
-                            break 'run;
-                        }
-                        let Some(next) = next else { break 'run };
-                        pending_request = Some(next);
-                        continue 'run;
-                    }
-                    eliot_plugin::ControlPoll::Busy((other, other_client)) => {
-                        if other_client
-                            .respond(
-                                other.id,
-                                Err(Error::new(
-                                    ErrorCode::Busy,
-                                    "plugin is busy with compaction; retry the request",
-                                )),
-                                Instant::now() + RPC_TIMEOUT,
-                            )
-                            .await
-                            .is_err()
-                            && !detached
-                        {
-                            break 'run;
-                        }
-                    }
-                }
-            }
-        } else if request.method == "agent.snapshot" {
-            match eliot_plugin::preemptible_snapshot(
-                &mut requests,
-                plugin.dispatch(&request, &client),
-            )
-            .await
-            {
-                eliot_plugin::SnapshotDispatch::Ready(result) => result,
-                eliot_plugin::SnapshotDispatch::Preempted(next) => {
-                    let preempted = client
-                        .respond(
-                            request.id.clone(),
-                            Err(Error::new(
-                                ErrorCode::Busy,
-                                "status snapshot was preempted by a host request",
-                            )),
-                            Instant::now() + RPC_TIMEOUT,
-                        )
-                        .await;
-                    if preempted.is_err() && !detached {
-                        break;
-                    }
-                    let Some(next) = next else { break };
-                    pending_request = Some(next);
-                    continue;
-                }
-            }
-        } else {
-            match plugin.retained_start(binding.as_ref(), &request, &mut original_start) {
+        } else if eliot_plugin::is_compact_command(&request) {
+            match plugin.compact(&request, &client).await {
+                Ok(None) => continue,
                 Ok(Some(result)) => Ok(result),
-                Ok(None) => plugin.dispatch(&request, &client).await,
                 Err(error) => Err(error),
             }
+        } else {
+            plugin.dispatch(&request, &client).await
         };
-        let task_shutdown_error = if is_shutdown && had_task_session {
+        let shutdown = request.method == "shutdown";
+        let error = if shutdown {
             result.as_ref().err().cloned()
         } else {
             None
@@ -260,169 +100,50 @@ pub(crate) async fn run_attached(
         let response = client
             .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
             .await;
-        if is_shutdown {
-            if had_task_session {
-                return task_shutdown_error.map_or(response, Err);
-            }
-            if response.is_ok() {
-                return Ok(());
-            }
-            break;
+        if shutdown {
+            return error.map_or(response, Err);
         }
-        if response.is_err() && !detached {
+        if !detached && response.is_err() {
             break;
         }
     }
-
     if let Some(client) = stdio_attachment {
-        requests.close();
         client.retire();
     }
-    if let Some(mut session) = plugin.task_session.take() {
-        return tokio::select! {
-            result = wait_task_events(session.event_actor.as_mut()) => {
-                let stopped = session.native.terminate(true, Instant::now() + RPC_TIMEOUT).await;
-                result.and(stopped.map(|_| ()))
-            }
-            _ = eliot_plugin::native_lifecycle::wait_for_native_exit(Some(&mut session.native.transport)) => {
-                drain_task_runtime(&mut session).await
-            }
-        };
-    }
     if let Some(session) = plugin.session.as_mut()
-        && session.deadlines.is_some()
+        && session.phase != SessionPhase::Stopped
     {
-        return tokio::select! {
-            _ = eliot_plugin::native_lifecycle::wait_for_native_exit(Some(&mut session.native.transport)) => {
-                drain_agent_runtime(session).await
-            }
-            result = wait_agent_deadlines(session.deadlines.as_mut()) => {
-                result.and(retire_agent_runtime(session).await)
-            }
-        };
+        return session.events.drain_native().await;
     }
-    let _ = plugin.shutdown_all(None, true).await;
-    Err(eliot_plugin::native_lifecycle::input_closed("Codex"))
-}
-
-async fn drain_task_runtime(session: &mut TaskSession) -> Result<()> {
-    let Some(actor) = session.event_actor.as_mut() else {
-        return Ok(());
-    };
-    eliot_plugin::native_lifecycle::drain_native_exit(
-        &mut session.native.transport,
-        wait_task_events(Some(actor)),
-    )
-    .await
+    if let Some(session) = plugin.task_session.as_mut() {
+        return wait_events(session.event_actor.as_mut()).await;
+    }
+    Ok(())
 }
 
 impl CodexPlugin {
-    fn retained_start(
-        &self,
-        binding: Option<&Binding>,
-        request: &RpcRequest,
-        original_start: &mut Option<[u8; 32]>,
-    ) -> Result<Option<Value>> {
-        let Some(binding) = binding else {
-            return Ok(None);
-        };
-        let offered = match request.method.as_str() {
-            "agent.start" => Binding::from(&decode::<AgentStartParams>(
-                &request.params,
-                "invalid Runtime Agent start",
-            )?),
-            "task.start" => Binding::from(
-                &decode::<TaskAttemptStartParams>(&request.params, "invalid Runtime Task start")?
-                    .scope,
-            ),
-            _ => return Ok(None),
-        };
-        if &offered != binding {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "start is not bound to this Runtime",
-            ));
-        }
-        let digest = eliot_plugin::peer::journal::start_digest(
-            &request.params,
-            *original_start,
-            "Runtime start",
-        )?;
-        if original_start.is_some() {
-            let result = self.start_readback(binding, RuntimeStartView::Replay)?;
-            if result.is_null() {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Original Runtime start outcome is unresolved",
-                ));
-            }
-            return Ok(Some(result));
-        }
-        *original_start = Some(digest);
-        Ok(None)
-    }
-
-    fn runtime_start_readback(&self, binding: Option<&Binding>, params: &Value) -> Result<Value> {
-        let offered: Binding = decode(params, "invalid Runtime start readback")?;
+    fn runtime_start_readback(&self, binding: Option<&Binding>, raw: &Value) -> Result<Value> {
+        let offered: Binding = decode(raw, "invalid Runtime binding")?;
         if binding != Some(&offered) {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "readback is not bound to this Runtime start",
-            ));
+            return Err(Error::new(ErrorCode::ScopeMismatch, "Wrong Codex runtime"));
         }
-        self.start_readback(&offered, RuntimeStartView::Identity)
-    }
-
-    fn start_readback(&self, offered: &Binding, view: RuntimeStartView) -> Result<Value> {
-        let Some(initialized) = &self.initialized else {
+        let Some(init) = &self.initialized else {
             return Ok(Value::Null);
         };
-        let instance_dir = &initialized.instance_dir;
-        let manifest = codex_manifest().with_protocol(initialized.protocol);
-        if let Some(session) = self.session.as_ref().filter(|session| {
-            // A retained failed start also has a session slot, but only
-            // an acknowledged, settings-verified start records this plan.
-            // Identity readback never settles a later command or a start replay.
-            let retained_identity = matches!(view, RuntimeStartView::Identity)
-                && session.phase == SessionPhase::Unknown
-                && session.restart.is_some()
-                && session.stop_command_id.is_none()
-                && !session.native.transport.process_exit_observed()
-                && *session.native.stream_state().borrow() == StreamState::Open
-                && !session.native_scope.is_empty()
-                && session
-                    .thread_id
-                    .as_ref()
-                    .is_some_and(|thread| !thread.is_empty())
-                && matches!(
-                    &offered.scope,
-                    eliot_core::ExecutionScope::AgentGeneration { agent_id, generation }
-                        if agent_id == &session.agent_id && *generation == session.generation
-                );
-            session.start_command_id == offered.start_op_id
-                && (session.phase == SessionPhase::Ready || retained_identity)
-        }) && let Some(thread) = &session.thread_id
+        let (scope, thread) = if let Some(session) = &self.session
+            && session.phase == SessionPhase::Ready
         {
-            return Ok(
-                json!({"native_scope":session.native_scope, "native_ref":thread, "instance_dir":instance_dir, "manifest":manifest}),
-            );
-        }
-        if let Some(session) = self.task_start_subject(offered) {
-            // A pinned identity alone cannot acknowledge start or authorize input.
-            if session.event_actor.is_none() {
-                return match view {
-                    RuntimeStartView::Identity => Ok(Value::Null),
-                    RuntimeStartView::Replay => Err(Error::new(
-                        ErrorCode::Unknown,
-                        "Codex Task thread is retained but start readiness is unconfirmed",
-                    )),
-                };
-            }
-            return Ok(
-                json!({"native_scope":session.native_scope, "native_ref":session.native_ref, "instance_dir":instance_dir, "manifest":manifest}),
-            );
-        }
-        Ok(Value::Null)
+            (&session.native_scope, session.thread_id.as_deref())
+        } else if let Some(session) = self.task_start_subject(&offered)
+            && session.event_actor.is_some()
+        {
+            (&session.native_scope, Some(session.native_ref.as_str()))
+        } else {
+            return Ok(Value::Null);
+        };
+        Ok(
+            json!({"native_scope":scope,"native_ref":thread,"instance_dir":init.instance_dir,"manifest":codex_manifest().with_protocol(init.protocol)}),
+        )
     }
 
     async fn dispatch(&mut self, request: &RpcRequest, client: &PeerClient) -> Result<Value> {
@@ -441,28 +162,34 @@ impl CodexPlugin {
             ));
         }
         let result = match request.method.as_str() {
-            "initialize" => self.initialize(&request.params),
-            "discover.initialize" => self.initialize_discovery(&request.params),
-            "discover" => self.discover(&request.params).await,
-            "profile.store" => self.profile_store(&request.params).await,
-            "model.list" => self.model_list(&request.params).await,
-            "quota.read" => self.quota_read(&request.params).await,
-            "native.archive" => self.native_archive(&request.params).await,
-            "native.session_presence" => self.native_session_presence(&request.params).await,
+            "initialize" => self.initialize(&request.params, false),
+            "discover.initialize" => self.initialize(&request.params, true),
             "native.unarchive" => self.native_unarchive(&request.params).await,
-            "native.delete" => self.native_delete(&request.params).await,
-            "native.turn_evidence" => crate::history::read(&request.params).await,
-            "task.turn_evidence" => self.task_turn_evidence(&request.params).await,
+            method @ ("discover"
+            | "profile.store"
+            | "model.list"
+            | "quota.read"
+            | "native.archive"
+            | "native.session_presence"
+            | "native.delete"
+            | "native.turn_evidence"
+            | "task.turn_evidence") => self.reader(method, &request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
             "agent.start" => Box::pin(self.start(&request.params, client)).await,
             "task.start" => Box::pin(self.task_start(&request.params, client)).await,
-            "task.start_readback" => self.task_start_readback(&request.params),
-            "task.initial_send" => self.task_initial_send(&request.params, client).await,
+            "task.start_readback" => {
+                let scope: CommandScope = decode(&request.params, "invalid task scope")?;
+                Ok(self.task_start_subject(&Binding::from(&scope)).map_or(
+                    Value::Null,
+                    |s| json!({"native_scope":s.native_scope,"native_ref":s.native_ref}),
+                ))
+            }
+            "task.initial_send" => self.task_initial_send(&request.params).await,
             "task.check_effort" => self.task_check_effort(&request.params).await,
             "task.initial_readback" => self.task_detector_readback(&request.params).await,
             "task.turn_control" => self.task_turn_control(&request.params).await,
             "agent.start.continue" => Box::pin(self.continue_start(&request.params)).await,
-            "agent.command" => self.command(&request.params, client).await,
+            "agent.command" => self.command(&request.params).await,
             "agent.snapshot" => self.snapshot(&request.params).await,
             "agent.stop" => self.stop(&request.params).await,
             "shutdown" => self.shutdown(&request.params).await,
@@ -483,69 +210,25 @@ impl CodexPlugin {
         )
     }
 
-    fn initialize(&mut self, raw: &Value) -> Result<Value> {
-        let params: InitializeParams = decode(raw, "Codex plugin initialize params are invalid")?;
-        if !initialize_fields_valid(&params) {
+    fn initialize(&mut self, raw: &Value, discovery_only: bool) -> Result<Value> {
+        let params: InitializeParams = decode(raw, "Invalid plugin initialize request")?;
+        if (!discovery_only && !initialize_fields_valid(&params))
+            || discovery_only && !params.credential.is_empty()
+        {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "Codex plugin initialize requires a private instance directory, and credential",
+                "Invalid Codex reader credentials",
             ));
         }
-        self.initialize_instance(params, false)
-    }
-
-    fn initialize_discovery(&mut self, raw: &Value) -> Result<Value> {
-        let params: InitializeParams =
-            decode(raw, "Codex discovery initialize params are invalid")?;
-        if !params.credential.is_empty() || params.instance_dir.trim().is_empty() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Codex discovery initialize requires a private instance directory and no credential",
-            ));
-        }
-        if self.session.is_some() || self.task_session.is_some() || self.failed_start.is_some() {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Codex discovery initialize is unavailable after session setup",
-            ));
-        }
-        self.initialize_instance(params, true)
-    }
-
-    fn initialize_instance(
-        &mut self,
-        params: InitializeParams,
-        discovery_only: bool,
-    ) -> Result<Value> {
         let protocol = params.select_protocol()?;
-        let journal_root = params.store_root.map(PathBuf::from);
-        if let Some(existing) = &self.initialized {
-            if existing.protocol != protocol
-                || existing.credential != params.credential
-                || existing.instance_dir != params.instance_dir
-                || existing.journal_root != journal_root
-                || existing.discovery_only != discovery_only
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "Codex plugin is already initialized for another instance",
-                ));
-            }
-        } else {
-            self.initialized = Some(Initialized {
-                protocol,
-                credential: params.credential,
-                instance_dir: params.instance_dir,
-                journal_root,
-                discovery_only,
-            });
-        }
-        serde_json::to_value(codex_manifest().with_protocol(protocol)).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Codex plugin manifest could not be encoded",
-            )
-        })
+        self.initialized = Some(Initialized {
+            protocol,
+            credential: params.credential,
+            instance_dir: params.instance_dir,
+            journal_root: params.store_root.map(PathBuf::from),
+            discovery_only,
+        });
+        Ok(json!(codex_manifest().with_protocol(protocol)))
     }
 }
 

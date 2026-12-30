@@ -108,7 +108,7 @@ fn dispatch_launch_tx(
     agent: &Agent,
     agent_num: i64,
     command_generation: i64,
-    native_store: Option<(&Agent, &core::ProfileStoreResult)>,
+    native_store: Option<(&Agent, &core::NativeStoreBinding)>,
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
@@ -1437,7 +1437,7 @@ impl Store {
         &mut self,
         id: &str,
         now: i64,
-        native_store: Option<(&Agent, &core::ProfileStoreResult)>,
+        native_store: Option<(&Agent, &core::NativeStoreBinding)>,
         send: Option<SendDispatch<'_>>,
         resume_owner_rules: Option<&ResumeOwnerRules<'_>>,
     ) -> Result<Change<Command>> {
