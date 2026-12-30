@@ -28,10 +28,20 @@ fn fields(
     entry: &NativeProfileInput<'_>,
     snapshot: &mut JsonMap<String, Value>,
 ) -> NativeProfileResult<()> {
+    // The dictionaries are settings: a mode the owner added under
+    // [harness.claude] validates here without a rebuild. On a broken
+    // override the original dictionary keeps working and the fallible
+    // reads report the bad key.
+    let dictionaries = crate::settings::load_or_defaults().dictionaries;
+    let modes: Vec<&str> = dictionaries
+        .permission_modes
+        .iter()
+        .map(String::as_str)
+        .collect();
     let permission_mode = validated_native_choice(
         "approval",
         entry.approval.filter(|value| !value.trim().is_empty()),
-        &CLAUDE_PERMISSION_MODES,
+        &modes,
         "unknown Claude permission mode (acceptEdits, auto, bypassPermissions, manual, dontAsk, or plan)",
         ErrorCode::ProfileError,
     )?;

@@ -551,6 +551,10 @@ pub struct InitializeParams {
     pub instance_dir: String,
     #[serde(default)]
     pub store_root: Option<String>,
+    /// Path of the owner's `config.toml`; the plugin reads its
+    /// `[harness.<name>]` section from this file itself, on every use.
+    #[serde(default)]
+    pub config_file: Option<String>,
     #[serde(default = "empty_object")]
     pub config: Value,
 }

@@ -9,8 +9,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) const MCP_TOKEN_ENV: &str = "ELIOT_CLAUDE_MCP_TOKEN";
-
 pub(crate) struct ClaudeMcpConfigFile {
     path: PathBuf,
 }
@@ -32,7 +30,7 @@ impl ClaudeMcpConfigFile {
                 "Claude MCP needs absolute instance and data paths",
             ));
         }
-        let token_reference = format!("${{{MCP_TOKEN_ENV}}}");
+        let token_reference = format!("${{{}}}", crate::settings::load()?.env.mcp_token);
         let server = if let Some(url) = agent_mcp_url {
             validate_agent_mcp_url(url)?;
             let header = |name| {

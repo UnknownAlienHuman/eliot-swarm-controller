@@ -14,6 +14,7 @@ use tokio::time::Instant;
 use super::ClaudeProcess;
 
 pub(crate) async fn read(raw: &Value, workspace: &Path) -> Result<Value> {
+    let settings = crate::settings::load()?;
     let params: ModelListParams = serde_json::from_value(raw.clone())
         .map_err(|_| Error::new(ErrorCode::Invalid, "Claude model.list params are invalid"))?;
     if params.part != ModelListPart::Models || params.profile["harness"].as_str() != Some("claude")
@@ -40,29 +41,22 @@ pub(crate) async fn read(raw: &Value, workspace: &Path) -> Result<Value> {
         "Claude",
     )?;
     let mut variables = mapped.variables;
-    variables.retain(|(name, _)| !name.eq_ignore_ascii_case("ENABLE_CLAUDEAI_MCP_SERVERS"));
-    variables.push(("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into()));
+    variables.retain(|(name, _)| !name.eq_ignore_ascii_case(&settings.models.claudeai_mcp_env));
+    variables.push((
+        settings.models.claudeai_mcp_env.clone().into(),
+        "false".into(),
+    ));
     let policy = SecretPolicy::new(mapped.secrets);
 
-    let args = [
-        "-p",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--no-session-persistence",
-        "--safe-mode",
-        "--tools",
-        "",
-        "--strict-mcp-config",
-        "--mcp-config",
-        r#"{"mcpServers":{}}"#,
-    ];
     let mut native = ClaudeProcess::spawn(
         NativeLaunch {
             program: OsString::from(cmd),
-            args: args.into_iter().map(OsString::from).collect(),
+            args: settings
+                .models
+                .args
+                .iter()
+                .map(|arg| OsString::from(arg.as_str()))
+                .collect(),
             cwd: workspace.to_owned(),
             environment: variables,
         },
@@ -76,11 +70,14 @@ pub(crate) async fn read(raw: &Value, workspace: &Path) -> Result<Value> {
         .control(
             "initialize",
             json!({}),
-            Instant::now() + Duration::from_secs(12),
+            Instant::now() + Duration::from_secs(settings.models.initialize_timeout_secs),
         )
         .await;
     native
-        .terminate(true, Instant::now() + Duration::from_secs(3))
+        .terminate(
+            true,
+            Instant::now() + Duration::from_secs(settings.models.terminate_timeout_secs),
+        )
         .await?;
     project_inventory(reply.map_err(inventory_unavailable_if_not_dispatched)?)
 }
@@ -143,48 +140,21 @@ fn project_inventory(reply: Value) -> Result<Value> {
 
 const CLAUDE_CATALOGUE_SOURCE: &str = "documented_alias";
 
-const CLAUDE_DOCUMENTED_ALIASES: &[&str] = &[
-    "best",
-    "fable",
-    "sonnet",
-    "opus",
-    "haiku",
-    "sonnet[1m]",
-    "opus[1m]",
-    "opusplan",
-    "opusplan[1m]",
-];
-
-const CLAUDE_DOCUMENTED_MODEL_IDS: &[&str] = &[
-    "claude-fable-5-2",
-    "claude-fable-5-1",
-    "claude-fable-5",
-    "claude-opus-5-5",
-    "claude-opus-5",
-    "claude-opus-4-8",
-    "claude-opus-4-8[1m]",
-    "claude-opus-4-6",
-    "claude-opus-4-6[1m]",
-    "claude-opus-4-1",
-    "claude-sonnet-5",
-    "claude-sonnet-4-6",
-    "claude-sonnet-4-6[1m]",
-    "claude-sonnet-4-5",
-    "claude-sonnet-4-5-20250929",
-    "claude-haiku-5-5",
-    "claude-haiku-4-5",
-];
-
 pub(crate) fn documented_models() -> Vec<eliot_core::api::HarnessModelEntry> {
-    let efforts: Vec<String> = crate::CLAUDE_EFFORT_LEVELS
+    // The catalogue is a settings read: it re-reads config.toml on every
+    // call, so a model the owner adds under [harness.claude] appears in
+    // the next listing without a restart. This call cannot fail; on a
+    // broken override the original values keep working here and the
+    // fallible reads report the bad key.
+    let settings = crate::settings::load_or_defaults();
+    let efforts = settings.dictionaries.efforts.clone();
+    settings
+        .models
+        .documented_aliases
         .iter()
-        .map(|effort| (*effort).to_owned())
-        .collect();
-    CLAUDE_DOCUMENTED_ALIASES
-        .iter()
-        .chain(CLAUDE_DOCUMENTED_MODEL_IDS.iter())
+        .chain(settings.models.documented_ids.iter())
         .map(|id| eliot_core::api::HarnessModelEntry {
-            id: (*id).to_owned(),
+            id: id.clone(),
             display_name: None,
             default: false,
             efforts: Some(efforts.clone()),

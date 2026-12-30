@@ -1,0 +1,117 @@
+//! Everything this plugin knows about Claude Code, as settings.
+//!
+//! The original values live in `harness-defaults.toml` next to this
+//! file; the owner overrides individual keys under `[harness.claude]`
+//! in `config.toml`. Every load re-reads the file, so an edit applies
+//! to the next agent start, model read or quota read. A bad key fails
+//! the load with an error naming `harness.claude.<key>`.
+
+use eliot_core::Result;
+use serde::Deserialize;
+
+const DEFAULTS: &str = include_str!("harness-defaults.toml");
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ClaudeSettings {
+    pub launch: Launch,
+    pub models: Models,
+    pub dictionaries: Dictionaries,
+    pub files: Files,
+    pub env: Env,
+    pub protocol: Protocol,
+    pub install: Install,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Launch {
+    pub args: Vec<String>,
+    pub strict_mcp_flag: String,
+    pub settings_flag: String,
+    pub mcp_config_flag: String,
+    pub append_system_prompt_flag: String,
+    pub resume_flag: String,
+    pub session_id_flag: String,
+    pub model_flag: String,
+    pub effort_flag: String,
+    pub permission_mode_flag: String,
+    pub plugin_dir_flag: String,
+    pub allowed_tools_flag: String,
+    pub disallowed_tools_flag: String,
+    pub subagent_tool: String,
+    pub task_deny_tools: Vec<String>,
+    pub disable_background_tasks_env: String,
+    pub disable_background_tasks_value: String,
+    pub effort_env: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Models {
+    pub args: Vec<String>,
+    pub initialize_timeout_secs: u64,
+    pub terminate_timeout_secs: u64,
+    pub claudeai_mcp_env: String,
+    pub documented_aliases: Vec<String>,
+    pub documented_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Dictionaries {
+    pub permission_modes: Vec<String>,
+    pub efforts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Files {
+    pub config_dir_env: String,
+    pub home_dir: String,
+    pub user_config_file: String,
+    pub settings_file: String,
+    pub settings_local_file: String,
+    pub project_settings_dir: String,
+    pub project_mcp_file: String,
+    pub projects_dir: String,
+    pub installed_plugins_file: String,
+    pub remote_settings_file: String,
+    pub managed_files: Vec<String>,
+    pub managed_dir_windows: String,
+    pub managed_dir_macos: String,
+    pub managed_dir_linux: String,
+    pub history_timeout_secs: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Env {
+    pub mcp_token: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Protocol {
+    pub rate_limit_rejected_status: String,
+    pub rate_limit_ok_statuses: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Install {
+    pub exe_stem: String,
+    pub version_prefixes: Vec<String>,
+    pub roaming_versioned: Vec<String>,
+    pub home_versioned: Vec<String>,
+    pub extra_candidates_windows: Vec<String>,
+    pub extra_candidates_unix: Vec<String>,
+    pub home_bin: Vec<String>,
+}
+
+pub fn load() -> Result<ClaudeSettings> {
+    eliot_plugin::harness_settings::load("claude", DEFAULTS)
+}
+
+/// The built-in original values only, for call sites that cannot fail
+/// (the documented-catalogue fallback). A broken override is reported
+/// by the fallible reads; here the original values keep working.
+pub fn defaults() -> ClaudeSettings {
+    toml::from_str(DEFAULTS).expect("harness-defaults.toml is valid")
+}
+
+pub fn load_or_defaults() -> ClaudeSettings {
+    load().unwrap_or_else(|_| defaults())
+}

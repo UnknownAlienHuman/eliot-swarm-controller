@@ -25,6 +25,7 @@ pub(super) fn prepare(
     task: Option<&TaskAttemptStartParams>,
     validate_only: bool,
 ) -> Result<Launch> {
+    let settings = crate::settings::load()?;
     let resume = match task {
         Some(task) => session::task_resume_subject(task),
         None => session::ensure_no_start_input(params, "Claude")
@@ -52,7 +53,7 @@ pub(super) fn prepare(
             .find(|(name, _)| name.eq_ignore_ascii_case(key))
             .and_then(|(_, value)| value.to_str())
     };
-    let config_dir = env("CLAUDE_CONFIG_DIR");
+    let config_dir = env(&settings.files.config_dir_env);
     let scope = crate::history::claude_scope(config_dir);
     if resume
         .as_ref()
@@ -64,32 +65,27 @@ pub(super) fn prepare(
         ));
     }
     if let Some(level) = &effort
-        && env("CLAUDE_CODE_EFFORT_LEVEL").is_some_and(|v| !v.is_empty() && v != level)
+        && env(&settings.launch.effort_env).is_some_and(|v| !v.is_empty() && v != level)
     {
         return Err(Error::new(
             ErrorCode::ProfileError,
-            "Claude effort conflicts with CLAUDE_CODE_EFFORT_LEVEL",
+            format!(
+                "Claude effort conflicts with {}",
+                settings.launch.effort_env
+            ),
         ));
     }
     let swarm_binary = std::env::current_exe()
         .map_err(|_| Error::new(ErrorCode::PlatformIo, "Cannot locate Eliot executable"))?;
     let hostname = eliot_core::parse_snapshot_cloud_hostname(profile);
-    let mut args: Vec<OsString> = [
-        "-p",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--include-partial-messages",
-        "--permission-prompt-tool",
-        "stdio",
-    ]
-    .into_iter()
-    .map(Into::into)
-    .collect();
+    let mut args: Vec<OsString> = settings
+        .launch
+        .args
+        .iter()
+        .map(|arg| OsString::from(arg.as_str()))
+        .collect();
     if policy == McpPolicy::Minimal {
-        args.push("--strict-mcp-config".into());
+        args.push(settings.launch.strict_mcp_flag.clone().into());
     } else {
         if !allow.is_empty() {
             return Err(Error::new(
@@ -98,14 +94,17 @@ pub(super) fn prepare(
             ));
         }
         if let Some(host) = &hostname {
-            let settings = json!({"deniedMcpServers":[{"serverUrl":format!("*://{host}:*/*")}]});
-            args.extend(["--settings".into(), settings.to_string().into()]);
+            let denied = json!({"deniedMcpServers":[{"serverUrl":format!("*://{host}:*/*")}]});
+            args.extend([
+                settings.launch.settings_flag.clone().into(),
+                denied.to_string().into(),
+            ]);
         }
     }
     let allowed = owner_scan::select(
         &workspace,
         config_dir,
-        env("ENABLE_CLAUDEAI_MCP_SERVERS"),
+        env(&settings.models.claudeai_mcp_env),
         &swarm_binary,
         hostname.as_deref(),
         (policy == McpPolicy::Minimal).then_some(allow.as_slice()),
@@ -118,7 +117,14 @@ pub(super) fn prepare(
             && owner_scan::agent_http_allowed(&workspace, config_dir)
     });
     let (mcp_environment, data_root) = if let Some(task) = task {
-        environment.push(("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS".into(), "1".into()));
+        environment.push((
+            settings.launch.disable_background_tasks_env.clone().into(),
+            settings
+                .launch
+                .disable_background_tasks_value
+                .clone()
+                .into(),
+        ));
         secrets.push(task.task_credential.clone());
         let identity = vec![
             (
@@ -163,7 +169,7 @@ pub(super) fn prepare(
         },
     )
     .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "Claude MCP credential missing"))?;
-    environment.push((crate::native::MCP_TOKEN_ENV.into(), token.to_owned()));
+    environment.push((settings.env.mcp_token.clone().into(), token.to_owned()));
     environment.extend(
         allowed
             .environment
@@ -185,13 +191,19 @@ pub(super) fn prepare(
             task.is_some(),
             allowed.servers,
         )?;
-        args.extend(["--mcp-config".into(), file.path().into()]);
+        args.extend([
+            settings.launch.mcp_config_flag.clone().into(),
+            file.path().into(),
+        ]);
         if let Some(rules) = &params.owner_rules {
             let path = instance.join("owner-rules.md");
             std::fs::write(&path, rules).map_err(|_| {
                 Error::new(ErrorCode::PlatformIo, "Cannot write Claude owner rules")
             })?;
-            args.extend(["--append-system-prompt-file".into(), path.into()]);
+            args.extend([
+                settings.launch.append_system_prompt_flag.clone().into(),
+                path.into(),
+            ]);
         }
         Some(file)
     };
@@ -201,35 +213,38 @@ pub(super) fn prepare(
         .unwrap_or_else(new_uuid);
     args.push(
         if resume.is_some() {
-            "--resume"
+            settings.launch.resume_flag.clone()
         } else {
-            "--session-id"
+            settings.launch.session_id_flag.clone()
         }
         .into(),
     );
     args.push((&id).into());
     for (flag, value) in [
-        ("--model", &model),
-        ("--effort", &effort),
-        ("--permission-mode", &mode),
+        (&settings.launch.model_flag, &model),
+        (&settings.launch.effort_flag, &effort),
+        (&settings.launch.permission_mode_flag, &mode),
     ] {
         if let Some(value) = value {
-            args.extend([flag.into(), value.into()]);
+            args.extend([OsString::from(flag.as_str()), value.into()]);
         }
     }
-    let mut deny = Vec::new();
+    let mut deny: Vec<&str> = Vec::new();
     if profile.get("native_subagents").and_then(Value::as_str) != Some("allow") {
-        deny.push("Task");
+        deny.push(&settings.launch.subagent_tool);
     }
     if task.is_some() {
-        deny.push("Monitor");
-        args.push("--allowedTools".into());
+        deny.extend(settings.launch.task_deny_tools.iter().map(String::as_str));
+        args.push(settings.launch.allowed_tools_flag.clone().into());
         for tool in ["swarm_run", "swarm_search", "swarm_read"] {
             args.push(format!("mcp__{WORKER_SWARM_MCP_SERVER_NAME}__{tool}").into());
         }
     }
     if !deny.is_empty() {
-        args.extend(["--disallowedTools".into(), deny.join(",").into()]);
+        args.extend([
+            settings.launch.disallowed_tools_flag.clone().into(),
+            deny.join(",").into(),
+        ]);
     }
     let skill = skill::skill_root(&data_root);
     if !validate_only && !skill.is_dir() {
@@ -238,7 +253,10 @@ pub(super) fn prepare(
             "Claude skill root is unavailable",
         ));
     }
-    args.extend(["--plugin-dir".into(), skill.clone().into()]);
+    args.extend([
+        settings.launch.plugin_dir_flag.clone().into(),
+        skill.clone().into(),
+    ]);
     let requested = session::StartRequestedPlan {
         model,
         effort,

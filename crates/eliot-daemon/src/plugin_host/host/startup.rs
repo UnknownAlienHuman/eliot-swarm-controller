@@ -733,6 +733,8 @@ pub(super) fn initialize_params(
         "credential": credential,
         "instance_dir": instance,
         "store_root": store_root.to_string_lossy(),
+        "config_file": eliot_plugin::harness_settings::config_file()
+            .map(|path| path.to_string_lossy().into_owned()),
         "config": config,
     })
 }

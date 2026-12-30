@@ -337,6 +337,8 @@ impl ReaderTransport {
             "credential": self.credential,
             "instance_dir": self.instance_dir.to_string_lossy(),
             "store_root": self.store_root.to_string_lossy(),
+            "config_file": eliot_plugin::harness_settings::config_file()
+                .map(|path| path.to_string_lossy().into_owned()),
             "config": {"harness": harness},
         });
         let value = self.client.call(method, params).await?;
