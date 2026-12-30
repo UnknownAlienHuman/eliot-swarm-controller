@@ -603,19 +603,7 @@ pub(crate) fn read_snapshot(
             // Retired keys the daemon parser no longer reads must not
             // round-trip through settings save.
             if let Some(daemon) = value.as_object_mut() {
-                for key in [
-                    "attention_suspicion_secs",
-                    "checkpoint_max_file_bytes",
-                    "checkpoint_max_total_bytes",
-                ] {
-                    daemon.remove(key);
-                }
-                if let Some(attention) = daemon
-                    .get_mut("attention")
-                    .and_then(JsonValue::as_object_mut)
-                {
-                    attention.remove("repeated_command_failure");
-                }
+                strip_retired_daemon_keys(daemon);
             }
             // Explicit and default roots resolve through the same
             // launch-time validator, so a stored root inside the owner
@@ -925,6 +913,26 @@ fn plan_profile_routes(
         expected_rev: accepted.routes_rev,
         definition,
     }))
+}
+
+/// Daemon keys the parser no longer reads. Settings reads and saves drop
+/// them so a stale value never round-trips back into the file.
+const RETIRED_DAEMON_KEYS: [&str; 3] = [
+    "attention_suspicion_secs",
+    "checkpoint_max_file_bytes",
+    "checkpoint_max_total_bytes",
+];
+
+fn strip_retired_daemon_keys(daemon: &mut JsonMap<String, JsonValue>) {
+    for key in RETIRED_DAEMON_KEYS {
+        daemon.remove(key);
+    }
+    if let Some(attention) = daemon
+        .get_mut("attention")
+        .and_then(JsonValue::as_object_mut)
+    {
+        attention.remove("repeated_command_failure");
+    }
 }
 
 fn strip_retired_capacity(section: &mut JsonValue) {
@@ -1306,19 +1314,7 @@ fn replacements(
         let value = if *section == SettingsSection::Daemon && value.is_object() {
             let mut owned = value.clone();
             if let Some(daemon) = owned.as_object_mut() {
-                for key in [
-                    "attention_suspicion_secs",
-                    "checkpoint_max_file_bytes",
-                    "checkpoint_max_total_bytes",
-                ] {
-                    daemon.remove(key);
-                }
-                if let Some(attention) = daemon
-                    .get_mut("attention")
-                    .and_then(JsonValue::as_object_mut)
-                {
-                    attention.remove("repeated_command_failure");
-                }
+                strip_retired_daemon_keys(daemon);
             }
             stripped_daemon = owned;
             &stripped_daemon

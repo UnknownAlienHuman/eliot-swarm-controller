@@ -84,17 +84,21 @@ pub(super) fn close_ended_git_source_tx(
         )?;
         // The final gap is retained in the event log. Only seed the source
         // projection when there is no earlier gap acknowledgement to keep.
-        db!(source_state::record_git_restart_gap(
+        db!(source_state::record_gap(
             tx,
-            source_state::GitRestartGap {
+            source_state::GapWrite {
                 id: &gap_id,
-                digest: digest.as_slice(),
-                from: &from,
-                to: &to,
+                digest: Some(digest.as_slice()),
+                from: Some(&from),
+                to: Some(&to),
                 seq: event.seq,
+                updated_at: None,
                 agent,
                 generation,
-            }
+                source: GIT_SOURCE,
+                empty_only: true,
+            },
+            false,
         ));
         events.push(event);
     }
@@ -117,8 +121,8 @@ pub(super) fn write_git_source_status_tx(
     if state == source.state && health == source.health {
         return Ok(None);
     }
-    db!(source_state::set_git_source_status(
-        tx, state, health, now, agent, generation
+    db!(source_state::set_source_status(
+        tx, state, health, now, agent, generation, GIT_SOURCE
     ));
     insert_daemon_event(
         tx,
@@ -1573,17 +1577,21 @@ fn git_history_gap(
         "git",
         data,
     )?;
-    db!(source_state::record_git_observation_gap(
+    db!(source_state::record_gap(
         tx,
-        source_state::GitObservationGap {
+        source_state::GapWrite {
             id: &gap_id,
-            digest: digest.as_slice(),
+            digest: Some(digest.as_slice()),
             from,
             to: snapshot.head.as_deref(),
             seq: event.seq,
+            updated_at: None,
             agent,
             generation,
-        }
+            source: GIT_SOURCE,
+            empty_only: false,
+        },
+        false,
     ));
     Ok(Some(event))
 }

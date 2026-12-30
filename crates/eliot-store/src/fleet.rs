@@ -73,7 +73,7 @@ impl Store {
         let page = agent_list_select(
             filter,
             caller,
-            Some(after_num),
+            AgentListCursor::ById(Some(after_num)),
             Some(probe),
             AgentListProjection::Rows,
         )?;
@@ -82,7 +82,15 @@ impl Store {
             page,
             limit,
             now_ms,
-            |scoped, projection| agent_list_select(scoped, caller, None, None, projection),
+            |scoped, projection| {
+                agent_list_select(
+                    scoped,
+                    caller,
+                    AgentListCursor::ById(None),
+                    None,
+                    projection,
+                )
+            },
             |summary| summary.id.clone(),
         )
     }
@@ -229,10 +237,10 @@ impl Store {
         let probe = i64::try_from(limit)
             .map_err(|_| Error::new(ErrorCode::Invalid, "page limit must fit the index bound"))?
             + 1;
-        let page = agent_list_select_recent(
+        let page = agent_list_select(
             filter,
             caller,
-            Some((after_activity, after_id)),
+            AgentListCursor::Recent(Some((after_activity, after_id))),
             Some(probe),
             AgentListProjection::Rows,
         )?;
@@ -241,7 +249,15 @@ impl Store {
             page,
             limit,
             now_ms,
-            |scoped, projection| agent_list_select_recent(scoped, caller, None, None, projection),
+            |scoped, projection| {
+                agent_list_select(
+                    scoped,
+                    caller,
+                    AgentListCursor::Recent(None),
+                    None,
+                    projection,
+                )
+            },
             |summary| encode_recent_cursor(&summary.id, summary.updated_at),
         )
     }
@@ -774,170 +790,62 @@ fn require_filter_text(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Assemble the `recent` fleet query: newest activity first
-/// (`updated_at` descending, then numeric ID descending) with a stable
-/// `(updated_at, id)` cursor. The ordering and the continuation predicate
-/// both seek the `agents_recent` index, so the first and continuation pages
-/// stay bounded on real volume. Unlike the ID-order path (which splits the
-/// archived exclusion into two indexed branches), the recent path keeps one
-/// predicate with the same custody set, so the first screen always carries
-/// the newest Agents.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The operation's distinct inputs remain explicit at its established call boundary."
-)]
-fn agent_list_select_recent(
-    filter: &AgentListFilter,
-    caller: Option<&Agent>,
-    after: Option<(i64, i64)>,
-    limit: Option<i64>,
-    projection: AgentListProjection,
-) -> Result<AgentListSelect> {
-    let count = !matches!(projection, AgentListProjection::Rows);
-    let columns = if matches!(projection, AgentListProjection::StateTotals) {
-        "agents.state, COUNT(*)".to_owned()
-    } else if count {
-        "COUNT(*)".to_owned()
-    } else {
-        AGENT_RECORD_COLUMNS.to_owned()
-    };
-    let mut predicates =
-        vec!["json_type(agents.profile_snapshot, '$._harness_check') IS NULL".to_owned()];
-    let mut params: Vec<rusqlite::types::Value> = Vec::new();
-    if let Some(parent) = &filter.parent {
-        predicates.push("agents.parent = ?".to_owned());
-        params.push(rusqlite::types::Value::from(parse_agent_id(parent)?));
-    }
-    if let Some(root) = &filter.root {
-        predicates.push("agents.root = ?".to_owned());
-        params.push(rusqlite::types::Value::from(parse_agent_id(root)?));
-    }
-    if let Some(project) = &filter.project {
-        predicates.push("agents.project = ?".to_owned());
-        params.push(rusqlite::types::Value::from(project.clone()));
-    }
-    if let Some(scope) = &filter.project_scope {
-        predicates.push("COALESCE(agents.project_scope, agents.project) = ?".to_owned());
-        params.push(rusqlite::types::Value::from(scope.clone()));
-    }
-    if let Some(state) = filter.state {
-        predicates.push("agents.state = ?".to_owned());
-        params.push(rusqlite::types::Value::from(
-            agent_state_name(state).to_owned(),
-        ));
-    }
-    if let Some(harness) = &filter.harness {
-        predicates.push("agents.harness = ?".to_owned());
-        params.push(rusqlite::types::Value::from(harness.clone()));
-    }
-    if let Some(query) = &filter.query {
-        push_search(&mut predicates, &mut params, query);
-    }
-    match filter.archived {
-        core::api::ArchivedFilter::Exclude => predicates.push("agents.archived = 0".to_owned()),
-        core::api::ArchivedFilter::Only => {
-            predicates.push("agents.archived = 1".to_owned());
-        }
-        core::api::ArchivedFilter::Include => {}
-    }
-    if let Some(states) = &filter.states {
-        let placeholders = vec!["?"; states.len()].join(",");
-        predicates.push(format!("agents.state IN ({placeholders})"));
-        params.extend(
-            states
-                .iter()
-                .map(|state| rusqlite::types::Value::from(agent_state_name(*state).to_owned())),
-        );
-    }
-    let mut prefix = String::new();
-    if let Some(caller) = caller {
-        let caller_num = parse_agent_id(&caller.id)?;
-        match caller.control {
-            AgentControl::Slf => {
-                predicates.push("agents.id = ?".to_owned());
-                params.push(rusqlite::types::Value::from(caller_num));
-            }
-            AgentControl::Project => {
-                predicates.push("COALESCE(agents.project_scope, agents.project) = ?".to_owned());
-                params.push(rusqlite::types::Value::from(
-                    caller.project_scope().to_owned(),
-                ));
-            }
-            AgentControl::Tree => {
-                prefix = format!(
-                    "WITH RECURSIVE subtree(id, depth) AS \
-                     (SELECT {caller_num}, 0 UNION ALL \
-                     SELECT a.id, s.depth + 1 FROM agents a JOIN subtree s ON a.parent = s.id \
-                     WHERE s.depth + 1 < {} ) ",
-                    hierarchy::ANCESTOR_WALK_CAP
-                );
-                predicates.push("agents.id IN (SELECT id FROM subtree)".to_owned());
-            }
-        }
-    }
-    if let Some((after_activity, after_id)) = after {
-        predicates.push(
-            "(agents.updated_at < ? OR (agents.updated_at = ? AND agents.id < ?))".to_owned(),
-        );
-        params.push(rusqlite::types::Value::from(after_activity));
-        params.push(rusqlite::types::Value::from(after_activity));
-        params.push(rusqlite::types::Value::from(after_id));
-    }
-    // The unfiltered pagination path (the sidebar's head and history pages)
-    // rides `agents_recent` outright, so the ordering never builds a
-    // temporary B-tree over the fleet. Filtered rows (attention states,
-    // project, branch children, scoped callers) let the planner pick the
-    // selective index and sort the bounded match instead of scanning the
-    // whole fleet in recency order.
-    let selective = filter.parent.is_some()
-        || filter.root.is_some()
-        || filter.project.is_some()
-        || filter.project_scope.is_some()
-        || filter.state.is_some()
-        || filter.harness.is_some()
-        || filter.states.is_some()
-        || filter.query.is_some()
-        || caller.is_some();
-    let table = if !count && !selective {
-        "agents INDEXED BY agents_recent"
-    } else {
-        "agents"
-    };
-    let mut sql = format!("{prefix}SELECT {columns} FROM {table}");
-    if !predicates.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&predicates.join(" AND "));
-    }
-    if matches!(projection, AgentListProjection::StateTotals) {
-        sql.push_str(" GROUP BY agents.state");
-    }
-    if !count {
-        sql.push_str(" ORDER BY agents.updated_at DESC, agents.id DESC");
-    }
-    if let Some(limit) = limit {
-        sql.push_str(" LIMIT ?");
-        params.push(rusqlite::types::Value::from(limit));
-    }
-    Ok(AgentListSelect { sql, params })
+/// Which fleet ordering a select assembles; the variant also carries the
+/// continuation cursor for that ordering.
+#[derive(Clone, Copy)]
+enum AgentListCursor {
+    /// Numeric ID order; the continuation rides the primary key.
+    ById(Option<i64>),
+    /// Newest activity first; the continuation is an `(updated_at, id)`
+    /// pair.
+    Recent(Option<(i64, i64)>),
 }
 
-/// Assemble the fleet query for one scope, filter set, and window. Equality
-/// filters ride their `agents_list_*` composite (forced with `INDEXED BY`,
-/// so `EXPLAIN QUERY PLAN` reports the index, preferring the selective
-/// structural/scope index when several filters are present); the cursor rides
-/// the primary key; tree scope walks descendants through the bounded subtree
-/// CTE shared with direct reads. The count variant drops the cursor and limit
-/// but keeps scope and filters. The default archived exclusion splits into
-/// unarchived and custody-visible archived branches merged in id order, so
-/// each branch seeks its own archived partition and the merge stays bounded
-/// by the page instead of scanning the fleet for a temporary sort.
+/// The recursive descendant walk both fleet orderings share: the same
+/// depth bound as direct reads (`hierarchy::is_in_subtree_of`), so
+/// descendants past the walk cap stay outside tree scope.
+fn subtree_prefix(caller_num: i64) -> String {
+    format!(
+        "WITH RECURSIVE subtree(id, depth) AS \
+         (SELECT {caller_num}, 0 UNION ALL \
+         SELECT a.id, s.depth + 1 FROM agents a JOIN subtree s ON a.parent = s.id \
+         WHERE s.depth + 1 < {} ) ",
+        hierarchy::ANCESTOR_WALK_CAP
+    )
+}
+
+/// Assemble the fleet query for one scope, filter set, ordering and
+/// window. Both orderings share every filter and scope predicate; they
+/// differ only in the cursor, the ordering and the index strategy.
+///
+/// ID order: equality filters ride their `agents_list_*` composite
+/// (forced with `INDEXED BY`, so `EXPLAIN QUERY PLAN` reports the index,
+/// preferring the selective structural/scope index when several filters
+/// are present); the cursor rides the primary key. The default archived
+/// exclusion splits into unarchived and custody-visible archived branches
+/// merged in id order, so each branch seeks its own archived partition
+/// and the merge stays bounded by the page instead of scanning the fleet
+/// for a temporary sort.
+///
+/// Recent order: newest activity first (`updated_at` descending, then
+/// numeric ID descending) with a stable `(updated_at, id)` cursor. The
+/// ordering and the continuation predicate both seek the `agents_recent`
+/// index, so the first and continuation pages stay bounded on real
+/// volume. Unlike the ID-order path, the recent path keeps the archived
+/// exclusion as one literal predicate with the same custody set, so the
+/// first screen always carries the newest Agents.
+///
+/// Tree scope walks descendants through the bounded subtree CTE shared
+/// with direct reads. The count variant drops the cursor and limit but
+/// keeps scope and filters.
 fn agent_list_select(
     filter: &AgentListFilter,
     caller: Option<&Agent>,
-    after_num: Option<i64>,
+    cursor: AgentListCursor,
     limit: Option<i64>,
     projection: AgentListProjection,
 ) -> Result<AgentListSelect> {
+    let recent = matches!(cursor, AgentListCursor::Recent(_));
     let count = !matches!(projection, AgentListProjection::Rows);
     let columns = if matches!(projection, AgentListProjection::StateTotals) {
         "agents.state, COUNT(*)".to_owned()
@@ -951,7 +859,8 @@ fn agent_list_select(
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
     // Prefer the selective structural/scope index (parent/root/project/scope)
     // when present; state/harness composites only lead when no structural
-    // filter does.
+    // filter does. The recent ordering ignores the notes and lets the
+    // planner choose.
     fn push_equality(
         predicates: &mut Vec<String>,
         params: &mut Vec<rusqlite::types::Value>,
@@ -1027,10 +936,18 @@ fn agent_list_select(
     }
     match filter.archived {
         core::api::ArchivedFilter::Exclude => {
-            push_equality(&mut predicates, &mut params, "archived", 0.into())
+            if recent {
+                predicates.push("agents.archived = 0".to_owned());
+            } else {
+                push_equality(&mut predicates, &mut params, "archived", 0.into());
+            }
         }
         core::api::ArchivedFilter::Only => {
-            push_equality(&mut predicates, &mut params, "archived", 1.into())
+            if recent {
+                predicates.push("agents.archived = 1".to_owned());
+            } else {
+                push_equality(&mut predicates, &mut params, "archived", 1.into());
+            }
         }
         core::api::ArchivedFilter::Include => {}
     }
@@ -1068,26 +985,53 @@ fn agent_list_select(
                 }
             }
             AgentControl::Tree => {
-                // Same depth bound as direct reads (`hierarchy::is_in_subtree_of`):
-                // descendants past the walk cap stay outside tree scope.
-                prefix = format!(
-                    "WITH RECURSIVE subtree(id, depth) AS \
-                     (SELECT {caller_num}, 0 UNION ALL \
-                     SELECT a.id, s.depth + 1 FROM agents a JOIN subtree s ON a.parent = s.id \
-                     WHERE s.depth + 1 < {} ) ",
-                    hierarchy::ANCESTOR_WALK_CAP
-                );
+                prefix = subtree_prefix(caller_num);
                 predicates.push("agents.id IN (SELECT id FROM subtree)".to_owned());
             }
         }
     }
-    if let Some(after) = after_num {
-        predicates.push("agents.id > ?".to_owned());
-        params.push(rusqlite::types::Value::from(after));
+    match cursor {
+        AgentListCursor::ById(Some(after)) => {
+            predicates.push("agents.id > ?".to_owned());
+            params.push(rusqlite::types::Value::from(after));
+        }
+        AgentListCursor::ById(None) => {}
+        AgentListCursor::Recent(Some((after_activity, after_id))) => {
+            predicates.push(
+                "(agents.updated_at < ? OR (agents.updated_at = ? AND agents.id < ?))".to_owned(),
+            );
+            params.push(rusqlite::types::Value::from(after_activity));
+            params.push(rusqlite::types::Value::from(after_activity));
+            params.push(rusqlite::types::Value::from(after_id));
+        }
+        AgentListCursor::Recent(None) => {}
     }
-    let table = match forced_index {
-        Some(index) => format!("agents INDEXED BY {index}"),
-        None => "agents".to_owned(),
+    let table = if recent {
+        // The unfiltered pagination path (the sidebar's head and history
+        // pages) rides `agents_recent` outright, so the ordering never
+        // builds a temporary B-tree over the fleet. Filtered rows
+        // (attention states, project, branch children, scoped callers)
+        // let the planner pick the selective index and sort the bounded
+        // match instead of scanning the whole fleet in recency order.
+        let selective = filter.parent.is_some()
+            || filter.root.is_some()
+            || filter.project.is_some()
+            || filter.project_scope.is_some()
+            || filter.state.is_some()
+            || filter.harness.is_some()
+            || filter.states.is_some()
+            || filter.query.is_some()
+            || caller.is_some();
+        if !count && !selective {
+            "agents INDEXED BY agents_recent".to_owned()
+        } else {
+            "agents".to_owned()
+        }
+    } else {
+        match forced_index {
+            Some(index) => format!("agents INDEXED BY {index}"),
+            None => "agents".to_owned(),
+        }
     };
     let mut sql = format!("{prefix}SELECT {columns} FROM {table}");
     if !predicates.is_empty() {
@@ -1098,7 +1042,11 @@ fn agent_list_select(
         sql.push_str(" GROUP BY agents.state");
     }
     if !count {
-        sql.push_str(" ORDER BY agents.id");
+        if recent {
+            sql.push_str(" ORDER BY agents.updated_at DESC, agents.id DESC");
+        } else {
+            sql.push_str(" ORDER BY agents.id");
+        }
     }
     if let Some(limit) = limit {
         sql.push_str(" LIMIT ?");

@@ -310,7 +310,19 @@ pub(super) fn record_failed_exit(
         },
     )
     .map_err(sql_error!())?;
-    source_state::close_os(tx, now, agent, generation).map_err(sql_error!())?;
+    source_state::close_sources(
+        tx,
+        now,
+        agent,
+        generation,
+        source_state::SourceClose {
+            sources: source_state::SourceSet::Only("os"),
+            state: "closed",
+            health: None,
+            only_open: true,
+        },
+    )
+    .map_err(sql_error!())?;
     let mut events = vec![insert_daemon_event(
         tx,
         now,

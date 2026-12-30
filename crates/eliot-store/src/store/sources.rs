@@ -296,7 +296,7 @@ impl Store {
         };
         let mut events = Vec::new();
         if state != source.state || health != source.health {
-            db!(source_state::set_process_source_status(
+            db!(source_state::set_source_status(
                 &tx,
                 state,
                 health,
@@ -665,8 +665,17 @@ pub(crate) fn close_drained_workspace_process_source(
     if state == source.state && health == source.health {
         return Ok(());
     }
-    db!(source_state::close_workspace_process_source(
-        tx, state, health, now, agent, generation
+    db!(source_state::close_sources(
+        tx,
+        now,
+        agent,
+        generation,
+        source_state::SourceClose {
+            sources: source_state::SourceSet::Only(WORKSPACE_PROCESS_SOURCE),
+            state,
+            health: Some(health),
+            only_open: true,
+        }
     ));
     events.push(insert_daemon_event(
         tx,

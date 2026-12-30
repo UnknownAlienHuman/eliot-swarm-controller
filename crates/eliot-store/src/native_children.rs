@@ -1043,18 +1043,21 @@ fn record_child_unavailable_gap_tx(
         Some(generation),
         data,
     )?;
-    let changed = db!(source_state::record_child_gap(
+    let changed = db!(source_state::record_gap(
         tx,
-        source_state::OpenEndedGap {
+        source_state::GapWrite {
             id: &gap_id,
-            digest: digest.as_slice(),
+            digest: Some(digest.as_slice()),
             from: from.as_deref(),
+            to: None,
             seq: event.seq,
-            updated_at: now,
+            updated_at: Some(now),
             agent: child,
             generation,
             source: INITIAL_SOURCE,
-        }
+            empty_only: false,
+        },
+        false,
     ));
     if changed != 1 {
         return Err(Error::new(

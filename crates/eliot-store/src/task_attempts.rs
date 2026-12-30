@@ -81,9 +81,7 @@ pub(crate) use transitions::{
 pub use workspaces::{
     TaskCheckpointWatch, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
-pub(crate) use workspaces::{
-    TaskWorkspaceReadback, task_cleanup_workspace_on, task_workspace_custody_page_on,
-};
+pub(crate) use workspaces::{TaskWorkspaceReadback, task_cleanup_workspace_on};
 
 use transitions::authorize_edited_attempt_tx;
 pub(crate) use transitions::{

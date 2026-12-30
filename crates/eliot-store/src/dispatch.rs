@@ -382,11 +382,17 @@ fn dispatch_resume_tx(
             json!({"command_id": old_id, "reason": "generation_resumed"}),
         )?);
     }
-    db!(source_state::close_non_native_for_resume(
+    db!(source_state::close_sources(
         tx,
         now,
         agent_num,
-        agent.generation
+        agent.generation,
+        source_state::SourceClose {
+            sources: source_state::SourceSet::Excluding(&["os", "git", "workspace_process"]),
+            state: "closed",
+            health: None,
+            only_open: true,
+        }
     ));
     stale_generation_requests(tx, agent_num, agent.generation)?;
     let token = format!("{}{}", Ulid::generate(), Ulid::generate());

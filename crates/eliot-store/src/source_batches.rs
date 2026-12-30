@@ -1217,19 +1217,21 @@ impl Store {
             Some(gap.generation),
             gap_data,
         )?;
-        let changed = source_state::record_source_gap(
+        let changed = source_state::record_gap(
             &tx,
-            source_state::SourceGapWrite {
+            source_state::GapWrite {
                 id: &gap.gap_id,
                 digest: Some(gap_digest.as_slice()),
                 from: gap.from.as_deref(),
                 to: gap.to.as_deref(),
                 seq: event.seq,
-                updated_at: now,
+                updated_at: Some(now),
                 agent: agent_num,
                 generation: gap.generation,
                 source: &gap.source,
+                empty_only: false,
             },
+            false,
         )
         .map_err(sql_error!())?;
         if changed != 1 {

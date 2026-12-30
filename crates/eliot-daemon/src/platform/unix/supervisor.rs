@@ -84,10 +84,6 @@ enum UpdateAction {
     Accept {
         attempt: String,
     },
-    VerifyRollback {
-        attempt: String,
-        previous_sha256: String,
-    },
     Rollback {
         attempt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -328,12 +324,6 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                                 restart_delay = Duration::ZERO;
                                 Ok(daemon_pid)
                             }
-                            UpdateAction::VerifyRollback { attempt, previous_sha256 }
-                                if daemon.is_none() && handoff.as_ref().is_some_and(|plan|
-                                    plan.update.attempt == attempt && plan.phase == UpdatePhase::Held) =>
-                            {
-                                verify_rollback_executable(&executable, &previous_sha256).map(|()| None)
-                            }
                             UpdateAction::Rollback { attempt, previous_sha256 } if daemon.is_none() && handoff.as_ref().is_some_and(|plan|
                                 plan.update.attempt == attempt && plan.phase == UpdatePhase::Held) =>
                             {
@@ -541,26 +531,6 @@ pub async fn accept_container_update(root: &Path, attempt: &str) -> Result<()> {
     .await?
     .ok_or_else(update_unconfirmed)?;
     Ok(())
-}
-
-/// Attest the retained executable while the updater holds the offline Store lock.
-pub async fn verify_container_rollback_release(
-    root: &Path,
-    attempt: &str,
-    previous_sha256: &str,
-) -> Result<()> {
-    match send_owner_request(
-        root,
-        UpdateAction::VerifyRollback {
-            attempt: attempt.to_owned(),
-            previous_sha256: previous_sha256.to_owned(),
-        },
-    )
-    .await?
-    {
-        None => Ok(()),
-        Some(_) => Err(update_unconfirmed()),
-    }
 }
 
 /// Restart the previous executable after the updater releases the restored Store.

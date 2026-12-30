@@ -26,16 +26,6 @@ pub struct ProjectMoveEvidence {
 }
 
 impl Store {
-    pub fn list_project_checkouts_readonly(db_path: &Path) -> Result<Vec<(String, String)>> {
-        let Some(connection) = open_stopped_store_table(db_path, "project_registrations")? else {
-            return Ok(Vec::new());
-        };
-        let mut statement =
-            db!(connection.prepare("SELECT checkout, repo_common_dir FROM project_registrations"));
-        let rows = db!(statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))));
-        Ok(db!(rows.collect::<rusqlite::Result<_>>()))
-    }
-
     pub fn upsert_project_registration(
         &mut self,
         principal: &str,

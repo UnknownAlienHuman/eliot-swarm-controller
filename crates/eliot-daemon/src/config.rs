@@ -44,9 +44,7 @@ pub(crate) use projects::{
     load_project_registration_config, validate_chats_location,
 };
 
-use eliot_core::api::{
-    config_error_at, desktop_window_in_bounds, source_location, validate_absolute_setting_path,
-};
+use eliot_core::api::{config_error_at, source_location, validate_absolute_setting_path};
 
 const MAX_PROFILE_NAME_LEN: usize = 128;
 const MAX_PROFILES: usize = 256;
@@ -624,79 +622,6 @@ struct OwnerRulesConfig {
     #[serde(default)]
     default_commit_only: Option<bool>,
 }
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum DesktopTheme {
-    Light,
-    Dark,
-    Amoled,
-    Purple,
-    Neon,
-    Matrix,
-    #[default]
-    System,
-}
-
-/// What the desktop window opens at start.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum DesktopStartup {
-    #[default]
-    NewTask,
-    LastConversation,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-struct DesktopWindow {
-    width: u32,
-    height: u32,
-    /// The window's outer top-left in physical screen pixels, once moved.
-    #[serde(default)]
-    x: Option<i32>,
-    #[serde(default)]
-    y: Option<i32>,
-    #[serde(default)]
-    maximized: bool,
-}
-
-/// `[desktop] panels`: the desktop's sidebar and context pane widths in
-/// DIPs, as their drag handles left them.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-struct DesktopPanels {
-    sidebar: u32,
-    pane: u32,
-}
-
-/// `[desktop] panels` bounds in DIPs: the desktop clamps its handles to
-/// these (`ui/tokens.rs`).
-const DESKTOP_SIDEBAR_WIDTH: std::ops::RangeInclusive<u32> = 200..=360;
-const DESKTOP_PANE_WIDTH: std::ops::RangeInclusive<u32> = 320..=720;
-
-/// One desktop model favorite or recent entry.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-struct DesktopModelRef {
-    #[serde(default)]
-    harness: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    effort: Option<String>,
-}
-
-/// One "Manage models" choice: a model (`model`) or a whole provider group
-/// of one harness (`provider`) shown or hidden in the desktop's picker.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-struct DesktopModelVisibility {
-    #[serde(default)]
-    harness: String,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    provider: Option<String>,
-    visible: bool,
-}
-
 /// One desktop display name: a sidebar project (`project:<key>`) or an
 /// Agent (`agent:<id>`) and the name the owner gave it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -714,41 +639,17 @@ fn desktop_project_name(names: &[DesktopDisplayName], keys: &[String]) -> Option
     })
 }
 
-/// Bounded desktop preferences for the new-task picker: favorite models,
-/// recent models (most recent first), collapsed projects and the last used
-/// access level. Stored in the unified `[desktop]` section via the existing
-/// settings writer.
+/// The one part of the `[desktop]` section the daemon itself reads: the
+/// owner's display names for sidebar projects and Agents. Everything else
+/// in the section belongs to the desktop and passes through the settings
+/// API as a raw value; the desktop applies its own bounds to it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 struct DesktopSettings {
     #[serde(default)]
-    theme: DesktopTheme,
-    #[serde(default)]
-    window: Option<DesktopWindow>,
-    #[serde(default)]
-    startup: DesktopStartup,
-    #[serde(default)]
-    favorite_models: Vec<DesktopModelRef>,
-    #[serde(default)]
-    recent_models: Vec<DesktopModelRef>,
-    #[serde(default)]
-    collapsed_projects: Vec<String>,
-    #[serde(default)]
-    last_access: Option<String>,
-    #[serde(default)]
-    model_visibility: Vec<DesktopModelVisibility>,
-    #[serde(default)]
-    collapsed_model_groups: Vec<String>,
-    #[serde(default)]
     display_names: Vec<DesktopDisplayName>,
-    #[serde(default)]
-    panels: Option<DesktopPanels>,
 }
 
-/// Bounds for the `[desktop]` picker lists.
-const MAX_DESKTOP_FAVORITES: usize = 50;
-const MAX_DESKTOP_RECENTS: usize = 20;
-const MAX_DESKTOP_COLLAPSED: usize = 100;
-const MAX_DESKTOP_VISIBILITY: usize = 500;
+/// Bounds for the `[desktop]` display names.
 const MAX_DESKTOP_DISPLAY_NAMES: usize = 200;
 /// Longest desktop display name, in characters.
 const MAX_DESKTOP_DISPLAY_NAME_CHARS: usize = 120;
@@ -768,131 +669,6 @@ fn desktop_error(message: &str) -> core::Error {
 
 impl DesktopSettings {
     fn validate(&self) -> core::Result<()> {
-        if self.window.as_ref().is_some_and(|window| {
-            !desktop_window_in_bounds(window.width, window.height, window.x, window.y)
-        }) {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: desktop window must be 640 by 480 to 32768 by 32768, with x and y within -32768 to 32768",
-            ));
-        }
-        if self.panels.as_ref().is_some_and(|panels| {
-            !DESKTOP_SIDEBAR_WIDTH.contains(&panels.sidebar)
-                || !DESKTOP_PANE_WIDTH.contains(&panels.pane)
-        }) {
-            return Err(desktop_error(
-                "desktop panels must have sidebar 200 to 360 and pane 320 to 720",
-            ));
-        }
-        if self.favorite_models.len() > MAX_DESKTOP_FAVORITES {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: desktop favorite_models exceeds 50 entries",
-            ));
-        }
-        if self.recent_models.len() > MAX_DESKTOP_RECENTS {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: desktop recent_models exceeds 20 entries",
-            ));
-        }
-        if self.collapsed_projects.len() > MAX_DESKTOP_COLLAPSED {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: desktop collapsed_projects exceeds 100 entries",
-            ));
-        }
-        for entry in self.favorite_models.iter().chain(self.recent_models.iter()) {
-            let harness = entry.harness.as_str();
-            if !core::api::is_supported_harness(harness) {
-                return Err(desktop_error(&format!(
-                    "desktop model harness must be one of {}",
-                    core::api::SUPPORTED_HARNESSES.join(", ")
-                )));
-            }
-            let model = entry.model.as_str();
-            if model.is_empty()
-                || model.len() > 256
-                || model.chars().any(char::is_control)
-                || model != model.trim()
-            {
-                return Err(core::Error::new(
-                    ErrorCode::ProfileError,
-                    "config.toml: desktop model must be 1-256 bytes with no controls or surrounding whitespace",
-                ));
-            }
-            if let Some(effort) = entry.effort.as_deref()
-                && (effort.is_empty()
-                    || effort.len() > 128
-                    || effort.chars().any(char::is_control)
-                    || effort != effort.trim())
-            {
-                return Err(core::Error::new(
-                    ErrorCode::ProfileError,
-                    "config.toml: desktop model effort must be 1-128 characters with no controls",
-                ));
-            }
-        }
-        for project in &self.collapsed_projects {
-            if project.is_empty()
-                || project.len() > 256
-                || project.chars().any(char::is_control)
-                || project != project.trim()
-            {
-                return Err(core::Error::new(
-                    ErrorCode::ProfileError,
-                    "config.toml: desktop collapsed_projects entries must be 1-256 characters with no controls",
-                ));
-            }
-        }
-        if let Some(access) = self.last_access.as_deref()
-            && !matches!(access, "ask" | "auto" | "full")
-        {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: desktop last_access must be ask, auto or full",
-            ));
-        }
-        self.validate_picker_choices()
-    }
-
-    /// `model_visibility`, `collapsed_model_groups` and `display_names`.
-    fn validate_picker_choices(&self) -> core::Result<()> {
-        if self.model_visibility.len() > MAX_DESKTOP_VISIBILITY {
-            return Err(desktop_error(
-                "desktop model_visibility exceeds 500 entries",
-            ));
-        }
-        for entry in &self.model_visibility {
-            if !core::api::is_supported_harness(&entry.harness) {
-                return Err(desktop_error(&format!(
-                    "desktop model_visibility harness must be one of {}",
-                    core::api::SUPPORTED_HARNESSES.join(", ")
-                )));
-            }
-            match (entry.model.as_deref(), entry.provider.as_deref()) {
-                (Some(value), None) | (None, Some(value)) if desktop_key_valid(value) => {}
-                _ => {
-                    return Err(desktop_error(
-                        "desktop model_visibility entries name exactly one model or provider of 1-256 bytes with no controls or surrounding whitespace",
-                    ));
-                }
-            }
-        }
-        if self.collapsed_model_groups.len() > MAX_DESKTOP_COLLAPSED {
-            return Err(desktop_error(
-                "desktop collapsed_model_groups exceeds 100 entries",
-            ));
-        }
-        if !self
-            .collapsed_model_groups
-            .iter()
-            .all(|group| desktop_key_valid(group))
-        {
-            return Err(desktop_error(
-                "desktop collapsed_model_groups entries must be 1-256 bytes with no controls or surrounding whitespace",
-            ));
-        }
         if self.display_names.len() > MAX_DESKTOP_DISPLAY_NAMES {
             return Err(desktop_error("desktop display_names exceeds 200 entries"));
         }

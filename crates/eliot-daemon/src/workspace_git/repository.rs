@@ -520,7 +520,7 @@ impl WorkspaceGit {
         Self::parse_worktree_entries(&bytes)
     }
 
-    pub(super) fn parse_worktree_entries(bytes: &[u8]) -> Result<Vec<WorktreeEntry>> {
+    pub(crate) fn parse_worktree_entries(bytes: &[u8]) -> Result<Vec<WorktreeEntry>> {
         let text = std::str::from_utf8(bytes)
             .map_err(|_| problem(ErrorCode::Unavailable, "worktree registry is not UTF-8"))?;
         if !text.ends_with("\0\0") {

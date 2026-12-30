@@ -30,7 +30,6 @@ pub(super) use preparation::{
     require_absolute_workspace_path, require_managed_path_ready, settle_preparation_command,
     validate_workspace_input, workspace_paths_overlap,
 };
-pub use queries::StandWorkspaceRecord;
 pub(super) use queries::{load_workspace, load_workspace_by_path, workspace_cancel_requested};
 pub(super) use recovery::{
     pending_workspace_for_stop, recover_workspace_cancellations, recover_workspaces,
