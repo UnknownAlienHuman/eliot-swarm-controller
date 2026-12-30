@@ -19,9 +19,12 @@
 
 use std::io::Write;
 use std::os::windows::io::IntoRawHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use eliot_client::platform::windows::{
+    SecurityFileIdentity, open_security_handle, security_handle_identity,
+};
+use windows_sys::Win32::Foundation::{GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
 use windows_sys::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
@@ -34,6 +37,88 @@ const LOG_BYTES: u64 = 256 * 1024;
 /// One entry keeps at most this many bytes.
 const ENTRY_BYTES: usize = 8 * 1024;
 const LOG_FILE: &str = "desktop.log";
+
+/// Keep the launch path, not the name Windows may give the old image
+/// when the installer renames it out of the way.
+#[derive(Clone)]
+pub struct Image {
+    path: PathBuf,
+    id: SecurityFileIdentity,
+}
+
+fn file_id(path: &Path) -> Result<SecurityFileIdentity, String> {
+    open_security_handle(path, GENERIC_READ, false)
+        .and_then(|handle| security_handle_identity(path, &handle))
+        .map_err(|error| error.user_message())
+}
+
+impl Image {
+    pub fn running() -> Result<Self, String> {
+        let path = std::env::current_exe().map_err(|error| error.to_string())?;
+        Ok(Self {
+            id: file_id(&path)?,
+            path,
+        })
+    }
+
+    pub fn replacement(&self, root: &Path) -> Result<bool, String> {
+        // The daemon publishes its build version with the endpoint the
+        // sidebar just used. No extra status RPC or version process.
+        let daemon = eliot_client::daemon_info(root).map_err(|error| error.user_message())?;
+        let changed =
+            daemon.is_some_and(|info| info.diagnostic_version != env!("ELIOT_BUILD_VERSION"));
+        Ok(changed && file_id(&self.path)? != self.id)
+    }
+
+    pub async fn restart(&self, root: &Path) -> Result<(), String> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        if !self.replacement(root)? {
+            return Err("The update is no longer available.".into());
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            clippy::disallowed_types,
+            reason = "Only the owner's Restart window action starts the replacement desktop"
+        )]
+        let mut child = tokio::process::Command::new(&self.path)
+            .env("ELIOT_HOME", root)
+            .arg("--report-open")
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut reply = String::new();
+        tokio::time::timeout(
+            eliot_client::startup::STARTUP_WAIT,
+            output.read_line(&mut reply),
+        )
+        .await
+        .map_err(|_| "The new window did not confirm its connection in time.")?
+        .map_err(|error| error.to_string())?;
+        if reply.is_empty() {
+            return Err("The new window exited before connecting.".into());
+        }
+        if reply != "opened\n" {
+            return Err(reply.trim_end().to_owned());
+        }
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            return Err(format!("The new window exited ({status})."));
+        }
+        Ok(())
+    }
+}
+
+pub fn report_open(result: Result<(), &eliot_core::Error>) -> bool {
+    let mut pipe = std::io::stdout().lock();
+    match result {
+        Ok(()) => writeln!(pipe, "opened").and_then(|()| pipe.flush()).is_ok(),
+        Err(error) => {
+            let _ = writeln!(pipe, "Connection failed: {}", error.user_message());
+            false
+        }
+    }
+}
 
 /// Attach to the console of the process that started the desktop, if it
 /// has one (Microsoft Learn: `AttachConsole`). Standard output and error

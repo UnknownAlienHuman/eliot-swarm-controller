@@ -103,6 +103,9 @@ pub(crate) struct DesktopArgs {
     /// project by accident.
     #[arg(long, value_name = "PATH")]
     workspace: Option<std::path::PathBuf>,
+    /// Reply on the old window's private stdout pipe after connecting.
+    #[arg(long, hide = true)]
+    report_open: bool,
 }
 
 #[cfg(windows)]
@@ -135,7 +138,7 @@ fn main() {
         .map_err(|error| error.to_string())
         .and_then(|workspace| {
             vendor_sign_in::start();
-            ui::run(workspace)
+            ui::run(workspace, args.report_open)
         });
     if let Err(error) = result {
         startup::fatal(&error);

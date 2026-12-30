@@ -186,7 +186,7 @@ pub(super) enum ShellMsg {
         Option<eliot_core::Result<(monitor::AttentionRead, monitor::FleetChanges)>>,
     ),
     /// The replies of one sidebar refresh, together: one window render.
-    Refreshed(Vec<ShellMsg>),
+    Refreshed(Vec<ShellMsg>, Fallible<bool>),
     /// An inbox read that replied with the sidebar's refresh.
     Inbox(super::inbox_ui::InboxMsg),
     Task(super::task_ui::TaskMsg),
@@ -471,6 +471,12 @@ pub(super) struct Found {
 
 impl DesktopApp {
     pub(super) fn shell_update(&mut self, msg: ShellMsg, context: &ComponentContext<Self>) {
+        if let ShellMsg::DaemonReady(result) = &msg
+            && std::mem::take(&mut self.report_open)
+            && !crate::startup::report_open(result.as_ref().map(|_| ()))
+        {
+            return crate::window_place::close();
+        }
         match msg {
             ShellMsg::AutoSettings => {
                 self.close_popover();
@@ -493,6 +499,8 @@ impl DesktopApp {
             ShellMsg::DaemonReady(result) => match result {
                 Ok((discovered, read, acl_repaired)) => {
                     self.startup_error = None;
+                    self.update = Ok(false);
+                    self.restart_error = None;
                     let restarted = self.link_ready(context);
                     self.prefs = crate::settings::Preferences::from_reply(&read);
                     self.nav.collapsed = self.prefs.collapsed.iter().cloned().collect();
@@ -771,10 +779,16 @@ impl DesktopApp {
                     Err(error) => self.read_failed(format!("Agents not read: {error}"), context),
                 }
             }
-            ShellMsg::Refreshed(replies) => {
+            ShellMsg::Refreshed(replies, update) => {
                 // One sidebar refresh replied: the next one comes a cadence
                 // later, or later still after rounds with a failed read.
                 let failed = replies.iter().any(ShellMsg::read_failed);
+                // An unrelated failed read (for example, search) doesn't
+                // invalidate a connection another sidebar read confirmed.
+                if replies.iter().any(|reply| !reply.read_failed()) && update != self.update {
+                    self.restart_error = None;
+                    self.update = update;
+                }
                 for reply in replies {
                     self.shell_update(reply, context);
                 }
@@ -1360,6 +1374,8 @@ impl DesktopApp {
                 if reads.is_empty() {
                     self.watch_list(LIST_PERIOD_MS, context);
                 } else {
+                    let root = self.data_dir.clone();
+                    let image = self.image.clone();
                     let _task = context.spawn_background(move |_| {
                         let replies = std::thread::scope(|scope| {
                             let running: Vec<_> =
@@ -1369,7 +1385,8 @@ impl DesktopApp {
                                 .filter_map(|read| read.join().ok())
                                 .collect()
                         });
-                        Message::Shell(ShellMsg::Refreshed(replies))
+                        let update = root.and_then(|root| image?.replacement(&root));
+                        Message::Shell(ShellMsg::Refreshed(replies, update))
                     });
                 }
             }
@@ -2118,6 +2135,7 @@ impl DesktopApp {
         context: &ComponentContext<Self>,
     ) -> ComponentTask {
         let workspace = self.opened_workspace.clone();
+        let replacing = self.report_open;
         context.spawn_background(move |cancel| {
             let cancelled = || cancel.is_cancelled();
             let stopped = || {
@@ -2131,9 +2149,22 @@ impl DesktopApp {
             }
             let started = client::block_on(feed::cancellable(
                 async {
-                    let executable = eliot_client::process::sibling_swarm_executable()?;
-                    let acl_repaired =
-                        eliot_client::startup::open_window(&data_dir, &executable).await?;
+                    let acl_repaired = if replacing {
+                        // Require an actual Open on the connected daemon. Never
+                        // start a daemon or accept an unsupported Open as proof.
+                        let reply =
+                            eliot_client::startup::window(&data_dir, WindowRequest::Open).await?;
+                        if reply.draining {
+                            return Err(eliot_core::Error::new(
+                                ErrorCode::Stopped,
+                                "Swarm is stopping.",
+                            ));
+                        }
+                        false
+                    } else {
+                        let executable = eliot_client::process::sibling_swarm_executable()?;
+                        eliot_client::startup::open_window(&data_dir, &executable).await?
+                    };
                     let mut discovered = None;
                     if let Some(workspace) = workspace {
                         let request = eliot_core::api::ProjectDiscoverRequest {
@@ -2672,15 +2703,57 @@ impl DesktopApp {
         let keys = context.callback(|found: Shortcut| Message::Shell(ShellMsg::Shortcut(found)));
         let window = Border::new()
             .on_preview_key_down(crate::shortcuts::handler(keys))
-            .content(Grid::new().children((
-                shell,
-                self.menu_anchor(context),
-                self.attach_anchor(context),
-            )));
+            .content(
+                Grid::new()
+                    .rows([GridLength::STAR, GridLength::Auto])
+                    .keyed_children(views::slots([
+                        Some(shell),
+                        Some(self.menu_anchor(context)),
+                        Some(self.attach_anchor(context)),
+                        self.update_notice(context),
+                    ])),
+            );
         match overlay {
             Some(dialog) => window.content_dialog(dialog),
             None => window.into(),
         }
+    }
+
+    fn update_notice(&self, context: &mut ViewContext<Self>) -> Option<View> {
+        if self.daemon_down() {
+            return None;
+        }
+        let (title, error) = match &self.update {
+            Ok(false) => return None,
+            Err(error) => ("Could not check the window update", Some(error)),
+            Ok(true) if self.restart_error.is_some() => {
+                ("Could not restart window", self.restart_error.as_ref())
+            }
+            Ok(true) => ("Swarm was updated", None),
+        };
+        let bar = InfoBar::new().is_open(true).is_closable(false).title(title);
+        let bar = match error {
+            Some(error) => bar.severity(InfoBarSeverity::Error).message(error),
+            None => bar.message("Restarting discards unsent drafts."),
+        };
+        let restart = self.update.is_ok().then(|| {
+            controls::outlined()
+                .grid_column(1)
+                .vertical_alignment(VerticalAlignment::Center)
+                .is_enabled(!self.close_busy)
+                .automation_name("Restart window")
+                .on_click(context.message(Message::RestartWindow))
+                .content(controls::label("Restart window"))
+                .into()
+        });
+        Some(
+            Grid::new()
+                .grid_row(1)
+                .columns([GridLength::STAR, GridLength::Auto])
+                .column_spacing(tokens::spacing::SM)
+                .keyed_children(views::slots([Some(bar.into()), restart]))
+                .into(),
+        )
     }
 
     /// The sidebar's sections now: a search's matches flat in their

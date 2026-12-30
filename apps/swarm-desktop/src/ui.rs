@@ -262,6 +262,8 @@ enum FocusTarget {
 /// Messages are plain owned data so background workers can return them.
 #[derive(Clone, Debug)]
 enum Message {
+    RestartWindow,
+    WindowRestarted(Fallible<()>),
     WindowChoice(ContentDialogResult),
     WindowReply(Result<Vec<String>, String>),
     DialogFocus(u64, u8),
@@ -293,6 +295,7 @@ enum Message {
 /// Workspace and saved window layout for the first frame.
 #[derive(Clone)]
 struct DesktopInput {
+    report_open: bool,
     /// `--workspace`, when given.
     workspace: Option<PathBuf>,
     /// `[desktop] window`, read before the window exists.
@@ -310,6 +313,10 @@ impl PartialEq for DesktopInput {
 }
 
 struct DesktopApp {
+    report_open: bool,
+    image: Fallible<crate::startup::Image>,
+    update: Fallible<bool>,
+    restart_error: Option<String>,
     /// The checkout named by `--workspace`; it is registered through
     /// `project.discover` at start. Without the flag nothing is registered
     /// (the launch folder never becomes a project implicitly).
@@ -831,6 +838,10 @@ impl Component for DesktopApp {
     fn create(input: &DesktopInput, context: &ComponentContext<Self>) -> Self {
         let data_dir = client::data_dir().map_err(|error| error.to_string());
         let mut app = Self {
+            report_open: input.report_open,
+            image: crate::startup::Image::running(),
+            update: Ok(false),
+            restart_error: None,
             opened_workspace: input.workspace.clone(),
             data_dir,
             status: "Connecting to the daemon…".to_owned(),
@@ -1003,6 +1014,16 @@ impl Component for DesktopApp {
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
         let here = self.location();
         match message {
+            Message::RestartWindow => self.restart_window(context),
+            Message::WindowRestarted(reply) => match reply {
+                // The daemon tracks the replacement's Open and observes this
+                // process exiting. Don't ask it to drain on a handoff.
+                Ok(()) => crate::window_place::close(),
+                Err(error) => {
+                    self.close_busy = false;
+                    self.restart_error = Some(error);
+                }
+            },
             Message::WindowChoice(answer) => match (answer, self.closing.take()) {
                 (ContentDialogResult::Primary, Some(_)) => crate::window_place::close(),
                 (ContentDialogResult::Secondary, Some(Ok(work))) => {
@@ -1068,6 +1089,37 @@ impl Component for DesktopApp {
 }
 
 impl DesktopApp {
+    fn restart_window(&mut self, context: &ComponentContext<Self>) {
+        if self.close_busy
+            || self.closing.is_some()
+            || self.daemon_down()
+            || self.update != Ok(true)
+        {
+            return;
+        }
+        let (Ok(root), Ok(image)) = (self.data_dir.clone(), self.image.clone()) else {
+            return;
+        };
+        self.close_busy = true;
+        self.restart_error = None;
+        let bounds = crate::window_place::current(self.preferred_window);
+        let _task = context.spawn_background(move |_| {
+            Message::WindowRestarted(client::block_on(async {
+                // The replacement reads the placement before creating its first frame.
+                if let Some(bounds) = bounds {
+                    tokio::time::timeout(
+                        eliot_client::startup::STARTUP_RPC_TIMEOUT,
+                        crate::settings::save_window_on_close(&root, bounds),
+                    )
+                    .await
+                    .map_err(|_| "Saving the window position timed out.")?
+                    .map_err(|error| error.user_message())?;
+                }
+                image.restart(&root).await
+            }))
+        });
+    }
+
     fn request_window_close(&mut self, request: WindowRequest, context: &ComponentContext<Self>) {
         if self.close_busy || self.closing.is_some() {
             return;
@@ -1101,7 +1153,7 @@ impl DesktopApp {
 }
 
 /// The placement hook lives as long as the WinUI message loop.
-pub fn run(workspace: Option<PathBuf>) -> Result<(), String> {
+pub fn run(workspace: Option<PathBuf>, report_open: bool) -> Result<(), String> {
     let saved = client::data_dir()
         .ok()
         .map(|data_dir| crate::settings::saved_desktop(&data_dir))
@@ -1110,6 +1162,7 @@ pub fn run(workspace: Option<PathBuf>) -> Result<(), String> {
     let _hook =
         crate::window_place::install(window).inspect_err(|error| crate::startup::note(error));
     App::run_component::<DesktopApp>(DesktopInput {
+        report_open,
         workspace,
         window,
         bounds: crate::window_place::initial_bounds(
