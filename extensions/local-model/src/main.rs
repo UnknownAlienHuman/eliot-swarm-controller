@@ -120,13 +120,7 @@ impl Tool {
             fs::write(&record_path, serde_json::to_string_pretty(&record)?)?;
         }
         let config = path_of(&record, "config").ok_or("basalt configuration not found")?;
-        let (host, port, mut models) = read_basalt_config(&config)?;
-        let fit = fit_map(&record);
-        for model in &mut models {
-            if let Some(context) = fit.get(&model.id).and_then(|f| f["max-context"].as_u64()) {
-                model.context = context;
-            }
-        }
+        let (host, port, models) = read_basalt_config(&config)?;
         Ok(Self {
             record_path,
             record,
@@ -219,8 +213,7 @@ impl Tool {
     /// copy beside local-model.json once smaller settings have been fitted.
     fn serve_config(&self) -> Result<PathBuf> {
         let base = path_of(&self.record, "config").ok_or("no basalt configuration")?;
-        let mut fit = fit_map(&self.record);
-        fit.append(&mut self.fit_try.clone());
+        let fit = &self.fit_try;
         if fit.is_empty() {
             return Ok(base);
         }
@@ -394,60 +387,42 @@ impl Tool {
 
     async fn up(&mut self, id: &str) -> Result<Value> {
         let mut context = self.model(id)?.context;
-        let mut one_request = fit_map(&self.record).contains_key(id);
+        let mut fitted = json!({});
         if !self.up_server().await {
             self.start_server()?;
             self.wait_server().await?;
         }
         loop {
-            match self.try_load(id).await {
-                Ok(()) => {
-                    if let Some(fitted) = self.fit_try.remove(id) {
-                        self.record
-                            .as_object_mut()
-                            .expect("record is an object")
-                            .entry("fit")
-                            .or_insert_with(|| json!({}))
-                            .as_object_mut()
-                            .expect("fit is an object")
-                            .insert(id.to_owned(), fitted);
-                        self.save()?;
-                    }
-                    return Ok(
-                        json!({"model": id, "state": "loaded", "context": context, "url": self.url}),
-                    );
-                }
-                Err(reason) => {
-                    if one_request && context <= MIN_CONTEXT {
-                        return Err(format!("cannot load {id}: {reason}").into());
-                    }
-                    if self.pid().is_none() {
-                        return Err(format!(
-                            "cannot load {id}: {reason}; the running basalt was not started by swarm-local"
-                        )
-                        .into());
-                    }
-                    // Does not fit: our copy of the settings with one request
-                    // at a time, then with half the context, down to
-                    // MIN_CONTEXT. The owner's file is never rewritten; what
-                    // loads is remembered.
-                    if one_request {
-                        context = (context / 2).max(MIN_CONTEXT);
-                    }
-                    one_request = true;
-                    self.fit_try.insert(
-                        id.to_owned(),
-                        json!({"max-running": 1, "max-context": context}),
-                    );
-                    self.stop_pid();
-                    self.wait_down().await;
-                    self.start_server()?;
-                    self.wait_server().await?;
-                    if let Some(model) = self.models.iter_mut().find(|m| m.id == id) {
-                        model.context = context;
-                    }
-                }
+            let Err(reason) = self.try_load(id).await else {
+                return Ok(
+                    json!({"model": id, "state": "loaded", "context": context, "url": self.url}),
+                );
+            };
+            if self.pid().is_none() {
+                return Err(format!(
+                    "cannot load {id}: {reason}; the running basalt was not started by swarm-local"
+                )
+                .into());
             }
+            // Does not fit now: our copy of the settings with one request at a
+            // time, then without speculation, which costs speed only, then with
+            // half the context, down to MIN_CONTEXT. The owner's file is never
+            // rewritten, and the next start tries the owner's settings again.
+            if fitted["max-running"].is_null() {
+                fitted["max-running"] = json!(1);
+            } else if fitted["spec"].is_null() {
+                fitted["spec"] = json!(0);
+            } else if context > MIN_CONTEXT {
+                context = (context / 2).max(MIN_CONTEXT);
+                fitted["max-context"] = json!(context);
+            } else {
+                return Err(format!("cannot load {id}: {reason}").into());
+            }
+            self.fit_try.insert(id.to_owned(), fitted.clone());
+            self.stop_pid();
+            self.wait_down().await;
+            self.start_server()?;
+            self.wait_server().await?;
         }
     }
 
@@ -489,13 +464,6 @@ fn keep_output() {
         // SAFETY: both handles belong to this process and stay open.
         unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
     }
-}
-
-fn fit_map(record: &Value) -> BTreeMap<String, Value> {
-    get(record, "fit")
-        .and_then(Value::as_object)
-        .map(|fit| fit.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default()
 }
 
 /// Nothing configured: find basalt(.exe) and *.basalt under the usual
