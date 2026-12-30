@@ -9,13 +9,10 @@ use eliot_core::api::{
     TaskGateGetResponse, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
     TaskInterruptRequest, TaskKind, TaskListRequest, TaskListResponse, TaskManagerStartRequest,
     TaskManagerStartResponse, TaskMoveRequest, TaskMutationResponse, TaskPlanRequest,
-    TaskPlanResponse, TaskResult, TaskResumeRequest, TaskStatus, TaskSteerRequest, TaskStopRequest,
-    TaskTurnAction, TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
-    task_plan_section,
+    TaskPlanResponse, TaskResult, TaskResumeRequest, TaskStatus, TaskSteerParams, TaskStopRequest,
+    TaskTurnControlGetRequest, TaskTurnControlReceipt, task_plan_section,
 };
-use eliot_store::{
-    Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission, TaskTurnAdmission,
-};
+use eliot_store::{Store, TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 /// The parts of a launch that an ordinary Task definition cannot express.
@@ -24,11 +21,6 @@ struct GoalLaunch<'a> {
     revisions: (i64, i64),
     binding: Option<eliot_store::TaskLaunchBinding>,
     check_binding: Option<eliot_store::TaskLaunchCheckBinding>,
-}
-
-enum TurnControl<'a> {
-    Steer(&'a TaskSteerRequest),
-    Interrupt(&'a TaskInterruptRequest),
 }
 
 // Hide the previous hold in public replies, not in retained receipts.
@@ -871,16 +863,21 @@ impl Router {
 
     pub(super) async fn task_steer(
         &self,
-        params: RpcParams<'_, TaskSteerRequest>,
+        params: RpcParams<'_, TaskSteerParams>,
         principal: &Principal,
     ) -> Result<RpcReply<TaskTurnControlReceipt>> {
-        let request = params.decode()?;
-        self.require_local_manager_turn_control(principal, &request.scope())
-            .await?;
-        let action = TaskTurnAction::Steer {
-            text: request.text.clone(),
-        };
-        self.submit_task_turn_control(principal, action, TurnControl::Steer(&request))
+        let TaskSteerParams { request, interrupt } = params.decode()?;
+        request.validate()?;
+        if self
+            .secret_policy_snapshot()
+            .contains_native_secret(&request.text)
+        {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task steer contains a credential",
+            ));
+        }
+        self.submit_task_turn_control(principal, request.scope(), Some((&request.text, interrupt)))
             .await
     }
 
@@ -890,265 +887,43 @@ impl Router {
         principal: &Principal,
     ) -> Result<RpcReply<TaskTurnControlReceipt>> {
         let request = params.decode()?;
-        self.require_local_manager_turn_control(principal, &request.scope())
-            .await?;
-        self.submit_task_turn_control(
-            principal,
-            TaskTurnAction::Interrupt,
-            TurnControl::Interrupt(&request),
-        )
-        .await
-    }
 
-    async fn require_local_manager_turn_control(
-        &self,
-        principal: &Principal,
-        scope: &eliot_core::CommandScope,
-    ) -> Result<()> {
-        let store = self.inner.store.readers().snapshot()?;
-        require_local_manager_task_on(&store, principal, &scope.task)?;
-        Ok(())
+        request.validate()?;
+        self.submit_task_turn_control(principal, request.scope(), None)
+            .await
     }
 
     async fn submit_task_turn_control(
         &self,
         principal: &Principal,
-        action: TaskTurnAction,
-        request: TurnControl<'_>,
+        scope: eliot_core::CommandScope,
+        text: Option<(&str, bool)>,
     ) -> Result<RpcReply<TaskTurnControlReceipt>> {
-        let caller = principal.task_caller();
-        let policy = self.secret_policy_snapshot();
-        let change = {
-            let mut store = self.inner.store.control_admission().await;
-            match request {
-                TurnControl::Steer(request) => {
-                    store.admit_task_steer(&caller, request, &policy, now_ms())
-                }
-                TurnControl::Interrupt(request) => {
-                    store.admit_task_interrupt(&caller, request, &policy, now_ms())
-                }
-            }?
-        };
-        self.publish_locked(&change.events);
-        let admission = change.value;
-        if change.events.is_empty() {
-            return self
-                .read_task_turn_control(move |_| Ok(admission))
-                .await
-                .and_then(task_reply)
-                .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown));
-        }
-        // Only fresh live controls dispatch here. The transport deadline belongs
-        // to the sender. Replay and task.turn_control.get read the later receipt.
-        if admission.receipt.state == TaskTurnControlState::Queued {
-            return task_reply(admission.receipt);
-        }
-        // A live steer settles against its exact turn within this call, so
-        // answer the admitted operation from the existing receipt path
-        // instead of the admission snapshot; a lost answer stays a readback
-        // through task.turn_control.get, never a second send. An interrupt
-        // keeps the spawned dispatch: its outcome joins the turn's terminal
-        // evidence later.
-        if matches!(request, TurnControl::Steer(_)) {
-            return self
-                .submit_task_steer_dispatch(admission, action, &policy)
-                .await;
-        }
-        let receipt = admission.receipt.clone();
-        let router = self.clone();
-        tokio::spawn(async move {
-            let result = async {
-                router
-                    .inner
-                    .store
-                    .admission()
-                    .await
-                    .check_task_turn_dispatch(&admission)?;
-                router
-                    .inner
-                    .plugin_host
-                    .dispatch_task_turn_control(&admission, action)
-                    .await
+        self.inner.store.read(|store| {
+            require_local_manager_task_on(store, principal, &scope.task)?;
+            if matches!(text, Some((_, false)))
+                && store.get_command(&scope.op_id)?.is_none()
+                && let Some(agent) = store.task_agent(&scope.attempt_id)?
+            {
+                self.inner.plugin_host.check_steer_target(&agent)?;
             }
-            .await;
-            if let Err(error) = result {
-                crate::logging::record(
-                    &policy,
-                    "task.turn_control_unconfirmed",
-                    &[
-                        ("context_id", &admission.receipt.scope.task),
-                        ("operation", &admission.receipt.scope.op_id),
-                    ],
-                    Some(&error),
-                );
-            }
-        });
-        task_reply(receipt)
-    }
-
-    async fn submit_task_steer_dispatch(
-        &self,
-        admission: TaskTurnAdmission,
-        action: TaskTurnAction,
-        policy: &eliot_core::SecretPolicy,
-    ) -> Result<RpcReply<TaskTurnControlReceipt>> {
-        let dispatch = async {
+            Ok(())
+        })?;
+        let admitted =
             self.inner
                 .store
                 .admission()
                 .await
-                .check_task_turn_dispatch(&admission)?;
+                .control_task_agent(&scope, text, now_ms())?;
+        if admitted.is_new {
+            self.publish_locked(&admitted.events);
+            self.schedule_admission(&admitted);
+        }
+        task_reply(
             self.inner
-                .plugin_host
-                .dispatch_task_turn_control(&admission, action)
-                .await
-        }
-        .await;
-        if let Err(error) = dispatch {
-            crate::logging::record(
-                policy,
-                "task.turn_control_unconfirmed",
-                &[
-                    ("context_id", &admission.receipt.scope.task),
-                    ("operation", &admission.receipt.scope.op_id),
-                ],
-                Some(&error),
-            );
-        }
-        self.read_task_turn_control(move |_| Ok(admission))
-            .await
-            .and_then(task_reply)
-            .map_err(|error| error.with_code(ErrorCode::AdmissionUnknown))
-    }
-
-    /// Best-effort daemon interrupt after a refused stale `task.done`.
-    ///
-    /// The executor ignores the refusal text and keeps submitting, so the
-    /// planned revision correction would wait for a turn end that never
-    /// comes. The daemon ends that turn itself with the existing turn
-    /// interrupt, which carries the live turn's input revision (the latest
-    /// applied correction, or the start when there is none); the correction
-    /// then follows the ordinary revision path. Every refusal derives the
-    /// same request id for one live revision and turn, so admitting replays
-    /// instead of duplicating. An already admitted interrupt is read back
-    /// through the ordinary receipt path and dispatched only while its
-    /// outcome is still unproven; a daemon restart between the refusal and
-    /// the send resumes on the next refusal, which finds the same admission.
-    pub(super) async fn interrupt_stale_task_turn(&self, credential_digest: String) {
-        let policy = self.secret_policy_snapshot();
-        let probe = match self
-            .read_snapshot({
-                let credential_digest = credential_digest.clone();
-                move |store| store.stale_done_interrupt_request(&credential_digest)
-            })
-            .await
-        {
-            Ok(probe) => probe,
-            Err(error) => {
-                crate::logging::record(
-                    &policy,
-                    "task.turn_control_unconfirmed",
-                    &[("context_id", &credential_digest)],
-                    Some(&error),
-                );
-                return;
-            }
-        };
-        let Some((request, existed)) = probe else {
-            return;
-        };
-        // The correction can only follow on a Runtime that delivers live
-        // edits; otherwise the turn is left for the ordinary stop/resume path.
-        if self
-            .inner
-            .plugin_host
-            .task_runtime_lacks_live_edits(&request.scope())
-        {
-            return;
-        }
-        if !existed {
-            // The shared path admits (replaying a concurrent submit of the
-            // same derived id), flushes, publishes, and spawns the dispatch
-            // for a fresh admission.
-            if let Err(error) = self
-                .submit_task_turn_control(
-                    &Principal::Owner,
-                    TaskTurnAction::Interrupt,
-                    TurnControl::Interrupt(&request),
-                )
-                .await
-            {
-                crate::logging::record(
-                    &policy,
-                    "task.turn_control_unconfirmed",
-                    &[("context_id", &request.task_id)],
-                    Some(&error),
-                );
-            }
-            return;
-        }
-        let Some(admission) = self
-            .read_snapshot({
-                let (task_id, op_id) = (request.task_id.clone(), request.id.clone());
-                move |store| store.task_turn_admission(&task_id, &op_id)
-            })
-            .await
-            .unwrap_or(None)
-        else {
-            return;
-        };
-        // The ordinary receipt path resolves an ended turn (applied when
-        // interrupted, refused when it ended on its own) as well as a
-        // journaled send; only a still-unknown outcome is dispatched, and
-        // the native journal refuses a second interrupt for the same turn.
-        let receipt = self
-            .read_task_turn_control({
-                let admission = admission.clone();
-                move |_| Ok(admission)
-            })
-            .await;
-        match receipt {
-            Ok(receipt) if receipt.state != TaskTurnControlState::Unknown => {}
-            Ok(_) => {
-                if let Err(error) = self.dispatch_stale_interrupt(&admission).await {
-                    crate::logging::record(
-                        &policy,
-                        "task.turn_control_unconfirmed",
-                        &[
-                            ("context_id", &admission.receipt.scope.task),
-                            ("operation", &admission.receipt.scope.op_id),
-                        ],
-                        Some(&error),
-                    );
-                }
-            }
-            Err(error) => {
-                crate::logging::record(
-                    &policy,
-                    "task.turn_control_unconfirmed",
-                    &[
-                        ("context_id", &admission.receipt.scope.task),
-                        ("operation", &admission.receipt.scope.op_id),
-                    ],
-                    Some(&error),
-                );
-            }
-        }
-    }
-
-    async fn dispatch_stale_interrupt(
-        &self,
-        admission: &eliot_store::TaskTurnAdmission,
-    ) -> Result<()> {
-        self.inner
-            .store
-            .admission()
-            .await
-            .check_task_turn_dispatch(admission)?;
-        self.inner
-            .plugin_host
-            .dispatch_task_turn_control(admission, TaskTurnAction::Interrupt)
-            .await
+                .store
+                .read(|s| s.task_turn_receipt(&scope.task, &scope.op_id))?,
+        )
     }
 
     pub(super) async fn task_turn_control_get(
@@ -1160,7 +935,7 @@ impl Router {
         request.validate()?;
         let (router, principal, params) =
             (self.clone(), principal.clone(), params.as_value().clone());
-        self.read_task_turn_control(move |store| {
+        self.read_snapshot(move |store| {
             router.reauthorize_task_read_on(
                 store,
                 &principal,
@@ -1168,81 +943,12 @@ impl Router {
                 &params,
                 &request.task_id,
             )?;
-            let admission = store
-                .task_turn_admission(&request.task_id, &request.op_id)?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotFound,
-                        "Task turn control operation was not admitted",
-                    )
-                })?;
-            Ok(admission)
+
+            store.task_turn_receipt(&request.task_id, &request.op_id)
         })
         .await
         .and_then(task_reply)
     }
-
-    async fn read_task_turn_control(
-        &self,
-        resolve: impl FnOnce(&Store) -> Result<TaskTurnAdmission> + Clone + Send + 'static,
-    ) -> Result<TaskTurnControlReceipt> {
-        let initial = resolve.clone();
-        let (admission, committed) = self
-            .read_snapshot(move |store| {
-                let admission = initial(store)?;
-                let receipt = store.task_turn_control_receipt(&admission, None)?;
-                Ok((admission, receipt))
-            })
-            .await?;
-        if committed.state != TaskTurnControlState::Unknown {
-            return Ok(committed);
-        }
-        let pending = self
-            .inner
-            .plugin_host
-            .read_task_turn_journal(&admission)
-            .await?;
-        // Intake can move the receipt to Store while reading the journal.
-        // Resolve authority and the exact operation again in the new snapshot.
-        // An Unsupported notice is an input to the Store decision, not the
-        // outcome: intake queues the Owner correction when the scope is still
-        // current. Apply the same currency rule here so a pre-intake notice
-        // never poses as final; a re-steer with a new ID would otherwise
-        // deliver the text twice.
-        self.read_snapshot(move |store| {
-            let admission = resolve(store)?;
-            let mut pending = pending;
-            if pending.as_ref().is_some_and(|receipt| {
-                receipt.state == TaskTurnControlState::Unsupported
-                    && admission
-                        .interrupt_turn(&admission.runtime, admission.receipt.scope.rev)
-                        .is_none()
-            }) {
-                match store.check_task_turn_dispatch(&admission) {
-                    Ok(()) => {
-                        if let Some(receipt) = pending.as_mut() {
-                            receipt.state = TaskTurnControlState::Queued;
-                        }
-                    }
-                    Err(error)
-                        if matches!(
-                            error.code,
-                            ErrorCode::StaleRevision
-                                | ErrorCode::StaleGeneration
-                                | ErrorCode::StaleTurn
-                        ) =>
-                    {
-                        // The scope is no longer current, so intake will not
-                        // queue the correction either: leave Unsupported.
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            store.task_turn_control_receipt(&admission, pending)
-        })
-        .await
-    }
-
     pub(super) async fn task_infra_fixed(
         &self,
         params: RpcParams<'_, TaskInfraFixedRequest>,

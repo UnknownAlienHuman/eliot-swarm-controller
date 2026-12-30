@@ -2,7 +2,6 @@
 
 use crate::context::UNDISPATCHED_SWARM_NOTE_SQL;
 use crate::tasks::enum_text;
-use crate::{TaskDispatchState, TaskIntentKind};
 use eliot_core::api::{
     LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem, OwnerInboxKind, OwnerWait,
     SwarmLiveness, TaskGateState, TaskGateSubject, TaskVerdictSubject,
@@ -416,10 +415,9 @@ fn project_task_scoped_waits(
     let mut statement = projection_query(
         db,
         &format!(
-            "WITH stop_intents AS MATERIALIZED (
-               SELECT task_id,gen,attempt_id,state FROM task_runtime_intents
-                 INDEXED BY task_runtime_intents_pending
-               WHERE state IN ('planned','sending','unknown') AND kind='stop'
+            "WITH stopping_attempts AS MATERIALIZED (
+               SELECT task_id,gen,attempt_id,status FROM task_attempts
+               WHERE status='stopping'
              ),
              cleanup_open AS MATERIALIZED (
                SELECT task_id,json_extract(input,'$.scope.attempt_id') AS attempt_id,state
@@ -427,14 +425,12 @@ fn project_task_scoped_waits(
                WHERE kind='cleanup' AND state IN ('planned','sending','unknown')
              )
              SELECT w.key,json_extract(w.value,'$.value'),json_extract(w.value,'$.since'),t.id,
-                w.key GLOB 'task-custody:*' OR COALESCE(s.state='unknown',0),
+                w.key GLOB 'task-custody:*',
                 EXISTS (
              SELECT 1 FROM cleanup_open o WHERE o.task_id=t.id AND o.state='unknown'
                AND 'task-cleanup:' || o.attempt_id=w.key)
          FROM tasks t, json_each(t.counters,'$.waits') w
-         LEFT JOIN task_detector_steers s ON w.key GLOB 'task-steer:*'
-           AND s.op_id=substr(w.key,length('task-steer:')+1)
-         WHERE (w.key NOT GLOB 'task-steer:*' OR s.state IN ('planned','refused','unknown'))
+         WHERE w.key NOT GLOB 'task-steer:*'
            -- A superseded check can still own a writer. Its old timer
            -- alone, however, cannot block work.
            AND NOT (w.key GLOB 'task-check:*' AND EXISTS (
@@ -447,15 +443,14 @@ fn project_task_scoped_waits(
            -- Attempts and separate Owner decisions remain visible.
            AND NOT (w.key='task-custody:' || t.current_attempt_id
              AND json_extract(w.value,'$.value.owner_action') IS NULL
-             AND EXISTS (SELECT 1 FROM stop_intents i
-               WHERE i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=t.current_attempt_id
-                 AND i.state IN ('sending','unknown')))
+             AND EXISTS (SELECT 1 FROM stopping_attempts a
+               WHERE a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id))
            -- An older release may have stored a retry for this parked cleanup.
            AND NOT (w.key='task-cleanup:' || t.current_attempt_id
              AND json_extract(w.value,'$.value.reason') IS 'task_cleanup_agent_not_quiescent'
              AND json_extract(w.value,'$.value.owner_action') IS NULL
              AND EXISTS (
-               SELECT 1 FROM integration_steps j JOIN task_attempt_custody c
+               SELECT 1 FROM integration_steps j JOIN task_custody_with_workspace c
                  ON c.task_id=j.task_id AND c.gen=j.gen
                 AND c.attempt_id=json_extract(j.input,'$.scope.attempt_id')
                WHERE j.task_id=t.id AND j.gen=t.gen AND j.kind='cleanup'
@@ -493,7 +488,7 @@ fn project_task_scoped_waits(
             && let Some(attempt) = subject.strip_prefix("task-cleanup:")
         {
             let row:Option<(String,String)>=db.query_row(
-                "SELECT s.id,w.worktree_path FROM integration_steps s JOIN task_attempt_custody c
+                "SELECT s.id,w.worktree_path FROM integration_steps s JOIN task_custody_with_workspace c
                  ON c.task_id=s.task_id AND c.gen=s.gen AND c.attempt_id=?2
                  JOIN workspaces w ON w.id=c.workspace_id
                  WHERE s.task_id=?1 AND s.kind='cleanup' AND s.state='planned'
@@ -804,11 +799,11 @@ fn active_task_stall_owner(db: &Connection, subject: &str) -> eliot_core::Result
         .filter(|(runtime, turn)| !runtime.is_empty() && !turn.is_empty())
     {
         (
-            "SELECT i.task_id FROM task_runtime_intents i
-             JOIN task_attempts a USING(task_id,gen,attempt_id)
-             JOIN tasks t ON t.id=i.task_id AND t.gen=i.gen
-             WHERE i.op_id=?1 AND i.kind='start' AND i.source_state='open'
-               AND a.status='running' AND t.status NOT IN ('done','cancelled')",
+            "SELECT a.task_id FROM task_attempts a
+             JOIN tasks t ON t.id=a.task_id AND t.gen=a.gen
+             JOIN agents g ON g.attempt_id=a.attempt_id
+             WHERE a.start_op_id=?1 AND a.status='running'
+               AND g.active_turn IS NOT NULL AND t.status NOT IN ('done','cancelled')",
             runtime,
         )
     } else if let Some(check) = subject
@@ -2963,10 +2958,6 @@ fn project_launch_intents(
     Ok(())
 }
 
-fn task_outcome_unknown(row: &super::task_attempts::TaskOwnerWaitRow) -> bool {
-    row.dispatch_state == Some(TaskDispatchState::Unknown)
-}
-
 fn project_task_owner_waits(
     db: &Connection,
     now: i64,
@@ -2990,7 +2981,6 @@ fn project_task_owner_waits(
                 // uncertain effect or owner gate must never disappear with it.
                 Ok(item)
                     if exact.is_none()
-                        && row.intent_kind.is_none()
                         && item.choices.iter().all(|a| a.method == "task.get")
                         && item
                             .owner_wait()
@@ -3031,44 +3021,7 @@ fn project_task_owner_wait(
 ) -> eliot_core::Result<OwnerInboxItem> {
     use eliot_core::api::TaskStatus;
 
-    let stopping = row.intent_kind == Some(TaskIntentKind::Stop);
-    let outcome_unknown = task_outcome_unknown(row);
-    // A parked Start can suspend the whole Attempt. A stopped family missing
-    // evidence can also park the exact Stop. Both own the same custody item.
     let mut detail = row.detail.clone();
-    let parked: Option<(OwnerWait, i64)> = if stopping
-        && row.dispatch_state == Some(TaskDispatchState::Unknown)
-        && row.status == TaskStatus::Cancelled
-        && row.state_wait.is_none()
-        && let (Some(attempt), Some(generation)) = (row.attempt_id.as_deref(), row.r#gen)
-    {
-        let saved: Option<(Option<String>, Option<i64>)> = db
-            .query_row(
-                "SELECT json_extract(t.counters,'$.waits.task-custody:' || ?2 || '.value'),
-                        json_extract(t.counters,'$.waits.task-custody:' || ?2 || '.since')
-                 FROM tasks t WHERE t.id=?1 AND t.current_attempt_id=?2 AND t.gen=?3 AND EXISTS (
-                   SELECT 1 FROM task_runtime_intents s
-                   WHERE s.task_id=?1 AND s.gen=?3 AND s.attempt_id=?2
-                     AND ((s.kind='start' AND s.state IN ('sending','unknown')
-                           AND json_extract(t.counters,'$.waits.task-custody:' || ?2 || '.value.next_at_ms') IS NULL)
-                          OR (s.kind='stop' AND s.state='unknown' AND s.op_id=?4))
-                     AND CASE WHEN json_valid(s.reason)
-                       THEN json_extract(s.reason,'$.wait.owner_wait') IS 1 ELSE 0 END)",
-                params![row.task_id, attempt, generation, row.intent_id],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        saved
-            .and_then(|(raw, since)| raw.zip(since))
-            .map(|(raw, since)| super::tasks::decode::<OwnerWait>(&raw).map(|wait| (wait, since)))
-            .transpose()?
-            .filter(|(wait, _)| {
-                wait.reason == "task_custody_unproven" && wait.owner_action.is_none()
-            })
-    } else {
-        None
-    };
     let (mut wait, since) = if let Some(ref current) = row.state_wait {
         let saved = current
             .saved
@@ -3114,24 +3067,6 @@ fn project_task_owner_wait(
             wait.next_step = blocker;
         }
         (wait, current.since_ms)
-    } else if let Some((wait, since)) = parked {
-        if wait.next_at_ms.is_none() {
-            detail = None;
-        }
-        (wait, since)
-    } else if let Some(kind) = row.intent_kind {
-        let blocked = if outcome_unknown {
-            "unknown"
-        } else {
-            "blocked"
-        };
-        let wait = OwnerWait {
-            reason: format!("task_{}_{blocked}", enum_text(kind)?),
-            next_step: row.next_step.clone(),
-            next_at_ms: row.retry_at_ms,
-            owner_action: None,
-        };
-        (wait, row.changed_at_ms)
     } else {
         let reason = row.claim_reason.ok_or_else(|| {
             eliot_core::Error::new(
@@ -3175,16 +3110,11 @@ fn project_task_owner_wait(
             wait.next_step = "The branch lease was rejected again. Swarm will read the branch tip before attempting a new push.".into();
         }
     }
-    if stopping && row.state_wait.is_some() {
-        wait.next_at_ms = row.retry_at_ms;
-        wait.next_step = format!("{} {}", row.next_step, wait.next_step);
-    }
     let mut choices = Vec::new();
     let mut inspect_args = json!({"task_id": row.task_id});
     // A claim receipt can name just the first blocker. Check the whole
     // current definition, including dependencies cancelled since admission.
-    if row.intent_kind.is_none()
-        && wait.owner_action.is_none()
+    if wait.owner_action.is_none()
         && matches!(
             wait.reason.as_str(),
             "dependency" | "task_claim_blocked_dependencies"
@@ -3248,7 +3178,7 @@ fn project_task_owner_wait(
     if wait.reason == "gate:replace_executor" {
         inspect_args["section"] = json!("detail");
     }
-    if wait.reason == "blocked:owner_stop" && row.intent_kind.is_none() {
+    if wait.reason == "blocked:owner_stop" {
         wait.next_step = "You paused this task. It will not restart automatically.".to_owned();
         wait.owner_action =
             Some("Open the task and choose Resume to continue or Cancel to end it.".to_owned());
@@ -3337,9 +3267,6 @@ fn project_task_owner_wait(
         row.transition_key,
         row.attempt_id,
         row.r#gen,
-        row.intent_id,
-        row.intent_kind,
-        row.dispatch_state,
         wait,
         detail,
     ]);
@@ -3362,7 +3289,6 @@ fn project_task_owner_wait(
         choices,
     );
     projected.detail = detail;
-    projected.outcome_unknown = outcome_unknown;
     apply_owner_wait(&mut projected, wait);
     Ok(projected)
 }
@@ -3387,13 +3313,6 @@ fn unreadable_task_owner_wait(
     error: eliot_core::Error,
 ) -> OwnerInboxItem {
     let cause = error.to_string();
-    let kind = row.intent_kind.and_then(|value| enum_text(value).ok());
-    let state = row.dispatch_state.and_then(|value| enum_text(value).ok());
-    let operation = match (kind.as_deref(), state.as_deref()) {
-        (Some(kind), Some(state)) => format!("{kind} operation with {state} outcome"),
-        (Some(kind), None) => format!("{kind} operation"),
-        (None, _) => "wait".to_owned(),
-    };
     let attempt = match (row.attempt_id.as_deref(), row.r#gen) {
         (Some(attempt), Some(generation)) => {
             format!(" (attempt {attempt}, generation {generation})")
@@ -3403,7 +3322,7 @@ fn unreadable_task_owner_wait(
     let wait = OwnerWait {
         reason: UNREADABLE_TASK_WAIT_REASON.to_owned(),
         next_step: format!(
-            "Task {} has an unresolved {operation}{attempt}; its wait could not be projected ({cause}). Inspect the Task, fix the cause, and its wait returns on the next read.",
+            "Task {} has an unresolved wait{attempt}; its wait could not be projected ({cause}). Inspect the Task, fix the cause, and its wait returns on the next read.",
             row.task_id,
         ),
         next_at_ms: None,
@@ -3421,9 +3340,6 @@ fn unreadable_task_owner_wait(
         row.transition_key,
         row.attempt_id,
         row.r#gen,
-        row.intent_id,
-        row.intent_kind,
-        row.dispatch_state,
         Option::<String>::None,
         wait,
         Some(cause.clone()),
@@ -3446,7 +3362,7 @@ fn unreadable_task_owner_wait(
     });
     projected.wait = Some(wait);
     projected.blocks_work = true;
-    projected.outcome_unknown = task_outcome_unknown(row);
+    projected.outcome_unknown = true;
     projected
 }
 

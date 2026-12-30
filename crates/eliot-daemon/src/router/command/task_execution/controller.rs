@@ -10,8 +10,6 @@ use std::{
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
-type Recovery = (CommandScope, Option<eliot_core::ProcessIdentity>);
-
 const COMMAND_PAGE: usize = 64;
 const WORKTREE_READERS: usize = 4;
 /// In-memory retry of an unchanged cleanup wait without an Owner action.
@@ -44,7 +42,6 @@ struct TaskQueue {
     // Disposable wake times only. Store still owns every pending operation.
     timers: BTreeSet<(i64, String)>,
     armed: HashMap<String, i64>,
-    exits: HashMap<String, Vec<Recovery>>,
     commands: BTreeSet<String>,
     worktrees: HashSet<String>,
     #[cfg(any(windows, target_os = "linux"))]
@@ -63,8 +60,6 @@ struct Wakes {
     inventory: bool,
     worktrees: HashSet<String>,
     children: HashSet<String>,
-    #[cfg(windows)]
-    instances: HashSet<String>,
     check_intents: Vec<String>,
     check_results: Vec<String>,
 }
@@ -121,8 +116,6 @@ impl CommandWakes {
 /// Agent. A failed slot never holds up unrelated resources.
 const RESOURCE_WORKTREE_PREFIX: &str = "worktree:";
 const RESOURCE_GIT_PREFIX: &str = "git:";
-#[cfg(windows)]
-const RESOURCE_INSTANCE_PREFIX: &str = "task-instance:";
 const RESOURCE_DISCOVERY_PAGE: i64 = 64;
 const RESOURCE_SCOPED_RETRY: Duration = Duration::from_secs(30);
 
@@ -246,8 +239,6 @@ impl TaskQueue {
                         }
                         if terminal_task_event(&event) || event.kind == "task.stop_confirmed" {
                             wakes.children.insert(key.to_owned());
-                            #[cfg(windows)]
-                            wakes.instances.insert(key.to_owned());
                         }
                     }
                     if event.seq <= 0 || event.seq > self.shared_through {
@@ -417,9 +408,18 @@ impl Router {
             publication_at: *publication.borrow_and_update(),
             ..TaskQueue::default()
         };
-        let mut recoveries = JoinSet::new();
         let (paths, mut changed) = broadcast::channel::<Option<PathBuf>>(256);
-        self.recover_task_starts(&mut queue, &mut recoveries)
+        // Boot re-reads automation policy and restores open mode: re-arm
+        // the removal rows a previous life parked as not allowed.
+        self.inner
+            .store
+            .rearm_parked_git_resources(None, GitParkReason::NotAllowed)
+            .await?;
+        // Boot also re-arms the finished Task origin sweep: one origin read
+        // per project answers every retained ref without a timer.
+        self.inner
+            .store
+            .rearm_parked_git_resources(None, GitParkReason::OriginSweep)
             .await?;
         let mut initial = true;
         let mut wakes = Wakes {
@@ -434,8 +434,6 @@ impl Router {
         let mut resources = JoinSet::<(String, Result<WorktreeWait>)>::new();
         let mut resource_running: HashSet<String> = HashSet::new();
         let mut resource_retry: HashMap<String, Instant> = HashMap::new();
-        #[cfg(windows)]
-        let mut instance_pending = HashSet::new();
         let mut progress = self.progress_receiver();
         let mut dispatches: HashMap<Id, (String, TaskDispatch)> = HashMap::new();
         loop {
@@ -450,33 +448,6 @@ impl Router {
             let mut resource_excluded = resource_running.clone();
             resource_excluded.extend(resource_retry.keys().cloned());
             wakes.inventory |= queue.watch_retry.is_some_and(|at| at <= now_ms());
-            #[cfg(windows)]
-            {
-                if wakes.rebuild {
-                    let recovered = self
-                        .read_snapshot(|store| store.retired_task_instances(None))
-                        .await?;
-                    instance_pending.extend(recovered.into_iter().map(|(scope, _)| scope.task));
-                }
-                instance_pending.extend(std::mem::take(&mut wakes.instances));
-                for task in std::mem::take(&mut instance_pending) {
-                    let slot = format!("{RESOURCE_INSTANCE_PREFIX}{task}");
-                    if !resource_running.insert(slot.clone()) {
-                        instance_pending.insert(task);
-                        continue;
-                    }
-                    let router = self.clone();
-                    resources.spawn(async move {
-                        let outcome = router
-                            .inner
-                            .plugin_host
-                            .reconcile_task_instances(task)
-                            .await
-                            .map(|()| WorktreeWait::Event);
-                        (slot, outcome)
-                    });
-                }
-            }
             if !wakes.rebuild {
                 dependencies.extend(
                     std::mem::take(&mut wakes.dependencies),
@@ -495,15 +466,6 @@ impl Router {
                 queue.disarm(&key);
                 if let Some(again) = queue.reconciling.get_mut(&key) {
                     *again = true;
-                    continue;
-                }
-                if queue.exits.contains_key(&key) {
-                    if in_flight.contains_key(&key) {
-                        queue.waiting.insert(key);
-                    } else {
-                        let starts = queue.exits.remove(&key).expect("pending exit");
-                        self.spawn_task_recovery(&mut queue, &mut recoveries, key, starts);
-                    }
                     continue;
                 }
                 if queue.deferred.contains(&key) {
@@ -670,15 +632,7 @@ impl Router {
                             if self.inner.store.admission().await.is_write_faulted() {
                                 return Err(error);
                             }
-                            let instance = {
-                                #[cfg(windows)]
-                                { slot.starts_with(RESOURCE_INSTANCE_PREFIX) }
-                                #[cfg(not(windows))]
-                                { false }
-                            };
-                            if !instance {
                                 resource_retry.insert(slot.clone(), Instant::now() + RESOURCE_SCOPED_RETRY);
-                            }
                             if let Some(agent) = slot.strip_prefix(RESOURCE_WORKTREE_PREFIX) {
                                 queue.worktrees.insert(agent.to_owned());
                             }
@@ -725,32 +679,11 @@ impl Router {
                         }
                     }
                 }
-                (scope, identity) = self.inner.plugin_host.next_task_exit() => {
-                    queue.wake(&scope.task);
-                    queue.exits.entry(scope.task.clone()).or_default().push((scope, Some(identity)));
-                }
                 wake = queue.next_task_wake(&mut events, &mut wakes) => wake?,
                 change = self.next_task_policy_change() => {
                     wakes.rebuild |= change.rebuild;
                     wakes.disk_reclaimed |= change.disk_reclaimed;
                     wakes.assignments.extend(change.assignments);
-                }
-                Some(first) = recoveries.join_next(), if !recoveries.is_empty() => {
-                    let mut completed = Some(first);
-                    while let Some(result) = completed {
-                        let (task, deferred) = result.map_err(|_| {
-                            Error::new(ErrorCode::WorkerTaskFailed, "Task start recovery did not complete")
-                        })??;
-                        if deferred {
-                            queue.deferred.insert(task.clone());
-                        } else {
-                            // The initial rebuild may have preceded the recovery's last write.
-                            queue.wake(&task);
-                        }
-                        let pass = queue.reconciling.remove(&task).expect("active recovery");
-                        queue.finish_pass(&task, pass);
-                        completed = recoveries.try_join_next();
-                    }
                 }
                 Some(first) = reconciles.join_next_with_id(), if !reconciles.is_empty() => {
                     let mut completed = Some(first);
@@ -852,20 +785,6 @@ impl Router {
         if matches!(dispatch, TaskDispatch::Result(..)) && matches!(result, Ok(false)) {
             return Ok(());
         }
-        if let Err(error) = &result
-            && let TaskDispatch::Runtime(scope, ..) = &dispatch
-            && let Err(error) = self
-                .defer_task_intent(
-                    scope,
-                    TaskIntentWork::Readback,
-                    "task.dispatch_blocked",
-                    error,
-                )
-                .await
-        {
-            self.defer_task_reconcile(&task, &error, &mut queue.deferred)
-                .await?;
-        }
         // Read back after settlement. The snapshot fence prevents an older
         // buffered wake (including the worker's own events) from rearming it.
         let key = task.clone();
@@ -944,8 +863,7 @@ impl Router {
             Ok(None) => match result {
                 Ok(progress) => match dispatch {
                     TaskDispatch::Analysis(_) => wakes.check_intents.push(task),
-                    TaskDispatch::Runtime(..) => wakes.check_results.push(task),
-                    TaskDispatch::InfraProbe(_) => {}
+                    TaskDispatch::Agent(..) => wakes.check_results.push(task),
                     TaskDispatch::Cleanup(..) if !progress => {
                         queue.deferred.insert(task);
                     }
@@ -953,7 +871,7 @@ impl Router {
                         queue.ready.insert(task);
                     }
                 },
-                Err(_) if matches!(dispatch, TaskDispatch::Runtime(..)) => {}
+                Err(_) if matches!(dispatch, TaskDispatch::Agent(..)) => {}
                 Err(error) => {
                     self.defer_task_reconcile(&task, &error, &mut queue.deferred)
                         .await?
@@ -961,74 +879,6 @@ impl Router {
             },
         }
         Ok(())
-    }
-
-    async fn recover_task_starts(
-        &self,
-        queue: &mut TaskQueue,
-        workers: &mut JoinSet<Result<(String, bool)>>,
-    ) -> Result<()> {
-        // Boot takes a single snapshot before any adoption changes custody.
-        let starts = self
-            .read_snapshot(|store| store.task_runtime_recovery_intents())
-            .await?;
-        let mut by_task: HashMap<String, Vec<Recovery>> = HashMap::new();
-        for scope in starts {
-            by_task
-                .entry(scope.task.clone())
-                .or_default()
-                .push((scope, None));
-        }
-        self.inner.store.rearm_task_planned_claims_on_boot().await?;
-        // Boot re-reads automation policy and restores open mode: re-arm
-        // the removal rows a previous life parked as not allowed.
-        self.inner
-            .store
-            .rearm_parked_git_resources(None, GitParkReason::NotAllowed)
-            .await?;
-        // Boot also re-arms the finished Task origin sweep: one origin read
-        // per project answers every retained ref without a timer.
-        self.inner
-            .store
-            .rearm_parked_git_resources(None, GitParkReason::OriginSweep)
-            .await?;
-        for (task, scopes) in by_task {
-            self.spawn_task_recovery(queue, workers, task, scopes);
-        }
-        Ok(())
-    }
-
-    fn spawn_task_recovery(
-        &self,
-        queue: &mut TaskQueue,
-        workers: &mut JoinSet<Result<(String, bool)>>,
-        task: String,
-        scopes: Vec<Recovery>,
-    ) {
-        queue.reconciling.insert(task.clone(), false);
-        let router = self.clone();
-        workers.spawn(async move {
-            let mut failures = HashSet::new();
-            for (scope, exited) in scopes {
-                if let Err(error) = router
-                    .recover_task_start(&scope, exited.is_none(), exited.as_ref())
-                    .await
-                    && let Err(error) = router
-                        .defer_task_intent(
-                            &scope,
-                            TaskIntentWork::RecoverStart,
-                            "task.recovery_blocked",
-                            &error,
-                        )
-                        .await
-                {
-                    router
-                        .defer_task_reconcile(&task, &error, &mut failures)
-                        .await?;
-                }
-            }
-            Ok((task, !failures.is_empty()))
-        });
     }
 
     async fn read_task_wakes(
@@ -1184,7 +1034,7 @@ impl Router {
                 }
                 // A failed follow-up read is not a failed Runtime operation.
                 for task in wakes.check_intents {
-                    if store.next_task_runtime_intent(&task, now)?.is_some() {
+                    if store.task_agent_work(&task)?.is_some() {
                         keys.push(task);
                     }
                 }
@@ -1299,15 +1149,28 @@ impl Router {
 
     async fn read_command_wakes(&self, queue: &mut TaskQueue, wakes: CommandWakes) -> Result<()> {
         if wakes.pending() {
-            let ids = self
+            let (ids, tasks, through) = self
                 .read_snapshot(move |store| {
-                    store.command_controller_keys(
+                    let ids = store.command_controller_keys(
                         (!wakes.rebuild).then_some(&wakes.scopes),
                         &wakes.ids,
-                    )
+                    )?;
+                    let mut tasks = Vec::new();
+                    for (agent, _) in wakes.scopes {
+                        if let Some(scope) =
+                            store.agent_task_scope(eliot_core::parse_agent_id(&agent)?)?
+                            && store.task_agent_work(&scope.task)?.is_some()
+                        {
+                            tasks.push(scope.task);
+                        }
+                    }
+                    Ok((ids, tasks, store.high_water()?))
                 })
                 .await?;
             queue.commands.extend(ids);
+            for task in tasks {
+                queue.task_event(&task, through);
+            }
         }
         // Admit one page per pass, including during the initial rebuild.
         if !queue.commands.is_empty() {
@@ -1380,26 +1243,33 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<bool> {
         match work {
-            TaskDispatch::Runtime(scope, ..) => self
-                .dispatch_task_intent(&scope, shutdown)
-                .await
-                .map(|_| true),
+            TaskDispatch::Agent(scope, status) => {
+                if let Err(error) = self.dispatch_task_agent(&scope, status, shutdown).await {
+                    if status != AttemptStatus::Starting || transient_admission_change(&error) {
+                        return Err(error);
+                    }
+                    let policy = self.secret_policy_snapshot();
+                    let detail = policy.redact_bounded(&error.message, 512);
+                    let events = self.inner.store.admission().await.refuse_task_agent_start(
+                        &scope,
+                        error.code.as_str(),
+                        &detail,
+                        now_ms(),
+                    )?;
+                    self.publish_locked(&events);
+                    crate::logging::record(
+                        &policy,
+                        "task.launch_refused",
+                        &[("context_id", &scope.task), ("attempt", &scope.attempt_id)],
+                        Some(&error),
+                    );
+                }
+                Ok(true)
+            }
             TaskDispatch::Result(..) => self.drive_task_result(task, shutdown).await,
             TaskDispatch::Analysis(_) => self.claim_task_analyst(task).await.map(|_| true),
             TaskDispatch::Cleanup(scope, ..) => {
                 workspaces.cleanup_task_workspace(&scope, shutdown).await
-            }
-            TaskDispatch::InfraProbe(_) => workspaces
-                .probe_task_infra(task, shutdown)
-                .await
-                .map(|_| false),
-            TaskDispatch::Steer(steer) => {
-                let blocker = self.task_steer_disk_blocker(&steer).await?;
-                self.inner
-                    .plugin_host
-                    .dispatch_task_detector_steer(&steer, blocker)
-                    .await
-                    .map(|_| true)
             }
         }
     }

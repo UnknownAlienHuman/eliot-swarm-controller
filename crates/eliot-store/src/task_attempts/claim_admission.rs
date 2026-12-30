@@ -364,16 +364,21 @@ pub(super) fn task_plan_replay_scope_on(
     credential_digest: &str,
     request: &TaskPlanRequest,
 ) -> Result<Option<CommandScope>> {
-    validate_task_credential_digest(credential_digest)?;
+    let Some(scope) = task_agent_scope_on(conn, credential_digest)? else {
+        return Ok(None);
+    };
+    if scope.attempt_id != request.attempt_id {
+        return Ok(None);
+    }
     let payload = serde_json::to_value(request)
         .map_err(|_| Error::new(ErrorCode::Internal, "Task plan could not be encoded"))?;
     let digest = canonical::digest(&payload)?;
     let op: Option<String> = conn.query_row(
-        "SELECT i.op_id FROM task_admissions p JOIN task_runtime_intents i ON i.task_id=p.task_id
+        "SELECT i.start_op_id FROM task_admissions p JOIN task_attempts i ON i.task_id=p.task_id
          WHERE p.id=?1 AND p.method='task.plan' AND p.digest=?2
-           AND p.principal='attempt:' || i.attempt_id AND i.credential_digest=?3
-           AND i.task_id=?4 AND i.rev=?5 AND i.gen=?6 AND i.attempt_id=?7",
-        params![request.id, digest, credential_digest, request.task_id, request.rev, request.r#gen, request.attempt_id],
+           AND p.principal='attempt:' || i.attempt_id AND i.attempt_id=?3
+           AND i.task_id=?4 AND i.authorized_rev=?5 AND i.gen=?6 AND i.attempt_id=?7",
+        params![request.id, digest, scope.attempt_id, request.task_id, request.rev, request.r#gen, request.attempt_id],
         |row| row.get(0),
     ).optional().map_err(sql_error!())?;
     Ok(op.map(|op_id| CommandScope {
@@ -992,28 +997,7 @@ pub(super) fn task_plan_author_drained_on(
 ) -> Result<bool> {
     Ok(db!(conn.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM task_runtime_intents stop
-            JOIN task_attempts a ON a.task_id=stop.task_id AND a.gen=stop.gen
-               AND a.attempt_id=stop.attempt_id
-            JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen
-               AND c.attempt_id=a.attempt_id
-            WHERE stop.op_id=?1 AND stop.task_id=?2 AND stop.rev=?3
-              AND stop.gen=?4 AND stop.attempt_id=?5 AND stop.kind='stop'
-              AND stop.state='confirmed_absent' AND a.role=?6
-              AND a.authorized_rev=stop.rev AND a.status='stopped'
-              AND a.native_work IN ('observed','confirmed_absent')
-              AND (a.native_work='confirmed_absent' OR EXISTS (
-                SELECT 1 FROM task_runtime_intents settled
-                WHERE settled.task_id=stop.task_id AND settled.attempt_id=stop.attempt_id
-                  AND settled.gen=stop.gen AND settled.kind IN ('start','resume')
-                  AND settled.budget_terminal_seq IS NOT NULL
-              ))
-              AND c.stop_proof_json IS NOT NULL AND NOT EXISTS (
-                SELECT 1 FROM task_runtime_intents turn
-                WHERE turn.task_id=stop.task_id AND turn.attempt_id=stop.attempt_id
-                  AND turn.gen=stop.gen AND turn.kind IN ('start','resume')
-                  AND turn.state IN ('sending','unknown')
-              )
+            SELECT 1 FROM task_attempts WHERE stop_op_id=?1 AND task_id=?2 AND authorized_rev=?3 AND gen=?4 AND attempt_id=?5 AND role=?6 AND status='stopped'
         )",
         params![
             stop_id,
@@ -1035,7 +1019,6 @@ pub(super) fn cancel_quiescent_plan_child_tx(
 ) -> Result<Vec<Event>> {
     let state = load_task_execution_state_on(tx, child)?;
     if state.status == TaskStatus::Cancelled {
-        supersede_cancelled_task_dispatches_tx(tx, child, now)?;
         return Ok(Vec::new());
     }
     if state.status == TaskStatus::Done {

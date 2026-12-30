@@ -165,6 +165,13 @@ impl PluginHost {
                 "native_scope": native_scope,
                 "native_ref": native_ref,
             }))
+        } else if command.verb == "launch"
+            && HarnessCapabilities::of(&agent.harness).task_external_adoption
+        {
+            self.state
+                .store
+                .read(|s| s.adopted_agent_session(&agent.id))?
+                .map(|native| json!(native))
         } else {
             None
         };
@@ -640,29 +647,7 @@ impl PluginHost {
             command_guard_policy,
             journal: endpoint.journal.clone(),
         };
-        self.install_runtime(
-            connection,
-            source.into(),
-            endpoint,
-            start_command_id,
-            verbs,
-            None,
-        )
-    }
-
-    pub(super) fn install_runtime(
-        &self,
-        connection: PluginConnection,
-        source: source_intake::IntakeSource,
-        endpoint: PluginEndpoint,
-        start_command_id: String,
-        verbs: HashSet<String>,
-        task: Option<(Box<TaskBinding>, &OwnedChild)>,
-    ) -> Result<(RuntimeInbox, tokio::task::JoinHandle<()>)> {
-        let scope = match &source {
-            source_intake::IntakeSource::Agent(source) => source.key.execution_scope(),
-            source_intake::IntakeSource::Task(source) => source.runtime.execution_scope(),
-        };
+        let scope = source.key.execution_scope();
         let (work, messages) = mpsc::channel(16);
         let snapshot = Arc::new(Semaphore::new(0));
         let (control, controls) = mpsc::channel(16);
@@ -673,24 +658,6 @@ impl PluginHost {
                 "Execution already has an owned plugin",
             ));
         };
-        let task = task.map(|(binding, child)| {
-            // Attach before the source can report progress or detach on EOF.
-            if let source_intake::IntakeSource::Task(source) = &source {
-                match child.observer() {
-                    Ok(observer) => self
-                        .state
-                        .monitoring
-                        .attach_task_progress(&source.runtime, observer),
-                    Err(error) => crate::logging::record(
-                        &SecretPolicy::new(endpoint.source_credentials.iter()),
-                        "task.progress_observation_unavailable",
-                        &[("context_id", &source.runtime.task)],
-                        Some(&error),
-                    ),
-                }
-            }
-            binding
-        });
         slot.insert(RuntimeEntry {
             work,
             snapshot: Arc::clone(&snapshot),
@@ -698,7 +665,6 @@ impl PluginHost {
             start_command_id,
             verbs,
             endpoint,
-            task,
         });
         let reader = spawn_tracked_source_reader(&self.state, connection, source);
         Ok((

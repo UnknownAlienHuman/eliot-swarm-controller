@@ -3,10 +3,8 @@ use crate::rpc_latency::StoreChecks as _;
 use eliot_core::AttentionStep;
 
 impl Router {
-    /// A proven process exit can reopen the same retained native session
-    /// once. Nothing from the lost generation is submitted as new input. The
-    /// attention step is claimed in the admission transaction, so a refused or
-    /// failed admission leaves no claim and a later pass retries.
+    /// Claim the Resume and any linked continuation together. A refused
+    /// admission leaves no claim and a later pass retries.
     pub(super) async fn resume_after_process_loss(
         &self,
         agent: &str,
@@ -19,9 +17,10 @@ impl Router {
         {
             return Ok(());
         }
-        let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "resume");
-        request.target = Some(agent.to_owned());
-        request.expected_generation = Some(generation);
+        let request = self
+            .inner
+            .store
+            .read(|store| store.process_loss_resume_request(agent, generation, event_seq))?;
         let PreparedSubmission {
             request, workspace, ..
         } = self.prepare_submission(request, &Principal::Owner).await?;

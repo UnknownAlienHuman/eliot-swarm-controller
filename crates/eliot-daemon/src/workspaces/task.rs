@@ -5,12 +5,11 @@ use super::*;
 use crate::git_actions::task_publication;
 use crate::git_monitor::{GitBinding, GitProbe};
 use eliot_core::{
-    CommandScope, ProcessIdentity,
+    CommandScope, ProcessIdentity, TaskAttempt,
     api::{ProjectRegistrationView, TaskKind},
 };
 use eliot_store::{
-    TaskCheckpointWatch, TaskIntegrationRework, TaskRuntimeIntent, TaskStopProof, TaskWip,
-    TaskWorkspaceCustody, TaskWorkspaceHandoff,
+    TaskCheckpointWatch, TaskIntegrationRework, TaskWip, TaskWorkspaceCustody, TaskWorkspaceHandoff,
 };
 
 pub(crate) struct TaskWorkspaceResult {
@@ -131,35 +130,46 @@ impl WorkspaceManager {
     /// still fences reuse of this Workspace.
     pub(crate) async fn capture_stopped_task(
         &self,
-        intent: &TaskRuntimeIntent,
-        proof: &TaskStopProof,
+        scope: &CommandScope,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Option<TaskWip>> {
-        let (Some(workspace), TaskStopProof::ProcessExited { identity, .. }) =
-            (&intent.workspace, proof)
+        if !self
+            .inner
+            .store
+            .read(|store| store.task_writer_stopped(&scope.attempt_id))?
+        {
+            return Ok(None);
+        }
+        let Some(workspace) = self
+            .inner
+            .store
+            .read(|store| store.task_workspace_custody(scope))?
         else {
             return Ok(None);
         };
-        if !workspace.ready || workspace.attempt.role != eliot_core::AttemptRole::Executor {
+        if !workspace.ready {
+            self.reconcile_revoked_task_workspace(scope, &workspace)
+                .await?;
+            return Ok(None);
+        }
+        if workspace.attempt.role != eliot_core::AttemptRole::Executor {
             return Ok(None);
         }
         prove_task_workspace_mutator_exit(&workspace.scope, workspace.workspace_process.as_ref())
             .await?;
-        let scope = intent.scope.clone();
-        let process = identity.clone();
+        let scope = scope.clone();
         let (start, retained) =
             crate::common::read_snapshot(&self.inner.projection_readers, move |store| {
-                store.task_wip_source(&scope, &process)
+                store.task_wip_source(&scope)
             })
             .await?;
         let wip = if let Some(wip) = retained {
             wip
         } else {
-            let Some(wip) = self.prepare_workspace_wip(workspace).await? else {
+            let Some(wip) = self.prepare_workspace_wip(&workspace).await? else {
                 return Ok(None);
             };
-            let plan = wip.prepare_plan()?;
-            self.inner.store.apply((&start, identity, plan)).await?;
+            self.inner.store.apply((&start, &wip)).await?;
             wip
         };
         if *shutdown.borrow() {
@@ -378,15 +388,15 @@ impl WorkspaceManager {
 
     pub(crate) async fn prepare_task_workspace(
         &self,
-        intent: &TaskRuntimeIntent,
+        scope: &CommandScope,
+        attempt: &TaskAttempt,
         registration: &ProjectRegistrationView,
         kind: TaskKind,
         task_md: &mut String,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(PathBuf, Option<TaskWorkspaceHandoff>)> {
-        let scope = &intent.scope;
-        let role = intent.attempt.role;
-        scope.validate()?;
+        scope.validate_for(attempt)?;
+        let role = attempt.role;
         let git = WorkspaceGit::new()?;
         let launch = if role == eliot_core::AttemptRole::Executor {
             self.inner
@@ -404,8 +414,12 @@ impl WorkspaceManager {
                 "Task Project checkout differs from its launch binding",
             ));
         }
-        let saved = if let Some(saved) = intent.workspace.as_ref() {
-            saved.clone()
+        let saved = if let Some(saved) = self
+            .inner
+            .store
+            .read(|store| store.task_workspace_custody(scope))?
+        {
+            saved
         } else {
             let predecessor = self
                 .inner
@@ -528,8 +542,7 @@ impl WorkspaceManager {
         }
         let preparation = saved.git_preparation()?;
         if preparation.phase == WorkspacePhase::Unknown
-            || (preparation.phase == WorkspacePhase::Creating
-                && (intent.workspace.is_some() || saved.workspace_process.is_some()))
+            || (preparation.phase == WorkspacePhase::Creating && saved.workspace_process.is_some())
         {
             // A live or unproven Git writer defers dispatch. Refusing the
             // native start would incorrectly claim confirmed absence.
@@ -577,70 +590,6 @@ impl WorkspaceManager {
         }
         write_task_card(&preparation, saved.handoff.as_ref(), role, kind, task_md).await?;
         Ok((PathBuf::from(preparation.worktree_path), saved.handoff))
-    }
-
-    pub(crate) async fn probe_task_infra(
-        &self,
-        task: &str,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
-        let (probe, launch) = {
-            let store = self.inner.store.admission().await;
-            let Some(probe) = store.due_task_infra_probe(task, now_ms())? else {
-                return Ok(());
-            };
-            let launch = store.task_launch_binding(&probe.scope.task)?;
-            (probe, launch)
-        };
-        let outcome = async {
-            let registration = probe.registration.as_ref().ok_or_else(|| {
-                problem(
-                    ErrorCode::Unavailable,
-                    "Restore the Task's registered Project before retrying the local Workspace base",
-                )
-            })?;
-            if launch
-                .as_ref()
-                .is_some_and(|binding| !binding.matches_project(registration))
-            {
-                return Err(problem(
-                    ErrorCode::IdentityChanged,
-                    "Task Project checkout differs from its launch binding",
-                ));
-            }
-            let git = WorkspaceGit::new()?;
-            let base = launch
-                .as_ref()
-                .and_then(|launch| launch.base_oid.as_deref());
-            let branch = launch.as_ref().and_then(|launch| launch.branch.as_deref());
-            self.freeze_task_workspace(
-                    &git,
-                    &probe.scope,
-                    eliot_core::AttemptRole::Executor,
-                    registration,
-                    base,
-                    branch,
-                )
-                .await?;
-            crate::project_registration::verify_project_registration(registration)
-            .await
-        }
-        .await;
-        if *shutdown.borrow() {
-            return Ok(());
-        }
-        let failure = outcome.err().map(|error| {
-            let policy = SecretPolicy::new(self.inner.secrets.lock_recover().iter());
-            policy.redact_bounded(&error.message, 4096)
-        });
-
-        let events = self
-            .inner
-            .store
-            .settle_task_infra_probe(&probe, failure.as_deref())
-            .await?;
-        self.inner.bus.publish(&events);
-        Ok(())
     }
 
     async fn freeze_task_workspace(
@@ -764,45 +713,6 @@ impl WorkspaceManager {
             tip,
             comparison_base,
         })
-    }
-
-    /// Refresh the task card in an already prepared Workspace without
-    /// touching its Git or process custody. The Store/dispatcher owns the
-    /// revision and scope admission; this method only re-verifies the
-    /// retained Workspace identity before the no-follow atomic file update.
-    pub(crate) async fn refresh_task_workspace_card(
-        &self,
-        intent: &eliot_store::TaskRuntimeIntent,
-        kind: TaskKind,
-        task_md: &mut String,
-    ) -> Result<()> {
-        intent.scope.validate()?;
-        let workspace = intent.workspace.as_ref().ok_or_else(|| {
-            problem(
-                ErrorCode::SourceIntegrity,
-                "Task Workspace custody is missing",
-            )
-        })?;
-        if workspace.scope.execution_scope() != intent.scope.execution_scope()
-            || !workspace.ready
-            || workspace.state != "ready"
-        {
-            return Err(problem(
-                ErrorCode::StaleGeneration,
-                "Task Workspace is not ready for this Attempt",
-            ));
-        }
-        let preparation = workspace.git_preparation()?;
-        self.verify_ready_start(&WorkspaceGit::new()?, &preparation)
-            .await?;
-        write_task_card(
-            &preparation,
-            workspace.handoff.as_ref(),
-            workspace.attempt.role,
-            kind,
-            task_md,
-        )
-        .await
     }
 
     #[expect(

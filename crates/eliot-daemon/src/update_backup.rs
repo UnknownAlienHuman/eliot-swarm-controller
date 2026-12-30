@@ -341,34 +341,6 @@ fn no_update_backup_pending(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Every Task Runtime opens the journal for its original start before spawn.
-/// Restore and journal retirement preserve that evidence until a backup can
-/// account for the start, so an orphaned segment or marker also fences it.
-/// Whether any Runtime journal of this exact start exists. The Runtime writes
-/// it before the first native send, but only a binding-only journal proves
-/// that no native work began; a missing journal stays inconclusive.
-pub(crate) fn task_start_has_journal(
-    root: &Path,
-    start: &eliot_core::CommandScope,
-) -> Result<bool> {
-    let plugins = root.join("plugins");
-    let journal = Binding::from(start).path(&plugins)?;
-    let name = journal
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| restore_gap("Task start has no Runtime journal filename"))?;
-    for path in [
-        journal.clone(),
-        plugins.join(format!("{name}.1")),
-        plugins.join(format!("{name}{}", retention::RETIREMENT_SUFFIX)),
-        plugins.join(format!("{name}.quarantine")),
-    ] {
-        if existing_store_file(&path)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
 const BACKUP_MANIFEST_VERSION: u8 = 2;
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const CONFIG_FILE: &str = "config.toml";
@@ -1016,7 +988,6 @@ fn recover_runtime_journal(
     store: &Store,
 ) -> Result<()> {
     let retention_floor = store.retention_watermark()?;
-    let mut start = None;
     let mut closed = false;
     let mut identity = String::new();
     Journal::reconcile_restore(
@@ -1031,13 +1002,11 @@ fn recover_runtime_journal(
                         "journal filename differs from its binding ({identity})"
                     )));
                 }
-                (start, closed) = restore_runtime_binding(store, binding, &identity)?;
+                closed = restore_runtime_binding(store, binding, &identity)?;
                 Ok(None)
             }
             RestoreRecord::Command(command) => {
-                if !closed
-                    && !prove_runtime_command(store, binding, start.as_ref(), command, false)?
-                {
+                if !closed && !prove_runtime_command(store, binding, command, false)? {
                     return Err(restore_gap(format!(
                         "backup cannot prove original dispatch of {} ({identity}, operation {})",
                         command.method, command.op_id,
@@ -1046,11 +1015,16 @@ fn recover_runtime_journal(
                 Ok(None)
             }
             RestoreRecord::Source {
-                frame,
+                frame: _,
                 batch,
                 receipt,
             } => {
-                if matches!(receipt, SourceReceipt::Rejected) {
+                if matches!(receipt, SourceReceipt::Rejected)
+                    || matches!(
+                        binding.scope,
+                        eliot_core::ExecutionScope::TaskAttempt { .. }
+                    )
+                {
                     return Ok(None);
                 }
                 let range = receipt.acknowledged_range();
@@ -1068,13 +1042,10 @@ fn recover_runtime_journal(
                     // process custody. Leave any unacknowledged frame intact.
                     return Ok(None);
                 }
-                if let Some(ack) =
-                    runtime_source_ack(store, start.as_ref(), batch, frame)?.filter(|ack| {
-                        ack.last_seq <= high_water
-                            && range
-                                .is_none_or(|expected| expected == (ack.first_seq, ack.last_seq))
-                    })
-                {
+                if let Some(ack) = runtime_source_ack(store, batch)?.filter(|ack| {
+                    ack.last_seq <= high_water
+                        && range.is_none_or(|expected| expected == (ack.first_seq, ack.last_seq))
+                }) {
                     return Ok(Some(ack));
                 }
                 if let Some((first, last)) = range
@@ -1094,62 +1065,37 @@ fn recover_runtime_journal(
     )
 }
 
-fn restore_runtime_binding(
-    store: &Store,
-    binding: &Binding,
-    identity: &str,
-) -> Result<(Option<eliot_core::CommandScope>, bool)> {
-    use eliot_core::{AttemptStatus, ExecutionScope, NativeWorkEvidence};
-    if let ExecutionScope::AgentGeneration {
+fn restore_runtime_binding(store: &Store, binding: &Binding, identity: &str) -> Result<bool> {
+    let eliot_core::ExecutionScope::AgentGeneration {
         agent_id,
         generation,
     } = &binding.scope
-        && binding.start_rev.is_none()
-    {
-        let ended = store.get_agent(agent_id)?.is_some_and(|agent| {
-            agent.generation > *generation
-                || (agent.generation == *generation && agent.state.is_terminal())
-        });
-        let closed = ended && store.has_retired_runtime_custody(agent_id, *generation)?;
-        let start = store.generation_start_command(agent_id, *generation)?;
-        if start
-            .as_ref()
-            .is_some_and(|start| agent_start_matches(start, binding))
-            || (closed && start.is_none())
-        {
-            return Ok((None, closed));
-        }
+    else {
+        // Migration 249 ended the old Task writers before dropping their custody.
+        return Ok(true);
+    };
+    if binding.start_rev.is_some() {
         return Err(restore_gap(format!(
-            "backup is missing the original start binding ({identity})"
+            "Agent Runtime binding has a Task revision ({identity})"
         )));
     }
-    let start = prove_runtime_start(store, binding, identity)?;
-    let Some(intent) = start
+    let ended = store.get_agent(agent_id)?.is_some_and(|agent| {
+        agent.generation > *generation
+            || (agent.generation == *generation && agent.state.is_terminal())
+    });
+    let closed = ended && store.has_retired_runtime_custody(agent_id, *generation)?;
+    let start = store.generation_start_command(agent_id, *generation)?;
+    if start
         .as_ref()
-        .map(|scope| store.task_runtime_intent(scope))
-        .transpose()?
-        .flatten()
-    else {
-        return Ok((start, false));
-    };
-    let closed = match intent.attempt.status {
-        AttemptStatus::Lost => intent.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent,
-        AttemptStatus::Parked | AttemptStatus::Stopped => {
-            intent
-                .workspace
-                .is_some_and(|workspace| match workspace.stop_proof {
-                    Some(eliot_store::TaskStopProof::ProcessExited { identity, .. }) => {
-                        intent.process_identity.as_ref() == Some(&identity)
-                    }
-                    Some(eliot_store::TaskStopProof::ConfirmedAbsent { .. }) => {
-                        intent.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
-                    }
-                    None => false,
-                })
-        }
-        _ => false,
-    };
-    Ok((start, closed))
+        .is_some_and(|start| agent_start_matches(start, binding))
+        || (closed && start.is_none())
+    {
+        Ok(closed)
+    } else {
+        Err(restore_gap(format!(
+            "backup is missing the original start binding ({identity})"
+        )))
+    }
 }
 
 fn has_runtime_watermark(
@@ -1168,16 +1114,11 @@ fn has_runtime_watermark(
 fn runtime_batch_identity(batch: &Batch) -> (&str, &str) {
     match batch {
         Batch::Agent { batch, .. } | Batch::Child { batch, .. } => (&batch.source, &batch.batch_id),
-        Batch::Task(batch) => ("runtime", &batch.batch_id),
+        Batch::Task(batch) => ("legacy-task", &batch.batch_id),
     }
 }
 
-fn runtime_source_ack(
-    store: &Store,
-    start: Option<&eliot_core::CommandScope>,
-    batch: &Batch,
-    frame: u64,
-) -> Result<Option<eliot_core::BatchAck>> {
+fn runtime_source_ack(store: &Store, batch: &Batch) -> Result<Option<eliot_core::BatchAck>> {
     match batch {
         Batch::Agent { batch, refused } => store.restore_agent_source_ack(
             &eliot_store::PreparedSourceBatch::from_source_journal(batch.clone(), refused.clone())?,
@@ -1195,11 +1136,9 @@ fn runtime_source_ack(
             Some((agent_id, *generation)),
         ),
         Batch::Child { .. } => Err(restore_gap("Child source lacks an Agent producer binding")),
-        Batch::Task(batch) => store.restore_task_source_ack(
-            start.ok_or_else(|| restore_gap("Task journal lacks a Task start"))?,
-            batch.clone(),
-            frame,
-        ),
+        Batch::Task(_) => Err(restore_gap(
+            "Task Runtime journal recovery is no longer supported",
+        )),
     }
 }
 
@@ -1215,50 +1154,17 @@ fn validate_runtime_journal(path: &Path) -> Result<()> {
     return validate_private_file(path);
 }
 
-fn prove_runtime_start(
-    store: &Store,
-    binding: &Binding,
-    identity: &str,
-) -> Result<Option<eliot_core::CommandScope>> {
-    use eliot_core::ExecutionScope;
-    match (&binding.scope, binding.start_rev) {
-        (
-            ExecutionScope::AgentGeneration {
-                agent_id,
-                generation,
-            },
-            None,
-        ) => {
-            if store
-                .generation_start_command(agent_id, *generation)?
-                .is_some_and(|start| agent_start_matches(&start, binding))
-            {
-                return Ok(None);
-            }
-        }
-        (
-            ExecutionScope::TaskAttempt {
-                task_id,
-                r#gen,
-                attempt_id,
-            },
-            Some(rev),
-        ) => {
-            let scope = eliot_core::CommandScope {
-                op_id: binding.start_op_id.clone(),
-                task: task_id.clone(),
-                rev,
-                r#gen: *r#gen,
-                attempt_id: attempt_id.clone(),
-            };
-            if store.task_runtime_intent(&scope)?.is_some_and(|intent| {
-                intent.intent_kind == eliot_store::TaskIntentKind::Start
-                    && intent.dispatch_state != eliot_store::TaskDispatchState::Planned
-            }) {
-                return Ok(Some(scope));
-            }
-        }
-        _ => {}
+fn prove_runtime_start(store: &Store, binding: &Binding, identity: &str) -> Result<()> {
+    if let eliot_core::ExecutionScope::AgentGeneration {
+        agent_id,
+        generation,
+    } = &binding.scope
+        && binding.start_rev.is_none()
+        && store
+            .generation_start_command(agent_id, *generation)?
+            .is_some_and(|start| agent_start_matches(&start, binding))
+    {
+        return Ok(());
     }
     Err(restore_gap(format!(
         "backup is missing the original start binding ({identity})"
@@ -1276,209 +1182,43 @@ fn agent_start_matches(start: &eliot_core::Command, binding: &Binding) -> bool {
 fn prove_runtime_command(
     store: &Store,
     binding: &Binding,
-    start: Option<&eliot_core::CommandScope>,
     command: &journal::Sending,
     terminal: bool,
 ) -> Result<bool> {
-    use eliot_core::{CommandState, ExecutionScope};
-    use eliot_store::{TaskDispatchState, TaskIntentKind};
-    if let ExecutionScope::AgentGeneration {
+    let eliot_core::ExecutionScope::AgentGeneration {
         agent_id,
         generation,
     } = &binding.scope
-    {
-        return Ok(store.get_command(&command.op_id)?.is_some_and(|record| {
-            let method_matches = match command.method.as_str() {
-                "agent.start"
-                | "native.unarchive"
-                | "agent.start.continue"
-                | "runtime.deadline.daemon_loss" => {
-                    record.id == binding.start_op_id
-                        && matches!(record.verb.as_str(), "launch" | "resume")
-                }
-                "agent.stop" => record.verb == "stop",
-                "agent.command" => !matches!(record.verb.as_str(), "launch" | "resume"),
-                // These are local consequences of an admitted send. Proving
-                // the dispatch keeps its journal intent without settling it.
-                "runtime.deadline.interrupt" | "runtime.deadline.unbound_turn" => {
-                    record.verb == "send"
-                }
-                _ => false,
-            };
-            method_matches
-                && record.target.as_ref() == Some(agent_id)
-                && record.generation == Some(*generation)
-                && if terminal {
-                    record.state == CommandState::Applied && record.outcome.is_some()
-                } else {
-                    !matches!(record.state, CommandState::Accepted | CommandState::Queued)
-                }
-        }));
-    }
-    let Some(start) = start else { return Ok(false) };
-    let witnessed = |state| {
-        if terminal {
-            matches!(
-                state,
-                TaskDispatchState::Applied | TaskDispatchState::ConfirmedAbsent
-            )
-        } else {
-            !matches!(
-                state,
-                TaskDispatchState::Planned | TaskDispatchState::Superseded
-            )
-        }
-    };
-    if command.method == "task.initial_send" {
-        if let Some(rev) = command.rev
-            && store.prove_task_initial_turn_retry(
-                start,
-                &command.op_id,
-                rev,
-                command.digest(),
-                terminal,
-            )?
-        {
-            return Ok(true);
-        }
-        if let Some(rev) = command.rev
-            && let Some(proven) = store.prove_task_correction_dispatch(
-                start,
-                &command.op_id,
-                rev,
-                command.digest(),
-                terminal,
-            )?
-        {
-            return Ok(proven);
-        }
-        return Ok(store.task_runtime_intent(start)?.is_some_and(|intent| {
-            intent.initial_turn_op_id.as_ref() == Some(&command.op_id)
-                && intent.initial_turn_state.is_some_and(witnessed)
-        }));
-    }
-    // Prove the original intent and rebuild its exact native parameters.
-    // The sending frame itself does not prove a terminal turn outcome.
-    if command.method == "turn/interrupt" {
-        let Some(rev) = command.rev else {
-            return Ok(false);
-        };
-        let Some(start_intent) = store.task_runtime_intent(start)? else {
-            return Ok(false);
-        };
-        let Some(thread_id) = start_intent.native_ref.as_deref() else {
-            return Ok(false);
-        };
-        let turn_id = if let Some(admission) =
-            store.task_turn_admission(&start.task, &command.op_id)?
-        {
-            let Some(turn) = admission.interrupt_turn(start, rev) else {
-                return Ok(false);
-            };
-            if terminal {
-                let receipt = store.task_turn_control_receipt(&admission, None)?;
-                if receipt.terminal_outcome.is_none()
-                    && receipt.state == eliot_core::api::TaskTurnControlState::Unknown
-                {
-                    return Ok(false);
-                }
-            }
-            turn.to_owned()
-        } else if let Some((kind, fact_rev, data)) =
-            store.restore_task_source_fact(start, &command.op_id)?
-        {
-            if kind != "turn.notice" {
-                return Ok(false);
-            }
-            match data["code"].as_str() {
-                Some("task_budget_wall_exhausted" | "runtime_deadline") if rev == fact_rev => {}
-                Some("task_shutdown_interrupt") => {
-                    let scope = eliot_core::CommandScope {
-                        op_id: command.op_id.clone(),
-                        rev,
-                        ..start.clone()
-                    };
-                    if serde_json::from_value::<eliot_core::CommandScope>(data["stop"].clone())
-                        .ok()
-                        .as_ref()
-                        != Some(&scope)
-                        || !store.task_runtime_intent(&scope)?.is_some_and(|intent| {
-                            intent.intent_kind == TaskIntentKind::Stop
-                                && witnessed(intent.dispatch_state)
-                        })
-                    {
-                        return Ok(false);
-                    }
-                }
-                _ => return Ok(false),
-            }
-            let Some(turn) = data["turn_id"].as_str().filter(|turn| !turn.is_empty()) else {
-                return Ok(false);
-            };
-            turn.to_owned()
-        } else {
-            // Early Task shutdowns journaled the native interrupt without
-            // a retained stop notice. Retire one only after the exact
-            // stopped Runtime and its bound turn have terminal evidence.
-            let scope = eliot_core::CommandScope {
-                op_id: command.op_id.clone(),
-                rev,
-                ..start.clone()
-            };
-            let Some(stop) = store.task_runtime_intent(&scope)? else {
-                return Ok(false);
-            };
-            let Some(turn) = stop.turn_id.as_deref() else {
-                return Ok(false);
-            };
-            if !terminal
-                    || stop.intent_kind != TaskIntentKind::Stop
-                    || stop.dispatch_state != TaskDispatchState::ConfirmedAbsent
-                    || stop.attempt.status != eliot_core::AttemptStatus::Stopped
-                    || stop.native_ref.as_deref() != Some(thread_id)
-                    || stop.process_identity != start_intent.process_identity
-                    || !stop.workspace.as_ref().is_some_and(|workspace| {
-                        matches!(&workspace.stop_proof, Some(eliot_store::TaskStopProof::ProcessExited { identity, .. })
-                            if stop.process_identity.as_ref() == Some(identity))
-                    })
-                    || !store.task_runtime_interrupted_turn(start, turn)?
-                {
-                    return Ok(false);
-                }
-            turn.to_owned()
-        };
-        let expected = journal::digest(&serde_json::json!({
-            "threadId": thread_id,
-            "turnId": turn_id,
-        }))?;
-        return Ok(expected == *command.digest());
-    }
-    let Some(rev) = command.rev else {
+    else {
         return Ok(false);
     };
-    if command.method == "task.turn_control" {
-        let Some(admission) = store.task_turn_admission(&start.task, &command.op_id)? else {
-            return Ok(false);
-        };
-        return Ok(admission.proves_dispatch(start, rev, command.digest())
-            && (!terminal
-                || store.task_turn_control_receipt(&admission, None)?.state
-                    != eliot_core::api::TaskTurnControlState::Unknown));
-    }
-    let scope = eliot_core::CommandScope {
-        op_id: command.op_id.clone(),
-        rev,
-        ..start.clone()
+    let Some(record) = store.get_command(&command.op_id)? else {
+        return Ok(false);
     };
-    let kind = match command.method.as_str() {
-        "task.start" => TaskIntentKind::Start,
-        "task.stop" => TaskIntentKind::Stop,
-        "task.revision_changed" => TaskIntentKind::RevisionChanged,
-        _ => return Ok(false),
+    let method_matches = match command.method.as_str() {
+        "agent.start"
+        | "native.unarchive"
+        | "agent.start.continue"
+        | "runtime.deadline.daemon_loss" => {
+            record.id == binding.start_op_id && matches!(record.verb.as_str(), "launch" | "resume")
+        }
+        "agent.stop" => record.verb == "stop",
+        "agent.command" => !matches!(record.verb.as_str(), "launch" | "resume"),
+        "runtime.deadline.interrupt" | "runtime.deadline.unbound_turn" => record.verb == "send",
+        _ => false,
     };
-    Ok(store
-        .task_runtime_intent(&scope)?
-        .is_some_and(|intent| intent.intent_kind == kind && witnessed(intent.dispatch_state)))
+    let state_matches = if terminal {
+        record.state == eliot_core::CommandState::Applied && record.outcome.is_some()
+    } else {
+        !matches!(
+            record.state,
+            eliot_core::CommandState::Accepted | eliot_core::CommandState::Queued
+        )
+    };
+    Ok(method_matches
+        && record.target.as_deref() == Some(agent_id)
+        && record.generation == Some(*generation)
+        && state_matches)
 }
 
 fn runtime_journal_name(name: &str) -> bool {
@@ -2219,6 +1959,77 @@ fn io_error(context: &str, error: std::io::Error) -> Error {
 #[cfg(test)]
 mod backup_config_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closed_task_journal_survives_restore_until_retention_expires() {
+        crate::register_test_harness_metadata();
+        let dir = tempfile::tempdir().unwrap();
+        let data = DataDir::open(dir.path().join("data")).unwrap();
+        let root = data.path();
+        let db = root.join("eliot.db");
+        let mut store = Store::open(&db).unwrap();
+        let id = || ulid::Ulid::generate().to_string();
+        let backup = id();
+        let manifest = StoreBackupManifest::read_snapshot(&db).unwrap();
+        replace_file_atomically(
+            root,
+            &backup_manifest_name(&backup),
+            &serde_json::to_vec(&manifest).unwrap(),
+            true,
+        )
+        .unwrap();
+        replace_file_atomically(root, RUNTIME_RESTORE, backup.as_bytes(), true).unwrap();
+        let plugins =
+            crate::platform::data_dir::ensure_private_data_dir(root.join("plugins")).unwrap();
+        let scope = eliot_core::CommandScope {
+            task: id(),
+            attempt_id: id(),
+            op_id: id(),
+            r#gen: 1,
+            rev: 1,
+        };
+        let binding = Binding::from(&scope);
+        let path = binding.path(&plugins).unwrap();
+        let journal = Journal::open(path.clone(), binding, true)
+            .await
+            .unwrap()
+            .unwrap();
+        journal
+            .begin(id(), Some(1), "task.input", &serde_json::json!({}))
+            .await
+            .unwrap();
+        journal
+            .source(
+                Batch::Task(eliot_core::TaskSourceBatch {
+                    scope,
+                    batch_id: id(),
+                    cursor: None,
+                    events: Vec::new(),
+                }),
+                [1; 32],
+            )
+            .await
+            .unwrap();
+        drop(journal);
+        let policy = eliot_core::SecretPolicy::default();
+        recover_runtime_restore(root, &mut store, &policy).unwrap();
+        assert!(!root.join(RUNTIME_RESTORE).exists());
+        let handle = std::sync::Arc::new(crate::rpc_latency::StoreLock::new(
+            store,
+            ProjectionReaders::new(db),
+        ));
+        for age in [i64::MAX, 0] {
+            sweep_runtime_retention(
+                root,
+                &handle,
+                &mut RuntimeRetention::default(),
+                age,
+                &policy,
+            )
+            .unwrap();
+            assert_eq!(path.exists(), age > 0);
+        }
+    }
 
     #[test]
     fn stale_update_sweep_removes_only_unreferenced_orphan_sidecars() {

@@ -31,6 +31,20 @@ pub(crate) fn applicable_holds(
 ) -> Result<BTreeMap<String, ProviderHold>> {
     let mut holds = get_many(connection, &applicable_scopes(connection, agent)?)?;
     holds.retain(|_, hold| hold_applies_to_harness(hold, &agent.harness));
+    // Routing previews use a placeholder Agent id without the Task workspace.
+    if !holds.is_empty()
+        && let Some(own) = db!(connection
+            .query_row(
+                "SELECT h.scope FROM agents g JOIN task_attempts a ON a.attempt_id=g.attempt_id
+             JOIN provider_holds h ON h.task_probe_op=a.start_op_id
+             WHERE g.id=?1 AND g.workspace IS ?2",
+                params![parse_agent_id(&agent.id)?, agent.workspace],
+                |row| row.get::<_, String>(0),
+            )
+            .optional())
+    {
+        holds.remove(&own);
+    }
     Ok(holds)
 }
 

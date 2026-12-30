@@ -736,9 +736,9 @@ macro_rules! swarm_methods {
             TaskMove: "task.move", $crate::api::TaskMoveRequest => $crate::api::TaskControlResponse,
                 true, [Owner], true, 30, direct task_move(request, principal),
                 checked, "Replace a Task executor at its expected revision, optionally selecting a route. Omit route_id to use policy. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"route_id":"route-1"};
-            TaskSteer: "task.steer", $crate::api::TaskSteerRequest => $crate::api::TaskTurnControlReceipt,
+            TaskSteer: "task.steer", $crate::api::TaskSteerParams => $crate::api::TaskTurnControlReceipt,
                 true, [Owner, RemoteManager, Agent], true, 40, direct task_steer(request, principal),
-                checked, "Steer the exact live turn of the expected Task Attempt. Read the original operation with task.turn_control.get.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"text":"Focus on the failing check."};
+                checked, "Steer the assigned Agent like a chat. Harnesses without live steer take the text next turn. Set interrupt=true to interrupt and send now.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"text":"Focus on the failing check."};
             TaskInterrupt: "task.interrupt", $crate::api::TaskInterruptRequest => $crate::api::TaskTurnControlReceipt,
                 true, [Owner, RemoteManager, Agent], true, 40, direct task_interrupt(request, principal),
                 checked, "Interrupt the exact live turn of the expected Task Attempt. The Task remains eligible to continue.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gen":1,"attempt_id":$crate::api::discovery::EXAMPLE_ID};
@@ -1174,6 +1174,7 @@ macro_rules! define_methods {
 }
 
 swarm_methods!(define_methods);
+impl_checked_method!(checked, super::TaskSteerRequest => super::TaskTurnControlReceipt, TaskSteer);
 
 /// Unknown methods are classified conservatively by the transport.
 pub fn is_read_only(name: &str) -> bool {

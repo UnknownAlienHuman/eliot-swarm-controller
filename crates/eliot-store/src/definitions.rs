@@ -680,8 +680,12 @@ pub(super) fn resolve_route(
             .iter()
             .find(|route| route.id == original.route_id)
         {
-            // A restricted provider probe carries the original Task profile revision.
-            if agent.is_automatic_provider_probe()
+            // Task profiles are bound before executable discovery fills in cmd.
+            // Their Agents and provider probes keep that configured revision.
+            if (agent.is_automatic_provider_probe()
+                || (original.process_profile_rev != process_profile_rev
+                    && task_attempts::agent_task_scope_on(conn, parse_agent_id(&agent.id)?)?
+                        .is_some()))
                 && original.harness == agent.harness
                 && original.process_profile_id == agent.profile
                 && model == Some(original.model.as_str())

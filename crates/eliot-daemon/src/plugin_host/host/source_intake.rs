@@ -6,10 +6,9 @@
 //! ownership stay with super; actor lifecycle lives in actor.
 
 use super::{
-    AgentKey, Bus, EventSource, HostState, PluginConnection, RPC_GRACE, StoreHandle,
-    TaskSourceReaderExit, deadline, fence_runtime_generation, late_batch_error, record_source_gap,
-    record_store_batch_rejection, redact_native_error, redact_source_gap, safe_cause_code,
-    signal_progress, source_state_binding,
+    AgentKey, Bus, EventSource, HostState, PluginConnection, RPC_GRACE, StoreHandle, deadline,
+    fence_runtime_generation, late_batch_error, record_source_gap, record_store_batch_rejection,
+    redact_native_error, redact_source_gap, safe_cause_code, signal_progress, source_state_binding,
 };
 use super::{native_children, source_handoff};
 use crate::rpc_latency::StoreChecks as _;
@@ -17,16 +16,12 @@ use eliot_core::ErrorCode;
 
 use crate::command_guard::{CommandGuardPolicy, CommandGuardRequest, REQUEST_FIELD};
 use crate::common::{OrJsonError, now_ms, secure_eq};
-use crate::git_monitor::GitProbe;
 use crate::monitor::Monitoring;
 
 use eliot_core::limits::{
     MAX_TOOL_BATCHES_PER_GROUP, MAX_TOOL_EVENTS_PER_BATCH, MAX_TOOL_GROUP_BYTES,
 };
-use eliot_core::{
-    CommandScope, Error, PermissionRefusal, Result, SecretPolicy, SourceBatch, SourceGap,
-    TaskSourceBatch,
-};
+use eliot_core::{Error, PermissionRefusal, Result, SecretPolicy, SourceBatch, SourceGap};
 use eliot_plugin::RpcRequest;
 use eliot_plugin::peer::journal;
 use eliot_plugin::protocol::{
@@ -34,10 +29,7 @@ use eliot_plugin::protocol::{
 };
 use eliot_plugin::sync::LockExt;
 use eliot_plugin::turn_preview::{PUT as PUT_PREVIEW, TurnPreviewChunk};
-use eliot_store::{
-    BatchCommit, PreparedSourceBatch, PreparedTaskSourceBatch, ReadyToolBatch, TaskTurnCapture,
-    family_for_kind,
-};
+use eliot_store::{BatchCommit, PreparedSourceBatch, ReadyToolBatch, family_for_kind};
 use serde_json::{Value, json};
 
 use std::collections::HashMap;
@@ -241,90 +233,38 @@ impl ReadyToolBatches {
     }
 }
 
-/// The authenticated source owned by a TaskAttempt. Unlike the legacy Agent
-/// source, a Task runtime has no Agent-generation fallback.
-pub(super) struct TaskEventSource {
-    pub(super) store: StoreHandle,
-    pub(super) bus: Bus,
-    pub(super) source_credentials: Arc<[String]>,
-    pub(super) state: Weak<HostState>,
-    pub(super) runtime: CommandScope,
-    pub(super) expected_credential: String,
-    pub(super) journal: journal::Journal,
-    pub(super) reader_exit: tokio::sync::watch::Sender<Option<TaskSourceReaderExit>>,
+fn runtime_progress_turn(params: &Value) -> Result<&str> {
+    params["turn_id"]
+        .as_str()
+        .filter(|turn| eliot_core::api::valid_preview_id(turn))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "Runtime progress requires an exact native turn",
+            )
+        })
 }
 
-pub(super) enum IntakeSource {
-    Agent(Box<EventSource>),
-    Task(TaskEventSource),
-}
-
-impl From<EventSource> for IntakeSource {
-    fn from(source: EventSource) -> Self {
-        Self::Agent(Box::new(source))
-    }
-}
-
-impl From<TaskEventSource> for IntakeSource {
-    fn from(source: TaskEventSource) -> Self {
-        Self::Task(source)
-    }
-}
-
-pub(super) async fn serve_plugin_requests<S>(mut connection: PluginConnection, source: S)
-where
-    S: Into<IntakeSource>,
-{
-    let source = source.into();
-    let stream_order = match &source {
-        IntakeSource::Agent(source) => source
-            .state
-            .upgrade()
-            .map(|host| host.tool_batches.stream_order(&source.key)),
-        IntakeSource::Task(_) => None,
-    };
+pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, source: EventSource) {
+    let stream_order = source
+        .state
+        .upgrade()
+        .map(|host| host.tool_batches.stream_order(&source.key));
     let client = connection.client();
-    let mut unsettled_source = false;
-    let mut reply_failed = false;
     while let Some(request) = connection.next_request().await {
         let request_id = request.id.clone();
         let reply_deadline = deadline();
-        let (result, unsettled) = match &source {
-            IntakeSource::Agent(source) => {
-                dispatch_agent_request(source, request, reply_deadline, stream_order.as_deref())
-                    .await
-            }
-            IntakeSource::Task(source) => {
-                dispatch_task_request(source, request, reply_deadline).await
-            }
-        };
-        let credentials = match &source {
-            IntakeSource::Agent(source) => source.source_credentials.as_ref(),
-            IntakeSource::Task(source) => source.source_credentials.as_ref(),
-        };
-        let result = result.map_err(|error| redact_native_error(error, credentials));
+        let (result, unsettled) =
+            dispatch_agent_request(&source, request, reply_deadline, stream_order.as_deref()).await;
+        let result =
+            result.map_err(|error| redact_native_error(error, source.source_credentials.as_ref()));
         let replied = client.respond(request_id, result).await;
-        reply_failed |= replied.is_err();
         if unsettled || (replied.is_err() && !client.reader_closed()) {
-            unsettled_source = true;
             let _ = client.close_input(Instant::now() + RPC_GRACE).await;
             break;
         }
     }
-    if let IntakeSource::Task(source) = &source {
-        if let Some(state) = source.state.upgrade() {
-            state.monitoring.detach_task_progress(&source.runtime);
-        }
-        let exit = if !unsettled_source && !reply_failed && client.reader_drained() {
-            TaskSourceReaderExit::Drained
-        } else {
-            TaskSourceReaderExit::Unsettled
-        };
-        source.reader_exit.send_replace(Some(exit));
-    }
-    if let IntakeSource::Agent(source) = &source
-        && let Some(state) = source.state.upgrade()
-    {
+    if let Some(state) = source.state.upgrade() {
         fence_runtime_generation(&state, &source.key);
         signal_progress(&state);
     }
@@ -710,79 +650,6 @@ async fn dispatch_agent_request(
     (result, unsettled)
 }
 
-async fn dispatch_task_request(
-    source: &TaskEventSource,
-    request: RpcRequest,
-    reply_deadline: Instant,
-) -> (Result<Value>, bool) {
-    let method = request.method.clone();
-    let request_deadline = if method == "events.put" {
-        reply_deadline - RPC_GRACE
-    } else {
-        reply_deadline
-    };
-    let params = authenticate_plugin_params(request.params, &source.expected_credential);
-    let result = match params {
-        Err(error) => Err(error),
-        Ok(_) if method == journal::CAPACITY_REPORT => {
-            report_journal_full(
-                &source.store,
-                &source.journal,
-                &source.runtime.execution_scope(),
-                request_deadline,
-            )
-            .await
-        }
-        Ok(params) if method == "runtime.progress" => note_task_runtime_progress(source, &params),
-        Ok(_) if method != "events.put" => Err(Error::new(
-            ErrorCode::Unsupported,
-            "Task plugin host callback is unsupported",
-        )),
-        Ok(params) => {
-            let mut exact_secrets = source.source_credentials.to_vec();
-            if let Some(state) = source.state.upgrade() {
-                exact_secrets.extend(state.secrets.lock_recover().iter().cloned());
-            }
-            put_task_events(source, params, &exact_secrets, request_deadline).await
-        }
-    };
-    let unsettled = result
-        .as_ref()
-        .is_err_and(|error| error.code == ErrorCode::Unknown);
-    (result, unsettled)
-}
-
-fn runtime_progress_turn(params: &Value) -> Result<&str> {
-    params["turn_id"]
-        .as_str()
-        .filter(|turn| eliot_core::api::valid_preview_id(turn))
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "Runtime progress requires an exact native turn",
-            )
-        })
-}
-
-fn note_task_runtime_progress(source: &TaskEventSource, params: &Value) -> Result<Value> {
-    let turn = runtime_progress_turn(params)?;
-    let scope: CommandScope = serde_json::from_value(params["scope"].clone())
-        .map_err(|_| Error::new(ErrorCode::Invalid, "Task progress has no command scope"))?;
-    scope.validate()?;
-    if scope.execution_scope() != source.runtime.execution_scope() {
-        return Err(Error::new(
-            ErrorCode::ScopeMismatch,
-            "Task progress is outside the Runtime execution scope",
-        ));
-    }
-    if let Some(state) = source.state.upgrade() {
-        state
-            .monitoring
-            .note_task_turn_progress(&source.runtime, scope, turn);
-    }
-    Ok(Value::Bool(true))
-}
-
 async fn report_journal_full(
     store: &StoreHandle,
     journal: &journal::Journal,
@@ -830,206 +697,6 @@ fn authenticate_plugin_params(params: Value, expected_credential: &str) -> Resul
             "plugin credential is invalid",
         ))
     }
-}
-
-async fn put_task_events(
-    source: &TaskEventSource,
-    params: Value,
-    exact_secrets: &[String],
-    until: Instant,
-) -> Result<Value> {
-    let runtime = &source.runtime;
-    runtime.validate()?;
-    let digest = journal::digest(&params)?;
-    let batch: TaskSourceBatch = serde_json::from_value(params)
-        .map_err(|_| Error::new(ErrorCode::Invalid, "Task events.put params are malformed"))?;
-    batch.scope.validate()?;
-    if batch.scope.task != runtime.task
-        || batch.scope.r#gen != runtime.r#gen
-        || batch.scope.attempt_id != runtime.attempt_id
-    {
-        return Err(Error::new(
-            ErrorCode::ScopeMismatch,
-            "Task events.put scope does not match the retained runtime",
-        ));
-    }
-    let Some(frame) = source
-        .journal
-        .task_source_frame(runtime.into(), digest)
-        .await?
-    else {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Task events.put does not match a pending batch in the retained Runtime journal",
-        ));
-    };
-
-    // The same exact-turn pulse covers attached pre-upgrade publishers.
-    // Never count journal recovery after process exit as live activity.
-    if let Some(state) = source.state.upgrade() {
-        for event in &batch.events {
-            if let Some(turn) = event.data["turn_id"]
-                .as_str()
-                .or_else(|| event.data["boundary_turn_id"].as_str())
-                .filter(|turn| eliot_core::api::valid_preview_id(turn))
-            {
-                state
-                    .monitoring
-                    .note_task_turn_progress(runtime, batch.scope.clone(), turn);
-            }
-        }
-    }
-    // Freeze F at the live boundary. The transaction rechecks the turn
-    // before using the capture, including after a concurrent scope change.
-    let turn_capture = if let Some(turn_id) = batch
-        .events
-        .iter()
-        .find(|event| event.kind == "turn.completed")
-        .and_then(|event| event.data.get("turn_id").and_then(Value::as_str))
-        && let Some(state) = source.state.upgrade()
-    {
-        task_turn_capture(
-            &state.projection_readers,
-            runtime,
-            &batch.scope,
-            turn_id,
-            until - RPC_GRACE,
-        )
-        .await
-    } else {
-        None
-    };
-    let batch_id = batch.batch_id.clone();
-    let prepared = match PreparedTaskSourceBatch::from_frame(runtime, batch, exact_secrets, frame) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            log_task_batch_refusal_once(
-                &source.state,
-                runtime,
-                frame,
-                &batch_id,
-                &error,
-                &source.source_credentials,
-            );
-            return Err(error);
-        }
-    };
-    let change = match timeout_at(
-        until,
-        commit_task_source(&source.store, prepared, turn_capture),
-    )
-    .await
-    {
-        Ok(change) => change,
-        Err(_) => Err(Error::new(
-            ErrorCode::Busy,
-            "Store lock deadline elapsed for Task events.put",
-        )),
-    }
-    .map_err(|error| {
-        if error.failure_where.as_deref() == Some(eliot_core::STORE_WRITER_RECOVERING) {
-            error.with_code(ErrorCode::Unavailable)
-        } else {
-            error
-        }
-    });
-    let change = match change {
-        Ok(change) => change,
-        Err(error) => {
-            if !matches!(
-                error.code,
-                ErrorCode::Unknown | ErrorCode::Busy | ErrorCode::Unavailable
-            ) {
-                log_task_batch_refusal_once(
-                    &source.state,
-                    runtime,
-                    frame,
-                    &batch_id,
-                    &error,
-                    &source.source_credentials,
-                );
-            }
-            return Err(error);
-        }
-    };
-    source.bus.publish(&change.events);
-    batch_ack(change.value, digest)
-}
-
-pub(super) async fn commit_task_source(
-    store: &StoreHandle,
-    prepared: PreparedTaskSourceBatch<'_>,
-    capture: Option<TaskTurnCapture>,
-) -> Result<eliot_store::Change<eliot_core::BatchAck>> {
-    if prepared.progress_only() {
-        return store.read(|reader| reader.task_progress_ack(&prepared));
-    }
-    store.apply((prepared, capture)).await
-}
-
-/// One daemon log line per refused Task frame, with the error and the Attempt.
-/// Retries of the same journal frame stay silent after the first refusal.
-fn log_task_batch_refusal_once(
-    state: &Weak<HostState>,
-    runtime: &CommandScope,
-    frame: u64,
-    batch_id: &str,
-    error: &Error,
-    credentials: &Arc<[String]>,
-) {
-    let fresh = state.upgrade().is_none_or(|host| {
-        host.task_refused_frames
-            .lock_recover()
-            .insert((runtime.op_id.clone(), frame))
-    });
-    if !fresh {
-        return;
-    }
-    let frame_text = frame.to_string();
-    crate::logging::record(
-        &SecretPolicy::new(credentials.iter()),
-        "task.events_put_refused",
-        &[
-            ("task_id", runtime.task.as_str()),
-            ("attempt", runtime.attempt_id.as_str()),
-            ("frame", frame_text.as_str()),
-            ("batch_id", batch_id),
-        ],
-        Some(error),
-    );
-}
-
-/// Capture only for the exact admitted turn. Missing or late evidence remains incomplete.
-pub(crate) async fn task_turn_capture(
-    readers: &Arc<eliot_store::ProjectionReaders>,
-    runtime: &CommandScope,
-    scope: &CommandScope,
-    turn_id: &str,
-    until: Instant,
-) -> Option<TaskTurnCapture> {
-    let runtime = runtime.clone();
-    let scope = scope.clone();
-    let turn = turn_id.to_owned();
-    let (turn_op_id, path, project_check_required) = timeout_at(
-        until,
-        crate::common::read_snapshot(readers, move |store| {
-            store.task_turn_capture_boundary(&runtime, &scope, &turn)
-        }),
-    )
-    .await
-    .ok()?
-    .ok()??;
-    let probe = GitProbe::new().ok()?;
-    let fingerprint = timeout_at(until, probe.task_turn_fingerprint(&path))
-        .await
-        .ok()?
-        .ok()??;
-    Some(TaskTurnCapture {
-        turn_id: turn_id.to_owned(),
-        turn_op_id,
-        fingerprint,
-        project_check_required,
-    })
 }
 
 fn batch_ack(ack: eliot_core::BatchAck, digest: [u8; 32]) -> Result<Value> {
@@ -1686,286 +1353,4 @@ async fn persist_rejected_batch_gap(
         }
     }
     false
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
-    use tokio::io::AsyncWriteExt;
-    use tokio::sync::watch;
-
-    crate::register_test_harness_metadata();
-    let root = std::env::temp_dir().join(format!("swarm-task-ack-{}", ulid::Ulid::generate()));
-    std::fs::create_dir(&root).unwrap();
-    let path = root.join("eliot.db");
-    use eliot_core::api::{
-        AccountDefinition, RouteDefinition, RoutesDefinition, SUPPORTED_HARNESSES,
-        TaskCreateRequest, TaskDefinition, WorkflowDefinition, process_profile_revision,
-    };
-    use eliot_core::{AttemptRole, ProcessIdentity, WorkspacePreparationInput};
-    use eliot_store::{ProjectRegistrationInput, SettingsRouteUpdate, TaskClaimInput};
-    use serde_json::json;
-
-    let id = || ulid::Ulid::generate().to_string();
-    let at = now_ms();
-    let mut store = eliot_store::Store::open(&path).unwrap();
-    let mut workflow = WorkflowDefinition::default();
-    workflow.gate.claim = "auto".into();
-    let harness = SUPPORTED_HARNESSES[0];
-    let routes = RoutesDefinition {
-        account: [(
-            "fixture".into(),
-            AccountDefinition {
-                max_live: 1,
-                reserve: 0,
-            },
-        )]
-        .into(),
-        route: vec![RouteDefinition {
-            id: "fixture".into(),
-            harness: harness.into(),
-            model: "fixture".into(),
-            family: "fixture".into(),
-            account: "fixture".into(),
-            priority: 0,
-            fallback: vec![],
-            price: json!("unknown"),
-            verified_version: "1.0.0".into(),
-            legacy_profile: None,
-        }],
-        ..RoutesDefinition::default()
-    };
-    let binding = routes.route[0].binding(1, process_profile_revision(&json!({}), None).unwrap());
-    store
-        .bootstrap_definitions(
-            Some(&workflow),
-            Some(SettingsRouteUpdate {
-                expected_rev: 0,
-                definition: routes,
-            }),
-            false,
-            None,
-        )
-        .unwrap();
-    let project = "fixture-project";
-    let checkout = root.to_string_lossy().into_owned();
-    store
-        .upsert_project_registration(
-            "owner",
-            &ProjectRegistrationInput {
-                id: project.into(),
-                checkout: checkout.clone(),
-                repo_common_dir: checkout.clone(),
-                git: None,
-                profiles: vec!["fixture".into()],
-                actions: vec![],
-                ..Default::default()
-            },
-            at,
-        )
-        .unwrap();
-    let readers = eliot_store::ProjectionReaders::new(path.clone());
-    readers
-        .bind_task_routing(
-            &store,
-            Ok(serde_json::from_value(json!({"default":["fixture"]})).unwrap()),
-        )
-        .unwrap();
-    let create = TaskCreateRequest {
-        id: id(),
-        definition: TaskDefinition {
-            project_id: project.into(),
-            source_request: "fixture".into(),
-            goal: "fixture".into(),
-            criteria: vec!["fixture: record one event".into()],
-            scope: vec![],
-            constraints: vec![],
-            required_sources: vec![],
-            checks: vec![],
-            kind: serde_json::from_value(json!("report")).unwrap(),
-            mode: Default::default(),
-            class: None,
-            review: Some(false),
-            depends: vec![],
-        },
-    };
-    store
-        .create_task("owner", &create, Ok(()), &Default::default(), at)
-        .unwrap();
-    let claim = store
-        .claim_task(
-            &TaskClaimInput {
-                task_id: create.id.clone(),
-                expected_rev: 1,
-                op_id: id(),
-                attempt_id: id(),
-                route_binding: Some(binding),
-                prior_routes: vec![],
-                external_blockers: vec![],
-            },
-            at,
-        )
-        .unwrap()
-        .value;
-    assert!(claim.attempt.is_some(), "{claim:?}");
-    let (runtime, _) = store
-        .next_task_runtime_intent(&create.id, at)
-        .unwrap()
-        .unwrap();
-    let prep = WorkspacePreparationInput {
-        project: project.into(),
-        repo_path: checkout.clone(),
-        repo_common_dir: checkout,
-        requested_branch: runtime.workspace_branch(AttemptRole::Executor),
-        base_ref: None,
-        base_oid: "a".repeat(40),
-        worktree_path: root.join("task").to_string_lossy().into_owned(),
-        frozen_setup: vec![],
-        generated: None,
-    };
-    store
-        .reserve_task_workspace(&runtime, &prep, None, at)
-        .unwrap();
-    store
-        .record_task_workspace_process(
-            &runtime,
-            &ProcessIdentity {
-                host_boot_id: "fixture-boot".into(),
-                pid: std::process::id(),
-                start_time: 2,
-            },
-            at,
-        )
-        .unwrap();
-    store
-        .confirm_task_workspace(&runtime, Some("fixture-worktree"), at)
-        .unwrap();
-    assert!(store.begin_task_start(&runtime, None, at).unwrap());
-    store
-        .record_task_runtime_process(
-            &runtime,
-            &ProcessIdentity {
-                host_boot_id: "fixture-boot".into(),
-                pid: std::process::id(),
-                start_time: 1,
-            },
-            at,
-        )
-        .unwrap();
-    store.open_task_source(&runtime).unwrap();
-    let scan_after = store.high_water().unwrap();
-    let store = Arc::new(crate::rpc_latency::StoreLock::new(store, readers));
-    let batch = TaskSourceBatch {
-        scope: runtime.clone(),
-        batch_id: ulid::Ulid::generate().to_string(),
-        events: vec![eliot_core::NativeEvent {
-            kind: "turn.notice".into(),
-            native_id: "fixture-native-event".into(),
-            data: serde_json::json!({"turn_id":"fixture-turn","code":"fixture"}),
-            ts: None,
-        }],
-        cursor: Some("fixture-cursor".into()),
-    };
-    let binding = journal::Binding::from(&runtime);
-    let journal_path = binding.path(&root).unwrap();
-    let journal = journal::Journal::open(journal_path.clone(), binding.clone(), true)
-        .await
-        .unwrap()
-        .unwrap();
-    let mut params = serde_json::to_value(&batch).unwrap();
-    let digest = journal::digest(&params).unwrap();
-    journal
-        .source(journal::Batch::Task(batch), digest)
-        .await
-        .unwrap();
-    params["credential"] = serde_json::json!("fixture-credential");
-
-    // Drop only the reply pipe. The inbound request and source reader still
-    // go through PluginConnection, dispatch_task_request and events.put.
-    let (mut sender, input) = tokio::io::duplex(16 * 1024);
-    let (output, receiver) = tokio::io::duplex(16 * 1024);
-    drop(receiver);
-    let connection = PluginConnection::new(input, output);
-    let (reader_exit, observed_exit) = watch::channel(None);
-    let bus = Bus::new(8);
-    let mut published = bus.subscribe();
-    let task = tokio::spawn(serve_plugin_requests(
-        connection,
-        TaskEventSource {
-            store: Arc::clone(&store),
-            bus,
-            source_credentials: Arc::from(Vec::<String>::new()),
-            state: Weak::new(),
-            runtime: runtime.clone(),
-            expected_credential: "fixture-credential".into(),
-            journal: journal.clone(),
-            reader_exit,
-        },
-    ));
-    let request = serde_json::json!({
-        "jsonrpc":"2.0", "id":1, "method":"events.put", "params":params,
-    });
-    sender
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .unwrap();
-    sender.shutdown().await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), task)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(*observed_exit.borrow() == Some(TaskSourceReaderExit::Unsettled));
-    let event = published
-        .try_recv()
-        .expect("receipt follows a committed event");
-    assert_eq!(event.kind, "turn.notice");
-    assert_eq!(event.data["scope"]["op_id"], runtime.op_id);
-    assert!(published.try_recv().is_err());
-    drop(journal);
-    drop(store);
-
-    let reopened = journal::Journal::open(journal_path, binding, false)
-        .await
-        .unwrap()
-        .unwrap();
-    let pending = reopened.pending().await.unwrap();
-    assert_eq!(pending.len(), 1);
-    let (frame, retained_digest, journal::Batch::Task(batch)) = pending.into_iter().next().unwrap()
-    else {
-        panic!("expected the original Task journal frame");
-    };
-    assert_eq!(retained_digest, digest);
-    let reopened_store = Arc::new(crate::rpc_latency::StoreLock::new(
-        eliot_store::Store::open(&path).unwrap(),
-        eliot_store::ProjectionReaders::new(path.clone()),
-    ));
-    let prepared = PreparedTaskSourceBatch::new(&runtime, batch, &[]).unwrap();
-    let replay = commit_task_source(&reopened_store, prepared, None)
-        .await
-        .unwrap();
-    assert!(replay.events.is_empty());
-    assert_eq!(
-        (replay.value.first_seq, replay.value.last_seq),
-        (event.seq, event.seq)
-    );
-    reopened.ack(frame, digest, &replay.value).await.unwrap();
-    assert!(reopened.pending().await.unwrap().is_empty());
-    let reader = eliot_store::Store::open_read_only(&path).unwrap();
-    let events = reader.read_retained_events(scan_after, 64, None).unwrap();
-    let count = events
-        .iter()
-        .filter(|row| {
-            row.native_id.as_deref() == Some("fixture-native-event")
-                && row.data["scope"]["task"] == runtime.task
-        })
-        .count();
-    assert_eq!(count, 1);
-    drop(reader);
-    drop(reopened);
-    drop(reopened_store);
-    let _ = std::fs::remove_file(root.join("eliot.db"));
-    let _ = std::fs::remove_file(root.join("eliot.db-shm"));
-    let _ = std::fs::remove_file(root.join("eliot.db-wal"));
-    let _ = std::fs::remove_file(journal::Binding::from(&runtime).path(&root).unwrap());
-    let _ = std::fs::remove_dir(&root);
 }

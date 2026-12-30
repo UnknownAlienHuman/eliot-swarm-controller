@@ -40,28 +40,15 @@ fn edit_task_execution_tx(
         state
             .current_attempt
             .as_ref()
-            .map(|attempt| {
-                let latest: Option<String> = db!(tx
-                    .query_row(
-                        "SELECT state FROM task_runtime_intents
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='start'
-                 ORDER BY created_at DESC,rev DESC,op_id DESC LIMIT 1",
-                        params![task_id, attempt.r#gen, attempt.id],
-                        |row| row.get(0),
-                    )
-                    .optional());
-                let op_id = || Ulid::generate().to_string();
-                Ok::<_, Error>(match (attempt.status, latest.as_deref()) {
-                    (AttemptStatus::Starting, Some("planned")) => {
-                        TaskEditRuntime::ReplacePlanned { op_id: op_id() }
-                    }
-                    (AttemptStatus::Starting | AttemptStatus::Running, Some("applied")) => {
-                        TaskEditRuntime::Existing { op_id: op_id() }
-                    }
-                    _ => TaskEditRuntime::AwaitStart,
-                })
+            .map(|attempt| match attempt.status {
+                AttemptStatus::Starting => TaskEditRuntime::ReplacePlanned {
+                    op_id: Ulid::generate().to_string(),
+                },
+                AttemptStatus::Running => TaskEditRuntime::Existing {
+                    op_id: Ulid::generate().to_string(),
+                },
+                _ => TaskEditRuntime::AwaitStart,
             })
-            .transpose()?
     } else {
         None
     };
@@ -355,86 +342,34 @@ pub(crate) fn task_held_resume_on(
     if blocked {
         return Ok(None);
     }
-    let raw: Option<String> = db!(tx.query_row(
-        "SELECT i.scope_json FROM task_attempts a
-         JOIN task_custody_with_workspace c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
-         JOIN task_runtime_intents i ON i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
+
+    let id: Option<String> = db!(tx
+        .query_row(
+            "SELECT a.attempt_id FROM task_attempts a LEFT JOIN agents g USING(attempt_id)
          WHERE a.task_id=?1 AND a.gen=?2 AND a.role='executor' AND a.status='parked'
-           AND a.native_work='observed' AND c.stop_proof_json IS NOT NULL
-           AND c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND c.workspace_ready=1
-           AND i.kind='start' AND i.state NOT IN ('sending','unknown')
-           AND NOT EXISTS(SELECT 1 FROM task_runtime_intents p WHERE p.attempt_id=a.attempt_id
-             AND (p.state IN ('sending','unknown') OR (p.kind='stop' AND p.state='planned')))
-         ORDER BY a.n DESC,i.created_at DESC LIMIT 1",
-        params![state.task_id, state.r#gen],
-        |row| row.get(0),
-    ).optional());
-    let Some(raw) = raw else { return Ok(None) };
-    let scope: CommandScope = runtime::decode_runtime_json(&raw)?;
-    let Some(runtime) = runtime::load_task_runtime_intent_on(tx, &scope)? else {
+           AND a.native_work='observed' AND a.stop_proof_json IS NOT NULL
+           AND (g.id IS NULL OR g.native_ref IS NOT NULL)
+         ORDER BY a.n DESC LIMIT 1",
+            params![state.task_id, state.r#gen],
+            |r| r.get(0)
+        )
+        .optional());
+    let Some(id) = id else { return Ok(None) };
+    let scope = task_start_scope_on(tx, &id)?;
+    let Some(attempt) = load_task_attempt_on(tx, &state.task_id, id)? else {
         return Ok(None);
     };
-    match task_account_blocker_on(tx, &runtime.attempt.route_binding, Some(&scope)) {
+    match task_account_blocker_on(tx, &attempt.route_binding, Some(&scope)) {
         Ok(None) => {}
         Ok(Some(_)) => return Ok(None),
         Err(error) if error.code == ErrorCode::SourceIntegrity => return Ok(None),
         Err(error) => return Err(error),
     }
     let continuation = task_check_continuation_on(tx, &state.task_id, operation, text.to_owned())?;
-    Ok(Some((runtime.attempt, continuation)))
+    Ok(Some((attempt, continuation)))
 }
 
 impl Store {
-    /// Reuse an already completed first turn only when the same running
-    /// Attempt still owns the exact recorded native session and turn.
-    pub fn record_task_resume(
-        &mut self,
-        scope: &CommandScope,
-        native_scope: &str,
-        native_ref: &str,
-        now: i64,
-    ) -> Result<Change<bool>> {
-        self.task_write(|tx| {
-            let Some(intent) = runtime::load_task_runtime_intent_on(tx, scope)? else {
-                return Ok(Change::without_events(false));
-            };
-            let state = load_task_execution_state_on(tx, &scope.task)?;
-            if intent.dispatch_state != TaskDispatchState::Applied
-                || intent.intent_kind != TaskIntentKind::Start
-                || intent.attempt.status != AttemptStatus::Starting
-                || task_source_runtime_on(tx, scope)?.as_ref() != Some(scope)
-                || state.rev != scope.rev
-                || scope.validate_for(&intent.attempt).is_err()
-                || intent.native_scope.as_deref() != Some(native_scope)
-                || intent.native_ref.as_deref() != Some(native_ref)
-                || intent.process_identity.is_none()
-                || intent.turn_id.is_none()
-                || intent.initial_turn_state != Some(TaskDispatchState::Applied)
-                || state.status != TaskStatus::Running
-            {
-                return Ok(Change::without_events(false));
-            }
-            let transition = reduce_task_execution(
-                &state,
-                &TaskExecutionEvent::ResumeApplied {
-                    scope: scope.clone(),
-                },
-            )?;
-            let mut events = persist_task_execution_transition_tx(tx, &transition, now)?;
-            // No new input receipt or native terminal will arrive for this retained turn.
-            events.extend(detector::recover_report_tx(
-                tx,
-                scope,
-                intent.turn_id.as_deref(),
-                now,
-            )?);
-            Ok(Change {
-                value: true,
-                events,
-            })
-        })
-    }
-
     pub fn edit_task(
         &mut self,
         principal: &str,

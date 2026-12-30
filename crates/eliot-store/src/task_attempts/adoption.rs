@@ -41,6 +41,13 @@ impl Store {
 
     /// Fence adopted Task admission against Project registration changes both
     /// before Workspace preparation and at the Store's final start checks.
+    pub fn adopted_agent_session(&self, agent: &str) -> Result<Option<core::TaskNativeSession>> {
+        Ok(db!(self.connection.query_row(
+            "SELECT r.native_scope,r.native_ref FROM agents g JOIN task_adoption_receipts r ON r.attempt_id=g.attempt_id
+             WHERE g.id=?1 AND r.state='admitted'",
+            [parse_agent_id(agent)?],|r|Ok(core::TaskNativeSession{native_scope:r.get(0)?,native_ref:r.get(1)?})).optional()))
+    }
+
     pub fn require_task_adoption_project(&self, scope: &CommandScope) -> Result<()> {
         scope.validate()?;
         self.ensure_committed_reads()?;
@@ -411,7 +418,6 @@ impl Store {
         let managed: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE native_scope=?1 AND native_ref=?2)
-                OR EXISTS(SELECT 1 FROM task_attempt_custody WHERE native_scope=?1 AND native_ref=?2)
                 OR EXISTS(SELECT 1 FROM task_adoption_receipts WHERE native_scope=?1 AND native_ref=?2)
                 OR EXISTS(SELECT 1 FROM task_adoption_pending p JOIN tasks t ON t.id=p.task_id
                           WHERE p.native_scope=?1 AND p.native_ref=?2
@@ -476,21 +482,6 @@ impl Store {
         Ok(())
     }
 }
-pub(super) fn refuse_adoption_tx(
-    tx: &Transaction<'_>,
-    scope: &CommandScope,
-    now: i64,
-) -> Result<()> {
-    tx.execute(
-        "UPDATE task_adoption_receipts SET state='refused',updated_at=?2
-                     WHERE task_id=?1 AND gen=?3 AND attempt_id=?4
-                       AND start_op_id=?5 AND state='admitted'",
-        params![scope.task, now, scope.r#gen, scope.attempt_id, scope.op_id],
-    )
-    .map_err(sql_error!())?;
-    Ok(())
-}
-
 pub(super) fn remove_pending_adoption_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
     tx.execute("DELETE FROM task_adoption_pending WHERE task_id=?1", [task])
         .map_err(sql_error!())?;

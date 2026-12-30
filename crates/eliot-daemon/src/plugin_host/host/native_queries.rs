@@ -55,7 +55,6 @@ struct MetadataRead<T> {
 #[derive(Default)]
 pub(super) struct TurnEvidence {
     pub(super) outcome: Option<TurnResolveStatus>,
-    pub(super) matched_turn_id: Option<String>,
 }
 
 impl PluginHost {
@@ -81,65 +80,6 @@ impl PluginHost {
         )
         .await
         .map(|evidence| evidence.outcome)
-    }
-
-    pub(super) async fn task_turn_evidence(
-        &self,
-        target: &eliot_store::TaskTerminalReadback,
-        detector_op_id: Option<&str>,
-        default_discovery_on_missing_profile: bool,
-    ) -> Result<TurnEvidence> {
-        let binding = &target.route;
-        let capabilities = HarnessCapabilities::of(&binding.harness);
-        let Some(store) = capabilities.frozen_store_environment else {
-            return Ok(TurnEvidence::default());
-        };
-        let selector =
-            if binding.process_profile_id == crate::adhoc::adhoc_profile_name(&binding.harness) {
-                None
-            } else {
-                match crate::config::resolve_profile_cached(
-                    &Default::default(),
-                    &self.state.data_root,
-                    &binding.process_profile_id,
-                ) {
-                    Ok(snapshot) => snapshot["cmd"]
-                        .as_str()
-                        .filter(|_| snapshot["harness"] == binding.harness)
-                        .map(str::to_owned),
-                    Err(_) if default_discovery_on_missing_profile => None,
-                    Err(_) => return Ok(TurnEvidence::default()),
-                }
-            };
-        let Ok(command) = crate::adhoc::resolve_profile_command(
-            &binding.process_profile_id,
-            &binding.harness,
-            selector.as_deref(),
-        )
-        .await
-        else {
-            return Ok(TurnEvidence::default());
-        };
-        let mut profile =
-            json!({"harness": binding.harness, "cmd": command.cmd, "pass_env": store.selectors});
-        crate::config::capture_native_store_inputs(
-            &mut profile,
-            self.state.stand_store_root.as_deref(),
-        )?;
-        let request = NativeTurnEvidenceRequest {
-            native_scope: target.native_scope.clone(),
-            native_ref: target.native_ref.clone(),
-            turn_id: target.turn_id.clone(),
-            target_environment: history_environment(&profile),
-            profile,
-            detector_op_id: detector_op_id.map(str::to_owned),
-        };
-        self.native_turn_evidence(
-            "task.turn_evidence",
-            request,
-            target.runtime.execution_scope(),
-        )
-        .await
     }
 
     async fn native_turn_evidence(
@@ -175,25 +115,15 @@ impl PluginHost {
             id: "turn-evidence".to_owned(),
             generation: 0,
         };
-        let opened = if method == "task.turn_evidence" {
-            self.open_task_turn_reader(
-                &key,
-                scope,
-                harness,
-                &request.profile,
-                &request.target_environment,
-            )
-            .await
-        } else {
-            self.open_reader_with_scope(
+        let opened = self
+            .open_reader_with_scope(
                 &key,
                 Some(scope),
                 harness,
                 &request.profile,
                 &request.target_environment,
             )
-            .await
-        };
+            .await;
         let mut reader = match opened.result {
             Ok(reader) => reader,
             Err(error) => return failed_metadata_open(error, opened.cleanup, method),
@@ -214,33 +144,6 @@ impl PluginHost {
                     "Native history reply changed its binding",
                 ));
             }
-            if let Some(op_id) = &request.detector_op_id {
-                if reply["detector_op_id"].as_str() != Some(op_id.as_str()) {
-                    return Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Native history reply changed its detector operation",
-                    ));
-                }
-                let matched_turn_id = match reply.get("matched_turn_id") {
-                    Some(Value::Null) => None,
-                    Some(Value::String(turn))
-                        if eliot_plugin::turn_readback::is_native_uuid(turn)
-                            && turn != &request.turn_id =>
-                    {
-                        Some(turn.clone())
-                    }
-                    _ => {
-                        return Err(Error::new(
-                            ErrorCode::SourceIntegrity,
-                            "Native history returned an invalid detector turn",
-                        ));
-                    }
-                };
-                return Ok(TurnEvidence {
-                    matched_turn_id,
-                    ..TurnEvidence::default()
-                });
-            }
             let outcome = reply.get("outcome").ok_or_else(|| {
                 Error::new(
                     ErrorCode::SourceIntegrity,
@@ -253,10 +156,7 @@ impl PluginHost {
                     "Native history outcome is malformed",
                 )
             })?;
-            Ok(TurnEvidence {
-                outcome,
-                ..TurnEvidence::default()
-            })
+            Ok(TurnEvidence { outcome })
         };
         let result = tokio::select! {
             result = read => result,

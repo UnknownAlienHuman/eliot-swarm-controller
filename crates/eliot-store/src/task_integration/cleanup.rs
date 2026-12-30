@@ -214,9 +214,9 @@ impl Store {
             // Freeze the original Start and its Workspace, without projecting
             // unrelated Runtime fields or scanning for live writers here.
             let (common, archive): (String, Option<String>) = db!(tx.query_row(
-                "SELECT w.repo_common_dir,w.archive_oid FROM task_runtime_intents i
+                "SELECT w.repo_common_dir,w.archive_oid FROM task_assignment_history i
                  JOIN task_attempts a USING(task_id,gen,attempt_id)
-                 JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
+                 JOIN task_custody_with_workspace c USING(task_id,gen,attempt_id)
                  JOIN workspaces w ON w.id=c.workspace_id AND w.agent IS NULL AND w.target_generation=c.gen
                  WHERE i.op_id=?1 AND i.kind='start' AND i.task_id=?2 AND i.gen=?3
                    AND i.attempt_id=?4 AND i.rev=?5 AND i.rev<=a.authorized_rev
@@ -595,11 +595,11 @@ impl Store {
                  FROM integration_steps s
                  LEFT JOIN task_attempts a ON a.task_id=s.task_id AND a.gen=s.gen
                    AND a.attempt_id=json_extract(s.input,'$.scope.attempt_id')
-                 LEFT JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen
+                 LEFT JOIN task_custody_with_workspace c ON c.task_id=a.task_id AND c.gen=a.gen
                    AND c.attempt_id=a.attempt_id
                  LEFT JOIN workspaces w ON w.id=c.workspace_id AND w.agent IS NULL
                    AND w.repo_common_dir=s.common_dir AND w.target_generation=c.gen
-                 LEFT JOIN task_runtime_intents i ON i.op_id=json_extract(s.input,'$.scope.op_id')
+                 LEFT JOIN task_assignment_history i ON i.op_id=json_extract(s.input,'$.scope.op_id')
                    AND w.id IS NOT NULL AND i.kind='start' AND i.task_id=c.task_id
                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.rev<=a.authorized_rev
                    AND i.rev=json_extract(s.input,'$.scope.rev')
@@ -903,7 +903,7 @@ fn cleanup_task_eligible_on(
 
 fn released_workspace_on(conn: &Connection, scope: &CommandScope, task_rev: i64) -> Result<bool> {
     let mut query = db!(conn.prepare_cached(&format!(
-        "SELECT EXISTS(SELECT 1 FROM task_attempt_custody c
+        "SELECT EXISTS(SELECT 1 FROM task_custody_with_workspace c
          JOIN tasks t ON t.id=c.task_id
          JOIN task_attempts a ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
          WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3
@@ -1121,13 +1121,10 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
            INSERT INTO workspaces(id,target_generation,project,repo_path,repo_common_dir,
               requested_branch,base_oid,worktree_path,frozen_setup,phase,updated_at)
            VALUES ('task:a',1,'project','repo','common','branch','base','path','[]','ready',1);
-           INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,workspace_id,updated_at)
-           VALUES ('t',1,'a','task','task:a',1);
-           INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,state,scope_json,created_at,updated_at)
-           VALUES ('start','t',1,1,'a','start','applied','{"task":"t","rev":1,"gen":1,"attempt_id":"a","op_id":"start"}',1,1);
+           UPDATE task_attempts SET workspace_id='task:a',start_op_id='start' WHERE attempt_id='a';
            INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,transport,admissions,updated_at)
            SELECT 'step',task_id,rev,gen,'common','cleanup','planned',json_object('scope',json(scope_json)),
-              'null','{"effect":"remove_worktree"}',2 FROM task_runtime_intents;"#,
+              'null','{"effect":"remove_worktree"}',2 FROM task_assignment_history;"#,
     ).unwrap();
     let due = || {
         store
@@ -1160,7 +1157,7 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
         r#"UPDATE integration_steps SET admissions=json_remove(admissions,'$.removal_wip');
            UPDATE task_attempts SET route_binding_json='{"route_id":"r","routes_rev":1,"harness":"fixture",
                "verified_version":"1","model":"m","account_id":"account","process_profile_id":"profile","process_profile_rev":"rev"}';
-           UPDATE task_attempt_custody SET stop_proof_json='{"kind":"confirmed_absent","observed_at_ms":2}';"#,
+           UPDATE task_attempts SET stop_proof_json='{"kind":"confirmed_absent","observed_at_ms":2}';"#,
     ).unwrap();
     let observed = store.task_cleanup_step("step").unwrap();
     // A concurrent settlement wins over a stale close: nothing is touched.
@@ -1265,39 +1262,6 @@ fn cleanup_dispatch_detects_progress_with_the_same_planned_step() {
             .due_task_cleanup("t", 8, "", |_| true)
             .unwrap()
             .is_none()
-    );
-    // A separate recovery owns its post-exit wait, but not another
-    // operation's failure or a failure of the recovery dispatch itself.
-    store
-        .connection
-        .execute_batch(
-            r#"UPDATE tasks SET status='cancelled',
-           counters=json_set(counters,'$.waits.task-custody:a',
-             json('{"value":{"reason":"task_custody_unproven","next_at_ms":null}}')) WHERE id='t';
-           UPDATE task_runtime_intents SET reason='{"wait":{"owner_wait":true,"retry_at_ms":8,
-             "recover_start":true,"failures":1,"detail":"missing journal"}}' WHERE op_id='start';"#,
-        )
-        .unwrap();
-    let parked = ("runtime", "start", None);
-    assert!(
-        store
-            .prepare_task_dispatch_wait("t", &[parked])
-            .unwrap()
-            .is_none()
-    );
-    let mixed = store
-        .prepare_task_dispatch_wait("t", &[parked, ("runtime", "other", None)])
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        mixed.reason,
-        "Swarm could not confirm progress on the agent operation"
-    );
-    assert!(
-        store
-            .prepare_task_dispatch_wait("t", &[("runtime", "start", Some("failed"))])
-            .unwrap()
-            .is_some()
     );
     drop(store);
     std::fs::remove_file(path).unwrap();

@@ -1,10 +1,10 @@
 # Runtime агента и eliot-plugin
 
-> Целевой контракт v2.6, уточнён 08.12.2026. Переходы Attempt и Delivery — только в [automata.md](automata.md); общие гарантии адаптеров — [plugins/README.md](plugins/README.md).
+> Целевой контракт v2.6, уточнён 08.12.2026; Task Attempt следует обычной Agent-модели. Переходы Attempt и Delivery — только в [automata.md](automata.md); общие гарантии адаптеров — [plugins/README.md](plugins/README.md).
 
-**Зачем.** Единый Runtime продолжает работу при рестарте демона для обычного чата и Task; смерть самого runtime оставляет достаточно фактов для безопасного resume.
+**Зачем.** Единый Agent Runtime продолжает работу при рестарте демона; смерть Runtime оставляет факты для безопасного resume. Task использует этот же путь.
 
-**Владеет.** Одним неизменяемым ExecutionScope owner identity (`AgentGeneration{agent_id,generation}` или `TaskAttempt{task_id,gen,attempt_id}`), адаптером и транспортом харнесса, его семейством процессов, локальным каналом, журналом команд/доставок, курсором событий и наблюдением прогресса. Для TaskAttempt acknowledged rev продвигается только после commit точной квитанции ordinary correction input; каждый эффект сохраняет собственный frozen rev fence. Оба scope идут через те же supervisor, custody, delivery, journal и capacity пути. eliot-plugin содержит общий транспорт, кадрирование, ограниченные буферы и retry; различия провайдера остаются в адаптере.
+**Владеет.** Обычным Agent generation, адаптером и транспортом harness, семейством процессов, каналом, журналом команд/delivery, курсором событий и наблюдением прогресса. Task policy отдельно проверяет `CommandScope` (task_id, gen, authorized_rev, attempt_id, start_op_id); исполнение, команды, события, usage и workspace принадлежат Agent. `eliot-plugin` содержит общий транспорт; различия провайдера остаются в адаптере.
 
 **Вход.** describe, start, send, cancel, status; события харнесса; команды агента. Stage 8 adds qualified Task callbacks to the authenticated Runtime binding.
 
@@ -70,16 +70,16 @@ the donor paragraph above.
 | --- | --- |
 | handshake | `proto_version`, роль процесса и runtime_id; несовместимая major-версия или неподдерживаемый диапазон minor → `unsupported_protocol`, без выполнения команд |
 | describe | Имя/версия харнесса, kind local/remote, операции реестра, возможности resume/steer/approval/hooks/mask и launch/configure effort; remote также cancel/follow_up/webhook/max_session_min |
-| start | op_id, immutable ExecutionScope owner identity, route, необязательный workspace/process profile, daemon-loss bound, config_revision и необязательный requested effort; TaskAttempt start дополнительно фиксирует начальную rev как fence. Повтор того же op_id с тем же содержимым не создаёт второй процесс/сессию, его содержимое не переписывается. В локальном профиле харнесс запускается под текущим владельцем и пользуется его штатным входом; allowlist не выдаётся за same-user sandbox |
+| start | op_id, Agent id/generation, route, необязательный workspace/process profile, daemon-loss bound, config_revision и необязательный requested effort. Task связь и роль уже сохранены в Agent/Attempt; повторы используют тот же op_id. Локальный harness запускается под текущим владельцем; allowlist не является same-user sandbox |
 | start result | runtime_id и session_id либо external_ref; это готовность исполнения, не готовность Task |
 | send | Envelope и закреплённые Store config_revision/effort следующего turn по [routing.md](routing.md#параметры-следующего-хода); stored означает долговечный приём runtime, нативный исход приходит отдельно |
-| configure | Для TaskAttempt native setter: CommandScope с op_id, task/rev/gen/attempt_id и requested effort; AgentGeneration использует его immutable scope и существующие native settings/approval APIs; применить на safe boundary, вернуть verified effective значение либо unknown/unsupported. Store-only overlay не вызывает native setter. Model закреплена в route_binding и этой командой не меняется |
+| configure | Agent scope и requested effort; Task-команда дополнительно проверяет `CommandScope` (task_id, gen, authorized_rev, attempt_id, start_op_id). Используются существующие native settings/approval APIs; unsupported не имитируется. Model закреплена в route_binding |
 | revision.changed (legacy readback) | Только старые retained journals/intents: consumer восстанавливает прежнее ACK и frozen fences; новые версии не создают этот intent и не используют его как edit protocol |
-| cancel | op_id, immutable ExecutionScope owner identity, mode interrupt/stop; TaskAttempt additionally carries current gen. Ответ означает приём запроса |
+| cancel | op_id, Agent id/generation, mode interrupt/stop; Task-команда также несёт `CommandScope`. Ответ означает приём запроса |
 | stopped | turn, processes_exited, stream_drained; все три факта требуются для передачи local Workspace |
 | status | Identity, alive, session_id/external_ref, last_event_at и сохранённые исходы команд для readback по точному op_id |
 | events.put | source, cursor, id, digest, ограниченная пачка; ACK после COMMIT Store возвращает source cursor и диапазон Store Event.seq |
-| delivery.applied / unknown | id доставки и исходный immutable ExecutionScope owner identity; TaskAttempt дополнительно несёт frozen scope_rev/gen/attempt_id fence; applied содержит receipt от аутентифицированного adapter/supervisor источника по нативному ходу/RPC |
+| delivery.applied / unknown | id доставки и исходный Agent generation; Task receipt сохраняет frozen `CommandScope`. applied содержит receipt аутентифицированного adapter/supervisor по нативному ходу/RPC |
 | turn_start / turn_end | Нативный turn, first_running, cumulative elapsed, usage, outcome; turn_end не равен done Task |
 | turn.usage | Late usage for a terminal turn under its original source and native turn ID. It updates usage readback without running turn settlement again. |
 | turn.native_child_usage | The first report anchors the child session and turn under the original parent Attempt and turn. Later reports replace only its usage snapshot in journal order. A coverage gap stays incomplete. Historical reports remain readable and only the parent terminal settles the budget. |
@@ -87,7 +87,7 @@ the donor paragraph above.
 | error | class, retry_after, structured, effect none/applied/unknown; класс причины не заменяет исход эффекта |
 | exit | code, ограниченный очищенный stderr_tail и identity runtime |
 
-Команды и события сверяются с аутентифицированным immutable ExecutionScope owner identity. TaskAttempt дополнительно сверяет current authorized rev перед новым эффектом и исходный frozen rev для receipt существующего эффекта; AgentGeneration проверяет agent_id/generation и использует существующий chat-command contract. Handshake/describe до назначения используют identity соединения. Команды принимаются идемпотентно по op_id и их frozen fence; поздний start отклонённой owner identity отвергается. После потери связи старые метки из окружения не дают полномочий новому владельцу.
+Команды и события сверяются с Agent id/generation. Task-команда дополнительно сверяет `CommandScope`; уже начатый эффект сохраняет исходную authorized-rev fence. Handshake/describe до назначения используют identity соединения. После потери связи старые метки не дают полномочий новому Agent.
 
 Config revision входит в замороженный payload/digest команды send вместе с выбранным effort, не меняя Envelope задним числом. Send ждёт предшествующий configure; неизвестный native setter сверяется по исходной команде до нового turn/resume. Initial effort и mid-session configure имеют разные capability; отсутствие второго не запрещает первый. Политика и судьба существующего overlay — [routing.md](routing.md#параметры-следующего-хода).
 

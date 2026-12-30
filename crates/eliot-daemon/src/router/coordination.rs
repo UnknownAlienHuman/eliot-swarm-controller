@@ -318,28 +318,15 @@ impl Router {
     }
 
     async fn offer_task_mail(&self, task: &str, delivery: &str) -> Result<()> {
-        let host = &self.inner.plugin_host;
-        let scope = self
-            .inner
-            .store
-            .read(|reader| reader.live_task_mail_scope(task))?;
-        if !host.controls_task_attempt(&scope) {
-            return Ok(());
+        if let Some(admission) = self.inner.store.admission().await.offer_task_mail(
+            task,
+            delivery,
+            crate::common::now_ms(),
+        )? {
+            self.publish_locked(&admission.events);
+            self.schedule_admission(&admission);
         }
-        let Some((admission, action)) = self
-            .inner
-            .store
-            .admit_live_task_mail(&scope, delivery)
-            .await?
-        else {
-            return Ok(());
-        };
-        self.inner
-            .store
-            .admission()
-            .await
-            .check_task_turn_dispatch(&admission)?;
-        host.dispatch_task_turn_control(&admission, action).await
+        Ok(())
     }
 
     /// A busy Agent queues this ordinary send behind its current turn.

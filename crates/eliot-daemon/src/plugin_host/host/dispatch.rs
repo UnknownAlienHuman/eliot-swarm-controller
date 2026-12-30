@@ -16,14 +16,6 @@ impl QueuedReply {
     pub(super) fn into_sender(mut self) -> oneshot::Sender<Result<Value>> {
         self.0.take().expect("queued reply is consumed once")
     }
-
-    pub(super) async fn closed(&mut self) {
-        self.0
-            .as_mut()
-            .expect("reply is still queued")
-            .closed()
-            .await;
-    }
 }
 
 impl Drop for QueuedReply {
@@ -38,13 +30,6 @@ impl Drop for QueuedReply {
 }
 
 pub(super) enum RuntimeMessage {
-    Task {
-        scope: Box<eliot_core::CommandScope>,
-        op_id: String,
-        method: &'static str,
-        params: Value,
-        reply: QueuedReply,
-    },
     Command {
         command: Box<Command>,
         context: Vec<ContextItem>,
@@ -60,11 +45,6 @@ pub(super) struct RuntimeInbox {
 }
 
 pub(super) enum RuntimeControl {
-    TaskStop {
-        shutdown: Option<Box<eliot_core::CommandScope>>,
-        reply: oneshot::Sender<Result<Option<i32>>>,
-    },
-    LaunchError(Box<Error>),
     Stop {
         command_id: String,
         force: bool,

@@ -418,10 +418,10 @@ impl Store {
                     // A legacy submission or a checkout moved after admission.
                     // Consume only this submission. The executor keeps its turn.
                     settle_task_submission_tx(tx, scope, submission.seq, None)?;
-                    let mut events = vec![insert_task_event(tx, now, "task.result_rejected", &scope.task,
+                    let events = vec![insert_task_event(tx, now, "task.result_rejected", &scope.task,
                         json!({"scope":scope,"submission_seq":submission.seq,"detail":detail,
                             "code":ErrorCode::Invalid.as_str()}))?];
-                    events.extend(crate::task_attempts::settle_unreported_turn_tx(tx, scope, now)?);
+                    super::task_attempts::request_input_tx(tx,&scope.attempt_id,&detail)?;
                     return Ok(events);
                 }
                 TaskDoneObservation::MissingReport if task.kind == TaskKind::Report => {
@@ -2482,13 +2482,6 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
         [binding.to_string()],
     )
     .unwrap();
-    tx.execute(
-        "INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,
-           native_scope,native_ref,stop_proof_json,updated_at)
-         VALUES ('fixture',1,'executor','task','fixture','fixture','{}',1)",
-        [],
-    )
-    .unwrap();
     tx.commit().unwrap();
     let receipt = TaskCheckReceipt {
         job_id: "fixture".into(),
@@ -2518,9 +2511,7 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
         tx.execute_batch(
             "UPDATE tasks SET status='checking',held_reason=NULL WHERE id='fixture';
              UPDATE task_attempts SET status='parked' WHERE attempt_id='executor';
-             UPDATE task_attempt_custody SET stop_proof_json='{}' WHERE attempt_id='executor';
-             UPDATE task_runtime_intents SET state='applied',source_state='closed'
-               WHERE attempt_id='executor' AND kind='start' AND state='planned';",
+             UPDATE task_attempts SET stop_proof_json='{}' WHERE attempt_id='executor';",
         )
         .unwrap();
         let scope = CommandScope {

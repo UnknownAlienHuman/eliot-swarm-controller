@@ -409,6 +409,18 @@ impl Store {
 
         record = load_command_record(tx, id)?
             .ok_or_else(|| Error::new(ErrorCode::Internal, "settled command disappeared"))?;
+        if matches!(state, CommandState::Rejected | CommandState::Failed)
+            && (is_start_verb(&record.command.verb) || record.command.verb == "send")
+            && let Some(agent) = target
+            && let Some(scope) = task_attempts::agent_task_scope_on(tx, agent)?
+        {
+            events.extend(task_attempts::agent_command_failed_tx(
+                tx,
+                &scope,
+                &record.command,
+                now,
+            )?);
+        }
         Ok(Change {
             value: record.command,
             events,

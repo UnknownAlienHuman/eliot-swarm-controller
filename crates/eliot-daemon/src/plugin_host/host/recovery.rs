@@ -589,14 +589,16 @@ impl PluginHost {
             .monitoring
             .attach(&agent, child.observer()?)
             .await?;
+        // As at launch, keep passed environment values local to this source.
+        // A native store path is also metadata for the next Agent.
+        self.state
+            .secrets
+            .lock_recover()
+            .extend([agent_token.clone(), credential.clone()]);
         self.state
             .agent_credentials
             .lock_recover()
             .insert((key.id.clone(), key.generation), agent_token);
-        self.state
-            .secrets
-            .lock_recover()
-            .extend(source_credentials.iter().cloned());
         let capture = eliot_plugin::spawn_stderr(
             tokio::io::empty(),
             Arc::new(SecretPolicy::new(source_credentials.iter())),
@@ -628,14 +630,8 @@ impl PluginHost {
             stderr,
         };
         let owner = tokio::spawn(async move {
-            let _ = actor::run_runtime(
-                actor::RuntimeOwner::Agent(Box::new(actor)),
-                Some(child),
-                client,
-                event_task,
-                messages,
-            )
-            .await;
+            let _ = actor::run_runtime(Box::new(actor), Some(child), client, event_task, messages)
+                .await;
             drop(capture);
         });
         adopt_source_reader(&self.state, &key, owner.abort_handle());

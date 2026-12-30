@@ -303,18 +303,18 @@ pub(crate) fn overlaps_task_workspace(
     Ok(false)
 }
 
-fn require_no_task_workspace(connection: &Connection, path: &str) -> Result<()> {
-    if overlaps_task_workspace(connection, path, None)? {
+pub(crate) fn require_managed_path_ready(
+    connection: &Connection,
+    path: &str,
+    attempt: Option<&str>,
+) -> Result<()> {
+    if overlaps_task_workspace(connection, path, attempt)? {
         return Err(Error::new(
             ErrorCode::Busy,
             "Workspace overlaps a retained Task worktree",
         ));
     }
-    Ok(())
-}
 
-pub(crate) fn require_managed_path_ready(connection: &Connection, path: &str) -> Result<()> {
-    require_no_task_workspace(connection, path)?;
     require_managed_path_ready_for(connection, path, None)
 }
 
@@ -436,7 +436,13 @@ pub(crate) fn gate_workspace_start(
     target: i64,
 ) -> Result<()> {
     if let Some(path) = &agent.workspace {
-        require_managed_path_ready(connection, path)?;
+        let task =
+            crate::task_attempts::agent_task_scope_on(connection, parse_agent_id(&agent.id)?)?;
+        require_managed_path_ready(
+            connection,
+            path,
+            task.as_ref().map(|s| s.attempt_id.as_str()),
+        )?;
     }
     if let Some(workspace) = load_workspace(connection, parse_agent_id(&agent.id)?)?
         && (workspace.phase != WorkspacePhase::Ready

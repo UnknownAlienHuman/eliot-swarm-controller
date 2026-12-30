@@ -1,37 +1,6 @@
 //! Filesystem cleanup beneath an owned Swarm directory.
 
-use super::{Directory, refused};
-use eliot_core::Result;
-
 use std::path::Path;
-
-#[cfg(windows)]
-pub(crate) fn remove_task_instance(
-    path: &Path,
-    parent_identity: &str,
-    instance_identity: &str,
-) -> Result<()> {
-    let parent = Directory::open(path.parent().ok_or_else(refused)?)?;
-    let child = Directory::open(path)?;
-    if parent.creation_identity()? != parent_identity
-        || child.creation_identity()? != instance_identity
-    {
-        return Err(refused());
-    }
-    remove_dir_all(&parent, path).map_err(super::io)
-}
-
-#[cfg(windows)]
-pub(crate) fn remove_task_native_home(path: &Path) -> Result<()> {
-    let leaf = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| name.ends_with("-agy") && name.len() > 4)
-        .ok_or_else(refused)?;
-    let parent = Directory::open(path.parent().ok_or_else(refused)?)?;
-    let child = parent.path.join(leaf);
-    remove_dir_all(&parent, &child).map_err(super::io)
-}
 
 /// Descend only through plain directories. Do not canonicalize through links.
 #[expect(

@@ -79,12 +79,9 @@ pub(super) async fn settle_orphaned_source_reader(
 pub(super) fn spawn_tracked_source_reader(
     state: &Arc<HostState>,
     connection: PluginConnection,
-    source: source_intake::IntakeSource,
+    source: EventSource,
 ) -> tokio::task::JoinHandle<()> {
-    let key = match &source {
-        source_intake::IntakeSource::Agent(source) => Some(source.key.clone()),
-        source_intake::IntakeSource::Task(_) => None,
-    };
+    let key = source.key.clone();
     let outcome = Arc::new(AtomicU8::new(READER_RUNNING));
     let reader = tokio::spawn({
         let guard = ReaderOutcome(Arc::clone(&outcome));
@@ -93,16 +90,14 @@ pub(super) fn spawn_tracked_source_reader(
             guard.0.store(READER_COMPLETED, Ordering::Release);
         }
     });
-    if let Some(key) = key {
-        state.source_readers.lock_recover().insert(
-            key,
-            SourceReader {
-                reader: reader.abort_handle(),
-                owner: None,
-                outcome,
-            },
-        );
-    }
+    state.source_readers.lock_recover().insert(
+        key,
+        SourceReader {
+            reader: reader.abort_handle(),
+            owner: None,
+            outcome,
+        },
+    );
     reader
 }
 

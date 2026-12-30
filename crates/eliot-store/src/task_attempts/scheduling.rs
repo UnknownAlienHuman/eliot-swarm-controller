@@ -8,8 +8,8 @@ pub(super) const TASK_MANAGER_ELIGIBLE: &str = "
           OR json_extract(t.counters,'$.infra_retry.failed_profile') IS NOT NULL))
     AND NOT EXISTS(SELECT 1 FROM task_attempts a WHERE a.attempt_id=t.current_attempt_id
         AND a.status<>'stopped' AND (a.status<>'lost' OR a.native_work<>'confirmed_absent'))
-    AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=t.id
-        AND i.kind IN ('start','stop') AND i.state IN ('sending','unknown'))";
+    AND NOT EXISTS(SELECT 1 FROM task_attempts a WHERE a.task_id=t.id
+        AND a.status IN ('starting','stopping'))";
 
 pub(super) const TASK_MANAGER_CLAIM_OWNER: &str = "COALESCE((SELECT json_extract(definition,'$.gate.claim')
     FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1),'auto')='owner'";

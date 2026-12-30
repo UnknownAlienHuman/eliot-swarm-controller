@@ -132,7 +132,9 @@ pub async fn run_stdio(
         let identity = eliot_client::client_call(&data_dir, "api.identity", json!({}))
             .await
             .map_err(|_| "MCP bridge authentication failed")?;
-        if identity["principal"] != if require_attempt { "attempt" } else { "agent" } {
+        if identity["principal"] != "attempt"
+            && (require_attempt || identity["principal"] != "agent")
+        {
             return Err("MCP bridge principal mismatch".into());
         }
     }
@@ -392,7 +394,7 @@ impl ServerHandler for EliotMcpHandler {
                 mutation_caller_id(&parsed.command, &mut params_map, caller)
             };
             let mut params = Value::Object(params_map);
-            if matches!(caller, ToolCaller::Local) && !read_only {
+            if !matches!(caller, ToolCaller::Remote { .. }) && !read_only {
                 crate::bind_task_caller(&parsed.command, &mut params, Some(&context.meta));
             }
             if let Ok(encoded) = serde_json::to_string(&params)

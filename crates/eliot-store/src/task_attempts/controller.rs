@@ -1,4 +1,4 @@
-//! Committed Task controller wake projections.
+//! Task controller wake projections over assignments and Agent state.
 use super::*;
 use crate::tasks::{
     PENDING_TASK_DONE, SUPERSEDED_CHECK_WRITER, TASK_DONE_DISPATCHABLE, TASK_DONE_DUE,
@@ -11,8 +11,7 @@ pub enum TaskControllerAction {
     Plan,
     Replan,
     Infra,
-    AuxReport,
-    Retained(Box<TaskRuntimeIntent>),
+    Retained(Box<(CommandScope, TaskAttempt)>),
     Replace(TaskClaimCandidate),
     Claim(TaskClaimCandidate),
     Manager(TaskClaimCandidate, bool),
@@ -31,26 +30,12 @@ impl Store {
         self.ensure_committed_reads()?;
         let mut pending = Vec::new();
         for &(kind, id, failure) in rows {
-            // An exact operation can already own an actionable custody or
-            // cleanup wait. Do not advertise an additional dispatch failure.
-            if kind == "runtime" && failure.is_none() && db!(self.connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i JOIN tasks t
-                    ON t.id=i.task_id AND t.gen=i.gen AND t.current_attempt_id=i.attempt_id
-                 WHERE i.op_id=?1 AND i.task_id=?2 AND t.status='cancelled'
-                   AND ((i.kind='start' AND i.state='applied') OR (i.kind='stop' AND i.state='unknown'))
-                   AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.wait.owner_wait') IS 1 END
-                   AND json_extract(t.counters,'$.waits.task-custody:' ||
-                       i.attempt_id || '.value.reason')='task_custody_unproven')",
-                params![id,task], |r| r.get::<_,bool>(0)
-            )) {
-                continue;
-            }
             // A cleanup that waits on an Owner action already owns an
             // actionable, untimed wait. Do not advertise a second generic
             // dispatch failure for it.
             if kind == "cleanup" && failure.is_none() && db!(self.connection.query_row(
                 &format!("SELECT EXISTS(SELECT 1 FROM integration_steps j JOIN tasks t ON t.id=j.task_id
-                 JOIN task_attempt_custody c ON c.task_id=j.task_id AND c.gen=j.gen
+                 JOIN task_custody_with_workspace c ON c.task_id=j.task_id AND c.gen=j.gen
                    AND c.attempt_id=json_extract(j.input,'$.scope.attempt_id')
                  WHERE j.id=?1 AND t.id=?2 AND j.kind='cleanup' AND j.state IN ('planned','unknown')
                    AND {CLEANUP_FACT_WAIT})"),
@@ -61,10 +46,8 @@ impl Store {
             let step = match kind {
                 "analysis" => "analysis",
                 "cleanup" => "workspace cleanup",
-                "infra_probe" => "the recovery check",
                 "result" => "result processing",
                 "runtime" => "the agent operation",
-                "steer" => "message delivery",
                 _ => "the next step",
             };
             let label = match failure {
@@ -113,6 +96,9 @@ impl Store {
                 "SELECT MAX(seq) FROM events WHERE seq>?1
              AND CASE
                   WHEN kind IN ('turn.completed','turn.unknown') AND agent IS NULL THEN json_extract(data,'$.scope.task')
+                  WHEN kind IN ('agent.failed','agent.lost','agent.stopped','agent.restart_resume_blocked',
+                                'session.ended','turn.completed','turn.unknown')
+                    THEN (SELECT g.task_id FROM agents g WHERE g.id=events.agent AND g.generation=events.generation)
                   WHEN kind GLOB 'task.*' OR kind GLOB 'attempt.*' OR kind GLOB 'custody.*'
                   THEN COALESCE(json_extract(data,'$.task_id'),json_extract(data,'$.scope.task'),
                                 json_extract(data,'$.start.task'))
@@ -149,11 +135,6 @@ impl Store {
             if analyst_exit || crate::tasks::task_infra_due_on(conn, task, now)? {
                 return Ok(Some(Action::Infra));
             }
-            if matches!(state.held_reason.as_deref(), Some("analysis" | "children"))
-                && detector::pending_aux_report_on(conn, task)?.is_some()
-            {
-                return Ok(Some(Action::AuxReport));
-            }
         }
         if !admit {
             return Ok(None);
@@ -170,8 +151,7 @@ impl Store {
             (_, Some("blocked:route_missing" | "blocked:route_qualification"))
                 if state.mode == TaskMode::Direct =>
             {
-                Ok(self
-                    .retained_route_candidate(task)?
+                Ok(providers::retained_route_wait_on(conn, task)?
                     .map(|intent| Action::Retained(Box::new(intent))))
             }
             (_, Some("provider" | "gate:replace_executor" | "analysis")) => {
@@ -200,26 +180,15 @@ impl Store {
              UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                WHERE t.status='review' AND (a.status IN ('parked','stopped')
                  OR (a.status='lost' AND a.native_work='confirmed_absent'))
-             UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
-               JOIN task_attempt_custody c ON c.task_id=t.id AND c.gen=t.gen AND c.attempt_id=a.attempt_id
-               WHERE t.status='review' AND a.role='reviewer' AND a.status='running'
-                 AND NOT EXISTS (SELECT 1 FROM task_runtime_intents i WHERE i.task_id=t.id AND i.gen=t.gen
-                   AND i.attempt_id=a.attempt_id AND i.kind='stop')
-                 AND c.turn_id IS NOT NULL AND EXISTS (SELECT 1 FROM events e WHERE e.task_id=t.id
-                   AND e.task_gen=t.gen AND e.attempt_id=a.attempt_id AND e.kind='turn.unknown'
-                   AND json_extract(e.data,'$.turn_id')=c.turn_id
-                   AND json_extract(e.data,'$.reason')='native_terminal_unconfirmed')
              UNION SELECT t.id FROM tasks t WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0
                AND {TASK_MANAGER_AUTO_DUE}
              UNION SELECT t.id FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id
                WHERE t.status='held' AND t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL"
         );
         let sql = format!(
-                "{TASK_RUNTIME_DISPATCH}
-                 {ready}
+                "{ready}
                  UNION SELECT task_id FROM ({}) WHERE deadline<=?1
-                 UNION SELECT task_id FROM dispatch
-                 UNION SELECT task_id FROM task_detector_steers WHERE state IN ('planned','sending','unknown')
+                 UNION SELECT task_id FROM task_attempts WHERE status IN ('starting','stopping','lost','running')
                  UNION SELECT task_id FROM ({TASK_WORKSPACE_CLEANUPS})
                  UNION SELECT t.id FROM tasks t
                       WHERE t.status='held' AND t.held_reason='children' AND t.plan_pending_id IS NOT NULL
@@ -233,10 +202,10 @@ impl Store {
             );
         let mut statement = self
             .connection
-            .prepare_cached(&sql.replace(":cleanup_root", "?4"))
+            .prepare_cached(&sql.replace(":cleanup_root", "?2"))
             .map_err(sql_error!())?;
         let mut rows = statement
-            .query(params![now, "{}", Option::<&str>::None, cleanup_root])
+            .query(params![now, cleanup_root])
             .map_err(sql_error!())?;
         let mut keys = Vec::new();
         while let Some(row) = rows.next().map_err(sql_error!())? {
@@ -254,7 +223,7 @@ impl Store {
              AND (t.plan_pending_id IS NOT NULL OR
                ({TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0 AND {TASK_MANAGER_AUTO_DUE}))"
         )));
-        let keys = db!(query.query_map([encode_runtime_json(projects)?], |row| row.get(0)));
+        let keys = db!(query.query_map([encode_json(projects)?], |row| row.get(0)));
         keys.collect::<rusqlite::Result<_>>().map_err(sql_error!())
     }
 
@@ -289,9 +258,9 @@ impl Store {
         ));
         let rows = db!(query.query_map(
             params![
-                encode_runtime_json(accounts)?,
-                encode_runtime_json(holds)?,
-                encode_runtime_json(completed)?,
+                encode_json(accounts)?,
+                encode_json(holds)?,
+                encode_json(completed)?,
                 disk_reclaimed,
             ],
             |row| row.get(0)
@@ -356,14 +325,12 @@ impl Store {
                 std::collections::hash_map::Entry::Vacant(miss) => {
                     let raw: Option<String> = db!(row.get(4));
                     let profiles = raw
-                        .map(|raw| decode_runtime_json::<Vec<String>>(&raw))
+                        .map(|raw| tasks::decode::<Vec<String>>(&raw))
                         .transpose()?
                         .unwrap_or_default();
                     *miss.insert(routes.iter().any(|route| {
                         changed.contains(&route.id)
-                            && super::super::admission_gate::eligible_executor_route(
-                                route, &profiles,
-                            )
+                            && admission_gate::eligible_executor_route(route, &profiles)
                     }))
                 }
             };
@@ -382,7 +349,7 @@ impl Store {
                 match initial_matches.entry(project) {
                     Entry::Occupied(hit) => *hit.get(),
                     Entry::Vacant(miss) => {
-                        let candidates = super::super::admission_gate::initial_manager_routes_on(
+                        let candidates = admission_gate::initial_manager_routes_on(
                             &self.connection,
                             miss.key(),
                         )?;
@@ -419,18 +386,18 @@ impl Store {
                     OR EXISTS(SELECT 1 FROM json_each(t.depends) d WHERE d.value IN (SELECT value FROM json_each(?3))))"
         ));
         let mut rows = db!(query.query(params![
-            encode_runtime_json(accounts)?,
+            encode_json(accounts)?,
             !holds.is_empty(),
-            encode_runtime_json(completed)?
+            encode_json(completed)?
         ]));
         while let Some(row) = db!(rows.next()) {
             let task: String = db!(row.get(0));
-            let binding: AcceptedRouteBinding = decode_runtime_json(&db!(row.get::<_, String>(1)))?;
+            let binding: AcceptedRouteBinding = tasks::decode(&db!(row.get::<_, String>(1)))?;
             let changed = db!(row.get::<_, bool>(2))
                 || accounts.contains(&binding.account_id)
                 || holds.contains(&AcceptedRouteBinding::account_scope(&binding.account_id))
                 || (!holds.is_empty() && holds.contains(&binding.scope()?));
-            if changed && self.retained_route_candidate(&task)?.is_some() {
+            if changed && providers::retained_route_wait_on(&self.connection, &task)?.is_some() {
                 keys.push(task);
             }
         }
@@ -471,7 +438,7 @@ impl Store {
                  AND (json_extract(policy.definition,'$.review.independence') IS NOT 'require'
                    OR route.model<>json_extract(author.route_binding_json,'$.model')))"
         ));
-        let mut rows = db!(query.query([encode_runtime_json(independent)?]));
+        let mut rows = db!(query.query([encode_json(independent)?]));
         while let Some(row) = db!(rows.next()) {
             let task: String = db!(row.get(0));
             if !db!(row.get::<_, bool>(1)) || self.task_aggregate_review_candidate(&task)?.is_some()
@@ -502,8 +469,7 @@ impl Store {
             ""
         };
         let mut statement = self.connection.prepare_cached(
-            &format!("{TASK_RUNTIME_DISPATCH},
-                infra_probes AS ({TASK_INFRA_PROBES}),
+            &format!("WITH
                 claim_waits AS (
                     SELECT t.id AS task_id,r.created_at,b.value AS blocker FROM tasks t
                     JOIN task_admissions r ON r.id=(SELECT id FROM task_admissions
@@ -540,16 +506,8 @@ impl Store {
                           OR EXISTS(SELECT 1 {SUPERSEDED_CHECK_WRITER} AND r.id=c.id))
                         AND t.id NOT IN (SELECT key FROM json_each(?2))
                         AND (t.id,c.id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='result')
-                    UNION ALL SELECT task_id,deadline FROM (SELECT * FROM dispatch {key_filter}) WHERE
-                       (control OR task_id NOT IN (SELECT key FROM json_each(?2)))
-                       AND (task_id,op_id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='runtime')
-                    UNION ALL SELECT task_id,deadline FROM infra_probes WHERE closed AND deadline IS NOT NULL
-                       AND task_id NOT IN (SELECT key FROM json_each(?2))
-                       AND (task_id,json_extract(scope_json,'$.op_id')) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='infra_probe')
                     UNION ALL SELECT task_id,deadline FROM ({})
                        WHERE task_id NOT IN (SELECT key FROM json_each(?2))
-                    UNION ALL SELECT task_id,deadline FROM ({}) WHERE task_id NOT IN (SELECT key FROM json_each(?2) WHERE value)
-                       AND (task_id,op_id) NOT IN (SELECT task_id,op_id FROM skipped WHERE kind='steer')
                     UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS})
                       WHERE task_id NOT IN (SELECT key FROM json_each(?2))
                       AND (task_id,COALESCE(id,json_extract(scope_json,'$.op_id'))) NOT IN
@@ -559,15 +517,15 @@ impl Store {
                 {key_filter}
                 GROUP BY task_id
                 UNION ALL SELECT NULL,MIN(deadline) FROM ({}) {key_filter} HAVING COUNT(*)>0",
-                crate::tasks::task_infra_retries(), detector::task_detector_steer_dispatch_sql(), Self::publication_deadlines())
+                crate::tasks::task_infra_retries(), Self::publication_deadlines())
             .replace(":cleanup_root", "?5")
         ).map_err(sql_error!())?;
         let mut rows = statement
             .query(params![
                 now,
-                encode_runtime_json(in_flight)?,
+                encode_json(in_flight)?,
                 task,
-                encode_runtime_json(&suppressed)?,
+                encode_json(&suppressed)?,
                 cleanup_root,
             ])
             .map_err(sql_error!())?;

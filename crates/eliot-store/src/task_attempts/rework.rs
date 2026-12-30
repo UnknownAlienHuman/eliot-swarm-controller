@@ -37,12 +37,11 @@ impl Store {
     /// (already consumed) or the most recent move on the Task.
     pub fn executor_handoff(
         &self,
-        intent: &TaskRuntimeIntent,
+        scope: &CommandScope,
         workspace: Option<&TaskWorkspaceHandoff>,
         policy: &core::SecretPolicy,
     ) -> Result<String> {
         self.ensure_committed_reads()?;
-        let scope = &intent.scope;
         let conn = &self.connection;
         let fence = |text: &str| core::fence_untrusted_text(policy.payload_text(text));
         let mut text = String::new();
@@ -146,7 +145,7 @@ fn replacement_reason(
                  WHERE s.task_id=?1 AND s.executor_attempt_id=?2 AND json_extract(s.verdict,'$.request.id')=?3",
                 params![task, prior, verdict_id], |r| Ok((r.get(0)?, r.get(1)?)),
             ));
-            let verdict: core::api::TaskVerdictRequest = decode_runtime_json(&raw)?;
+            let verdict: core::api::TaskVerdictRequest = tasks::decode(&raw)?;
             let mut reason = format!(
                 "Analyst verdict for Attempt {prior}: {}.",
                 enum_text(verdict.verdict)?
@@ -178,7 +177,7 @@ fn replacement_reason(
                 db!(conn
                     .query_row(
                         "SELECT json_extract(e.data,'$.message') FROM events e
-                     JOIN task_runtime_intents i ON i.op_id=json_extract(e.data,'$.operation_id')
+                     JOIN task_assignment_history i ON i.op_id=json_extract(e.data,'$.operation_id')
                      WHERE e.kind='x.user.notify' AND e.source='daemon' AND i.task_id=?1
                        AND i.attempt_id=?2 AND i.kind='start' AND i.state='refused'
                      ORDER BY e.seq DESC LIMIT 1",
@@ -216,7 +215,7 @@ pub(crate) fn accepted_base_on(conn: &Connection, scope: &CommandScope) -> Resul
            FROM integration_steps WHERE task_id=?1 AND kind='merge_test'
            UNION ALL
            SELECT i.gen,i.rev,i.created_at,json_extract(a.receipt,'$.base'),json_extract(a.receipt,'$.commit')
-           FROM task_runtime_intents i JOIN task_admissions a ON a.id=i.op_id AND a.task_id=i.task_id
+           FROM task_assignment_history i JOIN task_admissions a ON a.id=i.op_id AND a.task_id=i.task_id
            WHERE i.task_id=?1 AND i.kind='start' AND a.method=?4 AND json_extract(a.receipt,'$.kind')='code_candidate'
          )
          SELECT gen,base FROM candidates c WHERE gen<=?2 AND rev<=?3
@@ -338,7 +337,7 @@ fn executor_rework_on(conn: &Connection, scope: &CommandScope) -> Result<Option<
         return Ok(None);
     };
     let result = if let Some(result) = db!(row.get::<_, Option<String>>(9)) {
-        let source: CommandScope = decode_runtime_json(&result)?;
+        let source: CommandScope = tasks::decode(&result)?;
         if source.task != scope.task
             || source.rev != scope.rev
             || source.r#gen > scope.r#gen
@@ -369,7 +368,7 @@ fn executor_rework_on(conn: &Connection, scope: &CommandScope) -> Result<Option<
         return Ok(result);
     }
     let main: String = db!(row.get(3));
-    let source: CommandScope = decode_runtime_json(&db!(row.get::<_, String>(4)))?;
+    let source: CommandScope = tasks::decode(&db!(row.get::<_, String>(4)))?;
     let original_base: String = db!(row.get(5));
     let rejected_commit: String = db!(row.get(6));
     if source.validate().is_err()

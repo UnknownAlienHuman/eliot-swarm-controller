@@ -178,7 +178,7 @@ fn prior_executor_row_on(
     Ok(db!(conn.query_row(
         "SELECT a.route_binding_json,a.status,a.native_work,c.workspace_state,c.stop_proof_json,
                 (SELECT i.kind || ' operation ' || i.op_id || ' in state ' || i.state
-                 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id
+                 FROM task_assignment_history i WHERE i.attempt_id=a.attempt_id
                    AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned'))
                  ORDER BY i.updated_at DESC,i.op_id LIMIT 1),
                 c.workspace_json
@@ -212,7 +212,7 @@ fn prior_executor_on(
     // projection in the original field order, omitting absent optional fields.
     let workspace_identity = workspace_identity
         .as_deref()
-        .map(decode_runtime_json::<TaskWorkspaceReadback>)
+        .map(tasks::decode::<TaskWorkspaceReadback>)
         .transpose()?
         .as_ref()
         .map(encode_json)
@@ -229,7 +229,7 @@ fn prior_executor_on(
         return Ok(None);
     }
     Ok(Some(PriorExecutor {
-        route: decode_runtime_json(&route)?,
+        route: tasks::decode(&route)?,
         custody: encode_json(&(
             status,
             native_work,
@@ -337,7 +337,7 @@ fn pending_replacement_on(conn: &Connection, task: &str) -> Result<Option<Replac
         [task],
         |row| row.get(0),
     ));
-    raw.as_deref().map(decode_runtime_json).transpose()
+    raw.as_deref().map(tasks::decode).transpose()
 }
 
 pub(super) fn persist_replacement_authority_tx(
@@ -640,9 +640,9 @@ impl Store {
                 // An unsent external adoption still needs its original session.
                 Some(reason) if core::TaskRouteWait::from_reason(reason).is_some() =>
                     providers::retained_route_wait_on(tx, &task.task_id)?
-                        .filter(|intent| intent.retained_resume)
+                        .filter(|(_,a)|a.native_work==NativeWorkEvidence::Observed)
                         .map(|intent| ReplacementProposal {
-                            prior_attempt_id: intent.attempt.id,
+                            prior_attempt_id: intent.1.id,
                             reason: ReplacementReason::RouteChanged,
                         }),
                 _ => None,

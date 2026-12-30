@@ -177,21 +177,17 @@ impl PluginHost {
         identity: &ProcessIdentity,
         error: &Error,
     ) -> Result<()> {
-        let owner = match scope {
-            ExecutionScope::AgentGeneration {
-                agent_id,
-                generation,
-            } => {
-                format!("Agent {agent_id} generation {generation}")
-            }
-            ExecutionScope::TaskAttempt {
-                task_id,
-                r#gen,
-                attempt_id,
-            } => {
-                format!("Task {task_id} generation {gen} Attempt {attempt_id}")
-            }
+        let ExecutionScope::AgentGeneration {
+            agent_id,
+            generation,
+        } = scope
+        else {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Task Runtime custody is no longer supported",
+            ));
         };
+        let owner = format!("Agent {agent_id} generation {generation}");
         // The Store deduplicates waits by reason, including across changes
         // between automatic retries and requests for Owner action.
         let (cause, owner_action) = match error.code {
@@ -223,8 +219,13 @@ impl PluginHost {
         key: &str,
         generation: i64,
         identity: &ProcessIdentity,
-        #[cfg(windows)] original_task_start: Option<&eliot_core::CommandScope>,
     ) -> Result<()> {
+        if !matches!(scope, ExecutionScope::AgentGeneration { .. }) {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Task Runtime custody is no longer supported",
+            ));
+        }
         let result = async {
             {
                 let store = self.state.store.readers().snapshot()?;
@@ -237,31 +238,28 @@ impl PluginHost {
                 let job = crate::platform::custody::agent_custody_name(namespace, key, generation);
                 let attached = self.state.agent_custodies.detached_runtime(&job, identity);
                 let legacy_bootstrap = async {
-                    let binding = match scope {
-                        ExecutionScope::AgentGeneration {
-                            agent_id,
-                            generation,
-                        } => self
-                            .state
-                            .store
-                            .read(|snapshot| {
-                                snapshot.generation_start_command(agent_id, *generation)
-                            })?
-                            .map(|start| Binding {
-                                scope: scope.clone(),
-                                start_op_id: start.id,
-                                start_rev: None,
-                            }),
-                        ExecutionScope::TaskAttempt { .. } => {
-                            original_task_start.map(Binding::from)
-                        }
-                    }
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::ProcessCustodyUnrecorded,
-                            "Legacy Runtime stop requires its original start binding",
-                        )
-                    })?;
+                    let ExecutionScope::AgentGeneration {
+                        agent_id,
+                        generation,
+                    } = scope
+                    else {
+                        unreachable!("Task Runtime scope was refused above")
+                    };
+                    let binding = self
+                        .state
+                        .store
+                        .read(|snapshot| snapshot.generation_start_command(agent_id, *generation))?
+                        .map(|start| Binding {
+                            scope: scope.clone(),
+                            start_op_id: start.id,
+                            start_rev: None,
+                        })
+                        .ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::ProcessCustodyUnrecorded,
+                                "Legacy Runtime stop requires its original start binding",
+                            )
+                        })?;
                     if binding.scope != *scope {
                         return Err(Error::new(
                             ErrorCode::ScopeMismatch,
@@ -272,7 +270,7 @@ impl PluginHost {
                         binding,
                         namespace,
                         key,
-                        generation,
+                        *generation,
                         identity.host_boot_id.clone(),
                     )
                 };

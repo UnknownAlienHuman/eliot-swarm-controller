@@ -13,32 +13,28 @@ pub(super) struct Claim {
 /// Only replay live outcomes behind the cursor. Cold readback never advances it.
 pub(super) fn readback(conn: &Connection, after: &str) -> Result<Vec<Claim>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT h.scope,i.op_id,i.scope_json,
-            (i.state IN ('refused','confirmed_absent','superseded') AND c.turn_start_op_id IS NULL
-                AND c.process_identity_json IS NULL AND i.credential_digest IS NULL)
-              OR (c.turn_start_state='confirmed_absent' AND c.stop_proof_json IS NOT NULL
-                  AND NOT EXISTS (SELECT 1 FROM task_runtime_intents later
-                        WHERE later.attempt_id=i.attempt_id AND later.kind='start'
-                          AND later.op_id<>i.op_id AND later.created_at>=i.created_at)),
+        "SELECT h.scope,a.start_op_id,
+            json_object('op_id',a.start_op_id,'task',a.task_id,'rev',a.authorized_rev,
+                'gen',a.gen,'attempt_id',a.attempt_id),
+            a.status IN ('lost','stopped') AND g.native_ref IS NULL,
             e.seq, e.data, e.source,
-            (i.state IN ('unknown','superseded','confirmed_absent','refused')
-                OR c.turn_start_state='unknown' OR (i.state='applied' AND c.stop_proof_json IS NOT NULL))
+            (a.status IN ('starting','running','stopping','lost')
+                OR (a.status='stopped' AND g.native_ref IS NOT NULL))
                 AS unresolved_start,
             COALESCE((SELECT seq FROM task_provider_cursor WHERE id=1),0) AS live_cursor,
             h.probe_outcome_unknown AS already_unknown
          FROM provider_holds h INDEXED BY provider_holds_task_probe
-         JOIN task_runtime_intents i ON i.op_id=h.task_probe_op AND i.kind='start'
-         JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+         JOIN task_attempts a ON a.start_op_id=h.task_probe_op
+         LEFT JOIN agents g ON g.attempt_id=a.attempt_id
          LEFT JOIN events e ON e.seq=(SELECT e.seq FROM events e
-             WHERE e.task_id=i.task_id AND e.task_gen=i.gen AND e.attempt_id=i.attempt_id
-               AND e.task_rev=i.rev AND e.runtime_id=i.op_id AND e.kind='turn.completed'
-               AND json_extract(e.data,'$.scope.op_id')=i.op_id
+             WHERE e.task_id=a.task_id AND e.task_gen=a.gen AND e.attempt_id=a.attempt_id
+               AND e.task_rev=a.authorized_rev AND e.runtime_id=a.start_op_id AND e.kind='turn.completed'
+               AND json_extract(e.data,'$.scope.op_id')=a.start_op_id
                AND e.family IN ('turn','message','tool','request')
                AND (e.source='native_readback'
                     OR (e.source='runtime_exit' AND json_extract(e.data,'$.outcome')='interrupted')
                     OR (e.source='runtime' AND e.native_id IS NOT NULL))
-               AND ((c.turn_start_state='applied' AND json_extract(e.data,'$.turn_id')=c.turn_id)
-                    OR (c.turn_start_state='unknown' AND c.turn_id IS NULL AND e.source='runtime'))
+               AND (json_extract(e.data,'$.turn_id')=g.active_turn OR e.source='runtime')
                AND json_extract(e.data,'$.outcome') IN ('success','failure','interrupted')
              ORDER BY CASE e.source WHEN 'runtime' THEN 0 WHEN 'native_readback' THEN 1 ELSE 2 END,e.seq DESC LIMIT 1)
          WHERE h.task_probe_op>?1 ORDER BY h.task_probe_op LIMIT ?2"

@@ -106,27 +106,34 @@ impl Router {
         if let Some(scope) = request.task_configure_scope()? {
             require_owner(principal)?;
             self.reject_secret_command_args(&request)?;
-            let effort = {
-                let store = self.inner.store.readers().snapshot()?;
-                if let Some(value) = store.task_configure_replay(&request)? {
-                    return Ok(json!(value));
-                }
-                self.check_command_admission_mode("configure")?;
-                store.task_configure_effort(&scope, &request)?
-            };
-            self.inner
-                .plugin_host
-                .check_task_effort(&scope, &effort)
-                .await?;
-            let change = {
-                let mut store = self.inner.store.admission().await;
-                check_binding(&store)?;
-                self.check_command_admission_mode("configure")?;
-                let change = store.apply_task_config(&scope, &request, &effort, now_ms())?;
-                self.publish_locked(&change.events);
-                change
-            };
-            return Ok(json!(change.value));
+            let store = self.inner.store.readers().snapshot()?;
+            if let Some(value) = store.task_configure_replay(&request)? {
+                return Ok(json!(value));
+            }
+            let agent = store
+                .task_agent(&scope.attempt_id)?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task Agent not found"))?;
+            let current = store
+                .agent_task_scope(eliot_core::parse_agent_id(&agent.id)?)?
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::StaleGeneration, "Task assignment has ended")
+                })?;
+            if scope.task != current.task
+                || scope.r#gen != current.r#gen
+                || scope.rev != current.rev
+            {
+                return Err(Error::new(
+                    ErrorCode::StaleRevision,
+                    "Task assignment has changed",
+                ));
+            }
+            request
+                .args
+                .as_object_mut()
+                .expect("scope belongs to an object")
+                .remove("scope");
+            request.target = Some(agent.id);
+            request.expected_generation = Some(agent.generation);
         }
         if request.verb == "git.integrate" {
             request.validate()?;

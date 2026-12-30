@@ -317,8 +317,7 @@ const RELEASED_GIT: &str = "FROM git_resources a WHERE json_valid(a.body)
             AND x.gen=a.generation AND x.role='executor'
             AND NOT (x.status IN ('stopped','parked','lost')
               AND (x.status<>'lost' OR x.native_work='confirmed_absent')
-              AND NOT EXISTS (SELECT 1 FROM task_runtime_intents i WHERE i.task_id=x.task_id
-                AND i.gen=x.gen AND i.attempt_id=x.attempt_id AND i.state IN ('planned','sending','unknown'))))
+              ))
         AND (json_extract(a.body,'$.kind')='pull_request' OR NOT EXISTS (
           SELECT 1 FROM git_resources p WHERE json_valid(p.body) AND p.generation=a.generation
             AND p.cleanup_state IN ('planned','live','removing','retained')
@@ -521,11 +520,13 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
             params![workspace, checkout, head, oid],
         )
         .unwrap();
-    store.connection.execute(
-        "INSERT INTO task_attempt_custody(task_id,gen,attempt_id,custody_namespace,workspace_id,updated_at)
-         VALUES (?1,1,?2,'task',?3,1)",
-        params![task, attempt, workspace],
-    ).unwrap();
+    store
+        .connection
+        .execute(
+            "UPDATE task_attempts SET workspace_id=?2 WHERE task_id=?1 AND attempt_id=?3",
+            params![task, workspace, attempt],
+        )
+        .unwrap();
     // A terminal Task may still carry the owner pause in its durable receipt.
     // Exercise the actual admission fence without issuing a Git command.
     for case in [

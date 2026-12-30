@@ -20,26 +20,6 @@ struct PauseEvidence {
 }
 
 impl Store {
-    /// Read back the explicit Owner pause that created this Stop.
-    pub fn retained_owner_pause_for_stop(&self, scope: &CommandScope, rev: i64) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        let Some(id) = scope.op_id.strip_prefix("owner-stop-") else {
-            return Ok(false);
-        };
-        if current_pause_admission_on(&self.connection, &scope.task)?
-            .is_none_or(|(admission, pause)| admission != id || pause.rev != rev)
-        {
-            return Ok(false);
-        }
-        let raw: Option<String> = db!(self.connection.query_row(
-            "SELECT reason FROM task_runtime_intents WHERE op_id=?1 AND task_id=?2 AND rev=?3
-             AND gen=?4 AND attempt_id=?5 AND kind='stop' AND state IN ('planned','sending','unknown')",
-            params![scope.op_id, scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-            |row| row.get::<_, Option<String>>(0),
-        ).optional()).flatten();
-        Ok(TaskIntentReason::read(raw)?.reason.as_deref() == Some("owner_stop"))
-    }
-
     pub fn stop_task(
         &mut self,
         principal: &str,
@@ -297,7 +277,6 @@ fn move_tx(
         now,
     )?);
     events.extend(persist_task_execution_transition_tx(tx, &transition, now)?);
-    supersede_paused_task_commands_tx(tx, attempt, now)?;
     let mut admitted = outcome(
         transition.state,
         &request.id,
@@ -308,6 +287,43 @@ fn move_tx(
     admitted.receipt = json!({"response": admitted.response, "prior_attempt_id": attempt.id,
         "gen": state.r#gen, "route_id": request.route_id});
     Ok(admitted)
+}
+
+/// Pause in the same transaction as the Owner's Agent stop. A controller
+/// stop already has a disposition and must not turn into an Owner pause.
+pub(crate) fn pause_agent_task_tx(
+    tx: &Transaction<'_>,
+    agent: i64,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let Some((task_id, expected_rev)) = db!(tx
+        .query_row(
+            "SELECT t.id,t.rev FROM agents g JOIN task_attempts a ON a.attempt_id=g.attempt_id
+         JOIN tasks t ON t.current_attempt_id=a.attempt_id
+         WHERE g.id=?1 AND a.status IN ('starting','running')",
+            [agent],
+            |row| Ok((row.get(0)?, row.get(1)?))
+        )
+        .optional())
+    else {
+        return Ok(Vec::new());
+    };
+    let request = TaskStopRequest {
+        id: Ulid::generate().to_string(),
+        task_id,
+        expected_rev,
+        reason: "Stopped by you".into(),
+    };
+    Ok(TaskAdmission::prepare(
+        "owner",
+        &request.id,
+        "task.stop",
+        &request,
+        &core::SecretPolicy::default(),
+        now,
+    )?
+    .commit_with(tx, |tx, _| stop_tx(tx, &request, now))?
+    .events)
 }
 
 fn stop_tx(
@@ -342,9 +358,7 @@ fn stop_tx(
     let source_stop_id = if state.status == TaskStatus::Held {
         match &state.current_attempt {
             Some(attempt) => db!(tx.query_row(
-                "SELECT op_id FROM task_runtime_intents WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
-                 AND kind='stop' AND state IN ('planned','sending','unknown','confirmed_absent')
-                 ORDER BY created_at DESC,op_id DESC LIMIT 1",
+                "SELECT stop_op_id FROM task_attempts WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND stop_op_id IS NOT NULL",
                 params![task, attempt.r#gen, attempt.id], |row| row.get(0),
             ).optional()),
             None => None,
@@ -367,9 +381,6 @@ fn stop_tx(
         },
     )?;
     let events = persist_task_execution_transition_tx(tx, &transition, now)?;
-    if let Some(attempt) = &state.current_attempt {
-        supersede_paused_task_commands_tx(tx, attempt, now)?;
-    }
     if state.status == TaskStatus::Checking {
         supersede_stale_task_checks_tx(tx, task, now)?;
     }
@@ -655,31 +666,7 @@ fn resume_tx(
 }
 
 fn task_infra_custody_blocker(tx: &Transaction<'_>, task: &str) -> Result<String> {
-    let blocker = db!(
-        tx.query_row(
-            "SELECT a.attempt_id,i.op_id,i.kind,i.state,a.status
-             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id AND a.task_id=t.id
-             LEFT JOIN task_runtime_intents i ON i.attempt_id=a.attempt_id
-               AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned'))
-             WHERE t.id=?1
-             ORDER BY CASE WHEN i.op_id IS NOT NULL THEN 0 ELSE 1 END,
-                      i.created_at DESC,i.op_id DESC LIMIT 1",
-            [task],
-            |row| {
-                let attempt: String = row.get(0)?;
-                if let Some(op_id) = row.get::<_, Option<String>>(1)? {
-                    let kind: String = row.get(2)?;
-                    let state: String = row.get(3)?;
-                    Ok(format!("Attempt {attempt}, runtime operation {op_id} ({kind} {state})"))
-                } else {
-                    let state: String = row.get(4)?;
-                    Ok(format!("Attempt {attempt} (status {state}) has open custody without an unsettled runtime operation"))
-                }
-            },
-        )
-        .optional()
-    );
-    Ok(blocker.unwrap_or_else(|| "current Attempt custody evidence is incomplete".into()))
+    Ok(db!(tx.query_row("SELECT 'Attempt '||a.attempt_id||' (status '||a.status||')' FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id WHERE t.id=?1",[task],|r|r.get(0))))
 }
 
 fn outcome(

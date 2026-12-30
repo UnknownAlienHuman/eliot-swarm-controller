@@ -25,6 +25,7 @@ pub(crate) struct ResumeGenerationArgs<'a> {
     pub(crate) clear_native: bool,
 }
 pub(crate) struct CreateAgentArgs<'a> {
+    pub(crate) attempt: Option<&'a str>,
     pub(crate) project: &'a str,
     pub(crate) harness: &'a str,
     pub(crate) profile: &'a str,
@@ -352,8 +353,10 @@ pub(crate) fn create_agent(c: &Connection, a: CreateAgentArgs<'_>) -> rusqlite::
     c.execute("INSERT INTO agents(generation, project, harness, profile,
                                 profile_snapshot, workspace, state,
                                 parent, depth, control, profile_inherited,
-                                created_at, updated_at, project_scope, policy_applied, policy_opt_out_reason)
-             VALUES (0, ?1, ?2, ?3, ?4, ?5, 'created', ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)", params![a.project, a.harness, a.profile, a.profile_snapshot, a.workspace, a.parent, a.depth, a.control, a.profile_inherited, a.created_at, a.project_scope, a.policy_applied, a.policy_opt_out_reason])
+                                created_at, updated_at, project_scope, policy_applied, policy_opt_out_reason,attempt_id,task_id,task_role)
+             VALUES (0, ?1, ?2, ?3, ?4, ?5, 'created', ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13,?14,
+                (SELECT task_id FROM task_attempts WHERE attempt_id=?14),
+                (SELECT role FROM task_attempts WHERE attempt_id=?14))", params![a.project, a.harness, a.profile, a.profile_snapshot, a.workspace, a.parent, a.depth, a.control, a.profile_inherited, a.created_at, a.project_scope, a.policy_applied, a.policy_opt_out_reason,a.attempt])
 }
 pub(crate) fn inherit_chat(c: &Connection, id: i64) -> rusqlite::Result<usize> {
     c.execute("UPDATE agents SET chat=1 WHERE id=?1", params![id])

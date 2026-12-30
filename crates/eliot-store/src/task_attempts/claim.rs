@@ -169,9 +169,9 @@ impl Store {
          WHERE ar.task_id=?1 AND (
              ar.state='refused'
              OR NOT EXISTS (
-                 SELECT 1 FROM task_attempt_custody c
-                 WHERE c.task_id=ar.task_id AND c.gen=ar.gen AND c.attempt_id=ar.attempt_id
-                   AND c.native_scope=ar.native_scope AND c.native_ref=ar.native_ref
+                 SELECT 1 FROM agents a
+                 WHERE a.task_id=ar.task_id AND a.attempt_id=ar.attempt_id
+                   AND a.native_scope=ar.native_scope AND a.native_ref=ar.native_ref
              )
          )
      )",

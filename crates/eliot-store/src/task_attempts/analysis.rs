@@ -94,35 +94,13 @@ pub fn verdict_assignment_unavailable() -> Error {
     .with_where("task.verdict.assignment")
 }
 
-fn verdict_scope_on(conn: &Connection, credential_digest: &str) -> Result<CommandScope> {
-    let scope = match Store::task_credential_scope_on(conn, credential_digest) {
-        Ok(scope) => scope,
-        Err(error)
-            if matches!(
-                error.code,
-                ErrorCode::AuthenticationFailed
-                    | ErrorCode::StaleGeneration
-                    | ErrorCode::StaleRevision
-            ) =>
-        {
-            // A retained digest can explain the denial. It grants no authority
-            // to read the Task or accept another verdict.
-            let known_verdict_author: bool = db!(conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
-                 JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
-                 WHERE i.credential_digest=?1 AND i.kind IN ('start','revision_changed')
-                   AND a.role IN ('reviewer','analyst'))",
-                [credential_digest],
-                |row| row.get(0),
-            ));
-            return Err(if known_verdict_author {
-                verdict_assignment_unavailable()
-            } else {
-                error
-            });
-        }
-        Err(error) => return Err(error),
-    };
+fn verdict_scope_on(conn: &Connection, token: &str) -> Result<CommandScope> {
+    let scope = super::task_agent_scope_on(conn, token)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::AuthenticationFailed,
+            "Task Agent credential is not authorized",
+        )
+    })?;
     let (role, status): (AttemptRole, AttemptStatus) = db!(conn.query_row(
         "SELECT role,status FROM task_attempts WHERE attempt_id=?1",
         [&scope.attempt_id],
@@ -141,10 +119,9 @@ fn verdict_scope_on(conn: &Connection, credential_digest: &str) -> Result<Comman
 }
 
 impl Store {
-    pub fn task_verdict_scope(&self, credential_digest: &str) -> Result<CommandScope> {
-        validate_task_credential_digest(credential_digest)?;
+    pub fn task_verdict_scope(&self, token: &str) -> Result<CommandScope> {
         self.ensure_committed_reads()?;
-        verdict_scope_on(&self.connection, credential_digest)
+        verdict_scope_on(&self.connection, token)
     }
 
     pub fn task_verdict_replay_scope(
@@ -153,21 +130,20 @@ impl Store {
         id: &str,
     ) -> Result<Option<CommandScope>> {
         self.ensure_committed_reads()?;
-        let raw: Option<String> = db!(self.connection.query_row(
-            "SELECT i.scope_json FROM task_runtime_intents i JOIN task_admissions a ON a.task_id=i.task_id
-             WHERE i.credential_digest=?1 AND a.id=?2 AND a.method='task.verdict'
-                AND a.principal='attempt:' || i.attempt_id || ':' || i.rev",
-            params![credential_digest,id], |row| row.get(0),
-        ).optional());
-        raw.as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Stored verdict author scope is invalid",
-                )
-            })
+        let Some(scope) = task_agent_scope_on(&self.connection, credential_digest)? else {
+            return Ok(None);
+        };
+        let recorded: bool = db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_admissions
+             WHERE id=?1 AND task_id=?2 AND method='task.verdict' AND principal=?3)",
+            params![
+                id,
+                scope.task,
+                format!("attempt:{}:{}", scope.attempt_id, scope.rev)
+            ],
+            |r| r.get(0)
+        ));
+        Ok(recorded.then_some(scope))
     }
     pub fn submit_task_verdict(
         &mut self,
@@ -360,9 +336,6 @@ impl Store {
                 return Ok(Change::without_events(false));
             };
             let mut events = admission.events;
-            let mut start = intents::task_intent_reason_on(tx, start_op_id)?;
-            start.analysis_packet_digest = Some(subject.packet_digest.clone());
-            intents::write_task_intent_reason_tx(tx, start_op_id, &start)?;
             let changed = db!(tx.execute(
                 "UPDATE task_analysis_subjects SET analyst_attempt_id=?1
                  WHERE task_id=?2 AND packet_digest=?3 AND analyst_attempt_id IS NULL AND closed_at IS NULL",
@@ -453,35 +426,13 @@ pub(super) fn record_analyst_exit_tx(
            AND analyst_attempt_id=?4 AND verdict IS NULL AND closed_at IS NULL RETURNING executor_attempt_id,packet_digest",
         params![state.task_id,state.rev,state.r#gen,analyst.id], |row| Ok((row.get(0)?,row.get(1)?)),
     ).optional());
-    let Some((author, packet)) = assigned else {
+    let Some((author, _)) = assigned else {
         return Ok(None);
     };
     tasks::restore_analysis_author_tx(tx, &state.task_id, &analyst.id, &author)?;
     if super::super::provider_holds::task_route_hold_on(tx, &analyst.route_binding, None)?.is_some()
     {
         return Ok(None);
-    }
-    if let Some(stop) = detector::repeated_analyst_omission_on(
-        tx,
-        &state.task_id,
-        state.rev,
-        state.r#gen,
-        &analyst.id,
-        &packet,
-    )? {
-        let mut reason = intents::task_intent_reason_on(tx, &stop)?;
-        reason.analysis_packet_digest = Some(packet.clone());
-        reason.analysis_repair_pending = Some(true);
-        intents::write_task_intent_reason_tx(tx, &stop, &reason)?;
-        super::super::tasks::write_task_infra_retry_tx(tx, &state.task_id, None)?;
-        super::super::tasks::sync_task_wait_tx(tx, &state.task_id, Some("analysis"), now)?;
-        return Ok(Some(insert_task_event(
-            tx,
-            now,
-            "task.analyst_repair_required",
-            &state.task_id,
-            json!({"task_id":state.task_id,"attempt_id":analyst.id,"packet_digest":packet,"stop_id":stop}),
-        )?));
     }
     super::infra::retain_aux_failure_tx(tx, analyst, tasks::InfraRetryKind::Analysis, now)?;
     tasks::sync_task_wait_tx(tx, &state.task_id, Some("analysis"), now)?;
@@ -587,7 +538,7 @@ pub(super) fn recover_legacy_replacement_tx(
     let Some((packet, raw)) = pending else {
         return Ok(None);
     };
-    let verdict: RecordedVerdict = runtime::decode_runtime_json(&raw)?;
+    let verdict: RecordedVerdict = tasks::decode(&raw)?;
     let mut state = load_task_execution_state_on(tx, &task.task_id)?;
     let scope = CommandScope {
         op_id: format!("verdict-stop-{}", verdict.request.id),
@@ -779,7 +730,7 @@ pub(crate) fn analysis_task_gate_on(conn: &Connection, task: &str) -> Result<Opt
     let Some((raw, rev, r#gen, workflow_rev, policy_rev)) = facts else {
         return Ok(None);
     };
-    let verdict: RecordedVerdict = runtime::decode_runtime_json(&raw)?;
+    let verdict: RecordedVerdict = tasks::decode(&raw)?;
     let plan = split_plan_for_verdict_on(conn, task, &verdict)?;
     Ok(Some(TaskGateView {
         id: verdict.request.id.clone(),
@@ -1058,19 +1009,11 @@ pub(super) fn split_plan_drained_on(
               AND a.status IN ('parked','stopped')
               AND c.stop_proof_json IS NOT NULL
               AND c.workspace_state IN ('not_reserved','ready','removed')
-              AND (a.native_work='confirmed_absent' OR (a.native_work='observed' AND EXISTS(
-                SELECT 1 FROM task_runtime_intents accounted WHERE accounted.task_id=a.task_id
-                 AND accounted.gen=a.gen AND accounted.attempt_id=a.attempt_id
-                 AND accounted.budget_terminal_seq IS NOT NULL
-              )))
+
         ) AND NOT EXISTS(
             SELECT 1 FROM task_attempts a WHERE a.task_id=?1 AND (
                 a.status IN ('starting','running','stopping')
                 OR (a.status='lost' AND a.native_work<>'confirmed_absent'))
-        ) AND NOT EXISTS(
-            SELECT 1 FROM task_runtime_intents i WHERE i.task_id=?1 AND (
-                i.state IN ('sending','unknown')
-                OR (i.state='planned' AND i.kind IN ('start','resume','stop')))
         )",
         params![request.task_id, split.source_attempt_id],
         |row| row.get(0),
@@ -1331,27 +1274,12 @@ fn analysis_resume_on(
     executor_id: &str,
     verdict: &RecordedVerdict,
 ) -> Result<Option<(TaskAttempt, core::TaskCheckContinuation)>> {
-    let raw: Option<String> = db!(tx.query_row(
-        "SELECT i.scope_json FROM task_runtime_intents i
-         JOIN task_custody_with_workspace c ON c.attempt_id=i.attempt_id
-         WHERE i.task_id=?1 AND i.rev=?2 AND i.gen=?3 AND i.attempt_id=?4 AND i.kind='start'
-           AND c.stop_proof_json IS NOT NULL AND c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL
-           AND c.workspace_ready=1
-         ORDER BY i.created_at DESC LIMIT 1",
-        params![analyst.task,analyst.rev,analyst.r#gen,executor_id], |row| row.get(0),
-    ).optional());
-    let Some(raw) = raw else { return Ok(None) };
-    let scope: CommandScope = serde_json::from_str(&raw).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Stored executor start scope is invalid",
-        )
-    })?;
-    let Some(runtime) = super::runtime::load_task_runtime_intent_on(tx, &scope)? else {
+    let scope = task_start_scope_on(tx, executor_id)?;
+    let Some(attempt) = load_task_attempt_on(tx, &analyst.task, executor_id.to_owned())? else {
         return Ok(None);
     };
-    if runtime.attempt.status != AttemptStatus::Parked
-        || task_account_blocker_on(tx, &runtime.attempt.route_binding, Some(&scope))?.is_some()
+    if attempt.status != AttemptStatus::Parked
+        || task_account_blocker_on(tx, &attempt.route_binding, Some(&scope))?.is_some()
     {
         return Ok(None);
     }
@@ -1367,7 +1295,7 @@ fn analysis_resume_on(
         format!("analysis-resume-{}", verdict.request.id),
         format!("Continue the Task using the analyst's findings:\n\n{note}"),
     )?;
-    Ok(Some((runtime.attempt, continuation)))
+    Ok(Some((attempt, continuation)))
 }
 
 fn decode_analysis_subject(raw: &str) -> Result<AnalysisSubject> {

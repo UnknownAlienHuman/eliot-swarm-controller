@@ -441,7 +441,7 @@ pub(super) fn admit_stop_member(
     events: &mut Vec<Event>,
 ) -> Result<()> {
     let agent_num = parse_agent_id(&agent.id)?;
-    core::StopCommandArgs::read(&request.args)?;
+    let stop = core::StopCommandArgs::read(&request.args)?;
     check_rpc_frame(
         "agent.stop",
         &json!({
@@ -461,6 +461,15 @@ pub(super) fn admit_stop_member(
         ),
         json!({"command_id": request.id, "verb": "stop"}),
     )?);
+    if principal == "owner"
+        && stop.interrupt_runtime_unavailable.is_none()
+        && request
+            .args
+            .get(core::UPDATE_STOP_PREPARATION_ARG)
+            .is_none()
+    {
+        events.extend(task_attempts::pause_agent_task_tx(tx, agent_num, now)?);
+    }
     Ok(())
 }
 
@@ -648,6 +657,7 @@ fn admit_launch_tx(
     preparation: &Option<WorkspacePreparationInput>,
     now: i64,
     limits: core::api::HierarchyLimits,
+    start: StartAdmission<'_>,
     events: &mut Vec<Event>,
 ) -> Result<Option<String>> {
     launch_queue::validate_launch_binding(request)?;
@@ -690,7 +700,10 @@ fn admit_launch_tx(
         None => registered.clone()?.unwrap_or(scope),
     };
     let project_scope = (scope != project).then_some(scope);
-    if !project.is_empty() && request.args.get(project_transfer::LAUNCH_ARG).is_none() {
+    if !project.is_empty()
+        && !matches!(start, StartAdmission::TaskLaunch(_))
+        && request.args.get(project_transfer::LAUNCH_ARG).is_none()
+    {
         project_transfer::require_no_intent(tx, project)?;
     }
     let harness = LaunchCommandArgs::required_text(launch.harness.as_deref(), "harness")?;
@@ -823,7 +836,11 @@ fn admit_launch_tx(
         }
         None => LaunchCommandArgs::required_text(launch.workspace.as_deref(), "workspace")?,
     };
-    workspace::require_managed_path_ready(tx, workspace)?;
+    let attempt = match start {
+        StartAdmission::TaskLaunch(id) => Some(id),
+        _ => None,
+    };
+    workspace::require_managed_path_ready(tx, workspace, attempt)?;
     if request.args.get("prompt").is_some() {
         return Err(Error::new(
             ErrorCode::Invalid,
@@ -894,6 +911,7 @@ fn admit_launch_tx(
     db!(create_agent(
         tx,
         CreateAgentArgs {
+            attempt,
             project,
             harness,
             profile,
@@ -1339,7 +1357,15 @@ pub(super) fn require_resume_admission_tx(
     }
     handoff::require_not_handed_off(tx, agent_num)?;
     if let Some(path) = &agent.workspace {
-        workspace::require_managed_path_ready(tx, path)?;
+        let task = task_attempts::agent_task_scope_on(tx, agent_num)?;
+        if let Some(scope) = &task {
+            task_attempts::require_current_task_scope_on(tx, scope)?;
+        }
+        workspace::require_managed_path_ready(
+            tx,
+            path,
+            task.as_ref().map(|s| s.attempt_id.as_str()),
+        )?;
     }
     if !eliot_core::api::is_supported_harness(&agent.harness) {
         return Err(Error::new(
@@ -2126,8 +2152,27 @@ pub(super) fn submit_restart_resume_tx(
     Ok(admission)
 }
 
+pub(super) fn admit_task_launch(
+    tx: &Transaction<'_>,
+    attempt: &str,
+    command: SubmitCommand,
+    now: i64,
+    limits: core::api::HierarchyLimits,
+) -> Result<Admission> {
+    submit_tx_mode(
+        tx,
+        "owner",
+        command.into(),
+        None,
+        now,
+        limits,
+        StartAdmission::TaskLaunch(attempt),
+    )
+}
+
 #[derive(Clone, Copy)]
-enum StartAdmission {
+enum StartAdmission<'a> {
+    TaskLaunch(&'a str),
     Ordinary,
     RestartResume { startup_through: Option<i64> },
 }
@@ -2143,7 +2188,7 @@ fn submit_tx_mode(
     preparation: Option<WorkspacePreparationInput>,
     now: i64,
     limits: core::api::HierarchyLimits,
-    start: StartAdmission,
+    start: StartAdmission<'_>,
 ) -> Result<Admission> {
     let CommandSubmission {
         mut request,
@@ -2293,6 +2338,7 @@ fn submit_tx_mode(
             &preparation,
             now,
             limits,
+            start,
             &mut events,
         )?,
         Send | Stop => {

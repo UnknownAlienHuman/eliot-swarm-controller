@@ -1,7 +1,6 @@
 use super::*;
 
 pub(crate) type AgentCredentials = Arc<Mutex<HashMap<(String, i64), String>>>;
-type TaskExit = (eliot_core::CommandScope, ProcessIdentity);
 
 pub(crate) struct PluginHostOptions {
     data_root: PathBuf,
@@ -51,7 +50,6 @@ pub(super) struct RuntimeEntry {
     pub(super) start_command_id: String,
     pub(super) verbs: HashSet<String>,
     pub(super) endpoint: PluginEndpoint,
-    pub(super) task: Option<Box<TaskBinding>>,
 }
 
 #[derive(Clone)]
@@ -60,26 +58,6 @@ pub(super) struct PluginEndpoint {
     pub(super) journal: eliot_plugin::peer::journal::Journal,
     pub(super) stderr: StderrView,
     pub(super) source_credentials: Arc<[String]>,
-}
-
-/// Attempt-specific binding, not a process handle. The Runtime owner alone
-/// observes the child and answers custody requests.
-pub(super) struct TaskBinding {
-    pub(super) detached: bool,
-    pub(super) reader_exit: watch::Receiver<Option<TaskSourceReaderExit>>,
-    pub(super) live_edits: bool,
-    pub(super) identity: ProcessIdentity,
-    pub(super) instance_dir: PathBuf,
-    #[cfg(windows)]
-    pub(super) bound_start: Option<eliot_core::CommandScope>,
-    pub(super) retired_file: Option<(eliot_core::api::RetiredInstanceFile, String)>,
-}
-
-/// Source reader completion, independent of process-family exit.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum TaskSourceReaderExit {
-    Drained,
-    Unsettled,
 }
 
 #[derive(Default)]
@@ -116,11 +94,6 @@ impl RunningPlugins {
             ))
         })
     }
-
-    pub(super) fn task(&self, scope: &ExecutionScope) -> Option<(&RuntimeEntry, &TaskBinding)> {
-        let entry = self.0.get(scope)?;
-        Some((entry, entry.task.as_deref()?))
-    }
 }
 
 pub(super) struct HostState {
@@ -138,10 +111,7 @@ pub(super) struct HostState {
     pub(super) secrets: SecretSet,
     pub(super) agent_credentials: AgentCredentials,
     pub(super) progress: watch::Sender<u64>,
-    pub(super) task_exits: mpsc::Sender<TaskExit>,
-    pub(super) task_exit_rx: AsyncMutex<mpsc::Receiver<TaskExit>>,
     pub(super) late_batch_causes: Mutex<HashMap<AgentKey, String>>,
-    pub(super) task_refused_frames: Mutex<HashSet<(String, u64)>>,
     pub(super) planned_restart_cutoff: Mutex<Option<String>>,
     pub(super) running: Mutex<RunningPlugins>,
     pub(super) source_readers: Mutex<HashMap<AgentKey, SourceReader>>,
@@ -229,7 +199,6 @@ impl PluginHost {
             stand_store_root,
             agent_mcp_url,
         } = options;
-        let (task_exits, task_exit_rx) = mpsc::channel(64);
         Self {
             state: Arc::new(HostState {
                 acl_notices,
@@ -246,10 +215,7 @@ impl PluginHost {
                 secrets,
                 agent_credentials,
                 progress,
-                task_exits,
-                task_exit_rx: AsyncMutex::new(task_exit_rx),
                 late_batch_causes: Mutex::new(HashMap::new()),
-                task_refused_frames: Mutex::new(HashSet::new()),
                 planned_restart_cutoff: Mutex::new(None),
                 running: Mutex::new(RunningPlugins::default()),
                 source_readers: Mutex::new(HashMap::new()),

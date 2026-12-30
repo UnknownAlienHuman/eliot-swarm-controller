@@ -14,6 +14,7 @@ use crate::profile::{QWEN_EFFORTS, QWEN_MODES};
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
+        steer_next_turn: true,
         detached_runtime: true,
         agent_runtime_deadlines: true,
         // Qwen Code compacts through native `/compress` prompt text; ACP has

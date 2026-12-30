@@ -179,6 +179,30 @@ impl Store {
         result
     }
 
+    /// Reopen chats and idle sessions without input. An interrupted Task
+    /// needs a fresh turn, not a replay of the lost turn's prompt.
+    pub fn process_loss_resume_request(
+        &self,
+        agent: &str,
+        generation: i64,
+        event_seq: i64,
+    ) -> Result<SubmitCommand> {
+        let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "resume");
+        request.target = Some(agent.to_owned());
+        request.expected_generation = Some(generation);
+        if self.agent_task_scope(parse_agent_id(agent)?)?.is_some()
+            && let Some(turn) = self.process_loss_turn(agent, generation, event_seq)?
+        {
+            request.args = json!({"text": format!(
+                "Swarm recovered this Task after turn {turn} was interrupted. \
+                 Read the current Task card and inspect the workspace. \
+                 Reconcile the interrupted turn's effects before continuing. \
+                 Repeat an effect only after verifying it did not occur."
+            )});
+        }
+        Ok(request)
+    }
+
     /// Admit a reaction's command and record its step in one transaction. A
     /// refused or failed admission leaves no claim, so a later pass retries
     /// with a fresh command; an existing claim or a superseded generation

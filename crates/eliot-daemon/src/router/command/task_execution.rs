@@ -1,26 +1,17 @@
-//! Reconciles Task wakes against Store and dispatches committed Attempt intents.
-
-use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
+//! Task admission, assignment to an Agent, review and publication.
 use crate::router::{Principal, Router, patch_digest::task_review_input};
 use crate::rpc_latency::StoreChecks as _;
 use crate::workspaces::WorkspaceManager;
 use crate::{bus::Bus, common::now_ms};
 use eliot_core::api::{
-    ProjectRegistrationView, RouteDefinition, TaskAdoptRequest, TaskKind, TaskManagerStartRequest,
+    ProjectRegistrationView, RouteDefinition, TaskAdoptRequest, TaskManagerStartRequest,
     TaskManagerStartResponse,
 };
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, AttemptStatus, ClaimBlocker, ClaimBlockerReason,
-    CommandScope, Error, ErrorCode, Event, FailureOrigin, NativeWorkEvidence,
-    ProviderRestrictionKind, Result, RuntimeDeadlines, TaskNativeSession,
-    TaskRevisionChangedParams, TaskRouteWait,
+    CommandScope, Error, ErrorCode, Event, Result, SubmitCommand, TaskAttempt,
 };
-use eliot_plugin::sync::LockExt as _;
-use eliot_store::{
-    GitParkReason, TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer,
-    TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskLaunchRefusal, TaskRuntimeIntent,
-    TaskStartRecovery, TaskStopProof,
-};
+use eliot_store::{GitParkReason, TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
@@ -29,59 +20,32 @@ use ulid::Ulid;
 
 mod controller;
 
-const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in this workspace. Keep the task file outside your changes.";
-
-struct TaskStartInputs {
-    project: ProjectRegistrationView,
-    kind: TaskKind,
-    task_md: String,
-    resume_session: Option<TaskNativeSession>,
-}
-
-struct TaskStartInputError {
-    error: Box<Error>,
-    route_wait: Option<TaskRouteWait>,
-}
-
-impl From<Error> for TaskStartInputError {
-    fn from(error: Error) -> Self {
-        Self {
-            error: Box::new(error),
-            route_wait: None,
-        }
-    }
-}
+const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in this workspace. Keep the task file outside your changes. Use swarm_run with task.done or task.blocked. Supply rev and text; omit id (Swarm assigns the operation ID).";
 
 type DispatchKey = (&'static str, String);
-
 #[derive(Clone, PartialEq, Eq)]
 enum TaskDispatch {
-    Runtime(CommandScope, bool, TaskIntentKind, TaskDispatchState),
+    Agent(CommandScope, AttemptStatus),
     Result(String, String),
     Analysis(String),
     Cleanup(CommandScope, String, Option<String>),
-    InfraProbe(CommandScope),
-    Steer(TaskDetectorSteer),
 }
-
 impl TaskDispatch {
     fn control(&self) -> bool {
-        matches!(self, Self::Runtime(_, true, ..) | Self::Steer(_))
+        matches!(
+            self,
+            Self::Agent(_, AttemptStatus::Stopping | AttemptStatus::Lost)
+        )
     }
-
     fn owns_runtime(&self) -> bool {
-        // Serialize Runtime operations for a Task independently of its checks or cleanup.
-        self.control() || matches!(self, Self::Runtime(..))
+        matches!(self, Self::Agent(..))
     }
-
     fn key(&self) -> DispatchKey {
         let (kind, id) = match self {
-            Self::Runtime(scope, ..) => ("runtime", &scope.op_id),
+            Self::Agent(scope, ..) => ("runtime", &scope.op_id),
             Self::Result(id, _) => ("result", id),
             Self::Analysis(id) => ("analysis", id),
             Self::Cleanup(_, id, _) => ("cleanup", id),
-            Self::InfraProbe(scope) => ("infra_probe", &scope.op_id),
-            Self::Steer(steer) => ("steer", &steer.op_id),
         };
         (kind, id.clone())
     }
@@ -102,14 +66,12 @@ impl TaskDispatch {
             only.as_ref().is_none_or(|key| key.1 == id)
                 && !skipped.iter().any(|key| key.0 == kind && key.1 == id)
         };
-        let mut intent = None;
-        if wants("runtime") {
-            intent = store
-                .task_runtime_dispatch(task, now, |id| accept("runtime", id))?
-                .map(|(scope, control, kind, state)| Self::Runtime(scope, control, kind, state));
-            if intent.as_ref().is_some_and(Self::control) {
-                return Ok(intent);
-            }
+        let agent = store
+            .task_agent_work(task)?
+            .filter(|(scope, _)| wants("runtime") && accept("runtime", &scope.op_id))
+            .map(|(scope, status)| Self::Agent(scope, status));
+        if agent.as_ref().is_some_and(Self::control) {
+            return Ok(agent);
         }
         if admit {
             if wants("cleanup")
@@ -118,8 +80,8 @@ impl TaskDispatch {
             {
                 return Ok(Some(Self::Cleanup(scope, id, phase)));
             }
-            if intent.is_some() {
-                return Ok(intent);
+            if agent.is_some() {
+                return Ok(agent);
             }
             if wants("result")
                 && let Some((id, state)) = store.task_result_dispatch(task, now)?
@@ -133,19 +95,6 @@ impl TaskDispatch {
             {
                 return Ok(Some(Self::Analysis(subject.packet_digest)));
             }
-        }
-        if wants("steer")
-            && let Some(steer) =
-                store.next_task_detector_steer(task, now, |id| accept("steer", id))?
-        {
-            return Ok(Some(Self::Steer(steer)));
-        }
-        if admit
-            && wants("infra_probe")
-            && let Some(probe) = store.due_task_infra_probe(task, now)?
-            && accept("infra_probe", &probe.scope.op_id)
-        {
-            return Ok(Some(Self::InfraProbe(probe.scope)));
         }
         Ok(None)
     }
@@ -169,54 +118,33 @@ impl Router {
         use eliot_store::TaskControllerAction as Action;
         let claim = admit && self.task_admission_open();
         let task = task_id.to_owned();
-        let suppressed = skipped.clone();
-        let (control, action) = self
+
+        let action = self
             .read_snapshot(move |store| {
-                let now = now_ms();
-                let control = store
-                    .task_runtime_dispatch(&task, now, |id| {
-                        !suppressed
-                            .iter()
-                            .any(|key| key.0 == "runtime" && key.1 == id)
-                    })?
-                    .filter(|(_, control, ..)| *control);
-                let action = if control.is_none() {
-                    store.task_controller_action(&task, now, claim)?
-                } else {
-                    None
-                };
-                Ok((control, action))
+                if store.task_agent_work(&task)?.is_some() {
+                    return Ok(None);
+                }
+                store.task_controller_action(&task, now_ms(), claim)
             })
             .await?;
-        if let Some((scope, _, kind, state)) = control {
-            return Ok(Some(TaskDispatch::Runtime(scope, true, kind, state)));
-        } else {
-            match action {
-                Some(
-                    action @ (Action::Plan | Action::Replan | Action::Infra | Action::AuxReport),
-                ) => {
-                    let mut store = self.inner.store.admission().await;
-                    let events = match action {
-                        Action::Plan => store.apply_drained_task_plan(task_id, now_ms())?,
-                        Action::Replan => store.replan_after_child_change(task_id, now_ms())?,
-                        Action::Infra => store.advance_task_infra_retry(task_id, now_ms())?,
-                        Action::AuxReport => store.settle_pending_aux_report(task_id, now_ms())?,
-                        _ => unreachable!(),
-                    };
-                    bus.publish(&events);
-                }
-                Some(Action::Retained(intent)) => self.reconcile_retained_route(&intent).await?,
-                Some(Action::Replace(task)) => {
-                    self.reconcile_task_executor_replacement(task).await?
-                }
-                Some(Action::Claim(task)) => self.claim_ready_task(task).await?,
-                Some(Action::Manager(task, owner)) => self.claim_task_manager(task, owner).await?,
-                Some(Action::Aggregate(review)) => {
-                    self.claim_task_aggregate_reviewer(*review).await?
-                }
-                Some(Action::Review) => self.claim_task_reviewer(task_id).await?,
-                None => {}
+        match action {
+            Some(action @ (Action::Plan | Action::Replan | Action::Infra)) => {
+                let mut store = self.inner.store.admission().await;
+                let events = match action {
+                    Action::Plan => store.apply_drained_task_plan(task_id, now_ms())?,
+                    Action::Replan => store.replan_after_child_change(task_id, now_ms())?,
+                    Action::Infra => store.advance_task_infra_retry(task_id, now_ms())?,
+                    _ => unreachable!(),
+                };
+                bus.publish(&events);
             }
+            Some(Action::Retained(intent)) => self.reconcile_retained_route(&intent).await?,
+            Some(Action::Replace(task)) => self.reconcile_task_executor_replacement(task).await?,
+            Some(Action::Claim(task)) => self.claim_ready_task(task).await?,
+            Some(Action::Manager(task, owner)) => self.claim_task_manager(task, owner).await?,
+            Some(Action::Aggregate(review)) => self.claim_task_aggregate_reviewer(*review).await?,
+            Some(Action::Review) => self.claim_task_reviewer(task_id).await?,
+            None => {}
         }
         // Selecting work is a projection. The dispatchers recheck admission
         // and custody on the writer before performing an effect.
@@ -339,18 +267,6 @@ impl Router {
             .collect())
     }
 
-    async fn task_steer_disk_blocker(&self, steer: &TaskDetectorSteer) -> Result<Option<String>> {
-        if steer.state != TaskDispatchState::Planned {
-            return Ok(None);
-        }
-        let (_, definition) = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.task_definition(&steer.scope.task))?;
-        self.project_disk_reserve_blocker(&definition.project_id)
-            .await
-    }
-
     async fn defer_task_reconcile(
         &self,
         task_id: &str,
@@ -377,1297 +293,177 @@ impl Router {
         Ok(())
     }
 
-    async fn recover_task_start(
+    async fn dispatch_task_agent(
         &self,
         scope: &CommandScope,
-        adopt: bool,
-        exited: Option<&eliot_core::ProcessIdentity>,
+        status: AttemptStatus,
+        shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let intent = {
-            let store = self.inner.store.admission().await;
-            let intent = store.task_runtime_intent(scope)?;
-            // A continuation can reuse the Attempt with a new start and process.
-            // A planned Stop owns its exit. Never recover a replacement writer.
-            if let Some(exited) = exited
-                && (!intent.as_ref().is_some_and(|i| {
-                    i.dispatch_state == TaskDispatchState::Applied
-                        && matches!(
-                            i.attempt.status,
-                            AttemptStatus::Running | AttemptStatus::Lost
-                        )
-                        && i.process_identity.as_ref() == Some(exited)
-                }) || store.task_source_runtime(scope)?.as_ref() != Some(scope))
-            {
-                return Ok(());
-            }
-            intent
-        };
-        if let Some(intent) = intent {
-            self.reconcile_task_start(&intent, adopt).await?;
+        let store = &self.inner.store;
+        let agent = store.read(|s| s.task_agent(&scope.attempt_id))?;
+        if status == AttemptStatus::Running && agent.as_ref().is_some_and(|a| a.is_terminal()) {
+            let events = store.admission().await.task_agent_exited(
+                scope,
+                self.inner.attention.agent_lost.enabled,
+                now_ms(),
+            )?;
+            self.publish_locked(&events);
+            return Ok(());
         }
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    pub(crate) async fn force_detached_tasks(&self) -> Result<()> {
-        let mut after = None;
-        loop {
-            // Only discover keys here. Reload each exact intent on the writer
-            // before asking the host to act on its recorded custody.
-            let page = self
-                .read_snapshot(move |store| {
-                    store.task_runtime_shutdown_intents(after.as_deref(), 64)
-                })
+        let stopping = matches!(status, AttemptStatus::Stopping | AttemptStatus::Lost);
+        if stopping && store.read(|s| s.task_writer_stopped(&scope.attempt_id))? {
+            self.inner
+                .workspaces
+                .capture_stopped_task(scope, shutdown)
                 .await?;
-            if page.is_empty() {
-                return Ok(());
-            }
-            after = page.last().map(|scope| scope.op_id.clone());
-            for scope in page {
-                let outcome = async {
-                    let intent = self
-                        .inner
-                        .store
-                        .read(|snapshot| snapshot.task_runtime_intent(&scope))?;
-                    if let Some(intent) = intent
-                        && self
-                            .inner
-                            .plugin_host
-                            .force_task_runtime_root(&intent)
-                            .await?
-                    {
-                        self.reconcile_task_start(&intent, false).await?;
-                    }
-                    Ok(())
-                }
-                .await;
-                if let Err(error) = outcome {
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "daemon.detached_task_stop_unconfirmed",
-                        &[("task", &scope.task), ("attempt", &scope.attempt_id)],
-                        Some(&error),
-                    );
-                }
-            }
+            let events = store.admission().await.finish_task_agent(scope, now_ms())?;
+            self.publish_locked(&events);
+            return Ok(());
         }
-    }
-
-    async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent, adopt: bool) -> Result<()> {
-        if intent.is_unbound_restored_adoption_start() {
-            if crate::update_backup::task_start_has_journal(&self.inner.data_root, &intent.scope)? {
+        let (verb, args) = if stopping {
+            ("stop", json!({}))
+        } else {
+            let (attempt, project, kind, mut card, continuation) = {
+                let s = store.readers().snapshot()?;
+                let (task, definition) = s.task_definition(&scope.task)?;
+                s.require_task_adoption_project(scope)?;
+                let Some(attempt) = s.task_execution_projection(&scope.task)?.0 else {
+                    return Ok(());
+                };
+                scope.validate_for(&attempt)?;
+                let project = s
+                    .get_project_registration("owner", &definition.project_id)?
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotFound, "Task project is unavailable")
+                    })?;
+                let history = s.task_request_history(&scope.task, task.rev)?;
+                let card = crate::work_truth::render_task_definition(
+                    &scope.task,
+                    scope.rev,
+                    &definition,
+                    history.as_ref(),
+                    &self.secret_policy_snapshot(),
+                )?;
+                (
+                    attempt,
+                    project,
+                    definition.kind,
+                    card,
+                    s.task_start_text(&scope.attempt_id)?
+                        .map(|mut text| {
+                            text.push_str(&crate::work_truth::render_task_input_context(
+                                scope,
+                                &definition,
+                                history.as_ref(),
+                                s.task_result(&scope.task)?.as_ref(),
+                                &self.secret_policy_snapshot(),
+                            )?);
+                            Ok::<_, Error>(text)
+                        })
+                        .transpose()?,
+                )
+            };
+            let (workspace, handoff) = self
+                .inner
+                .workspaces
+                .prepare_task_workspace(scope, &attempt, &project, kind, &mut card, shutdown)
+                .await?;
+            let initial_input = if let Some(continuation) = continuation {
+                continuation
+            } else if attempt.role == AttemptRole::Reviewer {
+                task_review_input(&self.inner.store, &self.inner.secrets, &workspace, scope).await?
+            } else if attempt.role == AttemptRole::Manager {
+                let context = self
+                    .inner
+                    .store
+                    .read(|snapshot| snapshot.task_manager_plan_context(scope))?;
+                crate::work_truth::check_record(&context, &self.secret_policy_snapshot())?;
+                format!(
+                    "Read the Task definition below, including the original request and goal, and plan without editing project files. \
+                 Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
+                 Use task_id {}, rev {}, gen {}, and attempt_id {}. \
+                 Include the original criterion IDs each child covers. \
+                 If rev differs from planned_rev, reassess coverage and retain the child only at its current rev. \
+                 After an accepted_pending receipt, your plan is queued for application after this Attempt stops. \
+                 Use the committed child outcomes and rejection findings below when updating a plan.\n\n{context}",
+                    scope.task,
+                    scope.rev,
+                    scope.r#gen,
+                    scope.attempt_id,
+                    context = eliot_core::fence_untrusted_text(&context.to_string()),
+                )
+            } else if attempt.role == AttemptRole::Analyst {
+                let (subject, evidence) = self
+                    .inner
+                    .store
+                    .read(|snapshot| snapshot.task_analysis_packet(scope))?;
+                let mut subject = json!(subject);
+                subject["kind"] = json!("analysis");
+                let packet = json!({"subject":subject,"evidence":evidence});
+                crate::work_truth::check_record(&packet, &self.secret_policy_snapshot())?;
+                format!(
+                    "Read .swarm/task.md. Analyze why the executor stalled, and propose a concrete next step. This is an analysis assignment. The Task Workspace and required checks use its frozen base; do not advise merging or rebasing onto newer main unless the packet records an integration rework with a required publication base. Submit task.verdict with kind=analysis, this exact subject, and your decision and evidence.\n\n{packet}"
+                )
+            } else {
+                let policy = self.secret_policy_snapshot();
+                let context =
+                    store.read(|s| s.executor_handoff(scope, handoff.as_ref(), &policy))?;
+                let report = if kind == eliot_core::api::TaskKind::Report {
+                    " Submit the full report in task.done text."
+                } else {
+                    ""
+                };
+                format!("{TASK_INITIAL_INPUT}{report}{context}")
+            };
+            if self
+                .secret_policy_snapshot()
+                .contains_native_secret(&initial_input)
+            {
                 return Err(Error::new(
-                    ErrorCode::ProcessCustodyUnproven,
-                    "Restored adoption has Runtime journal evidence without its original custody. Restore the matching Store backup or WAL.",
+                    ErrorCode::SecretInPayload,
+                    "Task input contains a credential",
                 ));
             }
-
-            let change = self
-                .inner
-                .store
-                .settle_task_launch_refused(
-                    &intent.scope,
-                    TaskLaunchRefusal::RestoredAdoption,
-                    None,
-                    NativeWorkEvidence::ConfirmedAbsent,
-                    &operation_id(),
+            if status == AttemptStatus::Running {
+                (
+                    if agent.as_ref().is_some_and(|a| a.active_turn.is_some()) {
+                        "steer"
+                    } else {
+                        "send"
+                    },
+                    json!({"text":initial_input}),
                 )
-                .await?;
-            self.publish_locked(&change.events);
-            return Ok(());
-        }
-        if intent.intent_kind == TaskIntentKind::Start
-            && intent.process_identity.is_none()
-            && matches!(
-                intent.dispatch_state,
-                TaskDispatchState::Sending | TaskDispatchState::Unknown
-            )
-        {
-            return match self.settle_unspawned_task_start(intent).await? {
-                UnspawnedStart::Settled => Ok(()),
-                UnspawnedStart::Unprovable(error) => {
-                    self.defer_task_intent(
-                        &intent.scope,
-                        TaskIntentWork::AwaitOwner,
-                        "task.start_unprovable",
-                        &error,
-                    )
-                    .await
-                }
-            };
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let _ = adopt;
-        let mut readback_scope = None;
-        let mut readback_error = None;
-        let mut missing_journal = false;
-        // Shutdown, an explicit exit notification and Stop-owned readback
-        // pass adopt=false. They must keep their own error handling.
-        let independent_recovery = adopt
-            && intent.intent_kind == TaskIntentKind::Start
-            && intent.dispatch_state == TaskDispatchState::Applied
-            && matches!(
-                intent.attempt.status,
-                AttemptStatus::Stopping | AttemptStatus::Lost
-            );
-        let proof = if intent.process_identity.is_some() {
-            let readback = {
-                let mut store = self.inner.store.admission().await;
-                store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
-            };
-            readback_scope = Some(readback.scope.clone());
-            if let Some(proof) = &readback.recovery_exit {
-                Some(proof.clone())
+            } else if agent.is_some() {
+                ("resume", json!({"text":initial_input}))
             } else {
-                #[cfg(any(windows, target_os = "linux"))]
-                if adopt && !intent.initial_turn_proven_unsent() {
-                    match self
-                        .inner
-                        .plugin_host
-                        .adopt_task_runtime(intent, &readback.scope)
-                        .await
-                    {
-                        Ok(Some(events)) => {
-                            self.publish_locked(&events);
-                            return Ok(());
-                        }
-                        Ok(None) => {}
-                        Err(error) => readback_error = Some(error),
-                    }
-                }
-                match self
-                    .inner
-                    .plugin_host
-                    .recover_task_custody(&readback, &intent.scope)
-                    .await
-                {
-                    Ok(receipt)
-                        if receipt.scope == readback.scope
-                            && receipt.state == TaskRuntimeState::JournalDamageRecorded =>
-                    {
-                        return Ok(());
-                    }
-                    Ok(receipt)
-                        if receipt.scope == readback.scope
-                            && receipt.state == TaskRuntimeState::Stopped =>
-                    {
-                        let identity = receipt.process.ok_or_else(|| {
-                            Error::new(
-                                ErrorCode::SourceIntegrity,
-                                "Task recovery receipt omitted its process identity",
-                            )
-                        })?;
-                        let proof = TaskStopProof::ProcessExited {
-                            identity,
-                            exit_code: receipt.exit_code,
-                            observed_at_ms: now_ms(),
-                        };
-                        self.inner
-                            .store
-                            .record_task_start_recovery_exit(&intent.scope, &readback.scope, &proof)
-                            .await?;
-                        Some(proof)
-                    }
-                    Ok(receipt)
-                        if receipt.scope == readback.scope
-                            && receipt.state == TaskRuntimeState::MissingJournalAfterExit =>
-                    {
-                        missing_journal = true;
-                        readback_error = Some(Error::new(
-                            ErrorCode::ProcessCustodyUnproven,
-                            "Task source recovery needs the original Runtime journal",
-                        ));
-                        None
-                    }
-                    Ok(_) => None,
-                    Err(error) => {
-                        readback_error = Some(error);
-                        None
-                    }
-                }
-            }
-        } else {
-            None
-        };
-        let wip = match &proof {
-            Some(proof) => match self
-                .inner
-                .workspaces
-                .capture_stopped_task(intent, proof, self.operation_cancellation_receiver())
-                .await
-            {
-                Err(error)
-                    if error.failure_where.as_deref()
-                        == Some(WorkspaceManager::MISSING_WIP_SOURCE)
-                        && independent_recovery
-                        && let TaskStopProof::ProcessExited { identity, .. } = proof =>
-                {
-                    return self
-                        .defer_task_intent(
-                            &intent.scope,
-                            TaskIntentWork::MissingAfterExit(identity.clone()),
-                            "task.recovery_blocked",
-                            &error,
-                        )
-                        .await;
-                }
-                result => result?,
-            },
-            None => None,
-        };
-        let proven = proof.is_some();
-        let unproven = !proven && readback_scope.is_some();
-        let prepared = if let Some(proof) = proof {
-            #[cfg(windows)]
-            let drained_instance = if let TaskStopProof::ProcessExited { identity, .. } = &proof {
-                self.inner
-                    .plugin_host
-                    .drained_task_instance(&intent.scope, identity)
-                    .await
-            } else {
-                None
-            };
-            let start = intent.scope.clone();
-            let prepared = self
-                .read_snapshot(move |reader| {
-                    reader.prepare_task_stop_proof(&start, &proof, wip.as_ref())
-                })
-                .await?;
-            #[cfg(windows)]
-            let prepared = prepared.with_drained_instance(drained_instance);
-            Some(prepared)
-        } else {
-            None
-        };
-        let resume_id = operation_id();
-        let stop_id = operation_id();
-        {
-            let mut store = self.inner.store.admission().await;
-            if prepared.is_none()
-                && let Some(scope) = readback_scope
-            {
-                let events =
-                    store.mark_task_custody_unknown(&scope, TaskIntentKind::Readback, now_ms())?;
-                self.publish_locked(&events);
-            }
-            let evidence = prepared.map_or(TaskStartRecovery::Unproven, |stop| {
-                TaskStartRecovery::Reconciled(Box::new(stop), &resume_id)
-            });
-            let change = store.settle_task_start_recovery(intent, evidence, &stop_id, now_ms())?;
-            self.publish_locked(&change.events);
-        }
-        if proven && let Some(identity) = &intent.process_identity {
-            self.inner
-                .plugin_host
-                .retire_task_plugin(&intent.scope, identity)
-                .await;
-        }
-        if unproven {
-            let error = readback_error.unwrap_or_else(|| {
-                Error::new(
-                    ErrorCode::ProcessCustodyUnproven,
-                    "Task start readback has not yet proved closed Runtime custody",
+                let binding = &attempt.route_binding;
+                let profile = self.task_process_profile(binding).await?;
+                let profile = self.resolve_task_profile(binding, profile).await?;
+                (
+                    "launch",
+                    json!({"project":project.checkout,"registered_project":project.id,"workspace":workspace,
+               "profile":binding.process_profile_id,"harness":binding.harness,"profile_snapshot":profile,"text":initial_input}),
                 )
-            });
-            if missing_journal
-                && independent_recovery
-                && let Some(identity) = &intent.process_identity
-            {
-                return self
-                    .defer_task_intent(
-                        &intent.scope,
-                        TaskIntentWork::MissingAfterExit(identity.clone()),
-                        "task.recovery_blocked",
-                        &error,
-                    )
-                    .await;
             }
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    /// A start that never recorded a process is settled only when nothing can
-    /// still run or begin native work for it: no sender remains, the
-    /// Attempt's named Runtime Job does not exist, and the start's Runtime
-    /// journal proves that no native work began. A live sender or Job is a
-    /// transient error; missing evidence cannot change by itself.
-    async fn settle_unspawned_task_start(
-        &self,
-        intent: &TaskRuntimeIntent,
-    ) -> Result<UnspawnedStart> {
-        let scope = &intent.scope;
-        if self
-            .inner
-            .task_start_senders
-            .lock_recover()
-            .contains(&scope.op_id)
-        {
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyUnproven,
-                "Task start is still being sent; its Runtime custody is not settled",
-            ));
-        }
-        if self.inner.plugin_host.task_runtime_job_exists(intent)? {
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyUnproven,
-                "Task Runtime Job exists without a recorded process identity",
-            ));
-        }
-        if let Err(error) = self.inner.plugin_host.prove_task_start_unsent(scope).await {
-            return match error.code {
-                ErrorCode::ProcessCustodyUnproven => Ok(UnspawnedStart::Unprovable(error)),
-                // A corrupt journal cannot become proof by retrying the same read.
-                ErrorCode::SourceIntegrity => Ok(UnspawnedStart::Unprovable(
-                    error.with_code(ErrorCode::ProcessCustodyUnproven),
-                )),
-                _ => Err(error),
-            };
-        }
-        let change = self
-            .inner
-            .store
-            .settle_task_launch_refused(
-                scope,
-                TaskLaunchRefusal::UnspawnedStart,
-                None,
-                NativeWorkEvidence::ConfirmedAbsent,
-                &operation_id(),
-            )
-            .await?;
-        self.publish_locked(&change.events);
-        Ok(UnspawnedStart::Settled)
-    }
-
-    async fn dispatch_task_intent(
-        &self,
-        scope: &CommandScope,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
-        let Some(intent) = self
-            .inner
-            .store
+        };
+        let request = SubmitCommand {
+            id: operation_id(),
+            verb: verb.into(),
+            args,
+            target: agent.as_ref().map(|a| a.id.clone()),
+            expected_generation: agent.as_ref().map(|a| a.generation),
+            expected_turn_id: None,
+            selector: None,
+            request_id: None,
+            probe: false,
+            trusted_review_labels: None,
+        };
+        let admission = store
             .admission()
             .await
-            .task_runtime_intent(scope)?
-        else {
-            return Ok(());
-        };
-        if intent.intent_kind == TaskIntentKind::Stop
-            && let Some(proof) = &intent.recovery_exit
-        {
-            return self.finish_local_task_stop(&intent, proof, shutdown).await;
-        }
-        match intent.intent_kind {
-            TaskIntentKind::Start
-                if intent.recovery_deferred || intent.initial_turn_proven_unsent() =>
-            {
-                if let Err(error) = self.reconcile_task_start(&intent, true).await {
-                    return self
-                        .defer_task_intent(
-                            &intent.scope,
-                            TaskIntentWork::RecoverStart,
-                            "task.recovery_blocked",
-                            &error,
-                        )
-                        .await;
-                }
-                Ok(())
-            }
-            TaskIntentKind::Start => self.dispatch_task_start(intent, shutdown).await,
-            TaskIntentKind::Stop if let Some(start) = intent.recovery_start => {
-                if self
-                    .inner
-                    .store
-                    .begin_task_stop(&intent.scope)
-                    .await?
-                    .is_none()
-                {
-                    return Ok(());
-                }
-                // The committed Stop needs proof of closure. Reattaching the old
-                // Runtime would leave the Stop pending and its writer live.
-                let error = match self.recover_task_start(&start, false, None).await {
-                    Err(error) => error,
-                    Ok(()) => {
-                        let stop = {
-                            let store = self.inner.store.readers().snapshot()?;
-                            store.task_runtime_intent(&intent.scope)?
-                        };
-                        match stop {
-                            Some(stop)
-                                if stop.dispatch_state
-                                    == eliot_store::TaskDispatchState::ConfirmedAbsent =>
-                            {
-                                return Ok(());
-                            }
-                            // The start is settled and this Stop still needs its
-                            // own proof; take the ordinary path for it now.
-                            Some(stop) if stop.recovery_start.is_none() => {
-                                return Box::pin(
-                                    self.dispatch_task_intent(&intent.scope, shutdown),
-                                )
-                                .await;
-                            }
-                            _ => {
-                                let parked = {
-                                    let store = self.inner.store.readers().snapshot()?;
-                                    store.task_runtime_intent(&start)?
-                                }
-                                .is_some_and(|start| start.owner_wait);
-                                let error = Error::new(
-                                    ErrorCode::ProcessCustodyUnproven,
-                                    "Readback of the original Task start has not proved closed custody",
-                                );
-                                if parked {
-                                    // The start waits for the Owner and this Stop waits
-                                    // on it: dispatch hides every intent of the Attempt
-                                    // until that start settles, so nothing is written.
-                                    return Ok(());
-                                }
-                                error
-                            }
-                        }
-                    }
-                };
-                self.defer_task_intent(
-                    &intent.scope,
-                    TaskIntentWork::Readback,
-                    "task.stop_unconfirmed",
-                    &error,
-                )
-                .await
-            }
-            TaskIntentKind::Stop => {
-                if let Some(workspace) = &intent.workspace
-                    && let Err(error) = self
-                        .inner
-                        .workspaces
-                        .reconcile_revoked_task_workspace(&intent.scope, workspace)
-                        .await
-                {
-                    if workspace.stop_proof.is_some() {
-                        return Err(error);
-                    }
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        "task.workspace_stop_unconfirmed",
-                        &[],
-                        Some(&error),
-                    );
-                }
-                let scope = &intent.scope;
-                match self.inner.plugin_host.stop_task(scope.clone()).await {
-                    Ok((receipt, proof))
-                        if receipt.scope == *scope
-                            && receipt.state == TaskRuntimeState::Stopped =>
-                    {
-                        if matches!(proof, TaskStopProof::ProcessExited { .. }) {
-                            self.inner
-                                .store
-                                .retain_task_stop_exit(scope, &proof)
-                                .await?;
-                        }
-                        self.finish_local_task_stop(&intent, &proof, shutdown).await
-                    }
-                    Ok(_) => Err(Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Task stop receipt did not match its scope",
-                    )),
-                    Err(failure) => {
-                        if failure.receipt.scope != *scope {
-                            return Err(Error::new(
-                                ErrorCode::SourceIntegrity,
-                                "Task stop failure did not match its scope",
-                            ));
-                        }
-                        if failure.receipt.state == TaskRuntimeState::JournalDamageRecorded {
-                            return Ok(());
-                        }
-                        if matches!(
-                            failure.receipt.state,
-                            TaskRuntimeState::CustodyRetained
-                                | TaskRuntimeState::MissingJournalAfterExit
-                        ) {
-                            let events = self
-                                .inner
-                                .store
-                                .mark_task_custody_unknown(scope, TaskIntentKind::Stop)
-                                .await?;
-                            self.publish_locked(&events);
-                        }
-                        let work = if failure.receipt.state
-                            == TaskRuntimeState::MissingJournalAfterExit
-                            && let Some(process) = failure.receipt.process
-                        {
-                            TaskIntentWork::MissingAfterExit(process)
-                        } else {
-                            TaskIntentWork::Readback
-                        };
-                        self.defer_task_intent(scope, work, "task.stop_unconfirmed", &failure.error)
-                            .await
-                    }
-                }
-            }
-            TaskIntentKind::Readback => self.reconcile_task_start(&intent, true).await,
-            TaskIntentKind::RevisionChanged => self.dispatch_task_revision(intent).await,
-        }
-    }
-
-    async fn finish_local_task_stop(
-        &self,
-        intent: &TaskRuntimeIntent,
-        proof: &TaskStopProof,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
-        let scope = &intent.scope;
-        let wip = match self
-            .inner
-            .workspaces
-            .capture_stopped_task(intent, proof, shutdown)
-            .await
-        {
-            Ok(wip) => wip,
-            Err(error) => {
-                let work = if error.failure_where.as_deref()
-                    == Some(WorkspaceManager::MISSING_WIP_SOURCE)
-                    && let TaskStopProof::ProcessExited { identity, .. } = proof
-                {
-                    TaskIntentWork::MissingAfterExit(identity.clone())
-                } else {
-                    TaskIntentWork::Readback
-                };
-                return self
-                    .defer_task_intent(scope, work, "task.stop_wip_unconfirmed", &error)
-                    .await;
-            }
-        };
-        let stop = {
-            let scope = scope.clone();
-            let proof = proof.clone();
-            self.read_snapshot(move |store| {
-                store.prepare_task_stop_proof(&scope, &proof, wip.as_ref())
-            })
-            .await?
-        };
-        #[cfg(windows)]
-        let stop = if let TaskStopProof::ProcessExited { identity, .. } = proof {
-            stop.with_drained_instance(
-                self.inner
-                    .plugin_host
-                    .drained_task_instance(scope, identity)
-                    .await,
-            )
-        } else {
-            stop
-        };
-        let change = self.inner.store.apply(stop).await?;
-        self.publish_locked(&change.events);
-        if let TaskStopProof::ProcessExited { identity, .. } = proof {
-            self.inner
-                .plugin_host
-                .retire_task_plugin(scope, identity)
-                .await;
-        }
-        Ok(())
-    }
-
-    async fn dispatch_task_start(
-        &self,
-        intent: TaskRuntimeIntent,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<()> {
-        let scope = intent.scope.clone();
-        if matches!(
-            intent.dispatch_state,
-            eliot_store::TaskDispatchState::Sending | eliot_store::TaskDispatchState::Unknown
-        ) && self.edited_start_is_superseded(&intent).await?
-        {
-            return self.reconcile_edited_task_start(&intent).await;
-        }
-        let store = &self.inner.store;
-        let planned = intent.dispatch_state == TaskDispatchState::Planned;
-        let executor = intent.attempt.role == AttemptRole::Executor;
-        // A changed binding also invalidates the claim Gate. Settle the
-        // specific route refusal before treating it as generic Gate drift.
-        let TaskStartInputs {
-            project,
-            kind,
-            mut task_md,
-            resume_session,
-        } = match self.task_start_inputs(&intent).await {
-            Ok(inputs) => inputs,
-            Err(failure) => return self.refuse_task_start_input(&scope, failure).await,
-        };
-        if executor && planned {
-            self.prepare_task_routing().await?;
-            let gate_current =
-                store.read(|snapshot| snapshot.executor_start_gate_current(&intent))?;
-            if !gate_current {
-                let error = Error::new(
-                    ErrorCode::ProfileError,
-                    "Executor Gate basis changed before start",
-                );
-                return self
-                    .refuse_task_start(&scope, TaskLaunchRefusal::Other, None, &error)
-                    .await;
-            }
-        }
-        if planned
-            && let Some(detail) = self
-                .disk_reserve_blocker(Some(Path::new(&project.checkout)))
-                .await?
-        {
-            return self.defer_task_disk_reserve(&scope, detail).await;
-        }
-        let workspace = match self
-            .inner
-            .workspaces
-            .prepare_task_workspace(&intent, &project, kind, &mut task_md, shutdown)
-            .await
-        {
-            Ok(workspace) => workspace,
-            Err(error) if transient_admission_change(&error) => return Ok(()),
-            Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
-                return self
-                    .defer_task_intent(
-                        &scope,
-                        TaskIntentWork::Dispatch,
-                        "task.workspace_custody_unproven",
-                        &error,
-                    )
-                    .await;
-            }
-            Err(error)
-                if error.failure_where.as_deref()
-                    == Some(crate::workspaces::WorkspaceManager::WORKSPACE_BASE_FETCH_WAIT) =>
-            {
-                return self
-                    .defer_task_intent(
-                        &scope,
-                        TaskIntentWork::Dispatch,
-                        crate::workspaces::WorkspaceManager::WORKSPACE_BASE_FETCH_WAIT,
-                        &error,
-                    )
-                    .await;
-            }
-            Err(error) => {
-                return self
-                    .refuse_task_start(&scope, TaskLaunchRefusal::Other, None, &error)
-                    .await;
-            }
-        };
-        // Subscribe before the read so a committed Stop cannot be missed
-        // between checking the Attempt and waiting for its event. Dropping
-        // profile.store closes the caller reply and stops its owned reader.
-        let mut events = self.inner.bus.subscribe();
-        let request = tokio::select! {
-            request = self.task_attempt_runtime(
-                intent, workspace, resume_session,
-            ) => request,
-            cancelled = self.wait_for_task_start_preparation_end(&scope, &mut events) => {
-                cancelled?;
-                return Ok(());
-            },
-        };
-        if !self.task_start_preparation_active(&scope).await? {
-            return Ok(());
-        }
-        let request = match request {
-            Ok(request) => request,
-            Err(error) => {
-                return self
-                    .refuse_task_start(&scope, TaskLaunchRefusal::Other, None, &error)
-                    .await;
-            }
-        };
-        if planned && let Some(detail) = self.disk_reserve_blocker(Some(&request.workspace)).await?
-        {
-            return self.defer_task_disk_reserve(&scope, detail).await;
-        }
-        // Registered before the Store marks the start `sending` and released
-        // only when this sender has ended, including on cancellation.
-        let _sender = TaskStartSender::register(&self.inner.task_start_senders, &scope.op_id);
-        let sending = {
-            if executor {
-                self.prepare_task_routing().await?;
-            }
-            let boot = crate::platform::custody::task_sender_boot();
-            let mut store = store.admission().await;
-            store.begin_task_start(&scope, boot, now_ms())
-        };
-        match sending {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(error) if error.code == ErrorCode::Busy => return Ok(()),
-            Err(error) if matches!(error.code, ErrorCode::NotAllowed | ErrorCode::ProfileError) => {
-                return self
-                    .refuse_task_start(&scope, TaskLaunchRefusal::Other, None, &error)
-                    .await;
-            }
-            Err(error) => return Err(error),
-        }
-        let cancelled = self.wait_for_task_send_end(&scope, &mut events);
-        match self.inner.plugin_host.start_task(request, cancelled).await {
-            Ok(receipt) if receipt.scope == scope && receipt.state == TaskRuntimeState::Ready => {
-                Ok(())
-            }
-            Ok(_) => Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Task start receipt did not match its scope",
-            )),
-            Err(failure) if failure.receipt.state == TaskRuntimeState::JournalDamageRecorded => {
-                Ok(())
-            }
-            Err(failure) if failure.receipt.state == TaskRuntimeState::Refused => {
-                self.refuse_task_start(
-                    &scope,
-                    TaskLaunchRefusal::Other,
-                    failure.receipt.pre_native_exit,
-                    &failure.error,
-                )
-                .await
-            }
-            Err(failure) => {
-                let work = {
-                    let mut store = self.inner.store.admission().await;
-                    let change = store.mark_task_start_unknown(
-                        &scope,
-                        NativeWorkEvidence::Unknown,
-                        now_ms(),
-                    )?;
-                    self.publish_locked(&change.events);
-                    if store.task_runtime_intent(&scope)?.is_some_and(|start| {
-                        start.process_identity.is_some()
-                            && (start.initial_turn_proven_unsent()
-                                || (start.continuation.is_some()
-                                    && start.initial_turn_op_id.is_none()))
-                    }) {
-                        TaskIntentWork::RecoverStart
-                    } else {
-                        TaskIntentWork::Readback
-                    }
-                };
-                self.defer_task_intent(&scope, work, "task.launch_unconfirmed", &failure.error)
-                    .await
-            }
-        }
-    }
-
-    async fn task_start_preparation_active(&self, scope: &CommandScope) -> Result<bool> {
-        let store = self.inner.store.readers().snapshot()?;
-        let Some(intent) = store.task_runtime_intent(scope)? else {
-            return Ok(false);
-        };
-        Ok(intent.scope == *scope
-            && intent.intent_kind == TaskIntentKind::Start
-            && intent.dispatch_state == TaskDispatchState::Planned
-            && intent.attempt.status == AttemptStatus::Starting)
-    }
-
-    async fn wait_for_task_start_preparation_end(
-        &self,
-        scope: &CommandScope,
-        events: &mut broadcast::Receiver<Event>,
-    ) -> Result<()> {
-        loop {
-            if !self.task_start_preparation_active(scope).await? {
-                return Ok(());
-            }
-            wait_for_task_event(events, &scope.task).await?;
-        }
-    }
-
-    async fn task_send_active(&self, scope: &CommandScope) -> Result<bool> {
-        let store = self.inner.store.readers().snapshot()?;
-        let Some(intent) = store.task_runtime_intent(scope)? else {
-            return Ok(false);
-        };
-        Ok(matches!(
-            intent.attempt.status,
-            AttemptStatus::Starting | AttemptStatus::Running
-        ))
-    }
-
-    async fn wait_for_task_send_end(
-        &self,
-        scope: &CommandScope,
-        events: &mut broadcast::Receiver<Event>,
-    ) -> Result<()> {
-        loop {
-            if !self.task_send_active(scope).await? {
-                return Ok(());
-            }
-            wait_for_task_event(events, &scope.task).await?;
-        }
-    }
-
-    async fn task_start_inputs(
-        &self,
-        intent: &TaskRuntimeIntent,
-    ) -> std::result::Result<TaskStartInputs, TaskStartInputError> {
-        let resume_session = match (&intent.native_scope, &intent.native_ref) {
-            (None, None) if !intent.adopted_attempt || intent.external_adoption.is_some() => {
-                intent.external_adoption.clone()
-            }
-            (Some(native_scope), Some(native_ref)) => {
-                let session = TaskNativeSession {
-                    native_scope: native_scope.clone(),
-                    native_ref: native_ref.clone(),
-                };
-                session.validate()?;
-                Some(session)
-            }
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Task retained native session binding is incomplete",
-                )
-                .into());
-            }
-        };
-        let (kind, task_md) = self.task_card_for_intent(intent).await?;
-        let (project, route) = {
-            let store = self.inner.store.readers().snapshot()?;
-            if intent.adopted_attempt {
-                store.require_task_adoption_project(&intent.scope)?;
-            }
-            let project = store
-                .get_project_registration("owner", &intent.project_id)?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::ProfileError,
-                        "Task Project registration is unavailable",
-                    )
-                })?;
-            let route = store
-                .selected_route(&intent.attempt.route_binding.route_id)
-                .map_err(|error| TaskStartInputError {
-                    route_wait: (error.code == ErrorCode::NotFound)
-                        .then_some(TaskRouteWait::Missing),
-                    error: Box::new(error),
-                })?;
-            (project, route)
-        };
-        if !self.task_route_matches(&route, &intent.attempt.route_binding)? {
-            return Err(TaskStartInputError {
-                error: Box::new(Error::new(
-                    ErrorCode::ProfileError,
-                    "Task route or profile changed after admission",
-                )),
-                route_wait: Some(TaskRouteWait::Missing),
-            });
-        }
-        Ok(TaskStartInputs {
-            project,
-            kind,
-            task_md,
-            resume_session,
-        })
-    }
-
-    async fn edited_start_is_superseded(&self, intent: &TaskRuntimeIntent) -> Result<bool> {
-        let (task, _) = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.task_definition(&intent.scope.task))?;
-        Ok(task.rev > intent.scope.rev)
-    }
-
-    /// Render the Store definition fenced by this exact TaskAttempt revision.
-    /// Initial start and revision.changed use the same card renderer, while
-    /// updates additionally refuse a stale/current-definition mismatch.
-    async fn task_card_for_intent(&self, intent: &TaskRuntimeIntent) -> Result<(TaskKind, String)> {
-        let (task, definition, history) = {
-            let store = self.inner.store.readers().snapshot()?;
-            let (task, definition) = store.task_definition(&intent.scope.task)?;
-            let history = store.task_request_history(&task.task_id, task.rev)?;
-            (task, definition, history)
-        };
-        if task.rev != intent.scope.rev || task.r#gen != intent.scope.r#gen {
-            return Err(Error::new(
-                ErrorCode::StaleRevision,
-                "Task scope no longer names the current revision",
-            ));
-        }
-        if definition.project_id != intent.project_id {
-            return Err(Error::new(
-                ErrorCode::IdentityChanged,
-                "Task project changed during runtime dispatch",
-            ));
-        }
-        let card = crate::work_truth::render_task_definition(
-            &intent.scope.task,
-            intent.scope.rev,
-            &definition,
-            history.as_ref(),
-            &self.secret_policy_snapshot(),
-        )?;
-        Ok((definition.kind, card))
-    }
-
-    async fn reconcile_edited_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
-        let scope = &intent.scope;
-        let error = match self.inner.plugin_host.read_live_task_start(scope).await {
-            Ok(Some(session)) => {
-                let change = self
-                    .inner
-                    .store
-                    .record_task_native_session(
-                        scope,
-                        &session.native_scope,
-                        &session.native_ref,
-                        true,
-                    )
-                    .await?;
-                self.publish_locked(&change.events);
-                return Ok(());
-            }
-            Ok(None) if intent.process_identity.is_none() => {
-                match self.settle_unspawned_task_start(intent).await {
-                    Ok(UnspawnedStart::Settled) => return Ok(()),
-                    Ok(UnspawnedStart::Unprovable(error)) => {
-                        return self
-                            .defer_task_intent(
-                                scope,
-                                TaskIntentWork::AwaitOwner,
-                                "task.start_unprovable",
-                                &error,
-                            )
-                            .await;
-                    }
-                    Err(error) => error,
-                }
-            }
-            Ok(None) => Error::new(
-                ErrorCode::NativeReadback,
-                "Task start is awaiting exact native session readback after edit",
-            ),
-            Err(error) => error,
-        };
-        self.defer_task_intent(
-            scope,
-            TaskIntentWork::Readback,
-            "task.edited_start_readback_deferred",
-            &error,
-        )
-        .await?;
-        Ok(())
-    }
-
-    async fn dispatch_task_revision(&self, intent: TaskRuntimeIntent) -> Result<()> {
-        use eliot_store::TaskDispatchState;
-        let scope = &intent.scope;
-        if intent.dispatch_state == TaskDispatchState::Planned {
-            if self.inner.plugin_host.task_runtime_lacks_live_edits(scope) {
-                return self
-                    .defer_task_intent(
-                        scope,
-                        TaskIntentWork::Dispatch,
-                        "task.revision_runtime_unsupported",
-                        &Error::new(
-                            ErrorCode::Unsupported,
-                            "This Runtime predates live correction edits. Stop and resume the Task to use the revised definition.",
-                        ),
-                    )
-                    .await;
-            }
-            let ready = self
-                .inner
-                .store
-                .read(|snapshot| snapshot.task_revision_input_ready(scope))?;
-            if !ready {
-                return self
-                    .defer_task_intent(
-                        scope,
-                        TaskIntentWork::Dispatch,
-                        "task.revision_boundary_pending",
-                        &Error::new(
-                            ErrorCode::Busy,
-                            "Waiting for the prior Task input to settle",
-                        ),
-                    )
-                    .await;
-            }
-            let (kind, mut card) = self.task_card_for_intent(&intent).await?;
-            self.inner
-                .workspaces
-                .refresh_task_workspace_card(&intent, kind, &mut card)
-                .await?;
-            return self
-                .send_task_revision_initial_turn(scope, Some(&card))
-                .await;
-        }
-        if intent.revision_input_operation.is_some() {
-            if matches!(
-                intent.dispatch_state,
-                TaskDispatchState::Sending | TaskDispatchState::Unknown
-            ) {
-                let runtime = self
-                    .inner
-                    .store
-                    .read(|snapshot| snapshot.task_source_runtime(scope))?;
-                if let Some(runtime) = runtime
-                    && self
-                        .inner
-                        .plugin_host
-                        .settle_unsent_task_revision(&runtime, false)
-                        .await?
-                {
-                    return Ok(());
-                }
-                // The source receipt settles a reserved send. Missing receipt
-                // alone cannot authorize another native input.
-                return self
-                    .defer_task_intent(
-                        scope,
-                        TaskIntentWork::Readback,
-                        "task.revision_input_unconfirmed",
-                        &Error::new(
-                            ErrorCode::Unknown,
-                            "Waiting for the original correction receipt",
-                        ),
-                    )
-                    .await;
-            }
-            return Ok(());
-        }
-        if intent.dispatch_state == TaskDispatchState::Applied {
-            return self.send_task_revision_initial_turn(scope, None).await;
-        }
-        if !matches!(
-            intent.dispatch_state,
-            TaskDispatchState::Sending | TaskDispatchState::Unknown
-        ) {
-            return Ok(());
-        }
-        // Older daemons could send a revision RPC before freezing any native
-        // input. No adapter answers that RPC, so an unconfirmed legacy
-        // revision re-arms to the correction path instead of stalling on readback.
-        let params = TaskRevisionChangedParams {
-            scope: scope.clone(),
-            task_md_digest: intent.revision_digest.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Retained Task revision has no card digest",
-                )
-            })?,
-        };
-        self.inner.store.settle_task_revision(&params).await?;
-        Ok(())
-    }
-
-    async fn send_task_revision_initial_turn(
-        &self,
-        scope: &CommandScope,
-        card: Option<&str>,
-    ) -> Result<()> {
-        let workspace = {
-            let store = self.inner.store.readers().snapshot()?;
-            store
-                .task_runtime_intent(scope)?
-                .and_then(|intent| intent.workspace)
-                .and_then(|workspace| workspace.preparation)
-                .map(|input| input.worktree_path)
-        };
-        if let Some(detail) = self
-            .disk_reserve_blocker(workspace.as_deref().map(Path::new))
-            .await?
-        {
-            return self.defer_task_disk_reserve(scope, detail).await;
-        }
-        let turn_op_id = format!("task-turn-{}", scope.op_id);
-        let input = {
-            let mut store = self.inner.store.admission().await;
-            let prompt = if card.is_some() {
-                format!(
-                    "Use Task revision {} below. \
-                         Pass --rev {} to task done, note, or blocked (rev={} over MCP). \
-                         If the input receipt is still settling, retry the same result operation ID.",
-                    scope.rev, scope.rev, scope.rev,
-                )
-            } else {
-                TASK_INITIAL_INPUT.to_owned()
-            };
-            let text = self
-                .inner
-                .plugin_host
-                .prepare_task_input_context(&store, scope, &prompt, card);
-            store.begin_task_initial_turn(scope, &turn_op_id, text, now_ms())?
-        };
-        let Some((turn_op_id, input)) = input else {
-            return Ok(());
-        };
-        // Subscribe before the send so a committed Stop cannot be missed
-        // between beginning the turn and waiting for its receipt. A hung
-        // native send must not hold the task's runtime slot past a Stop.
-        let mut events = self.inner.bus.subscribe();
-        let stop_id = card.is_none().then(operation_id);
-        let mut send = std::pin::pin!(self.inner.plugin_host.send_task_turn(
-            &turn_op_id,
-            &input,
-            stop_id.as_deref()
-        ));
-        let outcome = tokio::select! {
-            outcome = &mut send => outcome,
-            _ = self.wait_for_task_send_end(scope, &mut events) => {
-                let error = Error::new(
-                    ErrorCode::Cancelled,
-                    "Task Stop committed during turn send; send outcome unconfirmed",
-                );
-                self.inner.store.admission().await.note_task_turn_send_failure(
-                    &input,
-                    &turn_op_id,
-                    false,
-                    now_ms(),
-                )?;
-                return self
-                    .defer_task_intent(
-                        scope,
-                        TaskIntentWork::Dispatch,
-                        "task.revision_turn_deferred",
-                        &error,
-                    )
-                    .await;
-            }
-        };
-        match outcome {
-            Ok(_) => Ok(()),
-            Err(error) if eliot_core::api::harness::is_codex_account_fence(&error) => Ok(()),
-            Err(error) if error.code == ErrorCode::NativeNotDispatched => {
-                self.defer_task_intent(
-                    scope,
-                    TaskIntentWork::Dispatch,
-                    "task.revision_turn_deferred",
-                    &error,
-                )
-                .await
-            }
-            Err(error) if error.code == ErrorCode::Unknown => {
-                crate::logging::record(
-                    &self.secret_policy_snapshot(),
-                    "task.revision_turn_unconfirmed",
-                    &[],
-                    Some(&error),
-                );
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn defer_task_disk_reserve(&self, scope: &CommandScope, detail: String) -> Result<()> {
-        self.defer_task_intent(
-            scope,
-            TaskIntentWork::Dispatch,
-            "task.dispatch_disk_reserve",
-            &Error::new(ErrorCode::InsufficientDiskSpace, detail),
-        )
-        .await
-    }
-
-    // Read the original source first. Only if that failed can a reboot
-    // substitute for writer exit, never for native completion or source ACK.
-    async fn reap_previous_boot(&self, scope: &CommandScope, loss: &str) -> Result<bool> {
-        let start = {
-            let store = self.inner.store.readers().snapshot()?;
-            let Some(key) = store.latest_task_attempt_start(scope)? else {
-                return Ok(false);
-            };
-            let Some(start) = store.task_runtime_intent(&key)? else {
-                return Ok(false);
-            };
-            if key != *scope
-                && !store
-                    .task_current_stop(&scope.task)?
-                    .is_some_and(|stop| stop.scope == *scope)
-            {
-                return Ok(false);
-            }
-            start
-        };
-        if !matches!(
-            start.dispatch_state,
-            TaskDispatchState::Sending | TaskDispatchState::Unknown | TaskDispatchState::Applied
-        ) || start.is_unbound_restored_adoption_start()
-            || self
-                .inner
-                .task_start_senders
-                .lock_recover()
-                .contains(&start.scope.op_id)
-            || self.inner.plugin_host.controls_task_attempt(&start.scope)
-            || !crate::platform::custody::previous_task_boot(&start)
-        {
-            return Ok(false);
-        }
-        #[cfg(windows)]
-        if self.inner.plugin_host.task_runtime_job_exists(&start)?
-            || start
-                .process_identity
-                .as_ref()
-                .map(crate::platform::exact_process_alive)
-                .transpose()?
-                .unwrap_or(false)
-        {
-            return Ok(false);
-        }
-        let change = {
-            let mut store = self.inner.store.admission().await;
-            store.settle_task_start_recovery(
-                &start,
-                TaskStartRecovery::HostRebooted { loss },
-                &operation_id(),
-                now_ms(),
-            )?
-        };
-        self.publish_locked(&change.events);
-        Ok(!change.events.is_empty())
-    }
-
-    async fn defer_task_intent(
-        &self,
-        scope: &CommandScope,
-        work: TaskIntentWork,
-        log_kind: &str,
-        error: &Error,
-    ) -> Result<()> {
-        let policy = self.secret_policy_snapshot();
-        let error = error.clone().sanitized(&policy);
-        let detail = format!("{}: {}", error.code, error.message);
-        let detail = eliot_core::api::truncate_bytes(&detail, 512).0;
-        let unresolved = match work {
-            TaskIntentWork::MissingAfterExit(_) | TaskIntentWork::AwaitOwner => true,
-            TaskIntentWork::RecoverStart | TaskIntentWork::Readback => {
-                matches!(
-                    error.code,
-                    ErrorCode::ProcessCustodyUnproven | ErrorCode::SourceIntegrity
-                ) || error.failure_where.as_deref() == Some(WorkspaceManager::MISSING_WIP_SOURCE)
-            }
-            _ => false,
-        };
-        if unresolved && self.reap_previous_boot(scope, &detail).await? {
-            return Ok(());
-        }
-        let events = self
-            .inner
-            .store
-            .defer_task_runtime_intent(scope, work, &detail)
-            .await?;
-        self.publish_locked(&events);
-        // Start recovery can publish only an Owner wait, with no event.
-        // Record the original launch error even when no plugin attached.
-        if !events.is_empty() || log_kind == "task.launch_unconfirmed" {
-            crate::logging::record(
-                &policy,
-                log_kind,
-                &[
-                    ("operation_id", &scope.op_id),
-                    ("context_id", &scope.task),
-                    ("attempt", &scope.attempt_id),
-                ],
-                Some(&error),
-            );
-        }
+            .submit_task_agent(scope, request, now_ms())?;
+        self.publish_locked(&admission.events);
+        self.schedule_admission(&admission);
         Ok(())
     }
 
@@ -1736,239 +532,6 @@ impl Router {
             }
         }
         Ok(profile)
-    }
-
-    async fn task_attempt_runtime(
-        &self,
-        intent: TaskRuntimeIntent,
-        (workspace, handoff): (
-            std::path::PathBuf,
-            Option<eliot_store::TaskWorkspaceHandoff>,
-        ),
-        resume_session: Option<TaskNativeSession>,
-    ) -> Result<TaskAttemptRuntime> {
-        let workflow = self
-            .inner
-            .store
-            .read(|snapshot| snapshot.workflow_definition())?
-            .definition
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::BadState,
-                    "no accepted workflow; Owner can use workflow.edit",
-                )
-            })?;
-        let deadlines = RuntimeDeadlines::from(&workflow.limits);
-        let binding = &intent.attempt.route_binding;
-        let profile = self.task_process_profile(binding).await?;
-        let mut profile = self.resolve_task_profile(binding, profile).await?;
-        let target_environment = Value::Object(crate::config::build_process_environment(&profile)?);
-        crate::proxy::check_profile_ready(&profile)
-            .await
-            .map_err(|error| error.with_code(ErrorCode::ProfileError))?;
-        // External native stores need separate profile readback. OpenCode
-        // owns an isolated store addressed by the exact Attempt at launch.
-        if eliot_core::api::HarnessCapabilities::of(&binding.harness)
-            .frozen_store_environment
-            .is_some()
-        {
-            let native_store = self
-                .inner
-                .plugin_host
-                .profile_store(
-                    profile.clone(),
-                    workspace.to_str().ok_or_else(|| {
-                        Error::new(ErrorCode::Invalid, "Task Workspace is not UTF-8")
-                    })?,
-                )
-                .await
-                .map_err(|error| match error.code {
-                    ErrorCode::NativeSpawn | ErrorCode::ProcessGone => {
-                        error.with_code(ErrorCode::NativeSpawnRefused)
-                    }
-                    _ => error,
-                })?;
-            if resume_session
-                .as_ref()
-                .is_some_and(|session| session.native_scope != native_store.binding.native_scope)
-            {
-                return Err(Error::new(
-                    ErrorCode::NativeScopeUnverified,
-                    "Task native session no longer matches the verified store",
-                ));
-            }
-            profile["native_store_binding"] = json!(native_store.binding);
-            if let Some(digest) = native_store.catalogue_digest {
-                profile["native_launch_metadata"] =
-                    json!({"command_id": intent.scope.op_id, "catalogue_digest": digest});
-            }
-        }
-        crate::config::verify_stand_native_route(
-            self.inner.stand_store_root.as_deref(),
-            &binding.harness,
-            &profile,
-            target_environment.as_object(),
-        )?;
-        let initial_input = if intent.attempt.role == AttemptRole::Reviewer {
-            task_review_input(
-                &self.inner.store,
-                &self.inner.secrets,
-                &workspace,
-                &intent.scope,
-            )
-            .await?
-        } else if intent.attempt.role == AttemptRole::Manager {
-            let scope = &intent.scope;
-            let context = self
-                .inner
-                .store
-                .read(|snapshot| snapshot.task_manager_plan_context(scope))?;
-            crate::work_truth::check_record(&context, &self.secret_policy_snapshot())?;
-            format!(
-                "Read the Task definition below, including the original request and goal, and plan without editing project files. \
-                 Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
-                 Use task_id {}, rev {}, gen {}, and attempt_id {}. \
-                 Include the original criterion IDs each child covers. \
-                 If rev differs from planned_rev, reassess coverage and retain the child only at its current rev. \
-                 After an accepted_pending receipt, your plan is queued for application after this Attempt stops. \
-                 Use the committed child outcomes and rejection findings below when updating a plan.\n\n{context}",
-                scope.task,
-                scope.rev,
-                scope.r#gen,
-                scope.attempt_id,
-                context = eliot_core::fence_untrusted_text(&context.to_string()),
-            )
-        } else if intent.attempt.role == AttemptRole::Analyst {
-            let (subject, evidence) = self
-                .inner
-                .store
-                .read(|snapshot| snapshot.task_analysis_packet(&intent.scope))?;
-            let mut subject = json!(subject);
-            subject["kind"] = json!("analysis");
-            let packet = json!({"subject":subject,"evidence":evidence});
-            crate::work_truth::check_record(&packet, &self.secret_policy_snapshot())?;
-            format!(
-                "Read .swarm/task.md. Analyze why the executor stalled, and propose a concrete next step. This is an analysis assignment. Submit task.verdict with kind=analysis, this exact subject, and your decision and evidence.\n\n{packet}"
-            )
-        } else if let Some(continuation) = intent.continuation {
-            continuation
-        } else {
-            let mut input = TASK_INITIAL_INPUT.to_owned();
-            if resume_session.is_none() || matches!(intent.retained_initial_turn(), Ok(None)) {
-                input.push_str(&self.executor_handoff(&intent, handoff.as_ref())?);
-            }
-            input
-        };
-        if self
-            .secret_policy_snapshot()
-            .contains_native_secret(&initial_input)
-        {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "Task input contains a credential",
-            ));
-        }
-        let request = TaskAttemptRuntime {
-            scope: intent.scope,
-            role: intent.attempt.role,
-            deadlines,
-            harness: binding.harness.clone(),
-            profile,
-            workspace,
-            target_environment,
-            initial_turn_op_id: operation_id(),
-            stop_op_id: operation_id(),
-            initial_input,
-            resume_session,
-            external_adoption: intent.external_adoption.is_some(),
-            retained_adopted_workspace: intent.adopted_attempt
-                && intent.external_adoption.is_none(),
-        };
-        Ok(request)
-    }
-
-    async fn refuse_task_start_input(
-        &self,
-        scope: &CommandScope,
-        failure: TaskStartInputError,
-    ) -> Result<()> {
-        if transient_admission_change(&failure.error) {
-            return Ok(());
-        }
-        let refusal = failure
-            .route_wait
-            .map_or(TaskLaunchRefusal::Other, TaskLaunchRefusal::LocalRoute);
-        self.refuse_task_start(scope, refusal, None, &failure.error)
-            .await
-    }
-
-    async fn refuse_task_start(
-        &self,
-        scope: &CommandScope,
-        refusal: TaskLaunchRefusal<'_>,
-        plugin_exit: Option<(eliot_core::ProcessIdentity, i64, bool)>,
-        error: &Error,
-    ) -> Result<()> {
-        let pre_native_exit = plugin_exit
-            .as_ref()
-            .map(|(identity, observed_at_ms, drained)| (identity, *observed_at_ms, *drained));
-        let detail;
-        let refusal =
-            if error.failure_where.as_deref() == Some(eliot_store::TASK_ADOPTION_PROJECT_DRIFT) {
-                TaskLaunchRefusal::AdoptionProject
-            } else if let Some(kind) = task_provider_launch_failure(error) {
-                TaskLaunchRefusal::Provider(kind)
-            } else if error.code == ErrorCode::NativeSpawnRefused || pre_native_exit.is_some() {
-                detail = self
-                    .secret_policy_snapshot()
-                    .redact_bounded(&error.message, 512);
-                TaskLaunchRefusal::Harness(&detail)
-            } else if refusal == TaskLaunchRefusal::Other
-                && (!error.code.is_transient()
-                    || matches!(
-                        error.code,
-                        ErrorCode::UnsupportedEffort | ErrorCode::UnknownModel
-                    ))
-            {
-                detail = self
-                    .secret_policy_snapshot()
-                    .redact_bounded(&error.message, 512);
-                TaskLaunchRefusal::Permanent(&detail)
-            } else {
-                refusal
-            };
-        self.prepare_task_routing().await?;
-        let settled = {
-            let mut store = self.inner.store.admission().await;
-            match store.settle_task_launch_refused(
-                scope,
-                refusal,
-                pre_native_exit,
-                NativeWorkEvidence::ConfirmedAbsent,
-                &operation_id(),
-                now_ms(),
-            ) {
-                Ok(change) => {
-                    self.publish_locked(&change.events);
-                    change.value
-                }
-                Err(error) if transient_admission_change(&error) => return Ok(()),
-                Err(error) => return Err(error),
-            }
-        };
-        if settled && let Some((identity, _, _)) = plugin_exit {
-            self.inner
-                .plugin_host
-                .retire_task_plugin(scope, &identity)
-                .await;
-        }
-        crate::logging::record(
-            &self.secret_policy_snapshot(),
-            "task.launch_refused",
-            &[("context_id", &scope.task), ("attempt", &scope.attempt_id)],
-            Some(error),
-        );
-        Ok(())
     }
 
     async fn claim_ready_task(&self, task: TaskClaimCandidate) -> Result<()> {
@@ -2048,49 +611,23 @@ impl Router {
         ))
     }
 
-    async fn reconcile_retained_route(&self, intent: &TaskRuntimeIntent) -> Result<()> {
-        let id = intent.attempt.route_binding.route_id.clone();
-        let current = match self
-            .read_snapshot(move |store| store.selected_route(&id))
-            .await
-        {
-            Ok(route) => self.task_route_matches(&route, &intent.attempt.route_binding),
-            Err(error) if error.code == ErrorCode::NotFound => Ok(false),
-            Err(error) => return Err(error),
-        };
-        match current {
-            Ok(true) => {}
-            Ok(false) if intent.retained_resume => {
-                return self
-                    .reconcile_task_executor_replacement(TaskClaimCandidate {
-                        task_id: intent.scope.task.clone(),
-                        project_id: intent.project_id.clone(),
-                        rev: intent.attempt.authorized_rev,
-                    })
-                    .await;
-            }
-            Ok(false) => return Ok(()),
-            Err(error) if error.code == ErrorCode::ProfileError => return Ok(()),
-            Err(error) => return Err(error),
+    async fn reconcile_retained_route(
+        &self,
+        (scope, attempt): &(CommandScope, TaskAttempt),
+    ) -> Result<()> {
+        let binding = &attempt.route_binding;
+        let route = self
+            .inner
+            .store
+            .read(|s| s.selected_route(&binding.route_id))?;
+        if !self.task_route_matches(&route, binding)? {
+            return Ok(());
         }
-
         let Some(mut store) = self.task_claim_admission().await else {
             return Ok(());
         };
-        let events = store.continue_task_retained_route(&intent.scope, now_ms())?;
-        self.publish_locked(&events);
+        self.publish_locked(&store.continue_task_retained_route(scope, now_ms())?);
         Ok(())
-    }
-
-    fn executor_handoff(
-        &self,
-        intent: &TaskRuntimeIntent,
-        handoff: Option<&eliot_store::TaskWorkspaceHandoff>,
-    ) -> Result<String> {
-        let policy = self.secret_policy_snapshot();
-        self.inner
-            .store
-            .read(|store| store.executor_handoff(intent, handoff, &policy))
     }
 
     async fn reconcile_task_executor_replacement(&self, task: TaskClaimCandidate) -> Result<()> {
@@ -2421,6 +958,9 @@ impl Router {
 }
 
 fn task_event_key(event: &Event) -> Option<&str> {
+    if event.agent.is_some() && event.kind.starts_with("turn.") {
+        return event.data["task_id"].as_str();
+    }
     if event.agent.is_none() && (event.kind == "turn.completed" || event.kind == "turn.unknown") {
         return event.data.pointer("/scope/task").and_then(Value::as_str);
     }
@@ -2438,21 +978,6 @@ fn task_event_key(event: &Event) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-async fn wait_for_task_event(events: &mut broadcast::Receiver<Event>, task: &str) -> Result<()> {
-    loop {
-        match events.recv().await {
-            Ok(event) if task_event_key(&event) != Some(task) => continue,
-            Err(broadcast::error::RecvError::Closed) => {
-                return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "Task controller event bus is closed",
-                ));
-            }
-            _ => return Ok(()),
-        }
-    }
-}
-
 fn operation_id() -> String {
     Ulid::generate().to_string()
 }
@@ -2465,55 +990,4 @@ fn transient_admission_change(error: &Error) -> bool {
             | ErrorCode::StaleGeneration
             | ErrorCode::Busy
     )
-}
-
-fn task_provider_launch_failure(error: &Error) -> Option<ProviderRestrictionKind> {
-    Some(match error.code {
-        ErrorCode::AuthRequired
-        | ErrorCode::AuthenticationFailed
-        | ErrorCode::ProviderUnauthorized => ProviderRestrictionKind::Auth,
-        ErrorCode::QuotaExhausted => ProviderRestrictionKind::Quota,
-        ErrorCode::RateLimited => ProviderRestrictionKind::RateLimit,
-        ErrorCode::ModelUnavailable | ErrorCode::NativeModelUnavailable => {
-            ProviderRestrictionKind::ModelRemoved
-        }
-        ErrorCode::ModelNotFound if error.origin == Some(FailureOrigin::Provider) => {
-            ProviderRestrictionKind::ModelRemoved
-        }
-        ErrorCode::ModelMismatch => ProviderRestrictionKind::ModelMismatch,
-        _ if error.origin == Some(FailureOrigin::Provider) => {
-            return ProviderRestrictionKind::inferred_outage(Some(error.code.as_str()));
-        }
-        _ => return None,
-    })
-}
-
-/// Keeps a start operation in the router's sender set for exactly as long as
-/// its sender runs in this daemon.
-struct TaskStartSender<'a> {
-    senders: &'a std::sync::Mutex<HashSet<String>>,
-    op_id: String,
-}
-
-impl<'a> TaskStartSender<'a> {
-    fn register(senders: &'a std::sync::Mutex<HashSet<String>>, op_id: &str) -> Self {
-        senders.lock_recover().insert(op_id.to_owned());
-        Self {
-            senders,
-            op_id: op_id.to_owned(),
-        }
-    }
-}
-
-impl Drop for TaskStartSender<'_> {
-    fn drop(&mut self) {
-        self.senders.lock_recover().remove(&self.op_id);
-    }
-}
-
-/// The outcome of settling a start that never recorded a process.
-enum UnspawnedStart {
-    Settled,
-    /// No evidence left can prove that the start did no native work.
-    Unprovable(Error),
 }

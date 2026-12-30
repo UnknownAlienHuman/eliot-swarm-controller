@@ -350,8 +350,7 @@ pub(super) fn settle_task_provider_probe_tx(
     if outcome.outcome == core::TurnOutcome::Unknown {
         tx.execute(
             "UPDATE provider_holds SET probe_outcome_unknown=1
-             WHERE scope=?1 AND task_probe_op=?2
-               AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)",
+             WHERE scope=?1 AND task_probe_op=?2",
             params![hold, binding],
         )
         .map_err(sql_error!())?;
@@ -407,8 +406,7 @@ pub(super) fn settle_task_provider_probe_tx(
         && tx
             .execute(
                 "DELETE FROM provider_holds
-         WHERE scope=?1 AND task_probe_op=?2
-           AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)",
+         WHERE scope=?1 AND task_probe_op=?2",
                 params![hold, binding],
             )
             .map_err(sql_error!())?
@@ -485,10 +483,8 @@ pub(crate) fn release_unsent_task_probe_tx(
                 task_only=CASE WHEN probe_profile IS NOT NULL THEN 0 ELSE task_only END,
                 next_probe_at=CASE WHEN retry_after IS NULL AND
                         (kind IN ('quota','rate_limit','outage','breaker')
-                         OR (kind='auth' AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)))
-                        THEN ?3 END,
-                updated_at=CASE WHEN updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)
-                                THEN ?3 ELSE updated_at END
+                         OR kind='auth')
+                        THEN ?3 END
          WHERE scope=?1 AND task_probe_op=?2",
         params![hold, op, now],
     )
@@ -517,8 +513,7 @@ pub(super) fn reschedule_task_probe_tx(
     let claim_is_current: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM provider_holds
-         WHERE scope=?1 AND task_probe_op=?2
-           AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2))",
+         WHERE scope=?1 AND task_probe_op=?2)",
             params![hold, &scope.op_id],
             |row| row.get(0),
         )
@@ -563,8 +558,7 @@ pub(super) fn reschedule_task_probe_tx(
             tx.execute(
                 "UPDATE provider_holds SET task_probe_op=NULL,probe_outcome_unknown=0,
                         next_probe_at=NULL,probe_attempts=?3,updated_at=?4
-                 WHERE scope=?1 AND task_probe_op=?2
-                   AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)",
+                 WHERE scope=?1 AND task_probe_op=?2",
                 params![hold, &scope.op_id, attempts, now],
             )
             .map_err(sql_error!())?;
@@ -587,8 +581,7 @@ pub(super) fn reschedule_task_probe_tx(
                 source=CASE WHEN ?7 IS NOT NULL THEN json_set(source,'$.code',?7) ELSE source END,
                 probe_attempts=?6,updated_at=?4,
                 task_only=CASE WHEN probe_profile IS NOT NULL THEN 0 ELSE task_only END
-             WHERE scope=?1 AND task_probe_op=?2
-               AND updated_at=(SELECT created_at FROM task_runtime_intents WHERE op_id=?2)",
+             WHERE scope=?1 AND task_probe_op=?2",
         params![hold, &scope.op_id, next, now, auth, attempts, fresh_code],
     )
     .map_err(sql_error!())?;

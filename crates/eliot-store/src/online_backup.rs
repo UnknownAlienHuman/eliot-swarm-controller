@@ -3,7 +3,7 @@ use super::{Store, schema};
 use eliot_core::{Error, Result};
 use eliot_core::{ErrorCode, ExecutionScope};
 use rusqlite::{
-    Connection, OpenFlags,
+    Connection, OpenFlags, OptionalExtension,
     backup::{Backup, StepResult},
     params,
 };
@@ -40,7 +40,7 @@ impl Store {
     pub fn runtime_retirement_revision(
         &self,
         scope: &ExecutionScope,
-        start: &str,
+        _start: &str,
         commands: &BTreeSet<String>,
         sources: &BTreeMap<(String, i64, String), BTreeSet<String>>,
     ) -> Result<[u8; 32]> {
@@ -112,32 +112,68 @@ impl Store {
                 attempt_id,
             } => {
                 include(
-                    "SELECT json_array(process_identity_json,stop_proof_json,native_ref,
-                            turn_id,turn_start_op_id,turn_start_state)
-                     FROM task_attempt_custody WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                    "SELECT json_array(task_id,gen,attempt_id,status,start_op_id,stop_op_id,
+                            stop_reason,wip_json,workspace_id,stop_proof_json)
+                     FROM task_attempts WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
                     params![task_id, r#gen, attempt_id],
                 )?;
-                for id in commands {
-                    include(
-                        "SELECT json_array(op_id,scope_json,kind,state,reason,source_runtime_id,
-                                source_state,source_cursor,source_last_batch_id,hex(source_last_batch_digest),
-                                source_last_batch_first_seq,source_last_batch_last_seq)
-                         FROM task_runtime_intents WHERE op_id=?1 AND task_id=?2 AND gen=?3 AND attempt_id=?4",
-                        params![id, task_id, r#gen, attempt_id],
-                    )?;
-                    include(
-                        "SELECT json_array(id,principal,method,receipt) FROM task_admissions
+                let agent: Option<(i64, i64)> = self
+                    .connection
+                    .query_row(
+                        "SELECT id,generation FROM agents WHERE attempt_id=?1 AND task_id=?2",
+                        params![attempt_id, task_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(sql_error!())?;
+                if let Some((agent_id, generation)) = agent {
+                    for id in commands {
+                        if let Some(row) = super::load_command_row(&self.connection, id)?
+                            && row.target == Some(agent_id)
+                            && row.generation == Some(generation)
+                        {
+                            include(
+                                "SELECT json_array(?1,?2,?3,?4,hex(?5),?6)",
+                                params![
+                                    id,
+                                    row.verb,
+                                    row.state,
+                                    row.outcome,
+                                    row.payload_digest,
+                                    row.turn_id
+                                ],
+                            )?;
+                        }
+                        include(
+                            "SELECT json_array(id,principal,method,receipt) FROM task_admissions
                          WHERE id=?1 AND task_id=?2",
-                        params![id, task_id],
-                    )?;
-                }
-                for native_id in sources.values().flatten() {
-                    include(
-                        "SELECT json_array(seq,native_id,kind,task_rev,cursor,hex(payload_digest))
-                         FROM events WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
-                           AND runtime_id=?4 AND native_id=?5",
-                        params![task_id, r#gen, attempt_id, start, native_id],
-                    )?;
+                            params![id, task_id],
+                        )?;
+                    }
+                    for ((owner, owner_generation, source), native_ids) in sources {
+                        let child = super::parse_agent_id(owner)?;
+                        if child != agent_id {
+                            super::native_children::require_retained_grant(
+                                &self.connection,
+                                (&format!("a{agent_id}"), generation),
+                                (owner, *owner_generation),
+                                source,
+                            )?;
+                        }
+                        include(
+                            "SELECT json_array(agent,generation,source,state,cursor,last_batch_id,
+                                hex(last_batch_digest),last_batch_first_seq,last_batch_last_seq)
+                         FROM source_state WHERE agent=?1 AND generation=?2 AND source=?3",
+                            params![child, owner_generation, source],
+                        )?;
+                        for native_id in native_ids {
+                            include(
+                            "SELECT json_array(agent,generation,source,seq,native_id,cursor,hex(payload_digest))
+                             FROM events WHERE agent=?1 AND generation=?2 AND source=?3 AND native_id=?4",
+                            params![child,owner_generation,source,native_id],
+                        )?;
+                        }
+                    }
                 }
             }
         }
@@ -258,7 +294,7 @@ fn runtime_source_watermarks(backup: &Connection) -> Result<Vec<RuntimeSourceWat
          ORDER BY s.agent, s.generation, s.source",
         )
         .map_err(sql_error!())?;
-    let mut sources = agents
+    let sources = agents
         .query_map([], |row| {
             Ok(RuntimeSourceWatermark {
                 scope: ExecutionScope::AgentGeneration {
@@ -281,40 +317,6 @@ fn runtime_source_watermarks(backup: &Connection) -> Result<Vec<RuntimeSourceWat
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql_error!())?;
 
-    let mut tasks = backup.prepare(
-        "SELECT i.task_id, i.gen, i.attempt_id, i.op_id, i.rev, a.authorized_rev,
-                i.source_runtime_id, i.source_cursor, i.source_last_batch_id,
-                i.source_last_batch_digest, i.source_last_batch_first_seq, i.source_last_batch_last_seq
-         FROM task_runtime_intents i
-         JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
-         WHERE i.kind='start' AND (i.source_state='open' OR i.source_runtime_id IS NOT NULL
-                              OR i.source_last_batch_id IS NOT NULL)
-         ORDER BY i.task_id, i.gen, i.attempt_id, i.op_id",
-    ).map_err(sql_error!())?;
-    for source in tasks
-        .query_map([], |row| {
-            Ok(RuntimeSourceWatermark {
-                scope: ExecutionScope::TaskAttempt {
-                    task_id: row.get(0)?,
-                    r#gen: row.get(1)?,
-                    attempt_id: row.get(2)?,
-                },
-                start_op_id: row.get(3)?,
-                start_rev: Some(row.get(4)?),
-                authorized_rev: Some(row.get(5)?),
-                runtime_id: row.get(6)?,
-                source: "runtime".to_owned(),
-                source_cursor: row.get(7)?,
-                last_batch_id: row.get(8)?,
-                last_batch_digest: row.get(9)?,
-                last_batch_first_seq: row.get(10)?,
-                last_batch_last_seq: row.get(11)?,
-            })
-        })
-        .map_err(sql_error!())?
-    {
-        sources.push(source.map_err(sql_error!())?);
-    }
     Ok(sources)
 }
 

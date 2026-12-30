@@ -13,9 +13,9 @@ use crate::{
 };
 use eliot_core::ErrorCode;
 use eliot_core::{
-    Agent, AgentEdit, AgentState, CommandScope, Error, FileChangeHint, GitBaseline, GitHintPage,
-    GitSnapshot, ProcessIdentity, ProcessRecord, ProcessSample, ProcessSnapshot, ProcessState,
-    Result, SessionUsage, SourceGap, WorkspacePhase, WorkspacePreparation,
+    Agent, AgentEdit, AgentState, Error, FileChangeHint, GitBaseline, GitHintPage, GitSnapshot,
+    ProcessIdentity, ProcessRecord, ProcessSample, ProcessSnapshot, ProcessState, Result,
+    SessionUsage, SourceGap, WorkspacePhase, WorkspacePreparation,
     api::{
         FilesystemInvalidationState, FilesystemInvalidationView, GitObservation, GitView,
         LivenessBasis, LivenessView, MonitoringSourceState, ObservationData, ObservationView,
@@ -139,7 +139,6 @@ impl WorkspaceProcessContext {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ProcessKey {
     Agent(String, i64),
-    Task(CommandScope),
     Workspace(WorkspaceProcessContext),
 }
 
@@ -215,7 +214,6 @@ struct Target {
 
 struct TurnProgress {
     turn_id: String,
-    scope: Option<CommandScope>,
     detector: StallDetector,
 }
 
@@ -541,47 +539,9 @@ impl Monitoring {
         Ok(())
     }
 
-    pub(crate) fn attach_task_progress(&self, runtime: &CommandScope, observer: CustodyObserver) {
-        let key = ProcessKey::Task(runtime.clone());
-        let target = Arc::new(Target {
-            key: key.clone(),
-            agent: runtime.task.clone(),
-            generation: runtime.r#gen,
-            owner: format!("task:{}", runtime.op_id),
-            observer,
-            sampling: AsyncMutex::new(()),
-            cache: Mutex::default(),
-            workspace: None,
-            observe: Mutex::default(),
-            pinned_wake: Mutex::default(),
-            turn_progress: Mutex::default(),
-        });
-        self.inner.targets.lock_recover().insert(key, target);
-    }
-
-    pub(crate) fn detach_task_progress(&self, runtime: &CommandScope) {
-        self.inner
-            .targets
-            .lock_recover()
-            .remove(&ProcessKey::Task(runtime.clone()));
-    }
-
     pub(crate) fn note_agent_turn_progress(&self, agent: &str, generation: i64, turn: &str) {
         if let Some(target) = self.target(agent, generation) {
-            target.note_progress(turn, None);
-        }
-    }
-
-    pub(crate) fn note_task_turn_progress(
-        &self,
-        runtime: &CommandScope,
-        scope: CommandScope,
-        turn: &str,
-    ) {
-        let key = ProcessKey::Task(runtime.clone());
-        let target = self.inner.targets.lock_recover().get(&key).cloned();
-        if let Some(target) = target {
-            target.note_progress(turn, Some(scope));
+            target.note_progress(turn);
         }
     }
 
@@ -2396,10 +2356,8 @@ impl Monitoring {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 target.turn_progress.lock_recover().1 = None;
-                if !matches!(target.key, ProcessKey::Task(_)) {
-                    target.cache.lock_recover().error = Some(error.code.as_str().to_owned());
-                    let _ = self.set_source_status(target, "error", false).await;
-                }
+                target.cache.lock_recover().error = Some(error.code.as_str().to_owned());
+                let _ = self.set_source_status(target, "error", false).await;
                 return Err(error);
             }
         };
@@ -2413,9 +2371,6 @@ impl Monitoring {
         } else {
             self.observe_turn_progress(target, &snapshot, sampled_at)
                 .await?;
-            if matches!(target.key, ProcessKey::Task(_)) {
-                return Ok(());
-            }
         }
         let final_exit = snapshot.complete
             && snapshot
@@ -2511,7 +2466,6 @@ impl Monitoring {
                 ProcessKey::Agent(agent, generation) => {
                     store.agent_turn_progress(&agent, generation)
                 }
-                ProcessKey::Task(runtime) => store.task_turn_progress(&runtime),
                 ProcessKey::Workspace(_) => Ok(None),
             })
             .await;
@@ -2525,16 +2479,11 @@ impl Monitoring {
         let (pulse_at_sample, quiet_ms) = {
             let mut sample = target.turn_progress.lock_recover();
             let pulse_at_sample = sample.0;
-            if sample
-                .1
-                .as_ref()
-                .is_some_and(|p| p.turn_id != turn.turn_id || p.scope.as_ref() != turn.task_scope())
-            {
+            if sample.1.as_ref().is_some_and(|p| p.turn_id != turn.turn_id) {
                 sample.1 = None;
             }
             let progress = sample.1.get_or_insert_with(|| TurnProgress {
                 turn_id: turn.turn_id.clone(),
-                scope: turn.task_scope().cloned(),
                 detector: StallDetector::new(SAMPLE_INTERVAL * 3),
             });
             let native_seq = u64::try_from(turn.native_seq).unwrap_or_default();
@@ -2566,7 +2515,6 @@ impl Monitoring {
         use crate::rpc_latency::{StallSubject, StallWrite};
         let subject = match &target.key {
             ProcessKey::Agent(agent, generation) => StallSubject::Agent(agent, *generation),
-            ProcessKey::Task(runtime) => StallSubject::Task(runtime),
             ProcessKey::Workspace(_) => unreachable!("workspace observation has no native turn"),
         };
         let events = self
@@ -2773,13 +2721,9 @@ impl Monitoring {
 }
 
 impl Target {
-    fn note_progress(&self, turn: &str, scope: Option<CommandScope>) {
+    fn note_progress(&self, turn: &str) {
         let mut sample = self.turn_progress.lock_recover();
-        if sample
-            .1
-            .as_ref()
-            .is_some_and(|p| p.turn_id == turn && p.scope == scope)
-        {
+        if sample.1.as_ref().is_some_and(|p| p.turn_id == turn) {
             sample.0 = sample.0.wrapping_add(1);
             sample.1 = None;
         }
