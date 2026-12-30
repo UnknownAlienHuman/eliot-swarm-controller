@@ -69,7 +69,9 @@ pub(crate) use restart_cleanup::{
     task_restart_clean_release_authorization_valid_on,
 };
 pub use rework::TaskIntegrationRework;
-pub(super) use rework::{accepted_base_on, rework_instructions_on, task_integration_rework_on};
+pub(super) use rework::{
+    accepted_base_on, failed_check, rework_instructions_on, task_integration_rework_on,
+};
 use scheduling::{
     TASK_MANAGER_AUTO_DUE, TASK_MANAGER_CLAIM_OWNER, TASK_MANAGER_CONTROLLER, TASK_MANAGER_ELIGIBLE,
 };

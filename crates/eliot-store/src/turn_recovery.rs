@@ -139,7 +139,7 @@ pub(crate) fn apply_session_event(
         )?);
     }
     for mut event in provider_events {
-        if let Some(cause) = cause.as_ref() {
+        if let (None, Some(cause)) = (&event.cause, &cause) {
             annotate_new_event_cause_tx(tx, &mut event, cause.clone())?;
         }
         events.push(event);

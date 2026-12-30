@@ -1852,7 +1852,8 @@ impl Store {
             }
             command_events.extend(effects);
             for mut event in hold_events {
-                if let Some(cause) = &cause {
+                // A triggered Task's Stop already carries its trigger path.
+                if let (None, Some(cause)) = (&event.cause, &cause) {
                     annotate_new_event_cause_tx(tx, &mut event, cause.clone())?;
                 }
                 provider_events.push(event);

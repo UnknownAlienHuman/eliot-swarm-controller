@@ -409,7 +409,7 @@ fn executor_rework_on(conn: &Connection, scope: &CommandScope) -> Result<Option<
     Ok(Some(work))
 }
 
-fn failed_check(
+pub(crate) fn failed_check(
     conn: &Connection,
     source: &CommandScope,
     ids: Option<&str>,

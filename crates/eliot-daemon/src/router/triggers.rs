@@ -189,14 +189,16 @@ impl Router {
         }
         let action = self.inner.store.read(|store| {
             if trigger_id == REPAIR_TRIGGER {
-                return Ok(store.repair_task(firing.cursor)?.map(|definition| {
-                    (
-                        TriggerAction::Task {
-                            definition: Box::new(definition),
-                        },
-                        None,
-                    )
-                }));
+                return Ok(store
+                    .repair_task(firing.cursor, &self.secret_policy_snapshot())?
+                    .map(|definition| {
+                        (
+                            TriggerAction::Task {
+                                definition: Box::new(definition),
+                            },
+                            None,
+                        )
+                    }));
             }
             let definition = store.trigger_definition_at(trigger_id, firing.revision)?;
             Ok(Some((definition.action, definition.folder)))

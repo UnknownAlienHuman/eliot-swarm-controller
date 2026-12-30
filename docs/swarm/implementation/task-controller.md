@@ -6,11 +6,9 @@ Task owns task policy and results; Agent lifecycle owns each Attempt process and
 
 Direct Tasks start with an executor. Aggregate reports start with a manager who plans children. After checks the reviewer sees the frozen Candidate and the current Owner decisions naming changed files, including their IDs, revisions and words. Reject missing or stale citations and contradictions without a new decision revision.
 
-When automatic recovery stops, the [built-in event trigger](config.md#триггеры-расписание-и-события) gives the project manager an aggregate repair Task. It handles unavailable routes, project or publication failures, permanent launch failures, missing analyst verdicts, final policy refusals and `cant:` blockers. Extension problems need a recorded Task wait; a standalone foreground command has no Task or project binding.
+When automatic recovery stops, the [built-in trigger](config.md#триггеры-расписание-и-события) creates one aggregate repair Task for the recorded wait. Its manager reads the failure, event number, recent Attempts and available failed check output in the original request, then submits a child plan. Attempts get no extra read access.
 
-While a repair is open, the original wait stays in Task detail. A blocked repair or child appears in the Inbox. If a program is missing, both executor and manager recheck its path every five seconds. Restoring the executable needs no settings edit or restart.
-
-Project managers can use `task.resume`, not the Owner-only `task.infra_fixed`. Resume uses the same recovery for infrastructure failures without an automatic retry. A manager Attempt submits a plan, not an Owner command: acceptance of the repair wakes the controller to resume the same wait. Route selection still responds to changes in settings.
+Acceptance wakes the controller to resume only that wait. A blocked repair or child goes to the Inbox, not another repair. Project managers can use `task.resume`; `task.infra_fixed` is Owner-only. Missing programs are rechecked every five seconds.
 
 An Owner stop pauses the Task as **Stopped by you** and must not schedule another Attempt. Other Agent exits follow the existing recovery and scheduling path. Resume clears the owner pause. Project-manager reassignment changes authorization and routing without replacing or renaming existing Agents; concurrent Tasks keep their own Attempt scope.
 
