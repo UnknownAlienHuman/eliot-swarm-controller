@@ -1167,12 +1167,12 @@ pub(crate) fn owner_rules_for_delivery(
     digest: &str,
     policy: &SecretPolicy,
 ) -> core::Result<String> {
-    if eliot_core::api::inference::sha256_hex(DEFAULT_COMMIT_ONLY_RULE.as_bytes()) == digest {
+    if eliot_core::api::sha256_hex(DEFAULT_COMMIT_ONLY_RULE.as_bytes()) == digest {
         validate_owner_rules_text(DEFAULT_COMMIT_ONLY_RULE, policy)?;
         return Ok(DEFAULT_COMMIT_ONLY_RULE.to_owned());
     }
     if let Some((_, text)) = owner_rules_snapshot(data_root)?
-        && eliot_core::api::inference::sha256_hex(text.as_bytes()) == digest
+        && eliot_core::api::sha256_hex(text.as_bytes()) == digest
     {
         validate_owner_rules_text(&text, policy)?;
         return Ok(text);

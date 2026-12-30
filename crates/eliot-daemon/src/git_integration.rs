@@ -26,7 +26,7 @@ use eliot_core::{
         GitIntegrateCheckClassification, GitIntegrateCheckFailure, GitIntegrateDefinitionArgs,
         GitIntegrateOutcome, GitIntegrateRefUpdate, GitIntegrateStatus,
         MAX_GIT_INTEGRATE_CHECK_TAIL_BYTES, MAX_GIT_INTEGRATE_CONFLICT_PATHS,
-        ProjectRegistrationView, SecretScanKey, inference::sha256_hex, is_git_oid,
+        ProjectRegistrationView, SecretScanKey, is_git_oid, sha256_hex,
     },
 };
 use serde_json::json;

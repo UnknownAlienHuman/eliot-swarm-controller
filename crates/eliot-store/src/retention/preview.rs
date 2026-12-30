@@ -100,13 +100,6 @@ impl Store {
                 &format!("SELECT COUNT(*) FROM writes WHERE {WRITE_AGE}"),
                 named_params! {":write_cutoff": cutoff},
             )?;
-            let separate = count(
-                db,
-                &format!(
-                    "SELECT COUNT(*) FROM writes WHERE {WRITE_AGE} AND NOT ({WRITE_INCLUDED})"
-                ),
-                named_params! {":write_cutoff": cutoff},
-            )?;
             let unresolved_commands = count(
                 db,
                 "SELECT COUNT(*) FROM writes w WHERE w.created_at<=:write_cutoff
@@ -114,14 +107,13 @@ impl Store {
                    AND c.state IN ('accepted','queued','dispatched','unknown'))",
                 named_params! {":write_cutoff": cutoff},
             )?;
-            let kept = old - write_row.would_delete - separate - unresolved_commands;
+            let kept = old - write_row.would_delete - unresolved_commands;
             protect(&mut write_row, "live_receipt", kept);
             protect(
                 &mut write_row,
                 "unresolved_command_effect",
                 unresolved_commands,
             );
-            protect(&mut write_row, "separate_inference_policy", separate);
             rows.push(write_row);
         }
         mail(db, cutoffs.deliveries, cutoffs.mail, &mut rows)?;

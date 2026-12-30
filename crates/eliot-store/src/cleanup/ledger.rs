@@ -1176,20 +1176,12 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
     );
     let oid = "a".repeat(40);
     let checkout = root.to_string_lossy().into_owned();
-    let transport = core::api::FrozenGitFetch {
+    let transport = core::api::PublicationTarget {
         repository: "missing".into(),
         registration_revision: 1,
         canonical_checkout: checkout.clone(),
         common_dir: checkout.clone(),
-        remote: "origin".into(),
         endpoint: "unused".into(),
-        source_ref: "refs/heads/main".into(),
-        advertised_oid: oid.clone(),
-        tracking_ref: "refs/remotes/origin/main".into(),
-        expected_old_oid: None,
-        legacy_timeout_ms: (),
-        credential_helper: None,
-        hardened: None,
     };
     store.connection.execute(
         "INSERT INTO tasks(id,rev,gen,status,request,scope,kind,mode,review,depends,project_id,

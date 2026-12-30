@@ -330,7 +330,7 @@ impl CodexPlugin {
         if params.next_turn_op_id.is_some() {
             return self.task_detector_steer(params, peer, restart_by).await;
         }
-        let input_digest = eliot_core::api::inference::sha256_hex(
+        let input_digest = eliot_core::api::sha256_hex(
             json!([
                 params.text,
                 params.config,
@@ -518,7 +518,7 @@ impl CodexPlugin {
                 "Task detector steer scope does not match its authorized revision",
             ));
         }
-        let input_digest = eliot_core::api::inference::sha256_hex(
+        let input_digest = eliot_core::api::sha256_hex(
             json!([
                 params.text,
                 params.config,

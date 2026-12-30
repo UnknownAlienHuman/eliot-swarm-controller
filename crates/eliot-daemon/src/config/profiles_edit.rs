@@ -24,7 +24,7 @@ use super::{core, parse_config, read_config_source, resolve_profile_in};
 
 /// Lowercase hexadecimal SHA-256 of the file text.
 pub(crate) fn revision_of(source: &str) -> String {
-    eliot_core::api::inference::sha256_hex(source.as_bytes())
+    eliot_core::api::sha256_hex(source.as_bytes())
 }
 
 /// The bytes owned by one top-level section, retained in source order.

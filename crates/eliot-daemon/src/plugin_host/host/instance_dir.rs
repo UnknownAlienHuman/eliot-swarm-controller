@@ -319,7 +319,7 @@ impl PluginHost {
             if let Ok(mut handle) = dir.file(file.name) {
                 let bytes = script_file::read(&mut handle)?;
                 drop(handle);
-                let digest = eliot_core::api::inference::sha256_hex(&bytes);
+                let digest = eliot_core::api::sha256_hex(&bytes);
                 if file.sha256.contains(&digest.as_str()) {
                     dir.remove_file(file.name, &bytes)?;
                 }

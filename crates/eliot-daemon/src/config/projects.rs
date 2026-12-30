@@ -353,7 +353,6 @@ pub(super) fn project_registrations_in(
                             | "resume"
                             | "stop"
                             | "send"
-                            | "git.fetch"
                             | "git.integrate"
                             | "steer"
                             | "inject"
@@ -451,6 +450,9 @@ fn normalize_project_allowlist(
     let mut seen = HashSet::with_capacity(values.len());
     for raw in values {
         let value = raw.trim();
+        if field == "actions" && value == "git.fetch" {
+            continue;
+        }
         if !allowed(value) {
             return Err(config_error_at(
                 source,
@@ -490,24 +492,13 @@ fn validate_project_git_config(
             source,
             offset,
             &format!("projects.{project_id}.git"),
-            "contains an invalid Git fetch approval",
+            "contains an invalid Git publication setting",
             ErrorCode::ProfileError,
         )
     })?;
-    for (remote, endpoint) in &git.fetch_remotes {
-        if !is_direct_project_fetch_endpoint(endpoint) {
-            return Err(config_error_at(
-                source,
-                offset,
-                &format!("projects.{project_id}.git.fetch_remotes.{remote}"),
-                "must be an absolute local path or direct HTTP, HTTPS, Git, or file URL without credentials or helper schemes; SSH is unsupported",
-                ErrorCode::ProfileError,
-            ));
-        }
-    }
     if let Some(publication) = &git.publication {
         for (remote, endpoint) in &publication.remotes {
-            if !is_direct_project_fetch_endpoint(endpoint) {
+            if !is_direct_project_endpoint(endpoint) {
                 return Err(config_error_at(
                     source,
                     offset,
@@ -521,7 +512,7 @@ fn validate_project_git_config(
     Ok(())
 }
 
-fn is_direct_project_fetch_endpoint(endpoint: &str) -> bool {
+fn is_direct_project_endpoint(endpoint: &str) -> bool {
     if endpoint.trim() != endpoint
         || endpoint.starts_with('-')
         || endpoint.len() > MAX_GIT_ENDPOINT_LEN

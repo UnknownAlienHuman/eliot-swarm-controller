@@ -386,7 +386,7 @@ pub(in crate::cli) fn registration_hash(root: &Path, sid: &str) -> Result<String
     }
     let key =
         String::from_utf16(&mapped).map_err(|_| Failure::new(1, "invalid autostart identity"))?;
-    Ok(eliot_core::api::inference::sha256_hex(key.as_bytes()).to_ascii_uppercase())
+    Ok(eliot_core::api::sha256_hex(key.as_bytes()).to_ascii_uppercase())
 }
 
 async fn remove_legacy(

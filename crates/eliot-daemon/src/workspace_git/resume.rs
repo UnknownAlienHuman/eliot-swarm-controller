@@ -24,7 +24,7 @@ impl CheckoutReflogEntry {
 }
 
 fn read_checkout_evidence(worktree: &Repository, start: &str) -> Result<String> {
-    let key = eliot_core::api::inference::sha256_hex(start.as_bytes());
+    let key = eliot_core::api::sha256_hex(start.as_bytes());
     let path = worktree.git_dir.join(format!("swarm-checkouts-{key}"));
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),

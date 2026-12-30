@@ -131,7 +131,6 @@ mod handoff;
 mod harness_checks;
 pub use harness_checks::{HarnessCheckFailure, HarnessCheckRow};
 mod hierarchy;
-pub mod inference;
 mod lifecycle;
 pub use lifecycle::{PreparedRuleCoordination, RuleCoordinationDispatch, UserEventDispatch};
 

@@ -83,13 +83,6 @@ pub(super) struct RouterInner {
     custody_wake: tokio::sync::Notify,
     pub(super) progress: watch::Sender<u64>,
     pub(super) operation_cancellation: watch::Sender<bool>,
-    pub(super) inference_ops: AsyncMutex<()>,
-    pub(super) inference_runner: AsyncMutex<()>,
-    pub(super) inference_workers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
-    /// Memory inference calls whose native process family exit is unproven
-    /// (`Unknown { quiescent: false }`). Cleanup and native dispatch stay
-    /// fenced for these ids; the fence lifts only on daemon restart.
-    pub(super) inference_unquiescent: Mutex<HashSet<String>>,
     /// Wake ordinary launch waiters on committed routing changes.
     pub(super) launch_wake: watch::Sender<u64>,
     task_policy: Mutex<TaskPolicyChanges>,
@@ -236,10 +229,6 @@ impl Router {
                 custody_wake: tokio::sync::Notify::new(),
                 progress,
                 operation_cancellation,
-                inference_ops: AsyncMutex::new(()),
-                inference_runner: AsyncMutex::new(()),
-                inference_workers: Mutex::new(HashMap::new()),
-                inference_unquiescent: Mutex::new(HashSet::new()),
                 launch_wake,
                 task_policy: Mutex::default(),
                 task_policy_changed: tokio::sync::Notify::new(),

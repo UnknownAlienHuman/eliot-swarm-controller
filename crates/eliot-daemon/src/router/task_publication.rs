@@ -927,7 +927,7 @@ impl Router {
         )
         .await
         .map_err(|error| error.with_where("publication.target.registration"))?;
-        let transport = task_publication::freeze(registration, &candidate.base).await?;
+        let transport = task_publication::target(registration)?;
         let id = Ulid::generate().to_string();
         let event = {
             let (mut store, _admission) = self.lock_after_task_controls().await?;
@@ -1053,7 +1053,6 @@ impl Router {
                 .cancel_unpublished_integration(&step.id, now_ms())?;
             if let Some((events, released_initial)) = events {
                 self.publish_locked(&events);
-                self.cleanup_publication_view(&step.id);
                 return Ok(if released_initial {
                     PublicationProgress::Released
                 } else {
@@ -1074,10 +1073,7 @@ impl Router {
                     .map(|()| PublicationProgress::Idle);
             }
             let probe = async {
-                let mut git =
-                    PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
-                git.qualify_hardened(step.phase, self.secret_policy_snapshot())
-                    .await?;
+                let git = PublicationGit::open(&step.transport, shutdown.clone()).await?;
                 git.qualify_target().await
             }
             .await;
@@ -1089,7 +1085,6 @@ impl Router {
                         .finish_unsent_origin_wait(&step.id, &tip)
                         .await?;
                     self.publish_locked(&events);
-                    self.cleanup_publication_view(&step.id);
                 }
                 Err(error) => {
                     self.defer_unsent_publication(step, error, &shutdown)
@@ -1119,8 +1114,7 @@ impl Router {
                         .inner
                         .store
                         .read(|snapshot| snapshot.integration_squash_text_inputs(&step.id))?;
-                    let mut git =
-                        PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
+                    let mut git = PublicationGit::open(&step.transport, shutdown.clone()).await?;
                     git.squash(
                         step,
                         &definition,
@@ -1140,7 +1134,6 @@ impl Router {
                             .0
                             .record_integration_squash(&step.id, &next, &new_oid, now_ms())?;
                         self.publish_locked(&events);
-                        self.cleanup_publication_view(&step.id);
                         return Ok(successor
                             .map_or(PublicationProgress::Idle, PublicationProgress::NextStep));
                     }
@@ -1203,7 +1196,7 @@ impl Router {
                 )
                 .with_where("publication.target.registration")
             })?;
-        let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
+        let git = PublicationGit::open(&step.transport, shutdown.clone()).await?;
         if step.candidate.train_members().next().is_some() {
             for (candidate, rebuilt) in step.candidate.train_members() {
                 if let Some(finding) = self.member_scope_finding(&git, candidate, rebuilt).await? {
@@ -1223,8 +1216,6 @@ impl Router {
                     .with_where("publication.admission.scope"));
             }
         }
-        git.qualify_hardened(step.phase, self.secret_policy_snapshot())
-            .await?;
         let observed = git.qualify_target().await?;
         Ok((git, observed))
     }
@@ -1298,7 +1289,7 @@ impl Router {
             // A combined finding cannot be attributed to the head. Split
             // first; only a single Task can require an Owner correction.
             if finding.is_some() && step.candidate.train_len().is_some_and(|n| n > 1) {
-                self.finish_publication(step, IntegrationOutcome::Rejected, None, true)
+                self.finish_publication(step, IntegrationOutcome::Rejected, None)
                     .await?;
             } else if let Some(detail) = finding {
                 let error = Error::new(ErrorCode::NotAllowed, detail)
@@ -1306,7 +1297,7 @@ impl Router {
                 self.defer_unsent_publication(step, error, &shutdown)
                     .await?;
             } else {
-                self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                self.finish_publication(step, IntegrationOutcome::Unexpected, None)
                     .await?;
             }
         }
@@ -1318,15 +1309,11 @@ impl Router {
         step: &TaskIntegrationStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        match PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await {
+        match PublicationGit::open(&step.transport, shutdown.clone()).await {
             Ok(git) => self.read_publication(step, &git, step.access_unknown).await,
             Err(_) if *shutdown.borrow() => Ok(()),
-            Err(error) if error.failure_where.as_deref() == Some("publication.target.helper") => {
-                self.finish_publication(step, IntegrationOutcome::AccessUnknown, None, false)
-                    .await
-            }
             Err(_) => {
-                self.finish_publication(step, IntegrationOutcome::OriginUnreadable, None, false)
+                self.finish_publication(step, IntegrationOutcome::OriginUnreadable, None)
                     .await
             }
         }
@@ -1371,9 +1358,6 @@ impl Router {
                 .await?
         };
         self.publish_locked(&events);
-        if !remote && !events.is_empty() {
-            self.cleanup_publication_view(&step.id);
-        }
         Ok(())
     }
 
@@ -1399,20 +1383,15 @@ impl Router {
             Ok(Some(tip)) if tip == step.candidate.base => {
                 (if absence_proven { NotSent } else { Unknown }, Some(tip))
             }
-            Ok(Some(tip)) => match git.reachability(new_oid, &tip).await {
-                Ok((observed, true)) => (Published, Some(observed)),
-                Ok((observed, false)) if observed == step.candidate.base && absence_proven => {
-                    (NotSent, Some(observed))
-                }
+            Ok(Some(tip)) => match git.reachable(new_oid, &tip).await {
+                Ok(true) => (Published, Some(tip)),
                 // The push carries a lease on the frozen base. Once main has
                 // moved to another tip without the candidate, that lease can
                 // never match again (main is never rewound), so the send is
                 // final once the sender has exited: re-check the candidate on
                 // the new main.
-                Ok((observed, false)) if observed != step.candidate.base && gone => {
-                    (LeaseLost, Some(observed))
-                }
-                Ok((observed, false)) => (Unknown, Some(observed)),
+                Ok(false) if gone => (LeaseLost, Some(tip)),
+                Ok(false) => (Unknown, Some(tip)),
                 Err(error) if error.code == ErrorCode::AuthenticationFailed => {
                     (AccessUnknown, None)
                 }
@@ -1427,7 +1406,7 @@ impl Router {
         } else {
             outcome
         };
-        self.finish_publication(step, outcome, observed.as_deref(), gone)
+        self.finish_publication(step, outcome, observed.as_deref())
             .await
     }
 
@@ -1450,7 +1429,6 @@ impl Router {
             )
             .await?;
         self.publish_locked(&events);
-        self.cleanup_publication_view(&step.id);
         Ok(())
     }
 
@@ -1459,7 +1437,6 @@ impl Router {
         step: &TaskIntegrationStep,
         outcome: IntegrationOutcome,
         observed: Option<&str>,
-        sender_gone: bool,
     ) -> Result<()> {
         let events = self
             .inner
@@ -1467,20 +1444,7 @@ impl Router {
             .settle_task_integration(&step.id, outcome, observed, None)
             .await?;
         self.publish_locked(&events);
-        if !matches!(
-            outcome,
-            IntegrationOutcome::Unknown
-                | IntegrationOutcome::OriginUnreadable
-                | IntegrationOutcome::AccessUnknown
-        ) && sender_gone
-        {
-            self.cleanup_publication_view(&step.id);
-        }
         Ok(())
-    }
-
-    fn cleanup_publication_view(&self, id: &str) {
-        crate::git_actions::task_publication::cleanup(&self.inner.data_root, id);
     }
 }
 
@@ -1498,9 +1462,7 @@ fn publication_wait_reason(error: &Error) -> Option<&'static str> {
     Some(match error.failure_where.as_deref() {
         // Remote waits retain their automatic probe without blocking the Task.
         _ if error.code == ErrorCode::AuthenticationFailed => "integration_target_access",
-        Some("publication.origin.read" | "publication.hardened.unreadable") => {
-            "integration_origin_unreadable"
-        }
+        Some("publication.origin.read") => "integration_origin_unreadable",
         // Re-reading the same frozen evidence cannot make it pass.
         Some("publication.admission.checks") => "integration_preflight",
         Some("publication.admission.workflow") => "integration_workflow_changed",
@@ -1508,25 +1470,13 @@ fn publication_wait_reason(error: &Error) -> Option<&'static str> {
         Some("publication.admission.ci_configuration" | "publication.admission.external_ci") => {
             "integration_ci_configuration"
         }
-        Some("publication.admission.ci_hardened") => "integration_ci_hardened",
-        Some("publication.hardened.target") => "integration_hardened_target",
-        Some("publication.hardened.forge_steps") => "integration_hardened_forge_steps",
-        Some("publication.hardened.credential") => "integration_hardened_credential",
-        Some("publication.hardened.scope") => "integration_hardened_scope",
-        Some("publication.hardened.os") => "integration_hardened_os",
-        Some("publication.hardened.network") => "integration_hardened_network",
-        Some("publication.hardened.merge") => "integration_hardened_merge",
-        Some("publication.hardened.visibility") => "integration_hardened_visibility",
-        Some("publication.hardened.bypass") => "integration_hardened_bypass",
-        Some("publication.hardened.policy") => "integration_hardened_policy",
         // A successful remote read with no advertised main is a definite
         // target error. Only a failed read has publication.origin.read.
         Some(
             "publication.admission.registration"
             | "publication.target.ref"
             | "publication.target.registration"
-            | "publication.target.configuration"
-            | "publication.target.helper",
+            | "publication.target.configuration",
         ) => "integration_target_configuration",
         _ => "integration_preflight",
     })

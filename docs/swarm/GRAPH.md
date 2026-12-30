@@ -24,7 +24,7 @@ Store сериализует запись; один модуль Store логи�
 | Уведомление owner / срабатывание Trigger | обычные Envelope/Delivery и admission receipt; новых Notice/TriggerRun нет | [notify](implementation/plugins/notify.md), [config](implementation/config.md) |
 | Определение Task/workflow/routes/triggers и его ревизия | API → Store; Git-экспортёр после COMMIT из export_pending | [store](implementation/store.md), [config](implementation/config.md) |
 | Команда runtime | Один Store-владелец durable операции для обоих ExecutionScope; controller допускает действие, Runtime подтверждает native-эффект по исходному op_id | [automata](implementation/automata.md), [runtime](implementation/runtime.md) |
-| Remote ref/main | отдельный forge-процесс по допущенному IntegrationStep; local — текущий владелец, hardened — изолированная identity | [integrator](implementation/integrator.md), [github](implementation/plugins/github.md) |
+| Remote ref/main | integration through ordinary local Git credentials; remote readback settles uncertain pushes | [integrator](implementation/integrator.md), [github](implementation/plugins/github.md) |
 | Remote Runtime binding | Store Task Attempt owner; provider ref, marker and terminal evidence are fenced by the original Runtime start intent | [cloud agents](implementation/plugins/cloud-agents.md) |
 
 Outbox и export_pending — служебные записи атомарного перехода, не новые независимые сущности с собственной политикой. Store не вызывает Git или харнесс в транзакции. Grant и Route не требуют отдельного второго записываемого источника рядом с конфигурацией.

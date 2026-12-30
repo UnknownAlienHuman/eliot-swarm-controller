@@ -1924,7 +1924,7 @@ fn project_handoffs(
         projected.group = Some(eliot_core::api::OwnerInboxGroup {
             id: format!(
                 "routing:{}",
-                eliot_core::api::inference::sha256_hex(
+                eliot_core::api::sha256_hex(
                     json!([reason, harness, profile, account, message])
                         .to_string()
                         .as_bytes(),
@@ -2786,10 +2786,7 @@ fn project_probe_recovery_artifacts(
             && crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
         {
             projected.group = Some(eliot_core::api::OwnerInboxGroup {
-                id: format!(
-                    "probe:{}",
-                    eliot_core::api::inference::sha256_hex(scope.as_bytes())
-                ),
+                id: format!("probe:{}", eliot_core::api::sha256_hex(scope.as_bytes())),
                 affected: 1,
             });
         }
@@ -4007,7 +4004,7 @@ fn item(
     // The caller supplies a subject revision. Bind every projected choice and
     // recommendation here, including each action's method and arguments.
     let binding = json!([subject_revision, reason, &recommended, &choices]);
-    let revision = eliot_core::api::inference::sha256_hex(binding.to_string().as_bytes());
+    let revision = eliot_core::api::sha256_hex(binding.to_string().as_bytes());
     OwnerInboxItem {
         kind,
         subject,

@@ -30,12 +30,8 @@ pub(crate) fn endpoint_protocol(endpoint: &str) -> Result<&'static str> {
         }
         return Ok("file");
     }
-    let url = reqwest::Url::parse(endpoint).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "git.fetch endpoint is not a supported URL",
-        )
-    })?;
+    let url = reqwest::Url::parse(endpoint)
+        .map_err(|_| Error::new(ErrorCode::Invalid, "Git endpoint is not a supported URL"))?;
     if url.username() != ""
         || url.password().is_some()
         || url.query().is_some()
@@ -44,7 +40,7 @@ pub(crate) fn endpoint_protocol(endpoint: &str) -> Result<&'static str> {
     {
         return Err(Error::new(
             ErrorCode::Invalid,
-            "git.fetch endpoint must be a canonical direct URL without credentials or query data",
+            "Git endpoint must be a canonical direct URL without credentials or query data",
         ));
     }
     match url.scheme() {
@@ -60,7 +56,7 @@ pub(crate) fn endpoint_protocol(endpoint: &str) -> Result<&'static str> {
         }
         _ => Err(Error::new(
             ErrorCode::Unsupported,
-            "git.fetch supports only approved HTTPS and local file endpoints",
+            "Use an HTTP, HTTPS, Git or local file endpoint",
         )),
     }
 }

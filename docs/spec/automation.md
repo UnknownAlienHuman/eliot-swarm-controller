@@ -998,7 +998,6 @@ hidden wait/acceptance state to the router.
 | `run` | targetless `SubmitCommand` via Router; bounded child under saved authority; emitted commands become ordered children |
 | `notify` | targetless ordinary command; Store atomically commits one persisted `x.user.notify` event with its Applied outcome (local log only) |
 | `emit` | targetless ordinary command; Store atomically commits one persisted `x.user.<topic>` event with its Applied outcome (local log only) |
-| `git.fetch` | targetless ordinary `SubmitCommand` through Router/Store with frozen intent and readback |
 | `git.integrate` | targetless local merge and project check on pinned branch tips, available to configured event and timer rules |
 | `git.push`, `git.worktree` | unsupported as general rule actions; checked Task publication owns branch and main pushes |
 
@@ -1077,8 +1076,7 @@ and acknowledgement path when the recipient is eligible.
 
 ## Git actions
 
-The Router and Store admit `git.fetch` and `git.integrate` through the ordinary command path. `git.fetch` is available to Owner and
-registered-project event or timer rules.
+The Router and Store admit `git.integrate` through the ordinary command path.
 
 ### Branch dependence notices
 
@@ -1148,116 +1146,6 @@ Configure review and publication in the accepted workflow. A checked Task
 enters the integrator with its admitted Candidate, CheckRuns and applicable
 merge Gate. Legacy `git.publish` rules cannot supply that Candidate.
 See the [cutover and publication contract](../swarm/implementation/integrator.md).
-
-### Fetch validation
-
-Validate an owner-registered repository, approved remote and exact OIDs. `source_ref` is a
-full valid ref. `tracking_ref` must be a full valid ref under `refs/remotes/` with a
-nonempty valid suffix; refs under `refs/heads/` or `refs/tags/` are rejected. Freeze also
-rejects a symbolic tracking target. Reject option/control-character injection, credentials
-embedded in URLs, unresolved `insteadOf`/`pushInsteadOf` rewrites and unapproved helper
-schemes. The repository's raw
-fetch URL must exactly match the approved direct endpoint. Read pushurls separately and
-never substitute a pushurl for the fetch endpoint.
-This first connected fetch supports approved HTTPS/HTTP/native Git/file URLs and absolute
-local paths; SSH is unsupported until a selected owner-approved frozen SSH-settings caller
-exists, with no ambient SSH configuration fallback.
-
-The raw arguments are Core [`GitFetchDefinitionArgs`](../../crates/eliot-core/src/api/git.rs);
-all supplied values are literal and do not accept event or subject templates. Optional
-`timeout` uses the timer interval grammar, must be positive with whole-millisecond precision and fit a
-checked platform `Instant` deadline (unrepresentable values are `invalid`, never panic),
-and defaults to 10 minutes when omitted. This registered-project timer example uses the
-`app` owner configuration in [configuration](configuration.md#project-registration-and-rule-authority).
-
-```toml
-[[rule]]
-id = "refresh-origin-main"
-on = { every = "1h" }
-do = [{ action = "git.fetch", repository = "app", remote = "origin", source_ref = "refs/heads/main", tracking_ref = "refs/remotes/origin/main" }]
-```
-
-Before Store admission, Router resolves the registered canonical checkout/common directory,
-the saved registration and remote binding, direct endpoint, and the current target tracking
-OID. A read-only `git ls-remote --refs` observation freezes the exact advertised source OID.
-The resulting Core [`FrozenGitFetch`](../../crates/eliot-core/src/api/git.rs) is persisted
-in the ordinary command args, binding the selected registration and transport snapshot,
-advertised source, expected target state and timeout before admission; no execution table
-or API method is added. When
-`expected_old_oid` is `None`, the target ref must be absent and the update is create-only
-compare-and-set.
-
-### Isolated transport view
-
-Use one private bare transport view for a command, with frozen endpoints and approved
-credential settings. Disable system/global/XDG config, repository hooks, aliases,
-rewrites, filters, fsmonitor, external diff and textconv in that view. Share only the
-object database through standard Git object-directory/alternate mechanisms. Revalidate
-its saved config before network dispatch/readback. No Git workflow service or global
-artifact store is needed.
-
-The selected transport config must match the frozen endpoint/helper values and the fixed
-safe-config builder. Revalidate repository identity and that config before dispatch and
-readback. [`git_command`](../../crates/eliot-daemon/src/git_monitor.rs#L240) clears the
-environment for both local probes and transport. Local reads use a fenced leaf.
-Transport supplies private configuration roots and the approved helper path.
-The [process supervisor](../../crates/eliot-daemon/src/scripts/process.rs) runs Git,
-workspace commands and checks, waits for pipe drainage and verifies family exit.
-Callers interpret the resulting evidence for their own command contract.
-The optional `manager` credential helper is an explicit canonical file receipt, runs headless,
-and reuses only the existing noninteractive manager login. Its receipt is never persisted
-as a secret or sent on stdin/logs; omission disables helpers and there is no authentication
-fallback or global/auth configuration change.
-
-### Frozen fetch state and ref update
-
-Core [`FrozenGitFetch`](../../crates/eliot-core/src/api/git.rs) owns the frozen intent; this
-spec does not copy its field catalog. Fetch into a private ref, verify the received OID is
-the frozen advertised OID, then CAS-update the real tracking ref with hooks disabled and
-`git update-ref --no-deref`. `expected_old_oid = None` means create only if the tracking
-ref is absent. Freeze rejects a symbolic tracking target, and `--no-deref` prevents a
-later symbolic ref from redirecting the CAS. A moved remote or failed CAS leaves the real
-tracking ref unchanged; `HEAD`, local branches and the worktree are unchanged.
-
-### Failed transfer and unknown readback
-
-A definite failed transfer is distinct from an uncertain effect. After the interruption
-and custody checks, `exit_code = Some(nonzero)` is handled before the private fetched ref
-is required: when exact tracking-ref readback still equals the frozen old state, the
-command settles `failed` (`git_fetch_source_moved_or_failed`). A missing private ref is
-expected when the source ref disappears or the transfer fails; the fetch writes only the
-private ref, so its absence does not imply that the later tracking-ref CAS ran. Partial
-object downloads do not imply rollback and do not make a known failed transfer `unknown`.
-A missing exit status is not a definite nonzero exit: it still requires the
-private-ref/OID validation, and an unreadable private ref stays `unknown`. Private-view
-cleanup follows durable settlement through the existing Router/Store path.
-
-After proving the process stopped, read back the tracking ref through the same frozen
-configuration and canonical common directory. Unknown settlement is read-only: it never
-fetches again, performs another CAS, or retries the effect. Only readback confirming the
-frozen advertised OID may produce Core [`GitFetchOutcome`](../../crates/eliot-core/src/api/git.rs);
-ordinary command state and error remain authoritative for failed/unknown results. Readback
-proves desired state, not unique authorship of an indistinguishable concurrent change; no
-proof means unknown. The common-directory fence applies symmetrically to native controller
-Git mutations: `git.fetch` and native worktree add/remove share one fence across all
-worktrees of that repository, indexed by `$.common_dir`. Fetch uses its ordinary durable
-command dispatch state; worktree add/remove use a minimal durable native-Git-dispatch marker
-in existing Core [`WorkspaceCreationOutcome`/`WorkspaceRemovalOutcome`](../../crates/eliot-core/src/lib.rs),
-settled by the existing [Store workspace path](../../crates/eliot-store/src/lib.rs) and run
-by [`WorkspaceManager`](../../crates/eliot-daemon/src/workspaces.rs). Unknown from retained-
-Ready Resume identity readback or pre-mutator source drain/inspection is read-only and does
-not mark a possible Git write. New worktree intents and pre-native outcomes persist an
-explicit no-dispatch fact; the actual add/remove boundary durably marks may-have-begun before
-spawn, and settlement preserves it. An absent marker on a legacy Unknown creation/removal is
-ambiguous and remains fenced unless existing `reuse`/`resume_previous` or exact read-only
-facts prove no write. A persisted marker after its native phase is complete does not keep a
-fence active; Store uses the current workspace phase/stage. See the Core workspace outcomes
-and [workspace preparation](../../crates/eliot-core/src/lib.rs), Store settlement, and
-[`WorkspaceManager`](../../crates/eliot-daemon/src/workspaces.rs). Git invoked inside
-harnesses or explicit Run/setup scripts is not intercepted by this fence. A marked possible
-write that remains unknown blocks later native controller Git mutations in both directions
-for that common directory; unrelated repositories continue. Store owns the transaction
-fence; Git I/O stays outside Store locks.
 
 ## Frozen script inputs
 

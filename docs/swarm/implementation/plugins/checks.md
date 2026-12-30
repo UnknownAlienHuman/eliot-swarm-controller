@@ -8,7 +8,7 @@
 
 **Выход.** Результат исполнения с теми же `check_run_id` и `subject_key`, persisted by the check runner against the existing CheckRun {check_run_id, subject_key, check_id, attempt_n, status, exit_code, output_digest, reason, started_at, finished_at}; статусы queued, running, passed, failed, error, superseded.
 
-**Статус проверки.** Target CheckRun schema. Локальный runner на Windows не требует отдельной учётной записи или сетевого jail; это выполняемый владельцем локальный процесс с доступом к обычному toolchain и сети. Hardened runner — отдельный профиль, его механизмы на Windows и других ОС ещё не квалифицированы. Приёмка runner — этап 5.
+**Статус проверки.** Target CheckRun schema. Локальный runner на Windows не требует отдельной учётной записи или сетевого jail; это выполняемый владельцем локальный процесс с доступом к обычному toolchain и сети. Приёмка runner — этап 5.
 
 ## Workflow schema и сообщения
 
@@ -48,7 +48,6 @@ exclusive = "cargo"
 - Изменения, ослабляющие тесты/CI/конфиг линтера вне разрешённого scope, отклоняются интегратором.
 - A check with `exclusive = "cargo"` uses one Cargo target under the data directory, keyed by the repository's canonical Git common directory. Both phases serialize use and cleanup of that target. A retained CheckRun writer keeps the cache reserved through restart. Cleanup evicts a quiescent target above 24 GiB of logical size before reuse or at settlement. Other checks use a per-run Cargo target. Диапазон портов SWARM_PORT_BASE и временная тестовая база изолированы по Workspace.
 - В локальном режиме env runner явно собирается из разрешённых owner/toolchain значений, нужных для сборки и package restore; он не наследует ambient env демона и не получает forge credentials или Attempt credential. Процесс всё равно работает под текущим пользователем владельца, с доступом этого пользователя к файлам и native credentials; сетевой доступ не ограничивается. Поэтому проверка может обратиться в сеть и к ресурсам владельца, а same-user доступ не является песочницей от кода кандидата.
-- Hardened-профиль может задать очищенное окружение, отдельного низкопривилегированного пользователя и сетевую политику. Если такой профиль включён, но ОС не может применить его, check получает error и не считается passed. Сами команды, запускаемые агентом внутри harness, check runner не контролирует.
 - Каждая команда журналит исход и работает без wall-clock TTL: процесс идёт до выхода, отмены или потери authority. Прогресс (CPU/IO и рост вывода) наблюдает детектор stall; тишина дольше 30 минут один раз отражается в ожидании владельца, процесс продолжает работать. Суммарный очищенный stdout+stderr ограничен check_output_max_mib (по умолчанию 64 МиБ): поток пишется в ограниченный артефакт с digest, в оперативной памяти остаётся хвост до 16 КиБ на поток. При превышении runner завершает семейство процессов и выдаёт error/output_limit; усечённый вывод не становится полным доказательством. Потеря/ошибка записи артефакта тоже error, а не passed. Это явный предел первой реализации, его можно изменить в workflow.
 
 ## Отказы
@@ -57,14 +56,12 @@ exclusive = "cargo"
 - Ошибка запуска или пропуск: CheckRun error; обязательный gate не открывается.
 - Изменился Candidate пока runner работает: runner отменяется и получает superseded; его поздний exit code не переиспользуется.
 - Недостаточно места/прав/ресурсов либо потерян output digest: error, причина сохраняется в Event.
-- Hardened-профиль или его обязательная сетевая политика недоступны на ОС: CheckRun error. Локальный профиль продолжает работать с сетью и правами владельца, явно показывая этот уровень доверия.
 
 ## Приёмка
 
 - The accepted workflow supplies the required checks. A missing or unknown required run keeps the Gate closed.
 - Один runner-процесс выполняет команду на immutable `subject.commit` с отдельными временными ресурсами; внешняя настройка не влияет на workflow branch candidate. Его результат связан с существующими `check_run_id` и `subject_key`; поздний ответ не меняет CheckRun, Task или Gate чужой ревизии. Для локального профиля показаны явно собранный env без ambient daemon/forge/Attempt credentials, права текущего владельца и доступная ему сеть.
 - Новая ревизия/gen supersedes выполняющуюся проверку, а её поздний ответ не открывает gate.
-- Если выбран hardened-профиль, сетевой периметр квалифицирован отдельно на каждой поддерживаемой ОС; check output bounded и отсутствие/обрезка нужных доказательств остаётся ошибкой. Локальный профиль не заявляет сетевую изоляцию.
 
 **Зависит от.** [integrator.md](../integrator.md), [config.md](../config.md), [security.md](../security.md), [automata.md](../automata.md).
 

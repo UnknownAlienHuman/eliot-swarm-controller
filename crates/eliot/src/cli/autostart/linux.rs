@@ -230,7 +230,7 @@ fn valid_systemd_path<'a>(path: &'a Path, label: &str) -> Result<&'a str, Failur
 
 fn unit_digest(data_root: &Path) -> Result<String, Failure> {
     let root = valid_systemd_path(data_root, "data directory")?;
-    Ok(eliot_core::api::inference::sha256_hex(root.as_bytes()))
+    Ok(eliot_core::api::sha256_hex(root.as_bytes()))
 }
 
 fn unit_contents(marker: &str, executable: &Path, data_dir: &Path) -> Result<String, Failure> {

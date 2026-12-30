@@ -191,7 +191,7 @@ fn replace(dir: &Path, name: &str, source: &Path, hash: &str) -> Result<(), Fail
     }
     let stage = dir.join(format!("{name}.new"));
     let bytes = fs::read(source).map_err(io)?;
-    if eliot_core::api::inference::sha256_hex(&bytes) != hash {
+    if eliot_core::api::sha256_hex(&bytes) != hash {
         return Err(Failure::new(4, "Release image changed during copy"));
     }
     write_stand_record(dir, &format!("{name}.new"), &bytes).map_err(Failure::for_mutation)?;

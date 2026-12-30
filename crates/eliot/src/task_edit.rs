@@ -5,7 +5,7 @@ use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
     MAX_TASK_DEFINITION_BYTES, REDACTION_MARKER, TASK_FIELD_EDIT_REPLAY, TaskDefinition,
     TaskEditGetRequest, TaskEditRequest, TaskFieldEditIntent, TaskGetRequest, TaskMutationResponse,
-    inference::sha256_hex,
+    sha256_hex,
 };
 use eliot_core::{Error, ErrorCode};
 use std::path::Path;

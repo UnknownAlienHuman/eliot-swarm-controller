@@ -1,8 +1,4 @@
-//! One frozen, project-scoped native Git fetch action.
-//!
-//! Store admits and dispatches the ordinary `git.fetch` command. This module
-//! prepares an isolated transport view, runs only the frozen fetch, CAS-updates
-//! the tracking ref, and returns exact readback or an explicit uncertain result.
+//! Git operations for Task publication, merge previews and branch cleanup.
 
 pub(crate) mod containment;
 pub(crate) mod task_publication;
@@ -18,11 +14,10 @@ use self::{
 use crate::platform::data_dir::{ensure_private_file, ensure_private_root};
 use crate::{
     git_monitor::{
-        GitBinding, GitEnvironment, GitProbe, canonical_root, endpoint::endpoint_protocol,
-        git_command, git_config, git_path_argument, reject_links,
+        GitBinding, GitProbe, canonical_root, endpoint::endpoint_protocol, git_path_argument,
+        reject_links,
     },
     platform::script_file::cleanup::remove_dir_all,
-    project_registration::verify_project_registration,
     scripts::process::{GitProcess, git_output},
     workspace_git::{Repository, WorkspaceGit, branch_retirement::valid_cleanup_branch},
 };
@@ -31,17 +26,12 @@ use eliot_client::data_dir::validate_private_root;
 use eliot_core::ErrorCode;
 use eliot_core::api::is_git_oid;
 use eliot_core::{
-    CommandState, Error, FrozenSetupFile, Result,
-    api::{
-        FrozenGitFetch, GitCredentialHelper, GitFetchDefinitionArgs, GitFetchOutcome,
-        ProjectRegistrationView,
-    },
+    Error, Result,
+    api::{ProjectRegistrationView, PublicationTarget},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::HashSet,
-    env,
-    ffi::OsString,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -57,21 +47,11 @@ use tokio::{sync::watch, time::Instant};
 use ulid::Ulid;
 
 const GIT_CLEANUP_TIME: Duration = Duration::from_secs(2);
-const PRIVATE_REMOTE: &str = "eliot-approved";
-
-pub(crate) struct GitFetchExecution {
-    pub state: CommandState,
-    pub outcome: Value,
-    pub cleanup_view: Option<PathBuf>,
-}
-
 pub(crate) struct ProcessResult {
     pub(crate) exit_code: Option<i32>,
     pub(crate) stdout: Vec<u8>,
-    pub(crate) stderr_len: usize,
     pub(crate) access_denied: bool,
     pub(crate) quiescent: bool,
-    pub(crate) quiescence_class: Option<&'static str>,
     pub(crate) interrupted: bool,
 }
 
@@ -93,37 +73,17 @@ impl ProcessResult {
         Self {
             exit_code: None,
             stdout: Vec::new(),
-            stderr_len: 0,
             access_denied: false,
             quiescent: quiescence_class.is_none(),
-            quiescence_class,
             interrupted: true,
         }
     }
 }
 
-#[derive(Clone)]
-struct TransportEnvironment {
-    global_config: PathBuf,
-    home: PathBuf,
-    xdg_config: PathBuf,
-    hooks: PathBuf,
-    template: PathBuf,
-}
-
-struct GitToolchain {
-    program: PathBuf,
-    exec_path: PathBuf,
-}
-
 struct GitProcessContext {
-    toolchain: GitToolchain,
-    environment: TransportEnvironment,
-    helper: Option<FrozenSetupFile>,
-    hardened: Option<eliot_core::api::HardenedGitHubBinding>,
-    hardened_receipt: Option<(task_publication::hardened::Effect, String)>,
-    protocol: String,
-    binding: Option<GitProcessBinding>,
+    git: GitProbe,
+    protocol: &'static str,
+    check: Option<PathBuf>,
     integration_sender: Option<(
         crate::git_integration::IntegrationLease,
         std::sync::Arc<eliot_core::SecretPolicy>,
@@ -131,484 +91,15 @@ struct GitProcessContext {
     commit_date: Option<String>,
 }
 
-struct GitProcessBinding {
-    git_dir: PathBuf,
-    common_dir: PathBuf,
-    work_tree: Option<PathBuf>,
-    object_directory: Option<PathBuf>,
-}
-
-/// Resolve and retain the exact repository, remote observation, and old ref.
-/// All Git reads and credential acquisition occur without a Store lock.
-pub(crate) async fn prepare_fetch(
-    data_root: &Path,
-    registration: &ProjectRegistrationView,
-    definition: &GitFetchDefinitionArgs,
-    cancellation: watch::Receiver<bool>,
-) -> Result<FrozenGitFetch> {
-    definition.validate()?;
-    registration.validate()?;
-    if definition.repository != registration.id {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "git.fetch repository must match its saved registration",
-        ));
-    }
-    validate_refs(
-        &definition.remote,
-        &definition.source_ref,
-        &definition.tracking_ref,
-    )?;
-    let project_git = registration.git.as_ref().ok_or_else(|| {
-        Error::new(
-            ErrorCode::NotAllowed,
-            "repository has no Git fetch approval",
-        )
-    })?;
-    let endpoint = project_git
-        .fetch_remotes
-        .get(&definition.remote)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotAllowed,
-                "remote is not approved for Git fetch",
-            )
-        })?
-        .clone();
-    endpoint_protocol(&endpoint)?;
-
-    verify_project_registration(data_root, registration).await?;
-    let binding = repository_binding(&registration.checkout, &registration.repo_common_dir).await?;
-    let git = GitProbe::new()?;
-    verify_remote_configuration(&git, &binding, &definition.remote, &endpoint).await?;
-    let helper = match project_git.credential_helper {
-        Some(GitCredentialHelper::Manager) => Some(resolve_manager_helper(&git, &binding).await?),
-        None => None,
-    };
-    let advertised_oid = advertise_ref(
-        data_root,
-        &git,
-        &binding,
-        &endpoint,
-        definition,
-        helper.as_ref(),
-        cancellation,
-    )
-    .await?;
-    verify_project_registration(data_root, registration).await?;
-    let current_binding =
-        repository_binding(&registration.checkout, &registration.repo_common_dir).await?;
-    verify_remote_configuration(&git, &current_binding, &definition.remote, &endpoint).await?;
-    verify_helper_receipt(&git, &current_binding, helper.as_ref()).await?;
-    if current_binding.root != binding.root
-        || current_binding.common_dir != binding.common_dir
-        || current_binding.git_dir != binding.git_dir
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Git repository identity changed during source advertisement",
-        ));
-    }
-    let expected_old_oid =
-        read_tracking_ref(&git, &current_binding, &definition.tracking_ref).await?;
-    let frozen = FrozenGitFetch {
-        repository: definition.repository.clone(),
-        registration_revision: registration.revision,
-        canonical_checkout: registration.checkout.clone(),
-        common_dir: registration.repo_common_dir.clone(),
-        remote: definition.remote.clone(),
-        endpoint,
-        source_ref: definition.source_ref.clone(),
-        advertised_oid,
-        tracking_ref: definition.tracking_ref.clone(),
-        expected_old_oid,
-        legacy_timeout_ms: (),
-        credential_helper: helper,
-        hardened: None,
-    };
-    frozen.validate()?;
-    validate_refs(&frozen.remote, &frozen.source_ref, &frozen.tracking_ref)?;
-    Ok(frozen)
-}
-
-/// Execute one Store-dispatched fetch. This never retries Git and never writes
-/// the local branch or worktree. Only a direct tracking-ref readback is applied.
-pub(crate) async fn execute(
-    data_root: &Path,
-    command_id: &str,
-    frozen: &FrozenGitFetch,
-    registration: &ProjectRegistrationView,
-    cancellation: watch::Receiver<bool>,
-) -> GitFetchExecution {
-    if let Err(error) = validate_frozen_registration(registration, frozen) {
-        return execution(CommandState::Rejected, error.code.as_str(), None);
-    }
-    if frozen.validate().is_err() {
-        return execution(CommandState::Rejected, "native_not_dispatched", None);
-    }
-    if validate_refs(&frozen.remote, &frozen.source_ref, &frozen.tracking_ref).is_err() {
-        return execution(CommandState::Rejected, "native_not_dispatched", None);
-    }
-    let view = match private_view_path(data_root, command_id) {
-        Ok(view) => view,
-        Err(_) => return execution(CommandState::Rejected, "native_not_dispatched", None),
-    };
-    if verify_project_registration(data_root, registration)
-        .await
-        .is_err()
-    {
-        return execution(CommandState::Rejected, "native_not_dispatched", Some(view));
-    }
-    let protocol = match endpoint_protocol(&frozen.endpoint) {
-        Ok(protocol) => protocol,
-        Err(error) => return execution(CommandState::Rejected, error.code.as_str(), Some(view)),
-    };
-    let repo = match repository_binding(&frozen.canonical_checkout, &frozen.common_dir).await {
-        Ok(repo) => repo,
-        Err(_) => return execution(CommandState::Rejected, "native_not_dispatched", Some(view)),
-    };
-    let git = match GitProbe::new() {
-        Ok(git) => git,
-        Err(_) => return execution(CommandState::Rejected, "native_not_dispatched", Some(view)),
-    };
-    if verify_helper_receipt(&git, &repo, frozen.credential_helper.as_ref())
-        .await
-        .is_err()
-    {
-        return execution(CommandState::Rejected, "native_not_dispatched", Some(view));
-    }
-    if verify_remote_configuration(&git, &repo, &frozen.remote, &frozen.endpoint)
-        .await
-        .is_err()
-    {
-        return execution(CommandState::Rejected, "native_not_dispatched", Some(view));
-    }
-    if verify_project_registration(data_root, registration)
-        .await
-        .is_err()
-    {
-        return execution(CommandState::Rejected, "native_not_dispatched", Some(view));
-    }
-
-    if verify_tracking_ref_before_effect(&git, &repo, frozen)
-        .await
-        .is_err()
-    {
-        return execution(CommandState::Rejected, "native_not_dispatched", Some(view));
-    }
-    let object_directory = match ensure_transport_view(
-        data_root,
-        command_id,
-        &git,
-        &repo,
-        frozen,
-        cancellation.clone(),
-    )
-    .await
-    {
-        Ok(directory) => directory,
-        Err(error) => {
-            let state = if matches!(error.code, ErrorCode::Unknown | ErrorCode::BadState) {
-                CommandState::Unknown
-            } else {
-                CommandState::Rejected
-            };
-            let cleanup = (state != CommandState::Unknown).then_some(view);
-            return execution(state, "git_fetch_private_view_preparation_failed", cleanup);
-        }
-    };
-    let transport_process = match git_process_context(
-        &git,
-        &repo,
-        &transport_environment(&view),
-        frozen.credential_helper.as_ref(),
-        protocol,
-        Some(GitProcessBinding {
-            git_dir: view.clone(),
-            common_dir: view.clone(),
-            work_tree: None,
-            object_directory: Some(object_directory.clone()),
-        }),
-    )
-    .await
-    {
-        Ok(process) => process,
-        Err(_) => return execution(CommandState::Rejected, "native_not_dispatched", Some(view)),
-    };
-    let private_ref = private_fetch_ref(command_id);
-    let fetch_args = vec![
-        OsString::from("fetch"),
-        OsString::from("--quiet"),
-        OsString::from("--no-tags"),
-        OsString::from("--no-write-fetch-head"),
-        OsString::from("--no-recurse-submodules"),
-        OsString::from(PRIVATE_REMOTE),
-        OsString::from(format!("{}:{private_ref}", frozen.source_ref)),
-    ];
-    let fetch =
-        run_transport_command(&transport_process, &view, &fetch_args, cancellation.clone()).await;
-    let fetch = match fetch {
-        Ok(result) => result,
-        Err(_) => {
-            return execution(
-                CommandState::Unknown,
-                "git_fetch_spawn_or_wait_unknown",
-                None,
-            );
-        }
-    };
-    if !fetch.quiescent {
-        return execution(
-            CommandState::Unknown,
-            "git_fetch_family_quiescence_unknown",
-            None,
-        );
-    }
-    if fetch.interrupted {
-        return match read_tracking_ref(&git, &repo, &frozen.tracking_ref).await {
-            Ok(current) if current == frozen.expected_old_oid => execution(
-                CommandState::Failed,
-                "git_fetch_interrupted_before_cas",
-                Some(view),
-            ),
-            _ => execution(
-                CommandState::Unknown,
-                "git_fetch_interrupted_readback_unknown",
-                None,
-            ),
-        };
-    }
-
-    // A definite failed transfer usually leaves no private ref (for example a
-    // deleted source ref), so it settles from the tracking-ref readback alone.
-    if matches!(fetch.exit_code, Some(code) if code != 0) {
-        return settle_failed_transfer(&git, &repo, frozen, view).await;
-    }
-    let fetched_oid = match read_private_ref(&view, &private_ref) {
-        Ok(oid) => oid,
-        Err(_) => {
-            return execution(
-                CommandState::Unknown,
-                "git_fetch_private_ref_readback_unknown",
-                Some(view),
-            );
-        }
-    };
-    if fetch.exit_code != Some(0) || fetched_oid != frozen.advertised_oid {
-        return settle_failed_transfer(&git, &repo, frozen, view).await;
-    }
-    // Keep the fetch's toolchain and isolated environment; only the repository changes.
-    let registered_process = GitProcessContext {
-        binding: Some(GitProcessBinding {
-            git_dir: repo.git_dir.clone(),
-            common_dir: repo.common_dir.clone(),
-            work_tree: Some(repo.root.clone()),
-            object_directory: Some(object_directory),
-        }),
-        ..transport_process
-    };
-    let object_check = match verify_registered_object_graph(
-        &registered_process,
-        &repo,
-        &frozen.advertised_oid,
-        Some(cancellation.clone()),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => {
-            return match read_tracking_ref(&git, &repo, &frozen.tracking_ref).await {
-                Ok(current) if current == frozen.expected_old_oid => execution(
-                    CommandState::Failed,
-                    "git_fetch_registered_object_verification_unavailable",
-                    Some(view),
-                ),
-                _ => execution(
-                    CommandState::Unknown,
-                    "git_fetch_registered_object_verification_unknown",
-                    None,
-                ),
-            };
-        }
-    };
-    if !object_check.quiescent {
-        let mut unknown = execution(
-            CommandState::Unknown,
-            "git_fetch_registered_object_verifier_quiescence_unknown",
-            None,
-        );
-        if let Some(class) = object_check.quiescence_class {
-            unknown.outcome["quiescence_class"] = Value::from(class);
-        }
-        return unknown;
-    }
-    if object_check.interrupted || object_check.exit_code != Some(0) {
-        let mut failed = execution(
-            CommandState::Failed,
-            "git_fetch_registered_object_readback_failed",
-            Some(view),
-        );
-        failed.outcome["git_exit_code"] = object_check.exit_code.map_or(Value::Null, Value::from);
-        failed.outcome["stderr_bytes"] = Value::from(object_check.stderr_len);
-        return match read_tracking_ref(&git, &repo, &frozen.tracking_ref).await {
-            Ok(current) if current == frozen.expected_old_oid => failed,
-            _ => execution(
-                CommandState::Unknown,
-                "git_fetch_registered_object_readback_target_unknown",
-                None,
-            ),
-        };
-    }
-
-    if verify_transport_view(data_root, command_id, frozen).is_err() {
-        return execution(
-            CommandState::Unknown,
-            "git_fetch_transport_config_changed",
-            Some(view),
-        );
-    }
-    if verify_remote_configuration(&git, &repo, &frozen.remote, &frozen.endpoint)
-        .await
-        .is_err()
-    {
-        return execution(
-            CommandState::Unknown,
-            "git_fetch_remote_config_changed",
-            Some(view),
-        );
-    }
-    if verify_project_registration(data_root, registration)
-        .await
-        .is_err()
-    {
-        return execution(
-            CommandState::Unknown,
-            "git_fetch_registration_changed_after_transfer",
-            Some(view),
-        );
-    }
-    if verify_helper_receipt(&git, &repo, frozen.credential_helper.as_ref())
-        .await
-        .is_err()
-    {
-        return execution(
-            CommandState::Unknown,
-            "git_fetch_helper_changed_after_transfer",
-            Some(view),
-        );
-    }
-    match read_tracking_ref(&git, &repo, &frozen.tracking_ref).await {
-        Ok(current) if current == frozen.expected_old_oid => {}
-        Ok(_) => {
-            return execution(
-                CommandState::Failed,
-                "git_fetch_tracking_ref_changed_before_cas",
-                Some(view),
-            );
-        }
-        Err(_) => {
-            return execution(
-                CommandState::Failed,
-                "git_fetch_tracking_ref_unreadable_before_cas",
-                Some(view),
-            );
-        }
-    }
-    if *cancellation.borrow() {
-        return match read_tracking_ref(&git, &repo, &frozen.tracking_ref).await {
-            Ok(current) if current == frozen.expected_old_oid => execution(
-                CommandState::Failed,
-                "git_fetch_cancelled_before_cas",
-                Some(view),
-            ),
-            _ => execution(
-                CommandState::Unknown,
-                "git_fetch_cancelled_before_cas_unknown",
-                None,
-            ),
-        };
-    }
-
-    let update_input = update_ref_input(frozen, &frozen.advertised_oid);
-    let update_args = vec![
-        OsString::from("update-ref"),
-        OsString::from("--no-deref"),
-        OsString::from("--stdin"),
-    ];
-    let update = run_repository_command(
-        &registered_process,
-        &repo.root,
-        &update_args,
-        update_input.as_bytes(),
-        cancellation,
-    )
-    .await;
-    let update = match update {
-        Ok(result) => result,
-        Err(_) => {
-            return execution(
-                CommandState::Unknown,
-                "git_fetch_cas_spawn_or_wait_unknown",
-                None,
-            );
-        }
-    };
-    if !update.quiescent {
-        return execution(
-            CommandState::Unknown,
-            "git_fetch_cas_family_quiescence_unknown",
-            None,
-        );
-    }
-
-    if verify_transport_view(data_root, command_id, frozen).is_err()
-        || verify_remote_configuration(&git, &repo, &frozen.remote, &frozen.endpoint)
-            .await
-            .is_err()
-        || verify_project_registration(data_root, registration)
-            .await
-            .is_err()
-        || verify_helper_receipt(&git, &repo, frozen.credential_helper.as_ref())
-            .await
-            .is_err()
-    {
-        return execution(
-            CommandState::Unknown,
-            "git_fetch_readback_config_or_authority_changed",
-            Some(view),
-        );
-    }
-    match read_tracking_ref(&git, &repo, &frozen.tracking_ref).await {
-        Ok(Some(oid)) if oid == frozen.advertised_oid => {
-            let outcome = GitFetchOutcome {
-                tracking_ref: frozen.tracking_ref.clone(),
-                tracking_oid: oid,
-            };
-            if outcome.validate_for(frozen).is_err() {
-                execution(
-                    CommandState::Unknown,
-                    "git_fetch_result_binding_invalid",
-                    Some(view),
-                )
-            } else {
-                GitFetchExecution {
-                    state: CommandState::Applied,
-                    outcome: serde_json::to_value(outcome).unwrap_or_else(|_| json!({})),
-                    cleanup_view: Some(view),
-                }
-            }
-        }
-        Ok(current)
-            if current == frozen.expected_old_oid
-                && (update.interrupted || update.exit_code.is_some_and(|code| code != 0)) =>
-        {
-            execution(CommandState::Failed, "git_fetch_cas_refused", Some(view))
-        }
-        _ => execution(
-            CommandState::Unknown,
-            "git_fetch_tracking_readback_not_proven",
-            Some(view),
-        ),
+impl GitProcessContext {
+    fn new(protocol: &'static str) -> Result<Self> {
+        Ok(Self {
+            git: GitProbe::new()?,
+            protocol,
+            check: None,
+            integration_sender: None,
+            commit_date: None,
+        })
     }
 }
 
@@ -794,10 +285,8 @@ fn populate_private_object_view(view: &Path, common: &Path, sha256: bool) -> Res
     )
 }
 
-/// Fetch missing ancestry into a private object view. Only that view receives
-/// objects and refs. The source ref must still match the observed remote HEAD.
+/// Use the advertised commit, not a possibly stale tracking branch.
 pub(crate) async fn prove_remote_cleanup_ancestry(
-    data_root: &Path,
     checkout: &str,
     common: &Path,
     endpoint: &str,
@@ -821,169 +310,48 @@ pub(crate) async fn prove_remote_cleanup_ancestry(
     let common = common.to_str().ok_or_else(unavailable)?;
     let repo = repository_binding(checkout, common).await?;
     let git = GitProbe::new()?;
-    let view = private_view_path(data_root, &Ulid::generate().to_string())?;
-    create_private_environment_root(&view)?;
-    let mut quiescent = true;
-    let result = async {
-        populate_private_object_view(&view, &repo.common_dir, tip.len() == 64)?;
-        let ancestry = ["merge-base", "--is-ancestor", tip, advertised];
-        let mut proof = git.workspace_command(&view, &ancestry, deadline).await?;
-        if !matches!(proof.code, 0 | 1) {
-            let environment = create_transport_environment(&view)?;
-            let process = git_process_context(
-                &git,
-                &repo,
-                &environment,
-                None,
-                endpoint_protocol(endpoint)?,
-                None,
-            )
+    let ancestry = ["merge-base", "--is-ancestor", tip, advertised];
+    let mut proof = git
+        .workspace_command(&repo.root, &ancestry, deadline)
+        .await?;
+    if !matches!(proof.code, 0 | 1) {
+        let process = GitProcessContext::new(endpoint_protocol(endpoint)?)?;
+        let native = native_endpoint_argument(endpoint)?;
+        let args = fetch_args(&native, advertised);
+        let fetched = run_owned_git(&process, &repo.root, &args, &[], None).await?;
+        if !fetched.quiescent || fetched.interrupted || fetched.exit_code != Some(0) {
+            return Err(unavailable());
+        }
+        proof = git
+            .workspace_command(&repo.root, &ancestry, deadline)
             .await?;
-            let args = [
-                OsString::from("fetch"),
-                OsString::from("--no-tags"),
-                OsString::from("--no-write-fetch-head"),
-                OsString::from(native_endpoint_argument(endpoint)?),
-                OsString::from(format!("refs/heads/{branch}:refs/heads/preview")),
-            ];
-            quiescent = false;
-            let fetched = run_owned_git(&process, &view, &args, &[], None).await?;
-            quiescent = fetched.quiescent;
-            if !quiescent || fetched.interrupted || fetched.exit_code != Some(0) {
-                return Err(unavailable());
-            }
-            let fetched_tip = git
-                .workspace_command(
-                    &view,
-                    &["rev-parse", "--verify", "refs/heads/preview"],
-                    deadline,
-                )
-                .await?;
-            if fetched_tip.code != 0 || one_line(&fetched_tip.stdout)? != advertised {
-                return Err(unavailable());
-            }
-            proof = git.workspace_command(&view, &ancestry, deadline).await?;
-        }
-        match proof.code {
-            0 => Ok(()),
-            1 => Err(Error::new(
-                ErrorCode::Unmerged,
-                "worktree tip is outside the remote default branch",
-            )),
-            _ => Err(unavailable()),
-        }
     }
-    .await;
-    if quiescent {
-        cleanup_after_settlement(data_root, &view);
-    }
-    result
-}
-
-/// The fetch only writes its private ref, so an unchanged tracking ref proves
-/// the later CAS never ran; any other readback stays unknown.
-async fn settle_failed_transfer(
-    git: &GitProbe,
-    repo: &Repository,
-    frozen: &FrozenGitFetch,
-    view: PathBuf,
-) -> GitFetchExecution {
-    match read_tracking_ref(git, repo, &frozen.tracking_ref).await {
-        Ok(current) if current == frozen.expected_old_oid => execution(
-            CommandState::Failed,
-            "git_fetch_source_moved_or_failed",
-            Some(view),
-        ),
-        _ => execution(
-            CommandState::Unknown,
-            "git_fetch_target_after_failed_transfer_unknown",
-            Some(view),
-        ),
+    match proof.code {
+        0 => Ok(()),
+        1 => Err(Error::new(
+            ErrorCode::Unmerged,
+            "worktree tip is outside the remote default branch",
+        )),
+        _ => Err(unavailable()),
     }
 }
 
-fn execution(state: CommandState, code: &str, cleanup_view: Option<PathBuf>) -> GitFetchExecution {
-    GitFetchExecution {
-        state,
-        outcome: json!({"code":code}),
-        cleanup_view: if state == CommandState::Unknown {
-            None
-        } else {
-            cleanup_view
-        },
-    }
-}
-
-fn validate_frozen_registration(
-    registration: &ProjectRegistrationView,
-    frozen: &FrozenGitFetch,
-) -> Result<()> {
-    registration.validate()?;
-    if registration.id != frozen.repository
-        || registration.revision != frozen.registration_revision
-        || registration.checkout != frozen.canonical_checkout
-        || registration.repo_common_dir != frozen.common_dir
-    {
-        return Err(not_allowed("git.fetch registration snapshot is stale"));
-    }
-    let git = registration
-        .git
-        .as_ref()
-        .ok_or_else(|| not_allowed("repository has no Git fetch approval"))?;
-    if git.fetch_remotes.get(&frozen.remote) != Some(&frozen.endpoint) {
-        return Err(not_allowed(
-            "git.fetch endpoint differs from owner approval",
-        ));
-    }
-    if (git.credential_helper == Some(GitCredentialHelper::Manager))
-        != frozen.credential_helper.is_some()
-    {
-        return Err(not_allowed("git.fetch helper policy changed"));
-    }
-    Ok(())
-}
-
-fn validate_refs(remote: &str, source_ref: &str, tracking_ref: &str) -> Result<()> {
-    if remote.is_empty()
-        || !remote
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "._-".contains(character))
-        || remote.starts_with('-')
-        || remote.starts_with('.')
-        || remote.ends_with('.')
-        || remote.contains("..")
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "git.fetch remote name is invalid",
-        ));
-    }
-    if !source_ref.starts_with("refs/") {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "git.fetch source ref must be a full ref",
-        ));
-    }
-    if tracking_ref
-        .strip_prefix("refs/remotes/")
-        .is_none_or(str::is_empty)
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "git.fetch tracking ref must be below refs/remotes/",
-        ));
-    }
-    Ok(())
+// Fetch the exact object observed by ls-remote without touching shared FETCH_HEAD.
+fn fetch_args<'a>(endpoint: &'a str, oid: &'a str) -> [&'a str; 6] {
+    [
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        endpoint,
+        oid,
+    ]
 }
 
 fn native_endpoint_argument(endpoint: &str) -> Result<String> {
     if Path::new(endpoint).is_absolute() {
-        reject_links(Path::new(endpoint))?;
-        let canonical = canonical_root(endpoint)?;
-        reject_links(&canonical)?;
-        return git_path_argument(&canonical);
+        return git_path_argument(Path::new(endpoint));
     }
-    endpoint_protocol(endpoint)?;
     Ok(endpoint.to_owned())
 }
 
@@ -1001,7 +369,7 @@ async fn repository_binding_at(
     if canonical_checkout != checkout || canonical_common != common_dir {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
-            "git.fetch repository identity differs from its registration",
+            "Git checkout differs from its registered repository",
         ));
     }
     Ok(repo)
@@ -1104,17 +472,6 @@ async fn verify_moved_commits(
     Ok(())
 }
 
-async fn read_git_line(git: &GitProbe, root: &Path, args: &[&str]) -> Result<String> {
-    let output = git.workspace_command(root, args, None).await?;
-    if output.code != 0 {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "local Git identity readback failed",
-        ));
-    }
-    one_line(&output.stdout)
-}
-
 fn one_line(bytes: &[u8]) -> Result<String> {
     let value = std::str::from_utf8(bytes)
         .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Git readback is not UTF-8"))?;
@@ -1187,19 +544,6 @@ fn nul_values(bytes: &[u8]) -> Result<Vec<String>> {
         .collect()
 }
 
-async fn verify_remote_configuration(
-    git: &GitProbe,
-    repo: &Repository,
-    remote: &str,
-    approved_endpoint: &str,
-) -> Result<()> {
-    verify_fetch_urls(git, repo, remote, approved_endpoint, None).await?;
-    endpoint_protocol(approved_endpoint)?;
-    Ok(())
-}
-
-/// Return the independent push URLs to callers that also need publication
-/// continuity. An ordinary fetch never takes authority from a push URL.
 async fn verify_fetch_urls(
     git: &GitProbe,
     repo: &Repository,
@@ -1267,238 +611,15 @@ fn line_records(bytes: &[u8]) -> Result<Vec<String>> {
         .collect()
 }
 
-async fn read_tracking_ref(
-    git: &GitProbe,
-    repo: &Repository,
-    tracking_ref: &str,
-) -> Result<Option<String>> {
-    let binding = GitBinding {
-        git_dir: &repo.git_dir,
-        common_dir: &repo.common_dir,
-    };
-    let symbolic = git
-        .workspace_command_bound(
-            &repo.root,
-            &["symbolic-ref", "--quiet", tracking_ref],
-            binding,
-            None,
-        )
-        .await?;
-    if symbolic.code == 0 {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "git.fetch tracking ref is symbolic",
-        ));
-    }
-    if symbolic.code != 1 {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "tracking ref symbolic readback failed",
-        ));
-    }
-    let output = git
-        .workspace_command_bound(
-            &repo.root,
-            &["rev-parse", "--verify", "--quiet", tracking_ref],
-            binding,
-            None,
-        )
-        .await?;
-    match output.code {
-        0 => {
-            let oid = one_line(&output.stdout)?;
-            if !is_git_oid(&oid) {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "tracking ref OID is malformed",
-                ));
-            }
-            Ok(Some(oid))
-        }
-        1 if output.stdout.is_empty() => Ok(None),
-        _ => Err(Error::new(
-            ErrorCode::Unavailable,
-            "tracking ref readback failed",
-        )),
-    }
-}
-
-async fn verify_tracking_ref_before_effect(
-    git: &GitProbe,
-    repo: &Repository,
-    frozen: &FrozenGitFetch,
-) -> Result<()> {
-    let current = read_tracking_ref(git, repo, &frozen.tracking_ref).await?;
-    if current != frozen.expected_old_oid {
-        return Err(Error::new(
-            ErrorCode::StaleGeneration,
-            "tracking ref changed after git.fetch intent was frozen",
-        ));
-    }
-    Ok(())
-}
-
-async fn resolve_manager_helper(git: &GitProbe, repo: &Repository) -> Result<FrozenSetupFile> {
-    let toolchain = git_toolchain(git, repo).await?;
-    let helper_name = if cfg!(windows) {
-        "git-credential-manager.exe"
-    } else {
-        "git-credential-manager"
-    };
-    let program_dir = toolchain
-        .program
-        .parent()
-        .ok_or_else(|| unavailable("selected Git executable has no parent"))?;
-    let exec_candidate = toolchain.exec_path.join(helper_name);
-    let program_candidate = program_dir.join(helper_name);
-    let resolved = if exec_candidate.is_file() {
-        exec_candidate
-    } else if program_candidate.is_file() {
-        program_candidate
-    } else {
-        let path = env::var_os("PATH").ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unsupported,
-                "approved manager helper is unavailable",
-            )
-        })?;
-        let mut candidates = env::split_paths(&path)
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join(helper_name))
-            .filter(|path| path.is_file())
-            .collect::<Vec<_>>();
-        candidates.sort();
-        candidates.dedup();
-        if candidates.len() != 1 {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "approved manager helper is absent or ambiguous in the selected Git installation",
-            ));
-        }
-        candidates.remove(0)
-    };
-    freeze_helper_file(&resolved)
-}
-
-pub(crate) async fn resolve_publication_helper(
-    checkout: &str,
-    common_dir: &str,
-) -> Result<FrozenSetupFile> {
-    let repo = repository_binding(checkout, common_dir).await?;
-    let git = GitProbe::new()?;
-    resolve_manager_helper(&git, &repo).await
-}
-
-async fn verify_helper_receipt(
-    git: &GitProbe,
-    repo: &Repository,
-    receipt: Option<&FrozenSetupFile>,
-) -> Result<()> {
-    let Some(receipt) = receipt else {
-        return Ok(());
-    };
-    let current = resolve_manager_helper(git, repo).await?;
-    if &current != receipt {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "approved Git credential helper identity changed",
-        ));
-    }
-    Ok(())
-}
-
-fn freeze_helper_file(path: &Path) -> Result<FrozenSetupFile> {
-    let mut remaining = u64::MAX;
-    crate::setup::capture_file(path, None, &mut remaining)
-}
-
 fn private_view_path(data_root: &Path, command_id: &str) -> Result<PathBuf> {
-    Ulid::from_string(command_id).map_err(|_| {
-        Error::new(
-            ErrorCode::Invalid,
-            "git.fetch command id is not a canonical ULID",
-        )
-    })?;
+    Ulid::from_string(command_id)
+        .map_err(|_| Error::new(ErrorCode::Invalid, "Git job id is not a canonical ULID"))?;
     let root = canonical_root(
         data_root
             .to_str()
             .ok_or_else(|| Error::new(ErrorCode::Invalid, "data directory path is not UTF-8"))?,
     )?;
     Ok(root.join("git-fetch").join(command_id))
-}
-
-fn private_fetch_ref(command_id: &str) -> String {
-    format!("refs/eliot-fetch/{command_id}")
-}
-
-fn update_ref_input(frozen: &FrozenGitFetch, new_oid: &str) -> String {
-    match frozen.expected_old_oid.as_deref() {
-        Some(old_oid) => format!("update {} {new_oid} {old_oid}\n", frozen.tracking_ref),
-        None => format!("create {} {new_oid}\n", frozen.tracking_ref),
-    }
-}
-
-async fn advertise_ref(
-    data_root: &Path,
-    git: &GitProbe,
-    repo: &Repository,
-    endpoint: &str,
-    definition: &GitFetchDefinitionArgs,
-    helper: Option<&FrozenSetupFile>,
-    cancellation: watch::Receiver<bool>,
-) -> Result<String> {
-    let id = Ulid::generate().to_string();
-    let root = private_view_path(data_root, &id)?;
-    create_private_environment_root(&root)?;
-    let environment = create_transport_environment(&root)?;
-    let protocol = endpoint_protocol(endpoint)?;
-    let process = git_process_context(git, repo, &environment, helper, protocol, None).await?;
-    let args = [
-        OsString::from("ls-remote"),
-        OsString::from("--exit-code"),
-        OsString::from("--refs"),
-        OsString::from(native_endpoint_argument(endpoint)?),
-        OsString::from(&definition.source_ref),
-    ];
-    let result = run_owned_git(&process, &root, &args, &[], Some(cancellation)).await?;
-    if !result.quiescent {
-        return Err(Error::new(
-            ErrorCode::Unknown,
-            "Git advertisement process family did not settle",
-        ));
-    }
-    if result.interrupted || result.exit_code != Some(0) {
-        cleanup_after_settlement(data_root, &root);
-        let message = format!(
-            "approved Git source ref could not be advertised (exit {:?}, {} bounded stderr bytes)",
-            result.exit_code, result.stderr_len
-        );
-        return Err(unavailable(&message));
-    }
-    let advertised = parse_advertisement(&result.stdout, &definition.source_ref);
-    cleanup_after_settlement(data_root, &root);
-    advertised
-}
-
-fn parse_advertisement(stdout: &[u8], source_ref: &str) -> Result<String> {
-    let text = std::str::from_utf8(stdout)
-        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Git advertisement is not UTF-8"))?;
-    let text = text
-        .strip_suffix('\n')
-        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Git advertisement is truncated"))?;
-    let (oid, reference) = text.split_once('\t').ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Git advertisement record is malformed",
-        )
-    })?;
-    if reference != source_ref || !is_git_oid(oid) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Git advertisement did not contain the exact requested ref and OID",
-        ));
-    }
-    Ok(oid.to_owned())
 }
 
 fn create_private_environment_root(root: &Path) -> Result<()> {
@@ -1548,177 +669,6 @@ fn unsupported_private_git_directory(_: &Path) -> Result<()> {
     ))
 }
 
-fn create_transport_environment(root: &Path) -> Result<TransportEnvironment> {
-    let environment = transport_environment(root);
-    write_private_file_new(&environment.global_config, b"")?;
-    for directory in [
-        &environment.home,
-        &environment.xdg_config,
-        &environment.hooks,
-        &environment.template,
-    ] {
-        create_private_directory_new(directory)?;
-    }
-    Ok(environment)
-}
-
-fn transport_environment(root: &Path) -> TransportEnvironment {
-    TransportEnvironment {
-        global_config: root.join(".eliot-empty-global"),
-        home: root.join(".eliot-home"),
-        xdg_config: root.join(".eliot-xdg"),
-        hooks: root.join(".eliot-hooks"),
-        template: root.join(".eliot-template"),
-    }
-}
-
-async fn ensure_transport_view(
-    data_root: &Path,
-    command_id: &str,
-    git: &GitProbe,
-    repo: &Repository,
-    frozen: &FrozenGitFetch,
-    cancellation: watch::Receiver<bool>,
-) -> Result<PathBuf> {
-    let view = private_view_path(data_root, command_id)?;
-    // A temporarily absent file origin must not reserve an unverified
-    // transport directory that would block the next readback.
-    let protocol = endpoint_protocol(&frozen.endpoint)?;
-    let config = render_transport_config(&transport_environment(&view), frozen)?;
-    create_private_environment_root(&view)?;
-    let environment = create_transport_environment(&view)?;
-    let process = git_process_context(
-        git,
-        repo,
-        &environment,
-        frozen.credential_helper.as_ref(),
-        protocol,
-        None,
-    )
-    .await?;
-    let mut args = vec![
-        OsString::from("init"),
-        OsString::from("--bare"),
-        OsString::from("--quiet"),
-        OsString::from(format!(
-            "--template={}",
-            git_path_argument(&environment.template)?
-        )),
-    ];
-    if frozen.advertised_oid.len() == 64 {
-        args.push(OsString::from("--object-format=sha256"));
-    }
-    args.push(view.as_os_str().to_owned());
-    let initialized = run_owned_git(&process, &view, &args, &[], Some(cancellation)).await?;
-    if !initialized.quiescent {
-        return Err(Error::new(
-            ErrorCode::Unknown,
-            "Git private repository initialization did not settle",
-        ));
-    }
-    if initialized.exit_code != Some(0) || initialized.interrupted {
-        return Err(unavailable(
-            "Git private repository could not be initialized",
-        ));
-    }
-
-    write_private_file_replace(&view, &view.join("config"), config.as_bytes())?;
-    verify_transport_view(data_root, command_id, frozen)
-}
-
-fn render_transport_config(
-    environment: &TransportEnvironment,
-    frozen: &FrozenGitFetch,
-) -> Result<String> {
-    let hooks = git_path_argument(&environment.hooks)?;
-    let protocol = endpoint_protocol(&frozen.endpoint)?;
-    let endpoint = config_quote(&native_endpoint_argument(&frozen.endpoint)?)?;
-    let hooks = config_quote(&hooks)?;
-    let mut config = format!(
-        "[core]\n\trepositoryformatversion = {}\n\tbare = true\n\thooksPath = {hooks}\n\tfsmonitor = false\n\tuntrackedCache = false\n\tpreloadIndex = false\n\talternateRefsCommand = \"\"\n[remote \"{PRIVATE_REMOTE}\"]\n\turl = {endpoint}\n[credential]\n\thelper = \"\"\n\tinteractive = false\n[protocol]\n\tallow = never\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[submodule]\n\trecurse = false\n[fetch]\n\twriteCommitGraph = false\n",
-        if frozen.advertised_oid.len() == 64 {
-            1
-        } else {
-            0
-        }
-    );
-    if frozen.credential_helper.is_some() {
-        config.push_str("[credential]\n\thelper = manager\n");
-    }
-    if frozen.advertised_oid.len() == 64 {
-        config.push_str("[extensions]\n\tobjectformat = sha256\n");
-    }
-    for scheme in ["https", "http", "git", "file"] {
-        config.push_str(&format!("[protocol \"{scheme}\"]\n\tallow = "));
-        config.push_str(if protocol == scheme {
-            "always\n"
-        } else {
-            "never\n"
-        });
-    }
-    Ok(config)
-}
-
-fn config_quote(value: &str) -> Result<String> {
-    if value.chars().any(char::is_control) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "Git private configuration contains control characters",
-        ));
-    }
-    let mut quoted = String::from("\"");
-    for character in value.chars() {
-        match character {
-            '\\' => quoted.push_str("\\\\"),
-            '"' => quoted.push_str("\\\""),
-            value => quoted.push(value),
-        }
-    }
-    quoted.push('"');
-    Ok(quoted)
-}
-
-fn verify_transport_view(
-    data_root: &Path,
-    command_id: &str,
-    frozen: &FrozenGitFetch,
-) -> Result<PathBuf> {
-    let view = private_view_path(data_root, command_id)?;
-    ensure_no_reparse_tree(&view)?;
-    let environment = transport_environment(&view);
-    let expected_config = render_transport_config(&environment, frozen)?;
-    let config = read_private_file(&view.join("config"), eliot_core::limits::MAX_FRAME_BYTES)?;
-    if config != expected_config.as_bytes() {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "private Git transport config differs from the frozen safe builder",
-        ));
-    }
-    if !read_private_file(&environment.global_config, 1)?.is_empty() {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "private Git global config is not empty",
-        ));
-    }
-    let objects = shared_object_directory(Path::new(&frozen.common_dir))?;
-    ensure_empty_directory(&environment.hooks)?;
-    ensure_empty_directory(&environment.template)?;
-    Ok(objects)
-}
-
-fn ensure_empty_directory(path: &Path) -> Result<()> {
-    ensure_private_directory(path)?;
-    let mut entries =
-        fs::read_dir(path).map_err(|_| unavailable("private Git directory cannot be read"))?;
-    if entries.next().is_some() {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "private Git hook or template directory is not empty",
-        ));
-    }
-    Ok(())
-}
-
 fn ensure_no_reparse_tree(view: &Path) -> Result<()> {
     let bare_paths = [
         view.to_owned(),
@@ -1729,10 +679,6 @@ fn ensure_no_reparse_tree(view: &Path) -> Result<()> {
         view.join("objects").join("pack"),
         view.join("refs"),
         view.join(".eliot-empty-global"),
-        view.join(".eliot-home"),
-        view.join(".eliot-xdg"),
-        view.join(".eliot-hooks"),
-        view.join(".eliot-template"),
     ];
     for path in bare_paths {
         if fs::symlink_metadata(&path).is_ok() {
@@ -1752,23 +698,6 @@ fn ensure_no_reparse_path(path: &Path) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn ensure_private_directory(path: &Path) -> Result<()> {
-    ensure_no_reparse_path(path)?;
-    let metadata = fs::metadata(path).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "private Git directory is unavailable",
-        )
-    })?;
-    if !metadata.is_dir() {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "private Git path is not a directory",
-        ));
-    }
-    validate_private_root(path)
 }
 
 #[cfg(any(windows, unix))]
@@ -1805,43 +734,6 @@ fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<()> {
     ))
 }
 
-fn write_private_file_replace(view: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
-    validate_private_root(view)?;
-    ensure_no_reparse_path(view)?;
-    if path.parent() != Some(view) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Git-generated config is outside its owned private view",
-        ));
-    }
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|_| unavailable("Git-generated private config is unavailable"))?;
-    if !metadata.is_file()
-        || metadata.file_type().is_symlink()
-        || crate::platform::is_reparse_point(&metadata)
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Git-generated private config is not a regular file",
-        ));
-    }
-    fs::remove_file(path).map_err(|_| unavailable("Git-generated config could not be replaced"))?;
-    write_private_file_new(path, bytes)
-}
-
-fn read_private_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    ensure_no_reparse_path(path)?;
-    let metadata =
-        fs::metadata(path).map_err(|_| unavailable("private Git file is unavailable"))?;
-    if !metadata.is_file() || metadata.len() > limit as u64 {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "private Git file is not a bounded regular file",
-        ));
-    }
-    fs::read(path).map_err(|_| unavailable("private Git file could not be read"))
-}
-
 fn shared_object_directory(common_dir: &Path) -> Result<PathBuf> {
     let path = common_dir.join("objects");
     reject_links(&path)?;
@@ -1859,217 +751,30 @@ fn shared_object_directory(common_dir: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-async fn git_toolchain(git: &GitProbe, repo: &Repository) -> Result<GitToolchain> {
-    let binding = GitBinding {
-        git_dir: &repo.git_dir,
-        common_dir: &repo.common_dir,
-    };
-    let prepared = git
-        .prepare_workspace_command(&repo.root, &[], binding, None)
-        .await?;
-    let program = PathBuf::from(prepared.as_std().get_program());
-    if !program.is_absolute() {
-        return Err(unavailable("selected Git executable is not absolute"));
-    }
-    let program = fs::canonicalize(program)
-        .map_err(|_| unavailable("selected Git executable cannot be resolved"))?;
-    let exec_path = git
-        .workspace_command_bound(&repo.root, &["--exec-path"], binding, None)
-        .await?;
-    if exec_path.code != 0 {
-        return Err(unavailable("selected Git exec path cannot be read"));
-    }
-    let exec_path = canonical_root(&one_line(&exec_path.stdout)?)?;
-    Ok(GitToolchain { program, exec_path })
-}
-
-async fn git_process_context(
-    git: &GitProbe,
-    repo: &Repository,
-    environment: &TransportEnvironment,
-    helper: Option<&FrozenSetupFile>,
-    protocol: &str,
-    binding: Option<GitProcessBinding>,
-) -> Result<GitProcessContext> {
-    Ok(GitProcessContext {
-        toolchain: git_toolchain(git, repo).await?,
-        environment: environment.clone(),
-        helper: helper.cloned(),
-        hardened: None,
-        hardened_receipt: None,
-        protocol: protocol.to_owned(),
-        binding,
-        integration_sender: None,
-        commit_date: None,
-    })
-}
-
-async fn run_transport_command(
-    process: &GitProcessContext,
-    view: &Path,
-    args: &[OsString],
-    cancellation: watch::Receiver<bool>,
-) -> Result<ProcessResult> {
-    run_owned_git(process, view, args, &[], Some(cancellation)).await
-}
-
-async fn run_repository_command(
-    process: &GitProcessContext,
-    checkout: &Path,
-    args: &[OsString],
-    input: &[u8],
-    cancellation: watch::Receiver<bool>,
-) -> Result<ProcessResult> {
-    run_owned_git(process, checkout, args, input, Some(cancellation)).await
-}
-
 async fn run_owned_git(
     context: &GitProcessContext,
     cwd: &Path,
-    args: &[OsString],
+    args: &[&str],
     input: &[u8],
     mut cancellation: Option<watch::Receiver<bool>>,
 ) -> Result<ProcessResult> {
-    let toolchain = &context.toolchain;
-    let environment = &context.environment;
-    let helper = context.helper.as_ref();
-    let protocol = context.protocol.as_str();
-    let binding = context.binding.as_ref();
-    if !matches!(protocol, "https" | "http" | "git" | "file") {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "Git transport protocol is unsupported",
-        ));
-    }
     if cancellation
         .as_ref()
         .is_some_and(|receiver| *receiver.borrow())
     {
         return Ok(ProcessResult::interrupted(None));
     }
-    let mut command = git_command(&toolchain.program, cwd, GitEnvironment::Transport);
-
-    let mut path_entries = Vec::<PathBuf>::new();
-    if let Some(helper) = helper {
-        let helper_path = PathBuf::from(&helper.canonical_path);
-        if !helper_path.is_absolute() {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "frozen helper path is not absolute",
-            ));
-        }
-        path_entries.push(
-            helper_path
-                .parent()
-                .ok_or_else(|| {
-                    Error::new(ErrorCode::SourceIntegrity, "frozen helper has no parent")
-                })?
-                .to_owned(),
-        );
-    }
-    path_entries.push(
-        toolchain
-            .program
-            .parent()
-            .ok_or_else(|| unavailable("selected Git executable has no parent"))?
-            .to_owned(),
-    );
-    path_entries.push(toolchain.exec_path.clone());
-    if let Some(system_root) = env::var_os("SystemRoot").or_else(|| env::var_os("WINDIR")) {
-        let system32 = PathBuf::from(system_root).join("System32");
-        if system32.is_dir() {
-            path_entries.push(system32);
-        }
-    }
-    let mut unique = Vec::<PathBuf>::new();
-    let mut git_path_entries = Vec::<OsString>::new();
-    for path in path_entries {
-        let canonical = fs::canonicalize(&path)
-            .map_err(|_| unavailable("scoped Git PATH directory is unavailable"))?;
-        if !unique.contains(&canonical) {
-            git_path_entries.push(OsString::from(git_path_argument(&canonical)?));
-            unique.push(canonical);
-        }
-    }
-    let path = env::join_paths(git_path_entries)
-        .map_err(|_| unavailable("scoped Git PATH could not be constructed"))?;
-    let git_exec_path = git_path_argument(&toolchain.exec_path)?;
-    let home = git_path_argument(&environment.home)?;
-    let xdg_config = git_path_argument(&environment.xdg_config)?;
-    let global_config = git_path_argument(&environment.global_config)?;
-    command
-        .env("PATH", path)
-        .env("GIT_EXEC_PATH", git_exec_path)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", xdg_config)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", global_config);
-
-    if let Some(binding) = binding {
+    let mut command = context.git.transfer_command(cwd, context.protocol);
+    if let Some(job) = &context.check {
         command
-            .env("GIT_DIR", git_path_argument(&binding.git_dir)?)
-            .env("GIT_COMMON_DIR", git_path_argument(&binding.common_dir)?);
-        if let Some(work_tree) = &binding.work_tree {
-            command.env("GIT_WORK_TREE", git_path_argument(work_tree)?);
-        }
-        if let Some(object_directory) = &binding.object_directory {
-            command.env("GIT_OBJECT_DIRECTORY", git_path_argument(object_directory)?);
-        }
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                git_path_argument(&job.join(".eliot-empty-global"))?,
+            )
+            .env("GIT_DIR", git_path_argument(&cwd.join(".git"))?)
+            .env("GIT_WORK_TREE", git_path_argument(cwd)?);
     }
-    let mut overrides = vec![
-        ("core.hooksPath", git_path_argument(&environment.hooks)?),
-        ("credential.interactive", "false".to_owned()),
-        ("credential.helper", String::new()),
-    ];
-    for (scheme, key) in [
-        ("https", "protocol.https.allow"),
-        ("http", "protocol.http.allow"),
-        ("git", "protocol.git.allow"),
-        ("file", "protocol.file.allow"),
-    ] {
-        overrides.push((
-            key,
-            if scheme == protocol {
-                "always"
-            } else {
-                "never"
-            }
-            .to_owned(),
-        ));
-    }
-
-    if helper.is_some() {
-        overrides.push(("credential.helper", "manager".to_owned()));
-    }
-    if let Some(hardened) = &context.hardened
-        && args
-            .first()
-            .is_some_and(|arg| matches!(arg.to_str(), Some("push" | "fetch" | "ls-remote")))
-    {
-        let sending = args.first().is_some_and(|arg| arg == "push");
-        let (effect, expected) = if sending {
-            if context.integration_sender.is_none() {
-                return Err(not_allowed(
-                    "A hardened Git update requires journal ownership",
-                ));
-            }
-            let (effect, receipt) = context
-                .hardened_receipt
-                .as_ref()
-                .ok_or_else(|| not_allowed("Hardened publication has no current qualification"))?;
-            (*effect, Some(receipt.as_str()))
-        } else {
-            (task_publication::hardened::Effect::Main, None)
-        };
-        let helper = task_publication::hardened::git_helper_argument()?;
-        overrides.extend([
-            ("credential.helper", helper),
-            ("credential.useHttpPath", "true".to_owned()),
-            ("http.followRedirects", "false".to_owned()),
-        ]);
-        task_publication::hardened::bind_helper(&mut command, hardened, effect, expected)?;
-    }
-    git_config(&mut command, &overrides);
     command.args(args);
 
     if let Some(date) = &context.commit_date {
@@ -2078,12 +783,6 @@ async fn run_owned_git(
             .env("GIT_COMMITTER_DATE", date);
     }
 
-    if cancellation
-        .as_ref()
-        .is_some_and(|receiver| *receiver.borrow())
-    {
-        return Ok(ProcessResult::interrupted(None));
-    }
     if let Some((lease, policy)) = &context.integration_sender {
         let cancellation = cancellation
             .ok_or_else(|| unavailable("Publication sender requires a shutdown signal"))?;
@@ -2104,16 +803,14 @@ async fn run_owned_git(
         Ok((status, stdout, stderr)) => Ok(ProcessResult {
             exit_code: status.code(),
             stdout,
-            stderr_len: stderr.len(),
             access_denied: git_access_denied(&stderr),
             quiescent: true,
-            quiescence_class: None,
             interrupted: false,
         }),
         Err(error)
             if capture.quiescence_class.is_none()
                 && error.code == ErrorCode::OutputTooLarge
-                && args.first().is_some_and(|arg| arg == "diff") =>
+                && args.first() == Some(&"diff") =>
         {
             Err(error)
         }
@@ -2127,53 +824,6 @@ fn not_allowed(message: &str) -> Error {
 
 fn unavailable(message: &str) -> Error {
     Error::new(ErrorCode::Unavailable, message)
-}
-
-fn read_private_ref(view: &Path, reference: &str) -> Result<String> {
-    let suffix = reference
-        .strip_prefix("refs/")
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "private fetch ref is not full"))?;
-    let components = suffix.split('/').collect::<Vec<_>>();
-    if components.is_empty()
-        || components
-            .iter()
-            .any(|part| part.is_empty() || *part == "..")
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "private fetch ref path is malformed",
-        ));
-    }
-    let mut path = view.join("refs");
-    ensure_no_reparse_path(&path)?;
-    for component in components {
-        path.push(component);
-        ensure_no_reparse_path(&path)?;
-    }
-    let oid = one_line(&read_private_file(&path, eliot_core::MAX_STDERR_BYTES)?)?;
-    if !is_git_oid(&oid) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "private fetched ref OID is malformed",
-        ));
-    }
-    Ok(oid)
-}
-
-async fn verify_registered_object_graph(
-    process: &GitProcessContext,
-    repo: &Repository,
-    oid: &str,
-    cancellation: Option<watch::Receiver<bool>>,
-) -> Result<ProcessResult> {
-    let args = [
-        OsString::from("rev-list"),
-        OsString::from("--objects"),
-        OsString::from("--quiet"),
-        OsString::from("--missing=error"),
-        OsString::from(oid),
-    ];
-    run_owned_git(process, &repo.root, &args, &[], cancellation).await
 }
 
 fn valid_cleanup_remote(remote: &str) -> bool {
@@ -2198,19 +848,7 @@ pub(crate) enum CleanupTransportOp {
     ListHeads,
 }
 
-/// Run one cleanup network operation through the same isolated transport as
-/// the approved fetch action: a private view working directory, an isolated
-/// HOME and global config, no credentials, `protocol.allow=never` as the base
-/// with only the endpoint scheme opened, and only file/HTTPS/HTTP/git
-/// transports. `endpoint` is the exact remote URL from the project
-/// registration or read back from local repository config; `checkout` is any checkout of the target
-/// repository, typically the project root rather than an Agent worktree that
-/// cleanup may already have removed. The repository binding is re-read and
-/// validated before every
-/// operation. Fetch updates only remote-tracking refs under the validated
-/// remote name; the local branch and worktree are never touched.
 pub(crate) async fn run_cleanup_transport(
-    data_root: &Path,
     checkout: &str,
     remote: &str,
     endpoint: &str,
@@ -2234,111 +872,25 @@ pub(crate) async fn run_cleanup_transport(
     }
     let protocol = endpoint_protocol(endpoint)?;
     let native = native_endpoint_argument(endpoint)?;
-    let git = GitProbe::new()?;
     let checkout = canonical_root(checkout)?;
-    let git_dir = canonical_root(
-        &read_git_line(&git, &checkout, &["rev-parse", "--absolute-git-dir"]).await?,
-    )?;
-    let common_dir = canonical_root(
-        &read_git_line(
-            &git,
-            &checkout,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )
-        .await?,
-    )?;
-    let id = Ulid::generate().to_string();
-    let view = private_view_path(data_root, &id)?;
-    create_private_environment_root(&view)?;
-    let environment = create_transport_environment(&view)?;
-    let binding = GitProcessBinding {
-        git_dir,
-        common_dir,
-        work_tree: None,
-        object_directory: None,
-    };
-    let process = git_process_context(
-        &git,
-        &Repository {
-            root: checkout,
-            common_dir: binding.common_dir.clone(),
-            git_dir: binding.git_dir.clone(),
-        },
-        &environment,
-        None,
-        protocol,
-        Some(binding),
-    )
-    .await?;
-    let endpoint_arg = OsString::from(native);
-    let branch_arg = branch.map(OsString::from);
-    let mut argv = Vec::new();
-    match op {
+    let process = GitProcessContext::new(protocol)?;
+    let refspec;
+    let args: &[&str] = match op {
         CleanupTransportOp::FetchPrune => {
-            argv.push(OsString::from("fetch"));
-            argv.push(OsString::from("--prune"));
-            argv.push(endpoint_arg);
-            argv.push(OsString::from(format!(
-                "+refs/heads/*:refs/remotes/{remote}/*"
-            )));
+            refspec = format!("+refs/heads/*:refs/remotes/{remote}/*");
+            &[
+                "fetch",
+                "--prune",
+                "--no-write-fetch-head",
+                &native,
+                &refspec,
+            ]
         }
-        CleanupTransportOp::ListSymrefHead => {
-            argv.push(OsString::from("ls-remote"));
-            argv.push(OsString::from("--symref"));
-            argv.push(endpoint_arg);
-            argv.push(OsString::from("HEAD"));
-        }
-        CleanupTransportOp::ListHeads => {
-            argv.push(OsString::from("ls-remote"));
-            argv.push(OsString::from("--heads"));
-            argv.push(OsString::from("--refs"));
-            argv.push(endpoint_arg);
-            if let Some(branch) = branch_arg {
-                argv.push(branch);
-            }
-        }
-    }
-    let result = run_owned_git(&process, &view, &argv, &[], cancellation).await;
-    cleanup_after_settlement(data_root, &view);
-    result
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn unavailable_origin_does_not_reserve_private_transport() {
-    let scratch = tempfile::tempdir().unwrap();
-    let data = crate::platform::DataDir::open(scratch.path().join("data")).unwrap();
-    let root = std::fs::canonicalize(data.path()).unwrap();
-    let id = Ulid::generate().to_string();
-    let absent = root.join("temporarily-unavailable.git");
-    let repo = Repository {
-        root: root.clone(),
-        git_dir: root.join(".git"),
-        common_dir: root.join(".git"),
+        CleanupTransportOp::ListSymrefHead => &["ls-remote", "--symref", &native, "HEAD"],
+        CleanupTransportOp::ListHeads => match branch {
+            Some(branch) => &["ls-remote", "--heads", "--refs", &native, branch],
+            None => &["ls-remote", "--heads", "--refs", &native],
+        },
     };
-    let frozen = FrozenGitFetch {
-        repository: "fixture".into(),
-        registration_revision: 1,
-        canonical_checkout: root.to_str().unwrap().into(),
-        common_dir: repo.common_dir.to_str().unwrap().into(),
-        remote: "origin".into(),
-        endpoint: absent.to_str().unwrap().into(),
-        source_ref: "refs/heads/main".into(),
-        advertised_oid: "a".repeat(40),
-        tracking_ref: "refs/remotes/origin/main".into(),
-        expected_old_oid: None,
-        legacy_timeout_ms: (),
-        credential_helper: None,
-        hardened: None,
-    };
-    let expected = endpoint_protocol(&frozen.endpoint).unwrap_err();
-    let (_stop, rx) = watch::channel(false);
-    let result = ensure_transport_view(&root, &id, &GitProbe::new().unwrap(), &repo, &frozen, rx)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        (result.code, result.message),
-        (expected.code, expected.message)
-    );
-    assert!(!private_view_path(&root, &id).unwrap().exists());
+    run_owned_git(&process, &checkout, args, &[], cancellation).await
 }

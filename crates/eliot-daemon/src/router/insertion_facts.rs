@@ -169,9 +169,7 @@ fn verified_outside_path_key(workspace: &str, candidate: &str) -> Option<String>
     if path_key_is_within(root_key.as_ref(), candidate_key.as_ref()) {
         None
     } else {
-        Some(eliot_core::api::inference::sha256_hex(
-            candidate_key.as_bytes(),
-        ))
+        Some(eliot_core::api::sha256_hex(candidate_key.as_bytes()))
     }
 }
 

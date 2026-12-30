@@ -87,7 +87,7 @@ pub(crate) fn model_hold_revision_for_path(path: &Path) -> Option<String> {
             if bytes.len() as u64 > MAX_SETTINGS_BYTES {
                 return None;
             }
-            Some(core::api::inference::sha256_hex(&bytes))
+            Some(core::api::sha256_hex(&bytes))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return None,
@@ -96,7 +96,7 @@ pub(crate) fn model_hold_revision_for_path(path: &Path) -> Option<String> {
     let metadata = binary.metadata().ok()?;
     let installed = (binary, metadata.len(), metadata.modified().ok()?);
     let encoded = serde_json::to_vec(&(installed, path, settings)).ok()?;
-    Some(core::api::inference::sha256_hex(&encoded))
+    Some(core::api::sha256_hex(&encoded))
 }
 
 fn payload_version(path: &Path) -> Option<String> {

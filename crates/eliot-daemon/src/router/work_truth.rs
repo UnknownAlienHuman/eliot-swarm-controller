@@ -342,7 +342,7 @@ fn read_task_files(text: &str, policy: &eliot_core::SecretPolicy) -> (Vec<Value>
                 bytes.len() as u64 <= MAX_TASK_SOURCE_BYTES
                     && !policy.contains_native_secret(&String::from_utf8_lossy(bytes))
             });
-        let sha256 = bytes.as_deref().map(eliot_core::api::inference::sha256_hex);
+        let sha256 = bytes.as_deref().map(eliot_core::api::sha256_hex);
         let captured = bytes
             .filter(|_| pointer)
             .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -489,9 +489,8 @@ impl Router {
         } else {
             return Ok(Some("turn_without_generation_journal"));
         };
-        let key = eliot_core::api::inference::sha256_hex(
-            format!("{agent}\0{generation}\0{turn_id}").as_bytes(),
-        );
+        let key =
+            eliot_core::api::sha256_hex(format!("{agent}\0{generation}\0{turn_id}").as_bytes());
         let publication =
             work_truth::append_journal(&self.inner.data_root, &task_ref, &entry, &key).await;
         if publication.is_err() && row.generation > generation {

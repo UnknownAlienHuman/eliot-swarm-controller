@@ -296,7 +296,7 @@ impl TaskFieldEditIntent {
                 "Task field intent could not be encoded",
             )
         })?;
-        Ok(super::inference::sha256_hex(&encoded))
+        Ok(super::sha256_hex(&encoded))
     }
 
     pub fn validate_retained_response(

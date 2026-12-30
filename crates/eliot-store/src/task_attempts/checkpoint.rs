@@ -4,7 +4,7 @@ use crate::projects::verify_publication_target;
 use crate::{Connection, Error, ErrorCode, OptionalExtension, Result, core};
 use eliot_core::{
     CommandScope, ProcessIdentity,
-    api::{FrozenGitFetch, SecretScanKey, TaskPublicationMode},
+    api::{PublicationTarget, SecretScanKey, TaskPublicationMode},
 };
 use serde::{Deserialize, Serialize};
 
@@ -66,7 +66,7 @@ pub enum TaskCheckpointDisposition {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskCheckpointStep {
     pub input: TaskCheckpointInput,
-    pub transport: FrozenGitFetch,
+    pub transport: PublicationTarget,
     pub tip: String,
     pub phase: TaskCheckpointPhase,
     pub lease_rejected: bool,
@@ -77,7 +77,7 @@ pub struct TaskCheckpointStep {
 }
 
 impl TaskCheckpointInput {
-    pub(crate) fn validate(&self, tip: &str, transport: &FrozenGitFetch) -> Result<()> {
+    pub(crate) fn validate(&self, tip: &str, transport: &PublicationTarget) -> Result<()> {
         self.scope.validate()?;
         transport.validate()?;
         let owner = &self.workspace.runtime;
@@ -94,11 +94,9 @@ impl TaskCheckpointInput {
             || scope.op_id == owner.op_id
             || !ulid::Ulid::from_string(&scope.op_id).is_ok_and(|id| id.to_string() == scope.op_id)
             || transport.repository != self.workspace.project_id
-            || transport.advertised_oid != self.workspace.comparison_base
             || transport.registration_revision != self.workspace.registration_revision
             || transport.common_dir != self.workspace.common_dir
             || transport.canonical_checkout != self.workspace.repo_path
-            || transport.hardened.is_some()
             || !valid_oid(tip)
             || !valid_oid(&self.tree)
             || !valid_oid(&self.workspace.comparison_base)
@@ -142,15 +140,15 @@ pub(crate) fn checkpoint_scan_authorized_on(
 pub(crate) fn checkpoint_authorized(
     conn: &Connection,
     input: &TaskCheckpointInput,
-    transport: &FrozenGitFetch,
+    transport: &PublicationTarget,
 ) -> Result<bool> {
     if task_checkpoint_watch_on(conn, &input.scope.task)?.as_ref() != Some(&input.workspace) {
         return Ok(false);
     }
     let publication = verify_publication_target(conn, &input.workspace.project_id, transport)?;
     // A registration authorizing main alone does not authorize a branch
-    // checkpoint. Hardened branch credentials are not supported by this path.
-    Ok(publication.task_publication != TaskPublicationMode::Main && publication.hardened.is_none())
+    // checkpoint.
+    Ok(publication.task_publication != TaskPublicationMode::Main)
 }
 
 pub(crate) fn checkpoint_step_on(
@@ -221,7 +219,7 @@ pub(crate) fn checkpoint_step_on(
         return Ok(None);
     };
     let input: TaskCheckpointInput = decode_checkpoint(&input)?;
-    let transport: FrozenGitFetch = decode_checkpoint(&transport)?;
+    let transport: PublicationTarget = decode_checkpoint(&transport)?;
     let phase: TaskCheckpointPhase = decode_checkpoint(&phase)?;
     input.validate(&tip, &transport)?;
     let custody_matches = match (&phase, state.as_str()) {

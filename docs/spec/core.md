@@ -71,23 +71,6 @@ for a command ID without a receipt. Derived ids identify linked inputs, selector
 children and rule actions. Internal IDs retain their owning operation's
 existing validation and replay rules.
 
-### Memory physical calls
-
-M1 adds stable inference clients and physical calls beside `writes` through the
-same writer. The client owns a persistent monotonic signed-64 admission sequence;
-rotation does not change ownership/reset it. One admission transaction binds receipt,
-sequence and call. Private content stays outside SQLite/events. State is queued,
-sending, succeeded, failed, cancelled, unknown or released. The exact
-[Core DTOs](../../crates/eliot-core/src/api/inference.rs) own types/bounds. Only a
-committed queued-to-sending transition grants one native attempt; unknown is never
-replayed. Release fences publication; cleanup completion is separate readback.
-Ordinary retention excludes inference writes. Dedicated inference retention advances
-monotonic call/write cuts under Memory's safe dependency assertion, pruning bounded
-released, cleanup-complete metadata and expired unreferenced write bindings. Inventory
-above each cut is complete; crossing a cut fails with `history_gap`. Neither allocator
-resets on pruning. The [API](api.md#memory-one-shot-inference-m1-199) owns backup cuts,
-restore readback and credentials/release.
-
 ## Agent
 
 The [`Agent`](../../crates/eliot-core/src/lib.rs) and
@@ -113,7 +96,7 @@ not duplicated Agent columns. No managed row means these projections are absent.
 The Store's current custody namespace is minted for its stable Store identity and
 canonical data-directory path. Opening a backup or moved Store at a different canonical
 directory re-mints that namespace before new generations can dispatch. The stable Store
-identity (also used by inference clients) does not change. Canonical aliases of the same
+identity does not change. Canonical aliases of the same
 directory keep the binding. In-memory Stores retain their own independent binding.
 
 Start dispatch commits the current namespace on the exact Agent generation before any
@@ -136,7 +119,7 @@ Neither another daemon's custody nor periodic process
 samples decide local Owner authority. See [local principals](api.md#transport-and-principal-identity).
 
 No-Agent discovery (catalogue, quota, profile-store and installation/auth probes)
-and inference use the same scoped process-custody API. On Windows each helper
+uses the scoped process-custody API. On Windows each helper
 family is assigned to a daemon-owned kill-on-close Job before it resumes, with
 no breakaway. Native helpers must select private/standalone execution rather
 than a shared service that can start outside that Job. A successful Windows read

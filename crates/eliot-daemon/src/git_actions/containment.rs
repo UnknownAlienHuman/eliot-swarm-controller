@@ -17,7 +17,6 @@ use tokio::{sync::watch, time::Instant};
 /// Require the remote merge proof between the Workspace Git identity checks.
 pub(crate) async fn require_early_reclaim_merge(
     git: &WorkspaceGit,
-    data_root: &Path,
     preparation: &WorkspacePreparation,
     expected_tip: &str,
     deadline: Instant,
@@ -29,7 +28,6 @@ pub(crate) async fn require_early_reclaim_merge(
         |probe, common_dir| async move {
             prove_default_remote_ancestry(
                 &probe,
-                data_root,
                 &preparation.repo_path,
                 &common_dir,
                 expected_tip,
@@ -44,7 +42,6 @@ pub(crate) async fn require_early_reclaim_merge(
 /// Require fresh remote ancestry between the stopped worktree identity checks.
 pub(crate) async fn require_stopped_worktree_retirement(
     git: &WorkspaceGit,
-    data_root: &Path,
     preparation: &WorkspacePreparation,
     expected_tip: &str,
     deadline: Instant,
@@ -56,7 +53,6 @@ pub(crate) async fn require_stopped_worktree_retirement(
         |probe, common_dir, branch| async move {
             let default = prove_default_remote_ancestry(
                 &probe,
-                data_root,
                 &preparation.repo_path,
                 &common_dir,
                 expected_tip,
@@ -70,7 +66,6 @@ pub(crate) async fn require_stopped_worktree_retirement(
                     .ok_or(default_error)?;
                 prove_pushed_worktree_tip(
                     &probe,
-                    data_root,
                     &preparation.repo_path,
                     &common_dir,
                     branch,
@@ -94,7 +89,6 @@ pub(crate) struct BranchClassification {
 
 async fn prove_default_remote_ancestry(
     probe: &GitProbe,
-    data_root: &Path,
     checkout: &str,
     common: &Path,
     tip: &str,
@@ -104,9 +98,8 @@ async fn prove_default_remote_ancestry(
     // at the remote itself instead of through the local origin/HEAD ref.
     let remote = "origin";
     let url = branch_remote_url(probe, common, remote, deadline).await?;
-    let (branch, advertised) = branch_default(data_root, checkout, remote, &url, None).await?;
+    let (branch, advertised) = branch_default(checkout, remote, &url, None).await?;
     prove_remote_cleanup_ancestry(
-        data_root,
         checkout,
         common,
         &url,
@@ -120,7 +113,6 @@ async fn prove_default_remote_ancestry(
 /// Prove the exact worktree tip on the branch advertised by its upstream.
 async fn prove_pushed_worktree_tip(
     probe: &GitProbe,
-    data_root: &Path,
     checkout: &str,
     common: &Path,
     branch: &str,
@@ -154,7 +146,6 @@ async fn prove_pushed_worktree_tip(
     }
     let remote_ref = format!("refs/heads/{branch}");
     let heads = run_cleanup_transport(
-        data_root,
         checkout,
         &remote,
         &url,
@@ -179,21 +170,11 @@ async fn prove_pushed_worktree_tip(
                 "the stopped checkout has no matching advertised upstream branch",
             )
         })?;
-    prove_remote_cleanup_ancestry(
-        data_root,
-        checkout,
-        common,
-        &url,
-        (branch, advertised),
-        tip,
-        deadline,
-    )
-    .await
+    prove_remote_cleanup_ancestry(checkout, common, &url, (branch, advertised), tip, deadline).await
 }
 
 /// Preserve the upstream safety gate for explicit remote deletion.
 pub(crate) async fn classify_branch(
-    data_root: &Path,
     checkout: &str,
     common: &Path,
     branch: &str,
@@ -210,16 +191,8 @@ pub(crate) async fn classify_branch(
     let branch_ref = format!("refs/heads/{branch}");
     let remote = branch_upstream_remote(&probe, repo, &branch_ref, None).await?;
     let url = branch_remote_url(&probe, repo, &remote, None).await?;
-    let default_tip = fetch_default_tip(
-        &probe,
-        data_root,
-        checkout,
-        repo,
-        &remote,
-        &url,
-        cancellation.clone(),
-    )
-    .await?;
+    let default_tip =
+        fetch_default_tip(&probe, checkout, repo, &remote, &url, cancellation.clone()).await?;
     let tip = branch_rev_parse(&probe, repo, &branch_ref, ErrorCode::BranchAbsent, None).await?;
     let upstream = branch_upstream_tip(&probe, repo, &branch_ref, &remote, branch).await?;
     let unpushed = match upstream.as_deref() {
@@ -255,7 +228,6 @@ pub(crate) async fn classify_branch(
     }
     prove_containment(&probe, repo, &tip, &default_tip, None).await?;
     let remote_heads = run_cleanup_transport(
-        data_root,
         checkout,
         &remote,
         &url,
@@ -293,20 +265,14 @@ pub(crate) async fn classify_branch(
 
 async fn fetch_default_tip(
     probe: &GitProbe,
-    data_root: &Path,
     checkout: &str,
     repo: &Path,
     remote: &str,
     url: &str,
     cancellation: watch::Receiver<bool>,
 ) -> Result<String> {
-    // A fresh fetch through the same isolated transport as the approved
-    // fetch action: private view, isolated HOME and config, no
-    // credentials, only file/HTTPS/HTTP/git. It updates remote-tracking
-    // refs but never deletes a branch; deletion happens only at apply.
-    // No classification is trusted without this fetch completing.
+    // Refresh tracking refs before classifying branches. Only apply may delete one.
     let fetch = run_cleanup_transport(
-        data_root,
         checkout,
         remote,
         url,
@@ -336,7 +302,7 @@ async fn fetch_default_tip(
         ));
     }
     let (default_name, advertised_tip) =
-        branch_default(data_root, checkout, remote, url, Some(cancellation)).await?;
+        branch_default(checkout, remote, url, Some(cancellation)).await?;
     let default_ref = format!("refs/remotes/{remote}/{default_name}");
     let default_tip =
         branch_rev_parse(probe, repo, &default_ref, ErrorCode::NoDefaultBranch, None).await?;
@@ -397,9 +363,7 @@ async fn branch_upstream_remote(
     Ok("origin".to_owned())
 }
 
-/// Read the exact remote URL from local repository config. The URL is
-/// validated as an endpoint by the isolated transport before any network
-/// use; only file/HTTPS/HTTP/git transports are admitted.
+/// Read the local remote URL. Cleanup validates it before network use.
 pub(crate) async fn branch_remote_url(
     probe: &crate::git_monitor::GitProbe,
     repo: &Path,
@@ -440,17 +404,13 @@ pub(crate) async fn branch_remote_url(
 }
 
 pub(crate) async fn branch_default(
-    data_root: &Path,
     checkout: &str,
     remote: &str,
     url: &str,
     cancellation: Option<watch::Receiver<bool>>,
 ) -> Result<(String, String)> {
-    // The upstream HEAD symref is read fresh from the remote through the
-    // isolated transport; a stale local remote-HEAD pointer alone never
-    // decides the default branch.
+    // Read the remote HEAD, not the cached upstream pointer.
     if let Ok(symref) = run_cleanup_transport(
-        data_root,
         checkout,
         remote,
         url,

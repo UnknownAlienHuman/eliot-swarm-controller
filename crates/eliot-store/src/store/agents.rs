@@ -492,7 +492,7 @@ fn decode_owner_rules_delivery(value: &str) -> Result<StoredOwnerRulesDelivery> 
 fn validate_frozen_owner_rules(view: &OwnerRulesDeliveryView, text: &str) -> Result<()> {
     if view.method != core::api::OwnerRulesDeliveryMethod::FirstInput
         || text.len() > core::api::MAX_OWNER_RULES_BYTES
-        || core::api::inference::sha256_hex(text.as_bytes()) != view.digest
+        || core::api::sha256_hex(text.as_bytes()) != view.digest
     {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,

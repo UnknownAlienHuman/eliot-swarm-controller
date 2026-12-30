@@ -2448,7 +2448,7 @@ mod native {
                 }
                 let mut proof = handle.kind.to_le_bytes().to_vec();
                 proof.extend_from_slice(&handle.bytes[..length]);
-                return Ok(Some(eliot_core::api::inference::sha256_hex(&proof)));
+                return Ok(Some(eliot_core::api::sha256_hex(&proof)));
             }
             let error = io::Error::last_os_error();
             if !matches!(

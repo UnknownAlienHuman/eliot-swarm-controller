@@ -173,7 +173,7 @@ impl Train {
         &self,
         conn: &Connection,
         stack: &TaskPublicationCandidate,
-        transport: &FrozenGitFetch,
+        transport: &PublicationTarget,
     ) -> Result<Value> {
         let head = self
             .members
@@ -194,7 +194,7 @@ impl Train {
         &self,
         conn: &Connection,
         stack: &TaskPublicationCandidate,
-        transport: &FrozenGitFetch,
+        transport: &PublicationTarget,
     ) -> Result<Value> {
         let head = &self.members[0];
         let mut evidence = Vec::with_capacity(self.members.len());
@@ -234,7 +234,6 @@ impl Train {
             if stack.base != head.squash.base
                 || stack.tree != last.squash.tree
                 || stack.commit != *parent
-                || transport.advertised_oid != stack.base
                 || !db!(conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM integration_steps
                      WHERE id=?1 AND kind='merge_test' AND state='done' AND outcome='train_checked'

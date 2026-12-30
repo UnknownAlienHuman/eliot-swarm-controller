@@ -3,7 +3,7 @@
 use super::*;
 use eliot_core::{
     ErrorCode,
-    api::{FrozenGitFetch, ProjectGitPublicationView},
+    api::{ProjectGitPublicationView, PublicationTarget},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -31,12 +31,10 @@ impl ProjectRegistrationInput {
             Some((
                 policy.remotes.get("origin"),
                 policy.task_publication,
-                policy.github_cli.as_ref().filter(|_| {
-                    policy.hardened.is_some()
-                        || policy.task_publication != core::api::TaskPublicationMode::Main
-                }),
-                &policy.hardened,
-                git.credential_helper.filter(|_| policy.hardened.is_none()),
+                policy
+                    .github_cli
+                    .as_ref()
+                    .filter(|_| policy.task_publication != core::api::TaskPublicationMode::Main),
             ))
         }
         self.id == registered.id
@@ -486,13 +484,6 @@ pub(super) fn validate_project_resume_action_tx(
     Ok(Some(registration))
 }
 
-pub(super) fn decode_frozen_git_fetch(args: &Value) -> Result<core::api::FrozenGitFetch> {
-    let frozen = serde_json::from_value::<core::api::FrozenGitFetch>(args.clone())
-        .map_err(|_| Error::new(ErrorCode::Invalid, "git.fetch args must be a frozen intent"))?;
-    frozen.validate()?;
-    Ok(frozen)
-}
-
 pub(super) fn decode_frozen_git_integrate(args: &Value) -> Result<core::api::FrozenGitIntegrate> {
     let frozen =
         serde_json::from_value::<core::api::FrozenGitIntegrate>(args.clone()).map_err(|_| {
@@ -611,75 +602,6 @@ pub(super) fn validate_git_integrate_intent_tx(
     }
     Ok(registration)
 }
-pub(super) fn validate_git_fetch_intent_tx(
-    tx: &Transaction<'_>,
-    principal: &str,
-    frozen: &core::api::FrozenGitFetch,
-) -> Result<core::api::ProjectRegistrationView> {
-    // Syntax was validated at decode; this checks live registration state only.
-    let project_id = if principal == "owner" {
-        None
-    } else {
-        Some(project_id_from_principal(principal)?.ok_or_else(|| {
-            Error::new(ErrorCode::NotAllowed, "git.fetch principal is unauthorized")
-        })?)
-    };
-    if project_id
-        .as_deref()
-        .is_some_and(|project_id| project_id != frozen.repository)
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "Project git.fetch repository must match its saved principal",
-        ));
-    }
-    let registration = load_project_registration(tx, &frozen.repository)?.ok_or_else(|| {
-        Error::new(
-            ErrorCode::NotAllowed,
-            "git.fetch repository is not registered",
-        )
-    })?;
-    registration.validate().map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "stored project registration is invalid",
-        )
-    })?;
-    if registration.id != frozen.repository
-        || registration.revision != frozen.registration_revision
-        || registration.checkout != frozen.canonical_checkout
-        || registration.repo_common_dir != frozen.common_dir
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "git.fetch frozen registration binding is stale",
-        ));
-    }
-    let git = registration.git.as_ref().ok_or_else(|| {
-        Error::new(
-            ErrorCode::NotAllowed,
-            "repository has no Git fetch approval",
-        )
-    })?;
-    if git.fetch_remotes.get(&frozen.remote) != Some(&frozen.endpoint) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "git.fetch endpoint does not match the approved direct remote",
-        ));
-    }
-    let helper_approved = git.credential_helper == Some(core::api::GitCredentialHelper::Manager);
-    if helper_approved != frozen.credential_helper.is_some() {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "git.fetch helper receipt does not match the registered helper policy",
-        ));
-    }
-    if project_id.is_some() {
-        require_project_registration_action(&registration, "git.fetch")?;
-    }
-    Ok(registration)
-}
-
 pub(super) fn capture_project_command_binding_tx(
     tx: &Transaction<'_>,
     command: &CommandInsert<'_>,
@@ -735,10 +657,6 @@ pub(super) fn capture_project_command_binding_tx(
                 command.verb,
             )?
         }
-    } else if command.verb == "git.fetch" {
-        let frozen = decode_frozen_git_fetch(command.args)?;
-        validate_git_fetch_intent_tx(tx, command.principal, &frozen)?;
-        targetless_project_command_binding(registration.revision)
     } else if matches!(command.verb, "notify" | "emit" | "mail.send" | "var.set") {
         require_project_registration_action(&registration, command.verb)?;
         targetless_project_command_binding(registration.revision)
@@ -826,18 +744,6 @@ pub(super) fn validate_project_command_dispatch_tx(
             return Err(Error::new(
                 ErrorCode::NotAllowed,
                 "Project git.integrate binding does not match its saved registration",
-            ));
-        }
-        return Ok(());
-    }
-    if command.target.is_none() && command.command.verb == "git.fetch" {
-        let frozen = decode_frozen_git_fetch(&command.command.args)?;
-        validate_git_fetch_intent_tx(tx, &command.command.principal, &frozen)?;
-        require_project_registration_action(&registration, "git.fetch")?;
-        if binding != targetless_project_command_binding(registration.revision) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Project git.fetch binding does not match its saved registration",
             ));
         }
         return Ok(());
@@ -1363,7 +1269,6 @@ fn is_supported_project_action(action: &str) -> bool {
             | "approve"
             | "deny"
             | "answer"
-            | "git.fetch"
             | "git.integrate"
             | "notify"
             | "emit"
@@ -1732,7 +1637,7 @@ fn publication_stale(message: &str) -> Error {
 pub(crate) fn verify_publication_target(
     conn: &Connection,
     project_id: &str,
-    transport: &FrozenGitFetch,
+    transport: &PublicationTarget,
 ) -> Result<ProjectGitPublicationView> {
     publication_target_if_registered(conn, project_id, transport)?
         .ok_or_else(publication_registration_unavailable)
@@ -1743,7 +1648,7 @@ pub(crate) fn verify_publication_target(
 pub(crate) fn publication_target_if_registered(
     conn: &Connection,
     project_id: &str,
-    transport: &FrozenGitFetch,
+    transport: &PublicationTarget,
 ) -> Result<Option<ProjectGitPublicationView>> {
     let Some(project) = crate::projects::project_registration_tx(conn, project_id)? else {
         return Ok(None);
@@ -1768,7 +1673,7 @@ pub(crate) fn publication_registration_unavailable() -> Error {
 
 fn verify_exact_publication_target(
     project: &core::api::ProjectRegistrationView,
-    transport: &FrozenGitFetch,
+    transport: &PublicationTarget,
 ) -> Result<ProjectGitPublicationView> {
     let git = project.git.as_ref();
     let publication = git
@@ -1777,37 +1682,16 @@ fn verify_exact_publication_target(
             publication_stale("The registered publication policy is unavailable")
                 .with_where("publication.target.registration")
         })?;
-    let hardened = publication.hardened.as_ref();
     if project.id != transport.repository
         || transport.registration_revision > project.revision
-        || transport.remote != "origin"
         || project.checkout != transport.canonical_checkout
         || project.repo_common_dir != transport.common_dir
-        || transport.source_ref != "refs/heads/main"
-        || hardened != transport.hardened.as_ref().map(|binding| &binding.policy)
-        || (hardened.is_some()
-            && publication.github_cli.as_ref()
-                != transport.hardened.as_ref().map(|binding| &binding.cli))
-        || git
-            .and_then(|git| git.credential_helper)
-            .filter(|_| hardened.is_none())
-            != transport
-                .credential_helper
-                .as_ref()
-                .map(|_| core::api::GitCredentialHelper::Manager)
-        || publication.remotes.get(&transport.remote) != Some(&transport.endpoint)
+        || publication.remotes.get("origin") != Some(&transport.endpoint)
     {
         return Err(
             publication_stale("Publication target or its registered authority changed")
                 .with_where("publication.target.registration"),
         );
-    }
-    if !publication.supports_hardened_task_publication() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "Hardened Task publication requires main mode or pull-request mode with a GitHub CLI user",
-        )
-        .with_where("publication.hardened.forge_steps"));
     }
     Ok(publication.clone())
 }

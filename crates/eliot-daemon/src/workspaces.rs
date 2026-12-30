@@ -1763,7 +1763,6 @@ impl WorkspaceManager {
         if early_reclaim {
             if let Err(error) = crate::git_actions::containment::require_early_reclaim_merge(
                 git,
-                &self.inner.data_root,
                 preparation,
                 expected_tip,
                 deadline,

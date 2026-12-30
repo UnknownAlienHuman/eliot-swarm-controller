@@ -538,7 +538,7 @@ impl PluginHost {
         instance: Option<&eliot_store::TaskInstanceBinding>,
     ) -> Result<String> {
         let credential = format!("{}{}", Ulid::generate(), Ulid::generate());
-        let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
+        let digest = eliot_core::api::sha256_hex(credential.as_bytes());
         self.state
             .store
             .bind_task_credential(scope, &digest, instance)

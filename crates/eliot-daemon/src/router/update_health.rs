@@ -46,7 +46,7 @@ fn subject(agent: &Agent, kind: UpdateProbeKind) -> Result<UpdateStartSubject> {
         generation: agent.generation,
         harness: agent.harness.clone(),
         kind,
-        binding: eliot_core::api::inference::sha256_hex(&digest),
+        binding: eliot_core::api::sha256_hex(&digest),
     })
 }
 

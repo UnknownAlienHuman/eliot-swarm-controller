@@ -558,18 +558,7 @@ impl TaskExecutionState {
             "integration_preflight"
                 | "integration_target_configuration"
                 | "integration_ci_configuration"
-                | "integration_ci_hardened"
                 | "integration_forge_conflict"
-                | "integration_hardened_target"
-                | "integration_hardened_forge_steps"
-                | "integration_hardened_credential"
-                | "integration_hardened_scope"
-                | "integration_hardened_os"
-                | "integration_hardened_network"
-                | "integration_hardened_merge"
-                | "integration_hardened_visibility"
-                | "integration_hardened_bypass"
-                | "integration_hardened_policy"
         )
     }
 

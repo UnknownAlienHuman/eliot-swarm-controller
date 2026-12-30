@@ -1,5 +1,6 @@
 //! GitHub Task PR and external CI readback operations.
 use super::*;
+use serde_json::json;
 
 pub(crate) async fn task_pr_repository(
     gh: &ProjectGitHubCliView,
@@ -404,7 +405,7 @@ pub(crate) async fn read_task_pr(
 
 pub(crate) async fn read_cleanup_pr(
     gh: &ProjectGitHubCliView,
-    remote: &FrozenGitFetch,
+    remote: &PublicationTarget,
     head: &str,
     expected: &str,
     closing: Option<(u64, u64, Option<u64>)>,
@@ -424,13 +425,7 @@ pub(crate) async fn read_cleanup_pr(
         cancellation.clone(),
     )
     .await?;
-    if gh.base_ref != "main"
-        || closing.is_some_and(|(_, repo, _)| repo != repository_id)
-        || remote
-            .hardened
-            .as_ref()
-            .is_some_and(|binding| binding.policy.repository_id != repository_id)
-    {
+    if gh.base_ref != "main" || closing.is_some_and(|(_, repo, _)| repo != repository_id) {
         return Err(not_allowed("GitHub cleanup repository or base changed"));
     }
     let invalid = || {

@@ -9,7 +9,7 @@ use crate::common::OrJsonError;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy, SubmitCommand,
-    api::{InstructionFileStatus, InstructionSourceStatus, inference::sha256_hex},
+    api::{InstructionFileStatus, InstructionSourceStatus, sha256_hex},
     limits::MAX_EVENT_BYTES,
 };
 use serde::{Deserialize, Serialize};

@@ -4,11 +4,11 @@ use super::sources::{self, SourceReadError};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     HarnessCapabilities,
-    inference::sha256_hex,
     instructions::{
         InstructionDeliveryView, InstructionFileStatus, InstructionFileView, InstructionReadStatus,
         InstructionSourceStatus,
     },
+    sha256_hex,
 };
 use eliot_plugin::MAX_EVENT_BYTES;
 use serde_json::Value;

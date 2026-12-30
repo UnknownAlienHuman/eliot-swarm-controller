@@ -123,16 +123,16 @@ impl CommandSubmitRequest {
                 "provider probes are supported only for send",
             ));
         }
-        if matches!(self.verb.as_str(), "git.fetch" | "git.integrate") {
+        if self.verb == "git.integrate" {
             self.validate_no_agent_bindings(
-                "Git fetch/integrate are targetless and have no Agent bindings",
+                "Git integration is targetless and has no Agent bindings",
             )?;
-        }
-        if self.verb == "git.integrate" && self.selector.is_some() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "git.integrate cannot use a selector",
-            ));
+            if self.selector.is_some() {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "git.integrate cannot use a selector",
+                ));
+            }
         }
         if is_user_event_verb(self.verb.as_str()) {
             self.validate_no_agent_bindings(

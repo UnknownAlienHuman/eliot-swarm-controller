@@ -142,7 +142,7 @@ pub fn acquire_operator_event(data_dir: &Path) -> Result<OwnedHandle> {
     let root = fs::canonicalize(data_dir)
         .map_err(|error| io_error("resolve operator data root", error))?;
     let identity = root.to_string_lossy().to_lowercase();
-    let hash = eliot_core::api::inference::sha256_hex(identity.as_bytes());
+    let hash = eliot_core::api::sha256_hex(identity.as_bytes());
     try_acquire_global_event(&format!(r"Global\EliotSwarmOperator.{hash}"))?.ok_or_else(|| {
         Error::new(
             ErrorCode::OperatorBusy,

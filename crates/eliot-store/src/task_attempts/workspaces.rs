@@ -822,7 +822,6 @@ pub(crate) fn task_checkpoint_watch_on(
             .is_none_or(|publication| {
                 !publication.remotes.contains_key("origin")
                     || publication.task_publication == core::api::TaskPublicationMode::Main
-                    || publication.hardened.is_some()
             })
     {
         return Ok(None);

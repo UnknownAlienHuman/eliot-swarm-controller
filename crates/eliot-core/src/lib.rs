@@ -7,8 +7,7 @@ pub mod requests;
 pub mod rpc;
 
 pub use api::{
-    FrozenGitFetch, FrozenGitIntegrate, GitFetchDefinitionArgs, GitFetchOutcome,
-    GitIntegrateDefinitionArgs, GitIntegrateOutcome,
+    FrozenGitIntegrate, GitIntegrateDefinitionArgs, GitIntegrateOutcome, PublicationTarget,
 };
 
 mod agent;

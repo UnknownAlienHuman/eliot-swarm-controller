@@ -10,7 +10,7 @@ use crate::rpc_latency::StoreChecks as _;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, Command, CommandState, Error, Event, FailureOrigin, Result, TurnOutcome, TurnState,
-    api::{FrozenGitFetch, ProjectRegistrationView},
+    api::ProjectRegistrationView,
 };
 use eliot_plugin::session::native_no_write;
 use eliot_store::{PreparedRuleCoordination, UserEventDispatch};
@@ -159,85 +159,6 @@ impl Router {
                 );
             }
         }
-    }
-
-    /// Execute a dispatched `git.fetch` against its registration and settle
-    /// the recorded outcome, cleaning up only after a durable match.
-    pub(super) async fn execute_git_fetch_command(
-        &self,
-        id: &str,
-        dispatched: Command,
-        registration: Option<ProjectRegistrationView>,
-    ) {
-        let Some(registration) = registration else {
-            let error = self.sanitized_failure(
-                &Error::new(
-                    ErrorCode::NotAllowed,
-                    "git.fetch execution needs its project registration",
-                )
-                .with_where("router.dispatch.git_fetch_gate")
-                .with_origin(
-                    FailureOrigin::Swarm,
-                    "git.fetch execution gate: project registration missing",
-                ),
-                "router.dispatch.git_fetch_gate",
-            );
-            self.settle(
-                id,
-                CommandState::Rejected,
-                Some(self.command_error_outcome(&error, "code")),
-            )
-            .await;
-            return;
-        };
-        let frozen = match serde_json::from_value::<FrozenGitFetch>(dispatched.args.clone()) {
-            Ok(frozen) => frozen,
-            Err(_) => {
-                let error = self.sanitized_failure(
-                    &Error::new(
-                        ErrorCode::Invalid,
-                        "git.fetch args are not a valid frozen fetch",
-                    )
-                    .with_where("router.dispatch.git_fetch_gate")
-                    .with_origin(
-                        FailureOrigin::Swarm,
-                        "git.fetch execution gate: frozen fetch args failed validation",
-                    ),
-                    "router.dispatch.git_fetch_gate",
-                );
-                self.settle(
-                    id,
-                    CommandState::Rejected,
-                    Some(self.command_error_outcome(&error, "code")),
-                )
-                .await;
-                return;
-            }
-        };
-        let mut execution = crate::git_actions::execute(
-            &self.inner.data_root,
-            id,
-            &frozen,
-            &registration,
-            self.operation_cancellation_receiver(),
-        )
-        .await;
-        self.redact_native_value(&mut execution.outcome);
-        let state = execution.state;
-        let expected_outcome = execution.outcome.clone();
-        let cleanup_view = execution.cleanup_view.take();
-        let settled = self.settle(id, state, Some(execution.outcome)).await;
-        let durable_match = settled.as_ref().is_some_and(|command| {
-            command.id == id
-                && command.verb == "git.fetch"
-                && command.state == state
-                && state != CommandState::Unknown
-                && command.outcome.as_ref() == Some(&expected_outcome)
-        });
-        if durable_match && let Some(view) = cleanup_view {
-            crate::git_actions::cleanup_after_settlement(&self.inner.data_root, &view);
-        }
-        self.signal_progress();
     }
 
     pub(super) async fn execute_user_event_command(

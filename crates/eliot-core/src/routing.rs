@@ -208,10 +208,7 @@ impl AcceptedRouteBinding {
         );
         let bytes = serde_json::to_vec(&identity)
             .map_err(|_| Error::new(ErrorCode::Internal, "route identity could not be encoded"))?;
-        Ok(format!(
-            "route:{}",
-            crate::api::inference::sha256_hex(&bytes)
-        ))
+        Ok(format!("route:{}", crate::api::sha256_hex(&bytes)))
     }
 
     pub fn account_scope(account: &str) -> String {
@@ -498,7 +495,7 @@ pub fn provider_response_route_key(snapshot: &Value) -> Option<String> {
     let identity = (capabilities.provider_response_route_identity?)(snapshot)?;
     serde_json::to_vec(&identity)
         .ok()
-        .map(|bytes| crate::api::inference::sha256_hex(&bytes))
+        .map(|bytes| crate::api::sha256_hex(&bytes))
 }
 
 /// The withheld-route set entry that refuses a profile name for a task. Route

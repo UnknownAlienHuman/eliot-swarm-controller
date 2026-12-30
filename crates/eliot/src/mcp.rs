@@ -537,9 +537,7 @@ fn success_output(method: &str, value: &Value, caller_id: Option<&Value>, http: 
         let help = &mut output["result"];
         // Local MCP can mint an ID. Remote callers need to retain their own.
         if help.get("request_schema").is_none()
-            && help["method"].as_str().is_some_and(|method| {
-                !method.starts_with("inference.") && is_mutation_id_method(method)
-            })
+            && help["method"].as_str().is_some_and(is_mutation_id_method)
             && let Some(params) = help
                 .get_mut("example")
                 .and_then(|example| example.get_mut("params"))

@@ -5,13 +5,10 @@
 
 use crate::{
     config::{self, ProjectRegistrationConfig},
-    git_monitor::{endpoint::validate_approved_endpoint, reject_links},
+    git_monitor::reject_links,
     workspace_git::WorkspaceGit,
 };
-use eliot_core::{
-    Error, ErrorCode, Result,
-    api::{ProjectGitView, ProjectRegistrationView},
-};
+use eliot_core::{Error, ErrorCode, Result, api::ProjectRegistrationView};
 use eliot_store::ProjectRegistrationInput;
 use std::{fs, io::ErrorKind, path::Path};
 
@@ -40,7 +37,6 @@ async fn resolve_registration(
 ) -> Result<ProjectRegistrationInput> {
     let (checkout, repo_common_dir) = git.repository_identity(&project.path).await?;
     check_project_checkout(Path::new(&checkout))?;
-    validate_project_git_endpoints(project.git.as_ref())?;
     Ok(ProjectRegistrationInput {
         id: project.id.clone(),
         checkout,
@@ -95,7 +91,6 @@ pub(crate) async fn project_registration_inputs(
         {
             return Err(error);
         }
-        validate_project_git_endpoints(project.git.as_ref())?;
         missing.push(project);
         Ok(())
     })
@@ -197,13 +192,4 @@ async fn current_registration(
             )
         })?;
     resolve_registration(&WorkspaceGit::new()?, &project).await
-}
-
-fn validate_project_git_endpoints(git: Option<&ProjectGitView>) -> Result<()> {
-    if let Some(git) = git {
-        for endpoint in git.fetch_remotes.values() {
-            validate_approved_endpoint(endpoint)?;
-        }
-    }
-    Ok(())
 }

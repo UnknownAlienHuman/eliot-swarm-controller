@@ -25,7 +25,7 @@
 | name | Уникальное стабильное имя метода |
 | request / response | Типы и JSON-схемы; Checked проверяет предметные ограничения |
 | mutates | Чтение либо мутация; используется для admission и прав |
-| principals | Непустой разрешённый набор: owner, remote_manager, swarm, memory_inference, agent, project_rule, run, attempt |
+| principals | Непустой разрешённый набор: owner, remote_manager, swarm, agent, project_rule, run, attempt |
 | remote | false по умолчанию; true разрешает рассмотрение удалённого вызова, но не заменяет Grant |
 | deadline_s | По умолчанию 30 секунд; больший срок только у явно объявленной операции |
 | handler | Связь с типизированным обработчиком, проверяемая сборкой |

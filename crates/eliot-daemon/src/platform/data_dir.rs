@@ -34,9 +34,7 @@ pub(crate) fn transition_entry(root: &DataDir) -> Result<OperatorLock> {
     {
         let path = fs::canonicalize(root.path())
             .map_err(|error| io_error("resolve operator data root", error))?;
-        let hash = eliot_core::api::inference::sha256_hex(
-            path.to_string_lossy().to_lowercase().as_bytes(),
-        );
+        let hash = eliot_core::api::sha256_hex(path.to_string_lossy().to_lowercase().as_bytes());
         eliot_client::platform::windows::try_acquire_global_event(&format!(
             r"Global\EliotSwarmOperatorEntry.{hash}"
         ))?

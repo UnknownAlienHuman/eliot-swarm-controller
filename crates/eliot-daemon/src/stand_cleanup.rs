@@ -99,9 +99,7 @@ pub(crate) fn prepare_stand_chat_directory(
     let records = stand_root.join(STAND_CHAT_OWNERSHIP_DIR);
     let record_name = format!(
         "{}.json",
-        eliot_core::api::inference::sha256_hex(
-            path_comparison_key(&path).as_os_str().as_encoded_bytes()
-        )
+        eliot_core::api::sha256_hex(path_comparison_key(&path).as_os_str().as_encoded_bytes())
     );
     let record_path = records.join(&record_name);
     let retained: Option<StandChatOwnership> = match read_record(&record_path) {
@@ -222,7 +220,7 @@ impl StandWorktreeRecord {
     fn file_name(&self) -> String {
         format!(
             "{}.json",
-            eliot_core::api::inference::sha256_hex(self.worktree_path.as_bytes())
+            eliot_core::api::sha256_hex(self.worktree_path.as_bytes())
         )
     }
 }
@@ -625,10 +623,7 @@ pub fn registry_name(root: &Path) -> String {
     } else {
         identity.into_owned()
     };
-    format!(
-        "{}.json",
-        eliot_core::api::inference::sha256_hex(identity.as_bytes())
-    )
+    format!("{}.json", eliot_core::api::sha256_hex(identity.as_bytes()))
 }
 
 pub fn write_stand_registration(
@@ -847,7 +842,7 @@ pub fn verify_stand_marker(root: &Path, registration: &StandRegistration) -> Res
 }
 
 fn owner_token_digest(token: &str) -> String {
-    eliot_core::api::inference::sha256_hex(token.as_bytes())
+    eliot_core::api::sha256_hex(token.as_bytes())
 }
 
 /// The registry spelling of a stand root: the canonical parent joined with the

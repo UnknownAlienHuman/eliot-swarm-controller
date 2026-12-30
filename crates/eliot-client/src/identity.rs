@@ -119,7 +119,7 @@ pub fn identity_data_scope(path: &Path) -> String {
     let bytes = bytes.as_slice();
     #[cfg(not(windows))]
     let bytes = path.as_os_str().as_encoded_bytes();
-    eliot_core::api::inference::sha256_hex(bytes)
+    eliot_core::api::sha256_hex(bytes)
 }
 
 pub(crate) fn caller_identity_for_target(target: &Path) -> Result<ClientIdentity> {

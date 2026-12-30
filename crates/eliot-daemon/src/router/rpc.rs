@@ -115,10 +115,6 @@ pub(super) enum Principal {
         Box<eliot_core::RemoteCallContext>,
     ),
     Swarm(&'static str),
-    MemoryInference {
-        client_id: String,
-        token_version: i64,
-    },
     Agent {
         id: String,
         generation: i64,
@@ -431,7 +427,7 @@ impl Router {
         principal: Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
-        authorize_rpc_method(&principal, method, operation)?;
+        authorize_rpc_method(&principal, operation)?;
         if let Principal::RemoteAccess(grant, _) = &principal {
             self.authorize_remote_scope(grant, method, &params).await?;
         }
@@ -857,7 +853,6 @@ pub(super) fn diagnostic_principal(principal: &Principal) -> String {
         Principal::Owner => "owner".to_owned(),
         Principal::RemoteAccess(_, call) => call.identity.principal(),
         Principal::Swarm(name) => (*name).to_owned(),
-        Principal::MemoryInference { client_id, .. } => format!("memory_inference:{client_id}"),
         Principal::Agent { id, generation } => format!("{id}#{generation}"),
         Principal::Attempt(scope, _) => format!("attempt:{}:{}", scope.attempt_id, scope.rev),
     }
@@ -867,7 +862,6 @@ pub(super) fn principal_name(principal: &Principal) -> String {
         Principal::Owner => "owner".to_owned(),
         Principal::RemoteAccess(_, call) => call.identity.principal(),
         Principal::Swarm(name) => (*name).to_owned(),
-        Principal::MemoryInference { client_id, .. } => format!("memory_inference:{client_id}"),
         Principal::Agent { id, generation } => format!("agent:{id}:{generation}"),
         Principal::Attempt(scope, _) => format!("attempt:{}:{}", scope.attempt_id, scope.rev),
     }

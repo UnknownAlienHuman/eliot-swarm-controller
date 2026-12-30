@@ -186,7 +186,7 @@ pub(crate) fn task_ref(command: &eliot_core::Command) -> String {
         command.id,
         command.created_at
     );
-    let digest = eliot_core::api::inference::sha256_hex(identity.as_bytes());
+    let digest = eliot_core::api::sha256_hex(identity.as_bytes());
     format!("refs/eliot/tasks/{digest}")
 }
 
@@ -484,7 +484,7 @@ pub(crate) async fn export_task_revision(
     // An empty normal CAS value requires a nonexistent ref in either object format.
     let expected_parent = parent_oid.unwrap_or("");
     let path = format!("tasks/{task_id}/task.md");
-    let digest = eliot_core::api::inference::sha256_hex(text.as_bytes());
+    let digest = eliot_core::api::sha256_hex(text.as_bytes());
     let parent = parent_rev.map_or_else(|| "none".to_owned(), |value| value.to_string());
     let message = format!(
         "eliot task definition\ntask: {task_id}\nrev: {rev}\nparent-rev: {parent}\nparent-oid: {}\ncontent-sha256: {digest}",
@@ -680,7 +680,7 @@ async fn task_definition_matches(
     let tree = git
         .workspace_command(root, &["cat-file", "blob", &path], deadline)
         .await?;
-    Ok(tree.code == 0 && eliot_core::api::inference::sha256_hex(&tree.stdout) == identity.digest)
+    Ok(tree.code == 0 && eliot_core::api::sha256_hex(&tree.stdout) == identity.digest)
 }
 
 /// Write the task record once. A successor on the same branch reuses it.

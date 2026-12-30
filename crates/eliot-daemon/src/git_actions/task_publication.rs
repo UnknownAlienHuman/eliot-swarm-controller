@@ -1,7 +1,5 @@
 //! Git transport for journaled Task publication.
 
-pub(crate) mod hardened;
-
 use super::*;
 use crate::common::MANAGED_LAUNCH_DEFAULT_GOAL;
 use crate::git_integration::IntegrationLease;
@@ -23,11 +21,10 @@ use crate::scripts::process::{
 };
 use eliot_core::{
     SecretPolicy,
-    api::{ProjectGitHubCliView, TaskDefinition, inference::sha256_hex},
+    api::{ProjectGitHubCliView, TaskDefinition, sha256_hex},
 };
 use eliot_store::{
-    IntegrationPhase, IntegrationRebuildInput, TaskIntegrationStep, TaskPublicationCandidate,
-    TaskPublicationText,
+    IntegrationRebuildInput, TaskIntegrationStep, TaskPublicationCandidate, TaskPublicationText,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -247,90 +244,23 @@ mod check_cache;
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) use check_cache::CheckCargoTargets;
 pub(crate) use check_cache::{
-    check_cargo_target, cleanup, cleanup_check_checkout, maintain_check_cargo_target,
+    check_cargo_target, cleanup_check_checkout, maintain_check_cargo_target,
     prepare_check_cargo_target,
 };
 
-pub(crate) async fn freeze(
-    registration: &ProjectRegistrationView,
-    base: &str,
-) -> Result<FrozenGitFetch> {
-    let publication = registration
-        .git
-        .as_ref()
-        .and_then(|git| git.publication.as_ref());
-    if publication.is_some_and(|policy| !policy.supports_hardened_task_publication()) {
-        return Err(hardened::refuse(
-            "forge_steps",
-            "Hardened Task publication requires main mode or pull-request mode with a GitHub CLI user",
-        ));
-    }
-    freeze_origin(registration, base).await
-}
-
-async fn freeze_origin(
-    registration: &ProjectRegistrationView,
-    base: &str,
-) -> Result<FrozenGitFetch> {
+pub(crate) fn target(registration: &ProjectRegistrationView) -> Result<PublicationTarget> {
     let endpoint = registration
         .require_task_publication_origin()
         .map_err(|error| error.with_where("publication.target.configuration"))?;
-    let git = registration.git.as_ref().ok_or_else(missing_target)?;
-    let publication = git.publication.as_ref().ok_or_else(missing_target)?;
     validate_approved_endpoint(endpoint)
         .map_err(|error| error.with_where("publication.target.configuration"))?;
-    let hardened = publication
-        .hardened
-        .as_ref()
-        .map(|policy| {
-            let cli = publication.github_cli.clone().ok_or_else(|| {
-                hardened::refuse(
-                    "credential",
-                    "An explicit GitHub CLI credential is required for policy readback",
-                )
-            })?;
-            let binding = eliot_core::api::HardenedGitHubBinding {
-                policy: policy.clone(),
-                cli,
-            };
-            hardened::require_capabilities(&binding)?;
-            Ok::<_, Error>(binding)
-        })
-        .transpose()?;
-    let credential_helper = match git.credential_helper.filter(|_| hardened.is_none()) {
-        Some(GitCredentialHelper::Manager) => Some(
-            resolve_publication_helper(&registration.checkout, &registration.repo_common_dir)
-                .await
-                .map_err(|error| error.with_where("publication.target.helper"))?,
-        ),
-        None => None,
-    };
-    let transport = FrozenGitFetch {
+    Ok(PublicationTarget {
         repository: registration.id.clone(),
         registration_revision: registration.revision,
         canonical_checkout: registration.checkout.clone(),
         common_dir: registration.repo_common_dir.clone(),
-        remote: "origin".to_owned(),
         endpoint: endpoint.clone(),
-        source_ref: MAIN.to_owned(),
-        advertised_oid: base.to_owned(),
-        tracking_ref: "refs/remotes/eliot-publish/main".to_owned(),
-        expected_old_oid: None,
-        legacy_timeout_ms: (),
-        credential_helper,
-        hardened,
-    };
-    transport.validate().map_err(|error| {
-        if transport.hardened.is_some() {
-            hardened::refuse(
-                "target",
-                "The approved origin must match the hardened GitHub repository and main ref",
-            )
-        } else {
-            error
-        }
-    })?;
-    Ok(transport)
+    })
 }
 
 /// The configured publication base: the Owner-selected GitHub CLI `base_ref`
@@ -346,38 +276,20 @@ pub(crate) fn publication_base_ref(registration: &ProjectRegistrationView) -> St
         .unwrap_or_else(|| "main".to_owned())
 }
 
-/// Fetch the approved publication base into the registered repository's object
-/// database. The private ref belongs only to this observation.
 pub(crate) async fn fetch_workspace_base(
-    root: &Path,
     registration: &ProjectRegistrationView,
-    local_oid: &str,
     shutdown: watch::Receiver<bool>,
 ) -> Result<String> {
-    // The repository's existing OID selects the object format for the transport.
-    // The Workspace base comes from the private transport's FETCH_HEAD, read
-    // from the configured publication base, whatever branch the registered
-    // checkout has open.
-    let transport = freeze_origin(registration, local_oid).await?;
+    let git = PublicationGit::open(&target(registration)?, shutdown).await?;
     let base_name = publication_base_ref(registration);
     let source_ref = format!("refs/heads/{base_name}");
-    let id = Ulid::generate().to_string();
-    let git = match PublicationGit::open_transport(root, &id, &transport, shutdown).await {
-        Ok(git) => git,
-        Err(error) => {
-            if error.code != ErrorCode::Unknown {
-                cleanup(root, &id);
-            }
-            return Err(error);
-        }
-    };
-    let (tip, quiescent) = git
-        .fetch_ref_tip_with_quiescence(&source_ref, Some(local_oid))
-        .await;
-    if quiescent {
-        cleanup(root, &id);
-    }
-    tip.map_err(|error| {
+    let tip = git.remote_tip(&source_ref).await?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotFound,
+            format!("Git origin has no branch {base_name}"),
+        )
+    })?;
+    git.fetch(&tip).await.map(|()| tip).map_err(|error| {
         error.with_message(format!(
             "Swarm could not fetch the Project's approved origin/{base_name}"
         ))
@@ -387,6 +299,7 @@ pub(crate) async fn fetch_workspace_base(
 pub(crate) struct PublicationGit {
     process: GitProcessContext,
     view: PathBuf,
+    endpoint: String,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -433,84 +346,16 @@ fn exact_unsent_push_reply(
 }
 
 impl PublicationGit {
-    pub(crate) async fn open_cleanup(
-        root: &Path,
-        id: &str,
-        frozen: &FrozenGitFetch,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Self> {
-        Self::open_transport(root, id, frozen, shutdown).await
-    }
-
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) async fn open_checkpoint(
-        root: &Path,
-        step: &eliot_store::TaskCheckpointStep,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Self> {
-        if step.transport.source_ref != MAIN
-            || step.transport.advertised_oid != step.input.workspace.comparison_base
-            || step.transport.hardened.is_some()
-        {
-            return Err(not_allowed(
-                "Checkpoint transport differs from its admitted Project",
-            ));
-        }
-        Self::open_transport(root, &step.input.scope.op_id, &step.transport, shutdown).await
-    }
-
     pub(crate) async fn open(
-        root: &Path,
-        step: &TaskIntegrationStep,
-        shutdown: watch::Receiver<bool>,
-    ) -> Result<Self> {
-        let frozen = &step.transport;
-        if frozen.source_ref != MAIN || frozen.advertised_oid != step.candidate.base {
-            return Err(not_allowed(
-                "Task publication target differs from its frozen input",
-            ));
-        }
-        Self::open_transport(root, &step.id, frozen, shutdown).await
-    }
-
-    async fn open_transport(
-        root: &Path,
-        id: &str,
-        frozen: &FrozenGitFetch,
+        frozen: &PublicationTarget,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Self> {
         frozen.validate()?;
-        validate_approved_endpoint(&frozen.endpoint)?;
-        let git = GitProbe::new()?;
         let repo = repository_binding(&frozen.canonical_checkout, &frozen.common_dir).await?;
-        verify_helper_receipt(&git, &repo, frozen.credential_helper.as_ref())
-            .await
-            .map_err(|error| error.with_where("publication.target.helper"))?;
-        let object_directory = match verify_transport_view(root, id, frozen) {
-            Ok(directory) => directory,
-            Err(_) => {
-                ensure_transport_view(root, id, &git, &repo, frozen, shutdown.clone()).await?
-            }
-        };
-        let view = private_view_path(root, id)?;
-        let mut process = git_process_context(
-            &git,
-            &repo,
-            &transport_environment(&view),
-            frozen.credential_helper.as_ref(),
-            endpoint_protocol(&frozen.endpoint)?,
-            Some(GitProcessBinding {
-                git_dir: view.clone(),
-                common_dir: view.clone(),
-                work_tree: None,
-                object_directory: Some(object_directory),
-            }),
-        )
-        .await?;
-        process.hardened = frozen.hardened.clone();
         Ok(Self {
-            process,
-            view,
+            process: GitProcessContext::new(endpoint_protocol(&frozen.endpoint)?)?,
+            endpoint: native_endpoint_argument(&frozen.endpoint)?,
+            view: repo.root,
             shutdown,
         })
     }
@@ -583,12 +428,11 @@ impl PublicationGit {
         Ok(paths.split('\0').map(str::to_owned).collect())
     }
 
-    /// The private view has no origin/main tracking ref. For a new Attempt
-    /// branch, main must also cover the history preceding the secret scan.
+    /// For a new Attempt branch, main must cover the history preceding the secret scan.
     pub(crate) async fn checkpoint_main(&self, base: &str, creating: bool) -> Result<String> {
-        let mut main = self.qualify_target().await?;
+        let main = self.qualify_target().await?;
         if !self.has_commit(&main).await? {
-            main = self.fetch_tip().await?;
+            self.fetch(&main).await?;
         }
         if creating && !self.ancestor(base, &main).await? {
             return Err(Error::new(
@@ -684,13 +528,14 @@ impl PublicationGit {
         let repo = repository_binding(repository.0, repository.1).await?;
         let job = private_view_path(root, job_id)?;
         create_private_environment_root(&job)?;
-        let environment = create_transport_environment(&job)?;
-        let process =
-            git_process_context(&GitProbe::new()?, &repo, &environment, None, "file", None).await?;
+        write_private_file_new(&job.join(".eliot-empty-global"), b"")?;
         let view = job.join("checkout");
         create_private_directory_new(&view)?;
         create_private_directory_new(&job.join("temporary"))?;
-        let mut checkout = Self {
+        let mut process = GitProcessContext::new("file")?;
+        process.check = Some(job);
+        let checkout = Self {
+            endpoint: String::new(),
             view,
             shutdown,
             process,
@@ -701,17 +546,13 @@ impl PublicationGit {
         for path in [dir.clone(), dir.join("objects"), dir.join("objects/info")] {
             create_private_directory_new(&path)?;
         }
-        let template = format!(
-            "--template={}",
-            git_path_argument(&checkout.process.environment.template)?
-        );
         let object_format = if commit.len() == 64 {
             "--object-format=sha256"
         } else {
             "--object-format=sha1"
         };
         checkout
-            .require_success(&["init", "--quiet", &template, object_format])
+            .require_success(&["init", "--quiet", "--template=", object_format])
             .await?;
         let alternate = git_path_argument(&shared_object_directory(&repo.common_dir)?)?;
         if alternate.contains(['\r', '\n']) {
@@ -723,12 +564,6 @@ impl PublicationGit {
             &dir.join("objects/info/alternates"),
             format!("{alternate}\n").as_bytes(),
         )?;
-        checkout.process.binding = Some(GitProcessBinding {
-            git_dir: dir.clone(),
-            common_dir: dir,
-            work_tree: Some(checkout.view.clone()),
-            object_directory: None,
-        });
         // Checks that compare with main must read the frozen base from this view.
         checkout
             .require_success(&["update-ref", "refs/remotes/origin/main", base])
@@ -757,23 +592,11 @@ impl PublicationGit {
         ensure_no_reparse_path(&view)?;
         let dir = view.join(".git");
         ensure_no_reparse_path(&dir)?;
-        let repo = repository_binding(repository.0, repository.1).await?;
-        let mut process = git_process_context(
-            &GitProbe::new()?,
-            &repo,
-            &transport_environment(job),
-            None,
-            "file",
-            None,
-        )
-        .await?;
-        process.binding = Some(GitProcessBinding {
-            git_dir: dir.clone(),
-            common_dir: dir,
-            work_tree: Some(view.clone()),
-            object_directory: None,
-        });
+        repository_binding(repository.0, repository.1).await?;
+        let mut process = GitProcessContext::new("file")?;
+        process.check = Some(job.to_owned());
         Ok(Self {
+            endpoint: String::new(),
             view,
             shutdown,
             process,
@@ -795,7 +618,7 @@ impl PublicationGit {
         let mut environment = LocalProcessEnvironment::capture()?;
         environment.set(
             "GIT_CONFIG_GLOBAL",
-            git_path_argument(&transport_environment(&job).global_config)?,
+            git_path_argument(&job.join(".eliot-empty-global"))?,
         );
         environment.set("GIT_CONFIG_NOSYSTEM", "1");
         environment.set("GIT_ATTR_NOSYSTEM", "1");
@@ -884,14 +707,14 @@ impl PublicationGit {
         if diff.is_empty() {
             return Ok(None);
         }
-        let args = [OsString::from("patch-id"), OsString::from("--stable")];
+        let args = ["patch-id", "--stable"];
         let output = successful(
-            run_repository_command(
+            run_owned_git(
                 &self.process,
                 &self.view,
                 &args,
                 &diff,
-                self.shutdown.clone(),
+                Some(self.shutdown.clone()),
             )
             .await?,
         )?;
@@ -970,14 +793,13 @@ impl PublicationGit {
             base,
             "-F",
             "-",
-        ]
-        .map(OsString::from);
-        let result = run_repository_command(
+        ];
+        let result = run_owned_git(
             &self.process,
             &self.view,
             &args,
             message,
-            self.shutdown.clone(),
+            Some(self.shutdown.clone()),
         )
         .await?;
         let oid = one_line(&successful(result)?)?;
@@ -1028,7 +850,7 @@ impl PublicationGit {
 
     pub(crate) async fn remote_tip(&self, full_ref: &str) -> Result<Option<String>> {
         let output = self
-            .require_success(&["ls-remote", "--heads", "--refs", PRIVATE_REMOTE, full_ref])
+            .require_success(&["ls-remote", "--heads", "--refs", &self.endpoint, full_ref])
             .await?;
         parse_remote_ref(&output, full_ref)
     }
@@ -1043,100 +865,19 @@ impl PublicationGit {
         })
     }
 
-    pub(crate) async fn qualify_hardened(
-        &mut self,
-        phase: IntegrationPhase,
-        policy: Arc<SecretPolicy>,
-    ) -> Result<()> {
-        if let Some(binding) = &self.process.hardened {
-            let effect = if matches!(
-                phase,
-                IntegrationPhase::BranchPlanned | IntegrationPhase::PrPlanned
-            ) {
-                hardened::Effect::PullRequest
-            } else {
-                hardened::Effect::Main
-            };
-            let receipt =
-                hardened::qualify(binding, effect, &self.view, policy, self.shutdown.clone())
-                    .await?;
-            self.process.hardened_receipt = Some((effect, receipt));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn hardened_receipt(&self) -> Option<&str> {
-        self.process
-            .hardened_receipt
-            .as_ref()
-            .map(|(_, receipt)| receipt.as_str())
-    }
-
-    pub(crate) async fn reachability(&self, new_oid: &str, tip: &str) -> Result<(String, bool)> {
+    pub(crate) async fn reachable(&self, new_oid: &str, tip: &str) -> Result<bool> {
         if new_oid == tip {
-            return Ok((tip.to_owned(), true));
+            return Ok(true);
         }
-        let observed = self.fetch_tip().await?;
-        let reachable = self.ancestor(new_oid, &observed).await?;
-        Ok((observed, reachable))
+        self.fetch(tip).await?;
+        self.ancestor(new_oid, tip).await
     }
 
-    pub(crate) async fn branch_reachability(
-        &self,
-        full_ref: &str,
-        new_oid: &str,
-        tip: &str,
-    ) -> Result<(String, bool)> {
-        validate_publication_branch_ref(full_ref)?;
-        if !is_git_oid(new_oid) || !is_git_oid(tip) {
-            return Err(not_allowed(
-                "Publication reachability needs full Git object IDs",
-            ));
-        }
-        if new_oid == tip {
-            return Ok((tip.to_owned(), true));
-        }
-        let observed = self.fetch_ref_tip_with_quiescence(full_ref, None).await.0?;
-        let reachable = self.ancestor(new_oid, &observed).await?;
-        Ok((observed, reachable))
-    }
-
-    pub(crate) async fn fetch_tip(&self) -> Result<String> {
-        self.fetch_ref_tip_with_quiescence(MAIN, None)
+    pub(crate) async fn fetch(&self, oid: &str) -> Result<()> {
+        self.require_success(&fetch_args(&self.endpoint, oid))
             .await
-            .0
+            .map(drop)
             .map_err(origin_read_error)
-    }
-
-    async fn fetch_ref_tip_with_quiescence(
-        &self,
-        full_ref: &str,
-        negotiation_tip: Option<&str>,
-    ) -> (Result<String>, bool) {
-        // `GIT_DIR` and `GIT_COMMON_DIR` bind both fetch and readback to this
-        // transport's private view, never to the registered checkout's Git dir.
-        // A successful fetch replaces this view's FETCH_HEAD before it is read.
-        let tip_arg = negotiation_tip
-            .filter(|tip| is_git_oid(tip))
-            .map(|tip| format!("--negotiation-tip={tip}"));
-        let mut args = vec!["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"];
-        if let Some(arg) = tip_arg.as_deref() {
-            args.push(arg);
-        }
-        args.push(PRIVATE_REMOTE);
-        args.push(full_ref);
-        let fetched = self.run(&args).await;
-        let quiescent = fetched.as_ref().is_ok_and(|result| result.quiescent);
-        let tip = fetched.and_then(successful).and_then(|_| {
-            let path = self.view.join("FETCH_HEAD");
-            let line = one_line(&read_private_file(&path, eliot_core::MAX_STDERR_BYTES)?)?;
-            line.split_once('\t')
-                .map(|(oid, _)| oid)
-                .filter(|oid| is_git_oid(oid))
-                .map(str::to_owned)
-                .ok_or_else(|| unavailable("Invalid private Git fetch readback"))
-        });
-        (tip, quiescent)
     }
 
     pub(crate) async fn push(
@@ -1194,10 +935,9 @@ impl PublicationGit {
             } else {
                 validate_publication_branch_ref(full_ref)?;
             }
-        } else if self.process.hardened.is_some()
-            || !full_ref
-                .strip_prefix("refs/heads/")
-                .is_some_and(valid_cleanup_branch)
+        } else if !full_ref
+            .strip_prefix("refs/heads/")
+            .is_some_and(valid_cleanup_branch)
         {
             return Err(not_allowed("Remote branch ownership is not established"));
         }
@@ -1218,16 +958,6 @@ impl PublicationGit {
         lease: IntegrationLease,
         policy: Arc<SecretPolicy>,
     ) -> Result<PushReply> {
-        if self
-            .process
-            .hardened_receipt
-            .as_ref()
-            .is_some_and(|(effect, _)| (*effect == hardened::Effect::Main) != (full_ref == MAIN))
-        {
-            return Err(not_allowed(
-                "Git ref differs from the qualified publication effect",
-            ));
-        }
         let expected = format!(
             "--force-with-lease={full_ref}:{}",
             old_oid.unwrap_or_default()
@@ -1241,7 +971,7 @@ impl PublicationGit {
                 "--no-verify",
                 "--no-recurse-submodules",
                 &expected,
-                PRIVATE_REMOTE,
+                &self.endpoint,
                 &refspec,
             ])
             .await;
@@ -1270,8 +1000,14 @@ impl PublicationGit {
     }
 
     async fn run(&self, args: &[&str]) -> Result<ProcessResult> {
-        let args: Vec<_> = args.iter().copied().map(OsString::from).collect();
-        run_transport_command(&self.process, &self.view, &args, self.shutdown.clone()).await
+        run_owned_git(
+            &self.process,
+            &self.view,
+            args,
+            &[],
+            Some(self.shutdown.clone()),
+        )
+        .await
     }
 }
 
@@ -1313,14 +1049,6 @@ fn successful(result: ProcessResult) -> Result<Vec<u8>> {
         return Err(unavailable("Git publication observation did not complete"));
     }
     Ok(result.stdout)
-}
-
-fn missing_target() -> Error {
-    Error::new(
-        ErrorCode::Unavailable,
-        "Task project has no approved origin publication endpoint",
-    )
-    .with_where("publication.target.configuration")
 }
 
 fn validate_publication_branch_ref(full_ref: &str) -> Result<Ulid> {
@@ -1386,10 +1114,8 @@ pub(super) async fn run_sender(
     Ok(ProcessResult {
         exit_code: capture.status.code(),
         stdout: capture.stdout,
-        stderr_len: 0,
         access_denied: git_access_denied(capture.stderr.text.as_bytes()),
         quiescent,
-        quiescence_class: None,
         interrupted: false,
     })
 }

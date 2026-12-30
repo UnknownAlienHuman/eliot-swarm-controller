@@ -113,10 +113,7 @@ impl Router {
         request.validate()?;
         match principal {
             Principal::Owner | Principal::Agent { .. } => {}
-            Principal::MemoryInference { .. }
-            | Principal::RemoteAccess(..)
-            | Principal::Attempt(..)
-            | Principal::Swarm(_) => {
+            Principal::RemoteAccess(..) | Principal::Attempt(..) | Principal::Swarm(_) => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "this principal cannot wait on tasks",

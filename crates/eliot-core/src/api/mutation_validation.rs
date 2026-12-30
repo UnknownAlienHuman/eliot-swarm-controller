@@ -67,10 +67,7 @@ impl CommandSubmitRequest {
             }
             return Ok(());
         }
-        if matches!(
-            self.verb.as_str(),
-            "git.fetch" | "git.integrate" | "notify" | "emit"
-        ) {
+        if matches!(self.verb.as_str(), "git.integrate" | "notify" | "emit") {
             if self.validate().is_err()
                 || response.command_id != self.id
                 || response.agent.is_some()

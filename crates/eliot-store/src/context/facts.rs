@@ -174,7 +174,7 @@ fn turn_scoped_path_key(turn: &str, path_key: &str) -> String {
     identity.extend_from_slice(turn.as_bytes());
     identity.extend_from_slice(&(path_key.len() as u64).to_be_bytes());
     identity.extend_from_slice(path_key.as_bytes());
-    eliot_core::api::inference::sha256_hex(&identity)
+    eliot_core::api::sha256_hex(&identity)
 }
 
 pub(super) fn edit_note_text(paths: &[ContextEditPath]) -> String {

@@ -329,8 +329,7 @@ does not establish whether the native instruction loader will select it. The
 inventory retains the installed Claude version where available as provenance.
 The managed Claude adapter leaves project memory
 enabled, so `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md` use documented
-native delivery. Only the separate print inference path passes empty
-`--setting-sources`. Muse's current launch args omit `--trust-workspace`, so its
+native delivery. Muse's current launch args omit `--trust-workspace`, so its
 root AGENTS.md status is not_native. Codex CLI 0.167.1 defaults to 32 KiB for
 project instruction content. A Codex profile may set `project_doc_max_bytes`
 to pass a native override. The provider-probe route uses zero. The inventory
@@ -1118,8 +1117,7 @@ permission request exposes the command.
 Owner-global `[projects.ID]` entries register projects. On an Owner open or launch in
 an unregistered Git checkout, S2 creates an entry through the settings writer,
 recorded as a machine change. Its profile allowlist is the existing profiles;
-its action allowlist grants ordinary launch/send only, without script/interpreter,
-Git fetch or additional automation authority. For a linked worktree, the
+its action allowlist grants ordinary launch/send only, without additional automation authority. For a linked worktree, the
 canonical Git common directory identifies its repository registration. Discovery
 prefers the registered primary checkout even when a legacy registration names the
 worktree itself. Without a registered primary checkout, discovery can reuse a
@@ -1196,25 +1194,11 @@ then inherited assignment or parent, then an unambiguous verified repository mat
 Ambiguity leaves work pending or unassigned until resolved. A private no-project
 chat is an explicit execution mode.
 
-The optional owner-global `[projects.ID.git]` table binds fetch authority to that
-registration. `fetch_remotes` maps exact remote names to approved direct endpoints without
-embedded credentials; the repository's raw fetch URL must match the selected endpoint.
-`credential_helper` may be omitted or set to `"manager"`; omission disables helpers and
-does not fall back to ambient Git/auth configuration. `"manager"` serializes as Core
-`GitCredentialHelper::Manager`; when selected, its executable is frozen as a canonical
-file receipt, not secret material.
-Core `ProjectRegistrationView.git` is `Option<ProjectGitView>`; `ProjectGitView` and
-`GitCredentialHelper` live in
-[`agent_views.rs`](../../crates/eliot-core/src/api/agent_views.rs) and are exported by
-[`api.rs`](../../crates/eliot-core/src/api.rs). These approvals are part of the saved
-registration revision and cannot be changed by project rule files.
-
-The optional `[projects.ID.git.publication]` table maps remote names to direct
-Owner-approved push endpoints for checked Tasks. Endpoints are absolute local paths or direct HTTP, HTTPS,
-Git, or file URLs without credentials, rewrites, helper schemes, query data, or fragments;
-SSH and ambient remote selection are unsupported. This is an independent allowlist from
-`fetch_remotes`: a fetch approval never authorizes a push. Task publication selects the
-approved `origin` endpoint and requires the accepted workflow's evidence and merge Gate.
+Task Git uses the repository's ordinary checkout and the owner's normal Git login.
+Set the approved `origin` endpoint under `[projects.ID.git.publication.remotes]`.
+The `task_publication` setting under `[projects.ID.git.publication]` defaults to `main`.
+Choose `branch` to publish a Task branch first or `pull_request` to also open or update a PR.
+The main push uses an expected-old update, and remote readback settles a lost reply.
 
 The optional `[projects.ID.git.publication.github_cli]` table selects one executable,
 existing GitHub CLI config directory, host, repository (`owner/name`), and base ref. Every
@@ -1227,11 +1211,6 @@ fields are part of the saved registration revision and are rechecked at publicat
 
 Use the [Task publication workflow](../swarm/implementation/integrator.md) to
 configure publication and cut over legacy rules.
-
-For `git.fetch`, a project principal's literal `repository`
-must equal the ID in its saved `project:ID` principal. Owner-global callers may select any
-owner-registered repository and use that registration's saved Git approvals. Authority
-comes from the saved principal and registration, never from action args.
 
 A project `.eliot/config.toml` overlay is unsupported. Admission and dispatch recheck the
 registration and the target's approved profile, repository identity, workspace readiness,

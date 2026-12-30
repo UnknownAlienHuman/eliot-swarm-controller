@@ -134,185 +134,6 @@ line and a bounded source-free issue, with an action to open that file. Raw conf
 and parser source excerpts are never shown. A readiness response observed during a
 concurrent start race takes precedence over the launched child's failure.
 
-### Memory one-shot inference (M1, #199)
-
-M1 implements a bounded subset of Memory Contract 0.19 at
-[`c2b7402c`](https://github.com/UnknownAlienHuman/eliot-memory-os/blob/c2b7402c3fedc51ccb3fb881173e028ffcbdac44/docs/v3/INFERENCE-CONTRACT.md).
-PR #5325 is merged; Memory main still has that contract blob (checked 2026-11-15).
-The closed DTOs, syntax checks and finite limits live in
-[`api/inference.rs`](../../crates/eliot-core/src/api/inference.rs), the field catalog.
-This increment is Windows-only.
-
-Use the existing private NDJSON transport with exactly
-`_auth:{kind:"memory_inference",client_id,token_version,credential}` and
-`_payload:<closed request DTO>`. The stable client is `memory:<installation ULID>`.
-Persistent random controller id, stable client id, positive credential version and
-raw bearer are distinct. Only this principal may call `client.identity`,
-`inference.text`, `.get`, `.write.get`, `.high_water`, `.list`, `.result.read`,
-`.cancel`, `.release` and `.retention.advance`.
-It has no general Agent, command, daemon, config or coordination authority. No
-Owner/Agent/Run/tokenless/other-controller fallback exists. Owner maintains credentials
-but cannot read inference content through these APIs. Reads select only the
-authenticated stable client, never a client argument.
-
-The sole profile `memory-text-v1` maps to fresh Claude Code 2.1.325 print mode with
-`claude-haiku-5-5`. Private `<data-root>/inference.json` contains only the absolute
-`claude_executable`. Inference launches Claude with the Owner's normal native
-login context: the CLI resolves its usual user config root, or uses the
-Owner-configured `CLAUDE_CONFIG_DIR` when set. Swarm does not provision or
-inspect a login file, run an auth-status preflight, or offer a login flow.
-`inference.json` remains a fixed Claude executable route; API-key and alternate
-provider environment variables are not inherited by this one-shot service.
-The Swarm executable registers the Claude plugin's one-shot translator. It
-supplies the fixed arguments, bounded native environment and result decoding;
-the daemon retains process custody and call artifacts.
-Use safe mode, empty built-in tools, MCP tools denied, settings sources empty, one
-turn, permission prompts disabled and no session persistence. Prompt goes to stdin.
-Set `CLAUDE_CODE_MAX_RETRIES=0`, `CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES=0` and
-`CLAUDE_CODE_DISABLE_REFUSAL_RETRY=1`, `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`; do not
-inherit the retry watchdog, fallback model or Eliot credentials. Sources: installed
-CLI help and current [CLI](https://code.claude.com/docs/en/cli-reference),
-[environment](https://code.claude.com/docs/en/env-vars) and
-[headless](https://code.claude.com/docs/en/headless) docs, checked 2026-11-15.
-No alternate adapter, account, model or automatic request retry exists.
-The refusal switches are also confirmed against the installed 2.1.325 predicates.
-Administrator-managed native policy still applies; qualification must establish no
-managed hooks or explicit fallback override on the host.
-
-Limits: 32 KiB UTF-8 input, 64 KiB result, 16 KiB byte range, one successful native
-turn, a 1–120 second queue/native-attempt budget after input publication, 16 clients, 1,024 retained calls globally
-and one native inference in flight. Each client retains at most 1,024
-`inference.retention.advance` receipts. At most one cancel and one release binding may
-be first-admitted per call; other IDs for that auxiliary operation return
-`already_bound`. Replay the original ID. This bounds retained auxiliary writes
-until released metadata can be pruned. IDs must use uppercase ULID spelling; no
-normalization occurs. Profile, origin, disclosure, input digest/length,
-response format, result bound and deadline participate in semantic binding. Prompt
-and result text and raw provider diagnostics never enter SQLite, events or logs.
-Known credentials in requests are rejected. Ranges return exact bytes; concatenate
-them before UTF-8 decoding.
-
-One Store transaction checks `commands`/`writes` conflicts, current credential,
-capacity and signed-64 exhaustion; advances the monotonic client sequence; inserts
-the immutable write receipt and physical call. Exact retry precedes new-admission,
-config and drain gates and allocates no sequence/native work. Another binding is
-`id_conflict`. Direct-RPC spelling is literal. Existing 24-hour new-ID expiration
-and five-minute future skew apply; retained replay precedes age gates. Never allocate
-another ID to recover uncertain delivery.
-
-Exact private input publication/readback precedes durable `queued → sending` and
-one native invocation. Possible send followed by timeout, cancellation, lost or
-malformed output or persistence loss remains `unknown`, with no provider retry.
-Success requires complete successful native output, private result publication,
-exact digest/length readback and committed state. Restart changes unsent queued calls
-to `failed`, sending to `unknown`, and never invokes the provider. A complete file
-without a committed successful call is not readable. The immutable receipt contains
-only call id and admission sequence; `inference.get` reads mutable state separately.
-
-`inference.write.get` is read-only over `writes`: exact retained own method/digest/
-original result, definite absent live ID, or `history_gap` outside the live window.
-It never admits/adopts a mutation. Foreign principal/command IDs reject. A faulted
-or unavailable Store is an error, never absence proof. Result reads verify the full
-own file against exact digest/length before slicing.
-
-Cancel admits a fresh mutation ID and cancels only queued work; otherwise its
-immutable outcome is `too_late`. Release binds the exact own call and disposition:
-`memory_copy_verified` requires its exact successful result digest;
-`terminal_without_result` requires failed/cancelled state; `abandon_for_erasure`
-fences any state. Commit the publication fence first, then clean private input/result
-copies after the owned runner is quiescent. Exact release replay retries cleanup;
-`inference.get.cleanup_complete` is separate readback. Late settlement cannot publish
-through the fence. Local cleanup never proves provider deletion/non-execution.
-
-Release carries Memory's exact-call `backup_dependency` classification:
-`no_backup_dependencies`, `controller_closed` or `controller_dependent`. The last
-returns `dependency_protected` without admitting a write or fencing publication.
-Supply exactly one assertion. The original `no_backup_dependencies:true` spelling
-remains accepted with the other field absent, preserving exact retained M1.1 release
-digests/retries after upgrade; it cannot express backup-aware release.
-Memory rechecks its current backup-set snapshot under mutation-owner/backup-set
-serialization immediately before send; controller-closed means the backup contains
-every terminal fact/body it needs with no later controller readback/copy/cleanup debt.
-An unresolved fence is a dependency until Memory reconciles it. The controller trusts
-this authenticated assertion; it never opens backup files or stores backup-pin tables.
-
-`inference.high_water` captures the client's monotonic call and write sequences plus
-their retained cuts in one committed read. `inference.list` pages fixed exclusive/
-inclusive intervals for both streams, with a closed cursor bound to client, both
-intervals, page limit and query version. Membership is fixed; call state can settle
-between pages and is read separately with `inference.get`. A request below either
-retained cut returns `history_gap`, including on continuation after concurrent pruning.
-Pages have finite limits defined by the Core DTOs and never include private content.
-
-Memory closes/drains its own mutation owner before a backup cut, dispositions every
-created call/auxiliary ID with `inference.write.get`, captures high-waters, and holds
-admission closed until its final fence publication/readback. It records admitted,
-retired-not-sent and unknown IDs, and classifies admitted calls as controller-closed
-or controller-dependent per Memory Contract 0.19 sections 8-10 and Implementation §8.
-On restore, preserve installation/external-ID state outside rollback roots, capture
-one current high-water and page the fixed post-backup intervals. Never use a mutation
-to probe an old absent ID, adopt post-cut output as restored cognition, or send a
-retired ID. Missing identity/history/copy or unresolved effects keep inference closed.
-
-`inference.retention.advance` binds an idempotent mutation to observed high-waters,
-Memory-asserted safe cuts and bounded work. Cuts are monotonic and cannot exceed the
-observed bounds. Memory's safe call cut is no greater than the minimum high-water of
-published non-retired backups and unresolved fences, or an observed controller
-high-water if none remain; its safe write cut likewise protects needed auxiliary
-readback. Advancing a cut permits gaps at/below it, never above it. Only released,
-cleanup-complete calls prune. Open/unknown/unreleased calls remain, regardless of age.
-Pending/previous credential readback also retains pre-rotation calls until retirement
-completes; rotation requires at least one retained own call to prove the new credential.
-Write receipts prune only after the normal new-ID retry window has expired and no
-retained call references them. The pruning transaction persists a nondecreasing,
-inclusive expiry timestamp watermark per client (current time minus 24 hours minus
-one millisecond). Absent IDs at or below that watermark read `history_gap` and
-first admission rejects with `id_expired`, even after clock rollback or restart.
-Retained exact replay precedes the watermark and age gates for every mutation.
-Schema v40 initializes the watermark from the greatest retained v39 retention
-receipt's pruning time, or leaves it unset when no such receipt exists.
-After bounded pruning, a first retention operation that would exceed the per-client
-receipt cap returns `capacity` and rolls back the transaction. Exact replay, cancel
-and release remain available at that cap. Ordinary retention continues to exclude
-inference writes. The global retained-call cap counts all remaining calls and rejects admission
-at capacity; pruning never resets either sequence. Embeddings and owner emergency
-erase remain `unsupported`.
-
-#### Private credential publication and recovery
-
-Only Owner calls `inference.client.install`, `.rotate`, `.promote` or `.retire` with a retained
-mutation ID, stable client id and expected current version (zero for install).
-Generate 256 random bearer bits with the existing credential generator; no derivation
-or routing-key hierarchy. Store version/hash and nonsecret publication metadata only.
-Publish raw secret in a fixed daemon-owned private file
-`inference-credential-<operation-id>.json`; accept no caller path. Its closed record
-contains controller id, client id, token version, operation id and credential.
-Atomic private temporary-file write, file sync, same-directory write-through rename
-and exact readback precede the client/write transaction. No bearer enters RPC,
-semantic data, receipts or logs. The returned private filename is handed to Memory
-through its private local setup boundary.
-
-An interrupted pre-commit publication is reused only for its exact operation/client/
-version/controller binding. Retained install/rotate replay reconciles the same private
-file against the installed hash; missing/corrupt committed publication is explicitly
-unknown, never permission to mint another bearer/version. Keep the file for recovery.
-Rotation stages one pending version while current remains installed. Pending auth
-may read old own calls but cannot first-admit mutations. After it authenticates and
-reads a pre-rotation call, Owner promotes it with a separate idempotent mutation.
-Keep at most one previous read credential. Only current admits new mutations;
-retained own reads/retries survive overlap. Previous retirement requires a daemon
-restart after promotion, an exact pre-rotation call read authenticated with the new
-current credential after that restart, and release of that same call with cleanup
-complete. This proves reconnect and old-call/restart readback before revocation.
-Owner's `.retire` binds the current expected version and one retained operation ID.
-Exact old-file/hash readback precedes a committed revocation fence; only then delete
-the fixed private file and confirm absence before committing cleanup completion and
-returning the immutable response. Same-ID retry resumes incomplete cleanup, including
-after restart, without minting a credential or revoking another version. Previous
-auth fails after the fence. Further rotation waits for completed retirement. A retired
-install/rotate publication cannot recreate its deleted secret on replay. Lost replies
-never reset versions. The advertised capability is `0.19-M1.2`.
-
 ### MCP stdio server
 
 `swarm mcp` is one local stdio server and never starts the daemon. Each stdio
@@ -1095,11 +916,9 @@ manual pass adds no new retention semantics; the contract stays in
 [core](core.md#retention).
 
 `project.list` and `project.get` are owner-only readbacks of the owner-registered
-canonical checkout, repository common directory, explicit profile/action allowlists and
-optional Git fetch approval. They do not create or modify registrations. Their project
-values use Core [`ProjectRegistrationView`](../../crates/eliot-core/src/api/agent_views.rs),
-
-whose optional `git` value uses [`ProjectGitView` and `GitCredentialHelper`](../../crates/eliot-core/src/api/agent_views.rs).
+canonical checkout, repository common directory, and explicit profile/action allowlists.
+They do not create or modify registrations. Their project values use Core
+[`ProjectRegistrationView`](../../crates/eliot-core/src/api/agent_views.rs).
 Git monitoring refreshes checkout identities and the read-only `origin`
 basename in the background. The Store lock is released before filesystem or
 Git work. `project.list` and `project.get` return the verified projection
@@ -1724,16 +1543,6 @@ for preparation and Store admission. The existing `args` object is the
 wire and retained shape. Replay binds the original payload with its existing
 normalization and frozen fields, including key presence, and never hashes a
 reserialized projection of those selectors.
-
-For `git.fetch`, mutation-ID binding uses Core
-[`GitFetchDefinitionArgs::binding_args(timeout_ms)`](../../crates/eliot-core/src/api/git.rs#L43)
-or [`FrozenGitFetch::binding_args()`](../../crates/eliot-core/src/api/git.rs#L114): timeout
-is normalized to positive milliseconds, so omission and equivalent spellings bind the same
-caller intent. The first-admission Core `FrozenGitFetch` snapshot is retained and never
-rebinds that caller ID. Store's read-only
-[`replay_git_fetch_submission`](../../crates/eliot-store/src/lib.rs#L679) runs before current
-gates or native I/O; same-ID concurrent winner/error replay returns the retained command
-result without refreezing or fetching again.
 
 The request accepts one tree selector instead of a target: `selector:"tree:<agent>"`
 with `send` or `stop`, no `target`, and no generation/turn/request/probe binding;
@@ -3346,9 +3155,7 @@ Drain rejects new turn-producing work and new automation, while continuing pre-a
 work and allowing exact stop/interrupt/request replies/cancel/detach/readback. Unknown
 outcomes remain visible blockers. Command admission retains its early per-verb mode check
 and repeats it after preparation under the same Store writer lock that changes shutdown
-mode. Ordinary and dedicated `git.fetch` admission resolve an exact retained command
-before this final check and before writer-health gates, including an identical admission
-that won during preparation. Retained readback remains available after drain, force or
+mode. Retained readback remains available after drain, force or
 a writer fault when the Store can prove committed reads.
 
 Force closes workspace and controlled-plugin startup admission before cleanup snapshots.

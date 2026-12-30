@@ -97,7 +97,7 @@ pub(crate) fn repo_git_write_conflicts_tx(
              ) OR EXISTS(
              SELECT 1
              FROM commands prior
-             WHERE prior.verb IN ('git.fetch','git.integrate')
+             WHERE prior.verb = 'git.integrate'
                AND prior.id <> ?1
                AND prior.state IN ('accepted','queued','dispatched','unknown')
                AND json_extract(prior.args, '$.common_dir') = ?2

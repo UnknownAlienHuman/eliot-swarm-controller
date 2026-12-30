@@ -21,7 +21,6 @@ mod goals;
 mod handoff;
 mod harness_check;
 mod hierarchy;
-mod inference;
 mod insertion_facts;
 mod instructions;
 mod launch_queue;
@@ -135,10 +134,10 @@ use eliot_core::{
     WorkspacePreparationInput,
     api::{
         CommandChildrenRequest, CommandChildrenResponse, CommandSubmitRequest,
-        CommandSubmitResponse, CrashMarker, GitFetchDefinitionArgs, LaunchCommandArgs,
-        ProjectRegistrationView, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG,
-        SwarmWaitRequest, SwarmWaitResponse, WaitEntryResult, WorkerTaskStatus,
-        discovery::method as registered_method, is_supported_harness,
+        CommandSubmitResponse, CrashMarker, LaunchCommandArgs, ProjectRegistrationView,
+        SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, SwarmWaitRequest, SwarmWaitResponse,
+        WaitEntryResult, WorkerTaskStatus, discovery::method as registered_method,
+        is_supported_harness,
     },
     is_attachment_verb, is_start_verb, is_user_event_verb,
 };

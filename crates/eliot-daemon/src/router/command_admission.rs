@@ -17,11 +17,6 @@ pub(super) enum SubmissionScope<'a> {
     DirectRpc,
 }
 
-enum GitSubmission {
-    Fetch(GitFetchDefinitionArgs),
-    Integrate(eliot_core::api::GitIntegrateDefinitionArgs),
-}
-
 impl Router {
     pub(super) async fn rpc_command_submit(
         &self,
@@ -139,31 +134,17 @@ impl Router {
             };
             return Ok(json!(change.value));
         }
-        let git_submission = match request.verb.as_str() {
-            "git.fetch" => {
-                request.validate()?;
-                let definition = eliot_core::api::discovery::decode_params_at::<
-                    GitFetchDefinitionArgs,
-                >(request.args.clone(), "params.args")?;
-                definition.validate()?;
-                Some(GitSubmission::Fetch(definition))
-            }
-            "git.integrate" => {
-                request.validate()?;
-                let definition = eliot_core::api::discovery::decode_params_at::<
-                    eliot_core::api::GitIntegrateDefinitionArgs,
-                >(request.args.clone(), "params.args")?;
-                definition.validate()?;
-                authorize_command(principal, &mut request)?;
-                self.authorize_submission_scope(&mut request, principal)
-                    .await?;
-                Some(GitSubmission::Integrate(definition))
-            }
-            _ => None,
-        };
-        if let Some(kind) = git_submission {
+        if request.verb == "git.integrate" {
+            request.validate()?;
+            let definition = eliot_core::api::discovery::decode_params_at::<
+                eliot_core::api::GitIntegrateDefinitionArgs,
+            >(request.args.clone(), "params.args")?;
+            definition.validate()?;
+            authorize_command(principal, &mut request)?;
+            self.authorize_submission_scope(&mut request, principal)
+                .await?;
             return self
-                .submit_git_command(kind, request, principal, context)
+                .submit_git_command(&definition, request, principal, context)
                 .await;
         }
         let remote = context.remote;
@@ -687,30 +668,22 @@ impl Router {
 
     async fn submit_git_command(
         &self,
-        kind: GitSubmission,
+        definition: &eliot_core::api::GitIntegrateDefinitionArgs,
         request: CommandSubmitRequest,
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
-        if let Some(response) = self.retained_git_submit(&kind, principal, &request)? {
+        if let Some(response) = self.retained_git_submit(principal, &request)? {
             return Ok(response);
         }
 
-        let prepared_request = request.clone();
-        let prepared = match &kind {
-            GitSubmission::Fetch(definition) => {
-                self.prepare_git_fetch_submission(prepared_request, principal, definition)
-                    .await
-            }
-            GitSubmission::Integrate(definition) => {
-                self.prepare_git_integrate_submission(prepared_request, principal, definition)
-                    .await
-            }
-        };
-        let prepared = match prepared {
+        let prepared = match self
+            .prepare_git_integrate_submission(request.clone(), principal, definition)
+            .await
+        {
             Ok(prepared) => prepared,
             Err(error) => {
-                if let Some(response) = self.retained_git_submit(&kind, principal, &request)? {
+                if let Some(response) = self.retained_git_submit(principal, &request)? {
                     return Ok(response);
                 }
                 return Err(error);
@@ -726,7 +699,7 @@ impl Router {
         let admission = match admission {
             Ok(admission) => admission,
             Err(error) => {
-                let replay = self.retained_git_submit(&kind, principal, &request);
+                let replay = self.retained_git_submit(principal, &request);
                 return settle_admission_reply(error, replay);
             }
         };
@@ -746,19 +719,13 @@ impl Router {
 
     fn retained_git_submit(
         &self,
-        kind: &GitSubmission,
         principal: &Principal,
         request: &CommandSubmitRequest,
     ) -> Result<Option<Value>> {
         let admission = {
             let store = self.inner.store.readers().snapshot()?;
             let principal = principal_name(principal);
-            match kind {
-                GitSubmission::Fetch(_) => store.replay_git_fetch_submission(&principal, request),
-                GitSubmission::Integrate(_) => {
-                    store.replay_git_integrate_submission(&principal, request)
-                }
-            }
+            store.replay_git_integrate_submission(&principal, request)
         }?;
         let Some(admission) = admission else {
             return Ok(None);
@@ -959,59 +926,6 @@ impl Router {
                 "command admission result could not be encoded",
             )
         })
-    }
-
-    async fn prepare_git_fetch_submission(
-        &self,
-        mut request: SubmitCommand,
-        principal: &Principal,
-        definition: &GitFetchDefinitionArgs,
-    ) -> Result<PreparedSubmission> {
-        if request.verb != "git.fetch" || request.has_agent_bindings() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "git.fetch must be targetless and have no Agent or request bindings",
-            ));
-        }
-        authorize_command(principal, &mut request)?;
-        self.reject_secret_command_args(&request)?;
-        self.check_command_admission_mode(&request.verb)?;
-
-        let registration = match principal {
-            Principal::Owner => self
-                .inner
-                .store
-                .read(|snapshot| {
-                    snapshot.get_project_registration("owner", &definition.repository)
-                })?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotFound,
-                        "Git fetch repository is not registered",
-                    )
-                })?,
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "git.fetch requires the Owner principal",
-                ));
-            }
-        };
-        let frozen = crate::git_actions::prepare_fetch(
-            &self.inner.data_root,
-            &registration,
-            definition,
-            self.operation_cancellation_receiver(),
-        )
-        .await?;
-        request.args = serde_json::to_value(frozen).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "frozen git.fetch intent could not be encoded",
-            )
-        })?;
-        self.prepare_submission_after_authorization(request, principal, true, false)
-            .await
     }
 
     pub(super) async fn prepare_submission(

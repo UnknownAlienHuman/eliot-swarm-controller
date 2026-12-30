@@ -103,7 +103,7 @@ Limits inside the set:
 Owner-only, never remote:
 
 - settings, `config.*`, `routes.*`, `workflow.*`, `triggers.*` and profiles;
-- credentials, `auth.*` and `inference.client.*`;
+- credentials and `auth.*`;
 - `daemon.*`, maintenance and update control;
 - `owner.inbox` and `owner.decide`;
 - merge and cleanup Gates, `cleanup.*`, `agent.delete` and `agent.archive`;

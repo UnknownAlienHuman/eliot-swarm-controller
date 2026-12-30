@@ -245,8 +245,7 @@ pub(crate) fn git_command(program: &Path, root: &Path, environment: GitEnvironme
     )]
     let mut command = Command::new(program);
     command.current_dir(root).env_clear();
-    // Local probes read normal ignore/normalization settings. Transport supplies
-    // private HOME and XDG roots and may need OS credential manager directories.
+    // Remote operations use the owner's normal Git configuration and login.
     let extra: &[&str] = match environment {
         GitEnvironment::Local => {
             command.env("GIT_ALLOW_PROTOCOL", "");
@@ -254,7 +253,17 @@ pub(crate) fn git_command(program: &Path, root: &Path, environment: GitEnvironme
         }
         GitEnvironment::Transport => {
             command.env("GCM_INTERACTIVE", "Never");
-            &["APPDATA", "LOCALAPPDATA", "ProgramData", "COMSPEC"]
+            &[
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "PATH",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "ProgramData",
+                "COMSPEC",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "XDG_RUNTIME_DIR",
+            ]
         }
     };
     for name in [
@@ -324,6 +333,20 @@ pub(crate) fn git_config(
 }
 
 impl GitProbe {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "Git uses the same selected executable for local work and publication."
+    )]
+    pub(crate) fn transfer_command(&self, root: &Path, protocol: &str) -> Command {
+        let mut command = git_command(&self.program, root, GitEnvironment::Transport);
+        command
+            .arg("-c")
+            .arg(format!("protocol.{protocol}.allow=always"))
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", null_device()));
+        command
+    }
+
     /// Resolve only absolute PATH entries, never the implicit Windows/CWD search.
     pub(crate) fn new() -> Result<Self> {
         let search = env::var_os("PATH").ok_or_else(|| unavailable("Git PATH is unavailable"))?;

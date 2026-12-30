@@ -13,9 +13,7 @@ use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, Command, CommandState, CompactionFailure, Error, Event, FailureOrigin,
     InjectPoint, Result, SecretPolicy, SubmitCommand, WorkspacePhase,
-    api::{
-        FrozenGitFetch, HarnessCapabilities, ProjectRegistrationView, configure_uses_native_session,
-    },
+    api::{HarnessCapabilities, ProjectRegistrationView, configure_uses_native_session},
     classify_dispatched_error,
 };
 use eliot_core::{is_coordination_verb, is_start_verb, is_user_event_verb};
@@ -71,7 +69,7 @@ fn is_transient_dispatch_snapshot_error(error: &Error) -> bool {
 
 struct PreparedCommand {
     command: Command,
-    git_fetch_registration: Option<ProjectRegistrationView>,
+    git_registration: Option<ProjectRegistrationView>,
     start_binding: Option<StartBinding>,
     resume_source_state: Option<Value>,
 }
@@ -150,7 +148,7 @@ impl Router {
         };
         self.execute_dispatched_command(
             dispatched,
-            prepared.git_fetch_registration,
+            prepared.git_registration,
             prepared.resume_source_state,
             linked_id,
         )
@@ -173,7 +171,7 @@ impl Router {
                 return None;
             }
         }
-        let git_fetch_registration = match self.load_git_fetch_registration(&command).await {
+        let git_registration = match self.load_git_integrate_registration(&command).await {
             Ok(registration) => registration,
             Err(error) => {
                 self.reject_undispatched_error(id, &error).await;
@@ -193,7 +191,7 @@ impl Router {
         let inputs = self.load_dispatch_binding(id, &command).await?;
         Some(PreparedCommand {
             command,
-            git_fetch_registration,
+            git_registration,
             start_binding: inputs.start_binding,
             resume_source_state: inputs.resume_source_state,
         })
@@ -292,8 +290,8 @@ impl Router {
         self.signal_progress();
     }
 
-    /// Validate the frozen Git intent before dispatch. The caller settles any refusal.
-    async fn load_git_fetch_registration(
+    /// Validate the frozen Git integration intent before dispatch.
+    async fn load_git_integrate_registration(
         &self,
         command: &Command,
     ) -> Result<Option<ProjectRegistrationView>> {
@@ -390,50 +388,7 @@ impl Router {
                 .await;
             return Ok(Some(registration));
         }
-        if command.verb != "git.fetch" {
-            return Ok(None);
-        }
-        let frozen = match serde_json::from_value::<FrozenGitFetch>(command.args.clone()) {
-            Ok(frozen) if frozen.validate().is_ok() => frozen,
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "git.fetch args are not a valid frozen fetch",
-                )
-                .with_where("router.dispatch.git_fetch_gate")
-                .with_origin(
-                    FailureOrigin::Swarm,
-                    "git.fetch admission gate: frozen fetch args failed validation",
-                ));
-            }
-        };
-        if command.principal != "owner" {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.fetch principal does not own the repository",
-            )
-            .with_where("router.dispatch.git_fetch_gate")
-            .with_origin(
-                FailureOrigin::Swarm,
-                "git.fetch admission gate: principal mismatch",
-            ));
-        }
-        let registration = self
-            .inner
-            .store
-            .read(|store| store.get_project_registration("owner", &frozen.repository))?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "git.fetch project registration is unavailable",
-                )
-                .with_where("router.dispatch.git_fetch_gate")
-                .with_origin(
-                    FailureOrigin::Swarm,
-                    "git.fetch admission gate: project registration missing",
-                )
-            })?;
-        Ok(Some(registration))
+        Ok(None)
     }
 
     /// Prepare the managed workspace for a start verb before dispatch.
@@ -767,7 +722,7 @@ impl Router {
         let method = HarnessCapabilities::of(harness).owner_rules_delivery;
         let view = OwnerRulesDeliveryView {
             revision,
-            digest: eliot_core::api::inference::sha256_hex(text.as_bytes()),
+            digest: eliot_core::api::sha256_hex(text.as_bytes()),
             method,
             status: OwnerRulesDeliveryStatus::Pending,
             delivered: false,
@@ -1157,14 +1112,6 @@ impl Router {
                             "force shutdown prevents script dispatch",
                         ))
                     }
-                    None if command.verb == "git.fetch"
-                        && self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE =>
-                    {
-                        Err(Error::new(
-                            ErrorCode::BadState,
-                            "force shutdown prevents Git fetch dispatch",
-                        ))
-                    }
                     None if command.verb == "git.integrate"
                         && self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE =>
                     {
@@ -1540,13 +1487,13 @@ impl Router {
     }
 
     /// Run native I/O for one Store-confirmed dispatch and settle it, keeping
-    /// the order committed dispatch, native I/O, then settlement. `git.fetch`
-    /// and `git.integrate` carry their own settlement. Every other verb loads its
+    /// the order committed dispatch, native I/O, then settlement. `git.integrate`
+    /// carries its own settlement. Every other verb loads its
     /// Agent and runs one verb-family helper.
     async fn execute_dispatched_command(
         &self,
         dispatched: DispatchedCommand,
-        git_fetch_registration: Option<ProjectRegistrationView>,
+        git_registration: Option<ProjectRegistrationView>,
         resume_source_state: Option<Value>,
         linked_id: Option<String>,
     ) {
@@ -1634,12 +1581,7 @@ impl Router {
             return;
         }
         if dispatched.verb == "git.integrate" {
-            self.execute_git_integrate_command(&id, dispatched, git_fetch_registration)
-                .await;
-            return;
-        }
-        if dispatched.verb == "git.fetch" {
-            self.execute_git_fetch_command(&id, dispatched, git_fetch_registration)
+            self.execute_git_integrate_command(&id, dispatched, git_registration)
                 .await;
             return;
         }

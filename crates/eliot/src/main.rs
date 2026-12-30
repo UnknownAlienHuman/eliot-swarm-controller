@@ -73,31 +73,6 @@ fn main() -> ExitCode {
         record_git_head_hook(status.to_str() == Some("committed"));
         return ExitCode::SUCCESS;
     }
-    let mut arguments = env::args_os();
-    if arguments
-        .nth(1)
-        .is_some_and(|value| value == eliot_daemon::HARDENED_GITHUB_HELPER)
-    {
-        let Some(action) = arguments.next().filter(|_| arguments.next().is_none()) else {
-            return ExitCode::FAILURE;
-        };
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            return ExitCode::FAILURE;
-        };
-        return if runtime
-            .block_on(eliot_daemon::hardened_github_stdio(
-                action.to_str().unwrap_or_default(),
-            ))
-            .is_ok()
-        {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
-    }
     let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
@@ -231,11 +206,6 @@ fn main() -> ExitCode {
             true,
         );
         return report_exit(Ok(0));
-    }
-    if let Err(error) =
-        eliot_plugin::text_inference::register(eliot_plugin_claude::inference::ADAPTER)
-    {
-        return report_failure(Failure::new(1, error.to_string()));
     }
     let background_host = cli::foreground_daemon(cli.command.as_ref());
     #[cfg(target_os = "linux")]

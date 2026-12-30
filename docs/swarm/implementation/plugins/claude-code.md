@@ -40,7 +40,6 @@
 - Local сохраняет native subagents и tools, разрешённые профилем владельца. Их наблюдения и процессы относятся к родительскому Attempt/Runtime; отдельные исполнители Swarm по-прежнему получают собственные Task/Workspace. Запрет native subagents применяется только по явно выбранной политике, если версия умеет его обеспечить; это не prerequisite доступа к проекту.
 - Use onFailure only for documented event and handler combinations on the selected version. Qualify the native failure response even when the bridge cannot run. A responding Swarm bridge has its own bounded continue fallback. [Native failure rules](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails), [Windows shell failures](https://code.claude.com/docs/en/hooks#failed-hooks-on-windows-without-git-bash)
 - Native login and API credentials remain with Claude. An opted-in session reads Swarm's strict settings and managed settings. A conflicting effective managed setting refuses readiness. The shell boundary requires a Linux host that lets Bubblewrap create user and mount namespaces and mount a fresh procfs. [Vendor settings precedence](https://code.claude.com/docs/en/settings#settings-precedence).
-- Memory inference uses the same Owner native Claude login root as the installed CLI, including an explicitly configured `CLAUDE_CONFIG_DIR`. It has no Swarm-owned login file or auth preflight. Its fixed `inference.json` route still does not inherit API-key or alternate-provider variables.
 
 ## Пределы и отказы
 
@@ -65,7 +64,7 @@
 
 **Этапы.** [Этап 8: хуки](../../backlog.md#этап-8-хуки); [этап 10: секреты второго уровня](../../backlog.md#этап-10-секреты-второго-уровня).
 
-**Донор:** проверить текущие event/host/adaptation paths и удалить файловое чтение quota: plugins/claude/src/{events.rs,host.rs,quota.rs,inference.rs}; текущий host environment construction в crates/eliot-daemon/src/plugin_host/host.rs:2098-2115. Эти пути нужны только для переноса проверенных capability.
+**Донор:** проверить текущие event/host/adaptation paths и удалить файловое чтение quota: plugins/claude/src/{events.rs,host.rs,quota.rs}; текущий host environment construction в crates/eliot-daemon/src/plugin_host/host.rs:2098-2115. Эти пути нужны только для переноса проверенных capability.
 Stage 8 Scope and existing owners — [host.rs:931](../../../../plugins/claude/src/host.rs#L931).
 Stage 8 Контракт API — [events.rs:2481](../../../../plugins/claude/src/events.rs#L2481), [events.rs:2679](../../../../plugins/claude/src/events.rs#L2679), [host.rs:931](../../../../plugins/claude/src/host.rs#L931), [events.rs:1412](../../../../plugins/claude/src/events.rs#L1412), [events.rs:3710](../../../../plugins/claude/src/events.rs#L3710).
 Stage 8 Пределы и отказы — [host.rs:940](../../../../plugins/claude/src/host.rs#L940), [events/hooks.rs:358](../../../../plugins/claude/src/events/hooks.rs#L358).

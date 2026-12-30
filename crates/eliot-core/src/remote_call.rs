@@ -58,7 +58,7 @@ impl RemoteIdentity {
     /// Events correlate one Access identity without retaining its values.
     pub fn digest(&self) -> String {
         let key = serde_json::to_string(&(&self.issuer, &self.subject)).unwrap_or_default();
-        crate::api::inference::sha256_hex(key.as_bytes())
+        crate::api::sha256_hex(key.as_bytes())
     }
 
     /// The principal recorded on this identity's mutation receipts.

@@ -103,7 +103,7 @@ path = "crates/eliot-daemon/src/git_actions/containment.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "Keep fresh remote branch classification and early reclaim ancestry proofs with the isolated Git transport."
+take = "Keep fresh remote branch classification and early reclaim ancestry proofs using Git in the checkout."
 why = "Cleanup needs fresh remote evidence, while Workspace Git owns the identity checks around that evidence."
 src = "checked"
 
@@ -120,18 +120,6 @@ edits = [
   { stage = 5, what = "Extend the isolated Task Git port to the selected target and approved credentials. Keep the existing main sender and conservative network recovery.", refs = ["crates/eliot-daemon/src/git_actions/task_publication.rs:22", "crates/eliot-daemon/src/git_actions/task_publication.rs:71", "crates/eliot-daemon/src/git_actions/task_publication.rs:213", "crates/eliot-daemon/src/git_actions/task_publication.rs:435", "crates/eliot-daemon/src/git_actions/task_publication.rs:451", "crates/eliot-daemon/src/git_actions/task_publication.rs:482", "crates/eliot-daemon/src/git_actions/task_publication.rs:534", "crates/eliot-daemon/src/git_actions/task_publication.rs:573"], symbols = ["PublicationGit", "PublicationGit::push", "PublicationGit::tip", "run_sender"] },
   { stage = 7, what = "Read the tree of the exact qualified origin commit for owner-mode empty-squash settlement.", refs = ["crates/eliot-daemon/src/git_actions/task_publication.rs:631"] },
   { stage = 12, what = "P7b2: separate target prepare from advisory size/prune. Explicit Windows Owner maintenance resumes bounded inventory with the existing custodian and target lock; Linux pruning remains open.", refs = ["crates/eliot-daemon/src/git_actions/task_publication.rs:220-298", "crates/eliot-daemon/src/platform/script_file/measurement.rs:18-31", "crates/eliot-daemon/src/platform/script_file/cleanup.rs:9"] },
-]
-
-[[entry]]
-path = "crates/eliot-daemon/src/git_actions/task_publication/hardened.rs"
-fate = "keep"
-stage = 5
-target = "plugins/github.md"
-take = "Qualify the selected credential and repository protections in the forge process before authorizing the existing Git sender."
-why = "One scoped forge process owns GitHub credential readback, installation token scope and policy evidence."
-src = "checked"
-edits = [
-  { stage = 7, what = "Move shared hardened GitHub qualification and transport with their existing caller.", refs = ["crates/eliot-daemon/src/git_actions/task_publication/hardened.rs:293", "crates/eliot-daemon/src/git_actions/task_publication/hardened.rs:300"] },
 ]
 
 [[entry]]
@@ -1710,7 +1698,7 @@ path = "crates/eliot-core/src/secrets.rs"
 fate = "keep"
 stage = 0
 target = "security.md"
-take = "полная и потоковая redaction сохраняется; Memory API отказывает только по буквальным known secrets и четырём семействам provider prefixes; широкие native эвристики не блокируют payload"
+take = "Сохранить полную и потоковую редакцию секретов."
 why = "секреты не удаляются, модуль без внутренних импортов"
 src = "checked"
 edits = [{ stage = 0, what = "разделить отказ payload по known literal values/provider prefixes и широкую redaction; проверять JSON keys и values до admission", refs = ["crates/eliot-core/src/secrets.rs:101-140"], symbols = ["SecretPolicy::contains_value", "SecretPolicy::contains_payload_secret"] }]
@@ -2115,13 +2103,11 @@ path = "crates/eliot-daemon/src/git_actions.rs"
 fate = "keep"
 stage = 5
 target = "integrator.md"
-take = "Keep git.fetch and reuse the isolated, non-forcing push (git_actions.rs:877-885), approved helper and ref readback. The legacy push caller is publication.rs:753."
-why = "Its approved Git transport is a donor for the separate forge process. Stage 5 settles the recorded push by new_oid reachability."
+take = "Use Git in the registered checkout with the owner's login."
+why = "Settle the recorded push by new_oid reachability on the approved remote."
 src = "checked"
 edits = [
-  { stage = 4, what = "Share the isolated endpoint and Git environment with git_actions::task_publication. The Task main path uses a Step-owned sender, explicit expected-old lease and exact remote ancestry readback.", refs = ["crates/eliot-daemon/src/git_actions.rs:638", "crates/eliot-daemon/src/git_actions.rs:812", "crates/eliot-daemon/src/git_actions.rs:977", "crates/eliot-daemon/src/git_actions.rs:1777", "crates/eliot-daemon/src/git_monitor.rs:240", "crates/eliot-daemon/src/publication.rs:753"], symbols = ["push_project_publish", "parse_remote_ref", "run_transport_command", "run_owned_git"] },
   { stage = 12, what = "Preserve Unix directory permission setup during the ACP cutover. The scanner matches mode by name against the Antigravity profile.", refs = ["crates/eliot-daemon/src/git_actions.rs:1526"], symbols = ["DirBuilder::mode"] },
-  { stage = 5, what = "Reuse isolated transport config, helper identity and bounded Git execution. Keep legacy push and fetch callers separate from the Task sender until their cutover.", refs = ["crates/eliot-daemon/src/git_actions.rs:645", "crates/eliot-daemon/src/git_actions.rs:1582", "crates/eliot-daemon/src/git_actions.rs:1856", "crates/eliot-daemon/src/git_actions.rs:2137"], symbols = ["push_project_publish", "resolve_publication_helper", "render_transport_config", "run_transport_command"] },
 ]
 
 [[entry]]
@@ -2627,7 +2613,7 @@ fate = "donor"
 stage = 7
 target = "integrator.md"
 take = "Move shared Task callers and drain exact legacy check and effect receipts before removing the dirty-worktree writer."
-why = "Legacy dirty-worktree freeze and dispatch coexist with Task forge and hardened publication helpers."
+why = "Keep the Task forge and Git publication operations."
 src = "checked"
 edits = [
   { stage = 4, what = "Retain project-rule publication for legacy Agent callers. Durable Tasks prepare checked squash objects and publish their recorded OID through git_actions::task_publication.", refs = ["crates/eliot-daemon/src/publication.rs:127", "crates/eliot-daemon/src/publication.rs:246", "crates/eliot-daemon/src/publication.rs:595", "crates/eliot-daemon/src/publication.rs:656", "crates/eliot-daemon/src/publication.rs:717", "crates/eliot-daemon/src/publication.rs:753", "crates/eliot-daemon/src/publication.rs:981", "crates/eliot-daemon/src/publication.rs:997", "crates/eliot-daemon/src/publication.rs:1240", "crates/eliot-daemon/src/router.rs:3068", "crates/eliot-daemon/src/router/command_verbs.rs:282"], symbols = ["publication::freeze", "publication::execute", "publish_commit", "checked_commit_tree", "verify_frozen_registration", "verify_git_approval"] },
@@ -2665,7 +2651,7 @@ src = "checked"
 edits = [
   { stage = 12, what = "P1/P2: give each migrated operation immutable input and only its existing Store, Runtime and Workspace dependencies. Stop passing the whole RouterInner into that operation; retain the same compound Store transaction and post-COMMIT dispatch, without a new service container.", refs = ["crates/eliot-daemon/src/router.rs:250-341", "crates/eliot-daemon/src/rpc_latency.rs:135-295"], symbols = ["RouterInner", "StoreGuard"] },
   { stage = 12, what = "Move folder timer arbitration to the trigger checkpoint and ordinary admission. Preserve the admitted folder brief and frozen check requirements.", refs = ["crates/eliot-daemon/src/router.rs:5253", "crates/eliot-daemon/src/router.rs:5263", "crates/eliot-daemon/src/router.rs:5666"] },
-  { stage = 9, what = "Measure command admission from daemon ingress through the Store commit. Preserve exact command readback, writer health and post-COMMIT publication if admission moves.", refs = ["crates/eliot-daemon/src/router.rs:2247", "crates/eliot-daemon/src/router.rs:2250", "crates/eliot-daemon/src/router.rs:2254", "crates/eliot-daemon/src/router.rs:2265", "crates/eliot-daemon/src/router.rs:2315", "crates/eliot-daemon/src/router.rs:2375"], symbols = ["RouterInner", "Router::new", "rpc_agent_archive", "task_fact", "handle_authorized", "request_force", "force_owned_processes", "recover_workspaces", "recover_accepted_commands", "recover_restart_agents", "wait_restart_resume_workers", "prepare_restart_resume", "report_restart_resume_blocked", "mark_admission_preflight", "submit_decoded", "replay_command_submission", "submit_git_integrate", "retained_git_integrate_submit", "prepare_git_integrate_submission", "submit_git_fetch", "submit_attention_event", "retained_git_fetch_submit", "issue_run_credential", "prepare_git_fetch_submission", "load_git_publish_facts", "project_rule_target_snapshot", "verify_project_rule_submission_target_generation", "authorize_submission_scope", "prepare_submission_with_routing", "verify_native_control_target", "check_safe_point_steer_target", "hydrate_retained_launch", "hydrate_retained_attach", "hydrate_detach_generation", "freeze_launch_admission", "freeze_project_command_guards", "freeze_launch_profile", "provider_holds", "provider_clear_hold", "project_get", "project_list", "workspace_list", "rule_get", "timer_get", "initialize_rules", "reconcile_configured_projects", "rule_processing", "settle_rule_backlog", "get_rule_timer", "list_due_rule_timers", "replay_rule_timer_slot", "commit_rule_timer_slot", "rule_high_water", "read_rule_events", "replay_rule_event_action", "advance_rule_cursor", "recover_rule_children", "command_get", "observe_heavy", "harness_doctor", "agent_history", "retained_observe_subject_page", "agent_get", "session_usage", "advisory_agent_readbacks", "agent_processes", "agent_git", "agent_edits", "agent_stats", "usage_summary", "agent_list", "agent_result", "turn_get", "readable_var_scopes", "events_bounds", "wait_snapshot", "read_filtered", "shutdown", "restart_status", "restart_shutdown", "expire_restart_lease", "admit_script_output", "prepare_script_output", "Router::settle", "settle_stop_with_proof", "forget_token_if_revoked", "note_unknown_if_uncertain", "clear_terminal_unknown_cache", "mask_unknown_turns"] },
+  { stage = 9, what = "Measure command admission from daemon ingress through the Store commit. Preserve exact command readback, writer health and post-COMMIT publication if admission moves.", refs = ["crates/eliot-daemon/src/router.rs:2247", "crates/eliot-daemon/src/router.rs:2250", "crates/eliot-daemon/src/router.rs:2254", "crates/eliot-daemon/src/router.rs:2265", "crates/eliot-daemon/src/router.rs:2315", "crates/eliot-daemon/src/router.rs:2375"], symbols = ["RouterInner", "Router::new", "rpc_agent_archive", "task_fact", "handle_authorized", "request_force", "force_owned_processes", "recover_workspaces", "recover_accepted_commands", "recover_restart_agents", "wait_restart_resume_workers", "prepare_restart_resume", "report_restart_resume_blocked", "mark_admission_preflight", "submit_decoded", "replay_command_submission", "submit_git_integrate", "retained_git_integrate_submit", "prepare_git_integrate_submission", "submit_attention_event", "issue_run_credential", "load_git_publish_facts", "project_rule_target_snapshot", "verify_project_rule_submission_target_generation", "authorize_submission_scope", "prepare_submission_with_routing", "verify_native_control_target", "check_safe_point_steer_target", "hydrate_retained_launch", "hydrate_retained_attach", "hydrate_detach_generation", "freeze_launch_admission", "freeze_project_command_guards", "freeze_launch_profile", "provider_holds", "provider_clear_hold", "project_get", "project_list", "workspace_list", "rule_get", "timer_get", "initialize_rules", "reconcile_configured_projects", "rule_processing", "settle_rule_backlog", "get_rule_timer", "list_due_rule_timers", "replay_rule_timer_slot", "commit_rule_timer_slot", "rule_high_water", "read_rule_events", "replay_rule_event_action", "advance_rule_cursor", "recover_rule_children", "command_get", "observe_heavy", "harness_doctor", "agent_history", "retained_observe_subject_page", "agent_get", "session_usage", "advisory_agent_readbacks", "agent_processes", "agent_git", "agent_edits", "agent_stats", "usage_summary", "agent_list", "agent_result", "turn_get", "readable_var_scopes", "events_bounds", "wait_snapshot", "read_filtered", "shutdown", "restart_status", "restart_shutdown", "expire_restart_lease", "admit_script_output", "prepare_script_output", "Router::settle", "settle_stop_with_proof", "forget_token_if_revoked", "note_unknown_if_uncertain", "clear_terminal_unknown_cache", "mask_unknown_turns"] },
   { stage = 1, what = "Generate the dispatcher match from Core METHODS and check the registered handler request and response types during compilation.", symbols = ["dispatch_rpc"] },
   { stage = 7, what = "Keep scoped command and turn receipt readback through eliot-client and bounded cursor waits. Use committed Task state for Task waits.", refs = ["crates/eliot-daemon/src/router.rs:110-111", "crates/eliot-daemon/src/router.rs:7165", "crates/eliot-daemon/src/router.rs:7167", "crates/eliot-daemon/src/router.rs:7240", "crates/eliot-daemon/src/router.rs:7246-7247", "crates/eliot-daemon/src/router.rs:7579", "crates/eliot-daemon/src/router.rs:7598", "crates/eliot-daemon/src/router.rs:7610", "crates/eliot-daemon/src/router.rs:7613", "crates/eliot-daemon/src/router.rs:7621", "crates/eliot-daemon/src/router.rs:93"], symbols = ["WaitEntryResult::with_final_text", "eliot_core::api::MAX_SWARM_WAIT_MS", "eliot_core::api::MAX_SWARM_WAIT_TARGETS", "eliot_core::api::MAX_WAIT_FINAL_TEXT_BYTES", "eliot_core::api::MAX_WAIT_FRAME_BYTES", "eliot_core::api::SwarmWaitRequest", "eliot_core::api::SwarmWaitResponse", "eliot_core::api::WaitEntryResult", "eliot_core::api::WaitEntryResult::is_terminal", "eliot_core::api::WaitEntryResult::new"] },
   { stage = 7, what = "Extract Task Stop evidence into the Task detector/controller and publish held reasons through durable owner Envelopes.", refs = ["crates/eliot-daemon/src/router.rs:2", "crates/eliot-daemon/src/router.rs:5831", "crates/eliot-daemon/src/router.rs:73"], symbols = ["attention::run_attention", "crate::router::attention", "crate::router::attention::attention_thresholds"] },
@@ -3125,7 +3111,7 @@ take = "Reuse dispatch and workspace preparation as donors for the scoped Task s
 why = "The launch dispatcher calls workspace preparation and execute_start_command. The command transition table is already in eliot-core."
 src = "checked"
 edits = [
-  { stage = 9, what = "Use writer operations for durable dispatch fences and settlement. Read committed command and policy evidence before effects.", refs = ["crates/eliot-daemon/src/router/command.rs:134-135", "crates/eliot-daemon/src/router/command.rs:228", "crates/eliot-daemon/src/router/command.rs:258", "crates/eliot-daemon/src/router/command.rs:263", "crates/eliot-daemon/src/router/command.rs:384", "crates/eliot-daemon/src/router/command.rs:415", "crates/eliot-daemon/src/router/command.rs:517", "crates/eliot-daemon/src/router/command.rs:585", "crates/eliot-daemon/src/router/command.rs:638", "crates/eliot-daemon/src/router/command.rs:766", "crates/eliot-daemon/src/router/command.rs:870-871", "crates/eliot-daemon/src/router/command.rs:895-896", "crates/eliot-daemon/src/router/command.rs:926-927", "crates/eliot-daemon/src/router/command.rs:971", "crates/eliot-daemon/src/router/command.rs:1033", "crates/eliot-daemon/src/router/command.rs:1042", "crates/eliot-daemon/src/router/command.rs:1070-1071", "crates/eliot-daemon/src/router/command.rs:1113-1114", "crates/eliot-daemon/src/router/command.rs:1149", "crates/eliot-daemon/src/router/command.rs:1167", "crates/eliot-daemon/src/router/command.rs:1178", "crates/eliot-daemon/src/router/command.rs:1290", "crates/eliot-daemon/src/router/command.rs:1667", "crates/eliot-daemon/src/router/command.rs:1790", "crates/eliot-daemon/src/router/command.rs:1824", "crates/eliot-daemon/src/router/command.rs:2004", "crates/eliot-daemon/src/router/command.rs:2056", "crates/eliot-daemon/src/router/command.rs:2084", "crates/eliot-daemon/src/router/command.rs:2108", "crates/eliot-daemon/src/router/command.rs:2182", "crates/eliot-daemon/src/router/command.rs:2223"], symbols = ["process_command_inner", "prepare_command_dispatch", "load_command_for_dispatch", "load_git_fetch_registration", "check_project_dispatch", "capture_launch_instruction_delivery", "launch_first_input_owner_rules_reserve", "capture_launch_owner_rules_delivery", "capture_resume_owner_rules_delivery", "capture_send_owner_rules_delivery", "capture_launch_goal_baseline", "dispatch_and_wait_for_effect", "execute_dispatched_command", "accepted_launch_agent", "capture_resume_source_state", "reject_undispatched_error", "settle_observer", "settle_unspawned_start", "settle_plugin_error", "settle_workspace_prepare_error"] },
+  { stage = 9, what = "Use writer operations for durable dispatch fences and settlement. Read committed command and policy evidence before effects.", refs = ["crates/eliot-daemon/src/router/command.rs:134-135", "crates/eliot-daemon/src/router/command.rs:228", "crates/eliot-daemon/src/router/command.rs:258", "crates/eliot-daemon/src/router/command.rs:263", "crates/eliot-daemon/src/router/command.rs:384", "crates/eliot-daemon/src/router/command.rs:415", "crates/eliot-daemon/src/router/command.rs:517", "crates/eliot-daemon/src/router/command.rs:585", "crates/eliot-daemon/src/router/command.rs:638", "crates/eliot-daemon/src/router/command.rs:766", "crates/eliot-daemon/src/router/command.rs:870-871", "crates/eliot-daemon/src/router/command.rs:895-896", "crates/eliot-daemon/src/router/command.rs:926-927", "crates/eliot-daemon/src/router/command.rs:971", "crates/eliot-daemon/src/router/command.rs:1033", "crates/eliot-daemon/src/router/command.rs:1042", "crates/eliot-daemon/src/router/command.rs:1070-1071", "crates/eliot-daemon/src/router/command.rs:1113-1114", "crates/eliot-daemon/src/router/command.rs:1149", "crates/eliot-daemon/src/router/command.rs:1167", "crates/eliot-daemon/src/router/command.rs:1178", "crates/eliot-daemon/src/router/command.rs:1290", "crates/eliot-daemon/src/router/command.rs:1667", "crates/eliot-daemon/src/router/command.rs:1790", "crates/eliot-daemon/src/router/command.rs:1824", "crates/eliot-daemon/src/router/command.rs:2004", "crates/eliot-daemon/src/router/command.rs:2056", "crates/eliot-daemon/src/router/command.rs:2084", "crates/eliot-daemon/src/router/command.rs:2108", "crates/eliot-daemon/src/router/command.rs:2182", "crates/eliot-daemon/src/router/command.rs:2223"], symbols = ["process_command_inner", "prepare_command_dispatch", "load_command_for_dispatch", "check_project_dispatch", "capture_launch_instruction_delivery", "launch_first_input_owner_rules_reserve", "capture_launch_owner_rules_delivery", "capture_resume_owner_rules_delivery", "capture_send_owner_rules_delivery", "capture_launch_goal_baseline", "dispatch_and_wait_for_effect", "execute_dispatched_command", "accepted_launch_agent", "capture_resume_source_state", "reject_undispatched_error", "settle_observer", "settle_unspawned_start", "settle_plugin_error", "settle_workspace_prepare_error"] },
   { stage = 2, what = "Fence Task dispatch before workspace preparation and native start. Use exact outbox identities and distinguish proven refusals from unknown effects. Keep legacy Agent command transitions.", refs = ["crates/eliot-daemon/src/router/command.rs:719", "crates/eliot-daemon/src/router/command.rs:2374", "crates/eliot-daemon/src/router/command.rs:2428", "crates/eliot-daemon/src/router/command.rs:2076"], symbols = ["prepare_start_workspace", "classify_start_result", "coordination_commit_error_state", "settle_unspawned_start"] },
   { stage = 3, what = "Replace the post-publish rejection hook with fenced Task admission/settlement evidence where applicable.", refs = ["crates/eliot-daemon/src/router/command.rs:1393"], symbols = ["note_command_rejection"] },
   { stage = 4, what = "The legacy command worker dispatches targetless local integration separately. Give Task publication its own Step-driven dispatch and recovery while preserving authorization and readback for retained Agent commands.", refs = ["crates/eliot-daemon/src/router/command.rs:1639-1642", "crates/eliot-daemon/src/router/command_verbs.rs:45"], symbols = ["execute_git_integrate_command"] },
@@ -3320,20 +3306,6 @@ src = "checked"
 edits = [
   { stage = 12, what = "P7a2: remove implicit parent-directory inheritance for ordinary writing children and use existing managed worktree creation. Keep parent Project/authority, chat behavior and deliberate switch handoff; read-only sharing needs an enforced capability.", refs = ["crates/eliot-daemon/src/router/hierarchy.rs:434-479", "crates/eliot-daemon/src/router/command_admission.rs:1152", "crates/eliot-daemon/src/router/command_admission.rs:1203-1216", "crates/eliot-daemon/src/router/command_admission.rs:1414-1426"], symbols = ["default_child_workspace", "inherit_launch_project_scope"] },
 { stage = 4, what = "Bind a derived child Workspace to its authorized parent source instead of requiring the two execution paths to match. Keep child snapshot comparison, inherited launch bounds and retained work-read authorization for the router's Agent child submission and read paths.", refs = ["crates/eliot-daemon/src/router/hierarchy.rs:199", "crates/eliot-daemon/src/router/hierarchy.rs:226", "crates/eliot-daemon/src/router/hierarchy.rs:279", "crates/eliot-daemon/src/router/hierarchy.rs:374", "crates/eliot-daemon/src/router/hierarchy.rs:442", "crates/eliot-daemon/src/router/hierarchy.rs:456", "crates/eliot-daemon/src/router/hierarchy.rs:605"], symbols = ["child_snapshot_within_parent", "inherit_child_launch_bounds", "check_agent_launch_authority", "default_child_workspace", "inherit_launch_project_scope", "authorize_retained_work_read"] }, { stage = 9, what = "Submit hierarchy changes through the writer and read command children from a committed snapshot.", refs = ["crates/eliot-daemon/src/router/hierarchy.rs:624", "crates/eliot-daemon/src/router/hierarchy.rs:660"], symbols = ["swarm_reparent", "command_children"] }]
-
-[[entry]]
-path = "crates/eliot-daemon/src/router/inference.rs"
-fate = "rewrite"
-stage = 0
-target = "security.md"
-take = "Windows-only/private profile сохраняются; отсутствующий файл даёт PowerShell login command, пустой/необычный файл и metadata IO дают адресный отказ; ошибка CLI остаётся Unknown без ложной auth-классификации; credential content и ACL не читаются/не меняются"
-why = "файл читает учётные данные Claude, это нарушает критерий этапа 0 (security.md, «Секреты»)"
-src = "checked"
-edits = [
-  { stage = 0, what = "сохранить replay до metadata, credentials_file только для непустого regular file; удалить ACL/read содержимого/credential_values/credentials_unavailable и вторую проверку с токенами; весь params проходит узкий payload matcher до admission", refs = ["crates/eliot-daemon/src/router/inference.rs:315-373"], symbols = ["credential_values", "credentials_file", "credentials_unavailable"] },
-  { stage = 12, what = "Use the neutral random token generator for Memory API credentials. Keep legacy Run registry and principal custody until the last executor retires.", refs = ["crates/eliot-daemon/src/router/inference.rs:184"], symbols = ["crate::scripts::auth::random_256_bit_token"] },
-  { stage = 9, what = "Use the writer for inference admission, outcome and retention, with committed snapshots for reads.", refs = ["crates/eliot-daemon/src/router/inference.rs:106", "crates/eliot-daemon/src/router/inference.rs:124", "crates/eliot-daemon/src/router/inference.rs:338-339", "crates/eliot-daemon/src/router/inference.rs:402", "crates/eliot-daemon/src/router/inference.rs:465", "crates/eliot-daemon/src/router/inference.rs:478", "crates/eliot-daemon/src/router/inference.rs:493-494", "crates/eliot-daemon/src/router/inference.rs:520", "crates/eliot-daemon/src/router/inference.rs:536-537", "crates/eliot-daemon/src/router/inference.rs:599-600", "crates/eliot-daemon/src/router/inference.rs:617", "crates/eliot-daemon/src/router/inference.rs:625", "crates/eliot-daemon/src/router/inference.rs:643", "crates/eliot-daemon/src/router/inference.rs:658-659", "crates/eliot-daemon/src/router/inference.rs:671", "crates/eliot-daemon/src/router/inference.rs:684-685", "crates/eliot-daemon/src/router/inference.rs:700", "crates/eliot-daemon/src/router/inference.rs:720-721", "crates/eliot-daemon/src/router/inference.rs:763-764", "crates/eliot-daemon/src/router/inference.rs:780-781", "crates/eliot-daemon/src/router/inference.rs:836-837"], symbols = ["inference_identity", "inference_credential", "inference_text", "run_inference", "run_inference_inner", "inference_get", "inference_write_get", "inference_high_water", "inference_list", "inference_retention", "inference_result_read", "inference_cancel", "inference_release", "cleanup_inference"] },
-]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/insertion_facts.rs"
@@ -3891,7 +3863,7 @@ path = "crates/eliot-daemon/src/scripts/auth.rs"
 fate = "donor"
 stage = 12
 target = "security.md"
-take = "move random_256_bit_token to a neutral module for Memory API; remove RunCredentialRegistry and SavedRunPrincipal only with the legacy Run engine, retaining registry/principal while Run executor remains"
+take = "move random_256_bit_token to a neutral module; remove RunCredentialRegistry and SavedRunPrincipal only with the legacy Run engine, retaining registry/principal while Run executor remains"
 why = "auth.rs contains both the reusable token generator and credentials required by the active Run executor; only the generator can move before Run removal"
 src = "checked"
 
@@ -4141,7 +4113,7 @@ fate = "keep"
 stage = 4
 target = "integrator.md"
 take = "Keep local content proofs and exact branch readback for cleanup and context-note callers."
-why = "Local evidence uses bounded Git observation. Fresh remote proof comes from the isolated cleanup transport."
+why = "Local evidence uses bounded Git observation. Read remote heads with the owner's Git login."
 src = "checked"
 edits = [
   { stage = 8, what = "Keep the ordinary Agent context consumer of the Git containment proof.", refs = ["crates/eliot-daemon/src/workspace_git/containment.rs:11"], symbols = ["prove_containment"] },
@@ -4341,16 +4313,6 @@ target = "runtime.md"
 take = "OrderedStop and bind_stop to native_lifecycle for the exact turn evidence used by stop_confirmed"
 why = "Antigravity supplies the ordered ACP turn evidence. Runtime also requires owned process exit and stream drain."
 src = "checked"
-
-[[entry]]
-path = "crates/eliot-plugin/src/text_inference.rs"
-fate = "rewrite"
-stage = 0
-target = "security.md"
-take = "общий CLI adapter сохраняет только имя файла входа для metadata; callback извлечения токенов и credential parse error удаляются"
-why = "metadata preflight требует имя файла; запрет относится к чтению содержимого и ACL, а не к имени"
-src = "checked"
-edits = [{ stage = 0, what = "оставить credentials_file как имя для metadata; удалить credentials_unavailable и credential_values", refs = ["crates/eliot-plugin/src/text_inference.rs:16-26"], symbols = ["credentials_file", "credentials_unavailable", "credential_values"] }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/turn_containment.rs"
@@ -4873,24 +4835,6 @@ stage = 7
 target = "task-controller.md"
 why = "иерархия дочерних возвращена; legacy-селекторы и привязка к Goal уходят"
 src = "checked"
-
-[[entry]]
-path = "crates/eliot-store/src/inference.rs"
-fate = "keep"
-stage = 0
-target = "decisions.md"
-take = "memory admission и общее пространство записи как есть"
-why = "Memory API (D-38) — внешний API памяти, к автоматам задач не относится; его admission остаётся в писателе Store, потому что писатель SQLite один"
-src = "reuse-map"
-
-[[entry]]
-path = "crates/eliot-store/src/inference/"
-fate = "keep"
-stage = 0
-target = "decisions.md"
-take = "fixed-window inventory и bounded retention inference как есть"
-why = "Memory API (D-38) сохраняется"
-src = "reuse-map"
 
 [[entry]]
 path = "crates/eliot-store/src/launch_queue.rs"
@@ -6182,16 +6126,6 @@ edits = [
   { stage = 12, what = "P8d4: ordinary Claude acknowledges the exact command and turn; only matching terminal evidence settles the existing Store command. Retain duplicate control suppression and bounded queue readback. Owner and idle handling stay unchanged.", refs = ["plugins/claude/src/host.rs:1616-1660", "plugins/claude/src/events/actor.rs:743-760", "plugins/claude/src/events/actor/terminal.rs:276-302", "crates/eliot-daemon/src/router/command.rs:1537-1543", "crates/eliot-daemon/src/router/command.rs:1607", "crates/eliot-daemon/src/router/command_verbs.rs:520-547", "crates/eliot-store/src/native_events.rs:345-507", "plugins/codex/src/host/agent_commands.rs:1018-1027"], symbols = ["interrupt_command", "turn_interrupt_status", "mark_interrupted", "acknowledge_interrupt", "execute_control_command", "execute_owner_interrupt"] },
   { stage = 0, what = "quota.read returns unsupported at host.rs:562 after removal of the standalone quota reader.", refs = ["plugins/claude/src/host.rs:562"] },
 ]
-
-[[entry]]
-path = "plugins/claude/src/inference.rs"
-fate = "rewrite"
-stage = 0
-target = "security.md"
-take = "текстовый inference через private CLI login; одно имя credential-файла остаётся metadata selector, токены не извлекаются"
-why = "inference.rs:16 и 39 берут accessToken/refreshToken из .credentials.json; security.md:17 относит это к нарушениям, backlog этап 0 требует вызов через вход CLI"
-src = "checked"
-edits = [{ stage = 0, what = "оставить credentials_file; убрать credentials_unavailable/credential_values и функцию извлечения accessToken/refreshToken; CLI вызов сохранить", refs = ["plugins/claude/src/inference.rs:12-39"], symbols = ["credential_values"] }]
 
 [[entry]]
 path = "plugins/claude/src/native/auth.rs"

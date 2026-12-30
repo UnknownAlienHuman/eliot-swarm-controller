@@ -479,16 +479,7 @@ and advisory claims reuse the existing API/router/Store; no second scheduler.
 
 ## Authority
 
-Principals are owner, current `agent:<id>#<generation>`, scoped automation and
-`memory_inference:<stable-client-id>`. Memory has only the
-[M1 inference surface](api.md#memory-one-shot-inference-m1-199), no Agent/control/
-coordination/config authority and no Owner/tokenless fallback. Only its current
-credential admits new mutations; exact own reads/retries survive bounded rotation
-overlap. Backup dependencies are authenticated Memory-owner assertions, serialized
-with its backup-set transitions; the controller stores no pins or physical backups.
-Current-credential old-call read/release after a post-promotion restart gates previous
-credential retirement. Missing/
-revoked identity rejects. An Agent's frozen profile `control` (self/tree/project,
+Principals are owner, current `agent:<id>#<generation>`, and scoped automation. An Agent's frozen profile `control` (self/tree/project,
 default self) governs its commands and reads: self reaches only itself, tree reaches
 its own subtree, and project reaches its frozen project authorization scope. The
 scope is the original launch label or the scope inherited from the parent. Recording

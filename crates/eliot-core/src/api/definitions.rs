@@ -125,7 +125,7 @@ pub fn process_profile_revision(
 fn process_inputs_digest(value: &serde_json::Value) -> Result<String> {
     let digest = crate::canonical_json_sha256(value)
         .map_err(|_| Error::new(ErrorCode::Internal, "profile metadata could not be encoded"))?;
-    Ok(super::inference::sha256_hex(&digest))
+    Ok(super::sha256_hex(&digest))
 }
 
 pub fn profile_metadata_digest(value: &serde_json::Value) -> Result<String> {
@@ -595,19 +595,17 @@ fn unverified_version() -> String {
 pub const NATIVE_DEFAULT_ROUTE_MODEL: &str = "native-default";
 
 pub fn default_legacy_account_id(harness: &str, account: &str) -> String {
-    let digest = super::inference::sha256_hex(format!("{harness}\0{account}").as_bytes());
+    let digest = super::sha256_hex(format!("{harness}\0{account}").as_bytes());
     format!("legacy-{digest}")
 }
 
 pub fn default_legacy_profile_account_id(harness: &str, profile: &str) -> String {
-    let digest = super::inference::sha256_hex(format!("{harness}\0{profile}").as_bytes());
+    let digest = super::sha256_hex(format!("{harness}\0{profile}").as_bytes());
     format!("profile-{digest}")
 }
 
 pub fn seeded_profile_route_id(harness: &str, profile: &str, account: &str, model: &str) -> String {
-    let digest = super::inference::sha256_hex(
-        format!("{harness}\0{profile}\0{account}\0{model}").as_bytes(),
-    );
+    let digest = super::sha256_hex(format!("{harness}\0{profile}\0{account}\0{model}").as_bytes());
     format!("profile-route-{digest}")
 }
 
@@ -673,8 +671,7 @@ impl RoutesDefinition {
             return;
         }
         let id = if native_default {
-            let digest =
-                super::inference::sha256_hex(format!("{harness}\0{profile}\0{account}").as_bytes());
+            let digest = super::sha256_hex(format!("{harness}\0{profile}\0{account}").as_bytes());
             format!("legacy-route-{digest}")
         } else if valid_id(profile)
             && self.route.iter().all(|route| {

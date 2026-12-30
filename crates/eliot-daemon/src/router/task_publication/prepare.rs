@@ -111,21 +111,8 @@ impl Router {
         {
             return Ok(());
         }
-        // The publisher may settle and clean its own view during speculation.
-        let view = Ulid::generate().to_string();
-        let result = async {
-            let mut git = PublicationGit::open_cleanup(
-                &self.inner.data_root,
-                &view,
-                &step.transport,
-                shutdown,
-            )
-            .await?;
-            git.rebuild_member(&step, &candidate, parent).await
-        }
-        .await;
-        self.cleanup_publication_view(&view);
-        if let Merge::Clean(input) = result?
+        let mut git = PublicationGit::open(&step.transport, shutdown).await?;
+        if let Merge::Clean(input) = git.rebuild_member(&step, &candidate, parent).await?
             && let Some(entry) = self.previews().entries.get_mut(repo)
             && entry.step == id
         {
@@ -322,13 +309,11 @@ impl Router {
             .await?
             .0
             .begin_integration_preparation(&step.id, now_ms())?;
-        let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
-        let before = git.qualify_target().await?;
-        let base = if step.candidate.base == before {
-            before
-        } else {
-            git.fetch_tip().await?
-        };
+        let mut git = PublicationGit::open(&step.transport, shutdown.clone()).await?;
+        let base = git.qualify_target().await?;
+        if step.candidate.base != base {
+            git.fetch(&base).await?;
+        }
         let members = match self
             .stack_ready_prefix(step, &mut git, &base, &shutdown)
             .await
@@ -350,7 +335,6 @@ impl Router {
                 .0
                 .record_integration_current_base(&step.id, &next, &base, now_ms())?;
             self.publish_locked(&events);
-            self.cleanup_publication_view(&step.id);
             return Ok(successor.map_or(PublicationProgress::Idle, PublicationProgress::NextStep));
         }
         let rebuild = if let Some((_, _, tip)) = members.last() {
@@ -377,7 +361,6 @@ impl Router {
                         )
                         .await?;
                     self.publish_locked(&events);
-                    self.cleanup_publication_view(&step.id);
                     return Ok(PublicationProgress::Idle);
                 }
             };
@@ -484,7 +467,6 @@ impl Router {
                     {
                         return Ok(PublicationProgress::CheckReady);
                     }
-                    self.cleanup_publication_view(&step.id);
                     break;
                 }
             };
@@ -552,7 +534,6 @@ impl Router {
                             )
                         });
                         self.publish_locked(&events);
-                        self.cleanup_publication_view(&step.id);
                         if let Some(id) = successor {
                             return Ok(PublicationProgress::NextStep(id));
                         }

@@ -64,7 +64,7 @@ pub(super) fn dispatch_tx(
         return dispatch_targetless_tx(tx, id, command, now, events, "targetless action");
     }
     let verb = command.command.verb.as_str();
-    if matches!(verb, "git.fetch" | "git.integrate") {
+    if verb == "git.integrate" {
         if command.command.selector.is_some() {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -84,22 +84,9 @@ pub(super) fn dispatch_tx(
                 "stored Git command has an Agent binding",
             ));
         }
-        let common_dir = match verb {
-            "git.fetch" => {
-                let frozen = projects::decode_frozen_git_fetch(&command.command.args)?;
-                projects::validate_git_fetch_intent_tx(tx, &command.command.principal, &frozen)?;
-                frozen.common_dir
-            }
-            _ => {
-                let frozen = projects::decode_frozen_git_integrate(&command.command.args)?;
-                projects::validate_git_integrate_intent_tx(
-                    tx,
-                    &command.command.principal,
-                    &frozen,
-                )?;
-                frozen.common_dir
-            }
-        };
+        let frozen = projects::decode_frozen_git_integrate(&command.command.args)?;
+        projects::validate_git_integrate_intent_tx(tx, &command.command.principal, &frozen)?;
+        let common_dir = frozen.common_dir;
         projects::validate_project_command_dispatch_tx(tx, command)?;
         if repo_git_write_conflicts_tx(tx, id, &common_dir)? {
             super::queue_repository_write_tx(tx, command, now, events)?;

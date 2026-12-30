@@ -268,7 +268,6 @@ impl Router {
         self.check_cleanup_worker_shutdown()?;
         let shutdown = self.operation_cancellation_receiver();
         let listing = crate::git_actions::run_cleanup_transport(
-            &self.inner.data_root,
             &sweep.checkout,
             "origin",
             &sweep.endpoint,
@@ -351,19 +350,18 @@ impl Router {
                 "Remote publication identity changed",
             )
         };
-        if let Some(old) = &row.removal {
-            if !sender_closed(
+        if let Some(old) = &row.removal
+            && !sender_closed(
                 old,
                 row.boot.as_deref().ok_or_else(changed)?,
                 row.armed,
                 row.process.as_ref(),
-            )? {
-                return Err(failed(Error::new(
-                    ErrorCode::Unknown,
-                    "Previous Git sender is still active",
-                )));
-            }
-            task_publication::cleanup(root, old);
+            )?
+        {
+            return Err(failed(Error::new(
+                ErrorCode::Unknown,
+                "Previous Git sender is still active",
+            )));
         }
         let (scope, frozen, github) = if let Some(remote) = &row.remote {
             (None, self.agent_cleanup_transport(row, remote).await?, None)
@@ -395,134 +393,115 @@ impl Router {
             .ok_or_else(changed)?;
         let policy = Arc::new(eliot_core::SecretPolicy::default());
         let shutdown = self.operation_cancellation_receiver();
-        let mut git = PublicationGit::open_cleanup(root, &id, &frozen, shutdown.clone()).await?;
-        let mut sending = false;
-        let result = async {
-            let observed = git.remote_tip(&row.reference).await?;
-            if observed.as_ref().is_some_and(|oid| oid != &row.oid) {
-                return Err(GitRemovalFailure::ForeignTip(changed()));
-            }
-            let closing = row
-                .pr
-                .zip(row.repository_id)
-                .map(|(number, repo)| (number, repo, None));
-            if row.kind == "pull_request" && closing.is_none() {
-                return Err(changed().into());
-            }
-            let read_pr = async || {
-                let gh = github.as_ref().ok_or_else(changed)?;
-                task_publication::read_cleanup_pr(
-                    gh,
-                    &frozen,
-                    head,
-                    &row.oid,
-                    closing,
-                    &policy,
-                    shutdown.clone(),
-                )
-                .await
-            };
-            if github.is_some() {
-                match (row.pr, read_pr().await?) {
-                    (Some(_), None) => return Ok(()),
-                    (expected, found) if expected != found => {
-                        return Err(GitRemovalFailure::ForeignTip(changed()));
-                    }
-                    _ => {}
+        let mut git = PublicationGit::open(&frozen, shutdown.clone()).await?;
+        let observed = git.remote_tip(&row.reference).await?;
+        if observed.as_ref().is_some_and(|oid| oid != &row.oid) {
+            return Err(GitRemovalFailure::ForeignTip(changed()));
+        }
+        let closing = row
+            .pr
+            .zip(row.repository_id)
+            .map(|(number, repo)| (number, repo, None));
+        if row.kind == "pull_request" && closing.is_none() {
+            return Err(changed().into());
+        }
+        let read_pr = async || {
+            let gh = github.as_ref().ok_or_else(changed)?;
+            task_publication::read_cleanup_pr(
+                gh,
+                &frozen,
+                head,
+                &row.oid,
+                closing,
+                &policy,
+                shutdown.clone(),
+            )
+            .await
+        };
+        if github.is_some() {
+            match (row.pr, read_pr().await?) {
+                (Some(_), None) => return Ok(()),
+                (expected, found) if expected != found => {
+                    return Err(GitRemovalFailure::ForeignTip(changed()));
                 }
+                _ => {}
             }
-            if row.pr.is_none() && observed.is_none() {
-                return Ok(());
-            }
-            if let Some(remote) = &row.remote {
-                let (protected, _) = crate::git_actions::containment::branch_default(
-                    root,
-                    &row.repo,
-                    remote,
-                    &frozen.endpoint,
-                    Some(shutdown.clone()),
-                )
-                .await?;
-                if protected == head {
-                    return Err(failed(Error::new(
-                        ErrorCode::NotAllowed,
-                        "Protected remote branch",
-                    )));
-                }
-            } else {
-                git.qualify_hardened(eliot_store::IntegrationPhase::BranchPlanned, policy.clone())
-                    .await?;
-            }
-            if row.kind == "remote_branch" && row.task.is_some() {
-                let hold = shutdown.clone();
-                crate::workspace_git::branch_retirement::ensure_task_tip_held(
-                    row,
-                    hold,
-                    || async {
-                        self.inner
-                            .store
-                            .record_task_tip_archive(row)
-                            .await
-                            .map(|_| ())
-                    },
-                )
-                .await?;
-            }
-            authorize().await?;
-            sending = true;
-            let lease = IntegrationLease::for_resource(&self.inner.store, &id);
-            let absent = if let Some(number) = row.pr {
-                let gh = github.as_ref().ok_or_else(changed)?;
-                task_publication::close_cleanup_pr(
-                    gh,
-                    number,
-                    &frozen.canonical_checkout,
-                    &policy,
-                    shutdown.clone(),
-                    lease,
-                )
-                .await?;
-                sending = false;
-                read_pr().await?.is_none()
-            } else {
-                let reply = git
-                    .delete_branch(
-                        scope.as_ref(),
-                        &row.reference,
-                        &row.oid,
-                        lease,
-                        policy.clone(),
-                    )
-                    .await?;
-                if reply == PushReply::Unsettled {
-                    return Err(failed(Error::new(
-                        ErrorCode::Unknown,
-                        "Git sender custody is unsettled",
-                    )));
-                }
-                sending = false;
-                git.remote_tip(&row.reference).await?.is_none()
-            };
-            if !absent {
+        }
+        if row.pr.is_none() && observed.is_none() {
+            return Ok(());
+        }
+        if let Some(remote) = &row.remote {
+            let (protected, _) = crate::git_actions::containment::branch_default(
+                &row.repo,
+                remote,
+                &frozen.endpoint,
+                Some(shutdown.clone()),
+            )
+            .await?;
+            if protected == head {
                 return Err(failed(Error::new(
-                    ErrorCode::RemoteCheckFailed,
-                    "Publication removal not confirmed",
+                    ErrorCode::NotAllowed,
+                    "Protected remote branch",
                 )));
             }
-            Ok(())
         }
-        .await;
-        if !sending {
-            task_publication::cleanup(root, &id);
+        if row.kind == "remote_branch" && row.task.is_some() {
+            let hold = shutdown.clone();
+            crate::workspace_git::branch_retirement::ensure_task_tip_held(row, hold, || async {
+                self.inner
+                    .store
+                    .record_task_tip_archive(row)
+                    .await
+                    .map(|_| ())
+            })
+            .await?;
         }
-        result
+        authorize().await?;
+        let lease = IntegrationLease::for_resource(&self.inner.store, &id);
+        let absent = if let Some(number) = row.pr {
+            let gh = github.as_ref().ok_or_else(changed)?;
+            task_publication::close_cleanup_pr(
+                gh,
+                number,
+                &frozen.canonical_checkout,
+                &policy,
+                shutdown.clone(),
+                lease,
+            )
+            .await?;
+            read_pr().await?.is_none()
+        } else {
+            let reply = git
+                .delete_branch(
+                    scope.as_ref(),
+                    &row.reference,
+                    &row.oid,
+                    lease,
+                    policy.clone(),
+                )
+                .await?;
+            if reply == PushReply::Unsettled {
+                return Err(failed(Error::new(
+                    ErrorCode::Unknown,
+                    "Git sender custody is unsettled",
+                )));
+            }
+            git.remote_tip(&row.reference).await?.is_none()
+        };
+        if !absent {
+            return Err(failed(Error::new(
+                ErrorCode::RemoteCheckFailed,
+                "Publication removal not confirmed",
+            )));
+        }
+        Ok(())
     }
 
     async fn agent_cleanup_transport(
         &self,
         row: &eliot_store::GitResource,
         remote: &str,
-    ) -> std::result::Result<FrozenGitFetch, GitRemovalFailure> {
+    ) -> std::result::Result<PublicationTarget, GitRemovalFailure> {
         // Frozen-vs-live divergence means someone else owns this head now.
         let changed = || {
             GitRemovalFailure::ForeignTip(Error::new(
@@ -551,20 +530,12 @@ impl Router {
         {
             return Err(changed());
         }
-        Ok(FrozenGitFetch {
+        Ok(PublicationTarget {
             repository: artifact.project.clone(),
             registration_revision: 0,
             canonical_checkout: row.repo.clone(),
             common_dir: row.common.clone(),
-            remote: remote.to_owned(),
             endpoint,
-            source_ref: row.reference.clone(),
-            advertised_oid: row.oid.clone(),
-            tracking_ref: format!("refs/remotes/{remote}/{}", branch.branch),
-            expected_old_oid: Some(row.oid.clone()),
-            legacy_timeout_ms: (),
-            credential_helper: None,
-            hardened: None,
         })
     }
 

@@ -79,7 +79,7 @@ fn visible(method: &Method, principal: &Principal) -> bool {
             | Principal::Agent { .. }
             | Principal::Attempt(..)
             | Principal::RemoteAccess(..)
-    ) && super::auth::authorize_rpc_method(principal, method.name, Some(method)).is_ok()
+    ) && super::auth::authorize_rpc_method(principal, Some(method)).is_ok()
 }
 
 fn grant_documentation<'a>(text: &'a str, principal: &Principal) -> Cow<'a, str> {
@@ -197,7 +197,7 @@ impl Router {
         let current = self.discovery_principal(principal, "api.methods")?;
         let principal = current.as_ref();
         if request.include_schemas {
-            super::auth::authorize_rpc_method(principal, "api.help", method("api.help"))?;
+            super::auth::authorize_rpc_method(principal, method("api.help"))?;
         }
         let query = request.query.as_deref().unwrap_or("");
         let (manager_tasks, decisions) = self.local_manager_methods(principal)?;
@@ -435,7 +435,7 @@ impl Router {
                 && is_mutation_id_method(method.name)
             {
                 "Supply and retain a fresh ULID in id before sending. To recover a lost reply, resend the identical payload with that same id.".to_owned()
-            } else if full || method.name.starts_with("inference.") {
+            } else if full {
                 mutation_id_help(method).to_owned()
             } else if is_mutation_id_method(method.name) {
                 "Direct callers supply a fresh ULID in id. MCP can mint one. Reuse the same id for exact retries.".to_owned()
@@ -461,8 +461,6 @@ fn mutation_id_help(method: &Method) -> &'static str {
         } else {
             "Verify the operation's outcome before retrying."
         }
-    } else if method.name.starts_with("inference.") {
-        "Supply a caller-retained literal ULID before send; do not omit it. After a lost reply retry with that same id and identical semantic payload, or read inference.write.get. Never allocate another id to recover an uncertain mutation."
     } else {
         "id is optional on MCP: omit it and the server mints a ULID and returns it in the reply; retry with that same id. Otherwise supply a fresh caller-retained ULID in id before the first write. Retry only with that same id, principal, method and identical semantic payload. Never mint another id after an uncertain outcome; read back the retained result. The example id is illustrative; replace it for a new write."
     }

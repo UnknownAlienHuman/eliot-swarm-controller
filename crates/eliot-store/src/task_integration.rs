@@ -38,7 +38,7 @@ use super::tasks::{
 };
 use super::*;
 use eliot_core::api::{
-    ExternalCiCheck, FrozenGitFetch, ProjectGitHubCliView, ProjectGitPublicationView,
+    ExternalCiCheck, ProjectGitHubCliView, ProjectGitPublicationView, PublicationTarget,
     SecretScanKey, TaskControlResponse, TaskDefinition, TaskPublicationMode, TaskResult,
     TaskStatus, TaskVerdictSubject,
 };
@@ -74,7 +74,7 @@ pub struct TaskPublicationCandidate {
 
 pub struct PreparedIntegrationRebuild {
     id: String,
-    transport: FrozenGitFetch,
+    transport: PublicationTarget,
     head: TaskPublicationCandidate,
     input: String,
     rebuild: IntegrationRebuildInput,
@@ -84,7 +84,7 @@ pub struct TaskIntegrationStep {
     pub id: String,
     pub phase: IntegrationPhase,
     pub candidate: TaskPublicationCandidate,
-    pub transport: FrozenGitFetch,
+    pub transport: PublicationTarget,
     pub new_oid: Option<String>,
     pub rebuild: Option<IntegrationRebuildInput>,
     rebuild_checks: Vec<String>,
@@ -377,10 +377,9 @@ impl TaskPublicationWork {
 }
 
 pub struct TaskPushTarget<'a> {
-    pub transport: &'a FrozenGitFetch,
+    pub transport: &'a PublicationTarget,
     pub old_oid: &'a str,
     pub origin_tree: &'a str,
-    pub hardened_receipt: Option<&'a str>,
 }
 
 impl Store {
@@ -535,8 +534,7 @@ impl Store {
             {
                 return Ok(Vec::new());
             }
-            let mut transport = head.transport;
-            transport.advertised_oid.clone_from(&candidate.base);
+            let transport = head.transport;
             transport.validate()?;
             verify_admission(tx, candidate, &transport)?;
             let started = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationStarted)?;
@@ -555,7 +553,7 @@ impl Store {
         &mut self,
         id: &str,
         candidate: &TaskPublicationCandidate,
-        transport: &FrozenGitFetch,
+        transport: &PublicationTarget,
         wake_ticket: Option<i64>,
         now: i64,
     ) -> Result<Option<Event>> {
@@ -569,11 +567,7 @@ impl Store {
                 return Ok(None);
             }
             let state = load_task_execution_state_on(tx, task)?;
-            if current_candidate(tx, task)? != *candidate
-                || head.is_none()
-                || transport.advertised_oid != candidate.base
-                || transport.source_ref != "refs/heads/main"
-            {
+            if current_candidate(tx, task)? != *candidate || head.is_none() {
                 return Err(stale("Candidate changed before planning"));
             }
             verify_admission(tx, candidate, transport)?;
@@ -844,16 +838,13 @@ impl Store {
                 stack.tree.clone_from(&rebuild.tree);
                 stack.commit.clone_from(&rebuild.commit);
                 stack.train.as_mut().expect("train").checked=Some(step.rebuild_checks.clone());
-                let mut target = step.transport.clone();
-                target.advertised_oid.clone_from(&stack.base);
-                target.validate()?;
                 let next=ulid::Ulid::generate().to_string();
                 let kind=match publication_policy(tx,&step)?.task_publication {
                     TaskPublicationMode::Main=>"push_main",
                     _=>"push_branch",
                 };
                 advance(tx, StepFrom::LocalSending, "done", "outcome='train_checked',updated_at=?2", params![id, now])?;
-                insert_step(tx,&next,kind,&stack,&target,Some(&stack.commit),now)?;
+                insert_step(tx,&next,kind,&stack,&step.transport,Some(&stack.commit),now)?;
                 return Ok((Vec::new(),Some(next)));
             }
             let carries = !checked.is_empty() && rebuild.same_patch();
@@ -961,10 +952,6 @@ impl Store {
             if step.phase != IntegrationPhase::PushPlanned
                 || &step.transport != qualified.transport
                 || step.candidate.base != qualified.old_oid
-                || step.transport.hardened.is_some() != qualified.hardened_receipt.is_some()
-                || qualified.hardened_receipt.is_some_and(|receipt| {
-                    receipt.len() != 64 || !receipt.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
                 || step.new_oid.as_deref() != Some(scan.tip.as_str())
                 || step.candidate.base != scan.base
                 || step.candidate.tree != scan.tree
@@ -981,9 +968,6 @@ impl Store {
                 "old_oid":qualified.old_oid,
                 "tree":qualified.origin_tree,
             });
-            if let Some(receipt) = qualified.hardened_receipt {
-                admissions["hardened_github"] = json!(receipt);
-            }
             if step.candidate.train_len().unwrap_or(1) == 1
                 && qualified.origin_tree == step.candidate.tree
             {
@@ -1345,7 +1329,7 @@ fn insert_step(
     id: &str,
     kind: &str,
     input: &TaskPublicationCandidate,
-    transport: &FrozenGitFetch,
+    transport: &PublicationTarget,
     new_oid: Option<&str>,
     now: i64,
 ) -> Result<()> {
@@ -1456,7 +1440,7 @@ fn publication_removal_on(conn: &Connection, row: &GitResource) -> Result<Public
         .ok_or_else(||stale("Publication custody or cleanup approval is missing"))?;
     let scope: CommandScope = decode_step(&raw.0)?;
     scope.validate()?;
-    let transport: FrozenGitFetch = decode_step(&raw.1)?;
+    let transport: PublicationTarget = decode_step(&raw.1)?;
     if scope.task != task
         || (row.reference
             != format!(
@@ -1521,7 +1505,7 @@ pub fn can_park_missing_cleanup_registration(row: &GitResource) -> bool {
 pub enum PublicationRemovalRead {
     Ready(
         CommandScope,
-        Box<FrozenGitFetch>,
+        Box<PublicationTarget>,
         Option<ProjectGitHubCliView>,
     ),
     RegistrationMissing {
@@ -1530,7 +1514,13 @@ pub enum PublicationRemovalRead {
 }
 
 impl PublicationRemovalRead {
-    fn require_ready(self) -> Result<(CommandScope, FrozenGitFetch, Option<ProjectGitHubCliView>)> {
+    fn require_ready(
+        self,
+    ) -> Result<(
+        CommandScope,
+        PublicationTarget,
+        Option<ProjectGitHubCliView>,
+    )> {
         match self {
             Self::Ready(scope, transport, github) => Ok((scope, *transport, github)),
             Self::RegistrationMissing { .. } => Err(publication_registration_unavailable()),
@@ -1576,7 +1566,11 @@ impl Store {
     pub fn publication_removal(
         &self,
         row: &GitResource,
-    ) -> Result<(CommandScope, FrozenGitFetch, Option<ProjectGitHubCliView>)> {
+    ) -> Result<(
+        CommandScope,
+        PublicationTarget,
+        Option<ProjectGitHubCliView>,
+    )> {
         self.publication_removal_read(row)?.require_ready()
     }
 
@@ -1653,7 +1647,7 @@ impl Store {
     pub fn plan_task_checkpoint(
         &mut self,
         input: &TaskCheckpointInput,
-        transport: &FrozenGitFetch,
+        transport: &PublicationTarget,
         tip: &str,
         now: i64,
     ) -> Result<bool> {
@@ -2339,7 +2333,7 @@ fn checkpoint_scan_matches(step: &TaskCheckpointStep, key: &SecretScanKey) -> bo
 pub(crate) fn checkpoint_owns_old_tip(
     conn: &Connection,
     owner: &CommandScope,
-    current: &FrozenGitFetch,
+    current: &PublicationTarget,
     head: &str,
     observed: &str,
 ) -> Result<bool> {

@@ -1045,23 +1045,6 @@ fn check_settle_verb_guards(
             ));
         }
     }
-    if record.command.verb == "git.fetch" && state == CommandState::Applied {
-        let frozen = projects::decode_frozen_git_fetch(&record.command.args)?;
-        let value = outcome.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::Invalid,
-                "applied git.fetch requires verified ref readback",
-            )
-        })?;
-        let outcome =
-            serde_json::from_value::<core::api::GitFetchOutcome>(value.clone()).map_err(|_| {
-                Error::new(
-                    ErrorCode::Invalid,
-                    "applied git.fetch readback is malformed",
-                )
-            })?;
-        outcome.validate_for(&frozen)?;
-    }
     if is_attachment_verb(record.command.verb.as_str()) && state == CommandState::Applied {
         return Err(Error::new(
             ErrorCode::NotAllowed,

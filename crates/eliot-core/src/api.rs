@@ -1,6 +1,13 @@
 //! Shared public API DTOs for events, views, reads and mutations. Authorization,
 //! admission and effect handling remain in the Router and Store.
 
+pub use crate::canonical::sha256_hex;
+
+// The desktop trigger editor imports this digest by its old path.
+pub mod inference {
+    pub use super::sha256_hex;
+}
+
 pub(crate) mod agent_lifecycle;
 pub use agent_lifecycle::*;
 mod agent_requests;
@@ -85,20 +92,19 @@ pub use agent_views::{
     CommandWithoutDispatcherStatus, CrashMarker, DaemonBuildIdentity, DaemonHealthSummary,
     DaemonPanicTestResponse, DaemonSidebarResponse, DaemonStatusResponse, DiagnoseResponse,
     DiagnoseStep, DiskUsageDirectory, DiskUsageView, DrainReport, GitCheckpointState,
-    GitCheckpointView, GitCheckpointWithheld, GitCredentialHelper, GitHubAppCredential,
-    HardenedGitHubPublication, MAX_DIAGNOSE_ATTENTION_STEPS, MAX_DIAGNOSE_MESSAGE_CHARS,
-    MAX_DIAGNOSE_STEPS, MAX_DIAGNOSE_SUMMARY_CHARS, MAX_PATCH_DIGEST_OUTSIDE_CLAIMS,
-    MAX_PATCH_DIGEST_PATH_BYTES, NativeDiagnosticCounts, NativeNotice, NativeNoticeKind,
-    OwnedProcessKind, OwnedProcessSummary, OwnerRulesDeliveryMethod, OwnerRulesDeliveryStatus,
-    OwnerRulesDeliveryView, PROCESS_CURSOR_MAX_BYTES, PROJECT_POLICY_OPT_OUT_REASON_MAX_BYTES,
-    PROJECT_POLICY_OPTOUTS_MAX, PatchDigestFile, ProcessPageCursor, ProjectCheckoutView,
-    ProjectDiscoverResponse, ProjectGitHubCliView, ProjectGitPublicationView, ProjectGitView,
-    ProjectPolicyOptOutView, ProjectPolicyUsageView, ProjectRegistrationView,
-    RetainedUnknownSummary, RetentionView, RunningTurnSummary, SourceOwner, SourceState,
-    StatusBlocker, TaskPublicationMode, UnsettledCommandSummary, WorkerTaskHealth,
-    WorkerTaskStatus, WorkspaceCustodyView, activity_state_name, agent_state_name,
-    agent_status_line, diagnosis_reason, process_state_name, repository_name_from_url,
-    sanitize_project_policy_opt_out_reason, stats_coverage_name,
+    GitCheckpointView, GitCheckpointWithheld, MAX_DIAGNOSE_ATTENTION_STEPS,
+    MAX_DIAGNOSE_MESSAGE_CHARS, MAX_DIAGNOSE_STEPS, MAX_DIAGNOSE_SUMMARY_CHARS,
+    MAX_PATCH_DIGEST_OUTSIDE_CLAIMS, MAX_PATCH_DIGEST_PATH_BYTES, NativeDiagnosticCounts,
+    NativeNotice, NativeNoticeKind, OwnedProcessKind, OwnedProcessSummary,
+    OwnerRulesDeliveryMethod, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView,
+    PROCESS_CURSOR_MAX_BYTES, PROJECT_POLICY_OPT_OUT_REASON_MAX_BYTES, PROJECT_POLICY_OPTOUTS_MAX,
+    PatchDigestFile, ProcessPageCursor, ProjectCheckoutView, ProjectDiscoverResponse,
+    ProjectGitHubCliView, ProjectGitPublicationView, ProjectGitView, ProjectPolicyOptOutView,
+    ProjectPolicyUsageView, ProjectRegistrationView, RetainedUnknownSummary, RetentionView,
+    RunningTurnSummary, SourceOwner, SourceState, StatusBlocker, TaskPublicationMode,
+    UnsettledCommandSummary, WorkerTaskHealth, WorkerTaskStatus, WorkspaceCustodyView,
+    activity_state_name, agent_state_name, agent_status_line, diagnosis_reason, process_state_name,
+    repository_name_from_url, sanitize_project_policy_opt_out_reason, stats_coverage_name,
     valid_project_policy_opt_out_reason,
 };
 pub use config_views::{
@@ -132,9 +138,8 @@ pub use coordination::{
     parse_var_scope,
 };
 pub use git::{
-    AgentDiffRequest, AgentDiffResponse, FrozenGitFetch, GitDiffFile, GitDiffSource,
-    GitFetchDefinitionArgs, GitFetchOutcome, HardenedGitHubBinding, MAX_DIFF_TEXT_BYTES,
-    MAX_DIFF_TEXT_FILES, MAX_DIFF_TEXT_HUNKS, is_git_oid, valid_diff_path,
+    AgentDiffRequest, AgentDiffResponse, GitDiffFile, GitDiffSource, MAX_DIFF_TEXT_BYTES,
+    MAX_DIFF_TEXT_FILES, MAX_DIFF_TEXT_HUNKS, PublicationTarget, is_git_oid, valid_diff_path,
 };
 pub use git_integrate::{
     FrozenGitIntegrate, GitIntegrateBranchPin, GitIntegrateCaller, GitIntegrateCheckClassification,
@@ -556,8 +561,6 @@ fn event_wait_ms<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<u64, D::Error> {
     Ok(u64::deserialize(deserializer)?.min(MAX_WAIT_MS))
 }
-
-pub mod inference;
 
 mod project_broadcast;
 pub use project_broadcast::*;

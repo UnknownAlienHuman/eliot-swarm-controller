@@ -87,7 +87,7 @@ impl Router {
         }
         let root = &self.inner.data_root;
         let cargo = if run.shared_cargo {
-            let key = eliot_core::api::inference::sha256_hex(
+            let key = eliot_core::api::sha256_hex(
                 eliot_core::workspace_path_key(input.common_dir).as_bytes(),
             );
             // The target mutex is FIFO. Initial waiters already ahead of a

@@ -51,7 +51,7 @@ config.toml without config_version uses version 1. Additive settings keep that v
 | Определение | Минимальные поля и семантика |
 | --- | --- |
 | Project | id, canonical common-dir, main ref, publish remote (необязателен до назначения change), workflow id, policy. Разные path одного common-dir не создают независимых интеграторов |
-| ProjectPolicy | security_mode = local (по умолчанию) или hardened; write_scope; разрешённые check/setup команды; ограничения сети только если явно включены. Настройки публикуемой ветки принадлежат владельцу |
+| ProjectPolicy | write_scope; разрешённые check/setup команды. Настройки публикуемой ветки принадлежат владельцу |
 | Account | id, max_live, reserve; id един в пределах Store/data-dir и используется всеми его проектами/routes. Один id связывает явно выбранный владельцем общий quota/billing principal, включая разные harness; разные одноимённые legacy accounts не объединяются автоматически. Это лимит пользователя, а не извлечённая квота подписки |
 | Route | id, harness, model, account, priority, fallback. Native login и external API-key route различаются без обращения к quota.read |
 | ProcessProfile | id, executable, args, cwd policy, явные имена разрешённого env, требуемые возможности custody; id и принятая ревизия закрепляются при запуске. Разрешённые значения native login остаются у харнесса |
@@ -73,11 +73,11 @@ Stage 12 trigger format and acceptance are in `crates/eliot-core/src/api/definit
 Trigger feedback limitation on main `f0814bc8`: `crates/eliot-daemon/src/router/triggers.rs:331`, `crates/eliot-store/src/trigger_checkpoints.rs:251`, `crates/eliot-store/src/tasks.rs:796` and `crates/eliot-store/src/coordination.rs:2362`.
 | Grant | rev, principal=(iss, sub), projects, methods, expires_utc. Только owner изменяет; default deny для remote, local owner не требует Grant |
 
-Конкретная регистрация локального Project не требует App, ruleset, отдельного пользователя ОС, JWKS или сетевого фильтра. Doctor сообщает состояние каждой выбранной возможности; необязательная возможность со статусом unsupported не блокирует работу остальных. Hardened выбирается явно, с проверенной реализацией его ограничений на данной ОС ([security.md](security.md)).
+Публикация использует обычный Git login владельца. Снятые с поддержки параметры Git игнорируются.
 
 В первой версии публикация change использует один Git remote/ref. Remote может указывать на локальный bare-репозиторий: сеть, GitHub и App для этого не нужны. Без publish target доступны регистрация, report и обычный чат; admission change до claim возвращает `invalid` с причиной `missing_publish_target` и способом настройки. Такой результат нельзя выдавать за завершённое изменение main. Обновление checked-out main напрямую без remote отложено: оно требует отдельного восстановления ref/index/рабочего дерева и не подменяется небезопасным update-ref. `origin/main` в контрактах — сокращение выбранного remote/main ref, а не жёстко заданное имя.
 
-`projects.<project>.git.publication.task_publication` defaults to `main`. Choose `branch` to publish the prepared OID to the Task-owned branch on the approved origin before the main step, or `pull_request` to also create or update the PR through the approved `github_cli` repository and base. Both use separate journal admissions. The main step still requires its own Gate and evidence. Hardened publication supports `main` and `pull_request` with the approved GitHub CLI user login. The owned branch and PR use the hardened policy for PR publication. The main step qualifies separately for an exact expected-old update.
+`projects.<project>.git.publication.task_publication` defaults to `main`. `branch` first publishes the prepared OID to the Task branch. `pull_request` also creates or updates a PR through `github_cli`. The main push requires its own checks and expected-old lease. Remote readback settles a lost reply.
 
 An accepted workflow can require external CI only for named projects. Under `[external_ci.<project>.<check>]`, set `kind` to `check_run` or `commit_status` and `name` to the GitHub check name or status context. An optional positive `producer_id` selects the GitHub App for a check run or the creator for a commit status. The project must publish an owned branch and select an approved GitHub repository. External CI waits until it reports Passed or Failed; polling uses a fixed 60-second interval.
 
@@ -106,7 +106,7 @@ path = "C:/work/eliot"          # пример; canonical common-dir прове�
 profiles = ["sol", "muse"]      # пример; имена из раздела profiles
 actions = ["launch", "send"]
 
-[cloud_mcp]                     # по умолчанию выключен; независим от local/hardened Project
+[cloud_mcp]                     # по умолчанию выключен; независим от local Project
  enabled = false
  tunnel_config_source = "local"
  origin_port = 3617

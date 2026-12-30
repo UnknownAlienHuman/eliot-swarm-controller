@@ -320,7 +320,11 @@ impl Store {
         read_step(&self.connection, id)
     }
 
-    pub fn verify_integration_target(&self, task: &str, transport: &FrozenGitFetch) -> Result<()> {
+    pub fn verify_integration_target(
+        &self,
+        task: &str,
+        transport: &PublicationTarget,
+    ) -> Result<()> {
         self.ensure_committed_reads()?;
         let summary = task_summary(&self.connection, task)?;
         verify_publication_target(&self.connection, &summary.project_id, transport)?;
@@ -469,7 +473,7 @@ pub(super) fn queued_publication_ticket_on(conn: &Connection, task: &str) -> Res
 pub(super) fn verify_admission(
     conn: &Connection,
     candidate: &TaskPublicationCandidate,
-    transport: &FrozenGitFetch,
+    transport: &PublicationTarget,
 ) -> Result<Value> {
     if let Some(train) = &candidate.train {
         return train.verify(conn, candidate, transport);
@@ -480,7 +484,7 @@ pub(super) fn verify_admission(
 pub(super) fn verify_source_admission(
     conn: &Connection,
     candidate: &TaskPublicationCandidate,
-    transport: &FrozenGitFetch,
+    transport: &PublicationTarget,
 ) -> Result<Value> {
     crate::cleanup::require_workspace_unreserved(conn, &transport.canonical_checkout)?;
     let task = &candidate.author.task;
@@ -1069,20 +1073,12 @@ mod rebuild_fifo_tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let store = Store::open(&root.join("eliot.db")).unwrap();
-        let transport = FrozenGitFetch {
+        let transport = PublicationTarget {
             repository: "project".into(),
             registration_revision: 1,
             canonical_checkout: "checkout".into(),
             common_dir: "common".into(),
-            remote: "origin".into(),
             endpoint: "unused".into(),
-            source_ref: "refs/heads/main".into(),
-            advertised_oid: "0".repeat(40),
-            tracking_ref: "refs/remotes/origin/main".into(),
-            expected_old_oid: None,
-            legacy_timeout_ms: (),
-            credential_helper: None,
-            hardened: None,
         };
         let conn = &store.connection;
         assert!(

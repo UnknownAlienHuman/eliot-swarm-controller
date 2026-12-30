@@ -76,9 +76,6 @@ impl Router {
                     if !settled {
                         return Ok(Waiting);
                     }
-                    if release {
-                        self.cleanup_publication_view(&id);
-                    }
                     return Ok(Terminal);
                 }
                 let action = if step.phase == TaskCheckpointPhase::Pin {
@@ -100,7 +97,6 @@ impl Router {
                 .await
                 {
                     Ok(()) if matches!(action, CheckpointPinAction::Release) => {
-                        self.cleanup_publication_view(&id);
                         return Ok(Terminal);
                     }
                     other => other.map(|()| Advanced),
@@ -126,7 +122,6 @@ impl Router {
             | TaskCheckpointPhase::Retained { .. }
             | TaskCheckpointPhase::PublishedRetained { .. }
             | TaskCheckpointPhase::Released { .. } => {
-                self.cleanup_publication_view(&id);
                 return Ok(Terminal);
             }
         };
@@ -188,7 +183,6 @@ impl Router {
             return Ok(CheckpointProgress::Waiting);
         }
         self.publish_locked(&events);
-        self.cleanup_publication_view(&step.input.scope.op_id);
         Ok(CheckpointProgress::Terminal)
     }
 
@@ -215,8 +209,7 @@ impl Router {
             SecretScanOutcome::Passed => {
                 // The executor can push while the scan runs. Observe origin
                 // only when we are ready to freeze the lease.
-                let git =
-                    PublicationGit::open_checkpoint(&self.inner.data_root, step, shutdown).await?;
+                let git = PublicationGit::open(&step.transport, shutdown).await?;
                 let old = git.branch_tip(&step.input.workspace.head_ref).await?;
                 self.checkpoint_fast_forward(step, &git, old.as_deref())
                     .await?;
@@ -270,8 +263,7 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<CheckpointProgress> {
         self.checkpoint_current_workspace(step).await?;
-        let mut git =
-            PublicationGit::open_checkpoint(&self.inner.data_root, step, shutdown.clone()).await?;
+        let mut git = PublicationGit::open(&step.transport, shutdown.clone()).await?;
         if step.lease_rejected {
             let observed = git.branch_tip(&step.input.workspace.head_ref).await?;
             let Some(prefix) = observed.as_deref().filter(|oid| Some(*oid) != expected_old) else {
@@ -396,7 +388,7 @@ impl Router {
         }
         // Recovery reads the original frozen registration only. It does not
         // qualify a replacement remote or grant it permission to send.
-        let git = PublicationGit::open_checkpoint(&self.inner.data_root, step, shutdown).await?;
+        let git = PublicationGit::open(&step.transport, shutdown).await?;
         let observed = git.branch_tip(&step.input.workspace.head_ref).await?;
         if observed.as_deref() == Some(step.tip.as_str()) {
             return self.checkpoint_tip_saved(step, false).await;

@@ -85,7 +85,7 @@ impl Router {
         let mut owner_peer = None;
         let authenticated = match kind {
             "attempt" => {
-                let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
+                let digest = eliot_core::api::sha256_hex(credential.as_bytes());
                 let interrupt_digest = digest.clone();
                 let interrupt_method = method.to_owned();
                 let router = self.clone();
@@ -143,52 +143,6 @@ impl Router {
                     .lock_recover()
                     .insert(credential.to_owned());
                 Ok((Principal::Attempt(scope, digest), payload))
-            }
-            "memory_inference" => {
-                let client_id = auth
-                    .get("client_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                eliot_core::api::inference::inference_client(client_id)?;
-                let version = auth
-                    .get("token_version")
-                    .and_then(Value::as_i64)
-                    .filter(|v| *v > 0)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::NotAllowed,
-                            "Memory credential version is invalid",
-                        )
-                    })?;
-                let client_id = client_id.to_owned();
-                let (client_id, hash) = self
-                    .read_snapshot(move |store| {
-                        let hash = store.inference_token_hash(&client_id, version)?;
-                        Ok((client_id, hash))
-                    })
-                    .await?;
-                if !hash.is_some_and(|hash| {
-                    secure_eq(
-                        &hash,
-                        &eliot_core::api::inference::sha256_hex(credential.as_bytes()),
-                    )
-                }) {
-                    return Err(Error::new(
-                        ErrorCode::NotAllowed,
-                        "Memory credential is invalid or revoked",
-                    ));
-                }
-                self.inner
-                    .secrets
-                    .lock_recover()
-                    .insert(credential.to_owned());
-                Ok((
-                    Principal::MemoryInference {
-                        client_id,
-                        token_version: version,
-                    },
-                    payload,
-                ))
             }
             "owner" => {
                 if secure_eq(credential, &self.inner.owner_token) {
@@ -543,7 +497,6 @@ impl Principal {
 
 pub(super) fn authorize_rpc_method(
     principal: &Principal,
-    method: &str,
     operation: Option<&Method>,
 ) -> Result<()> {
     use MethodPrincipal as Role;
@@ -554,22 +507,13 @@ pub(super) fn authorize_rpc_method(
             return authorize_remote_method(grant, operation, crate::common::now_ms());
         }
         Principal::Swarm(_) => Role::Swarm,
-        Principal::MemoryInference { .. } => Role::MemoryInference,
         Principal::Agent { .. } => Role::Agent,
         Principal::Attempt(..) => Role::Attempt,
     };
     if operation.is_some_and(|op| op.principals.contains(&role)) {
         return Ok(());
     }
-    // Preserve the existing refusal for unknown names in the reserved inference namespace.
-    let memory_only = operation.map_or_else(
-        || method.starts_with("inference.") && !method.starts_with("inference.client."),
-        |op| op.principals == [Role::MemoryInference],
-    );
     let message = match role {
-        Role::MemoryInference if memory_only => return Ok(()),
-        Role::MemoryInference => "Memory credentials grant inference methods only",
-        _ if memory_only => "inference requires a Memory principal",
         Role::Swarm => "Swarm service principals cannot invoke RPC methods",
         _ if operation.is_some_and(|op| op.principals == [Role::Attempt]) => {
             "method requires an authenticated Task Attempt"
@@ -611,7 +555,6 @@ fn auth_fields_are_exact(auth: &serde_json::Map<String, Value>, kind: &str) -> b
     let fields: &[&str] = match kind {
         "owner" => &["kind", "credential"],
         "remote_mcp" => &["kind", "credential", "remote_call"],
-        "memory_inference" => &["kind", "client_id", "token_version", "credential"],
         "agent" => &["kind", "agent_id", "generation", "credential"],
         "attempt" => &["kind", "credential"],
         _ => return false,

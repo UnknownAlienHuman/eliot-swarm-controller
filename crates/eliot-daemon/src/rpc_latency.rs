@@ -314,17 +314,9 @@ mod writer {
         use super::StoreLock;
         #[cfg(windows)]
         use eliot_core::api::auth_login::AuthConsoleIdentity;
-        use eliot_core::api::{
-            auth_login::{
-                AuthDesktopClaimResponse, AuthDesktopReportRequest, AuthDesktopReportResponse,
-                AuthLoginStatus,
-            },
-            inference::{
-                InferenceCall, InferenceCancelRequest, InferenceCredentialRequest,
-                InferenceCredentialResponse, InferenceReceipt, InferenceReleaseRequest,
-                InferenceRetentionRequest, InferenceState, InferenceTextRequest,
-                InferenceWriteResponse,
-            },
+        use eliot_core::api::auth_login::{
+            AuthDesktopClaimResponse, AuthDesktopReportRequest, AuthDesktopReportResponse,
+            AuthLoginStatus,
         };
         use eliot_core::{api::*, *};
         use eliot_plugin::sync::LockExt;
@@ -369,9 +361,6 @@ mod writer {
         ($s:ident, local_secret_scan_retry, $($arg:ident),*) => { $s.checked_read(|reader| reader.local_secret_scan_retry($($arg),*)) };
         ($s:ident, recover_accepted_admission, $($arg:ident),*) => { $s.checked_read(|reader| reader.recover_accepted_admission($($arg),*)) };
         ($s:ident, next_task_export, $($arg:ident),*) => { $s.checked_read(|reader| reader.next_task_export($($arg),*)) };
-        ($s:ident, inference_credential_preflight, $($arg:ident),*) => { $s.checked_read(|reader| reader.inference_credential_preflight($($arg),*)) };
-        ($s:ident, inference_write_get, $($arg:ident),*) => { $s.checked_read(|reader| reader.inference_write_get($($arg),*)) };
-        ($s:ident, inference_text_replay, $($arg:ident),*) => { $s.checked_read(|reader| reader.inference_text_replay($($arg),*)) };
         ($s:ident, $name:ident $(, $arg:ident)*) => { $s.snapshot()?.$name($($arg),*) };
     }
         macro_rules! checks {
@@ -393,7 +382,6 @@ mod writer {
         checks! {
             child_worktree_branch(agent: &str, generation: i64) -> Result<Option<String>>;
             has_open_git_sources_within(worktree_path: &str) -> Result<bool>;
-            inference_token_hash(client: &str, version: i64) -> Result<Option<String>>;
             render_injection(command: &Command, text: &str) -> Result<String>;
             replay_command_submission(principal: &str, request: &SubmitCommand, remote: Option<&eliot_core::RemoteCallContext>) -> Result<Option<Admission>>;
             task_result(task: &str) -> Result<Option<TaskResult>>;
@@ -456,11 +444,6 @@ mod writer {
             #[cfg(windows)]
             has_active_work() -> Result<bool>;
             has_restart_work(lossless: bool, exited: &[(String, i64)]) -> Result<bool>;
-            inference_controller_id() -> Result<String>;
-            inference_credential_preflight(method: &str, request: &InferenceCredentialRequest) -> Result<()>;
-            inference_get(client: &str, id: &str) -> Result<InferenceCall>;
-            inference_text_replay(client: &str, request: &InferenceTextRequest) -> Result<Option<InferenceReceipt>>;
-            inference_write_get(client: &str, id: &str, now: i64) -> Result<InferenceWriteResponse>;
             is_restart_resume_intent(command_id: &str) -> Result<bool>;
             is_write_faulted() -> bool;
             known_artifact_path(path: &str) -> Result<Option<ArtifactView>>;
@@ -902,10 +885,6 @@ mod writer {
             handoff(principal: &str, request: &HandoffRequest, policy: &eliot_core::SecretPolicy, owner_process: Option<&OwnerProcess>, facts: &BriefFacts, now: i64) -> Result<HandoffAdmission>;
             hold_task_provider_auth(scope: &CommandScope, now: i64) -> Result<Vec<Event>>;
             import_update_commit(attempt: &str, now: i64) -> Result<Option<Event>>;
-            inference_credential(method: &str, request: &InferenceCredentialRequest, hash: &str, result: &InferenceCredentialResponse, now: i64) -> Result<Value>;
-            inference_recover() -> Result<()>;
-            inference_rotation_read(client: &str, version: i64, seq: i64) -> Result<()>;
-            inference_text(client: &str, version: i64, request: &InferenceTextRequest, route: &Value, now: i64) -> Result<(InferenceReceipt, bool)>;
             launch_project_manager(request: &ProjectAssignmentLaunchRequest, prepared: Result<(CommandSubmission, Option<WorkspacePreparationInput>)>, owner_process: Option<&OwnerProcess>, now: i64) -> Result<(Change<ProjectAssignmentResult>, Option<String>)>;
             mail_send_as_swarm(request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
             mail_send_from_trigger(trigger: eliot_store::TriggerAdmission<'_>, request: &MailSendRequest, limits: MailLimits, now: i64) -> Result<MailSendResult>;
@@ -925,9 +904,9 @@ mod writer {
             begin_integration_preparation(id: &str, now: i64) -> Result<()>;
             cancel_unpublished_integration(id: &str, now: i64) -> Result<Option<(Vec<Event>, bool)>>;
             finish_integration_rebuild(id: &str, scan: &SecretScanKey, now: i64) -> Result<(Vec<Event>, Option<String>)>;
-            plan_task_checkpoint(input: &eliot_store::TaskCheckpointInput, transport: &FrozenGitFetch, tip: &str, now: i64) -> Result<bool>;
+            plan_task_checkpoint(input: &eliot_store::TaskCheckpointInput, transport: &PublicationTarget, tip: &str, now: i64) -> Result<bool>;
             prepare_task_checkpoint_send(id: &str, expected_old: Option<&str>, scan_key: &SecretScanKey, paths: &[String], limits: MailLimits, now: i64) -> Result<Option<Change<MailSendResponse>>>;
-            plan_task_integration(id: &str, candidate: &TaskPublicationCandidate, transport: &FrozenGitFetch, wake_ticket: Option<i64>, now: i64) -> Result<Option<Event>>;
+            plan_task_integration(id: &str, candidate: &TaskPublicationCandidate, transport: &PublicationTarget, wake_ticket: Option<i64>, now: i64) -> Result<Option<Event>>;
             recheck_publication_inputs(task: &str, now: i64) -> Result<Vec<Event>>;
             record_integration_current_base(id: &str, next: &str, observed: &str, now: i64) -> Result<(Vec<Event>, Option<String>)>;
             record_integration_squash(id: &str, push_id: &str, new_oid: &str, now: i64) -> Result<(Vec<Event>, Option<String>)>;
@@ -1093,7 +1072,6 @@ mod writer {
             settle_project_cleanup(request: &CleanupApplyRequest, response: &CleanupApplyResponse) -> ();
             settle_settings_history(revision: i64, status: SettingsHistoryStatus) -> ();
             upsert_project_registration(principal: &str, input: &ProjectRegistrationInput;) -> Change<(ProjectRegistrationView, bool)>;
-            inference_retirement_complete(client: &str, id: &str) -> ();
             ensure_background_wake_indexes() -> ();
             #[cfg(windows)]
             commit_failed_generation_job_exit(snapshot: &FailedGenerationExitSnapshot;) -> Vec<Event>;
@@ -1194,13 +1172,6 @@ mod writer {
             finish_unsent_origin_wait(id: &str, observed: &str;) -> Vec<Event>;
             hold_task_secret_scan(scope: &CommandScope, outcome: SecretScanOutcome, preparation_error: Option<&str>;) -> Vec<Event>;
             hold_trigger_event_gap(checkpoint: &TriggerCheckpointView;) -> ();
-            inference_cancel(client: &str, version: i64, request: &InferenceCancelRequest;) -> Value;
-            inference_claim(client: &str, id: &str) -> bool;
-            inference_cleanup_complete(client: &str, id: &str) -> ();
-            inference_finish(client: &str, id: &str, state: InferenceState, result: Option<(&str, usize)>) -> ();
-            inference_release(client: &str, version: i64, request: &InferenceReleaseRequest;) -> Value;
-            inference_retention_advance(client: &str, version: i64, request: &InferenceRetentionRequest;) -> Value;
-            inference_success(client: &str, id: &str, digest: &str, bytes: usize, session: &str) -> ();
             inspect_agent_delete(id: &str, agent: &str, native_subtree_generation: Option<i64>;) -> Change<(Option<AgentTreeResponse>, Vec<Agent>)>;
             install_plugin_sources(agent: &str, generation: i64, start_command_id: &str, plan: &BTreeMap<String, String>;) -> ();
             mail_ack(principal: &str, request: &MailAckRequest;) -> Change<MailAckResponse>;

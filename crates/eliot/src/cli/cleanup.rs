@@ -84,7 +84,7 @@ fn busy_staged_image_does_not_block_other_images() {
     eliot_daemon::operator::create_stand_root(&root).unwrap();
     let directory = eliot_daemon::operator::update_images_directory(&root).unwrap();
     let image = |bytes: &[u8]| {
-        let digest = eliot_core::api::inference::sha256_hex(bytes);
+        let digest = eliot_core::api::sha256_hex(bytes);
         let path = directory
             .path()
             .join(format!(".swarm-release-{digest}.exe"));

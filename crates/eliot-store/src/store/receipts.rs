@@ -409,50 +409,6 @@ pub(crate) fn record_cleanup_write_result(
     )
 }
 
-pub(crate) struct InferenceWriteReceipt<'a> {
-    pub(crate) id: &'a str,
-    pub(crate) principal: &'a str,
-    pub(crate) method: &'a str,
-    pub(crate) digest: &'a [u8],
-    pub(crate) result_json: &'a str,
-    pub(crate) created_at: i64,
-    pub(crate) sequence: Option<i64>,
-}
-
-pub(crate) fn insert_inference_write_receipt(
-    tx: &Connection,
-    receipt: InferenceWriteReceipt<'_>,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        "INSERT INTO writes(id,principal,method,payload_digest,result,created_at,inference_seq) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            receipt.id,
-            receipt.principal,
-            receipt.method,
-            receipt.digest,
-            receipt.result_json,
-            receipt.created_at,
-            receipt.sequence,
-        ],
-    )
-}
-
-pub(crate) struct ExpiredInferenceWrite<'a> {
-    pub(crate) id: &'a str,
-    pub(crate) principal: &'a str,
-    pub(crate) through_sequence: i64,
-}
-
-pub(crate) fn delete_expired_inference_write(
-    tx: &Transaction<'_>,
-    write: ExpiredInferenceWrite<'_>,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        "DELETE FROM writes WHERE id=?1 AND principal=?2 AND inference_seq<=?3",
-        params![write.id, write.principal, write.through_sequence],
-    )
-}
-
 pub(crate) const DIRECT_LAUNCH_METHOD: &str = "command.submit.launch";
 
 pub(crate) fn record_launch_intent_write_result(

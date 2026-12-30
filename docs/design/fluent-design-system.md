@@ -940,7 +940,6 @@ Display names, favorites/recent и имеющиеся preferences использ
 | Models/presets/routing/quota | Backend и Settings/UI | Native selectors, capability-dependent fields, honest unknown/stale. |
 | Provider auth/proxy | Backend и native desktop sign-in exception | Один lifecycle Sign in, без массового запуска auth и собственного credential UI; Snooze остаётся отдельным допустимым действием. |
 | Cloud MCP | Реальная remote owner integration | Settings/status; не Agent card. |
-| Memory one-shot inference | Реальный отдельный authenticated M1 boundary daemon | Служебная capability, не универсальная «память агентов» и не новая consumer page. |
 | Terminal | Process view + внешний Windows Terminal | Сохранить. Embedded terminal — не часть поставки. |
 | Archive/delete/worktree removal | Существующие lifecycle/maintenance paths | Развести организацию, остановку и удаление. |
 | Full-scope safe cleanup | `cleanup.apply_all/status` есть; desktop full-sweep caller отсутствует | Подключить настоящий job вместо ручного обхода страниц пользователем. |

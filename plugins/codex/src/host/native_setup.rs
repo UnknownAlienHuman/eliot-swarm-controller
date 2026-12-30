@@ -46,9 +46,9 @@ fn chatgpt_principal(account: &Value) -> Option<CodexPrincipal> {
         .as_str()
         .filter(|id| !id.trim().is_empty())?;
     // Only an in-memory digest is retained. Do not retain display names or raw identities.
-    Some(CodexPrincipal::ChatGpt(
-        eliot_core::api::inference::sha256_hex(json!([user, workspace]).to_string().as_bytes()),
-    ))
+    Some(CodexPrincipal::ChatGpt(eliot_core::api::sha256_hex(
+        json!([user, workspace]).to_string().as_bytes(),
+    )))
 }
 
 /// Prove the live native identity for automatic-resume comparison. A ChatGPT

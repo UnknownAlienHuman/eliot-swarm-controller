@@ -579,14 +579,9 @@ impl WorkspaceManager {
                     && explicit_base.is_none()
                     && registration.approved_publication_origin().is_some()
                 {
-                    task_publication::fetch_workspace_base(
-                        &self.inner.data_root,
-                        registration,
-                        &frozen.base_oid,
-                        shutdown,
-                    )
-                    .await
-                    .map_err(|error| error.with_where(Self::WORKSPACE_BASE_FETCH_WAIT))?
+                    task_publication::fetch_workspace_base(registration, shutdown)
+                        .await
+                        .map_err(|error| error.with_where(Self::WORKSPACE_BASE_FETCH_WAIT))?
                 } else {
                     frozen.base_oid
                 };

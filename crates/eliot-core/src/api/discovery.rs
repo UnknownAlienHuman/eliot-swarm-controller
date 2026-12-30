@@ -559,7 +559,6 @@ pub enum MethodPrincipal {
     Owner,
     RemoteManager,
     Swarm,
-    MemoryInference,
     Agent,
     Attempt,
 }
@@ -828,48 +827,6 @@ macro_rules! swarm_methods {
             CleanupStatus: "cleanup.status", $crate::api::CleanupStatusRequest => $crate::api::CleanupJobStatus,
                 false, [Owner, Agent], false, 30, direct cleanup_status(request, principal),
                 "Read the retained progress and tally of a cleanup apply by mutation id.", {"id":$crate::api::discovery::EXAMPLE_ID};
-            ClientIdentity: "client.identity", $crate::api::inference::InferenceIdentityRequest => $crate::api::inference::InferenceIdentityResponse,
-                false, [MemoryInference], false, 30, direct inference_identity(request, principal),
-                "Read the authenticated Memory installation identity; Memory principal only.", {};
-            InferenceClientInstall: "inference.client.install", $crate::api::inference::InferenceCredentialRequest => $crate::api::inference::InferenceCredentialResponse,
-                true, [Owner], false, 30, direct inference_credential(name, request, principal),
-                "Install one private Memory credential; Owner only; exact replay reconciles publication.", {"id":$crate::api::discovery::EXAMPLE_ID,"client_id":"memory:01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_version":0};
-            InferenceClientRotate: "inference.client.rotate", $crate::api::inference::InferenceCredentialRequest => $crate::api::inference::InferenceCredentialResponse,
-                true, [Owner], false, 30, direct inference_credential(name, request, principal),
-                "Stage one pending Memory credential; Owner only; no version allocation.", {"id":$crate::api::discovery::EXAMPLE_ID,"client_id":"memory:01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_version":1};
-            InferenceClientPromote: "inference.client.promote", $crate::api::inference::InferenceCredentialRequest => $crate::api::inference::InferenceCredentialResponse,
-                true, [Owner], false, 30, direct inference_credential(name, request, principal),
-                "Promote the pending credential; retain one previous credential.", {"id":$crate::api::discovery::EXAMPLE_ID,"client_id":"memory:01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_version":1};
-            InferenceClientRetire: "inference.client.retire", $crate::api::inference::InferenceCredentialRequest => $crate::api::inference::InferenceCredentialResponse,
-                true, [Owner], false, 30, direct inference_credential(name, request, principal),
-                "Retire the previous credential after restart and release.", {"id":$crate::api::discovery::EXAMPLE_ID,"client_id":"memory:01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_version":2};
-            InferenceText: "inference.text", $crate::api::inference::InferenceTextRequest => $crate::api::inference::InferenceReceipt,
-                true, [MemoryInference], false, 30, direct inference_text(request, principal),
-                "Admit one bounded tool-free text inference; Memory principal only.", {"id":$crate::api::discovery::EXAMPLE_ID,"profile":"memory-text-v1","origin":"episode:1","disclosure":"provider_allowed","text":"hello","input_sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824","input_bytes":5,"response_format":"text","max_result_bytes":1024,"deadline_ms":30000};
-            InferenceGet: "inference.get", $crate::api::inference::InferenceGetRequest => $crate::api::inference::InferenceCall,
-                false, [MemoryInference], false, 30, direct inference_get(request, principal),
-                "Read current own-call physical state; Memory principal only.", {"call_id":$crate::api::discovery::EXAMPLE_ID};
-            InferenceWriteGet: "inference.write.get", $crate::api::inference::InferenceWriteGetRequest => $crate::api::inference::InferenceWriteResponse,
-                false, [MemoryInference], false, 30, direct inference_write_get(request, principal),
-                "Read one exact own mutation binding without admission.", {"id":$crate::api::discovery::EXAMPLE_ID};
-            InferenceHighWater: "inference.high_water", $crate::api::inference::InferenceHighWaterRequest => $crate::api::inference::InferenceHighWaterResponse,
-                false, [MemoryInference], false, 30, direct inference_high_water(request, principal),
-                "Capture own monotonic call/write high-waters and retained membership cuts.", {};
-            InferenceList: "inference.list", $crate::api::inference::InferenceListRequest => $crate::api::inference::InferenceListResponse,
-                false, [MemoryInference], false, 30, direct inference_list(request, principal),
-                "Page own call/write membership; pruned cuts return history_gap.", {"call_after_seq":0,"call_through_seq":1,"write_after_seq":0,"write_through_seq":1,"limit":20,"cursor":null};
-            InferenceRetentionAdvance: "inference.retention.advance", $crate::api::inference::InferenceRetentionRequest => $crate::api::inference::InferenceRetentionResponse,
-                true, [MemoryInference], false, 30, direct inference_retention(request, principal),
-                "Advance Memory-asserted safe cuts; preserves live write replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"observed_call_high_water_seq":1,"observed_write_high_water_seq":1,"safe_retain_after_seq":1,"retain_after_seq":1,"safe_write_retain_after_seq":1,"write_retain_after_seq":1,"limit":20};
-            InferenceResultRead: "inference.result.read", $crate::api::inference::InferenceResultRequest => $crate::api::inference::InferenceResultResponse,
-                false, [MemoryInference], false, 30, direct inference_result_read(request, principal),
-                "Read one exact own-result byte range.", {"call_id":$crate::api::discovery::EXAMPLE_ID,"result_sha256":"0000000000000000000000000000000000000000000000000000000000000000","offset":0,"length":1024};
-            InferenceCancel: "inference.cancel", $crate::api::inference::InferenceCancelRequest => $crate::api::inference::InferenceMutationResponse,
-                true, [MemoryInference], false, 30, direct inference_cancel(request, principal),
-                "Cancel an own queued call; sending calls honestly report too_late.", {"id":$crate::api::discovery::EXAMPLE_ID,"call_id":$crate::api::discovery::EXAMPLE_ID};
-            InferenceRelease: "inference.release", $crate::api::inference::InferenceReleaseRequest => $crate::api::inference::InferenceMutationResponse,
-                true, [MemoryInference], false, 30, direct inference_release(request, principal),
-                "Fence publication and clean owned copies after backup classification.", {"id":$crate::api::discovery::EXAMPLE_ID,"call_id":$crate::api::discovery::EXAMPLE_ID,"disposition":"abandon_for_erasure","result_sha256":null,"backup_dependency":"no_backup_dependencies"};
             ApiMethods: "api.methods", $crate::api::discovery::MethodsRequest => $crate::api::discovery::MethodsResponse,
                 false, [Owner, Agent, RemoteManager, Attempt], true, 30, direct methods(request, principal),
                 "List/search callable canonical methods in bounded pages.", {"query":"mail", "limit":20};

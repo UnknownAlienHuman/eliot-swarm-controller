@@ -127,9 +127,15 @@ pub struct FrozenGitIntegrate {
         default,
         rename = "timeout_ms",
         skip_serializing,
-        deserialize_with = "super::git::ignore_legacy_timeout"
+        deserialize_with = "ignore_legacy_timeout"
     )]
     pub legacy_timeout_ms: (),
+}
+
+fn ignore_legacy_timeout<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<(), D::Error> {
+    i64::deserialize(d).map(drop)
 }
 
 impl FrozenGitIntegrate {

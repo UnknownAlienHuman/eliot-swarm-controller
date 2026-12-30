@@ -74,10 +74,7 @@ impl Router {
                 };
                 (Some(vec![target.to_owned()]), generation_filter)
             }
-            Principal::RemoteAccess(..)
-            | Principal::MemoryInference { .. }
-            | Principal::Attempt(..)
-            | Principal::Swarm(_) => {
+            Principal::RemoteAccess(..) | Principal::Attempt(..) | Principal::Swarm(_) => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "heavy work needs the owner or an Agent principal",
@@ -366,9 +363,7 @@ impl Router {
                             store.resolve_usage_scope_for_agent(&request, id, *generation)?;
                         (resolved.pairs, resolved.agents_included, resolved.truncated)
                     }
-                    Principal::MemoryInference { .. }
-                    | Principal::Attempt(..)
-                    | Principal::Swarm(_) => {
+                    Principal::Attempt(..) | Principal::Swarm(_) => {
                         return Err(Error::new(
                             ErrorCode::NotAllowed,
                             "usage summary needs the owner or an Agent principal",

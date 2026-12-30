@@ -385,7 +385,6 @@ impl Router {
                 // blocker omitted from the response cannot end the drain.
                 Ok(!self.drain_work(false)?.active
                     && self.status_blockers().await?.is_empty()
-                    && !self.inference_workers_active()
                     && self.inner.cleanup_worker.lock_recover().is_none())
             }
             _ => Ok(false),
@@ -393,7 +392,6 @@ impl Router {
     }
 
     pub(crate) async fn force_owned_processes(&self) {
-        self.stop_inference_workers().await;
         self.inner.mode.fetch_max(MODE_FORCE, Ordering::SeqCst);
         self.inner.operation_cancellation.send_replace(true);
         self.inner.workspaces.stop_all(true).await;
@@ -598,7 +596,6 @@ impl Router {
         }
         if !store.has_restart_work(lossless, exited)?
             && !self.inner.workspaces.has_owned_processes()
-            && !self.inference_workers_active()
         {
             return Ok(None);
         }

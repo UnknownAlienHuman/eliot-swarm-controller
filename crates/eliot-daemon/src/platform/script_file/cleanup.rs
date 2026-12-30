@@ -43,7 +43,7 @@ fn catalogue_changed() -> Error {
 // Never create a new stage or infer ownership from the name alone.
 #[cfg(target_os = "linux")]
 fn legacy_catalogue_stage(parent: &Directory) -> Result<Option<(String, Directory)>> {
-    let hash = eliot_core::api::inference::sha256_hex(MODEL_READER_DIR.as_bytes());
+    let hash = eliot_core::api::sha256_hex(MODEL_READER_DIR.as_bytes());
     let name = format!(".eliot-stand-cleanup-{hash}");
     let Some(stage) = parent.open_chat_child(&name)? else {
         return Ok(None);

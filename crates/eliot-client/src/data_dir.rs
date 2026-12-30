@@ -166,7 +166,7 @@ impl DaemonInfo {
     /// Identifies the daemon process within the host boot.
     pub fn instance_id(&self) -> String {
         let identity = format!("{}:{}:{}", self.pid, self.process_birth, self.boot_id);
-        eliot_core::api::inference::sha256_hex(identity.as_bytes())
+        eliot_core::api::sha256_hex(identity.as_bytes())
     }
 }
 
@@ -469,7 +469,7 @@ pub fn validate_private_file(path: &Path) -> Result<()> {
     }
 }
 
-/// Small private immutable inference artifacts. Callers supply only daemon-owned
+/// Small private immutable files. Callers supply only daemon-owned
 /// names; existing links, nonregular files and oversized content fail closed.
 pub fn read_private_bytes(path: &Path, max: usize) -> Result<Vec<u8>> {
     use std::io::Read;
@@ -489,27 +489,27 @@ pub fn read_private_bytes(path: &Path, max: usize) -> Result<Vec<u8>> {
     }
     let file = options
         .open(path)
-        .map_err(|e| io_error("open private inference file", e))?;
+        .map_err(|e| io_error("open private file", e))?;
     let metadata = file
         .metadata()
-        .map_err(|e| io_error("inspect private inference file", e))?;
+        .map_err(|e| io_error("inspect private file", e))?;
     if !metadata.is_file()
         || crate::platform::is_reparse_point(&metadata)
         || metadata.len() > max as u64
     {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
-            "invalid private inference artifact",
+            "invalid private file",
         ));
     }
     let mut bytes = Vec::new();
     file.take(max as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| io_error("read private inference file", e))?;
+        .map_err(|e| io_error("read private file", e))?;
     if bytes.len() > max {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
-            "private inference artifact exceeds bound",
+            "private file exceeds bound",
         ));
     }
     Ok(bytes)

@@ -65,11 +65,7 @@ pub(super) fn command_payload_digest(request: &SubmitCommand) -> Result<Vec<u8>>
     validate_ulid(&request.id)?;
     reject_shaped_command_args(&request.args)?;
 
-    let mut semantic_args = if request.verb == "git.fetch" {
-        serde_json::from_value::<core::api::FrozenGitFetch>(request.args.clone())
-            .map_err(|_| Error::new(ErrorCode::Invalid, "git.fetch args must be a frozen intent"))?
-            .binding_args()?
-    } else if request.verb == "git.integrate" {
+    let mut semantic_args = if request.verb == "git.integrate" {
         serde_json::from_value::<core::api::FrozenGitIntegrate>(request.args.clone())
             .map_err(|_| {
                 Error::new(
@@ -656,26 +652,6 @@ fn admit_targetless_tx(
         json!({"command_id": request.id, "verb": request.verb}),
     )?);
     Ok(None)
-}
-
-/// Admit one targetless `git.fetch`: no Agent bindings, frozen intent only.
-fn admit_git_fetch_tx(
-    tx: &Transaction<'_>,
-    principal: &str,
-    request: &SubmitCommand,
-    payload_digest: &[u8],
-    preparation: &Option<WorkspacePreparationInput>,
-    now: i64,
-    events: &mut Vec<Event>,
-) -> Result<Option<String>> {
-    require_no_agent_bindings(
-        request,
-        preparation,
-        "git.fetch is a targetless command without Agent bindings",
-    )?;
-    let frozen = projects::decode_frozen_git_fetch(&request.args)?;
-    projects::validate_git_fetch_intent_tx(tx, principal, &frozen)?;
-    admit_targetless_tx(tx, principal, request, payload_digest, now, events)
 }
 
 /// Admit one targetless local branch integration with frozen ref and caller bindings.
@@ -2333,15 +2309,6 @@ fn submit_tx_mode(
             observer::admit_detach(tx, principal, &request, &payload_digest, now, &mut events)?;
             None
         }
-        GitFetch => admit_git_fetch_tx(
-            tx,
-            principal,
-            &request,
-            &payload_digest,
-            &preparation,
-            now,
-            &mut events,
-        )?,
         GitIntegrate => admit_git_integrate_tx(
             tx,
             principal,

@@ -267,7 +267,7 @@ impl TaskRevisionChangedParams {
 }
 
 pub fn task_revision_digest(bytes: &[u8]) -> String {
-    crate::api::inference::sha256_hex(bytes)
+    crate::api::sha256_hex(bytes)
 }
 
 /// Parameters for the private `agent.start` request.

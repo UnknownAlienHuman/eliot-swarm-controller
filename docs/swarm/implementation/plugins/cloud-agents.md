@@ -39,7 +39,7 @@ Muse Agent/ChatGPT Dot, которые сами вызывают Swarm как Al
 - Отмена, отзыв gen и состояние orphan не освобождают сессионную ёмкость аккаунта. max_live и reserve общие для всех Route с одним account; parked, waiting_input и orphan занимают слот, пока провайдер не подтвердит, что сессия больше не удерживается.
 - Квотный Hold появляется только по структурированному ответу (например, HTTP 429 и retry-after). Текст ошибки создаёт Stop reason = provider_hint; он не ставит Hold и не меняет аккаунт.
 - Облачный агент недоверенный. Его ветка проходит Betterleaks, локальные обязательные проверки и review; только интегратор может изменить main.
-- Local mode допускает явно выбранного облачного исполнителя с настроенным владельцем доступом и предупреждением о фактических правах внешней среды; App/ruleset не являются общим prerequisite. Swarm импортирует результат в свой обычный Candidate/check/review путь и сам не выдаёт cloud adapter токен публикации main. Если проект требует предотвращать прямой внешний push, включается и квалифицируется соответствующая hardened forge-policy; неподтверждённая защита не объявляется работающей. Stage 11 qualifies a repository route only after proving the repository denies direct provider writes to main.
+- Local mode допускает явно выбранного облачного исполнителя с настроенным владельцем доступом и предупреждением о фактических правах внешней среды; App/ruleset не являются общим prerequisite. Swarm импортирует результат в свой обычный Candidate/check/review путь и сам не выдаёт cloud adapter токен публикации main. Stage 11 qualifies a repository route only after proving the repository denies direct provider writes to main.
 - Квалификация и запуск не создают задачи провайдера против production-репозитория в качестве пробы; проверки провайдера не обходят утверждённые actor, repository ID, publication base и точный Task marker/readback.
 
 ## Пределы и отказы
@@ -89,7 +89,7 @@ Muse Agent/ChatGPT Dot, которые сами вызывают Swarm как Al
 - Отображение состояний сверено с официальной текущей схемой; неизвестное состояние удерживает Candidate, а COMPLETED само по себе не принимается без импорта и OID snapshot результата.
 - Provider ветка получает secret scan до review и Candidate checks; Candidate фиксирует OID, а не mutable branch name.
 - При отмене без API stop внешняя сессия остаётся занятым orphan слотом до provider terminal confirmation; Task cancel при этом немедленно записана.
-- Первый срез квалифицирует один выбранный доступный адаптер с его способом входа и immutable OID; остальные не блокируют его выпуск. Hardened дополнительно доказывает реальные ограничения cloud push; local явно показывает фактические права и не требует App для старта.
+- Первый срез квалифицирует один выбранный доступный адаптер с его способом входа и immutable OID; остальные не блокируют его выпуск.
 
 **Зависит от.** [README.md](README.md), [runtime.md](../runtime.md), [automata.md](../automata.md), [integrator.md](../integrator.md), [github.md](github.md), [security.md](../security.md), [notify.md](notify.md), [remote-mcp.md](../remote-mcp.md).
 

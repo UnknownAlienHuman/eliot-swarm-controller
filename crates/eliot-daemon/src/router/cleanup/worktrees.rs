@@ -218,8 +218,7 @@ impl Router {
         deadline: Instant,
     ) -> Result<()> {
         let git = crate::workspace_git::WorkspaceGit::new()?;
-        require_stopped_worktree_retirement(&git, &self.inner.data_root, workspace, tip, deadline)
-            .await
+        require_stopped_worktree_retirement(&git, workspace, tip, deadline).await
     }
 
     /// Retention-aged worktree removal still requires proof that the tip is
@@ -253,14 +252,7 @@ impl Router {
                 ));
             }
             let git = crate::workspace_git::WorkspaceGit::new()?;
-            require_early_reclaim_merge(
-                &git,
-                &self.inner.data_root,
-                preparation,
-                expected_tip,
-                deadline,
-            )
-            .await
+            require_early_reclaim_merge(&git, preparation, expected_tip, deadline).await
         } else {
             self.verify_stopped_retirement(preparation, expected_tip, deadline)
                 .await
@@ -805,7 +797,6 @@ impl Router {
         git: &CleanupGitBinding,
     ) -> Result<BranchClassification> {
         classify_branch(
-            &self.inner.data_root,
             &git.repo,
             Path::new(&git.common),
             &git.branch,

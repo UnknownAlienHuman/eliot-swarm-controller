@@ -81,7 +81,7 @@ impl Router {
         // A missing scanner must park the hint, not reserve a repository
         // slot and create a pin that cannot advance.
         PreparedSecretScan::require_executable()?;
-        let transport = task_publication::freeze(&registration, &watch.comparison_base).await?;
+        let transport = task_publication::target(&registration)?;
         let id = Ulid::generate().to_string();
         let input = TaskCheckpointInput {
             scope: eliot_core::CommandScope {

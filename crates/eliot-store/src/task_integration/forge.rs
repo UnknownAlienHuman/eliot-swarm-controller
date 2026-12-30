@@ -408,13 +408,7 @@ fn pr_plan(
     } else {
         return Err(stale("The PR branch does not belong to this publication"));
     }
-    if repository_id == 0
-        || step
-            .transport
-            .hardened
-            .as_ref()
-            .is_some_and(|binding| binding.policy.repository_id != repository_id)
-    {
+    if repository_id == 0 {
         return Err(stale(
             "GitHub pull request requires the published owned head for this OID",
         ));
@@ -502,13 +496,6 @@ pub(super) fn external_ci_policy_on(
         return Ok(None);
     };
     let publication = publication_policy(conn, step)?;
-    if publication.hardened.is_some() {
-        return Err(Error::new(
-            ErrorCode::Unsupported,
-            "The hardened publication route does not authorize external CI readback",
-        )
-        .with_where("publication.admission.ci_hardened"));
-    }
     let github = publication
         .github_cli
         .filter(|_| publication.task_publication != TaskPublicationMode::Main)
@@ -581,7 +568,6 @@ fn settle_ci_policy_error_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     let reason = match error.failure_where.as_deref() {
-        Some("publication.admission.ci_hardened") => "integration_ci_hardened",
         Some("publication.admission.ci_configuration") => "integration_ci_configuration",
         _ => return Err(error),
     };

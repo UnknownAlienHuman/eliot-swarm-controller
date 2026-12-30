@@ -5,8 +5,7 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, MAX_TASK_SOURCES, TASK_RECORD_TEXT_PAGE_BYTES, TaskDefinition,
     TaskGetRequest, TaskGetResponse, TaskSnapshotManifest, TaskSnapshotOrigin, TaskSnapshotSource,
-    TaskSummary, inference::sha256_hex, is_git_oid, task_definition_source_index,
-    task_source_index,
+    TaskSummary, is_git_oid, sha256_hex, task_definition_source_index, task_source_index,
 };
 use eliot_core::{ClaimBlocker, TaskAttempt};
 

@@ -36,7 +36,7 @@ use eliot_core::{
         CommandResolution, CommandResolveRequest, CommandResolveResponse,
         InterruptFallbackSettlement, RequestReplySettlement, SettleStoppedRequest,
         SettleStoppedResponse, StoppedCommandSettlement, TurnResolveRequest, TurnResolveResponse,
-        TurnResolveStatus, inference::sha256_hex,
+        TurnResolveStatus, sha256_hex,
     },
     parse_agent_id,
 };

@@ -166,7 +166,7 @@ pub(super) fn add_checkout_evidence_environment(
     insert_environment(
         environment,
         "ELIOT_CHECKOUT_START",
-        eliot_core::api::inference::sha256_hex(start.as_bytes()),
+        eliot_core::api::sha256_hex(start.as_bytes()),
     );
     insert_environment(environment, "GIT_CONFIG_COUNT", (index + 2).to_string());
     for (offset, key, value) in [

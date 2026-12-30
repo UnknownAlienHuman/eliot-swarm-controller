@@ -51,7 +51,7 @@ impl Router {
             Ok(true) => {}
             Ok(false) => {
                 return self
-                    .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                    .finish_publication(step, IntegrationOutcome::Unexpected, None)
                     .await;
             }
             Err(error) => {
@@ -60,7 +60,7 @@ impl Router {
         }
         if &before != old_oid {
             return self
-                .finish_publication(step, IntegrationOutcome::LeaseLost, Some(&before), true)
+                .finish_publication(step, IntegrationOutcome::LeaseLost, Some(&before))
                 .await;
         }
         let origin_tree = match git.commit_tree_oid(&before).await {
@@ -79,7 +79,6 @@ impl Router {
                     transport: &step.transport,
                     old_oid: &before,
                     origin_tree: &origin_tree,
-                    hardened_receipt: git.hardened_receipt(),
                 },
                 &scan,
                 &sender_boot,
@@ -91,7 +90,6 @@ impl Router {
             Ok(TaskPushAdmission::Sending(events)) => self.publish_locked(&events),
             Ok(TaskPushAdmission::Settled(events)) => {
                 self.publish_locked(&events);
-                self.cleanup_publication_view(&step.id);
                 return Ok(());
             }
             Err(error) => {
@@ -105,12 +103,7 @@ impl Router {
         if matches!(reply, Ok(PushReply::LeaseLost)) {
             let observed = git.tip().await.ok().flatten();
             return self
-                .finish_publication(
-                    step,
-                    IntegrationOutcome::LeaseLost,
-                    observed.as_deref(),
-                    true,
-                )
+                .finish_publication(step, IntegrationOutcome::LeaseLost, observed.as_deref())
                 .await;
         }
         let current = self.publication_step(step.id.clone()).await?;
@@ -129,7 +122,6 @@ impl Router {
             TaskExternalCiWork::NotRequired => return Ok(ExternalCiPreflight::NotRequired),
             TaskExternalCiWork::Settled(events) => {
                 self.publish_locked(&events);
-                self.cleanup_publication_view(&step.id);
                 return Ok(ExternalCiPreflight::Waiting);
             }
             TaskExternalCiWork::Waiting => return Ok(ExternalCiPreflight::Waiting),
@@ -177,11 +169,6 @@ impl Router {
             .record_external_ci(&step.id, &probe, repository_id, &observations)
             .await?;
         self.publish_locked(&events);
-        if !events.is_empty() {
-            // Nonterminal probes only update the wait. Events here close
-            // the planned Step, including a policy change during readback.
-            self.cleanup_publication_view(&step.id);
-        }
         Ok(match observed_at {
             Some(observed_at) => ExternalCiPreflight::Ready(observed_at),
             None => ExternalCiPreflight::Waiting,
@@ -208,7 +195,7 @@ impl Router {
                     "Branch publication has the wrong forge intent",
                 ));
             };
-            let git = match PublicationGit::open(&self.inner.data_root, step, shutdown).await {
+            let git = match PublicationGit::open(&step.transport, shutdown).await {
                 Ok(git) => git,
                 Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
             };
@@ -276,7 +263,7 @@ impl Router {
             }
         } {
             return self
-                .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                .finish_publication(step, IntegrationOutcome::Unexpected, None)
                 .await
                 .map(|()| PublicationProgress::Idle);
         }
@@ -356,9 +343,9 @@ impl Router {
         };
         let observation = match git.branch_tip(head_ref).await {
             Ok(Some(tip)) => git
-                .branch_reachability(head_ref, new_oid, &tip)
+                .reachable(new_oid, &tip)
                 .await
-                .map(Some),
+                .map(|found| Some((tip, found))),
             Ok(None) => Ok(None),
             Err(error) => Err(error),
         };
@@ -454,7 +441,7 @@ impl Router {
             }
         } {
             return self
-                .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                .finish_publication(step, IntegrationOutcome::Unexpected, None)
                 .await
                 .map(|()| PublicationProgress::Idle);
         }
@@ -624,7 +611,6 @@ impl Router {
             .requalify_unpublished_integration(&step.id, "integration_origin_changed")
             .await?;
         self.publish_locked(&events);
-        self.cleanup_publication_view(&step.id);
         Ok(())
     }
 
@@ -633,21 +619,12 @@ impl Router {
         step: &TaskIntegrationStep,
         outcome: TaskForgeOutcome,
     ) -> Result<PublicationProgress> {
-        let retain_view = matches!(
-            &outcome,
-            TaskForgeOutcome::Unknown | TaskForgeOutcome::Unreadable
-        ) || (step.phase.effect_pending()
-            && matches!(&outcome, TaskForgeOutcome::Conflict));
         let (events, successor) = self
             .inner
             .store
             .settle_integration_forge(&step.id, outcome)
             .await?;
-        let settled = !events.is_empty();
         self.publish_locked(&events);
-        if settled && !retain_view {
-            self.cleanup_publication_view(&step.id);
-        }
         Ok(successor.map_or(PublicationProgress::Idle, PublicationProgress::NextStep))
     }
 }

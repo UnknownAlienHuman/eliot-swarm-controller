@@ -945,7 +945,6 @@ async fn initialize_runtime(
     let mut recovered = router.recover_agent_runtime_sources().await?;
     {
         let mut store = store.admission().await;
-        store.inference_recover()?;
         recovered.extend(store.retire_observer_sources(now_ms())?);
     }
     bus.publish(&recovered);

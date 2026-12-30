@@ -534,7 +534,7 @@ impl Router {
         let binding = checkout.binding();
         let scope =
             eliot_core::workspace_path_key(&binding.common_dir.to_string_lossy()).into_owned();
-        let key = eliot_core::api::inference::sha256_hex(
+        let key = eliot_core::api::sha256_hex(
             &serde_json::to_vec(&[scope.as_str(), &moved.branch, &moved.upstream.oid]).map_err(
                 |_| {
                     Error::new(

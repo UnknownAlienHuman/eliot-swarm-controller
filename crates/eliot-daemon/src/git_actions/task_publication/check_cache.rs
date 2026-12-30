@@ -185,9 +185,3 @@ pub(crate) fn cleanup_check_checkout(root: &Path, job_id: &str) -> Result<()> {
     remove_dir_all(&Directory::open(parent)?, &path)
         .map_err(|_| unavailable("Check checkout and temporary directory could not be removed"))
 }
-
-pub(crate) fn cleanup(root: &Path, id: &str) {
-    if let Ok(view) = private_view_path(root, id) {
-        cleanup_after_settlement(root, &view);
-    }
-}

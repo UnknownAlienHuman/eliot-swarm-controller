@@ -27,7 +27,6 @@ pub mod skill;
 pub mod start_classification;
 mod stderr;
 pub mod sync;
-pub mod text_inference;
 pub mod turn_preview;
 pub mod turn_readback;
 pub mod usage;

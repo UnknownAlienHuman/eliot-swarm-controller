@@ -4,7 +4,7 @@
 
 **Зачем.** Один детерминированный владелец очереди публикации на репозиторий. Допуск проверяется по кандидату, а main меняется только на проверенный OID.
 
-**Владеет.** Очередь merge как выборка Task/IntegrationStep; проверка предусловий; журнал шагов до эффекта; check runner с явно собранным окружением; запросы отдельному forge/Git-процессу; Betterleaks на коммитах агентов. В local этот процесс работает под текущим владельцем; отдельная служба/ОС-identity относится к выбранному hardened режиму. Workspace интегратор не владеет: запрашивает операции порта workspace (worktree, ветки, archive-ref, карантин).
+**Владеет.** Очередь интеграции, журнал шагов, проверки, Betterleaks и публикация. Worktree и ветки обслуживает Workspace.
 
 **Input.** A queued Task with its admitted Candidate {rev, gen, base, tree, commit, source} and committed Store facts. The controller queues a checked change after the applicable review decision.
 
@@ -25,7 +25,7 @@
 - Один пишущий Attempt на worktree; карантин не удаляется до сверки.
 - Команды проверок берутся из main и work-truth.git, а не из ветки агента.
 
-**Зависит от.** [store.md](store.md), [automata.md](automata.md) (IntegrationStep, переходы integrating), [security.md](security.md) (режимы и секреты), [github.md](plugins/github.md) (owner credential или App), [checks.md](plugins/checks.md).
+**Зависит от.** [store.md](store.md), [automata.md](automata.md) (IntegrationStep, переходы integrating), [security.md](security.md) (режимы и секреты), [github.md](plugins/github.md) (GitHub CLI), [checks.md](plugins/checks.md).
 
 **Статус.** Журнал с чтением origin проверялся в прежнем прототипе; целевое доказательство через достижимость OID и настоящий GitHub ещё требуют прогона. Подробности — [STATUS.md](../STATUS.md).
 
@@ -97,7 +97,7 @@ FIFO упорядочивает готовые queued по Task.queue_ticket. Re
 
 | Причина | Область | Как продолжается работа |
 |---|---|---|
-| `preflight`, `target_configuration`, `hardened_*`, `ci_configuration`, `ci_hardened`, `forge_conflict` до отправки | Task | Исправление workflow или настроек публикации запускает допуск по паре ревизий. В пакете закрывается шаг головы, остальные сохраняют билеты. |
+| `preflight`, `target_configuration`, `ci_configuration`, `forge_conflict` до отправки | Task | Исправить workflow или настройки публикации и повторить проверку. |
 | `unexpected`, `forge_failed`, `ci_deadline` при доказанной неотправке | Task, `held(infra)` | После растущей паузы и закрытия custody контроллер возвращает Candidate в хвост на свежие проверки. Новая публикация запрашивает CI заново. При утрате Candidate, результата или доказательств Task переходит в `ready` за новым результатом. |
 | `ci_failed`, `ci_missing`, `ci_producer` | Исходящий OID | Подтверждённый провал сразу даёт `step_rejected`, отсутствие записи или нужного производителя только по истечении срока. |
 | `ci_pending`, `ci_unreadable` | Репозиторий до срока | Повторять чтение до вердикта или срока, затем применить `ci_deadline`. Нечитаемый результат имеет приоритет над отсутствующим. Для общего OID при отказе или тайм-ауте сначала применяется `train_split`. |
@@ -132,7 +132,7 @@ observation run in the repository workers.
 
 ### Контрольная ветка активного Attempt
 
-Для текущего управляемого локального Executor Attempt задачи `Change` интегратор сохраняет цепочку коммитов в её собственной ветке на одобренном origin. Сохранение не означает приёмку: область записи и защищённые входы проверяются при приёмке и интеграции, а не при сохранении. Политика проекта должна разрешать публикацию ветки, без hardened, чужой ветки и удалённого Runtime. Событие Git лишь пробуждает конкретный Attempt; допуск заново сверяет Task, Checkout, rev/gen, политику и права. Общего обхода веток или периодического backup нет.
+Для текущего управляемого локального Executor Attempt задачи `Change` интегратор сохраняет цепочку коммитов в её собственной ветке на одобренном origin. Сохранение не означает приёмку: область записи и защищённые входы проверяются при приёмке и интеграции, а не при сохранении. Политика проекта должна разрешать публикацию ветки, только для собственной ветки локального Attempt. Событие Git лишь пробуждает конкретный Attempt; допуск заново сверяет Task, Checkout, rev/gen, политику и права. Общего обхода веток или периодического backup нет.
 
 Если исполнитель сам отправил ветку, совпадение вершины подтверждает сохранение без новой отправки, но не даёт права заменить историю. Для fast-forward достаточно доказать, что прежняя вершина лежит на цепочке от базы до закреплённого коммита, и проверить её точный OID при записи. Квитанция предыдущей отправки не нужна. Расхождение оставляет ветку нетронутой. Карточка Task показывает одну причину по последнему завершённому шагу текущей ревизии и поколения; успешное сохранение снимает прежний отказ.
 
@@ -204,15 +204,14 @@ The merge Gate admits a Candidate to integration. It never authorizes a push by 
 Project settings refuse the retired `git.publish` grant. Retained legacy
 command and check receipts remain readable.
 
-
-Publication uses the admitted Candidate and IntegrationStep with frozen registration, endpoint, ref, old/new OIDs and nonsecret credential identity. The selected target is the Project's approved publication origin at refs/heads/main. Preflight uses a bounded read through the same isolated Git transport and approved helper as the sender. A passing read establishes the selected ref and observed old OID. Write permission is determined by the send and its readback. When the frozen target changes before send, settle pending controls and retire the unsent journal step. The Candidate is eligible for fresh qualification. Commit the successful read binding and current merge decision with the exact outgoing evidence in the sending transaction. An owner decision uses the same guards as auto. A newer workflow requires fresh admission and reuses passing checks with unchanged inputs. An accepted review carries only when its policy and subject still match. A changed basis supersedes the Gate. A temporary outage continues the existing bounded probe. A proven matching origin tree settles a single empty squash without a sender. Branch and PR Steps use their own journal and receipts before the main push.
+Publication uses the admitted Candidate and IntegrationStep. It fetches the configured origin, rebases or merges onto main, runs required local and external CI checks, then pushes with the owner's ordinary Git login. Remote readback settles a lost push reply. PR publication uses the selected GitHub CLI login and exact readback.
 
 Squash: принятый кандидат пересобирается на свежий main, проверки идут ещё раз, затем squash с сообщением из заголовка task.md и трейлерами, push через forge-push. Конфликт возвращает исполнителю наблюдение и актуальную базу. До отправки new_oid фиксируется в журнале; непроверенное дерево не отправляется.
 
 ### Если агент обошёл правила
 
 - Закоммитил в main локально: интегратор приостанавливает операции с этим checkout, сохраняет неизвестные коммиты отдельным ref и сверяет происхождение; чужая незакоммиченная работа не сбрасывается.
-- Сделал внешний push: сверка видит неотправленный интегратором SHA, сохраняет наблюдение и проверяет фактический main. Local не обещает запрет такого действия процессу владельца; подтверждённый ruleset в hardened обеспечивает отдельно описанные ограничения. Неизвестные коммиты не удаляются автоматически.
+- Внешний push: интегратор сверяет фактический main и не удаляет чужие коммиты.
 - Поменял чужие файлы или ослабил проверки: отказ на ближайшем коммите или при merge.
 - Поправил .swarm/task.md: ни на что не влияет.
 - A Task with missing or red required CheckRuns cannot enter publication.
@@ -260,7 +259,7 @@ squash строит коммит из candidate.tree поверх origin/main т
 
 Пустой squash не является зависанием или доказательством успеха сам по себе. Если итоговое проверенное дерево уже совпадает с прочитанным origin/main, актуальны ревизия и допуски, шаг фиксирует empty_squash и существующий head как new_oid/merged_oid; push не нужен. Если условия не доказаны, результат остаётся отказом/unknown. Это не фиктивный Candidate.commit и не принятие слов агента.
 
-В local достаточно настроенного доступа владельца к remote; отсутствие App/ruleset не блокирует цикл. Интегратор всё равно делает только проверенный fast-forward и не передаёт token в check runner. Hardened может требовать App и проверенный ruleset; конкретные условия bypass и неприменяемые к bypass actor ограничения описаны в [github.md](plugins/github.md), без обещания «запрещено всем» при реально разрешённом обходе.
+
 
 ## Автоматы и границы эффекта
 

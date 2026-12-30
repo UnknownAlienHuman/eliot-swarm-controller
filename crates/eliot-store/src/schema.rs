@@ -73,6 +73,12 @@ const UPGRADES: &[&str] = &[
      DROP TABLE git_checkpoint_restore_points;
      DROP TABLE goal_markers;
      DROP TABLE event_compaction_coverage;",
+    // 242: remove the retired fetch index and unused inference state.
+    "DROP INDEX commands_git_fetch_open_repo;
+     DROP INDEX inference_write_inventory;
+     DROP TABLE inference_calls;
+     DROP TABLE inference_clients;
+     ALTER TABLE writes DROP COLUMN inference_seq;",
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {

@@ -602,7 +602,7 @@ impl TaskFactSink {
         reason: &str,
         tool: Option<&str>,
     ) -> Result<String> {
-        let id = eliot_core::api::inference::sha256_hex(
+        let id = eliot_core::api::sha256_hex(
             format!(
                 "task-deadline\0{}\0{}\0{reason}\0{}",
                 scope.op_id,

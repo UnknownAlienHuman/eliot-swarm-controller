@@ -680,7 +680,7 @@ impl Router {
         let agent_caller = match principal {
             Principal::Owner | Principal::RemoteAccess(..) => None,
             Principal::Agent { id, .. } => Some(id.clone()),
-            Principal::MemoryInference { .. } | Principal::Attempt(..) | Principal::Swarm(_) => {
+            Principal::Attempt(..) | Principal::Swarm(_) => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "this principal cannot list Agents",

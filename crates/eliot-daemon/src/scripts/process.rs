@@ -123,7 +123,7 @@ impl LocalProcessEnvironment {
             bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
             bytes.extend_from_slice(&value);
         }
-        eliot_core::api::inference::sha256_hex(&bytes)
+        eliot_core::api::sha256_hex(&bytes)
     }
 
     #[expect(
