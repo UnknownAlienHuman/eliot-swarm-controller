@@ -4,6 +4,7 @@ use super::*;
 use crate::git_integration::{IntegrationLease, boot_id, sender_closed};
 use crate::platform::script_file::Directory;
 use crate::scripts::process::run_integration_process_with_input;
+use crate::workspace_git::WorkspaceGit;
 use eliot_core::Event;
 use eliot_core::api::is_git_oid;
 use eliot_store::{TaskCleanupEffect as Effect, TaskCleanupStep};
@@ -623,11 +624,11 @@ impl TaskCleanupGit {
         let list = self
             .read_git(&["worktree", "list", "--porcelain", "-z"], deadline)
             .await?;
-        let branch_line = format!("branch {}", self.branch);
-        if !list.ends_with(b"\0\0")
-            || list
-                .split(|byte| *byte == 0)
-                .any(|field| field == branch_line.as_bytes())
+        let entries =
+            WorkspaceGit::parse_worktree_entries(&list).map_err(|_| identity_changed())?;
+        if entries
+            .iter()
+            .any(|entry| entry.branch.as_deref() == Some(self.branch.as_str()))
         {
             return Err(identity_changed());
         }

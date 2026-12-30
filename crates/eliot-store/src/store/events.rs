@@ -472,22 +472,7 @@ pub(crate) fn insert_bound_task_event(
     if event.cause.is_none() {
         event.cause = trigger_checkpoints::task_event_cause(tx, &scope.task)?;
     }
-    let stored = insert_event_inner(tx, event, encoded)?;
-    db!(tx.execute(
-        "UPDATE events
-         SET task_id=?1,task_rev=?2,task_gen=?3,attempt_id=?4,runtime_id=?5,current=?6
-         WHERE seq=?7",
-        params![
-            scope.task,
-            scope.rev,
-            scope.r#gen,
-            scope.attempt_id,
-            runtime_id,
-            current,
-            stored.seq
-        ],
-    ));
-    Ok(stored)
+    insert_event_inner(tx, event, encoded, Some((scope, runtime_id, current)))
 }
 
 pub(crate) fn encode_event_data(data: &Value) -> Result<String> {
@@ -511,13 +496,14 @@ pub(crate) fn insert_event(tx: &Transaction<'_>, event: EventInsert<'_>) -> Resu
         let current = task_attempts::require_current_task_scope_on(tx, &scope).is_ok();
         return insert_task_native_event(tx, event, &scope, &scope.op_id, current);
     }
-    insert_event_inner(tx, event, None)
+    insert_event_inner(tx, event, None, None)
 }
 
 fn insert_event_inner(
     tx: &Transaction<'_>,
     mut event: EventInsert<'_>,
     mut encoded: Option<&str>,
+    task: Option<(&core::CommandScope, &str, bool)>,
 ) -> Result<Event> {
     let policy = core::SecretPolicy::default();
     // Daemon Task facts feed analyst and manager inputs, not just diagnostics.
@@ -569,31 +555,73 @@ fn insert_event_inner(
             "event subject or cause contains a credential",
         ));
     }
-    let mut insert = db!(
-        tx.prepare_cached(
-            "INSERT INTO events(ts, kind, family, agent, generation, source, native_id,
-                            cursor, payload_digest, data, subject, cause)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
-        ),
-        "prepare INSERT INTO events"
-    );
-    db!(
-        insert.execute(params![
-            event.ts,
-            event.kind,
-            event.family,
-            event.agent,
-            event.generation,
-            event.source,
-            event.native_id,
-            event.cursor,
-            event.payload_digest,
-            data_json,
-            subject_json,
-            cause_json,
-        ]),
-        "execute INSERT INTO events"
-    );
+    // A bound event writes its task columns in the same INSERT; an
+    // unbound event names only the base columns and takes the schema
+    // defaults (task columns NULL, current 1).
+    match task {
+        Some((scope, runtime_id, current)) => {
+            let mut insert = db!(
+                tx.prepare_cached(
+                    "INSERT INTO events(ts, kind, family, agent, generation, source, native_id,
+                                    cursor, payload_digest, data, subject, cause,
+                                    task_id, task_rev, task_gen, attempt_id, runtime_id, current)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                         ?13, ?14, ?15, ?16, ?17, ?18)"
+                ),
+                "prepare INSERT INTO events"
+            );
+            db!(
+                insert.execute(params![
+                    event.ts,
+                    event.kind,
+                    event.family,
+                    event.agent,
+                    event.generation,
+                    event.source,
+                    event.native_id,
+                    event.cursor,
+                    event.payload_digest,
+                    data_json,
+                    subject_json,
+                    cause_json,
+                    scope.task,
+                    scope.rev,
+                    scope.r#gen,
+                    scope.attempt_id,
+                    runtime_id,
+                    current,
+                ]),
+                "execute INSERT INTO events"
+            );
+        }
+        None => {
+            let mut insert = db!(
+                tx.prepare_cached(
+                    "INSERT INTO events(ts, kind, family, agent, generation, source, native_id,
+                                    cursor, payload_digest, data, subject, cause)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+                ),
+                "prepare INSERT INTO events"
+            );
+            db!(
+                insert.execute(params![
+                    event.ts,
+                    event.kind,
+                    event.family,
+                    event.agent,
+                    event.generation,
+                    event.source,
+                    event.native_id,
+                    event.cursor,
+                    event.payload_digest,
+                    data_json,
+                    subject_json,
+                    cause_json,
+                ]),
+                "execute INSERT INTO events"
+            );
+        }
+    }
     let seq = tx.last_insert_rowid();
     Ok(Event {
         seq,

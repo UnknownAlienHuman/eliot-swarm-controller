@@ -368,13 +368,7 @@ fn insert_definition(
 ) -> Result<()> {
     let encoded = serde_json::to_string(definition)
         .map_err(|_| Error::new(ErrorCode::Invalid, "definition could not be serialized"))?;
-    // Reject non-objects at the writer; the insert trigger guards out-of-band writes.
-    if !is_json_object(&encoded) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            format!("accepted {kind} revision {revision} must serialize to a JSON object"),
-        ));
-    }
+    // The insert trigger rejects non-objects; callers pass object structs.
     tx.execute(
         "INSERT INTO accepted_definitions(kind, revision, definition, codec_version)
          VALUES (?1, ?2, ?3, ?4)",
@@ -382,10 +376,6 @@ fn insert_definition(
     )
     .map_err(sql_error!())?;
     Ok(())
-}
-
-fn is_json_object(encoded: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(encoded).is_ok_and(|value| value.is_object())
 }
 
 pub(super) fn accept_profile_routes_tx(

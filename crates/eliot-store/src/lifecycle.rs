@@ -307,8 +307,19 @@ impl Store {
                     "unspawned start proof does not match the current starting generation",
                 ));
             }
-            source_state::close_unspawned_start_sources(tx, now, agent_num, generation)
-                .map_err(sql_error!())?;
+            source_state::close_sources(
+                tx,
+                now,
+                agent_num,
+                generation,
+                source_state::SourceClose {
+                    sources: source_state::SourceSet::Excluding(&["git", "workspace_process"]),
+                    state: "closed",
+                    health: Some("error"),
+                    only_open: false,
+                },
+            )
+            .map_err(sql_error!())?;
             // This generation never owned a Job. In particular a conflicting
             // existing name must not authorize a later force-stop of its owner.
             clear_custody_namespace(tx, agent_num, generation).map_err(sql_error!())?;
@@ -1671,8 +1682,17 @@ pub(super) fn transition_lost_tx(
 
     db!(mark_lost(tx, now, agent_num, generation));
     stale_generation_requests(tx, agent_num, generation)?;
-    db!(source_state::close_lost_sources(
-        tx, now, agent_num, generation
+    db!(source_state::close_sources(
+        tx,
+        now,
+        agent_num,
+        generation,
+        source_state::SourceClose {
+            sources: source_state::SourceSet::Excluding(&["os", "git", "workspace_process"]),
+            state: "closed",
+            health: Some("stale"),
+            only_open: false,
+        }
     ));
     // The typed `where` names the process boundary; the origin is the
     // producer's own classification when it recorded one, else the fallback
@@ -1804,8 +1824,17 @@ fn fail_start_tx(
     }
     db!(mark_failed(tx, now, agent_num, generation));
     stale_generation_requests(tx, agent_num, generation)?;
-    db!(source_state::close_failed_sources(
-        tx, now, agent_num, generation
+    db!(source_state::close_sources(
+        tx,
+        now,
+        agent_num,
+        generation,
+        source_state::SourceClose {
+            sources: source_state::SourceSet::Excluding(&["os", "git", "workspace_process"]),
+            state: "closed",
+            health: Some("error"),
+            only_open: false,
+        }
     ));
     // The failed command's outcome is the process evidence: a recorded
     // harness exit (exit_code/NTSTATUS) rides from the outcome into the
@@ -1934,8 +1963,17 @@ pub(super) fn stop_agent_tx(
     }
     db!(mark_stopped(tx, now, agent_num, generation));
     stale_generation_requests(tx, agent_num, generation)?;
-    db!(source_state::close_stopped_sources(
-        tx, now, agent_num, generation
+    db!(source_state::close_sources(
+        tx,
+        now,
+        agent_num,
+        generation,
+        source_state::SourceClose {
+            sources: source_state::SourceSet::Excluding(&["os", "git", "workspace_process"]),
+            state: "closed",
+            health: None,
+            only_open: false,
+        }
     ));
     let stopped = insert_daemon_event_for_command(
         tx,

@@ -208,13 +208,16 @@ async fn ref_is_checked_out(git: &GitProbe, root: &Path, branch: &str) -> Result
     if output.code != 0 {
         return Err(unavailable("Git could not enumerate checked-out branches"));
     }
-    let wanted = format!("branch refs/heads/{branch}");
-    Ok(output.stdout.split(|byte| *byte == 0).any(|record| {
-        if cfg!(windows) {
-            record.eq_ignore_ascii_case(wanted.as_bytes())
-        } else {
-            record == wanted.as_bytes()
-        }
+    let entries = WorkspaceGit::parse_worktree_entries(&output.stdout)?;
+    let wanted = format!("refs/heads/{branch}");
+    Ok(entries.iter().any(|entry| {
+        entry.branch.as_deref().is_some_and(|found| {
+            if cfg!(windows) {
+                found.eq_ignore_ascii_case(&wanted)
+            } else {
+                found == wanted
+            }
+        })
     }))
 }
 
@@ -227,23 +230,21 @@ async fn worktree_registered(git: &GitProbe, root: &Path, path: &Path) -> Result
             "Git could not verify temporary worktree ownership",
         ));
     }
+    let entries = WorkspaceGit::parse_worktree_entries(&output.stdout)?;
     let wanted = path_text(path)?;
-    Ok(output.stdout.split(|byte| *byte == 0).any(|record| {
-        record
-            .strip_prefix(b"worktree ")
-            .and_then(|found| std::str::from_utf8(found).ok())
-            .is_some_and(|found| {
-                #[cfg(windows)]
-                {
-                    eliot_core::display_path(found)
-                        .replace('\\', "/")
-                        .eq_ignore_ascii_case(&eliot_core::display_path(wanted).replace('\\', "/"))
-                }
-                #[cfg(not(windows))]
-                {
-                    found == wanted
-                }
-            })
+    Ok(entries.iter().any(|entry| {
+        entry.path.to_str().is_some_and(|found| {
+            #[cfg(windows)]
+            {
+                eliot_core::display_path(found)
+                    .replace('\\', "/")
+                    .eq_ignore_ascii_case(&eliot_core::display_path(wanted).replace('\\', "/"))
+            }
+            #[cfg(not(windows))]
+            {
+                found == wanted
+            }
+        })
     }))
 }
 

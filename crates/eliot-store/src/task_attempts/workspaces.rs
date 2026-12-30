@@ -421,49 +421,6 @@ pub(crate) fn task_cleanup_workspace_on(
     Ok((custody, archive, quiescent))
 }
 
-pub(crate) fn task_workspace_custody_page_on(
-    conn: &Connection,
-    after: Option<(&str, i64, &str)>,
-    project: Option<&str>,
-    limit: usize,
-) -> Result<Vec<TaskWorkspaceCustodyRow>> {
-    let (task, generation, attempt) = after.unwrap_or(("", 0, ""));
-    let scopes = conn.prepare(
-        "SELECT (SELECT i.scope_json FROM task_assignment_history i
-                 WHERE i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'
-                 ORDER BY i.created_at,i.op_id LIMIT 1)
-         FROM task_custody_with_workspace c JOIN tasks t ON t.id=c.task_id
-         WHERE c.workspace_json IS NOT NULL AND (c.task_id,c.gen,c.attempt_id)>(?1,?2,?3)
-           AND (?4 IS NULL OR t.project_id=?4)
-           AND EXISTS (SELECT 1 FROM task_assignment_history i
-                 WHERE i.task_id=c.task_id AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start')
-         ORDER BY c.task_id,c.gen,c.attempt_id LIMIT ?5",
-    ).map_err(sql_error!())?.query_map(params![task, generation, attempt, project, workspace_page_size(limit)?], |row| row.get::<_, Option<String>>(0))
-        .map_err(sql_error!())?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error!())?;
-    scopes
-        .into_iter()
-        // Reservation requires a planned start intent, so production rows
-        // always resolve; a reserved custody row without one was never
-        // dispatched and has no workspace to page. Skip it instead of
-        // failing offline readers such as stand cleanup.
-        .flatten()
-        .map(|encoded| {
-            let scope = parse_workspace_scope(&encoded)?;
-            let custody = read_workspace(conn, &scope)?;
-            Ok(TaskWorkspaceCustodyRow {
-                project_id: custody.project_id.clone(),
-                scope,
-                attempt_status: custody.attempt.status,
-                process_identity: match &custody.stop_proof {
-                    Some(TaskStopProof::ProcessExited { identity, .. }) => Some(identity.clone()),
-                    _ => None,
-                },
-                custody,
-            })
-        })
-        .collect()
-}
-
 fn workspace_predecessor(
     conn: &Connection,
     start: &WorkspaceAssignment,
@@ -609,13 +566,6 @@ fn parse_workspace_scope(encoded: &str) -> Result<CommandScope> {
     })?;
     scope.validate()?;
     Ok(scope)
-}
-
-fn workspace_page_size(limit: usize) -> Result<i64> {
-    if !(1..=MAX_PAGE_ENTRIES).contains(&limit) {
-        return Err(Error::invalid_field("limit", "Task Workspace page size"));
-    }
-    Ok(limit as i64)
 }
 
 fn require_workspace_change(result: rusqlite::Result<usize>) -> Result<()> {

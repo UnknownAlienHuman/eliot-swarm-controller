@@ -774,32 +774,6 @@ impl Store {
         owned_exit_proof_tx(&self.connection, agent_num, generation)
     }
 
-    /// Authoritative owned-exit proof: physical exit plus the plugin host's
-    /// drain record. Closed source rows alone are not closure.
-    pub fn has_owned_exit_and_reader_drain(&self, agent: &str, generation: i64) -> Result<bool> {
-        Ok(self.owned_exit_proof(agent, generation)?.is_complete())
-    }
-
-    /// Durable release evidence survives pruning of exited process rows. An
-    /// open OS or native source still fences restore for this generation.
-    pub fn has_retired_runtime_custody(&self, agent: &str, generation: i64) -> Result<bool> {
-        self.ensure_committed_reads()?;
-        let agent = parse_agent_id(agent)?;
-        if !has_native_source_drain_tx(&self.connection, agent, generation)? {
-            return Ok(false);
-        }
-        let owner = format!("agent:{}#{generation}", format_agent_id(agent));
-        self.connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM source_state
-                      WHERE agent=?1 AND generation=?2 AND source='os' AND state='closed')
-                    AND NOT EXISTS(SELECT 1 FROM processes WHERE owner=?3 AND state<>'exited')",
-                params![agent, generation, owner],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())
-    }
-
     /// Bind recorded process exit to this Store's exact local Windows Job.
     /// The caller still has to verify the named Job and close the OS source.
     #[cfg(windows)]
@@ -1140,7 +1114,19 @@ impl Store {
                 processes::OwnerProcessExit { owner: &owner, now },
             )
             .map_err(sql_error!())?;
-            source_state::close_os(&tx, now, agent_num, generation).map_err(sql_error!())?;
+            source_state::close_sources(
+                &tx,
+                now,
+                agent_num,
+                generation,
+                source_state::SourceClose {
+                    sources: source_state::SourceSet::Only("os"),
+                    state: "closed",
+                    health: None,
+                    only_open: true,
+                },
+            )
+            .map_err(sql_error!())?;
             let mut events = Vec::new();
             // A pending Resume transfers the slot, but also ends this wait.
             coordination::sync_owner_wait_tx(

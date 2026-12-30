@@ -60,7 +60,6 @@ pub use retention::{
     StoreCompactionReport,
 };
 pub use turn_recovery::{ActiveTurnRecovery, NativeTurnProgress, RecoveredTurn, TurnStallEvidence};
-pub use workspace::StandWorkspaceRecord;
 
 use eliot_core::api::{
     HeavySummaryView, InstructionDeliveryView, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView,
@@ -85,7 +84,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashSet},
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use ulid::Ulid;

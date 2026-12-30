@@ -1,29 +1,5 @@
 use super::*;
 
-/// A read-only connection to a stopped daemon's Store, or `None` when the
-/// file or the named table does not exist yet.
-pub(crate) fn open_stopped_store_table(db_path: &Path, table: &str) -> Result<Option<Connection>> {
-    if !db_path.exists() {
-        return Ok(None);
-    }
-    let connection = Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(sql_error!())?;
-    connection
-        .busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(sql_error!())?;
-    let exists: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=?1)",
-            [table],
-            |row| row.get(0),
-        )
-        .map_err(sql_error!())?;
-    Ok(exists.then_some(connection))
-}
-
 /// SQLite failure metadata safe to retain independently of the input values.
 pub struct SqliteDiagnostic {
     pub statement: &'static str,
@@ -238,7 +214,6 @@ pub struct Store {
     pub(crate) autonomy_cache: RefCell<Option<autonomy::AutonomyCache>>,
     pub(crate) fleet_summaries: RefCell<Option<fleet::FleetSummaries>>,
     pub(crate) snapshot_agent: RefCell<Option<SnapshotAgentCache>>,
-    pub(crate) command_watches: Option<retention::CommandWatches>,
     pub(crate) retention_processes_cursor: Option<(i64, i64)>,
     /// Keyset cursor for bounded scans of legacy unread advisory mail.
     pub(crate) retention_attention_advisory_cursor: Option<(i64, i64)>,
@@ -287,7 +262,6 @@ impl Store {
             .map_err(sql_error!(@ "ROLLBACK"))?;
         Ok(Self {
             connection,
-            command_watches: None,
             write_faulted: WriterFault::default(),
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),
@@ -387,7 +361,6 @@ impl Store {
 
         let mut store = Self {
             connection,
-            command_watches: None,
             write_faulted: WriterFault::default(),
             autonomy_cache: RefCell::new(None),
             fleet_summaries: RefCell::new(None),

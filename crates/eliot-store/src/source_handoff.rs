@@ -257,19 +257,21 @@ impl Store {
                         Error::new(ErrorCode::Internal, "handoff gap data is missing")
                     })?,
                 )?;
-                db!(source_state::record_source_gap(
+                db!(source_state::record_gap(
                     &tx,
-                    source_state::SourceGapWrite {
+                    source_state::GapWrite {
                         id: &gap.gap_id,
                         digest: gap_digest.as_deref(),
                         from: gap.from.as_deref(),
                         to: gap.to.as_deref(),
                         seq: event.seq,
-                        updated_at: now,
+                        updated_at: Some(now),
                         agent: agent_num,
                         generation: handoff.generation,
                         source: &handoff.source,
-                    }
+                        empty_only: false,
+                    },
+                    false,
                 ));
                 gap_seq = Some(event.seq);
                 events.push(event);
@@ -533,8 +535,17 @@ impl Store {
         }
         let mut events = Vec::new();
         for source in sources {
-            db!(source_state::close_handoff_predecessor(
-                &tx, now, agent_num, generation, &source
+            db!(source_state::close_sources(
+                &tx,
+                now,
+                agent_num,
+                generation,
+                source_state::SourceClose {
+                    sources: source_state::SourceSet::Only(&source),
+                    state: "closed",
+                    health: None,
+                    only_open: true,
+                }
             ));
             events.push(insert_daemon_event(
                 &tx,
@@ -723,18 +734,21 @@ fn native_exit_gaps_tx(
             Some(generation),
             data,
         )?;
-        let changed = source_state::record_handoff_unavailable_gap(
+        let changed = source_state::record_gap(
             tx,
-            source_state::OpenEndedGap {
+            source_state::GapWrite {
                 id: &gap_id,
-                digest: digest.as_slice(),
+                digest: Some(digest.as_slice()),
                 from: state.cursor.as_deref(),
+                to: None,
                 seq: event.seq,
-                updated_at: now,
+                updated_at: Some(now),
                 agent: agent_num,
                 generation,
                 source: &source,
+                empty_only: false,
             },
+            true,
         )
         .map_err(sql_error!())?;
         if changed != 1 {

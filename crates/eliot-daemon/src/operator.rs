@@ -65,19 +65,6 @@ pub fn inherited_agent_parent_data_dir() -> Option<PathBuf> {
     Some(resolved)
 }
 
-pub fn stand_removal_parent() -> Result<Option<PathBuf>> {
-    if eliot_client::inherited_local_owner_context() {
-        return Ok(None);
-    }
-    if let Some(parent) = inherited_agent_parent_data_dir() {
-        return Ok(Some(parent));
-    }
-    Err(Error::new(
-        ErrorCode::NotAllowed,
-        "stand removal requires the local Owner or a bound Agent principal",
-    ))
-}
-
 /// Checks whether `candidate` matches `expected` data directory identity.
 pub fn data_dirs_match(left: &Path, right: &Path) -> bool {
     eliot_client::identity_data_dirs_equal(left, right)

@@ -13,7 +13,6 @@
 
 use super::*;
 use eliot_core::ErrorCode;
-use std::sync::{Mutex, Weak};
 
 mod preview;
 
@@ -344,28 +343,7 @@ pub struct CommandRetention {
     trees: Vec<Vec<SubtreeMember>>,
     pending: Vec<SubtreeMember>,
     skip_pending: bool,
-    watch: Arc<Mutex<CommandWatch>>,
-    writer: CommandWatches,
-    writer_version: i64,
     database: String,
-}
-
-#[derive(Clone, Hash, Eq, PartialEq)]
-enum WatchKey {
-    Command(String),
-    Turn(String),
-}
-
-type Keys = HashSet<WatchKey>;
-pub(crate) type CommandWatches = Arc<Mutex<Vec<Weak<Mutex<CommandWatch>>>>>;
-
-#[derive(Default)]
-pub(crate) struct CommandWatch {
-    // Before discovery publishes membership the writer records touched keys.
-    // Afterwards it needs just one lookup, even for a very deep tree.
-    touched: Keys,
-    members: Option<Arc<Keys>>,
-    stale: bool,
 }
 
 impl CommandRetention {
@@ -386,9 +364,6 @@ impl CommandRetention {
             self.skip_pending = false;
         }
         if self.pending.is_empty() {
-            // Release the previous tree's keys outside the notification lock.
-            let previous = std::mem::take(&mut *self.watch.lock().unwrap());
-            drop(previous);
             readers.read(|reader| {
                 if database_file(&reader.connection)? != self.database {
                     return Err(Error::new(
@@ -413,120 +388,6 @@ impl CommandRetention {
                 .collect(),
         );
     }
-
-    fn watch_tree(&self, members: &[SubtreeMember]) {
-        let mut keys = Keys::with_capacity(members.len());
-        for member in members {
-            keys.insert(WatchKey::Command(member.id.clone()));
-            if let Some(turn) = &member.turn {
-                keys.insert(WatchKey::Turn(turn.clone()));
-            }
-        }
-        let keys = Arc::new(keys);
-        let touched = {
-            let mut watch = self.watch.lock().unwrap();
-            watch.members = Some(Arc::clone(&keys));
-            std::mem::take(&mut watch.touched)
-        };
-        // Intersect off the writer, without holding the notification lock.
-        if !keys.is_disjoint(&touched) {
-            self.watch.lock().unwrap().stale = true;
-        }
-    }
-}
-
-/// Observe the same command and turn keys as command_tree_query on the sole
-/// Store writer. TEMP triggers need no migration or recovery. Rollback may
-/// conservatively defer a tree, but cannot make a stale plan look current.
-fn install_command_watches(db: &Connection) -> Result<CommandWatches> {
-    let watches = CommandWatches::default();
-    let active = Arc::clone(&watches);
-    db.create_scalar_function(
-        "retention_touch",
-        2,
-        rusqlite::functions::FunctionFlags::default(),
-        move |args| {
-            let mut active = active.lock().unwrap();
-            if active.is_empty() {
-                return Ok(0);
-            }
-            let Some(id) = args.get::<Option<String>>(0)? else {
-                return Ok(0);
-            };
-            let key = if args.get::<bool>(1)? {
-                WatchKey::Turn(id)
-            } else {
-                WatchKey::Command(id)
-            };
-            active.retain(|weak| {
-                let Some(watch) = weak.upgrade() else {
-                    return false;
-                };
-                let mut watch = watch.lock().unwrap();
-                if let Some(members) = &watch.members {
-                    if members.contains(&key) {
-                        watch.stale = true;
-                    }
-                } else {
-                    watch.touched.insert(key.clone());
-                }
-                true
-            });
-            Ok(0)
-        },
-    )
-    .map_err(sql_error!())?;
-
-    // New references can add a pin. Removing one cannot make deletion unsafe.
-    // Changing a command's parent also adds a member to the receiving tree.
-    let mut sql = String::new();
-    for (table, columns, key) in [
-        (
-            "commands",
-            "id,parent_command,target,generation,turn_id,verb,args,state,outcome,created_at",
-            "NEW.id",
-        ),
-        (
-            "turns",
-            "agent,generation,turn_id,state",
-            "json_array(NEW.agent,NEW.generation,NEW.turn_id)",
-        ),
-        ("workspaces", "start_command_id", "NEW.start_command_id"),
-        (
-            "projects",
-            "id,start_command,launch_command",
-            "NEW.start_command",
-        ),
-        (
-            "git_integration_custody",
-            "command_id,cleaned",
-            "NEW.command_id",
-        ),
-        (
-            "goals",
-            "agent,mode,generation,state",
-            "CASE WHEN NEW.mode='eliot' AND json_valid(NEW.state)
-             THEN CAST(json_extract(NEW.state,'$.last_continuation_command_id') AS TEXT) END",
-        ),
-        ("agent_config", "command_id", "NEW.command_id"),
-        ("agents", "first_owner_command", "NEW.first_owner_command"),
-    ] {
-        let parent = if table == "commands" {
-            "SELECT retention_touch(NEW.parent_command,0);"
-        } else {
-            ""
-        };
-        let turn = i32::from(table == "turns");
-        let body = format!("BEGIN SELECT retention_touch({key},{turn}); {parent} END;");
-        sql.push_str(&format!(
-            "CREATE TEMP TRIGGER retention_{table}_insert AFTER INSERT ON main.{table} {body}
-             CREATE TEMP TRIGGER retention_{table}_update AFTER UPDATE OF {columns} ON main.{table} {body}"
-        ));
-    }
-    let tx = db.unchecked_transaction().map_err(sql_error!())?;
-    tx.execute_batch(&sql).map_err(sql_error!())?;
-    tx.commit().map_err(sql_error!())?;
-    Ok(watches)
 }
 
 #[derive(PartialEq)]
@@ -778,21 +639,12 @@ impl Store {
         Ok((released + deleted as i64, last_deleted))
     }
 
-    /// Register before the first reader snapshot so admission cannot slip
-    /// between discovering a member and starting to observe its protections.
+    /// Start a command-retention scan. Discovered trees are rechecked
+    /// against the live rows inside the deletion transaction, so no
+    /// observation has to be registered before the first reader snapshot.
     pub fn begin_command_retention(&mut self, days: i64, now: i64) -> Result<CommandRetention> {
         self.ensure_writer_healthy()?;
         let cutoff = command_cutoff(days, now)?;
-        if self.command_watches.is_none() {
-            self.command_watches = Some(install_command_watches(&self.connection)?);
-        }
-        let writer = self.command_watches.as_ref().unwrap();
-        let watch = Arc::default();
-        {
-            let mut active = writer.lock().unwrap();
-            active.retain(|weak| weak.strong_count() > 0);
-            active.push(Arc::downgrade(&watch));
-        }
         Ok(CommandRetention {
             cutoff,
             next: None,
@@ -800,9 +652,6 @@ impl Store {
             trees: Vec::new(),
             pending: Vec::new(),
             skip_pending: false,
-            watch,
-            writer: Arc::clone(writer),
-            writer_version: projection_version(&self.connection)?,
             database: database_file(&self.connection)?,
         })
     }
@@ -834,7 +683,6 @@ impl Store {
             if prunable_tree(&members, plan.cutoff) {
                 members.sort_unstable_by_key(|m| m.depth);
                 if members.len() > remaining {
-                    plan.watch_tree(&members);
                     plan.pending = members;
                     plan.take_batch(remaining);
                     break;
@@ -851,32 +699,18 @@ impl Store {
         if plan.trees.is_empty() {
             return Ok((0, plan.more));
         }
-        if !self
-            .command_watches
-            .as_ref()
-            .is_some_and(|w| Arc::ptr_eq(w, &plan.writer))
-        {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "retention plan belongs to another writer",
-            ));
-        }
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error!())?;
         let mut doomed: Vec<&SubtreeMember> = Vec::new();
         for (index, expected) in plan.trees.iter().enumerate() {
-            if index + 1 == plan.trees.len() && !plan.pending.is_empty() {
-                // Only an out-of-band writer can change the writer connection's
-                // own data_version. Normal Store commits use the scoped watch.
-                let version = projection_version(&tx)?;
-                if version != plan.writer_version || plan.watch.lock().unwrap().stale {
-                    plan.writer_version = version;
+            if !tree_unchanged(&tx, expected)? {
+                if index + 1 == plan.trees.len() && !plan.pending.is_empty() {
+                    // The pending remainder shares this tree's snapshot;
+                    // drop it so the next scan rediscovers the tree whole.
                     plan.skip_pending = true;
-                    continue;
                 }
-            } else if !tree_unchanged(&tx, expected)? {
                 continue;
             }
             doomed.extend(expected);
@@ -903,8 +737,6 @@ impl Store {
             advance_external_call_id_fence_tx(&tx, plan.cutoff).map_err(sql_error!())?;
         }
         commit_transaction(tx, &self.write_faulted)?;
-        // Our own detachment of pinned rows is part of this plan.
-        plan.watch.lock().unwrap().stale = false;
         plan.trees.clear();
         Ok((deleted, plan.more))
     }
@@ -1434,12 +1266,6 @@ fn tree_unchanged(db: &Connection, expected: &[SubtreeMember]) -> Result<bool> {
 
 fn database_file(db: &Connection) -> Result<String> {
     db.query_row("PRAGMA database_list", [], |row| row.get(2))
-        .map_err(sql_error!())
-}
-
-fn projection_version(writer: &Connection) -> Result<i64> {
-    writer
-        .query_row("PRAGMA data_version", [], |r| r.get(0))
         .map_err(sql_error!())
 }
 
