@@ -745,21 +745,12 @@ pub(crate) async fn execute(
     if frozen.validate().is_err()
         || registration.validate().is_err()
         || frozen.repository != registration.id
-        || frozen.registration_revision != registration.revision
         || frozen.canonical_checkout != registration.checkout
         || frozen.common_dir != registration.repo_common_dir
     {
         result.failure_code = Some("git_integrate_binding_stale".to_owned());
         return execution(frozen, CommandState::Rejected, result, None);
     }
-    if crate::project_registration::verify_project_registration(data_root, registration)
-        .await
-        .is_err()
-    {
-        result.failure_code = Some("git_integrate_registration_unavailable".to_owned());
-        return execution(frozen, CommandState::Rejected, result, None);
-    }
-
     let workspace_git = match WorkspaceGit::new() {
         Ok(git) => git,
         Err(_) => {
@@ -845,18 +836,7 @@ pub(crate) async fn execute(
         }
     }
 
-    let check = match crate::config::load_project_registration_config(data_root) {
-        Ok(configs) => configs
-            .into_iter()
-            .find(|project| project.id == registration.id)
-            .and_then(|project| project.policy)
-            .and_then(|policy| policy.check),
-        Err(_) => {
-            result.failure_code = Some("git_integrate_project_check_config_unavailable".to_owned());
-            return execution(frozen, CommandState::Rejected, result, None);
-        }
-    };
-    let Some(check) = check else {
+    let Some(check) = registration.policy.as_ref().and_then(|p| p.check.as_ref()) else {
         result.failure_code = Some("git_integrate_project_check_not_configured".to_owned());
         return execution(frozen, CommandState::Rejected, result, None);
     };

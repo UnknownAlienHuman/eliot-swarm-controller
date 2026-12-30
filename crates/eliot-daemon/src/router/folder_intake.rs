@@ -170,11 +170,7 @@ impl Router {
                     )
                 })?,
         )?;
-        crate::project_registration::verify_project_registration(
-            &self.inner.data_root,
-            &registration,
-        )
-        .await?;
+        crate::project_registration::verify_project_registration(&registration).await?;
         Ok(registration)
     }
 }

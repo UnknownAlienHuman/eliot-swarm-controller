@@ -110,24 +110,18 @@ impl Router {
         // project.list retains the row for the desktop's missing-folder view.
         // On project.get, check the specific checkout before consulting shared
         // Git observations: a deleted worktree can still have a healthy common dir.
-        crate::project_registration::verify_project_registration(
-            &self.inner.data_root,
-            &registration,
-        )
-        .await
-        .map_err(|error| {
-            if error.code == ErrorCode::Unavailable {
-                Error::new(
-                    ErrorCode::WorkspaceUnavailable,
-                    format!(
-                        "project {} checkout is missing or unavailable: {}",
-                        registration.id, error.message
-                    ),
-                )
-            } else {
-                error
-            }
-        })?;
+        crate::project_registration::verify_project_registration(&registration)
+            .await
+            .map_err(|error| {
+                if error.code == ErrorCode::Unavailable {
+                    Error::new(
+                        ErrorCode::WorkspaceUnavailable,
+                        "Project folder is missing or unreadable; move or remove the project.",
+                    )
+                } else {
+                    error
+                }
+            })?;
         let mut registrations = [registration];
         self.project_git_readbacks(&mut registrations, true, request.include_git_state)
             .await;
@@ -242,10 +236,10 @@ impl Router {
     pub(crate) async fn reconcile_configured_projects(
         &self,
         mut inputs: Vec<ProjectRegistrationInput>,
-        unavailable: &[String],
+        unavailable: &[crate::config::ProjectRegistrationConfig],
         expected_revision: Option<&str>,
-    ) -> Result<Vec<ProjectRegistrationView>> {
-        let change = {
+    ) -> Result<()> {
+        let rearmed = {
             let _publication = self.inner.store.settings.write().await;
             if crate::config::settings::current_revision(&self.inner.data_root)?.as_deref()
                 != expected_revision
@@ -255,34 +249,27 @@ impl Router {
                     "project settings changed during reconciliation",
                 ));
             }
-            // Reconciliation removes omitted IDs. Keep the last verified row
-            // for a configured but unavailable checkout so it stays visible.
-            for id in unavailable {
-                if let Some(existing) = self
-                    .inner
-                    .store
-                    .read(|reader| reader.get_project_registration("owner", id))?
-                {
-                    inputs.push(crate::project_registration::project_registration_snapshot(
-                        &existing,
-                    ));
-                }
+            if !unavailable.is_empty() {
+                self.inner.store.read(|reader| {
+                    crate::project_registration::retain_unavailable(
+                        reader,
+                        &mut inputs,
+                        unavailable,
+                    )
+                })?;
             }
-            let change = self
-                .inner
+            self.inner
                 .store
                 .reconcile_project_registrations("owner", &inputs)
-                .await?;
-            self.publish_locked(&change.events);
-            change
+                .await?
         };
         // Registration revisions commit without a Task event.
         self.inner.checkpoint_configuration_changed.notify_one();
         self.inner.publication_wake.notify_one();
-        if !change.events.is_empty() || change.value.1 {
+        if rearmed {
             self.signal_progress();
         }
-        Ok(change.value.0)
+        Ok(())
     }
 }
 

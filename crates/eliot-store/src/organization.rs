@@ -251,16 +251,16 @@ fn legacy_project_matches(agent: &str) -> String {
     let common = checkout_key_sql("w.repo_common_dir");
     let registered_common = checkout_key_sql("r.repo_common_dir");
     format!(
-        "SELECT r.id FROM project_registrations r INDEXED BY organization_registration_checkout
+        "SELECT r.id FROM project_registrations r
          WHERE {checkout} IN ({project}, {workspace})
          UNION
          SELECT r.id FROM workspaces w
-         CROSS JOIN project_registrations r INDEXED BY organization_registration_common
+         CROSS JOIN project_registrations r
             ON {registered_common}={common}
          WHERE w.agent={agent}.id AND {worktree}={workspace}
          UNION
          SELECT r.id FROM workspaces w
-         CROSS JOIN project_registrations r INDEXED BY organization_registration_common
+         CROSS JOIN project_registrations r
             ON {registered_common}={common}
          WHERE w.agent IS NOT NULL AND w.worktree_path={agent}.workspace"
     )

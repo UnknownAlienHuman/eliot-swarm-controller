@@ -156,8 +156,8 @@ fn member(conn: &Connection, grant: &RemoteManagerGrant, target: &str) -> Result
 
 pub(super) fn team_anchor(conn: &Connection, project: &str) -> Result<Option<(i64, i64)>> {
     conn.query_row(
-        "SELECT remote_anchor, remote_anchor_generation FROM project_assignments
-         WHERE project=?1 AND remote_anchor IS NOT NULL",
+        "SELECT remote_anchor, remote_anchor_generation FROM projects
+         WHERE id=?1 AND remote_anchor IS NOT NULL",
         [project],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
@@ -172,16 +172,10 @@ pub(super) fn write_remote_assignment(
     anchor: Option<(i64, i64)>,
 ) -> Result<()> {
     let (anchor, generation) = anchor.unzip();
-    db!(project_assignment::write_remote_project_assignment_tx(
-        tx,
-        project_assignment::RemoteProjectAssignment {
-            project: &current.project,
-            epoch: project_assignment::next_epoch(current.epoch)?,
-            revision: project_assignment::next_epoch(current.revision)?,
-            remote_manager: encode_json(&identity(grant))?,
-            remote_anchor: anchor,
-            remote_anchor_generation: generation,
-        },
+    db!(tx.execute(
+        "UPDATE projects SET epoch=epoch+1,remote_manager=?2,remote_anchor=?3,
+            remote_anchor_generation=?4,manager=NULL,manager_generation=NULL,start_command=NULL WHERE id=?1",
+        params![current.project,encode_json(&identity(grant))?,anchor,generation],
     ));
     Ok(())
 }

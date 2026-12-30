@@ -16,7 +16,7 @@ pub(crate) fn open_stopped_store_table(db_path: &Path, table: &str) -> Result<Op
         .map_err(sql_error!())?;
     let exists: bool = connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=?1)",
             [table],
             |row| row.get(0),
         )

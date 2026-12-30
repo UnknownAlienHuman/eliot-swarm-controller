@@ -602,8 +602,7 @@ items can fall back when their retained request digest binds `soonest`.
 The daemon keeps this flag out of plugin command arguments.
 Queued pending contexts (`next_input`, `turn_safe_point`) are claimed FIFO from
 existing command rows for the target's current generation. At claim, Store
-rechecks project assignment and transfer fences, the frozen project binding for
-project rules via `validate_project_command_dispatch_tx`, and live issuer
+checks the current manager, pending transfer and project grants, and live issuer
 generation and control scope for Agent principals. Owner, Swarm notes and
 project rule principals carry no issuer generation. Store settles a definite
 refusal with its reason and continues the claim. It rechecks an internal

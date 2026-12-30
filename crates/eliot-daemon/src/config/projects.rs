@@ -32,6 +32,7 @@ pub(crate) enum ProjectWorkspaceMode {
 pub(crate) struct ProjectRegistrationConfig {
     pub id: String,
     pub path: String,
+    names: std::sync::Arc<[super::DesktopDisplayName]>,
     pub profiles: Vec<String>,
     pub actions: Vec<String>,
     pub git: Option<core::api::ProjectGitView>,
@@ -39,6 +40,20 @@ pub(crate) struct ProjectRegistrationConfig {
     pub policy: Option<ProjectPolicyConfig>,
     pub command_guards: Vec<ProjectCommandGuard>,
     pub workspace: ProjectWorkspaceMode,
+}
+
+impl ProjectRegistrationConfig {
+    pub(crate) fn name(&self, common: &str) -> Option<String> {
+        let keys = [
+            format!("project:repo:{}", core::workspace_path_key(common)),
+            format!("project:{}", self.id),
+            format!(
+                "project:folder:{}",
+                core::workspace_path_key(&self.path).trim_end_matches('/')
+            ),
+        ];
+        super::desktop_project_name(&self.names, &keys)
+    }
 }
 
 /// The account home: USERPROFILE on Windows; HOME, else the passwd entry,
@@ -270,7 +285,7 @@ pub(crate) fn load_project_display_name(
     candidate_keys: &[String],
 ) -> Option<String> {
     let (config, _) = read_config(data_root).ok()??;
-    config.desktop_project_name(candidate_keys)
+    super::desktop_project_name(&config.desktop.display_names, candidate_keys)
 }
 
 /// Project registration validation over already parsed source text (also
@@ -291,6 +306,7 @@ pub(super) fn project_registrations_in(
     }
 
     let global_profiles: HashSet<&str> = config.profiles.keys().map(String::as_str).collect();
+    let names = std::sync::Arc::from(config.desktop.display_names.as_slice());
     let mut projects = Vec::with_capacity(config.projects.len());
     for (id, spanned) in &config.projects {
         let entry = spanned.get_ref();
@@ -370,9 +386,8 @@ pub(super) fn project_registrations_in(
                     )
             })?;
         let format = normalize_project_command_argv(&entry.format, source, offset, id, "format")?;
-        // Retired flat #879 keys are no longer decoded; only the canonical policy applies.
-        let policy =
-            normalize_project_policy(id, entry.policy.clone(), &[], false, None, source, offset)?;
+        // Only the canonical nested policy is accepted.
+        let policy = normalize_project_policy(id, entry.policy.clone(), source, offset)?;
         let git = entry.git.clone();
         if let Some(git) = &git {
             validate_project_git_config(git, source, offset, id)?;
@@ -382,6 +397,7 @@ pub(super) fn project_registrations_in(
         projects.push(ProjectRegistrationConfig {
             id: id.clone(),
             path: path.to_owned(),
+            names: std::sync::Arc::clone(&names),
             profiles,
             actions,
             git,

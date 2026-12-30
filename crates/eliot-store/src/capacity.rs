@@ -580,14 +580,6 @@ impl Store {
         Ok(())
     }
 
-    /// The writer's frozen pre-dispatch boundary. A new read connection
-    /// cannot supply it, and the current event cursor is not a substitute.
-    #[cfg(windows)]
-    pub fn startup_recovery_through(&self) -> Result<Option<i64>> {
-        self.ensure_committed_reads()?;
-        Ok(self.startup_recovery.map(|startup| startup.through))
-    }
-
     /// Look up the exact turn from a physically closed native session.
     pub fn process_loss_turn(
         &self,

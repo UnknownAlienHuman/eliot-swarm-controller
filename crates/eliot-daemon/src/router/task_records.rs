@@ -21,7 +21,6 @@ use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 /// The parts of a launch that an ordinary Task definition cannot express.
 struct GoalLaunch<'a> {
     command: &'a SubmitCommand,
-    project_policy: Option<eliot_core::api::ProjectPolicyConfig>,
     revisions: (i64, i64),
     binding: Option<eliot_store::TaskLaunchBinding>,
     check_binding: Option<eliot_store::TaskLaunchCheckBinding>,
@@ -241,21 +240,6 @@ impl Router {
             } else {
                 None
             };
-            let verified_policy = (|| {
-                if let Some(goal) = &launch
-                    && goal.command.args.get("no_policy").is_none()
-                    && crate::config::load_project_registration_config(&self.inner.data_root)?
-                        .into_iter()
-                        .find(|project| project.id == request.definition.project_id)
-                        .is_none_or(|project| project.policy != goal.project_policy)
-                {
-                    return Err(Error::new(
-                        ErrorCode::StaleSubject,
-                        "Goal launch policy changed before admission",
-                    ));
-                }
-                Ok(())
-            })();
             let mut store = if local_manager {
                 self.inner.store.admission().await
             } else {
@@ -271,7 +255,6 @@ impl Router {
                         return Ok(eliot_store::Change::without_events(receipt));
                     }
                     self.check_command_admission_mode("launch")?;
-                    verified_policy?;
                     scope_admission?;
                     store.create_task_from_launch(
                         goal.command,
@@ -571,35 +554,35 @@ impl Router {
         {
             return unmapped_goal("a legacy Goal override has no exact Task mapping");
         }
-        let (policy, check, required_check) = {
+        let (policy, check) = {
             let store = self.inner.store.readers().snapshot()?;
             let policy = store.current_workflow_policy()?;
             let checks = store.required_task_checks_for_workflow(policy.workflow_rev)?;
             let mut matching = checks
                 .into_iter()
                 .filter(|(_, check)| check.argv == goal.check);
-            let (name, check) = match (matching.next(), matching.next()) {
-                (Some((name, check)), None) => (name, check),
+            let name = match (matching.next(), matching.next()) {
+                (Some((name, _)), None) => name,
                 _ => {
                     return unmapped_goal("the Goal must match one required workflow check");
                 }
             };
-            (policy, name, check)
+            (policy, name)
         };
         // A Task CheckRun binds the complete frozen commit tree, including all
         // named check inputs.
         let check_binding =
             (!goal.check_inputs.is_empty()).then(|| eliot_store::TaskLaunchCheckBinding {
                 check_id: check.clone(),
-                command: eliot_core::api::ProjectPolicyCheck {
-                    deadline_ms: None,
-                    check_timeout_retry_safe: false,
-                    ..required_check
-                },
                 check_inputs: goal.check_inputs.clone(),
             });
         let registration = self.verify_folder_task_project(&project).await?;
-        registration.require_task_publication_origin()?;
+        if candidate.args.get("no_policy").is_none() && project_policy != registration.policy {
+            return Err(Error::new(
+                ErrorCode::StaleSubject,
+                "project policy changed during launch",
+            ));
+        }
         let workspace =
             LaunchCommandArgs::required_text(selection.workspace.as_deref(), "workspace")?;
         let requested_checkout = std::fs::canonicalize(workspace).map_err(|_| {
@@ -737,7 +720,6 @@ impl Router {
         };
         let goal = GoalLaunch {
             command: launch,
-            project_policy,
             revisions: (policy.workflow_rev, registration.revision),
             binding,
             check_binding,
@@ -1588,11 +1570,7 @@ impl Router {
                 })?;
             (definition, input, registration, rework, frozen_check_inputs)
         };
-        crate::project_registration::verify_project_registration(
-            &self.inner.data_root,
-            &registration,
-        )
-        .await?;
+        crate::project_registration::verify_project_registration(&registration).await?;
         // Return a dirty checkout or missing required base to the executor.
         let workspace = match self
             .inner
@@ -1629,19 +1607,10 @@ impl Router {
                 "No committed diff against the Workspace base.".to_owned(),
             ));
         }
-        let project = crate::config::load_project_registration_config(&self.inner.data_root)?
-            .into_iter()
-            .find(|project| project.id == registration.id)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "The Task project is no longer configured",
-                )
-            })?;
         let verification_rejection = super::task_scope::task_result_finding(
             &workspace.paths,
             &definition.scope,
-            project.policy.as_ref(),
+            registration.policy.as_ref(),
             frozen_check_inputs.as_deref(),
         )
         .map(|finding| self.secret_policy_snapshot().redact_text(&finding))

@@ -9,14 +9,13 @@ use eliot_core::api::{
     ProjectDirtyView, ProjectManagerIdentity, ProjectOverviewEntry, ProjectTotals,
 };
 
-const PROJECTS: &str = "SELECT id AS project FROM project_registrations
-     UNION SELECT project FROM project_assignments
+const PROJECTS: &str = "SELECT id AS project FROM projects
      UNION SELECT project FROM agents WHERE project <> ''";
 const PROJECTS_PER_PAGE: usize = 16;
 
 const WORKER: &str = "a.observe_only = 0 AND (a.capacity_generation IS NOT NULL
                               OR a.state NOT IN ('stopped','failed','lost'))";
-const ASSIGNED_MANAGER: &str = "a.id = p.manager AND a.project = p.project AND
+const ASSIGNED_MANAGER: &str = "a.id = p.manager AND a.project = p.id AND
     (a.generation = p.manager_generation
         OR (a.generation = 0 AND p.manager_generation = 1 AND p.start_command IS NOT NULL))";
 const LIVE: &str = "a.capacity_generation = a.generation AND a.state IN ('idle','busy','waiting')";
@@ -152,8 +151,8 @@ fn read_fleet(conn: &Connection, project: Option<&str>) -> Result<(FleetTotals, 
         manager_total: count(
             conn,
             &format!(
-                "SELECT COUNT(*) FROM project_assignments p JOIN agents a ON {ASSIGNED_MANAGER}
-                 WHERE (?1 IS NULL OR p.project = ?1)"
+                "SELECT COUNT(*) FROM projects p JOIN agents a ON {ASSIGNED_MANAGER}
+                 WHERE (?1 IS NULL OR p.id = ?1)"
             ),
             [project],
         )?,
@@ -161,7 +160,7 @@ fn read_fleet(conn: &Connection, project: Option<&str>) -> Result<(FleetTotals, 
             conn,
             &format!(
                 "SELECT COUNT(*) FROM agents a WHERE {WORKER} AND (?1 IS NULL OR a.project = ?1)
-             AND NOT EXISTS (SELECT 1 FROM project_assignments p WHERE {ASSIGNED_MANAGER})"
+             AND NOT EXISTS (SELECT 1 FROM projects p WHERE {ASSIGNED_MANAGER})"
             ),
             [project],
         )?,
@@ -189,8 +188,7 @@ pub(super) fn list_overview_projects(
         }
         let exists: bool = conn
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM project_registrations WHERE id = ?1)
-                     OR EXISTS(SELECT 1 FROM project_assignments WHERE project = ?1)
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)
                      OR EXISTS(SELECT 1 FROM agents WHERE project = ?1 AND project <> '')",
             )
             .map_err(sql_error!())?
@@ -209,10 +207,7 @@ pub(super) fn list_overview_projects(
                  FROM execution_projects e WHERE e.project IS NOT NULL LIMIT ?2
              )
              SELECT id AS project FROM (
-                 SELECT id FROM project_registrations WHERE id > ?1 ORDER BY id LIMIT ?2
-             )
-             UNION SELECT project FROM (
-                 SELECT project FROM project_assignments WHERE project > ?1 ORDER BY project LIMIT ?2
+                 SELECT id FROM projects WHERE id > ?1 ORDER BY id LIMIT ?2
              )
              UNION SELECT project FROM execution_projects WHERE project IS NOT NULL
              ORDER BY project LIMIT ?2",
@@ -294,7 +289,7 @@ fn project_team(
         conn,
         &format!(
             "SELECT COUNT(*) FROM agents a WHERE a.project = ?1 AND {WORKER}
-         AND NOT EXISTS (SELECT 1 FROM project_assignments p WHERE {ASSIGNED_MANAGER})"
+         AND NOT EXISTS (SELECT 1 FROM projects p WHERE {ASSIGNED_MANAGER})"
         ),
         [project],
     )?;
@@ -434,7 +429,7 @@ fn list_team_workers(
     let mut stmt = conn.prepare(&format!(
         "SELECT a.id, a.generation, a.state, a.harness, a.parent, COALESCE(a.root,a.id), a.active_turn
          FROM agents a WHERE a.project = ?1 AND a.id > ?2 AND {WORKER} AND {member}
-           AND NOT EXISTS (SELECT 1 FROM project_assignments p WHERE {ASSIGNED_MANAGER})
+           AND NOT EXISTS (SELECT 1 FROM projects p WHERE {ASSIGNED_MANAGER})
          ORDER BY a.id LIMIT ?6"
     )).map_err(sql_error!())?;
     let rows = stmt

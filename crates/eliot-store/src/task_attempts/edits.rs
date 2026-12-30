@@ -733,7 +733,7 @@ impl Store {
         validate_id_age(&request.id, now)?;
         let receipt_principal = delegation
             .as_ref()
-            .map_or(principal, |fence| fence.receipt_principal("task.cancel"));
+            .map_or(principal, |fence| fence.receipt_principal());
         let verified_delegation = delegation.as_ref().zip(verified_scope);
         // Like other Task operations, reserve the ID for every write path.
         super::insert_write_tx(

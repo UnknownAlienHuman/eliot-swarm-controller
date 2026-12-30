@@ -163,6 +163,7 @@ fn task_export_idle_probe_observes_commit() {
                 git: None,
                 profiles: vec![],
                 actions: vec![],
+                ..Default::default()
             },
             10,
         )

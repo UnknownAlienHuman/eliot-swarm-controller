@@ -12,14 +12,13 @@ pub(crate) fn send_assignment_usage(conn: &Connection, agent: &Agent) -> Result<
     // The target's retained root is the team subject even for an Owner SEND.
     // Match the manager incarnation recorded by the current assignment.
     conn.query_row(
-        "SELECT json_object('project', p.project, 'epoch', p.epoch, 'manager',
+        "SELECT json_object('project', p.id, 'epoch', p.epoch, 'manager',
                             json_object('kind', 'local', 'agent', 'a' || p.manager,
                                         'generation', p.manager_generation))
-         FROM project_assignments p
-         JOIN project_registrations r ON r.id = p.project
+         FROM project_registrations p
          JOIN agents m ON m.id = p.manager AND m.generation = p.manager_generation
-                       AND m.project = p.project
-         WHERE p.project = ?1 AND p.manager = ?2",
+                       AND m.project = p.id
+         WHERE p.id = ?1 AND p.manager = ?2",
         params![agent.project, parse_agent_id(&agent.root)?],
         |row| row.get(0),
     )

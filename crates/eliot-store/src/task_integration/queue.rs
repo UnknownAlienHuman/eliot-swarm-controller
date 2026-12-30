@@ -45,7 +45,7 @@ impl Store {
     const CHANGED_VERDICTS: &str = "SELECT t.id,t.held_reason,p.repo_common_dir FROM tasks t
         JOIN project_registrations p ON p.id=t.project_id
         WHERE t.status='held' AND t.held_reason GLOB 'integration_*'
-          AND (t.verdict_publication_rev IS NOT COALESCE(p.publication_since,p.revision)
+          AND (t.verdict_publication_rev IS NOT p.publication_revision
             OR t.verdict_workflow_rev IS NOT
                (SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow')
             OR (t.held_reason='integration_preflight' AND EXISTS (
@@ -609,7 +609,7 @@ impl PublicationWake {
                 && publication_review_on(conn, candidate)?
                     .is_some_and(|evidence| evidence.subject == *subject)),
             Self::OwnerResume(response) => {
-                if crate::tasks::delegated_receipt_on(conn, &response.id, "task.resume")? {
+                if crate::remote_receipt_on(conn, &response.id, "task.resume")? {
                     return Ok(false);
                 }
                 let receipt: Option<String> = db!(conn.query_row(
@@ -1089,7 +1089,7 @@ mod rebuild_fifo_tests {
             publication_registration_unavailable().message
         );
         conn.execute(
-            "INSERT INTO project_registrations(revision,id,checkout,repo_common_dir,profiles,actions)
+            "INSERT INTO projects(revision,id,checkout,repo_common_dir,profiles,actions)
              VALUES (1,'project','checkout','common','[]','[]')",
             [],
         )

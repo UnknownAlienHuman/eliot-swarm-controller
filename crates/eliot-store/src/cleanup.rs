@@ -384,6 +384,10 @@ fn git_cleanup_registration_rearms_exact_project_without_timer() {
     let mut writer = Store::open(&path).unwrap();
     let project = |id: &str| crate::ProjectRegistrationInput {
         id: id.into(),
+        name: None,
+        shared_workspace: false,
+        command_guards: serde_json::Value::Null,
+        policy: None,
         checkout: root.to_string_lossy().into_owned(),
         repo_common_dir: root.to_string_lossy().into_owned(),
         git: None,
@@ -695,6 +699,10 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
                 "owner",
                 &crate::ProjectRegistrationInput {
                     id: "missing".into(),
+                    name: None,
+                    shared_workspace: false,
+                    command_guards: serde_json::Value::Null,
+                    policy: None,
                     checkout: checkout.clone(),
                     repo_common_dir: checkout,
                     git: None,
@@ -724,6 +732,10 @@ fn git_cleanup_registration_writer_rechecks_late_matching_commit() {
             "owner",
             &crate::ProjectRegistrationInput {
                 id: transport.repository.clone(),
+                name: None,
+                shared_workspace: false,
+                command_guards: serde_json::Value::Null,
+                policy: None,
                 checkout: row.repo.clone(),
                 repo_common_dir: row.common.clone(),
                 git: Some(git),

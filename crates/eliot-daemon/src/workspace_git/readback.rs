@@ -4,8 +4,7 @@ mod watch;
 
 use self::watch::project_watcher;
 use super::repository::{
-    METADATA_BYTES, Repository, WorkspaceGit, WorktreeEntry, line, metadata_line, path_text,
-    problem,
+    Repository, WorkspaceGit, WorktreeEntry, line, metadata_line, path_text, problem,
 };
 use crate::fs_invalidation::{FilesystemRevision, WorkspaceInvalidation};
 use crate::git_monitor::{GitBinding, canonical_root, git_path_argument, reject_links};
@@ -479,85 +478,6 @@ pub(crate) struct CheckoutReadStamp {
     pub(crate) head: String,
     head_file: Vec<u8>,
     index: Option<[u8; 32]>,
-}
-
-/// The settings writer can recheck the same Git evidence synchronously
-/// without rerunning Git or reading the working files or the index.
-#[derive(PartialEq, Eq)]
-pub(crate) struct ProjectMoveStamp {
-    directories: Vec<eliot_plugin::FileIdentity>,
-    config: [u8; 32],
-    pub(crate) present: Vec<usize>,
-}
-
-impl ProjectMoveStamp {
-    pub(crate) fn read(
-        checkout: &str,
-        common: &str,
-        archives: &[(String, String)],
-    ) -> Result<Self> {
-        use sha2::{Digest, Sha256};
-        let repo = DiffCheckout::open(checkout, Some(common))?;
-        let invalid = || {
-            problem(
-                ErrorCode::IdentityChanged,
-                "project archive evidence is missing or inconsistent",
-            )
-        };
-        if !same_path(&repo.root.path.join(".git"), &repo.common_dir.path) {
-            return Err(invalid());
-        }
-        for name in ["objects/info/alternates", "info/grafts", "reftable"] {
-            let path = repo.common_dir.path.join(name);
-            reject_links(&path)?;
-            if !super::repository::absent(&path)? {
-                return Err(invalid());
-            }
-        }
-        let packed = repo.packed_refs()?;
-        let mut refs = HashMap::new();
-        for (oid, name) in packed.lines().filter_map(|line| line.split_once(' ')) {
-            if name.starts_with("refs/") && refs.insert(name, oid).is_some() {
-                return Err(invalid());
-            }
-        }
-        let read = |name: &str| {
-            repo.read_direct_ref(name, || Ok(refs.get(name).map(|oid| (*oid).to_owned())))
-        };
-        let mut present = Vec::new();
-        for (index, (name, expected)) in archives.iter().enumerate() {
-            if !name.starts_with("refs/swarm/archive/")
-                || !eliot_core::api::valid_diff_path(name)
-                || !super::branch_retirement::valid_cleanup_branch(name)
-            {
-                return Err(invalid());
-            }
-            if let Some(found) = read(name)? {
-                if found != *expected {
-                    return Err(invalid());
-                }
-                present.push(index);
-            }
-        }
-        if present.is_empty() {
-            return Err(invalid());
-        }
-        let mut directories = repo.stamp_directories()?;
-        directories.extend(
-            Directory::open(&repo.common_dir.path.join("objects"))?
-                .directory_identities(1)
-                .map_err(|_| invalid())?,
-        );
-        Ok(Self {
-            directories,
-            config: Sha256::digest(read_diff_metadata(
-                repo.common_dir.file("config")?,
-                METADATA_BYTES,
-            )?)
-            .into(),
-            present,
-        })
-    }
 }
 
 impl DiffCheckout {

@@ -47,7 +47,7 @@ Canonical JSON и семантический digest, квитанции исто
 | Функция | Решение | Где живёт |
 | --- | --- | --- |
 | Обычный чат с агентом без Git-задачи | сохраняется | существующие Agent commands, native settings/approvals и чат-сообщения через общую Runtime infrastructure; ExecutionScope=AgentGeneration, Task не создаётся |
-| Назначение manager проекту и project transfer | сохраняется | ProjectAssignment с manager epoch/revision; transfer сохраняет Tasks и session links, receipts отозванных проектных операций уточняют только их исход/cleanup |
+| Назначение manager проекту и project transfer | сохраняется | назначение и эпоха в строке проекта; transfer сохраняет Tasks и session links, receipts отозванных проектных операций уточняют только их исход/cleanup |
 | Удалённый MCP-клиент | сохраняется, с проверкой JWT и Grant | этап 11, раздел 10а [↗](plugins/cloud-agents.md) |
 | Нативные approval и настройки харнессов | сохраняются | в адаптерах, через согласованные возможности |
 | Справедливость между проектами | сохраняется | модуль scheduler в eliot-daemon |

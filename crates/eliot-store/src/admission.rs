@@ -1463,14 +1463,6 @@ fn admit_resume_tx(
         check_input(text)?;
         provider_holds::require_unheld_tx(tx, &agent)?;
     }
-    projects::validate_project_resume_action_tx(
-        tx,
-        principal,
-        &agent.id,
-        agent.generation,
-        request.expected_generation,
-        text.is_some(),
-    )?;
     let next_generation = agent.generation.checked_add(1).ok_or_else(|| {
         Error::new(
             ErrorCode::BadState,

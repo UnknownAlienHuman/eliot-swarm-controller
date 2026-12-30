@@ -454,7 +454,7 @@ pub(crate) const MISSING_WORKTREE_RESUBMIT_MS: i64 = 300_000;
 
 pub(crate) fn assignment_overlaps_workspace(connection: &Connection, path: &str) -> Result<bool> {
     let mut statement = connection
-        .prepare("SELECT workspace_path FROM project_assignments WHERE workspace_path IS NOT NULL")
+        .prepare("SELECT workspace_path FROM projects WHERE workspace_path IS NOT NULL")
         .map_err(sql_error!())?;
     let paths = statement
         .query_map([], |row| row.get::<_, String>(0))

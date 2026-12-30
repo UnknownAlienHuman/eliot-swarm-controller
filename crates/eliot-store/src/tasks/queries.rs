@@ -262,7 +262,7 @@ pub(crate) fn require_task_definition_project_on(
         return require_registered_task_project(conn, &definition.project_id);
     }
     require_nonempty(&definition.project_id, "Task Project ID")?;
-    let project = crate::projects::load_project_registration(conn, &definition.project_id)?
+    let project = crate::projects::project_registration_tx(conn, &definition.project_id)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task Project ID is not registered"))?;
     project.require_task_publication_origin()?;
     Ok(())

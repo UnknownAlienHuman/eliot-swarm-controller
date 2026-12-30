@@ -40,8 +40,8 @@ pub(super) use persistence::{
 };
 pub(super) use preparation::{
     gate_workspace_start, launch_snapshot_with_native_store, managed_path_contains,
-    overlaps_task_workspace, require_absolute_workspace_path, require_managed_path_ready,
-    settle_preparation_command, validate_workspace_input, workspace_paths_overlap,
+    require_absolute_workspace_path, require_managed_path_ready, settle_preparation_command,
+    validate_workspace_input, workspace_paths_overlap,
 };
 pub use queries::StandWorkspaceRecord;
 pub(super) use queries::{load_workspace, load_workspace_by_path, workspace_cancel_requested};
@@ -51,7 +51,6 @@ pub(super) use recovery::{
 };
 use removal::removal_target;
 pub(super) use removal::{
-    MISSING_WORKTREE_RESUBMIT_MS, assignment_overlaps_workspace, require_workspace_owner_deletable,
-    require_workspace_removable, workspace_has_borrowers, workspace_has_writers,
-    workspace_removal_fence_tx,
+    MISSING_WORKTREE_RESUBMIT_MS, require_workspace_owner_deletable, require_workspace_removable,
+    workspace_has_borrowers, workspace_has_writers, workspace_removal_fence_tx,
 };

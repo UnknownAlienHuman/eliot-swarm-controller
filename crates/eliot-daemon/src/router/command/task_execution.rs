@@ -687,61 +687,6 @@ impl Router {
         Ok(())
     }
 
-    /// Registration only: a previous boot's cancelled Attempt cannot write now.
-    /// This never settles an unknown start or authorizes reuse of its Workspace.
-    #[cfg(windows)]
-    pub(in crate::router) fn require_cancelled_writer_absent(
-        &self,
-        store: &eliot_store::Store,
-        scope: &CommandScope,
-    ) -> Result<()> {
-        let unproven = || {
-            Error::new(
-                ErrorCode::AgentNotQuiescent,
-                format!("Cannot exclude a writer for cancelled Task {}", scope.task),
-            )
-        };
-        let intent = store.task_runtime_intent(scope)?.ok_or_else(unproven)?;
-        let inner = &self.inner;
-        if intent.intent_kind != TaskIntentKind::Start
-            || !matches!(
-                intent.dispatch_state,
-                TaskDispatchState::Applied | TaskDispatchState::Unknown
-            )
-            || intent.adopted_attempt
-            || intent.external_adoption.is_some()
-            || intent.custody_namespace.trim().is_empty()
-            || inner
-                .task_start_senders
-                .lock_recover()
-                .contains(&scope.op_id)
-        {
-            return Err(unproven());
-        }
-        let workspace = intent.workspace.as_ref().ok_or_else(unproven)?;
-        crate::platform::custody::require_local_namespace(store, Some(&intent.custody_namespace))?;
-        if inner.plugin_host.controls_task_attempt(scope)
-            || inner.plugin_host.task_runtime_job_exists(&intent)?
-        {
-            return Err(unproven());
-        }
-        let mutator = workspace.workspace_process.as_ref().ok_or_else(unproven)?;
-        for process in intent.process_identity.iter().chain([mutator]) {
-            if process.pid == 0
-                || process.start_time == 0
-                || crate::platform::exact_process_alive(process)?
-            {
-                return Err(unproven());
-            }
-        }
-        // All Starts share one frozen Workspace. Store requires its original
-        // scope first; check the paths and mutator Job once for that scope.
-        if workspace.scope == *scope && !inner.workspaces.cancelled_workspace_absent(workspace)? {
-            return Err(unproven());
-        }
-        Ok(())
-    }
-
     /// A start that never recorded a process is settled only when nothing can
     /// still run or begin native work for it: no sender remains, the
     /// Attempt's named Runtime Job does not exist, and the start's Runtime
@@ -2079,8 +2024,7 @@ impl Router {
             ));
         }
         self.ensure_disk_reserve_for_new_claim(project_id).await?;
-        crate::project_registration::verify_project_registration(&self.inner.data_root, &project)
-            .await?;
+        crate::project_registration::verify_project_registration(&project).await?;
         let binding = self.task_route_binding(&route, routes_rev)?;
         let profile = self.task_process_profile(&binding).await?;
         crate::config::build_verified_process_environment(

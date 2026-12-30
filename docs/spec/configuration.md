@@ -1113,15 +1113,11 @@ profiles and implemented actions. Missing or empty allowlists deny all.
 project: `worktree` (the default for registered projects) prepares one standard
 worktree per top-level launch without any flag, while `shared` keeps sharing
 the registered checkout as before. Any other value is invalid.
-The canonical Project policy lives in `[projects.ID.policy]`.
-`policy.check.argv` is the explicit check argv with 1–32 nonempty arguments
-and at most 4 KiB per argument. `policy.check.deadline_ms` sets the bounded
-deadline. Managed launches uniquely match the check command against the accepted Task
-workflow and freeze any shorter policy deadline, check input globs, and
-approved timeout retry flag with the Task's required check. Admission refuses
-launch options that cannot be mapped to the Task. A policy opt-out reason
-remains visible in Agent and Project readback. Older configurations may retain
-`policy.check.at_turn_end`. This field no longer schedules a check.
+The project row holds the checkout, owner name, publication settings, allowed
+profiles and actions, workspace mode, command guards, check policy and manager.
+Settings and discovery update it from `config.toml`. The launch check in
+`[projects.ID.policy.check]` must match one accepted workflow command.
+Opt-outs appear in Agent and Project readback.
 
 The settings API reads and saves this same canonical policy with the other project
 settings. Legacy flat `check`, `check_at_turn_end` and `max_rounds` file keys are not
@@ -1543,28 +1539,12 @@ authority checks continue to apply at their owning effect boundaries.
 
 ### Moving a registered project
 
-Use `swarm project list` for the registration revision, not the file digest.
-After moving the repository, run `swarm project move ID ABSOLUTE_CHECKOUT
---revision REV --dry-run`, then repeat without `--dry-run`. The Owner RPC
-takes `project`, `checkout`, `expected_revision` and optional `dry_run`.
-It returns a projects-only settings receipt. After a lost reply, reread the
-registration before retrying. Older daemons do not implement this method.
-
-Both old paths must be missing and writers quiescent. The [Store](../../crates/eliot-store/src/projects.rs#L217)
-selects evidence for the registered project and repository. At least one
-retained Task archive ref must still point directly to its recorded commit;
-a contradictory ref fails the move. The [local Git check](../../crates/eliot-daemon/src/git_actions.rs#L988)
-also requires the last published commit when recorded and exact approved
-publication endpoints. Neither a matching URL nor a clone of published history
-alone suffices. No fetch runs. Local main can lag a successful push.
-
-The [settings writer](../../crates/eliot-daemon/src/router/settings_repair.rs#L86)
-changes only the path, under the original ID with a fresh revision and
-publication boundary. It does not rewrite old Workspace or effect bindings.
-Each subsequent move needs evidence for the then-current registration.
-To verify, compare a moved checkout with a clone of its origin lacking the
-private archive refs. Only the former should pass. Reusing the old revision
-must not apply a second edit.
+Read the revision with `swarm project list`. After moving the repository and
+finishing active work, run `swarm project move ID ABSOLUTE_CHECKOUT --revision REV
+--dry-run`, then repeat without `--dry-run`. The command checks local Git
+history and approved remotes without fetching. It updates only the configured
+path, leaving old workspaces and history intact. To forget a missing folder,
+remove the project in Settings or use the sidebar's Remove missing action.
 
 ### Routing policy (S3)
 

@@ -11,7 +11,7 @@ mod repository;
 mod resume;
 
 pub(crate) use create::FrozenWorkspaceGit;
-pub(crate) use readback::{CheckoutReadStamp, DiffCheckout, ProjectMoveStamp};
+pub(crate) use readback::{CheckoutReadStamp, DiffCheckout};
 pub(crate) use readback::{
     ProjectReadCache, ProjectReadbackEvent, ProjectReadbackReporter, watch_checkout,
 };

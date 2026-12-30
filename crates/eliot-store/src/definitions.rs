@@ -1044,9 +1044,15 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
         id: "fixture".into(),
         checkout: checkout.clone(),
         repo_common_dir: checkout,
-        git: None,
+        git: Some(core::api::ProjectGitView {
+            publication: Some(core::api::ProjectGitPublicationView {
+                remotes: [("origin".into(), "https://example.org/repo.git".into())].into(),
+                ..Default::default()
+            }),
+        }),
         profiles: vec!["first".into()],
         actions: vec!["launch".into()],
+        ..Default::default()
     };
     let first_registration = store
         .upsert_project_registration("owner", &project, now)
@@ -1056,6 +1062,11 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
     drop(store);
     let mut store = Store::open(&path).unwrap();
 
+    assert!(
+        !store
+            .project_in_use(&project.id, &project.checkout)
+            .unwrap()
+    );
     let mut edit = ProjectOwnerDecisionEdit {
         id: id(),
         project: project.id.clone(),
@@ -1104,6 +1115,33 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
             .is_none()
     );
 
+    // The first reconciliation populates display settings over the old Git encoding.
+    store
+        .connection
+        .execute(
+            "UPDATE projects SET profiles='[ \"first\" ]',
+         git=json_set(git,'$.fetch_remotes',json('[]'),'$.credential_helper',NULL)
+         WHERE id=?1",
+            [&project.id],
+        )
+        .unwrap();
+    project.name = Some("Renamed".into());
+    store
+        .reconcile_project_registrations("owner", std::slice::from_ref(&project), now)
+        .unwrap();
+    let renamed = store
+        .get_project_registration("owner", &project.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed.name, project.name);
+    let current = core::api::ProjectOwnerDecisionsCurrent {
+        project: Some(project.id.clone()),
+        after: None,
+    };
+    let page = store.current_project_decisions("owner", &current).unwrap();
+    assert_eq!(page.registration_revision, first_registration.revision);
+    assert_eq!(page.decisions[0].revision, first);
+
     project.profiles.push("second".into());
     let second_registration = store
         .upsert_project_registration("owner", &project, now + 1)
@@ -1111,6 +1149,10 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
         .value
         .0;
     assert!(second_registration.revision > first_registration.revision);
+    assert_eq!(
+        crate::projects::publication_revision(&store.connection, &project.id).unwrap(),
+        Some(first_registration.revision)
+    );
     assert_eq!(
         store
             .edit_project_owner_decision("owner", &first_edit, &policy, now + 2)
@@ -1141,10 +1183,6 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
     assert_eq!(second.rev, 2);
     assert_eq!(second.registration_revision, second_registration.revision);
 
-    let current = core::api::ProjectOwnerDecisionsCurrent {
-        project: Some(project.id.clone()),
-        after: None,
-    };
     let page = store.current_project_decisions("owner", &current).unwrap();
     current.validate_response(&page).unwrap();
     assert_eq!(page.decisions.len(), 1);

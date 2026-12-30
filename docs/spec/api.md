@@ -408,23 +408,15 @@ authentication precedes method parameter validation.
 
 ### Project manager assignments
 
-Owner may read registered assignments, name an eligible local manager, launch a
-manager through ordinary launch, or release by expected epoch. A current Agent
-may read within its registered project and release its own assignment by expected
-epoch. An Owner grant permits eligible Agents to claim themselves. Launch uses
-the Owner principal in 2a. A competing claim or
-launch returns the occupied assignment with a typed reason. Mutations retain
-their outcome under the existing operation ID and principal. A read returns the
-latest record, including its current workspace and start command ID when present.
-A confirmed preparation failure or cancellation leaves a vacant record. An
-unknown preparation reads as blocked, with the outcome on the start command.
-Owner release revokes that assignment at its epoch and retains the preparation
-receipt and unknown outcome. For a remote assignment, use
+The project row holds its current local or remote manager, workspace and start
+command. Assignment `revision` is the epoch. Use it to claim a vacant project
+or start a transfer. Release takes the expected epoch. A failed launch leaves
+the assignment vacant; an unknown outcome leaves it blocked until resolved
+or released. Release does not erase the launch outcome.
+
+For a remote manager use
 `swarm project assignment claim PROJECT --remote INSTANCE --grant-revision N --revision REVISION`.
-The remote MCP caller supplies its exact configured remote identity and expected
-assignment revision. Assignment consumers can display the remote instance and
-grant revision from the typed manager identity. Native Agent counts use actual
-Agent rows.
+
 `ProjectAssignmentLaunchRequest` accepts optional `no_policy: String` and
 `goal: Map<String, Value>` fields with the same reason and field-by-field Goal
 semantics as ordinary launch. The CLI exposes them as `--no-policy REASON` and
@@ -456,10 +448,8 @@ without running its setup. Cleanup and worktree removal keep bound or borrowed
 worktrees. Releasing the assignment clears its binding.
 CLI callers add `--adopt-worktree PATH` to the launch form when adopting.
 
-For ordinary commands, a supplied `args.assignment_epoch` is a precondition when
-the verb accepts it. Admission records the current binding even when it is
-omitted. See [coordination](coordination.md#project-manager-assignment) for
-generation, epoch and dispatch behavior.
+Launch checks a supplied `args.assignment_epoch`. Commands use the
+[current team](coordination.md#project-manager-assignment) at dispatch.
 
 `project.assignment.usage` takes a project ID, an optional positive `epoch`,
 and an optional `after` cursor. Read one assignment's historical turn usage
