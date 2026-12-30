@@ -1567,13 +1567,7 @@ impl Store {
                         "project rules send mail only within their own project",
                     ));
                 }
-                super::projects::validate_project_rule_admission_tx(
-                    tx,
-                    principal,
-                    recipient,
-                    agent.generation,
-                    "mail.send",
-                )?;
+                super::projects::authorize_project_mail(tx, project, num, agent.generation)?;
             }
             recipients.push(agent);
         }

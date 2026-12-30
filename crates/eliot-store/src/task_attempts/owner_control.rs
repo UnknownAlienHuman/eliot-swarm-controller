@@ -759,7 +759,7 @@ fn current_pause_admission_on(
                      THEN json_extract(receipt,'$.pause') END AS pause
             FROM task_admissions
             WHERE task_id=?1 AND method IN ('task.stop','task.resume')
-              AND (principal='owner' OR principal GLOB 'remote_access:*')
+              AND (principal='owner' OR principal GLOB 'agent:*' OR principal GLOB 'remote_access:*')
          ), event_order AS (
             SELECT json_extract(data,'$.id') AS id, MIN(seq) AS seq
             FROM (SELECT 1 WHERE EXISTS (SELECT 1 FROM controls WHERE admission_seq IS NULL))

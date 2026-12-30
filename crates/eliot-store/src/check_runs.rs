@@ -1025,8 +1025,6 @@ fn required_task_checks(conn: &Connection, rev: i64) -> Result<Vec<(String, Proj
         }
         Ok((id, ProjectPolicyCheck {
             argv,
-            deadline_ms: None,
-            check_timeout_retry_safe: false,
             at_turn_end: None,
         }))
     }).collect()
@@ -1038,24 +1036,7 @@ pub(super) fn required_result_checks(
     workflow_rev: i64,
 ) -> Result<Vec<(String, ProjectPolicyCheck)>> {
     // The caller supplies the result's frozen workflow, including on rebuild.
-    let mut current = required_task_checks(conn, workflow_rev)?;
-    let launch_check = super::tasks::task_launch_check_binding_on(conn, task)?;
-    if let Some(binding) = &launch_check {
-        let Some(_) = current
-            .iter()
-            .find(|(id, command)| id == &binding.check_id && command.argv == binding.command.argv)
-        else {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "Restore the bound Goal check name and argv before accepting this Task result.",
-            ));
-        };
-        if let Some((_, command)) = current.iter_mut().find(|(id, _)| id == &binding.check_id) {
-            *command = binding.command.clone();
-            command.deadline_ms = None;
-            command.check_timeout_retry_safe = false;
-        }
-    }
+    let current = required_task_checks(conn, workflow_rev)?;
     let intake_check: Option<(i64, Option<String>)> = conn
         .query_row(
             "SELECT t.creation_workflow_rev,json_extract(p.definition,'$.checks[0]')
@@ -1078,13 +1059,9 @@ pub(super) fn required_result_checks(
         let required = required_task_checks(conn, original_revision)?;
         if !required.iter().any(|entry| {
             check.as_ref() == Some(&entry.0)
-                && current.iter().any(|(id, command)| {
-                    id == &entry.0
-                        && (command.argv == entry.1.argv
-                            || launch_check.as_ref().is_some_and(|binding| {
-                                id == &binding.check_id && command.argv == entry.1.argv
-                            }))
-                })
+                && current
+                    .iter()
+                    .any(|(id, command)| id == &entry.0 && command.argv == entry.1.argv)
         }) {
             return Err(Error::new(
                 ErrorCode::Unsupported,
@@ -2527,8 +2504,6 @@ fn repeated_check_diagnosis_uses_distinct_candidates_and_exact_failure_evidence(
     };
     let command = ProjectPolicyCheck {
         argv: vec!["check".into()],
-        deadline_ms: None,
-        check_timeout_retry_safe: false,
         at_turn_end: None,
     };
     let mut selected = Vec::new();

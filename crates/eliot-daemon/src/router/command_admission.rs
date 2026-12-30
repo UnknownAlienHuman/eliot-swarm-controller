@@ -851,11 +851,7 @@ impl Router {
             _ => unreachable!(),
         };
         registration.validate()?;
-        crate::project_registration::verify_project_registration(
-            &self.inner.data_root,
-            &registration,
-        )
-        .await?;
+        crate::project_registration::verify_project_registration(&registration).await?;
         let frozen = crate::git_integration::freeze(&registration, definition, caller).await?;
         request.args = serde_json::to_value(frozen).map_err(|_| {
             Error::new(
@@ -1321,15 +1317,12 @@ impl Router {
         else {
             return Ok(false);
         };
-        let mode = crate::config::load_project_registration_config(&self.inner.data_root)
-            .map(|registrations| {
-                registrations
-                    .into_iter()
-                    .find(|registration| registration.id == project)
-                    .map(|registration| registration.workspace)
-            })
-            .unwrap_or(None);
-        if matches!(mode, Some(crate::config::ProjectWorkspaceMode::Shared)) {
+        if self
+            .inner
+            .store
+            .read(|store| store.get_project_registration("owner", project))?
+            .is_some_and(|row| row.shared_workspace)
+        {
             return Ok(false);
         }
         // Auto preparation needs the exact repository root as its source: a
@@ -1351,15 +1344,7 @@ impl Router {
             let response = super::project_discovery::discover_project(self, workspace).await?;
             return Ok(response.project);
         }
-        let Some(project) =
-            super::project_discovery::resolve_registered_project(&self.inner.data_root, workspace)
-                .await?
-        else {
-            return Ok(None);
-        };
-        self.inner
-            .store
-            .read(|snapshot| snapshot.get_project_registration("owner", &project))
+        super::project_discovery::resolve_registered_project(self, workspace).await
     }
 
     pub(super) async fn freeze_launch_admission(
@@ -1617,23 +1602,13 @@ impl Router {
             .filter(|project| !project.trim().is_empty())
             .map(str::to_owned);
         let guards = if let Some(project_id) = project_id {
-            let registrations =
-                crate::config::load_project_registration_config(&self.inner.data_root)?;
-            let registration = registrations
-                .iter()
-                .find(|registration| registration.id == project_id)
+            self.inner
+                .store
+                .read(|store| store.get_project_registration("owner", &project_id))?
                 .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotFound,
-                        "registered project command guard policy is unavailable",
-                    )
-                })?;
-            serde_json::to_value(&registration.command_guards).map_err(|_| {
-                Error::new(
-                    ErrorCode::Internal,
-                    "project command guards could not be frozen",
-                )
-            })?
+                    Error::new(ErrorCode::NotFound, "registered project is unavailable")
+                })?
+                .command_guards
         } else if let Some(parent_id) = request.args.get("parent").and_then(Value::as_str) {
             let store = self.inner.store.readers().snapshot()?;
             let parent = store

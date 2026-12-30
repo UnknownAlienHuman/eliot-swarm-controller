@@ -723,50 +723,15 @@ pub(crate) async fn save(
     store: &crate::rpc_latency::StoreLock,
     request: &SettingsSaveRequest,
     policy: &SecretPolicy,
-    projects: Option<&ResolvedProjects>,
-) -> core::Result<(SettingsSaveResponse, Vec<core::Event>, bool)> {
-    if request.sections.contains_key(&SettingsSection::Projects)
-        && projects.is_none_or(|projects| projects.source_revision != request.expected_revision)
-    {
-        return Err(core::Error::new(
-            ErrorCode::Conflict,
-            "resolved projects do not match the settings source revision",
-        ));
-    }
+    projects: Option<&[eliot_store::ProjectRegistrationInput]>,
+) -> core::Result<(SettingsSaveResponse, bool)> {
     if !request.dry_run
         && let Some(projects) = projects
     {
-        let source = read_config_source(data_root)?;
-        let revision = source.as_deref().map(profiles_edit::revision_of);
-        if revision != request.expected_revision {
-            return Err(core::Error::new(
-                ErrorCode::Conflict,
-                "config.toml changed since settings were read; reload and reapply the edit",
-            ));
-        }
-        let retained: BTreeSet<_> = projects
-            .inputs
-            .iter()
-            .map(|input| input.id.as_str())
-            .collect();
-        // A malformed projects section has no trustworthy file registrations.
-        // Retained Store registrations still fence the removals in that case.
-        let configured = source.as_deref().map_or_else(Vec::new, |source| {
-            project_configs(source)
-                .or_else(|_| project_configs(&project_source_sections(source, &["projects"])))
-                .unwrap_or_default()
-        });
-        let mut previous: BTreeMap<_, _> = configured
-            .into_iter()
-            .map(|row| (row.id, row.path))
-            .collect();
         let reader = store.readers().snapshot()?;
         for row in reader.list_project_registrations("owner", None, 1_000)? {
-            previous.insert(row.id, row.checkout);
-        }
-        for (id, path) in previous {
-            if !retained.contains(id.as_str()) {
-                require_project_unused(&reader, &id, &path)?;
+            if !projects.iter().any(|project| project.id == row.id) {
+                require_project_unused(&reader, &row.id, &row.checkout)?;
             }
         }
     }
@@ -780,24 +745,23 @@ pub(crate) async fn save(
         policy,
     )
     .await?;
-    let mut events = Vec::new();
-    let mut rearmed_cleanup = false;
-    if reply.saved && reply.changed_sections.contains(&SettingsSection::Projects) {
-        let projects = projects.expect("project settings were resolved before publication");
-        if reply.revision.as_deref() != Some(projects.candidate_revision.as_str())
-            || current_revision(data_root).map_err(|_| core::Error::new(ErrorCode::Unknown, "project settings were published but their current revision could not be verified; read settings before retrying"))? != reply.revision
-        {
-            return Err(core::Error::new(
-                ErrorCode::Unknown,
-                "project settings source changed before registration reconciliation; read settings before retrying",
-            ));
-        }
-        let change = store.reconcile_project_registrations("owner", &projects.inputs).await
-            .map_err(|_| core::Error::new(ErrorCode::Unknown, "project settings were saved but Store registration reconciliation is uncertain; read settings and projects before retrying"))?;
-        events = change.events;
-        rearmed_cleanup = change.value.1;
-    }
-    Ok((reply, events, rearmed_cleanup))
+    let rearmed = if reply.saved
+        && reply.changed_sections.contains(&SettingsSection::Projects)
+        && let Some(inputs) = projects
+    {
+        store
+            .reconcile_project_registrations("owner", inputs)
+            .await
+            .map_err(|_| {
+                core::Error::new(
+                    ErrorCode::Unknown,
+                    "Project settings saved; refresh projects to check registration.",
+                )
+            })?
+    } else {
+        false
+    };
+    Ok((reply, rearmed))
 }
 
 /// Reuse the complete Store usage fence for both settings removal and cleanup.
@@ -814,12 +778,6 @@ pub(crate) fn require_project_unused(store: &Store, id: &str, path: &str) -> cor
         ));
     }
     Ok(())
-}
-
-pub(crate) struct ResolvedProjects {
-    pub source_revision: Option<String>,
-    pub candidate_revision: String,
-    pub inputs: Vec<eliot_store::ProjectRegistrationInput>,
 }
 
 /// Publish an Owner cleanup through the same settings writer and revoke
@@ -1061,8 +1019,11 @@ pub(crate) fn project_configs_for_settings(
 ) -> core::Result<Vec<ProjectRegistrationConfig>> {
     let projected =
         project_source_sections(source, &["projects", "profiles", "proxies", "accounts"]);
-    let config = parse_config(&projected)?;
+    let mut config = parse_config(&projected)?;
     validate_parsed(&config, &projected)?;
+    if let Ok(desktop) = parse_config(&project_source_sections(source, &["desktop"])) {
+        config.desktop = desktop.desktop;
+    }
     project_registrations_in(&config, &projected)
 }
 

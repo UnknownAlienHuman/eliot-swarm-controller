@@ -891,12 +891,9 @@ impl Router {
         wake_ticket: Option<i64>,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<Option<TaskIntegrationStep>> {
-        crate::project_registration::verify_publication_registration(
-            &self.inner.data_root,
-            registration,
-        )
-        .await
-        .map_err(|error| error.with_where("publication.target.registration"))?;
+        crate::project_registration::verify_project_registration(registration)
+            .await
+            .map_err(|error| error.with_where("publication.target.registration"))?;
         let transport = task_publication::target(registration)?;
         let id = Ulid::generate().to_string();
         let event = {
@@ -1148,22 +1145,9 @@ impl Router {
                 Ok((registration, definition, frozen_check_inputs))
             })
             .await?;
-        crate::project_registration::verify_publication_registration(
-            &self.inner.data_root,
-            &registration,
-        )
-        .await
-        .map_err(|error| error.with_where("publication.target.registration"))?;
-        let project = crate::config::load_project_registration_config(&self.inner.data_root)?
-            .into_iter()
-            .find(|project| project.id == definition.project_id)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotFound,
-                    "Publication Project is no longer configured",
-                )
-                .with_where("publication.target.registration")
-            })?;
+        crate::project_registration::verify_project_registration(&registration)
+            .await
+            .map_err(|error| error.with_where("publication.target.registration"))?;
         let git = PublicationGit::open(&step.transport, shutdown.clone()).await?;
         if step.candidate.train_members().next().is_some() {
             for (candidate, rebuilt) in step.candidate.train_members() {
@@ -1177,7 +1161,7 @@ impl Router {
             if let Some(finding) = super::task_scope::task_result_finding(
                 &paths,
                 &definition.scope,
-                project.policy.as_ref(),
+                registration.policy.as_ref(),
                 frozen_check_inputs.as_deref(),
             ) {
                 return Err(Error::new(ErrorCode::NotAllowed, finding)

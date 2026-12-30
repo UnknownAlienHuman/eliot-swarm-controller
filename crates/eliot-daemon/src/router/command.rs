@@ -327,9 +327,7 @@ impl Router {
                 .store
                 .read(|store| store.get_project_registration("owner", &frozen.repository))?
                 .filter(|registration| {
-                    registration.revision == frozen.registration_revision
-                        && registration.id == frozen.repository
-                        && registration.checkout == frozen.canonical_checkout
+                    registration.checkout == frozen.canonical_checkout
                         && registration.repo_common_dir == frozen.common_dir
                 })
                 .ok_or_else(|| {
@@ -410,11 +408,8 @@ impl Router {
                     .read(|snapshot| snapshot.get_project_registration("owner", project));
                 let result = match registration {
                     Ok(Some(registration)) => {
-                        crate::project_registration::verify_project_registration(
-                            &self.inner.data_root,
-                            &registration,
-                        )
-                        .await
+                        crate::project_registration::verify_project_registration(&registration)
+                            .await
                     }
                     Ok(None) => Err(Error::new(
                         ErrorCode::NotAllowed,

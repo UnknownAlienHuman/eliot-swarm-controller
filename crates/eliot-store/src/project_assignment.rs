@@ -15,36 +15,6 @@ const RELEASE: &str = "project.assignment.release";
 pub(super) const MANAGER_LAUNCH_ARG: &str = "project_assignment_launch";
 pub(super) const READ_DECISIONS: &str = "Before managing this Project, read its current Owner decisions via swarm_read (command project.owner_policy.current, args {}). Without MCP, use the executable in ELIOT_SWARM_CLI with arguments project decision current --json. Follow next_after with after (CLI: --after). Report only decision IDs and revisions or a read error, not the words.";
 
-pub(super) struct RemoteProjectAssignment<'a> {
-    pub(super) project: &'a str,
-    pub(super) epoch: i64,
-    pub(super) revision: i64,
-    pub(super) remote_manager: String,
-    pub(super) remote_anchor: Option<i64>,
-    pub(super) remote_anchor_generation: Option<i64>,
-}
-
-pub(super) fn write_remote_project_assignment_tx(
-    tx: &Transaction<'_>,
-    assignment: RemoteProjectAssignment<'_>,
-) -> rusqlite::Result<usize> {
-    tx.execute(
-        "INSERT INTO project_assignments(project,epoch,revision,remote_manager,remote_anchor,remote_anchor_generation)
-         VALUES(?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(project) DO UPDATE SET manager=NULL,manager_generation=NULL,start_command=NULL,
-            epoch=excluded.epoch,revision=excluded.revision,remote_manager=excluded.remote_manager,
-            remote_anchor=excluded.remote_anchor,remote_anchor_generation=excluded.remote_anchor_generation",
-        params![
-            assignment.project,
-            assignment.epoch,
-            assignment.revision,
-            assignment.remote_manager,
-            assignment.remote_anchor,
-            assignment.remote_anchor_generation
-        ],
-    )
-}
-
 pub(super) struct AssignmentWrite<'a> {
     id: &'a str,
     method: &'static str,
@@ -62,17 +32,11 @@ impl<'a> AssignmentWrite<'a> {
         now: i64,
     ) -> Result<Self> {
         validate_ulid(id)?;
-        let payload = serde_json::to_value(request).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "assignment request could not be encoded",
-            )
-        })?;
         Ok(Self {
             id,
             method,
             principal,
-            digest: canonical::digest(&payload)?,
+            digest: canonical::digest_serializable(request)?,
             now,
         })
     }
@@ -201,40 +165,8 @@ impl Store {
                     "manager generation changed",
                 ));
             }
-            if agent.project != request.project
-                || agent.parent.is_some()
-                || agent.observe_only
-                || agent.archived
-                || agent.chat
-                || !manager_live(agent.state)
-                || !registration
-                    .profiles
-                    .iter()
-                    .any(|profile| profile == &agent.profile)
-            {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "claim requires a live, approved root Agent in the registered project",
-                ));
-            }
             require_no_retained_root_writers(tx, &request.project, Some(num))?;
-            let managed = workspace::load_workspace(tx, num)?;
-            if let Some(workspace) = &managed
-                && (workspace.phase != core::WorkspacePhase::Ready
-                    || workspace.target_generation != generation
-                    || agent.workspace.as_deref() != Some(workspace.worktree_path.as_str())
-                    || core::workspace_path_key(&workspace.repo_common_dir)
-                        != core::workspace_path_key(&registration.repo_common_dir))
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "retained manager worktree is not ready in the current registered repository",
-                ));
-            }
-            write_next_assignment(tx, &current, Some((num, generation)), None)?;
-            if let Some(workspace) = managed {
-                bind_manager_workspace(tx, &request.project, &workspace.worktree_path, false)?;
-            }
+            assign_existing(tx, &registration, &current, &agent)?;
             Ok((
                 assignment_result(
                     read_assignment(tx, &request.project)?,
@@ -321,7 +253,7 @@ impl Store {
                 }
             };
             launch.args["registered_project"] = json!(request.project);
-            launch.args[MANAGER_LAUNCH_ARG] = json!(registration.revision);
+            launch.args[MANAGER_LAUNCH_ARG] = json!(true);
             if request.task_authority {
                 launch.args[PROJECT_MANAGER_TASK_AUTHORITY_ARG] = json!(true);
             }
@@ -405,29 +337,17 @@ impl Store {
         write: AssignmentWrite<'_>,
         apply: impl FnOnce(&Transaction<'_>) -> Result<(T, Vec<Event>)>,
     ) -> Result<Change<T>> {
-        self.ensure_committed_reads()?;
-        if let Some(value) = write.replay(&self.connection)? {
-            return Ok(Change {
-                value,
-                events: Vec::new(),
-            });
-        }
-        self.ensure_writer_healthy()?;
-        let result = (|| {
-            let tx = self
-                .connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sql_error!())?;
-            if let Some(value) = write.replay(&tx)? {
+        self.task_write(|tx| {
+            if let Some(value) = write.replay(tx)? {
                 return Ok(Change {
                     value,
                     events: Vec::new(),
                 });
             }
             validate_id_age(write.id, write.now)?;
-            let (value, events) = apply(&tx)?;
+            let (value, events) = apply(tx)?;
             coordination::retain_write_tx(
-                &tx,
+                tx,
                 write.id,
                 write.principal,
                 write.method,
@@ -435,11 +355,8 @@ impl Store {
                 &json!(value),
                 write.now,
             )?;
-            commit_transaction(tx, &self.write_faulted)?;
             Ok(Change { value, events })
-        })();
-        self.fault_on_persistence_error(&result);
-        result
+        })
     }
 
     pub fn check_assignment_dispatch(&self, id: &str) -> Result<()> {
@@ -485,6 +402,45 @@ fn assignment_result(
     }
 }
 
+pub(super) fn assign_existing(
+    tx: &Transaction<'_>,
+    project: &core::api::ProjectRegistrationView,
+    current: &ProjectAssignment,
+    agent: &Agent,
+) -> Result<()> {
+    if agent.project != project.id
+        || agent.parent.is_some()
+        || agent.observe_only
+        || agent.archived
+        || agent.chat
+        || !manager_live(agent.state)
+        || !project.profiles.contains(&agent.profile)
+    {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "manager must be a live, approved root Agent in this project",
+        ));
+    }
+    let num = parse_agent_id(&agent.id)?;
+    let managed = workspace::load_workspace(tx, num)?;
+    if let Some(workspace) = &managed
+        && (workspace.phase != core::WorkspacePhase::Ready
+            || workspace.target_generation != agent.generation
+            || agent.workspace.as_deref() != Some(workspace.worktree_path.as_str())
+            || !core::workspace_paths_equal(&workspace.repo_common_dir, &project.repo_common_dir))
+    {
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "manager worktree is not ready in the registered repository",
+        ));
+    }
+    write_next_assignment(tx, current, Some((num, agent.generation)), None)?;
+    if let Some(workspace) = managed {
+        bind_manager_workspace(tx, &project.id, &workspace.worktree_path, false)?;
+    }
+    Ok(())
+}
+
 fn manager_live(state: AgentState) -> bool {
     matches!(
         state,
@@ -496,7 +452,6 @@ fn manager_live(state: AgentState) -> bool {
 pub(super) struct LocalTaskAssignment {
     pub(super) project: String,
     pub(super) epoch: i64,
-    pub(super) revision: i64,
 }
 
 pub(super) fn local_task_assignment_on(
@@ -507,7 +462,6 @@ pub(super) fn local_task_assignment_on(
         local_project_manager_on(conn, principal)?.map(|assignment| LocalTaskAssignment {
             project: assignment.project,
             epoch: assignment.epoch,
-            revision: assignment.revision,
         }),
     )
 }
@@ -561,14 +515,16 @@ pub(super) fn local_task_scope_refusal() -> Error {
     )
 }
 
-type AssignmentRow = (Option<i64>, Option<i64>, i64, i64);
+type AssignmentRow = (Option<i64>, Option<i64>, i64);
 
 fn load_row(conn: &Connection, project: &str) -> Result<Option<AssignmentRow>> {
     conn.query_row(
-        "SELECT manager, manager_generation, epoch, revision FROM project_assignments WHERE project=?1",
+        "SELECT manager, manager_generation, epoch FROM projects WHERE id=?1 AND epoch>0",
         [project],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).optional().map_err(sql_error!())
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+    .map_err(sql_error!())
 }
 
 fn startup_blocks_release(conn: &Connection, assignment: &ProjectAssignment) -> Result<bool> {
@@ -591,28 +547,45 @@ fn startup_blocks_release(conn: &Connection, assignment: &ProjectAssignment) -> 
 }
 
 pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<ProjectAssignment> {
-    let (num, generation, epoch, revision) = load_row(conn, project)?.unwrap_or((None, None, 0, 0));
-    let (workspace, start_command_id, state, remote, task_authority, decision_registration) = conn
+    let (
+        workspace,
+        start_command_id,
+        state,
+        remote,
+        task_authority,
+        decision_registration,
+        num,
+        generation,
+        epoch,
+    ) = conn
         .query_row(
             "SELECT a.workspace_path, a.start_command, c.state, a.remote_manager,
                     COALESCE(c.state='applied' AND c.principal='owner' AND c.verb='launch'
-                        AND c.target=a.manager AND json_extract(c.args,'$.registered_project')=a.project
+                        AND c.target=a.manager AND json_extract(c.args,'$.registered_project')=a.id
                         AND json_type(c.args, ?2)='true', 0),
-                    CASE WHEN c.generation=a.manager_generation AND json_type(c.args, ?3)='integer'
-                         AND NOT EXISTS (SELECT 1 FROM project_transfers WHERE project=a.project)
-                    THEN (SELECT revision FROM project_registrations r
-                          WHERE r.id=a.project AND r.revision=json_extract(c.args, ?3)) END
-             FROM project_assignments a LEFT JOIN commands c ON c.id=a.start_command
-             WHERE a.project=?1",
-            params![project, format!("$.{PROJECT_MANAGER_TASK_AUTHORITY_ARG}"), format!("$.{PROJECT_MANAGER_DECISIONS_ARG}")],
-            |row| Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, bool>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            )),
+                    CASE WHEN c.generation=a.manager_generation AND a.transfer_intent IS NULL
+                         AND a.checkout<>'' AND a.revision=json_extract(c.args, ?3)
+                    THEN a.revision END, a.manager, a.manager_generation, a.epoch
+             FROM projects a LEFT JOIN commands c ON c.id=a.start_command
+             WHERE a.id=?1",
+            params![
+                project,
+                format!("$.{PROJECT_MANAGER_TASK_AUTHORITY_ARG}"),
+                format!("$.{PROJECT_MANAGER_DECISIONS_ARG}")
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            },
         )
         .optional()
         .map_err(sql_error!())?
@@ -620,12 +593,7 @@ pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<Projec
     let mut task_methods = Vec::new();
     let (manager, state) = if let Some(remote) = remote {
         (
-            Some(serde_json::from_str(&remote).map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "stored remote manager is invalid",
-                )
-            })?),
+            Some(decode_typed_json(&remote)?),
             ProjectAssignmentState::Active,
         )
     } else if let Some((num, generation)) = num.zip(generation) {
@@ -666,7 +634,7 @@ pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<Projec
         project: project.to_owned(),
         manager,
         epoch,
-        revision,
+        revision: epoch,
         state,
         workspace,
         start_command_id,
@@ -682,20 +650,12 @@ pub(super) fn write_next_assignment(
     start: Option<&str>,
 ) -> Result<()> {
     let epoch = next_epoch(current.epoch)?;
-    let revision = next_epoch(current.revision)?;
-    let (manager, generation) = manager.map_or((None, None), |(num, generation)| {
-        (Some(num), Some(generation))
-    });
+    let (manager, generation) = manager.unzip();
     db!(tx.execute(
-        "INSERT INTO project_assignments(project,manager,manager_generation,epoch,revision,start_command)
-         VALUES(?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(project) DO UPDATE SET manager=excluded.manager,
-             manager_generation=excluded.manager_generation, epoch=excluded.epoch,
-             revision=excluded.revision, start_command=excluded.start_command,
+        "UPDATE projects SET manager=?2,manager_generation=?3,epoch=?4,start_command=?5,
              remote_manager=NULL,remote_anchor=NULL,remote_anchor_generation=NULL,
-             workspace_path=CASE WHEN excluded.manager IS NOT NULL THEN workspace_path END,
-             workspace_adopted=CASE WHEN excluded.manager IS NULL THEN 0 ELSE workspace_adopted END",
-        params![current.project,manager,generation,epoch,revision,start],
+             workspace_path=CASE WHEN ?2 IS NOT NULL THEN workspace_path END WHERE id=?1",
+        params![current.project, manager, generation, epoch, start],
     ));
     Ok(())
 }
@@ -735,11 +695,12 @@ pub(super) fn bind_manager_workspace(
     path: &str,
     adopted: bool,
 ) -> Result<()> {
-    let mut rows = tx.prepare(
-        "SELECT workspace_path FROM project_assignments WHERE workspace_path IS NOT NULL AND project <> ?1
+    let mut rows = tx
+        .prepare(
+            "SELECT workspace_path FROM projects WHERE workspace_path IS NOT NULL AND id <> ?1
          UNION ALL SELECT worktree_path FROM workspaces WHERE phase <> 'removed'
          AND (?2 OR worktree_path <> ?3)",
-    )
+        )
         .map_err(sql_error!())?;
     for other in rows
         .query_map(params![project, adopted, path], |row| {
@@ -747,7 +708,7 @@ pub(super) fn bind_manager_workspace(
         })
         .map_err(sql_error!())?
     {
-        if workspaces_overlap(path, &other.map_err(sql_error!())?) {
+        if workspace::workspace_paths_overlap(path, &other.map_err(sql_error!())?) {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "bound worktree overlaps a retained worktree",
@@ -755,8 +716,8 @@ pub(super) fn bind_manager_workspace(
         }
     }
     db!(tx.execute(
-        "UPDATE project_assignments SET workspace_path = ?1, workspace_adopted = ?2 WHERE project = ?3",
-        params![path, i64::from(adopted), project],
+        "UPDATE projects SET workspace_path = ?1 WHERE id = ?2",
+        params![path, project],
     ));
     Ok(())
 }
@@ -792,7 +753,7 @@ fn require_no_adoption_writers(tx: &Transaction<'_>, path: &str) -> Result<()> {
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(sql_error!())?
     {
-        if workspaces_overlap(path, &other.map_err(sql_error!())?) {
+        if workspace::workspace_paths_overlap(path, &other.map_err(sql_error!())?) {
             return Err(Error::new(
                 ErrorCode::IdConflict,
                 "adopted checkout overlaps a live Agent workspace",
@@ -802,16 +763,12 @@ fn require_no_adoption_writers(tx: &Transaction<'_>, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn workspaces_overlap(a: &str, b: &str) -> bool {
-    workspace::managed_path_contains(a, b) || workspace::managed_path_contains(b, a)
-}
-
 /// Whether any current assignment binds this worktree path. The binding is
 /// currency by itself: release clears it and a new launch overwrites it, so a
 /// set path always names a live assignment.
 pub(super) fn workspace_path_bound(conn: &Connection, path: &str) -> Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM project_assignments WHERE workspace_path = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE workspace_path = ?1)",
         [path],
         |row| row.get(0),
     )
@@ -841,7 +798,7 @@ pub(super) fn advance_resume(
     next_generation: i64,
     command_id: &str,
 ) -> Result<()> {
-    if load_row(tx, &agent.project)?.is_some_and(|(num, generation, _, _)| {
+    if load_row(tx, &agent.project)?.is_some_and(|(num, generation, _)| {
         num == Some(manager) && generation == Some(agent.generation)
     }) {
         project_transfer::require_no_intent(tx, &agent.project)?;
@@ -856,122 +813,13 @@ pub(super) fn advance_resume(
     Ok(())
 }
 
-#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-struct Binding {
-    project: String,
-    epoch: i64,
-    manager: Option<i64>,
-    generation: Option<i64>,
-}
-
-struct EffectContext {
-    projects: Vec<Binding>,
-    caller: Option<Agent>,
-    target: Option<Agent>,
-}
-
-fn effect_context(
-    conn: &Connection,
-    principal: &str,
-    verb: &str,
-    args: &Value,
-    target: Option<i64>,
-) -> Result<EffectContext> {
-    if matches!(verb, "mail.send" | "attention.emit" | "attach" | "detach") {
-        return Ok(EffectContext {
-            projects: Vec::new(),
-            caller: None,
-            target: None,
-        });
-    }
-    let target = target
-        .map(|num| load_agent_by_num(conn, num))
-        .transpose()?
-        .flatten();
-    let caller = principal
-        .strip_prefix("agent:")
-        .and_then(|name| name.split_once(':'))
-        .map(|(id, _)| parse_agent_id(id).and_then(|num| load_agent_by_num(conn, num)))
-        .transpose()?
-        .flatten();
-    let mut projects = Vec::new();
-    let target_project = target
-        .as_ref()
-        .filter(|a| !a.chat)
-        .map(|a| a.project.as_str());
-    let caller_project = caller
-        .as_ref()
-        .filter(|a| !a.chat)
-        .map(|a| a.project.as_str());
-    let rule_project = principal.strip_prefix("project:");
-    let repository = (verb == "git.integrate")
-        .then(|| args.get("repository")?.as_str())
-        .flatten();
-    for project in [target_project, caller_project, rule_project, repository]
-        .into_iter()
-        .flatten()
-    {
-        if !project.is_empty()
-            && !projects.iter().any(|b: &Binding| b.project == project)
-            && let Some((manager, generation, epoch, _)) = load_row(conn, project)?
-        {
-            projects.push(Binding {
-                project: project.to_owned(),
-                epoch,
-                manager,
-                generation,
-            });
-        }
-    }
-    Ok(EffectContext {
-        projects,
-        caller,
-        target,
-    })
-}
-
-fn enforce_agent(
-    conn: &Connection,
-    principal: &str,
-    caller: Option<&Agent>,
-    target: Option<&Agent>,
-    bindings: &[Binding],
-) -> Result<()> {
-    if bindings.is_empty() || !principal.starts_with("agent:") {
-        return Ok(());
-    }
-    let caller = caller
-        .ok_or_else(|| Error::new(ErrorCode::StaleGeneration, "assignment caller disappeared"))?;
-    hierarchy::parse_caller(conn, principal)?;
-    project_transfer::fence(conn, principal, "coordination", Some(caller), None)?;
-    for binding in bindings {
-        let eligible = assignment_team_member(
-            conn,
-            caller,
-            &binding.project,
-            binding.manager.zip(binding.generation),
-        )? && target.is_none_or(|a| {
-            let manager = binding.manager.map(format_agent_id);
-            a.project == binding.project
-                && manager.is_some_and(|manager| a.id == manager || a.root == manager)
-        });
-        if !eligible {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "controlling a managed project requires the current assignment",
-            ));
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn queued_launch_epoch(
     conn: &Connection,
     principal: &str,
     project: &str,
     args: &Value,
 ) -> Result<i64> {
-    let Some((manager, manager_generation, epoch, _)) = load_row(conn, project)? else {
+    let Some((manager, manager_generation, epoch)) = load_row(conn, project)? else {
         return Ok(0);
     };
     let binding = manager.zip(manager_generation);
@@ -1030,256 +878,142 @@ fn assignment_team_member(
         && (caller.id == manager || caller.root == manager))
 }
 
-fn enforce_launch(
+/// Apply the current team's authority both when queuing and when dispatching.
+pub(super) fn authorize(
     conn: &Connection,
     principal: &str,
     verb: &str,
     id: &str,
     args: &Value,
-    target: Option<&Agent>,
-    bindings: &[Binding],
+    target: Option<i64>,
 ) -> Result<()> {
-    if is_start_verb(verb)
-        && let Some(agent) = target
-        && let Some((anchor, _)) = remote_managers::team_anchor(conn, &agent.project)?
-    {
-        let anchor = format_agent_id(anchor);
-        if agent.id == anchor
-            || (agent.root != anchor
+    if matches!(verb, "mail.send" | "attention.emit" | "attach" | "detach") {
+        return Ok(());
+    }
+    let target = target
+        .map(|num| load_agent_by_num(conn, num))
+        .transpose()?
+        .flatten();
+    let caller = principal
+        .strip_prefix("agent:")
+        .and_then(|name| name.split_once(':'))
+        .map(|(id, _)| load_agent_by_num(conn, parse_agent_id(id)?))
+        .transpose()?
+        .flatten();
+    project_transfer::fence(conn, principal, verb, caller.as_ref(), target.as_ref())?;
+
+    let target_project = target
+        .as_ref()
+        .filter(|a| !a.chat)
+        .map(|a| a.project.as_str());
+    if let Some(agent) = target.as_ref().filter(|a| !a.chat && is_start_verb(verb)) {
+        let (manager, _, epoch) = load_row(conn, &agent.project)?.unwrap_or_default();
+        if args
+            .get("assignment_epoch")
+            .is_some_and(|n| n.as_i64() != Some(epoch))
+        {
+            return Err(Error::new(
+                ErrorCode::StaleAssignment,
+                "project manager changed",
+            ));
+        }
+        let anchor =
+            remote_managers::team_anchor(conn, &agent.project)?.map(|(id, _)| format_agent_id(id));
+        if anchor.as_ref() == Some(&agent.id)
+            || (anchor
+                .or_else(|| manager.map(format_agent_id))
+                .is_some_and(|manager| agent.root != manager)
                 && !project_transfer::successor_launch(conn, principal, verb, id, args, agent)?)
         {
             return Err(Error::new(
                 ErrorCode::AssignmentOccupied,
-                "startup is outside the remote manager's retained team",
+                "startup requires the current manager's team",
             ));
         }
     }
-    if is_start_verb(verb)
-        && let Some(agent) = target
-        && let Some(binding) = bindings
-            .iter()
-            .find(|binding| binding.project == agent.project)
-        && let Some(manager) = binding.manager
-        && agent.root != format_agent_id(manager)
-        && !project_transfer::successor_launch(conn, principal, verb, id, args, agent)?
+    let Some(caller) = caller else { return Ok(()) };
+    let caller_project = (!caller.chat).then_some(caller.project.as_str());
+    let repository = (verb == "git.integrate")
+        .then(|| args["repository"].as_str())
+        .flatten();
+    for project in [caller_project, target_project, repository]
+        .into_iter()
+        .flatten()
     {
-        return Err(Error::new(
-            ErrorCode::AssignmentOccupied,
-            "project already has a manager; startup requires its current team",
-        ));
+        let Some((manager, generation, _)) = load_row(conn, project)? else {
+            continue;
+        };
+        hierarchy::parse_caller(conn, principal)?;
+        if !assignment_team_member(conn, &caller, project, manager.zip(generation))?
+            || target
+                .as_ref()
+                .is_some_and(|a| a.project != project || a.root != caller.root)
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "controlling a managed project requires the current assignment",
+            ));
+        }
     }
     Ok(())
 }
 
-pub(super) fn capture_binding(
-    tx: &Transaction<'_>,
-    command: &CommandInsert<'_>,
-) -> Result<Option<String>> {
-    let EffectContext {
-        mut projects,
-        caller,
-        target,
-    } = effect_context(
-        tx,
-        command.principal,
-        command.verb,
-        command.args,
-        command.target,
-    )?;
-    if let Some(expected) = command.args.get("assignment_epoch") {
-        let expected = expected
-            .as_i64()
-            .filter(|value| *value >= 0)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Invalid,
-                    "assignment_epoch must be a nonnegative integer",
-                )
-            })?;
-        if projects.len() > 1 || projects.first().map_or(0, |binding| binding.epoch) != expected {
-            return Err(Error::new(
-                ErrorCode::StaleAssignment,
-                "project assignment epoch changed before admission",
-            ));
-        }
-    }
-    project_transfer::fence(
-        tx,
-        command.principal,
-        command.verb,
-        caller.as_ref(),
-        target.as_ref(),
-    )?;
-    enforce_launch(
-        tx,
-        command.principal,
-        command.verb,
-        command.id,
-        command.args,
-        target.as_ref(),
-        &projects,
-    )?;
-    enforce_agent(
-        tx,
-        command.principal,
-        caller.as_ref(),
-        target.as_ref(),
-        &projects,
-    )?;
-    if let Some(target) = &target
-        && command.link_kind == Some("send")
-        && let Some(parent) = command.parent_command
-        && let Some(parent) = load_command(tx, parent)?
-        && parent.verb == "resume"
-        && let Some(binding) = projects.iter_mut().find(|b| b.project == target.project)
-        && binding.manager == command.target
-        && binding.generation == Some(target.generation)
+pub(super) fn check_dispatch(conn: &Connection, record: &CommandRecord) -> Result<()> {
+    let command = &record.command;
+    let args = &command.args;
+    if args.get(MANAGER_LAUNCH_ARG).is_some()
+        || args.get(core::api::SWITCH_PROJECT_REVISION_ARG).is_some()
     {
-        binding.epoch = next_epoch(binding.epoch)?;
-        binding.generation = command.generation;
-    }
-    if projects.is_empty() {
-        Ok(None)
-    } else {
-        encode_json(&projects).map(Some)
-    }
-}
-
-pub(super) fn check_dispatch(conn: &Connection, command: &CommandRecord) -> Result<()> {
-    if let Some(revision) = command
-        .command
-        .args
-        .get(MANAGER_LAUNCH_ARG)
-        .and_then(Value::as_i64)
-    {
-        let project = required_string(&command.command.args, "registered_project")?;
-        if !projects::project_registration_tx(conn, &project)?
-            .is_some_and(|registration| registration.revision == revision)
+        let id = required_string(args, "registered_project")?;
+        let project = projects::project_registration_tx(conn, &id)?
+            .ok_or_else(|| Error::new(ErrorCode::StaleAssignment, "project was removed"))?;
+        if args.get(MANAGER_LAUNCH_ARG).is_some()
+            && !project
+                .profiles
+                .contains(&required_string(args, "profile")?)
         {
             return Err(Error::new(
-                ErrorCode::StaleAssignment,
-                "manager launch registration changed",
+                ErrorCode::NotAllowed,
+                "launch profile is no longer approved",
             ));
         }
-    }
-    // A switch that continues in a project carries the target registration
-    // the worker verified before preparation. Reuse the same revision gate
-    // before Git, before setup and before native dispatch, and recheck the
-    // frozen checkout identity before any effect.
-    if let Some(revision) = command
-        .command
-        .args
-        .get(core::api::SWITCH_PROJECT_REVISION_ARG)
-        .and_then(Value::as_i64)
-    {
-        let project = required_string(&command.command.args, "registered_project")?;
-        let Some(registration) = projects::project_registration_tx(conn, &project)? else {
-            return Err(Error::new(
-                ErrorCode::StaleAssignment,
-                "switch target registration changed",
-            ));
-        };
-        if registration.revision != revision {
-            return Err(Error::new(
-                ErrorCode::StaleAssignment,
-                "switch target registration changed",
-            ));
-        }
-        if let Some(parent) = command.command.args["parent"].as_str() {
-            project_transfer::require_no_intent(conn, &project)?;
-            let assignment = read_assignment(conn, &project)?;
-            if assignment.state != ProjectAssignmentState::Active
-                || !matches!(assignment.manager, Some(ProjectManagerIdentity::Local { agent, .. }) if agent == parent)
-            {
+        if args.get(core::api::SWITCH_PROJECT_REVISION_ARG).is_some() {
+            if args["workspace"] != project.checkout {
                 return Err(Error::new(
                     ErrorCode::StaleAssignment,
-                    "continuation manager is no longer active",
+                    "switch checkout changed",
                 ));
             }
-        }
-        let workspace = required_string(&command.command.args, "workspace")?;
-        if workspace != registration.checkout {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "switch workspace differs from its target registration",
-            ));
-        }
-        if let Some(agent_num) = command.target
-            && let Some(workspace) = workspace::load_workspace(conn, agent_num)?
-            && (workspace.repo_path != registration.checkout
-                || workspace.repo_common_dir != registration.repo_common_dir
-                || workspace.project != registration.checkout)
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "switch workspace preparation differs from its target registration",
-            ));
-        }
-        if let Some(preparation) = command.command.args.get("workspace_preparation") {
-            let repo_path = preparation.get("repo_path").and_then(Value::as_str);
-            let repo_common_dir = preparation.get("repo_common_dir").and_then(Value::as_str);
-            let preparation_project = preparation.get("project").and_then(Value::as_str);
-            if repo_path != Some(registration.checkout.as_str())
-                || repo_common_dir != Some(registration.repo_common_dir.as_str())
-                || preparation_project != Some(registration.checkout.as_str())
-            {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "switch workspace preparation differs from its target registration",
-                ));
+            if let Some(parent) = args["parent"].as_str() {
+                project_transfer::require_no_intent(conn, &id)?;
+                let assignment = read_assignment(conn, &id)?;
+                if assignment.state != ProjectAssignmentState::Active
+                    || !matches!(assignment.manager, Some(ProjectManagerIdentity::Local {agent,..}) if agent==parent)
+                {
+                    return Err(Error::new(
+                        ErrorCode::StaleAssignment,
+                        "continuation manager is no longer active",
+                    ));
+                }
             }
+        } else if !db!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND start_command=?2)",
+            params![id, command.id],
+            |r| r.get::<_, bool>(0)
+        )) {
+            return Err(Error::new(
+                ErrorCode::StaleAssignment,
+                "manager launch was released",
+            ));
         }
     }
-    let EffectContext {
-        projects,
-        caller,
-        target,
-    } = effect_context(
+    authorize(
         conn,
-        &command.command.principal,
-        &command.command.verb,
-        &command.command.args,
-        command.target,
-    )?;
-    let retained: Option<String> = db!(conn.query_row(
-        "SELECT assignment_binding FROM commands WHERE id=?1",
-        [&command.command.id],
-        |r| r.get(0),
-    ));
-    let retained = retained
-        .as_deref()
-        .map(serde_json::from_str::<Vec<Binding>>)
-        .transpose()
-        .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?
-        .unwrap_or_default();
-    if retained != projects {
-        return Err(Error::new(
-            ErrorCode::StaleAssignment,
-            "project assignment epoch changed before dispatch",
-        ));
-    }
-    project_transfer::fence(
-        conn,
-        &command.command.principal,
-        &command.command.verb,
-        caller.as_ref(),
-        target.as_ref(),
-    )?;
-    enforce_launch(
-        conn,
-        &command.command.principal,
-        &command.command.verb,
-        &command.command.id,
-        &command.command.args,
-        target.as_ref(),
-        &projects,
-    )?;
-    enforce_agent(
-        conn,
-        &command.command.principal,
-        caller.as_ref(),
-        target.as_ref(),
-        &projects,
+        &command.principal,
+        &command.verb,
+        &command.id,
+        args,
+        record.target,
     )
 }
 
@@ -1291,10 +1025,5 @@ pub(super) fn authorize_coordination(
     if !principal.starts_with("agent:") {
         return Ok(());
     }
-    let EffectContext {
-        projects,
-        caller,
-        target,
-    } = effect_context(conn, principal, "coordination", &Value::Null, target)?;
-    enforce_agent(conn, principal, caller.as_ref(), target.as_ref(), &projects)
+    authorize(conn, principal, "coordination", "", &Value::Null, target)
 }

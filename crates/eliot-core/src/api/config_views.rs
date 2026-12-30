@@ -75,7 +75,9 @@ pub fn source_location(source: &str, offset: Option<usize>) -> String {
 }
 const MAX_PROJECT_CHECK_ROUNDS: i64 = 16;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectPolicyConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,23 +87,14 @@ pub struct ProjectPolicyConfig {
     pub check_inputs: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProjectPolicyCheck {
     pub argv: Vec<String>,
-    /// Retired wall-clock bound. Decoded for old receipts, never written
-    /// for new checks and never used to kill a process: a check ends on
-    /// exit or lost progress.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deadline_ms: Option<i64>,
-    /// Retired timeout-retry marker. Decoded for old receipts, never set.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub check_timeout_retry_safe: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_turn_end: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectPolicyBudget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,50 +119,18 @@ impl Default for ProjectPolicyBudget {
     }
 }
 
-/// The settings boundary also accepts the former top-level #879 fields so it
-/// can migrate them into the canonical policy before saving the section.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct ProjectPolicySettingsInput {
-    policy: Option<ProjectPolicyConfig>,
-    check: Vec<String>,
-    check_at_turn_end: bool,
-    max_rounds: Option<i64>,
-}
-
-/// Normalize the canonical policy and the legacy #879 project fields into
-/// one typed value. When both forms are present, canonical policy fields win.
+/// Validate and normalize a project's canonical launch policy.
 pub fn normalize_project_policy(
     id: &str,
     policy: Option<ProjectPolicyConfig>,
-    legacy_check: &[String],
-    legacy_at_turn_end: bool,
-    legacy_max_rounds: Option<i64>,
     source: &str,
     offset: usize,
 ) -> Result<Option<ProjectPolicyConfig>> {
-    let has_legacy = !legacy_check.is_empty() || legacy_at_turn_end || legacy_max_rounds.is_some();
-    if policy.is_none() && !has_legacy {
+    let Some(mut policy) = policy else {
         return Ok(None);
-    }
-
-    let mut policy = policy.unwrap_or_default();
-    let field = if policy.check.is_none() && !legacy_check.is_empty() {
-        policy.check = Some(ProjectPolicyCheck {
-            argv: legacy_check.to_vec(),
-            deadline_ms: None,
-            check_timeout_retry_safe: false,
-            at_turn_end: None,
-        });
-        "check"
-    } else {
-        "policy.check.argv"
     };
-
+    let field = "policy.check.argv";
     if let Some(configured) = &mut policy.check {
-        configured.at_turn_end = configured
-            .at_turn_end
-            .or(legacy_at_turn_end.then_some(true));
         if configured.argv.is_empty() {
             return Err(config_error_at(
                 source,
@@ -181,17 +142,9 @@ pub fn normalize_project_policy(
         }
         configured.argv =
             normalize_project_command_argv(&configured.argv, source, offset, id, field)?;
-        // Retired wall-clock bound: old configs decode, new ones never set it.
-        configured.deadline_ms = None;
-        configured.check_timeout_retry_safe = false;
     }
 
-    let rounds_field = if policy.budget.max_rounds.is_some() {
-        "policy.budget.max_rounds"
-    } else {
-        policy.budget.max_rounds = legacy_max_rounds;
-        "max_rounds"
-    };
+    let rounds_field = "policy.budget.max_rounds";
     if policy.check.is_none() {
         let check_required_by = if policy.budget.max_rounds.is_some() {
             Some(rounds_field)
@@ -272,9 +225,7 @@ pub fn normalize_project_policy(
     Ok(Some(policy))
 }
 
-/// Convert a projects settings value to its one canonical policy shape.
-/// Invalid data remains readable for repair, but cannot be saved in legacy
-/// form or silently lose fields.
+/// Validate and normalize policies in a projects settings value.
 fn canonicalize_project_settings(value: &mut serde_json::Value, strict: bool) -> Result<()> {
     let Some(projects) = value.as_object_mut() else {
         return Err(Error::new(
@@ -284,7 +235,6 @@ fn canonicalize_project_settings(value: &mut serde_json::Value, strict: bool) ->
     };
 
     for (id, project_value) in projects {
-        let input = serde_json::from_value::<ProjectPolicySettingsInput>(project_value.clone());
         let Some(project) = project_value.as_object_mut() else {
             if strict {
                 return Err(Error::new(
@@ -294,33 +244,23 @@ fn canonicalize_project_settings(value: &mut serde_json::Value, strict: bool) ->
             }
             continue;
         };
-        let normalized = input
+        let policy = project.get("policy").cloned();
+        let normalized = policy
+            .map(serde_json::from_value::<ProjectPolicyConfig>)
+            .transpose()
             .map_err(|_| {
                 Error::new(
                     ErrorCode::ProfileError,
                     format!("projects.{id} policy fields are invalid"),
                 )
             })
-            .and_then(|input| {
-                normalize_project_policy(
-                    id,
-                    input.policy,
-                    &input.check,
-                    input.check_at_turn_end,
-                    input.max_rounds,
-                    "",
-                    0,
-                )
-            });
+            .and_then(|policy| normalize_project_policy(id, policy, "", 0));
         let normalized = match normalized {
             Ok(normalized) => normalized,
             Err(_) if !strict => continue,
             Err(error) => return Err(error),
         };
 
-        project.remove("check");
-        project.remove("check_at_turn_end");
-        project.remove("max_rounds");
         match normalized {
             Some(policy) => {
                 let policy = serde_json::to_value(policy).map_err(|_| {

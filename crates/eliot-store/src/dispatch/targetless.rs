@@ -94,7 +94,6 @@ pub(super) fn dispatch_tx(
         let frozen = projects::decode_frozen_git_integrate(&command.command.args)?;
         projects::validate_git_integrate_intent_tx(tx, &command.command.principal, &frozen)?;
         let common_dir = frozen.common_dir;
-        projects::validate_project_command_dispatch_tx(tx, command)?;
         if repo_git_write_conflicts_tx(tx, id, &common_dir)? {
             super::queue_repository_write_tx(tx, command, now, events)?;
             let command = load_command(tx, id)?

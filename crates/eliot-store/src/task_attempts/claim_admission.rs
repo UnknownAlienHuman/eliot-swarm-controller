@@ -42,7 +42,6 @@ pub(super) enum TaskManagerAuthority {
         project: String,
         manager: core::api::ProjectManagerIdentity,
         epoch: i64,
-        revision: i64,
     },
     /// Delegated by a remote manager Grant; an Owner claim Gate still holds.
     RemoteGrant {
@@ -105,7 +104,6 @@ pub(super) fn task_manager_authority_on(
                 project: project.to_owned(),
                 manager,
                 epoch: assignment.epoch,
-                revision: assignment.revision,
             })
         }
     }
@@ -138,12 +136,10 @@ pub(super) fn require_task_manager_authority(
             project,
             manager,
             epoch,
-            revision,
         } => {
             let current = crate::project_assignment::read_assignment(conn, &project)?;
             current.state == core::api::ProjectAssignmentState::Active
                 && current.epoch == epoch
-                && current.revision == revision
                 && current.manager.as_ref() == Some(&manager)
                 && manager_workflow_on(conn)?.1.gate.claim == "auto"
         }

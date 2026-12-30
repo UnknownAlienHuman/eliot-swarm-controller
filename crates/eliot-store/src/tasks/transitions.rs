@@ -1077,7 +1077,7 @@ pub(crate) fn record_publication_inputs_tx(
     Ok(db!(tx.query_row(
         "UPDATE tasks SET
             verdict_workflow_rev=(SELECT MAX(revision) FROM accepted_definitions WHERE kind='workflow'),
-            verdict_publication_rev=(SELECT COALESCE(publication_since,revision)
+            verdict_publication_rev=(SELECT publication_revision
                 FROM project_registrations WHERE id=tasks.project_id)
          WHERE id=?1 RETURNING verdict_workflow_rev,
             (SELECT revision FROM project_registrations WHERE id=tasks.project_id),

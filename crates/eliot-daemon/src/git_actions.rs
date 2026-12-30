@@ -318,7 +318,7 @@ pub(crate) async fn verify_moved_checkout(
     input: &eliot_store::ProjectRegistrationInput,
     archives: &[(String, String)],
     published_main: Option<&str>,
-) -> Result<crate::workspace_git::ProjectMoveStamp> {
+) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let git = GitProbe::new()?;
     let publication = input.git.as_ref().and_then(|git| git.publication.as_ref());
@@ -327,84 +327,67 @@ pub(crate) async fn verify_moved_checkout(
     }
     let repo =
         repository_binding_at(&input.checkout, &input.repo_common_dir, Some(deadline)).await?;
-    let stamp = crate::workspace_git::ProjectMoveStamp::read(
-        &input.checkout,
-        &input.repo_common_dir,
-        archives,
-    )?;
     let binding = GitBinding {
         git_dir: &repo.git_dir,
         common_dir: &repo.common_dir,
     };
     if let Some(publication) = publication {
         for (remote, endpoint) in &publication.remotes {
-            let push = verify_fetch_urls(&git, &repo, remote, endpoint, Some(deadline)).await?;
-            // An included or inherited pushurl can itself be rewritten. Check
-            // its raw value even when the repository has no local pushurl.
-            let push_key = format!("remote.{remote}.pushurl");
-            let all_push =
-                read_config_values(&git, &repo, "--includes", &push_key, Some(deadline)).await?;
-            // Without pushurl Git uses url, but pushInsteadOf can still rewrite it.
-            let effective = git
-                .workspace_command_bound(
-                    &repo.root,
-                    &["remote", "get-url", "--push", "--all", remote],
-                    binding,
-                    deadline,
-                )
-                .await?;
-            if [push, all_push]
-                .iter()
-                .any(|urls| !urls.is_empty() && urls.as_slice() != std::slice::from_ref(endpoint))
-                || effective.code != 0
-                || one_line(&effective.stdout)? != *endpoint
-            {
-                return Err(not_allowed("project push URL differs from its approval"));
+            for args in [
+                &["remote", "get-url", "--all", remote.as_str()][..],
+                &["remote", "get-url", "--push", "--all", remote.as_str()][..],
+            ] {
+                let output = git
+                    .workspace_command_bound(&repo.root, args, binding, deadline)
+                    .await?;
+                if output.code != 0 || one_line(&output.stdout)? != *endpoint {
+                    return Err(not_allowed("project remote differs from its approved URL"));
+                }
             }
         }
     }
-    // A successful integration does not advance the user's local main
-    // or origin/main. Check the exact published commit, not those caches.
-    let commits: Vec<_> = stamp
-        .present
-        .iter()
-        .map(|&index| archives[index].1.as_str())
-        .chain(published_main)
-        .collect();
-    verify_moved_commits(&git, &repo, &commits, deadline).await?;
-    Ok(stamp)
-}
-
-/// A 40-hex input can abbreviate a SHA-256 object. Require the full name
-/// and the exact type, not a tag that merely peels to a commit.
-async fn verify_moved_commits(
-    git: &GitProbe,
-    repo: &Repository,
-    commits: &[&str],
-    deadline: Instant,
-) -> Result<()> {
-    let git_dir = format!("--git-dir={}", git_path_argument(&repo.git_dir)?);
-    let args = [
-        git_dir.as_str(),
-        "cat-file",
-        "--batch-check=%(objectname) %(objecttype)",
-    ];
-    let mut input = commits.join("\n");
-    input.push('\n');
-    let output = git
-        .workspace_input_command(&repo.root, &args, input.as_bytes(), deadline)
-        .await?;
-    let rows = line_records(&output.stdout)?;
-    if output.code != 0
-        || rows.len() != commits.len()
-        || rows
-            .iter()
-            .zip(commits)
-            .any(|(row, oid)| row.strip_suffix(" commit") != Some(*oid))
-    {
-        return Err(not_allowed(
-            "recorded project commit missing or not a commit",
-        ));
+    if let Some(oid) = published_main {
+        let output = git
+            .workspace_command_bound(&repo.root, &["cat-file", "-t", oid], binding, deadline)
+            .await?;
+        if output.code != 0 || one_line(&output.stdout)? != "commit" {
+            return Err(not_allowed(
+                "last published commit not found in the moved project",
+            ));
+        }
+    }
+    if !archives.is_empty() {
+        let output = git
+            .workspace_command_bound(
+                &repo.root,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname) %(objecttype)",
+                    "refs/swarm/archive/",
+                ],
+                binding,
+                deadline,
+            )
+            .await?;
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let refs: std::collections::HashMap<_, _> = listing
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .collect();
+        let mut found = false;
+        for (name, oid) in archives {
+            if let Some(actual) = refs.get(name.as_str()) {
+                if **actual != format!("{oid} commit") {
+                    return Err(not_allowed("project archive points to another commit"));
+                }
+                found = true;
+            }
+        }
+        if output.code != 0 || !found {
+            return Err(not_allowed(
+                "no retained Task archive found in the moved project",
+            ));
+        }
     }
     Ok(())
 }
@@ -425,127 +408,6 @@ fn one_line(bytes: &[u8]) -> Result<String> {
         ));
     }
     Ok(value.to_owned())
-}
-
-async fn read_config_values(
-    git: &GitProbe,
-    repo: &Repository,
-    scope: &str,
-    key: &str,
-    deadline: Option<Instant>,
-) -> Result<Vec<String>> {
-    let args = ["config", scope, "--null", "--get-all", key];
-    let binding = GitBinding {
-        git_dir: &repo.git_dir,
-        common_dir: &repo.common_dir,
-    };
-    let output = git
-        .workspace_command_bound(&repo.root, &args, binding, deadline)
-        .await?;
-    if output.code == 1 && output.stdout.is_empty() {
-        return Ok(Vec::new());
-    }
-    if output.code != 0 {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "local Git remote config is unavailable",
-        ));
-    }
-    nul_values(&output.stdout)
-}
-
-fn nul_values(bytes: &[u8]) -> Result<Vec<String>> {
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    if bytes.last() != Some(&0) {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Git config readback is truncated",
-        ));
-    }
-    bytes[..bytes.len() - 1]
-        .split(|byte| *byte == 0)
-        .map(|record| {
-            let value = std::str::from_utf8(record).map_err(|_| {
-                Error::new(ErrorCode::SourceIntegrity, "Git config value is not UTF-8")
-            })?;
-            if value.chars().any(char::is_control) {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "Git remote config contains controls",
-                ));
-            }
-            Ok(value.to_owned())
-        })
-        .collect()
-}
-
-async fn verify_fetch_urls(
-    git: &GitProbe,
-    repo: &Repository,
-    remote: &str,
-    approved_endpoint: &str,
-    deadline: Option<Instant>,
-) -> Result<Vec<String>> {
-    let fetch_key = format!("remote.{remote}.url");
-    let push_key = format!("remote.{remote}.pushurl");
-    let fetch_urls = read_config_values(git, repo, "--local", &fetch_key, deadline).await?;
-    let push_urls = read_config_values(git, repo, "--local", &push_key, deadline).await?;
-    if fetch_urls.len() != 1 || fetch_urls[0] != approved_endpoint {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "raw fetch URL differs from its owner-approved direct endpoint",
-        ));
-    }
-    let binding = GitBinding {
-        git_dir: &repo.git_dir,
-        common_dir: &repo.common_dir,
-    };
-    let effective = git
-        .workspace_command_bound(
-            &repo.root,
-            &["remote", "get-url", "--all", remote],
-            binding,
-            deadline,
-        )
-        .await?;
-    if effective.code != 0 {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "effective fetch URL cannot be read",
-        ));
-    }
-    let effective_urls = line_records(&effective.stdout)?;
-    if effective_urls.len() != 1 || effective_urls[0] != approved_endpoint {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "fetch URL rewrite is not the approved direct endpoint",
-        ));
-    }
-    Ok(push_urls)
-}
-
-fn line_records(bytes: &[u8]) -> Result<Vec<String>> {
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Git URL readback is not UTF-8"))?;
-    let text = text
-        .strip_suffix('\n')
-        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Git URL readback is truncated"))?;
-    text.split('\n')
-        .map(|line| {
-            if line.is_empty() || line.contains('\r') || line.contains('\0') {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Git URL readback is malformed",
-                ));
-            }
-            Ok(line.to_owned())
-        })
-        .collect()
 }
 
 fn private_view_path(data_root: &Path, command_id: &str) -> Result<PathBuf> {

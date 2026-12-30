@@ -705,24 +705,13 @@ struct DesktopDisplayName {
     name: String,
 }
 
-impl FileConfig {
-    /// The owner's display name for a project: the first `[desktop]
-    /// display_names` `project:*` entry matching `candidate_keys` in order.
-    /// Empty names never match.
-    pub(crate) fn desktop_project_name(&self, candidate_keys: &[String]) -> Option<String> {
-        for key in candidate_keys {
-            if let Some(name) = self.desktop.display_names.iter().find_map(|entry| {
-                entry
-                    .key
-                    .eq_ignore_ascii_case(key)
-                    .then(|| entry.name.clone())
-            }) && !name.trim().is_empty()
-            {
-                return Some(name);
-            }
-        }
-        None
-    }
+fn desktop_project_name(names: &[DesktopDisplayName], keys: &[String]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        names
+            .iter()
+            .find(|entry| entry.key.eq_ignore_ascii_case(key))
+            .map(|entry| entry.name.clone())
+    })
 }
 
 /// Bounded desktop preferences for the new-task picker: favorite models,

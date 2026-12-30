@@ -50,15 +50,9 @@ requires ordinary command rights. No message content is executed as a router ins
 
 ## Project manager assignment
 
-A registered project can have one current assignment. Its manager is a typed
-local Agent ID and generation or a configured remote manager instance and grant
-revision. Store retains the current identity, monotonically increasing epoch,
-state and revision. Workspaces have independent preparation receipts and current
-[workspace bindings](monitoring.md#workspace-preparation). A remote grant is
-bound to a verified Access audience and subject, one registered project, and
-its configured grant revision. The Owner or that grant may claim a vacant
-assignment at an explicit revision. A grant self-claim also needs the project's
-claim action. Competing native writers require an Owner transfer.
+A project has one manager: a local Agent generation or a configured remote
+instance and grant revision. Claim, release, resume and transfer advance its
+epoch. The assignment API calls this same number `revision`.
 
 A remote manager has no native generation or capacity reservation. It can
 read its team and send, interrupt, or stop one exact controlled generation
@@ -69,52 +63,16 @@ If a native team was transferred to a remote manager, its actual native root
 and workspace remain the team anchor. A remote claim on a vacant project has
 no anchor and covers that project's controlled Agents.
 
-Claim and manager launch contend on the same Store transaction. The first wins
-and the competing caller receives the current record with a typed reason.
-Release advances the epoch and retains the vacant record. Resume advances the
-manager generation and epoch atomically with dispatch. The Owner can replace a
-manager through [project transfer](#project-transfer). Release revokes Swarm authority and
-leaves existing execution to its native lifecycle. Dispatched or unresolved
-native startup blocks release. Ordinary startup of a separate root is refused while the
-assignment is occupied. Restart reads the existing record. A heartbeat timeout,
-lost process or uncertain startup never frees an assignment. Owner retains explicit
-administrative and recovery authority. A scoped self-claim requires a live eligible
-root Agent in its own registered project and an Owner grant.
+Claim and manager launch compete for the same project row. A self-claim needs
+the project's claim action and an approved root Agent. Another live root or
+workspace writer prevents adoption. A manager launch reserves capacity and
+a [worktree](monitoring.md#workspace-preparation) or adopts a checkout of the
+same repository. Workers inherit the manager's workspace. Release ends control,
+not the underlying native sessions.
 
-Managed control requires both ordinary scope authorization and the current
-assignment. Admission freezes the project, generation and epoch used for
-control. Dispatch checks the same binding before work starts, including queued
-launches. Already dispatched and unknown effects keep their original bindings
-and outcomes. Mail and authorized history reads retain their existing scope.
-Project mutations, including vars, claims, workspace setup and cleanup, must
-respect current authority. Automation uses the same command fence. Legacy rows
-with no assignment history retain ordinary control. Adoption must account for
-existing writers before claiming exclusive workspace custody. An Owner
-selects one exact generation with `project assignment claim --revision`.
-Only a root already authorized for the execution project can acquire its
-assignment. Claim binds a ready retained managed worktree in the same
-transaction. A competing root whose team retains live control or custody blocks claim or
-fresh manager launch. Assignment is Swarm control authority. Filesystem isolation depends on the native sandbox.
-
-A manager launch in managed multi-project mode reserves the assignment,
-the workspace and capacity in one Store transaction before any external
-effect. The daemon resolves the registered repository, verifies its identity,
-freezes the base OID from the local HEAD without fetching, and prepares a
-fresh opaque worktree on a unique branch through the existing [preparation
-and setup chain](monitoring.md#workspace-preparation). Native dispatch starts
-only once that worktree is ready. A retry under the same operation ID returns
-the retained result; after a restart the daemon reads back the existing
-preparation instead of preparing a second worktree or re-running an unknown
-setup. A confirmed preparation failure or cancellation settles the launch and
-clears the assignment, binding and unstarted capacity together. Uncertain
-preparation retains a blocked assignment with the workspace and start command ID.
-The Owner can explicitly release that epoch. Release preserves the unknown
-command, workspace receipt and capacity, and fences subsequent startup.
-
-Workers launched by that manager inherit its project assignment and workspace
-automatically through the existing parent link. They run in the manager's ready
-worktree under the current assignment fence and can reuse a frozen profile with
-setup entries. Workspace setup runs only during preparation of a new worktree.
+Store checks the current team when admitting and dispatching commands. A
+queued launch also checks its original epoch. Turn usage keeps the manager
+and epoch that actually owned the turn.
 
 `project.overview` reads fleet totals and paged project detail from one
 committed Store snapshot, identified by its event watermark. The Owner can
@@ -410,69 +368,21 @@ for the Git operation and failure readback.
 
 ## Project transfer
 
-The Owner uses `project.transfer` to move a registered project's assignment to an
-exact local Agent generation or an exact configured remote grant revision.
-Each action has its own mutation ID and expected
-assignment revision. Same-ID retry reads the retained result, including a wait
-or refusal. Use a fresh mutation ID to check a changed condition.
+The Owner uses `project.transfer` with the current assignment revision.
+The project row holds the pending transfer ID, optional context and replacement
+launch. Use a fresh operation ID to check a changed condition.
 
-The same intent fences a remote manager's new effects. In-flight or unknown
-remote commands block commit. Transfer to a remote grant with a native source
-requires proven exit and closed custody. It retains that native root as the
-team anchor and keeps its workers in place. Transfer from an anchored remote
-assignment to a local manager uses the native drain, workspace and reparent
-path. An unanchored remote assignment can transfer to an eligible idle local
-root when competing writers have been settled. Native handoff input requires
-a native recipient and a retained native source.
-
-- **Begin** retains an intent, keeps the assignment occupied and fences new A
-  controls, queued launches and automated work addressed to A. Owner readback, replies,
-  interrupt and stop remain available. Other workers can finish work in their
-  existing native sessions. Unsettled commands and approvals are reported.
-  Source custody must close when
-  A has a workspace. Idle alone supplies no writer-exit evidence.
-- **Launch**, if needed, prefers a compatible idle root in A's actual workspace
-  on the requested approved profile. A new root uses ordinary launch admission
-  and reservations. The staged replacement uses ordinary Account admission. A full
-  Account capacity returns a capacity wait after continuation policy and source
-  blockers have been checked.
-  The Owner may authorize provisioning after stop by supplying saved
-  continuation context at Begin, with the project launch action permitted.
-  The daemon requires owned-process exit, reader drain and closure of A's
-  workspace helpers before admitting that launch. Windows Job custody supplies
-  the required guarantee. A platform whose custody result leaves escaped
-  descendants possible returns a blocker. The daemon retains the launch command
-  for readback and holds unknown custody.
-- **Commit** requires the exact idle compatible B. Store advances assignment
-  revision and epoch, moves the current workspace binding and worker topology,
-  and transfers advisory claims in one transaction. The retired Eliot Goal is
-  not transferred; new results leave the compatibility field `goal_revision` empty.
-  Only controlled workers move. Native observations keep their recorded
-  parentage and roots. The managed workspace and its Git artifacts follow the
-  successor's retained start so cleanup can find them after the old manager is
-  deleted and the assignment is released. The original preparation identity is
-  preserved. If the receipt remains with an earlier owner, deletion is blocked
-  while the path is bound or borrowed. Workers stay in the same registered
-  project and authorization scope. Their individual worktrees, generations,
-  native references and reservations stay in place. A successor team over its
-  assignment limit or unsettled commands block the transaction. Project-bound
-  launch intents retain the enqueue epoch and principal, including Owner
-  intents. Enqueue and admission both check the current team and any explicit
-  parent. An open transfer defers admission. A changed epoch or revoked parent
-  rejects the receipt as `stale_assignment`. A legacy intent without an epoch
-  can dispatch only while the project still has epoch zero. Project-owned rules
-  stay project-owned.
-  The handoff queues the saved context, then selected source SENDs in order
-  under their original principals. Read delivery through the child commands.
-- **Cancel** removes the intent and lifts its drain fence once any staged
-  replacement has settled without open custody. Owner can stop a staged B
-  through ordinary recovery.
-
-The transfer receipt links to the [Handoff](#handoff) command for current
-delivery state. Commit blockers roll back assignment and handoff writes
-together. Exact replay reads the same admission and schedules any accepted or
-queued handoff children while the daemon is open. Dispatch still checks their
-retained state and generation.
+- **Begin** pauses new controls by the source manager and reports outstanding
+  work. The Owner can still reply, interrupt or stop it.
+- **Launch** finds an idle root in the same workspace or uses ordinary launch
+  with the saved context and approved profile. Task delegation requires an
+  explicit Owner launch; an existing idle Agent never inherits it.
+- **Commit** selects an exact local generation or remote grant. For a local
+  successor it moves controlled workers, claims, workspace custody and pending
+  child cleanup together. A remote manager keeps the team's native root as its
+  anchor. Native handoff needs a local destination and a native source. Follow
+  the [handoff](#handoff) commands for delivery of context and selected inputs.
+- **Cancel** clears the pending transfer once the replacement has stopped.
 
 ## Handoff
 

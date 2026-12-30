@@ -890,7 +890,6 @@ async fn put_task_events(
     {
         task_turn_capture(
             &state.projection_readers,
-            &state.data_root,
             runtime,
             &batch.scope,
             turn_id,
@@ -1003,7 +1002,6 @@ fn log_task_batch_refusal_once(
 /// Capture only for the exact admitted turn. Missing or late evidence remains incomplete.
 pub(crate) async fn task_turn_capture(
     readers: &Arc<eliot_store::ProjectionReaders>,
-    data_root: &std::path::Path,
     runtime: &CommandScope,
     scope: &CommandScope,
     turn_id: &str,
@@ -1012,7 +1010,7 @@ pub(crate) async fn task_turn_capture(
     let runtime = runtime.clone();
     let scope = scope.clone();
     let turn = turn_id.to_owned();
-    let (turn_op_id, path, project) = timeout_at(
+    let (turn_op_id, path, project_check_required) = timeout_at(
         until,
         crate::common::read_snapshot(readers, move |store| {
             store.task_turn_capture_boundary(&runtime, &scope, &turn)
@@ -1021,13 +1019,6 @@ pub(crate) async fn task_turn_capture(
     .await
     .ok()?
     .ok()??;
-    let projects = crate::config::load_project_registration_config(data_root).ok()?;
-    let project_check_required = projects
-        .iter()
-        .find(|configured| configured.id == project)?
-        .policy
-        .as_ref()
-        .is_some_and(|policy| policy.check.is_some());
     let probe = GitProbe::new().ok()?;
     let fingerprint = timeout_at(until, probe.task_turn_fingerprint(&path))
         .await
@@ -1768,6 +1759,7 @@ async fn task_intake_keeps_committed_receipt_when_reply_write_fails() {
                 git: None,
                 profiles: vec!["fixture".into()],
                 actions: vec![],
+                ..Default::default()
             },
             at,
         )

@@ -1,11 +1,10 @@
 //! Project registration and resolution for Owner requests and launch preparation.
 
-use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy,
     api::{ProjectDiscoverResponse, ProjectRegistrationView},
 };
-use eliot_store::ProjectRegistrationInput;
+use eliot_core::{ErrorCode, workspace_paths_equal as same_git_path};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
@@ -26,16 +25,6 @@ pub(super) async fn discover_project(
     let policy = router.secret_policy_snapshot();
     let (revision, configured) = settings::project_configs_snapshot(data_root)?;
     let matching = matching_project(configured, &checkout, &common_dir, linked).await?;
-    let registration_snapshot = if matching.is_none() {
-        use eliot_core::api::SettingsSection::{Profiles, Projects};
-        Some(settings::read_snapshot(
-            data_root,
-            Some(&[Profiles, Projects]),
-            &policy,
-        )?)
-    } else {
-        None
-    };
     let publication = store.settings.write().await;
     if settings::current_revision(data_root)? != revision {
         return Err(Error::new(
@@ -55,22 +44,8 @@ pub(super) async fn discover_project(
             (Some(project), rearmed)
         }
         None => {
-            let snapshot = registration_snapshot.ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "project registration settings snapshot is missing",
-                )
-            })?;
-            let registration = register_project(
-                data_root,
-                store,
-                &checkout,
-                &common_dir,
-                revision.as_deref(),
-                &policy,
-                snapshot,
-            )
-            .await;
+            let registration =
+                register_project(data_root, store, &checkout, &common_dir, &policy).await;
             if !matches!(registration, Ok((None, _))) {
                 router.signal_task_policy();
             }
@@ -86,26 +61,37 @@ pub(super) async fn discover_project(
 
 /// Resolve an existing registration for a launch that cannot discover projects.
 pub(super) async fn resolve_registered_project(
-    data_root: &Path,
+    router: &super::Router,
     workspace: &Path,
-) -> Result<Option<String>> {
-    use crate::config::settings;
-
-    let (revision, configured) = settings::project_configs_snapshot(data_root)?;
-    if configured.is_empty() {
-        return Ok(None);
-    }
-    let Some((checkout, common_dir, linked)) = workspace_identity(workspace).await? else {
+) -> Result<Option<ProjectRegistrationView>> {
+    let Some((checkout, common, linked)) = workspace_identity(workspace).await? else {
         return Ok(None);
     };
-    let matching = matching_project(configured, &checkout, &common_dir, linked).await?;
-    if settings::current_revision(data_root)? != revision {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "project settings changed during resolution",
-        ));
+    let projects = router
+        .inner
+        .store
+        .read(|store| store.list_project_registrations("owner", None, super::PAGE_MAX))?;
+    let mut matches = projects.into_iter().filter(|p| {
+        same_git_path(&p.repo_common_dir, &common)
+            && (linked || same_git_path(&p.checkout, &checkout))
+    });
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_none() {
+        crate::project_registration::verify_project_registration(&first).await?;
+        return Ok(Some(first));
     }
-    Ok(matching.map(|(project, _, _)| project.id))
+    // When several linked checkouts share one repository prefer its primary grant.
+    let configured = crate::config::load_project_registration_config(&router.inner.data_root)?;
+    let Some((project, _, _)) = matching_project(configured, &checkout, &common, linked).await?
+    else {
+        return Ok(None);
+    };
+    router
+        .inner
+        .store
+        .read(|store| store.get_project_registration("owner", &project.id))
 }
 
 async fn matching_project(
@@ -161,21 +147,6 @@ async fn matching_project(
     Ok(best)
 }
 
-fn same_git_path(left: &str, right: &str) -> bool {
-    #[cfg(windows)]
-    {
-        // `fs::canonicalize` on Windows yields the verbatim \\?\ form while a
-        // Git identity readback reports the drive-letter form. The same checkout
-        // must compare equal however each side was produced, or a registration
-        // that already matches is refused as changed and discovery fails.
-        eliot_core::display_path(left).eq_ignore_ascii_case(&eliot_core::display_path(right))
-    }
-    #[cfg(not(windows))]
-    {
-        left == right
-    }
-}
-
 async fn workspace_identity(workspace: &Path) -> Result<Option<(String, String, bool)>> {
     let path = workspace
         .to_str()
@@ -200,36 +171,20 @@ async fn register_project(
     store: &crate::rpc_latency::StoreLock,
     checkout: &str,
     common_dir: &str,
-    expected_revision: Option<&str>,
     policy: &SecretPolicy,
-    snapshot: crate::config::settings::SettingsSnapshot,
 ) -> Result<(Option<ProjectRegistrationView>, bool)> {
     use crate::config::settings::{self, SettingsAuthor};
     use eliot_core::api::SettingsSection::{Profiles, Projects};
 
+    let snapshot = settings::read_snapshot(data_root, Some(&[Profiles, Projects]), policy)?;
     let read = store.read(|reader| snapshot.into_response(reader))?;
-    if read.revision.as_deref() != expected_revision {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "project settings changed during discovery",
-        ));
-    }
-    let profiles = read
+    let profile_names: Vec<_> = read
         .sections
         .get(&Profiles)
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let profile_names = profiles
-        .as_object()
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "settings profiles are not an object",
-            )
-        })?
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>();
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|entries| entries.keys())
+        .collect();
     if profile_names.is_empty() {
         return Ok((None, false));
     }
@@ -239,7 +194,10 @@ async fn register_project(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let id = project_id(checkout);
+    let id = format!(
+        "project-{}",
+        eliot_core::api::sha256_hex(checkout.as_bytes())
+    );
     if projects.contains_key(&id) {
         return Err(Error::new(
             ErrorCode::Conflict,
@@ -252,8 +210,7 @@ async fn register_project(
         "actions": ["launch", "send"],
     });
     projects.insert(id.clone(), entry);
-    let mut sections = BTreeMap::new();
-    sections.insert(Projects, Value::Object(projects));
+    let sections = BTreeMap::from([(Projects, Value::Object(projects))]);
     settings::save_internal(
         data_root,
         store,
@@ -285,45 +242,13 @@ async fn upsert_discovered_project(
     checkout: &str,
     common_dir: &str,
 ) -> Result<(ProjectRegistrationView, bool)> {
-    let configured_checkout = std::fs::canonicalize(&definition.path).map_err(|_| {
-        Error::new(
-            ErrorCode::Conflict,
-            "project checkout changed during discovery",
-        )
-    })?;
-    if !configured_checkout
-        .to_str()
-        .is_some_and(|path| same_git_path(path, checkout))
-    {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "project registration changed during discovery",
-        ));
-    }
-    let input = ProjectRegistrationInput {
-        id: definition.id,
-        checkout: checkout.to_owned(),
-        repo_common_dir: common_dir.to_owned(),
-        git: definition.git,
-        profiles: definition.profiles,
-        actions: definition.actions,
-    };
+    let input = crate::project_registration::registration_input(
+        &definition,
+        checkout.to_owned(),
+        common_dir.to_owned(),
+    );
     store
         .upsert_project_registration("owner", &input)
         .await
         .map(|change| change.value)
-}
-
-fn project_id(checkout: &str) -> String {
-    use sha2::{Digest, Sha256};
-
-    let mut hasher = Sha256::new();
-    hasher.update(checkout.as_bytes());
-    let digest = hasher.finalize();
-    let mut id = String::from("project-");
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(id, "{byte:02x}");
-    }
-    id
 }

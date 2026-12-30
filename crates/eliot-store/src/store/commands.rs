@@ -240,11 +240,9 @@ pub(super) const COMMAND_RECORD_SELECT: &str = command_record_select!();
 pub(crate) struct CommandRecord {
     pub(crate) command: Command,
     pub(crate) rowid: i64,
-    pub(crate) payload_digest: Vec<u8>,
     pub(crate) parent_command: Option<String>,
     pub(crate) link_kind: Option<String>,
     pub(crate) children_pruned: bool,
-    pub(crate) project_binding: Option<String>,
     pub(crate) state: CommandState,
     pub(crate) target: Option<i64>,
     pub(crate) expected_turn_id: Option<String>,
@@ -369,7 +367,6 @@ stored_row!(CommandRecordRaw, command_record_from_row, {
     link_kind: Option<String>,
     ordinal: Option<i64>,
     cause: Option<String>,
-    project_binding: Option<String>,
 } legacy_defaults {
     assignment_usage: Option<String>,
     children_pruned: bool,
@@ -390,11 +387,9 @@ pub(crate) fn command_from_raw(raw: CommandRecordRaw) -> Result<CommandRecord> {
     let state = parse_enum(&raw.state, "command state")?;
     Ok(CommandRecord {
         rowid: raw.rowid,
-        payload_digest: raw.payload_digest,
         parent_command: raw.parent_command,
         link_kind: raw.link_kind,
         children_pruned: raw.children_pruned,
-        project_binding: raw.project_binding,
         command: Command {
             id: raw.id,
             principal: raw.principal,
@@ -678,8 +673,15 @@ pub(crate) fn insert_command(
         ));
     }
     reject_shaped_command_args(command.args)?;
-    let project_binding = projects::capture_project_command_binding_tx(tx, command)?;
-    let assignment_binding = project_assignment::capture_binding(tx, command)?;
+    projects::authorize_command(tx, command)?;
+    project_assignment::authorize(
+        tx,
+        command.principal,
+        command.verb,
+        command.id,
+        command.args,
+        command.target,
+    )?;
     validate_mutation_admission(tx, command.id)?;
     let args = encode_json(command.args)?;
     let outcome = encode_command_outcome(command.outcome)?;
@@ -689,9 +691,9 @@ pub(crate) fn insert_command(
              id, principal, method, payload_digest, target, expected_generation,
              generation, expected_turn_id, parent_command, link_kind, ordinal,
              turn_id, request_id, verb, args, state, outcome, created_at, updated_at, probe, cause,
-             project_binding, selector, config_revision, assignment_binding
+             selector, config_revision
          ) VALUES (
-             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, 0, ?24
+             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 0
          )",
         params![
             command.id,
@@ -715,9 +717,7 @@ pub(crate) fn insert_command(
             command.updated_at,
             command.probe,
             cause,
-            project_binding,
             command.selector,
-            assignment_binding,
         ],
     ));
     Ok(())

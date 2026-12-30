@@ -19,8 +19,8 @@ struct Intent {
 
 fn intent(conn: &Connection, project: &str) -> Result<Option<Intent>> {
     conn.query_row(
-        "SELECT intent, saved_context, launch_command
-         FROM project_transfers WHERE project=?1",
+        "SELECT transfer_intent, saved_context, launch_command
+         FROM projects WHERE id=?1 AND transfer_intent IS NOT NULL",
         [project],
         |row| {
             Ok(Intent {
@@ -51,11 +51,12 @@ pub(super) fn require_no_intent(conn: &Connection, project: &str) -> Result<()> 
 
 pub(super) fn require_deletable(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
     let assigned_or_staged: bool = db!(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM project_assignments WHERE project=?1 AND remote_anchor=?2)
-             OR EXISTS(SELECT 1 FROM project_transfers p JOIN project_assignments a ON p.project=a.project
-                       LEFT JOIN commands c ON c.id=p.launch_command
-                       WHERE p.project=?1 AND (a.manager=?2 OR c.target=?2))",
-        params![agent.project, parse_agent_id(&agent.id)?], |row| row.get(0),
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND remote_anchor=?2)
+             OR EXISTS(SELECT 1 FROM projects p LEFT JOIN commands c ON c.id=p.launch_command
+                       WHERE p.id=?1 AND p.transfer_intent IS NOT NULL
+                         AND (p.manager=?2 OR c.target=?2))",
+        params![agent.project, parse_agent_id(&agent.id)?],
+        |row| row.get(0),
     ));
     if assigned_or_staged {
         return Err(Error::new(
@@ -212,7 +213,6 @@ impl Store {
                 saved_context: None,
                 moved: Vec::new(),
                 claims: Vec::new(),
-                goal_revision: None,
                 handoff: None,
             };
             let mut events = Vec::new();
@@ -227,8 +227,8 @@ impl Store {
                         return Err(Error::new(ErrorCode::BadState, "record the continuation before stopping the source"));
                     }
                     db!(tx.execute(
-                        "INSERT INTO project_transfers(project,intent,saved_context) VALUES (?1,?2,?3)",
-                        params![request.project, request.id, saved_context],
+                        "UPDATE projects SET transfer_intent=?1,saved_context=?2 WHERE id=?3",
+                        params![request.id, saved_context, request.project],
                     ));
                     value.assignment = read_assignment(tx, &request.project)?;
                     value.saved_context = saved_context.clone();
@@ -257,7 +257,7 @@ impl Store {
                     let from = source(tx, &value.assignment)?;
                     let transfer = required_intent(tx, &request.project, intent)?;
                     value.intent = transfer.id.clone();
-                    stage_launch(tx, limits, &from, &transfer, (profile, *task_authority, *read_decisions), launch, now, &mut value, &mut events)?;
+                    launch_replacement(tx, limits, &from, &transfer, (profile, *task_authority, *read_decisions), launch, now, &mut value, &mut events)?;
                 }
                 ProjectTransferAction::Commit { intent, destination, task_command, commands } => {
                     let from = transfer_source(tx, &value.assignment)?;
@@ -354,7 +354,10 @@ impl Store {
 }
 
 fn delete_intent(tx: &Transaction<'_>, project: &str) -> Result<()> {
-    db!(tx.execute("DELETE FROM project_transfers WHERE project=?1", [project]));
+    db!(tx.execute(
+        "UPDATE projects SET transfer_intent=NULL,saved_context=NULL,launch_command=NULL WHERE id=?1",
+        [project],
+    ));
     Ok(())
 }
 
@@ -446,18 +449,10 @@ fn finish_anchorless_transfer(
     let project = &value.assignment.project;
     let registration = projects::project_registration_tx(tx, project)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "project registration was not found"))?;
-    if to.project != *project
-        || to.root != to.id
-        || to.parent.is_some()
-        || to.observe_only
-        || to.chat
-        || to.archived
-        || !registration.profiles.contains(&to.profile)
-        || value.saved_context.is_some()
-    {
+    if value.saved_context.is_some() || to.root != to.id {
         return Err(Error::new(
             ErrorCode::NotAllowed,
-            "transfer requires an eligible native root in the registered project without native handoff input",
+            "transfer requires a root manager without native handoff input",
         ));
     }
     let num = parse_agent_id(&to.id)?;
@@ -476,23 +471,7 @@ fn finish_anchorless_transfer(
         return Ok(());
     }
     capacity::require_reservation_tx(tx, num, to.generation)?;
-    let workspace = workspace::load_workspace(tx, num)?;
-    if let Some(workspace) = &workspace
-        && (workspace.phase != core::WorkspacePhase::Ready
-            || workspace.target_generation != to.generation
-            || to.workspace.as_deref() != Some(workspace.worktree_path.as_str())
-            || core::workspace_path_key(&workspace.repo_common_dir)
-                != core::workspace_path_key(&registration.repo_common_dir))
-    {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "retained manager worktree is not ready in the registered repository",
-        ));
-    }
-    write_next_assignment(tx, &value.assignment, Some((num, to.generation)), None)?;
-    if let Some(workspace) = workspace {
-        project_assignment::bind_manager_workspace(tx, project, &workspace.worktree_path, false)?;
-    }
+    project_assignment::assign_existing(tx, &registration, &value.assignment, to)?;
     finish_remote_endpoint(tx, value, now, events)
 }
 
@@ -590,9 +569,8 @@ fn blockers(
                 c.state='dispatched' AND c.verb='send' AND a.root=?1 AND a.id<>?1
                 AND c.generation=a.generation AND c.turn_id IS NOT NULL AND c.turn_id=a.active_turn))
             OR (c.state IN ('accepted','queued','unknown')
-                AND (a.root IN (?1,?2) OR EXISTS (
-                  SELECT 1 FROM json_each(c.assignment_binding) b
-                  WHERE json_extract(b.value,'$.project')=?4)))
+                AND (a.root IN (?1,?2) OR a.project=?4 OR c.principal='project:'||?4
+                     OR (c.verb='git.integrate' AND json_extract(c.args,'$.repository')=?4)))
          ) AND NOT (
              c.target=?1 AND c.generation<=a.generation AND c.verb='send' AND c.turn_id IS NULL
              AND c.state IN ('accepted','queued')
@@ -722,7 +700,7 @@ fn transfer_task_launch_matches(command: &Command, intent: &str, to: &Agent) -> 
     clippy::too_many_arguments,
     reason = "The operation's distinct inputs remain explicit at its established call boundary."
 )]
-fn stage_launch(
+fn launch_replacement(
     tx: &Transaction<'_>,
     limits: HierarchyLimits,
     from: &Agent,
@@ -746,37 +724,16 @@ fn stage_launch(
         ));
     }
     value.launch_command = transfer.launch.clone();
-    // A grant is never attached to an idle manager that happens to match the
-    // profile. Only this transfer's actual Owner-provisioned successor qualifies.
-    if task_authority
-        && let Some(launch_id) = transfer.launch.as_deref()
-        && let Some(command) = load_command(tx, launch_id)?
-        && let Some(target) = command.target.as_deref()
-        && let Some(candidate) = load_agent_by_num(tx, parse_agent_id(target)?)?
-        && transfer_task_launch_matches(&command, &transfer.id, &candidate)
-        && command
-            .args
-            .get(PROJECT_MANAGER_DECISIONS_ARG)
-            .and_then(Value::as_i64)
-            == read_decisions.then_some(registration.revision)
-        && candidate.profile == profile
-    {
-        match require_destination(tx, from, &candidate)
-            .and_then(|()| handoff::quiescent(tx, &candidate, true))
-        {
-            Ok(()) => {
-                value.destination = Some(identity(&candidate));
-                value.outcome = ProjectTransferOutcome::DestinationReady;
-                return Ok(());
-            }
-            Err(error) if matches!(error.code.as_str(), "busy" | "not_allowed") => {}
-            Err(error) => return Err(error),
-        }
-    }
+    let provisioned = transfer
+        .launch
+        .as_deref()
+        .map(|id| load_command(tx, id))
+        .transpose()?
+        .flatten();
     let mut candidates = tx
         .prepare(
             "SELECT id FROM agents WHERE project=?1 AND workspace IS ?2 AND profile=?3
-           AND id<>?4 AND parent IS NULL AND state='idle' ORDER BY id LIMIT ?5",
+           AND id<>?4 AND parent IS NULL AND state='idle' ORDER BY ('a'||id IS ?5) DESC,id",
         )
         .map_err(sql_error!())?;
     let candidates = candidates
@@ -786,25 +743,31 @@ fn stage_launch(
                 from.workspace,
                 profile,
                 parse_agent_id(&from.id)?,
-                limits.max_selector_targets.saturating_add(1)
+                provisioned.as_ref().and_then(|c| c.target.as_deref())
             ],
             |row| row.get::<_, i64>(0),
         )
         .map_err(sql_error!())?;
 
-    for (i, candidate) in candidates.enumerate() {
-        let id = candidate.map_err(sql_error!())?;
-        if i as i64 == limits.max_selector_targets {
-            value.blockers.push(blocker("fanout_limit", None));
-            return Ok(());
-        }
+    for candidate in candidates {
+        let id = db!(candidate);
         let Some(candidate) = load_agent_by_num(tx, id)? else {
             continue;
         };
         match require_destination(tx, from, &candidate)
             .and_then(|()| handoff::quiescent(tx, &candidate, true))
         {
-            Ok(()) if task_authority => {
+            Ok(())
+                if task_authority
+                    && !provisioned.as_ref().is_some_and(|command| {
+                        transfer_task_launch_matches(command, &transfer.id, &candidate)
+                            && command
+                                .args
+                                .get(PROJECT_MANAGER_DECISIONS_ARG)
+                                .and_then(Value::as_i64)
+                                == read_decisions.then_some(registration.revision)
+                    }) =>
+            {
                 // The workspace already has a viable manager. Do not grant
                 // rights to it or provision another writer over that checkout.
                 value.blockers.push(blocker(
@@ -895,7 +858,7 @@ fn stage_launch(
     )?);
     db!(tx.execute_batch("SAVEPOINT project_transfer_launch"));
     db!(tx.execute(
-        "UPDATE project_transfers SET launch_command=?1 WHERE project=?2",
+        "UPDATE projects SET launch_command=?1 WHERE id=?2",
         params![launch.id, from.project],
     ));
     let admission = match admission::submit_tx(tx, "owner", submission, None, now, limits) {
@@ -934,38 +897,32 @@ fn commit_transfer(
             "the source no longer matches its workspace binding",
         ));
     }
-    let delegated_start = if let Some(id) = value.launch_command.as_deref() {
-        let launch = load_command(tx, id)?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "transfer launch was not retained",
-            )
-        })?;
-        if launch.args[PROJECT_MANAGER_TASK_AUTHORITY_ARG].as_bool() == Some(true) {
-            if !matches!(&value.source, ProjectManagerIdentity::Local { .. })
-                || !transfer_task_launch_matches(&launch, &value.intent, to)
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleAssignment,
-                    "Task delegation requires the exact applied Owner transfer launch",
-                ));
-            }
-            if let Some(revision) = launch.args.get(PROJECT_MANAGER_DECISIONS_ARG)
-                && projects::project_registration_tx(tx, &to.project)?
-                    .is_none_or(|project| revision.as_i64() != Some(project.revision))
-            {
-                return Err(Error::new(
-                    ErrorCode::StaleAssignment,
-                    "The decision registration changed after staging the manager",
-                ));
-            }
-            Some(launch.id)
-        } else {
-            None
+    let delegated_start = value
+        .launch_command
+        .as_deref()
+        .map(|id| load_command(tx, id))
+        .transpose()?
+        .flatten()
+        .filter(|launch| launch.args[PROJECT_MANAGER_TASK_AUTHORITY_ARG] == true);
+    if let Some(launch) = &delegated_start {
+        if !matches!(&value.source, ProjectManagerIdentity::Local { .. })
+            || !transfer_task_launch_matches(launch, &value.intent, to)
+        {
+            return Err(Error::new(
+                ErrorCode::StaleAssignment,
+                "Task delegation requires the Owner's replacement launch",
+            ));
         }
-    } else {
-        None
-    };
+        if let Some(revision) = launch.args.get(PROJECT_MANAGER_DECISIONS_ARG)
+            && revision.as_i64()
+                != projects::project_registration_tx(tx, &to.project)?.map(|p| p.revision)
+        {
+            return Err(Error::new(
+                ErrorCode::StaleAssignment,
+                "Owner decision registration changed",
+            ));
+        }
+    }
     // H1 edits current membership only. No native identity or generation is rewritten.
     let moved = reparent::reparent_tx(
         tx,
@@ -1019,7 +976,7 @@ fn commit_transfer(
         tx,
         &value.assignment,
         Some((to_num, to.generation)),
-        delegated_start.as_deref(),
+        delegated_start.as_ref().map(|launch| launch.id.as_str()),
     )?;
     delete_intent(tx, &from.project)?;
     let assignment = read_assignment(tx, &from.project)?;
@@ -1030,7 +987,6 @@ fn commit_transfer(
     value.assignment = assignment;
     value.moved = moved.value.moved;
     value.claims = claims;
-    value.goal_revision = None;
     Ok(events)
 }
 
@@ -1140,6 +1096,7 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
             git: None,
             profiles: vec!["fixture".into()],
             actions: vec!["launch".into()],
+            ..Default::default()
         };
         let registration = store
             .upsert_project_registration("owner", &project, now)
@@ -1202,11 +1159,10 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
                 verb,args,state,created_at,updated_at,config_revision) VALUES (?1,?2,'command.submit',?3,?4,?5,
                 'launch',?6,?7,?8,?8,0)", params![cmd,who,&[0_u8;32][..],target,command_generation,args,status,now]).unwrap();
         }
-        tx.execute("INSERT INTO project_assignments(project,manager,manager_generation,epoch,revision,start_command)
-            VALUES ('fixture',1,1,1,1,?1)", [&old_launch]).unwrap();
         tx.execute(
-            "INSERT INTO project_transfers(project,intent,launch_command) VALUES('fixture',?1,?2)",
-            params![intent, new_launch],
+            "UPDATE projects SET manager=1,manager_generation=1,epoch=1,
+                start_command=?1,transfer_intent=?2,launch_command=?3 WHERE id='fixture'",
+            params![old_launch, intent, new_launch],
         )
         .unwrap();
         tx.commit().unwrap();

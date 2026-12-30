@@ -319,7 +319,7 @@ impl Store {
         runtime: &CommandScope,
         scope: &CommandScope,
         turn_id: &str,
-    ) -> Result<Option<(String, PathBuf, String)>> {
+    ) -> Result<Option<(String, PathBuf, bool)>> {
         self.ensure_committed_reads()?;
         capture_boundary_on(&self.connection, runtime, scope, turn_id)
     }
@@ -670,13 +670,14 @@ fn capture_boundary_on(
     runtime: &CommandScope,
     scope: &CommandScope,
     turn_id: &str,
-) -> Result<Option<(String, PathBuf, String)>> {
+) -> Result<Option<(String, PathBuf, bool)>> {
     if task_source_runtime_on(conn, scope)?.as_ref() != Some(runtime) {
         return Ok(None);
     }
     conn.query_row(
-        "SELECT c.turn_start_op_id,json_extract(c.workspace_json,'$.worktree_path'),t.project_id
-         FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+        "SELECT c.turn_start_op_id,json_extract(c.workspace_json,'$.worktree_path'),
+             json_type(p.policy,'$.check') IS 'object'
+         FROM tasks t JOIN project_registrations p ON p.id=t.project_id JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
          JOIN task_custody_with_workspace c ON c.attempt_id=a.attempt_id
          JOIN task_runtime_intents r ON r.op_id=?6 AND r.attempt_id=a.attempt_id
          WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND a.attempt_id=?4 AND a.authorized_rev=t.rev

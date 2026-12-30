@@ -137,6 +137,7 @@ const UPGRADES: &[&str] = &[
     // 247: read context directly from the retained session events.
     "DROP TABLE usage_context_observations;
      CREATE INDEX events_session_usage ON events(agent,generation) WHERE kind='session.usage';",
+    include_str!("../migrations/248.sql"),
 ];
 
 pub(super) fn validate_read_only_schema(connection: &Connection) -> Result<()> {
@@ -236,7 +237,7 @@ impl Store {
                 let tx = db!(self
                     .connection
                     .transaction_with_behavior(TransactionBehavior::Immediate));
-                db!(tx.execute_batch(sql));
+                db!(tx.execute_batch(&sql.replace("{group}", &organization::organization_group())));
                 db!(tx.execute(
                     "INSERT INTO schema_migrations(version) VALUES (?1)",
                     [version]

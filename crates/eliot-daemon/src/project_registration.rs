@@ -4,9 +4,7 @@
 //! Full project configuration overlays remain unsupported.
 
 use crate::{
-    config::{self, ProjectRegistrationConfig},
-    git_monitor::reject_links,
-    workspace_git::WorkspaceGit,
+    config::ProjectRegistrationConfig, git_monitor::reject_links, workspace_git::WorkspaceGit,
 };
 use eliot_core::{Error, ErrorCode, Result, api::ProjectRegistrationView};
 use eliot_store::ProjectRegistrationInput;
@@ -37,14 +35,26 @@ async fn resolve_registration(
 ) -> Result<ProjectRegistrationInput> {
     let (checkout, repo_common_dir) = git.repository_identity(&project.path).await?;
     check_project_checkout(Path::new(&checkout))?;
-    Ok(ProjectRegistrationInput {
+    Ok(registration_input(project, checkout, repo_common_dir))
+}
+
+pub(crate) fn registration_input(
+    project: &ProjectRegistrationConfig,
+    checkout: String,
+    repo_common_dir: String,
+) -> ProjectRegistrationInput {
+    ProjectRegistrationInput {
         id: project.id.clone(),
+        name: project.name(&repo_common_dir),
+        shared_workspace: project.workspace == crate::config::ProjectWorkspaceMode::Shared,
+        command_guards: serde_json::json!(project.command_guards),
         checkout,
         repo_common_dir,
         profiles: project.profiles.clone(),
         actions: project.actions.clone(),
         git: project.git.clone(),
-    })
+        policy: project.policy.clone(),
+    }
 }
 
 pub(crate) fn check_project_checkout(checkout: &Path) -> Result<()> {
@@ -55,10 +65,6 @@ pub(crate) fn check_project_checkout(checkout: &Path) -> Result<()> {
             "project checkout is missing or unreadable",
         )
     })?;
-    reject_unsupported_project_overlay(checkout)
-}
-
-fn reject_unsupported_project_overlay(checkout: &Path) -> Result<()> {
     let config_path = checkout.join(".eliot").join("config.toml");
     reject_links(&config_path)?;
     match fs::symlink_metadata(&config_path) {
@@ -78,17 +84,13 @@ fn reject_unsupported_project_overlay(checkout: &Path) -> Result<()> {
 /// as invalid because clients interpret unavailable as an unknown outcome.
 pub(crate) async fn project_registration_inputs(
     configured: Vec<ProjectRegistrationConfig>,
-    projects_only: bool,
 ) -> Result<(
     Vec<ProjectRegistrationInput>,
     Vec<ProjectRegistrationConfig>,
 )> {
     let mut missing = Vec::new();
     let inputs = resolve_registrations(configured, |project, error| {
-        if !projects_only
-            || error.code != ErrorCode::Unavailable
-            || !missing_checkout(&project.path)
-        {
+        if error.code != ErrorCode::Unavailable || !missing_checkout(&project.path) {
             return Err(error);
         }
         missing.push(project);
@@ -110,86 +112,44 @@ pub(crate) fn missing_checkout(path: &str) -> bool {
         && fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
-/// Under the settings publication gate, reuse only the exact approved row.
-/// A missing checkout cannot supply a new Git common directory.
-pub(crate) fn retained_registration(
-    project: &ProjectRegistrationConfig,
+/// A configured folder may be offline. Keep its last known Git identity, not
+/// a second copy of the old policy. Never make up a common directory.
+pub(crate) fn retain_unavailable(
     store: &eliot_store::Store,
-) -> Result<ProjectRegistrationInput> {
-    if let Some(row) = store.get_project_registration("owner", &project.id)?
-        && eliot_core::workspace_path_key(&row.checkout)
-            == eliot_core::workspace_path_key(&project.path)
-        && row.profiles == project.profiles
-        && row.actions == project.actions
-        && row.git == project.git
-        && missing_checkout(&project.path)
-        && (row.checkout == project.path || missing_checkout(&row.checkout))
-    {
-        row.validate()?;
-        return Ok(project_registration_snapshot(&row));
+    inputs: &mut Vec<ProjectRegistrationInput>,
+    missing: &[ProjectRegistrationConfig],
+) -> Result<()> {
+    for project in missing {
+        if let Some(row) = store.get_project_registration("owner", &project.id)?
+            && eliot_core::workspace_paths_equal(&row.checkout, &project.path)
+        {
+            inputs.push(registration_input(
+                project,
+                row.checkout,
+                row.repo_common_dir,
+            ));
+        }
     }
-    Err(Error::new(
-        ErrorCode::Invalid,
-        "missing checkout requires an unchanged, approved project registration",
-    ))
+    Ok(())
 }
 
-pub(crate) fn project_registration_snapshot(
-    registration: &ProjectRegistrationView,
-) -> ProjectRegistrationInput {
-    ProjectRegistrationInput {
-        id: registration.id.clone(),
-        checkout: registration.checkout.clone(),
-        repo_common_dir: registration.repo_common_dir.clone(),
-        git: registration.git.clone(),
-        profiles: registration.profiles.clone(),
-        actions: registration.actions.clone(),
-    }
-}
-
-/// Re-read owner policy and Git identity before registration-dependent dispatch.
-/// A retained Store row alone never authorizes an effect.
+/// Check the current Store row and Git identity before registration-dependent dispatch.
 pub(crate) async fn verify_project_registration(
-    data_root: &Path,
     registration: &ProjectRegistrationView,
 ) -> Result<()> {
-    let current = current_registration(data_root, registration).await?;
-    if current != project_registration_snapshot(registration) {
+    if missing_checkout(&registration.checkout) {
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "Project folder is missing; move or remove the project.",
+        ));
+    }
+    let git = WorkspaceGit::new()?;
+    let (checkout, common) = git.repository_identity(&registration.checkout).await?;
+    if checkout != registration.checkout || common != registration.repo_common_dir {
         return Err(Error::new(
             ErrorCode::NotAllowed,
-            "project registration or approved authority changed",
+            "project checkout or Git common directory changed",
         ));
     }
     Ok(())
-}
-
-pub(crate) async fn verify_publication_registration(
-    data_root: &Path,
-    registration: &ProjectRegistrationView,
-) -> Result<()> {
-    let current = current_registration(data_root, registration).await?;
-    if !current.matches_publication(registration) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "project publication authority changed",
-        ));
-    }
-    Ok(())
-}
-
-async fn current_registration(
-    data_root: &Path,
-    registration: &ProjectRegistrationView,
-) -> Result<ProjectRegistrationInput> {
-    registration.validate()?;
-    let project = config::load_project_registration_config(data_root)?
-        .into_iter()
-        .find(|project| project.id == registration.id)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotAllowed,
-                "project registration is no longer approved",
-            )
-        })?;
-    resolve_registration(&WorkspaceGit::new()?, &project).await
 }

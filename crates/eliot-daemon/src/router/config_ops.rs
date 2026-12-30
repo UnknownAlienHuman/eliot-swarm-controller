@@ -358,8 +358,7 @@ impl Router {
         if !request.dry_run && saved.as_ref().map_or(true, |(reply, ..)| reply.saved) {
             self.signal_task_policy();
         }
-        let (reply, events, rearmed_cleanup) = saved?;
-        self.publish_locked(&events);
+        let (reply, rearmed_cleanup) = saved?;
         if reply.saved
             && reply
                 .changed_sections
@@ -441,7 +440,7 @@ impl Router {
                 }
             }
         }
-        if notices_changed || !events.is_empty() || rearmed {
+        if notices_changed || rearmed {
             self.signal_progress();
         }
         if reply.saved && !request.dry_run {

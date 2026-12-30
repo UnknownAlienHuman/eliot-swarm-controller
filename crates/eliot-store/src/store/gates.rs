@@ -168,25 +168,6 @@ pub(crate) fn repo_git_write_conflicts_tx(
     .map_err(sql_error!())
 }
 
-pub(crate) fn resume_parent_payload_matches(record: &CommandRecord, args: &Value) -> Result<bool> {
-    let parent = &record.command;
-    if parent.verb != "resume"
-        || parent.request_id.is_some()
-        || parent.probe
-        || parent.turn_id.is_some()
-    {
-        return Ok(false);
-    }
-    let digest = canonical::digest(&json!({
-        "target": parent.target.as_deref(),
-        "verb": parent.verb.as_str(),
-        "args": args,
-        "expected_generation": parent.expected_generation,
-        "expected_turn_id": Value::Null,
-    }))?;
-    Ok(record.payload_digest == digest)
-}
-
 pub(crate) fn send_gate_open(
     connection: &Connection,
     agent_num: i64,

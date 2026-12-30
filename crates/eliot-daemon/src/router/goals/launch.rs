@@ -35,43 +35,28 @@ pub(in crate::router) async fn resolve_task_launch_goal(
             .inner
             .store
             .read(|snapshot| snapshot.get_project_registration("owner", project_id))?;
-        if registration.is_none() {
-            return Err(Error::new(
+        let registration = registration.ok_or_else(|| {
+            Error::new(
                 ErrorCode::NotAllowed,
                 "Project registration is unavailable for managed launch classification",
-            ));
-        }
-        if let Some(registration) = registration {
-            let config = crate::config::load_project_registration_config(&router.inner.data_root)?
-                .into_iter()
-                .find(|project| project.id == project_id)
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::NotAllowed,
-                        "project registration is no longer approved",
-                    )
-                })?;
-            project_policy = config.policy;
-            if let Some(policy) = project_policy.as_ref()
-                && let Some(check) = policy.check.as_ref()
-            {
-                crate::project_registration::verify_project_registration(
-                    &router.inner.data_root,
-                    &registration,
-                )
-                .await?;
-                defaults.insert("check".to_owned(), json!(check.argv));
-                if let Some(max_cost) = policy.budget.max_cost.as_ref() {
-                    defaults.insert("max_cost".to_owned(), json!(max_cost));
-                }
-                if !policy.scope.is_empty() {
-                    defaults.insert("scope".to_owned(), json!(policy.scope));
-                }
-                if !policy.check_inputs.is_empty() {
-                    defaults.insert("check_inputs".to_owned(), json!(policy.check_inputs));
-                }
+            )
+        })?;
+        if let Some(policy) = registration.policy.as_ref()
+            && let Some(check) = policy.check.as_ref()
+        {
+            crate::project_registration::verify_project_registration(&registration).await?;
+            defaults.insert("check".to_owned(), json!(check.argv));
+            if let Some(max_cost) = policy.budget.max_cost.as_ref() {
+                defaults.insert("max_cost".to_owned(), json!(max_cost));
+            }
+            if !policy.scope.is_empty() {
+                defaults.insert("scope".to_owned(), json!(policy.scope));
+            }
+            if !policy.check_inputs.is_empty() {
+                defaults.insert("check_inputs".to_owned(), json!(policy.check_inputs));
             }
         }
+        project_policy = registration.policy;
     }
 
     if defaults.is_empty() && explicit.is_none() {

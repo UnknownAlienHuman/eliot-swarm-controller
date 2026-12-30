@@ -124,8 +124,7 @@ pub use workspaces::{
     TaskCheckpointWatch, TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
 pub(crate) use workspaces::{
-    TaskWorkspaceReadback, cancelled_move_starts_on, task_cleanup_workspace_on,
-    task_workspace_custody_page_on,
+    TaskWorkspaceReadback, task_cleanup_workspace_on, task_workspace_custody_page_on,
 };
 
 /// A reboot or an exited family proves writer exit, not source drain. Only a reconciled
@@ -189,6 +188,7 @@ mod instance_tests {
                     git: None,
                     profiles: vec![],
                     actions: vec![],
+                    ..Default::default()
                 },
                 now,
             )
@@ -348,41 +348,6 @@ mod instance_tests {
             .settle_task_instance_removal(&scope, &binding)
             .unwrap();
         assert!(reopened.retired_task_instances(None).unwrap().is_empty());
-        // A terminal row cannot exclude a sender prepared in this boot.
-        // After reopen, both Starts need inspection, even with a tied timestamp.
-        #[cfg(windows)]
-        {
-            let starts =
-                |through| super::cancelled_move_starts_on(&db, &scope, project, through).unwrap();
-            reopened.bind_startup_recovery(false).unwrap();
-            assert!(starts(reopened.high_water().unwrap()).is_empty());
-            let cancelled = eliot_core::TaskExecutionFact::Cancelled {
-                task_id: scope.task.clone(),
-            };
-            let event = reopened
-                .task_write(|tx| {
-                    crate::insert_task_event(
-                        tx,
-                        now,
-                        "task.cancelled",
-                        &scope.task,
-                        serde_json::json!(cancelled),
-                    )
-                })
-                .unwrap();
-            assert!(starts(reopened.startup_recovery_through().unwrap().unwrap()).is_empty());
-            drop(reopened);
-            reopened = Store::open(&path).unwrap();
-            assert_eq!(reopened.startup_recovery_through().unwrap(), None);
-            reopened.bind_startup_recovery(false).unwrap();
-            let through = reopened.startup_recovery_through().unwrap().unwrap();
-            assert_eq!(through, event.seq);
-            let mut expected = [scope.clone(), other];
-            expected.sort_by(|a, b| a.op_id.cmp(&b.op_id));
-            assert_eq!(starts(through), expected);
-            status("claimed");
-            assert!(starts(through).is_empty());
-        }
         drop(db);
         drop(reopened);
         temp.close().unwrap();

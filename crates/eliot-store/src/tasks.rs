@@ -26,7 +26,7 @@ pub(super) use admission::{
     create_folder_task_tx, folder_task_create_receipt_on, insert_task_admission_tx,
     record_review_owner_approval_tx, supersede_owner_pauses_tx, write_task_plan_receipt_tx,
 };
-use admission::{finish_task_edit_receipt_tx, receipt_error, record_project_manager_receipt_tx};
+use admission::{finish_task_edit_receipt_tx, receipt_error};
 pub use aggregate::*;
 pub(super) use authority::*;
 pub use edits::*;

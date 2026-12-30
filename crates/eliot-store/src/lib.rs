@@ -393,6 +393,7 @@ mod store_regression_tests {
                     git: None,
                     profiles: vec!["fixture".into()],
                     actions: vec![],
+                    ..Default::default()
                 },
                 at,
             )
@@ -549,6 +550,7 @@ mod store_regression_tests {
                     git: None,
                     profiles: vec![],
                     actions: vec![],
+                    ..Default::default()
                 },
                 at,
             )
@@ -1128,6 +1130,7 @@ mod store_regression_tests {
                     git: None,
                     profiles: vec![],
                     actions: vec![],
+                    ..Default::default()
                 },
                 at,
             )
@@ -1273,6 +1276,7 @@ mod store_regression_tests {
                     git: None,
                     profiles: vec![],
                     actions: vec![],
+                    ..Default::default()
                 },
                 10,
             )

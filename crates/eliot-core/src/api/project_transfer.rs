@@ -156,30 +156,7 @@ pub struct ProjectTransferResult {
     pub blockers: Vec<ProjectTransferBlocker>,
     pub moved: Vec<ReparentedAgent>,
     pub claims: Vec<String>,
-    pub goal_revision: Option<i64>,
     /// Initial handoff admission. The parent command carries current delivery readback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<HandoffResponse>,
-}
-
-#[test]
-fn local_transfer_task_authority_is_an_explicit_opt_in() {
-    let legacy = serde_json::json!({"kind":"launch","intent":"transfer","profile":"fixture"});
-    let action: ProjectTransferAction = serde_json::from_value(legacy.clone()).unwrap();
-    assert!(matches!(
-        action,
-        ProjectTransferAction::Launch {
-            task_authority: false,
-            ..
-        }
-    ));
-    assert_eq!(serde_json::to_value(&action).unwrap(), legacy);
-    let explicit: ProjectTransferAction = serde_json::from_value(serde_json::json!({
-        "kind":"launch","intent":"transfer","profile":"fixture","task_authority":true
-    }))
-    .unwrap();
-    assert_eq!(
-        serde_json::to_value(explicit).unwrap()["task_authority"],
-        true
-    );
 }

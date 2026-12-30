@@ -64,77 +64,11 @@ impl TaskLaunchBinding {
     }
 }
 
-/// Optional frozen Project-policy check admitted with a managed launch Task.
+/// Extra input globs for the task's required workflow check.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct TaskLaunchCheckBinding {
     pub check_id: String,
-    pub command: eliot_core::api::ProjectPolicyCheck,
     pub check_inputs: Vec<String>,
-}
-
-impl TaskLaunchCheckBinding {
-    pub(crate) fn validate_snapshot(&self) -> Result<()> {
-        if self.check_id.trim().is_empty()
-            || self.command.argv.is_empty()
-            || self.command.argv[0].trim().is_empty()
-            || self.command.at_turn_end.is_some()
-            || self.check_inputs.len() > core::api::MAX_GOAL_SCOPE_GLOBS
-            || self
-                .check_inputs
-                .iter()
-                .any(|glob| core::api::normalize_claim_glob(glob).is_err())
-        {
-            return Err(receipt_error("invalid Task launch check binding"));
-        }
-        Ok(())
-    }
-}
-
-fn validate_task_launch_check_binding(
-    workflow: &WorkflowDefinition,
-    definition: &TaskDefinition,
-    binding: &TaskLaunchCheckBinding,
-) -> Result<()> {
-    workflow.validate().map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Accepted workflow revision is invalid",
-        )
-    })?;
-    let Some(check) = workflow.checks.get(&binding.check_id) else {
-        return Err(Error::new(
-            ErrorCode::StaleSubject,
-            "Bound Goal check is not accepted",
-        ));
-    };
-    let argv = core::split_windows_command_line(&check.run);
-    if binding.check_id.trim().is_empty()
-        || definition
-            .checks
-            .iter()
-            .filter(|name| *name == &binding.check_id)
-            .count()
-            != 1
-        || argv != binding.command.argv
-        || !matches!(check.gate.as_str(), "merge" | "accept_review")
-        || check
-            .exclusive
-            .as_deref()
-            .is_some_and(|resource| resource != "cargo")
-        || binding.command.argv.is_empty()
-        || binding.command.argv[0].trim().is_empty()
-        || binding.check_inputs.len() > core::api::MAX_GOAL_SCOPE_GLOBS
-        || binding
-            .check_inputs
-            .iter()
-            .any(|input| core::api::normalize_claim_glob(input).is_err())
-    {
-        return Err(Error::new(
-            ErrorCode::StaleSubject,
-            "Bound Goal check does not match the accepted Task check",
-        ));
-    }
-    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -162,25 +96,20 @@ pub(crate) fn task_launch_check_binding_on(
     conn: &Connection,
     task: &str,
 ) -> Result<Option<TaskLaunchCheckBinding>> {
-    let receipt: Option<String> =
-        db!(conn
+    let raw: Option<String> = db!(conn
         .query_row(
-            "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?1 AND method IN (?2,?3)",
-            params![task, LAUNCH_TASK_CREATE_METHOD, BOUND_LAUNCH_TASK_CREATE_METHOD],
-            |row| row.get(0),
+            "SELECT json_extract(receipt,'$.check_binding') FROM task_admissions
+         WHERE id=?1 AND task_id=?1 AND method IN (?2,?3)",
+            params![
+                task,
+                LAUNCH_TASK_CREATE_METHOD,
+                BOUND_LAUNCH_TASK_CREATE_METHOD
+            ],
+            |row| row.get(0)
         )
-        .optional());
-    receipt
-        .map(|raw| {
-            let receipt: LaunchTaskReceipt = decode(&raw)?;
-            let binding = receipt.check_binding;
-            if let Some(binding) = &binding {
-                binding.validate_snapshot()?;
-            }
-            Ok(binding)
-        })
-        .transpose()
-        .map(Option::flatten)
+        .optional())
+    .flatten();
+    raw.as_deref().map(decode).transpose()
 }
 
 pub(crate) fn task_launch_binding_on(
@@ -287,7 +216,7 @@ impl Store {
         };
         self.task_write(|tx| {
             admission.commit_with(tx, |tx, _| {
-                let (workflow_rev, workflow) = accepted_task_workflow(tx)?;
+                let (workflow_rev, _) = accepted_task_workflow(tx)?;
                 let registration =
                     crate::projects::project_registration_tx(tx, &request.definition.project_id)?;
                 if workflow_rev != expected_workflow
@@ -327,13 +256,6 @@ impl Store {
                             ));
                         }
                     }
-                }
-                if let Some(check_binding) = &launch_request.check_binding {
-                    validate_task_launch_check_binding(
-                        &workflow,
-                        &request.definition,
-                        check_binding,
-                    )?;
                 }
                 let response = create_task_definition_tx(tx, &request, Ok(()), now)?;
                 let receipt = LaunchTaskReceipt {

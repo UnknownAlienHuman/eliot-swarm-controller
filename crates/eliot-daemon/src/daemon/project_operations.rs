@@ -274,7 +274,7 @@ async fn reconcile_project_configuration(
             &[("project", &project.id)],
             Some(&error),
         );
-        unavailable.push(project.id);
+        unavailable.push(project);
         Ok(())
     })
     .await

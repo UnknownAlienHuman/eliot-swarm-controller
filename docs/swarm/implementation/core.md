@@ -26,7 +26,7 @@
 | --- | --- | --- | --- |
 | Task | id, rev | task controller | Один актуальный запрос, scope, статус и gen; дерево parent/children, depends без циклов |
 | Attempt | task, role, n; attempt_id | task controller | n исполнителя равен gen; credential связан с task/attempt_id/gen и стабилен при edit; acknowledged rev отдельно меняется после точной квитанции ordinary correction input; immutable route_binding; usage хранит расход исходного Attempt; effort/config_revision — overlay по routing; resume не создаёт новую попытку |
-| ProjectAssignment | project_id, manager_agent_id, epoch, revision | project API / Store | Проектная manager lease/assignment не является brief admission, Task или manager Attempt; любая мутация проверяет текущие epoch и revision |
+| ProjectAssignment | project_id, manager, epoch | project API / Store | Менеджер хранится в строке проекта. Эпоха назначения не связана с Attempt задачи. |
 | ExecutionScope | discriminated immutable owner identity | runtime supervisor | `AgentGeneration{agent_id,generation}` для обычного чата либо `TaskAttempt{task_id,gen,attempt_id}`; common custody, delivery, journal и capacity path |
 | Runtime authorization | ExecutionScope + acknowledged Task rev | harness supervisor | Task rev может обновиться без смены Attempt owner identity; acknowledged rev advances only after the exact ordinary-input receipt commits; каждый command, delivery и receipt фиксирует собственный frozen rev fence |
 | Runtime | runtime_id | harness supervisor | Один неизменяемый ExecutionScope; local определяется PID, временем старта и boot id, remote — external_ref |

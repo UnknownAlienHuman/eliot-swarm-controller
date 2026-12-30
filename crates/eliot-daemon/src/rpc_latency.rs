@@ -872,7 +872,7 @@ mod writer {
             admit_live_task_mail(attached: &CommandScope, delivery: &str;) -> Option<(TaskTurnAdmission, TaskTurnAction)>;
             edit_extension_config(request: &ConfigEditRequest;) -> ConfigGetResponse;
             prepare_settings_history(previous_revision: Option<&str>, current_revision: &str, changed_sections: &[SettingsSection], author: &str; route_update: Option<SettingsRouteUpdate>) -> i64;
-            reconcile_project_registrations(principal: &str, inputs: &[ProjectRegistrationInput];) -> Change<(Vec<ProjectRegistrationView>, bool)>;
+            reconcile_project_registrations(principal: &str, inputs: &[ProjectRegistrationInput];) -> bool;
             reconcile_settings_history(current_revision: Option<&str>) -> ();
             remove_project_registrations(ids: &[String]) -> ();
             settle_settings_history(revision: i64, status: SettingsHistoryStatus) -> ();
@@ -932,8 +932,6 @@ mod writer {
             begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>;) -> WorkspaceGitReservation;
             begin_workspace_setup(command: &str, target_generation: i64, index: usize;) -> Change<WorkspacePreparation>;
             bind_startup_recovery(resume: bool) -> ();
-            #[cfg(windows)]
-            startup_recovery_through() -> Option<i64>;
             bind_task_credential(scope: &CommandScope, digest: &str, instance: Option<&eliot_store::TaskInstanceBinding>) -> ();
             #[cfg(windows)]
             settle_task_instance_removal(scope: &CommandScope, binding: &eliot_store::TaskInstanceBinding) -> ();

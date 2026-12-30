@@ -34,14 +34,14 @@ pub(crate) fn task_request_history_on(
         "SELECT CASE
            WHEN a.method='task.plan' AND a.principal GLOB 'attempt:*' THEN 'Manager ' || a.principal
            WHEN a.principal GLOB 'attempt:*' OR a.principal GLOB 'analysis:*' THEN 'Analyst ' || a.principal
-           ELSE COALESCE('Project manager ' || m.principal,
+           WHEN a.principal GLOB 'agent:*' THEN 'Project manager ' || a.principal
+           ELSE COALESCE(
              (SELECT 'Remote manager ' || json_extract(e.data,'$.identity_sha256')
               FROM events e WHERE e.kind='remote.mutation'
                 AND e.ts=a.created_at AND json_extract(e.data,'$.request_id')=a.id
                 AND json_extract(e.data,'$.method')=a.method),
              CASE WHEN a.principal='owner' THEN 'Owner' ELSE 'Unknown' END) END
-         FROM task_admissions a LEFT JOIN task_admissions m
-           ON m.id='task-manager-attribution/' || a.id AND m.method=?3 AND m.task_id=a.task_id
+         FROM task_admissions a
          WHERE a.task_id=?1 AND (
            (a.method='task.edit'
             AND COALESCE(json_extract(a.receipt,'$.response.rev'),json_extract(a.receipt,'$.rev'))=?2
@@ -49,7 +49,7 @@ pub(crate) fn task_request_history_on(
                          json_extract(a.receipt,'$.edit_disposition'),'applied_revision')='applied_revision')
            OR (a.method='task.plan' AND json_extract(a.receipt,'$.receipt.rev')=?2
                AND json_extract(a.receipt,'$.receipt.status')='applied_revision'))",
-        params![task, rev, LOCAL_MANAGER_ATTRIBUTION],
+        params![task, rev],
         |row| row.get(0),
     ).optional());
     Ok(Some(TaskRequestHistory {
@@ -197,7 +197,7 @@ pub(crate) fn pending_dependency_edit_on(
     let raw: Option<String> = db!(conn
         .query_row(
             "SELECT json_extract(receipt,'$.request') FROM task_admissions
-         WHERE task_id=?1 AND (principal='owner' OR substr(principal,1,14)='remote_access:')
+         WHERE task_id=?1 AND (principal='owner' OR principal GLOB 'agent:*' OR substr(principal,1,14)='remote_access:')
            AND method='task.edit' AND id=?2
            AND json_extract(receipt,'$.gate.subject.kind')='dependency'
            AND json_extract(receipt,'$.response.edit_disposition')='accepted_pending'",
@@ -217,7 +217,7 @@ pub(crate) fn dependency_task_gate_on(
         .query_row(
             "SELECT json_extract(a.receipt,'$.gate')
          FROM tasks t JOIN task_admissions a ON a.id=t.pending_edit_id AND a.task_id=t.id
-         WHERE t.id=?1 AND (a.principal='owner' OR substr(a.principal,1,14)='remote_access:')
+         WHERE t.id=?1 AND (a.principal='owner' OR a.principal GLOB 'agent:*' OR substr(a.principal,1,14)='remote_access:')
            AND a.method='task.edit'
            AND json_extract(a.receipt,'$.gate.subject.kind')='dependency'",
             [task],

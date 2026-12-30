@@ -1757,12 +1757,20 @@ pub fn sanitize_project_policy_opt_out_reason(reason: String) -> String {
 #[serde(deny_unknown_fields)]
 pub struct ProjectRegistrationView {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip)]
+    pub shared_workspace: bool,
+    #[serde(skip)]
+    pub command_guards: serde_json::Value,
     pub checkout: String,
     pub repo_common_dir: String,
     pub profiles: Vec<String>,
     pub actions: Vec<String>,
     #[serde(default)]
     pub git: Option<ProjectGitView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<super::ProjectPolicyConfig>,
     pub revision: i64,
     /// Per-project launch policy usage from the trailing 24 hours. The opt-out
     /// entries are the newest 16 unique Agents and retain their launch time.

@@ -493,11 +493,10 @@ fn install_command_watches(db: &Connection) -> Result<CommandWatches> {
         ),
         ("workspaces", "start_command_id", "NEW.start_command_id"),
         (
-            "project_assignments",
-            "project,start_command",
+            "projects",
+            "id,start_command,launch_command",
             "NEW.start_command",
         ),
-        ("project_transfers", "launch_command", "NEW.launch_command"),
         (
             "git_integration_custody",
             "command_id,cleaned",
@@ -1350,8 +1349,8 @@ fn command_tree_query(tree: &str) -> String {
                 ),
                 (EXISTS(SELECT 1 FROM workspaces w WHERE w.start_command_id = c.id)
                   OR (json_type(c.args, '$.{task_authority_arg}')='true'
-                      AND EXISTS(SELECT 1 FROM project_assignments a
-                                 WHERE a.project=json_extract(c.args, '$.registered_project')
+                      AND EXISTS(SELECT 1 FROM projects a
+                                 WHERE a.id=json_extract(c.args, '$.registered_project')
                                    AND a.start_command=c.id))
                   OR (c.verb = 'worktree.remove' AND c.state = 'failed'
                       AND (json_extract(c.outcome,'$.native_git_write_dispatched') = 1
@@ -1359,7 +1358,7 @@ fn command_tree_query(tree: &str) -> String {
                             AND COALESCE(json_extract(c.outcome,'$.result.code'),
                                          json_extract(c.outcome,'$.code'))
                                 IN ('platform_io','store_io','source_integrity'))))
-                  OR EXISTS(SELECT 1 FROM project_transfers p WHERE p.launch_command = c.id)
+                  OR EXISTS(SELECT 1 FROM projects p WHERE p.launch_command = c.id)
                   OR EXISTS(SELECT 1 FROM git_integration_custody j
                             WHERE j.command_id = c.id AND j.cleaned = 0)),
                 EXISTS(SELECT 1 FROM provider_holds h WHERE h.probe_command = c.id),

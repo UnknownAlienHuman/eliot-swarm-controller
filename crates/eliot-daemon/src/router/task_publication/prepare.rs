@@ -251,21 +251,17 @@ impl Router {
         rebuilt: &IntegrationRebuildInput,
     ) -> Result<Option<String>> {
         let task = candidate.author.task.clone();
-        let (definition, frozen_check_inputs) = self
+        let (definition, frozen_check_inputs, project) = self
             .read_snapshot(move |store| {
                 let (_, definition) = store.task_definition(&task)?;
-                Ok((definition, store.task_launch_check_inputs(&task)?))
+                let project = store
+                    .get_project_registration("owner", &definition.project_id)?
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotAllowed, "Task project is not registered")
+                    })?;
+                Ok((definition, store.task_launch_check_inputs(&task)?, project))
             })
             .await?;
-        let project = crate::config::load_project_registration_config(&self.inner.data_root)?
-            .into_iter()
-            .find(|project| project.id == definition.project_id)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "The Task project is no longer configured",
-                )
-            })?;
         let paths = git.rebuilt_paths(rebuilt).await?;
         Ok(super::super::task_scope::task_result_finding(
             &paths,

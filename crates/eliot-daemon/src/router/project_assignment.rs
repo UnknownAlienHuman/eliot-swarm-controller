@@ -324,10 +324,7 @@ impl Router {
                     "manager launch profile is not approved for this project",
                 ));
             }
-            crate::project_registration::verify_project_registration(
-                &self.inner.data_root,
-                &registration,
-            ).await?;
+            crate::project_registration::verify_project_registration(&registration).await?;
             // A manager launch always runs in a project worktree. Without an
             // explicit adoption the daemon prepares a fresh standard worktree
             // (`<project>/<agent>-manager`) from the frozen base OID and runs
@@ -351,15 +348,10 @@ impl Router {
                 self.freeze_project_command_guards(&mut launch).await?;
                 None
             } else {
-                // The hint carries the resolved logical name (display name,
-                // else origin, else main checkout folder), never the
-                // registration ID.
-                let logical = super::project_logical_name(
-                    &self.inner.data_root,
-                    Some(request.project.as_str()),
-                    registration.checkout.as_str(),
-                )
-                .await?;
+                let logical = match &registration.name {
+                    Some(name) => name.clone(),
+                    None => super::project_logical_name(&self.inner.data_root, Some(&request.project), &registration.checkout).await?,
+                };
                 launch.args["auto_worktree"] =
                     json!({"project": logical, "task": "manager"});
                 let input = self

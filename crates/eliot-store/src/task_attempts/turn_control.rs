@@ -366,7 +366,7 @@ fn stale_done_interrupt_request_on(
         .query_row(
             "SELECT receipt FROM task_admissions
              WHERE task_id=?1 AND method='task.interrupt'
-               AND (principal='owner' OR principal GLOB 'remote_access:*')
+               AND (principal='owner' OR principal GLOB 'agent:*' OR principal GLOB 'remote_access:*')
                AND json_extract(receipt,'$.receipt.scope.rev')=?2
                AND json_extract(receipt,'$.receipt.scope.attempt_id')=?3
                AND json_extract(receipt,'$.receipt.turn_id')=?4
@@ -699,7 +699,7 @@ fn turn_admission_on(
     let encoded: Option<String> = db!(conn
         .query_row(
             "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?2
-           AND (principal='owner' OR principal GLOB 'remote_access:*'
+           AND (principal='owner' OR principal GLOB 'agent:*' OR principal GLOB 'remote_access:*'
                 OR (principal='swarm' AND method='task.steer'))
            AND method IN ('task.steer','task.interrupt')",
             params![op_id, task_id],
@@ -773,7 +773,7 @@ pub(super) fn retained_correction_on(
                 (SELECT MIN(e.seq) FROM events e WHERE e.kind='task.turn_control_admitted'
                  AND json_extract(e.data,'$.scope.op_id')=a.id)
              FROM task_admissions a WHERE a.id=?1 AND a.task_id=?2
-               AND (a.principal='owner' OR a.principal GLOB 'remote_access:*')
+               AND (a.principal='owner' OR a.principal GLOB 'agent:*' OR a.principal GLOB 'remote_access:*')
                AND a.method='task.steer'",
             params![binding.envelope_id, scope.task],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),

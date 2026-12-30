@@ -210,7 +210,6 @@ impl Router {
         } else {
             let capture = plugin_host::task_turn_capture(
                 &self.inner.projection_readers,
-                &self.inner.data_root,
                 &callback.runtime,
                 scope,
                 &callback.turn_id,
