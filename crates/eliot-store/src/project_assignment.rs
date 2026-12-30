@@ -258,7 +258,7 @@ impl Store {
                 launch.args[PROJECT_MANAGER_TASK_AUTHORITY_ARG] = json!(true);
             }
             if request.read_decisions {
-                launch.args[PROJECT_MANAGER_DECISIONS_ARG] = json!(registration.revision);
+                launch.args[PROJECT_MANAGER_DECISIONS_ARG] = json!(true);
                 // No policy text in the launch or its linked SEND.
                 launch.args["text"] = json!(READ_DECISIONS);
             }
@@ -548,8 +548,8 @@ pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<Projec
                         AND c.target=a.manager AND json_extract(c.args,'$.registered_project')=a.id
                         AND json_type(c.args, ?2)='true', 0),
                     CASE WHEN c.generation=a.manager_generation AND a.transfer_intent IS NULL
-                         AND a.checkout<>'' AND a.revision=json_extract(c.args, ?3)
-                    THEN a.revision END, a.manager, a.manager_generation, a.epoch
+                         AND a.checkout<>'' AND COALESCE(json_extract(c.args, ?3), 0) != 0
+                    THEN 1 ELSE 0 END, a.manager, a.manager_generation, a.epoch
              FROM projects a LEFT JOIN commands c ON c.id=a.start_command
              WHERE a.id=?1",
             params![
@@ -564,7 +564,7 @@ pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<Projec
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, bool>(4)?,
-                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, bool>(5)?,
                     row.get::<_, Option<i64>>(6)?,
                     row.get::<_, Option<i64>>(7)?,
                     row.get::<_, i64>(8)?,
@@ -621,7 +621,7 @@ pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<Projec
         state,
         workspace,
         start_command_id,
-        decision_registration_revision: decision_registration.filter(|_| !task_methods.is_empty()),
+        read_decisions: decision_registration && !task_methods.is_empty(),
         task_methods,
     })
 }

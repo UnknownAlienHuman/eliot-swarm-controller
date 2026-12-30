@@ -956,7 +956,7 @@ macro_rules! swarm_methods {
                 "Withdraw one undispatched SEND; Owner for handoff, issuer-manager in scope incl. selector child.", {"id":$crate::api::discovery::EXAMPLE_ID,"command_id":"retained-handoff/send-0"};
             ProjectOwnerPolicyCurrent: "project.owner_policy.current", $crate::api::ProjectOwnerDecisionsCurrent => $crate::api::ProjectOwnerDecisionPage,
                 false, [Owner, Agent], false, 30, direct project_owner_policy_current(request, principal),
-                checked, "Read latest Owner decisions for the current Project registration. Owner names the Project; an explicitly authorized local manager may omit it. Continue with after=next_after.", {"project":"project-1"};
+                checked, "Read the latest revision of each Owner decision for the Project. Owner names the Project; an explicitly authorized local manager may omit it. Continue with after=next_after.", {"project":"project-1"};
             ProjectOwnerPolicyGet: "project.owner_policy.get", $crate::api::ProjectOwnerDecisionGet => $crate::api::ProjectOwnerDecision,
                 false, [Owner], false, 30, direct project_owner_policy_get(request, principal),
                 checked, "Read one historical Owner decision by exact project, ID and revision. Owner only.", {"project":"project-1","decision_id":$crate::api::discovery::EXAMPLE_ID,"rev":1};

@@ -131,10 +131,7 @@ impl Router {
             .inner
             .store
             .read(|snapshot| snapshot.local_project_manager(&super::principal_name(principal)))?;
-        Ok((
-            manager.is_some(),
-            manager.is_some_and(|a| a.decision_registration_revision.is_some()),
-        ))
+        Ok((manager.is_some(), manager.is_some_and(|a| a.read_decisions)))
     }
 
     fn discovery_principal<'a>(

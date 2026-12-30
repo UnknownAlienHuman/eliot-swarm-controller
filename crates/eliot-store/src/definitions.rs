@@ -803,8 +803,8 @@ fn owner_decision_row(
 }
 
 impl Store {
-    /// Read the grant and the latest revisions in one committed snapshot.
-    /// Never fall back to an older registration, including after re-add.
+    /// Read the grant and the latest revision of each decision by project ID in one committed snapshot.
+    /// Registration changes do not hide decisions.
     pub fn current_project_decisions(
         &self,
         principal: &str,
@@ -813,7 +813,7 @@ impl Store {
         use eliot_core::api::{PROJECT_DECISIONS_PAGE, ProjectOwnerDecisionPage};
         request.validate()?;
         let _snapshot = self.begin_projection()?;
-        let (project, registration_revision) = if principal == "owner" {
+        let project = if principal == "owner" {
             let id = request
                 .project
                 .as_deref()
@@ -823,7 +823,7 @@ impl Store {
                 .ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Project registration was not found")
                 })?;
-            (project.id, project.revision)
+            project.id
         } else {
             let denied = || {
                 Error::new(
@@ -835,26 +835,23 @@ impl Store {
                 project_assignment::local_project_manager_on(&self.connection, principal)?
                     .filter(|a| request.project.as_ref().is_none_or(|id| id == &a.project))
                     .ok_or_else(denied)?;
-            (
-                assignment.project,
-                assignment
-                    .decision_registration_revision
-                    .ok_or_else(denied)?,
-            )
+            assignment
+                .read_decisions
+                .then_some(assignment.project)
+                .ok_or_else(denied)?
         };
         let mut stmt = self.connection.prepare_cached(
             "SELECT d.project,d.registration_revision,d.decision_id,d.revision,d.recorded_at_ms,d.document,d.words
              FROM project_owner_policy d
-             WHERE d.project=?1 AND d.registration_revision=?2 AND d.decision_id>?3
+             WHERE d.project=?1 AND d.decision_id>?2
                AND d.revision=(SELECT MAX(p.revision) FROM project_owner_policy p
                    WHERE p.project=d.project AND p.decision_id=d.decision_id)
-             ORDER BY d.decision_id LIMIT ?4"
+             ORDER BY d.decision_id LIMIT ?3"
         ).map_err(sql_error!())?;
         let rows = stmt
             .query_map(
                 params![
                     project,
-                    registration_revision,
                     request.after.as_deref().unwrap_or(""),
                     PROJECT_DECISIONS_PAGE as i64 + 1
                 ],
@@ -872,7 +869,6 @@ impl Store {
         };
         Ok(ProjectOwnerDecisionPage {
             project,
-            registration_revision,
             decisions,
             next_after,
         })
@@ -1130,8 +1126,50 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
         after: None,
     };
     let page = store.current_project_decisions("owner", &current).unwrap();
-    assert_eq!(page.registration_revision, first_registration.revision);
+    assert_eq!(page.decisions.len(), 1);
     assert_eq!(page.decisions[0].revision, first);
+    let other = ProjectRegistrationInput {
+        id: "other".into(),
+        checkout: dir.join("other").to_string_lossy().into_owned(),
+        repo_common_dir: dir.join("other").to_string_lossy().into_owned(),
+        profiles: vec!["first".into()],
+        actions: vec!["launch".into()],
+        ..Default::default()
+    };
+    let other_registration = store
+        .upsert_project_registration("owner", &other, now)
+        .unwrap()
+        .value
+        .0;
+    let other_edit = ProjectOwnerDecisionEdit {
+        id: id(),
+        project: other.id.clone(),
+        registration_revision: other_registration.revision,
+        decision_id: id(),
+        expected_rev: 0,
+        document: "docs/swarm/backlog.md".into(),
+        words: "Other project decision".into(),
+    };
+    store
+        .edit_project_owner_decision("owner", &other_edit, &policy, now)
+        .unwrap();
+    let other_current = core::api::ProjectOwnerDecisionsCurrent {
+        project: Some(other.id.clone()),
+        after: None,
+    };
+    let other_page = store
+        .current_project_decisions("owner", &other_current)
+        .unwrap();
+    assert_eq!(other_page.decisions.len(), 1);
+    assert_eq!(other_page.decisions[0].revision.project, other.id);
+    assert_eq!(
+        store
+            .current_project_decisions("owner", &current)
+            .unwrap()
+            .decisions
+            .len(),
+        1
+    );
 
     project.profiles.push("second".into());
     let second_registration = store
@@ -1218,12 +1256,14 @@ fn owner_decision_preserves_words_and_original_registration_across_changes() {
             .revision,
         second
     );
-    let empty = store.current_project_decisions("owner", &current).unwrap();
-    assert_eq!(empty.registration_revision, readded.revision);
-    assert!(empty.decisions.is_empty());
+    let readded_page = store.current_project_decisions("owner", &current).unwrap();
+    current.validate_response(&readded_page).unwrap();
+    assert_eq!(readded_page.decisions.len(), 1);
+    assert_eq!(readded_page.decisions[0].revision, second);
+    assert_eq!(readded_page.decisions[0].words, edit.words);
     edit.registration_revision = readded.revision;
     edit.expected_rev = 0;
-    for _ in 0..=core::api::PROJECT_DECISIONS_PAGE {
+    for _ in 0..core::api::PROJECT_DECISIONS_PAGE {
         edit.id = id();
         edit.decision_id = id();
         store

@@ -319,7 +319,7 @@ impl Store {
                                     limits,
                                     handoff::HandoffInput::ProjectTransfer {
                                         saved_context: committed.saved_context.as_deref(),
-                                        read_decisions: committed.assignment.decision_registration_revision.is_some(),
+                                        read_decisions: committed.assignment.read_decisions,
                                     },
                                 )?;
                                 events.extend(handoff.events);
@@ -679,6 +679,13 @@ fn transfer_task_launch_matches(command: &Command, intent: &str, to: &Agent) -> 
         && command.args[PROJECT_MANAGER_TASK_AUTHORITY_ARG].as_bool() == Some(true)
 }
 
+fn launch_read_decisions(args: &Value) -> bool {
+    args.get(PROJECT_MANAGER_DECISIONS_ARG)
+        .is_some_and(|value| {
+            value.as_bool() == Some(true) || value.as_i64().is_some_and(|revision| revision > 0)
+        })
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "The operation's distinct inputs remain explicit at its established call boundary."
@@ -744,11 +751,7 @@ fn launch_replacement(
                 if task_authority
                     && !provisioned.as_ref().is_some_and(|command| {
                         transfer_task_launch_matches(command, &transfer.id, &candidate)
-                            && command
-                                .args
-                                .get(PROJECT_MANAGER_DECISIONS_ARG)
-                                .and_then(Value::as_i64)
-                                == read_decisions.then_some(registration.revision)
+                            && launch_read_decisions(&command.args) == read_decisions
                     }) =>
             {
                 // The workspace already has a viable manager. Do not grant
@@ -831,7 +834,7 @@ fn launch_replacement(
     // A staged successor cannot read or send yet. Commit delivers the
     // instruction in the existing handoff to this exact manager.
     if read_decisions {
-        launch.args[PROJECT_MANAGER_DECISIONS_ARG] = json!(registration.revision);
+        launch.args[PROJECT_MANAGER_DECISIONS_ARG] = json!(true);
     }
     // The source custody check above proves this generation can release its
     // reservation. Keep that release even if another holder blocks the launch.
@@ -890,24 +893,14 @@ fn commit_transfer(
         .transpose()?
         .flatten()
         .filter(|launch| launch.args[PROJECT_MANAGER_TASK_AUTHORITY_ARG] == true);
-    if let Some(launch) = &delegated_start {
-        if !matches!(&value.source, ProjectManagerIdentity::Local { .. })
-            || !transfer_task_launch_matches(launch, &value.intent, to)
-        {
-            return Err(Error::new(
-                ErrorCode::StaleAssignment,
-                "Task delegation requires the Owner's replacement launch",
-            ));
-        }
-        if let Some(revision) = launch.args.get(PROJECT_MANAGER_DECISIONS_ARG)
-            && revision.as_i64()
-                != projects::project_registration_tx(tx, &to.project)?.map(|p| p.revision)
-        {
-            return Err(Error::new(
-                ErrorCode::StaleAssignment,
-                "Owner decision registration changed",
-            ));
-        }
+    if let Some(launch) = &delegated_start
+        && (!matches!(&value.source, ProjectManagerIdentity::Local { .. })
+            || !transfer_task_launch_matches(launch, &value.intent, to))
+    {
+        return Err(Error::new(
+            ErrorCode::StaleAssignment,
+            "Task delegation requires the Owner's replacement launch",
+        ));
     }
     // H1 edits current membership only. No native identity or generation is rewritten.
     let moved = reparent::reparent_tx(
@@ -1054,7 +1047,7 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
     for (flag, share, reregister, principal, state, target, generation, allowed, moves) in [
         (true, false, false, "owner", "applied", 2, 1, true, true),
         (true, true, false, "owner", "applied", 2, 1, true, true),
-        (true, true, true, "owner", "applied", 2, 1, false, false),
+        (true, true, true, "owner", "applied", 2, 1, true, true),
         (false, false, false, "owner", "applied", 2, 1, false, true),
         (
             true,
@@ -1136,7 +1129,11 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
                 value[PROJECT_MANAGER_TASK_AUTHORITY_ARG] = json!(true);
             }
             if share {
-                value[PROJECT_MANAGER_DECISIONS_ARG] = json!(registration.revision);
+                value[PROJECT_MANAGER_DECISIONS_ARG] = if reregister {
+                    json!(registration.revision)
+                } else {
+                    json!(true)
+                };
             }
             value.to_string()
         };
@@ -1255,13 +1252,6 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
         };
         let outcome =
             store.project_transfer(&request, None, &core::SecretPolicy::default(), None, now);
-        if reregister {
-            assert!(
-                outcome
-                    .as_ref()
-                    .is_err_and(|e| e.code == ErrorCode::StaleAssignment)
-            );
-        }
         assert_eq!(
             outcome
                 .as_ref()
@@ -1346,7 +1336,7 @@ fn local_transfer_binds_only_the_exact_owner_staged_task_grant() {
             };
             let draining = transfer(&mut store, &begin);
             assert_eq!(draining.outcome, ProjectTransferOutcome::Draining);
-            assert!(draining.assignment.decision_registration_revision.is_none());
+            assert!(!draining.assignment.read_decisions);
             assert_eq!(
                 draining.assignment,
                 store.project_assignment("owner", "fixture").unwrap()

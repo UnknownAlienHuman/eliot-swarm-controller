@@ -59,9 +59,9 @@ pub struct ProjectAssignment {
     /// Task methods currently delegated to the exact local manager.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_methods: Vec<String>,
-    /// Present only while the local manager can read this registration's decisions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision_registration_revision: Option<i64>,
+    /// Whether the local manager may read the project's decisions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_decisions: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -110,7 +110,7 @@ pub struct ProjectAssignmentLaunchRequest {
     /// Delegate Task management within this Project to this launch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub task_authority: bool,
-    /// Read the current registration's Owner decisions as this manager.
+    /// Read the project's current Owner decisions as this manager.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_decisions: bool,
     /// Explicitly adopt an existing checkout of the project repository as the
@@ -210,7 +210,7 @@ impl ProjectAssignmentReleaseRequest {
 pub const MAX_PROJECT_OWNER_WORDS_BYTES: usize = 16_384;
 
 /// Historical decision authoring is not a manager delegation. The registration
-/// revision records what the Owner was looking at, not ongoing authorization.
+/// revision records when the Owner wrote it, not ongoing authorization.
 #[derive(Clone, JsonSchema, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectOwnerDecisionEdit {
@@ -228,6 +228,7 @@ pub struct ProjectOwnerDecisionEdit {
 #[serde(deny_unknown_fields)]
 pub struct ProjectOwnerDecisionRevision {
     pub project: String,
+    /// Project registration revision when this decision revision was written.
     pub registration_revision: i64,
     pub decision_id: String,
     pub rev: i64,
@@ -260,7 +261,6 @@ pub struct ProjectOwnerDecisionsCurrent {
 #[serde(deny_unknown_fields)]
 pub struct ProjectOwnerDecisionPage {
     pub project: String,
-    pub registration_revision: i64,
     pub decisions: Vec<ProjectOwnerDecision>,
     pub next_after: Option<String>,
 }
@@ -285,7 +285,6 @@ impl ProjectOwnerDecisionsCurrent {
         };
         if validate_name(&page.project, "project").is_err()
             || self.project.as_ref().is_some_and(|p| p != &page.project)
-            || page.registration_revision <= 0
             || page.decisions.len() > PROJECT_DECISIONS_PAGE
         {
             return Err(invalid());
@@ -294,7 +293,7 @@ impl ProjectOwnerDecisionsCurrent {
         for decision in &page.decisions {
             let receipt = &decision.revision;
             if receipt.project != page.project
-                || receipt.registration_revision != page.registration_revision
+                || receipt.registration_revision <= 0
                 || receipt.rev <= 0
                 || receipt.recorded_at_ms <= 0
                 || validate_project_decision_id(&receipt.decision_id).is_err()
