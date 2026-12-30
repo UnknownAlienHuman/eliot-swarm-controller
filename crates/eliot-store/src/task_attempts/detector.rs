@@ -192,6 +192,21 @@ pub(super) fn pending_done(conn: &Connection, task: &str) -> Result<bool> {
         |row| row.get(0),
     )))
 }
+
+pub(super) fn pending_blocker(
+    conn: &Connection,
+    scope: &CommandScope,
+    turn_id: &str,
+) -> Result<Option<(i64, String)>> {
+    Ok(db!(conn.query_row(
+        "SELECT seq,json_extract(data,'$.request.text') FROM events WHERE kind='task.blocked_submitted'
+           AND json_extract(data,'$.scope.attempt_id')=?1 AND json_extract(data,'$.scope.rev')=?2
+           AND json_extract(data,'$.turn_id')=?3 ORDER BY seq DESC LIMIT 1",
+        params![scope.attempt_id, scope.rev, turn_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()))
+}
+
 fn running_attempt<'a>(
     state: &'a core::TaskExecutionState,
     scope: &CommandScope,
@@ -288,13 +303,8 @@ pub(crate) fn settle_observed_report_tx(
     if pending_done(tx, &scope.task)? || state.pending_cancel {
         return Ok(Vec::new());
     }
-    let blocker:Option<(i64,String)>=db!(tx.query_row(
-        "SELECT seq,json_extract(data,'$.request.text') FROM events WHERE kind='task.blocked_submitted'
-           AND json_extract(data,'$.scope.attempt_id')=?1 AND json_extract(data,'$.scope.rev')=?2
-           AND json_extract(data,'$.turn_id')=?3 ORDER BY seq DESC LIMIT 1",
-        params![scope.attempt_id,scope.rev,turn_id],|r|Ok((r.get(0)?,r.get(1)?))).optional());
     let mut stop_data = json!({"scope":scope,"turn_id":turn_id,"role":attempt.role});
-    let event = if let Some((seq, text)) = blocker {
+    let event = if let Some((seq, text)) = pending_blocker(tx, scope, turn_id)? {
         let (blocker, explanation) = TaskBlocker::parse(&text);
         let mut counters = read_detector_counters(tx, &scope.task)?;
         let repeated = blocker == TaskBlocker::Cant

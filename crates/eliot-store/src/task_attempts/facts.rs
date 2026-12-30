@@ -79,7 +79,7 @@ impl Store {
             _ => task_fact_digest(scope, method, request)?,
         };
         self.task_write(|tx| {
-            let agent = if kind != TaskFactKind::Note {
+            let agent = if matches!(kind, TaskFactKind::Done | TaskFactKind::Stop { .. }) {
                 task_agent_on(tx, &scope.attempt_id)?
             } else {
                 None
@@ -163,7 +163,9 @@ impl Store {
                 ..scope.clone()
             };
             if let Some(agent) = &agent
-                && (kind == TaskFactKind::Done || !detector::pending_done(tx, &scope.task)?)
+                && !matches!(kind, TaskFactKind::Stop { turn, .. }
+                    if detector::pending_done(tx, &scope.task)?
+                        || detector::pending_blocker(tx, scope, turn)?.is_some())
                 && let Some(attempt) = load_task_execution_state_on(tx, &scope.task)?.current_attempt
                 && attempt.status == AttemptStatus::Running
                 && let Some(stop) = detector::document_stop_tx(tx, scope, agent, attempt.role, None, now)?
