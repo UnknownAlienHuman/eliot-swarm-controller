@@ -277,7 +277,18 @@ pub struct TaskExternalCiProbe {
     pub github: ProjectGitHubCliView,
     pub requirements: BTreeMap<String, ExternalCiCheck>,
     pub expected_repository_id: Option<u64>,
+    pub pr_remark: Option<TaskPrRemarkTarget>,
     scope: ExternalCiScope,
+}
+
+/// The task's published PR as the remark readback target: which PR, and
+/// when this task last sent it. Owner texts newer than that stamp are
+/// remarks; the stamp alone is the boundary, no read state is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskPrRemarkTarget {
+    pub repository_id: u64,
+    pub number: u64,
+    pub published_at_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -111,6 +111,145 @@ pub(crate) async fn read_task_external_ci(
         .collect()
 }
 
+/// Read the PR's reviews, review comments and issue comments for owner
+/// remarks newer than the task's last send of this PR, joined into one
+/// finding text. A failed or malformed read contributes nothing for its
+/// stream. No read state is kept anywhere: after a return the task sends
+/// the PR again, and its newer send stamp leaves these texts behind.
+pub(crate) async fn read_task_pr_remarks(
+    gh: &ProjectGitHubCliView,
+    target: &eliot_store::TaskPrRemarkTarget,
+    workspace: &str,
+    policy: &Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+) -> Option<String> {
+    if gh.validate().is_err() || validate_github_paths(gh).is_err() {
+        return None;
+    }
+    let fetch = |path: String, cancellation: watch::Receiver<bool>| async move {
+        let args = [
+            "api",
+            "--hostname",
+            gh.host.as_str(),
+            "--method",
+            "GET",
+            "-H",
+            TASK_PR_API_VERSION,
+            "--paginate",
+            "--slurp",
+            "-f",
+            "per_page=100",
+            path.as_str(),
+        ];
+        task_gh_json(gh, &args, Vec::new(), workspace, policy, cancellation)
+            .await
+            .ok()
+    };
+    let (reviews, comments, issue_comments) = tokio::join!(
+        fetch(
+            format!("repos/{}/pulls/{}/reviews", gh.repository, target.number),
+            cancellation.clone()
+        ),
+        fetch(
+            format!("repos/{}/pulls/{}/comments", gh.repository, target.number),
+            cancellation.clone()
+        ),
+        fetch(
+            format!("repos/{}/issues/{}/comments", gh.repository, target.number),
+            cancellation
+        )
+    );
+    parse_pr_remarks(
+        reviews.as_ref(),
+        comments.as_ref(),
+        issue_comments.as_ref(),
+        target.published_at_ms,
+    )
+}
+
+/// Every owner text from the three streams newer than the last send,
+/// oldest first, joined into one finding; a review comment carries its
+/// file and line ahead of its text. Nothing qualifies, nothing is read:
+/// the result is None.
+fn parse_pr_remarks(
+    reviews: Option<&Value>,
+    comments: Option<&Value>,
+    issue_comments: Option<&Value>,
+    since_ms: i64,
+) -> Option<String> {
+    let mut remarks: Vec<(i64, String)> = Vec::new();
+    if let Some(rows) = reviews.and_then(github_remark_rows) {
+        for row in rows {
+            let Some((at_ms, body)) = remark_fields(row, "submitted_at") else {
+                continue;
+            };
+            remarks.push((at_ms, body));
+        }
+    }
+    if let Some(rows) = comments.and_then(github_remark_rows) {
+        for row in rows {
+            let Some((at_ms, body)) = remark_fields(row, "created_at") else {
+                continue;
+            };
+            let place = match (
+                row.get("path").and_then(Value::as_str),
+                row.get("line")
+                    .and_then(Value::as_u64)
+                    .or_else(|| row.get("original_line").and_then(Value::as_u64)),
+            ) {
+                (Some(path), Some(line)) => format!("{path}:{line}"),
+                (Some(path), None) => path.to_owned(),
+                _ => String::new(),
+            };
+            let text = if place.is_empty() {
+                body
+            } else {
+                format!("{place}: {body}")
+            };
+            remarks.push((at_ms, text));
+        }
+    }
+    if let Some(rows) = issue_comments.and_then(github_remark_rows) {
+        for row in rows {
+            let Some((at_ms, body)) = remark_fields(row, "created_at") else {
+                continue;
+            };
+            remarks.push((at_ms, body));
+        }
+    }
+    remarks.retain(|(at_ms, _)| *at_ms > since_ms);
+    remarks.sort_by_key(|(at_ms, _)| *at_ms);
+    let texts: Vec<&str> = remarks.iter().map(|(_, text)| text.as_str()).collect();
+    if texts.is_empty() {
+        None
+    } else {
+        Some(texts.join("\n\n"))
+    }
+}
+
+/// One remark row reduced to (time, body), or None when the row is not an
+/// owner's own remark: another association, Swarm's own marked text, or
+/// no text at all.
+fn remark_fields(row: &Value, time_key: &str) -> Option<(i64, String)> {
+    if row.get("author_association").and_then(Value::as_str) != Some("OWNER") {
+        return None;
+    }
+    let body = row.get("body")?.as_str()?.to_owned();
+    if body.trim().is_empty() || body.contains("<!-- swarm-pr:") {
+        return None;
+    }
+    let at_ms = eliot_core::parse_rfc3339_timestamp_ms(row.get(time_key)?.as_str()?)?;
+    Some((at_ms, body))
+}
+
+fn github_remark_rows(value: &Value) -> Option<Vec<&Value>> {
+    let mut rows = Vec::new();
+    for page in value.as_array()? {
+        rows.extend(page.as_array()?);
+    }
+    Some(rows)
+}
+
 fn github_check_rows(value: &Value) -> Option<Vec<&Value>> {
     let pages = value.as_array()?.as_slice();
     let expected = usize::try_from(pages.first()?.get("total_count")?.as_u64()?).ok()?;
@@ -814,4 +953,66 @@ fn build_task_gh_command(
         command.env_remove(variable);
     }
     Ok(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_remarks_after_the_send_join_into_one_finding() {
+        // The task last sent the PR at 2026-01-01T00:00:00Z.
+        let since_ms = 1_767_225_600_000;
+        let reviews = json!([[{
+            "id": 101,
+            "state": "CHANGES_REQUESTED",
+            "body": "Please fix the parser.",
+            "submitted_at": "2026-01-01T01:00:00Z",
+            "author_association": "OWNER",
+            "user": {"login": "owner"}
+        }]]);
+        let comments = json!([
+            [{
+                "id": 201,
+                "body": "This line panics on empty input.",
+                "path": "src/lib.rs",
+                "line": 12,
+                "original_line": 12,
+                "created_at": "2026-01-01T02:00:00Z",
+                "author_association": "OWNER",
+                "pull_request_review_id": 101,
+                "user": {"login": "owner"}
+            }],
+            [{
+                "id": 50,
+                "body": "Written before the last send.",
+                "path": "src/lib.rs",
+                "line": 1,
+                "original_line": 1,
+                "created_at": "2025-12-31T23:00:00Z",
+                "author_association": "OWNER",
+                "pull_request_review_id": null,
+                "user": {"login": "owner"}
+            }]
+        ]);
+        let issue_comments = json!([[{
+            "id": 301,
+            "body": "Not the owner.",
+            "created_at": "2026-01-01T03:00:00Z",
+            "author_association": "MEMBER",
+            "user": {"login": "someone"}
+        }]]);
+        let finding = parse_pr_remarks(
+            Some(&reviews),
+            Some(&comments),
+            Some(&issue_comments),
+            since_ms,
+        )
+        .expect("owner remarks must return the task");
+        assert!(finding.contains("Please fix the parser."));
+        assert!(finding.contains("src/lib.rs:12"));
+        assert!(finding.contains("This line panics on empty input."));
+        assert!(!finding.contains("Not the owner."));
+        assert!(!finding.contains("Written before the last send."));
+    }
 }

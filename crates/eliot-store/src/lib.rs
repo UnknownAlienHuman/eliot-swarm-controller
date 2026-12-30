@@ -172,8 +172,8 @@ pub use task_integration::{
     PublicationRemovalRead, TaskCheckpointDisposition, TaskCheckpointInput, TaskCheckpointPhase,
     TaskCheckpointStep, TaskCleanupEffect, TaskCleanupStep, TaskExternalCiProbe,
     TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent,
-    TaskPrReceipt, TaskPublicationCandidate, TaskPublicationText, TaskPublicationWork,
-    TaskPushAdmission, TaskPushTarget, can_park_missing_cleanup_registration,
+    TaskPrReceipt, TaskPrRemarkTarget, TaskPublicationCandidate, TaskPublicationText,
+    TaskPublicationWork, TaskPushAdmission, TaskPushTarget, can_park_missing_cleanup_registration,
 };
 pub use tasks::{
     BOUND_LAUNCH_TASK_CREATE_METHOD, TASK_CYBER_POLICY_REFUSED, TaskAggregateReview,
