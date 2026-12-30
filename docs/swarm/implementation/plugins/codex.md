@@ -8,7 +8,8 @@
 - Один процесс на Agent или Attempt. После `initialize` / `initialized` адаптер вызывает `thread/start` или `thread/resume`. Ответ задаёт thread, модель, effort, права и рабочую папку. Продолжение архивного thread требует явного `thread/unarchive`.
 - Отправка — `turn/start`, уточнение — `turn/steer` с expectedTurnId, прерывание — `turn/interrupt`. Результат приходит в `turn/completed`. Для ручного сжатия `thread/compact/start` запускает отдельный ход, для автоматического достаточно события contextCompaction.
 - Решения о командах, файлах и ответы на вопросы отправляются по ID серверного запроса. Инструменты, сообщения, предупреждения и расход переводятся в общие события. Дочерний thread регистрируется у непосредственного родителя; модель берётся из thread и `model/rerouted`.
-- Метаданные — `model/list`, `account/rateLimits/read`, `account/usage/read`, `config/read`, `thread/list` и `thread/read`. Вход выполняет Codex. Архивирование и удаление — нативные вызовы, без доступа к файлам сеансов.
+- Метаданные — `model/list`, `config/read`, `thread/list`, `thread/read`. Вход, архивирование и удаление выполняет Codex.
+- К `account/rateLimits/read` добавляем сводку и последние 31 день из `account/usage/read`: полная история превышает лимит ответа в 8 КиБ.
 
 ## Инварианты и отказы
 

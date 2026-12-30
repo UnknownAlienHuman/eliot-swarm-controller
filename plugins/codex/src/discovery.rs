@@ -217,8 +217,11 @@ pub(crate) async fn quota(client: &NativeClient) -> Result<Value> {
             }
         }
         if let Some(days) = usage["dailyUsageBuckets"].as_array() {
+            // Full account history can crowd the rate limits out of the 8 KiB quota reply.
+            let recent = &days[days.len().saturating_sub(31)..];
             tokens["dailyUsageBuckets"] = json!(
-                days.iter()
+                recent
+                    .iter()
                     .map(|d| json!({"startDate":d["startDate"],"tokens":d["tokens"]}))
                     .collect::<Vec<_>>()
             );
