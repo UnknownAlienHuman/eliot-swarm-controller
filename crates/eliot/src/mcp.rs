@@ -222,7 +222,13 @@ impl ServerHandler for EliotMcpHandler {
     fn get_info(&self) -> ServerConfig {
         let config = ServerConfig::new(server_capabilities())
             .with_server_info(Implementation::new("eliot", env!("CARGO_PKG_VERSION")));
-        if self.require_agent {
+        if self.require_agent && !self.agent_http {
+            let skill = eliot_plugin::skill::skill_body_path(&self.data_dir);
+            config.with_instructions(format!(
+                "{REQUIRE_AGENT_INSTRUCTIONS} For delegation, mail, claims or artifacts, read {}.",
+                skill.display()
+            ))
+        } else if self.require_agent {
             config.with_instructions(REQUIRE_AGENT_INSTRUCTIONS)
         } else {
             config

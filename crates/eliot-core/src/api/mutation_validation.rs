@@ -112,8 +112,9 @@ impl CommandSubmitRequest {
             .and_then(serde_json::Value::as_str)
             .is_some_and(|text| !text.trim().is_empty());
         let requires_linked_input = is_start_verb(self.verb.as_str()) && has_text;
-        let may_continue_with_linked_input =
-            self.verb == "send" && has_text && !self.probe && self.expected_turn_id.is_none();
+        let may_continue_with_linked_input = has_text
+            && !self.probe
+            && (self.verb == "steer" || (self.verb == "send" && self.expected_turn_id.is_none()));
         // Store creates this child in the parent's admission transaction and
         // retains it even when cancelled. A direct send can instead run on
         // the existing generation, in which case there is no child command.

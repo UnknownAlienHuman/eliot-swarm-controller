@@ -385,9 +385,37 @@ pub struct LoadSessionResult {
     pub config_options: Option<Vec<ConfigOption>>,
 }
 
-/// Build the ACP text prompt envelope.
-pub fn prompt_params(session_id: &str, text: &str) -> Value {
-    serde_json::json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]})
+/// A standalone image data URI in the input becomes an ACP image block.
+/// Never interpret a path or fetch a URL on behalf of the sender.
+pub(crate) fn prompt_params(session_id: &str, text: &str, images: bool) -> Value {
+    use serde_json::json;
+    let mut prompt = Vec::new();
+    let mut start = 0;
+    if images && text.contains("data:image/") {
+        let mut end = 0;
+        for line in text.split_inclusive('\n') {
+            let offset = end;
+            end += line.len();
+            if let Some((mime, data)) = line
+                .trim()
+                .strip_prefix("data:")
+                .and_then(|s| s.split_once(";base64,"))
+                && mime.starts_with("image/")
+                && !data.is_empty()
+                && !data.contains(char::is_whitespace)
+            {
+                if start < offset {
+                    prompt.push(json!({"type":"text","text":&text[start..offset]}));
+                }
+                prompt.push(json!({"type":"image","mimeType":mime,"data":data}));
+                start = end;
+            }
+        }
+    }
+    if start < text.len() || prompt.is_empty() {
+        prompt.push(json!({"type":"text","text":&text[start..]}));
+    }
+    json!({"sessionId":session_id,"prompt":prompt})
 }
 
 fn dispatch_error(method: &str, error: Error) -> Error {

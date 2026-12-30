@@ -652,11 +652,6 @@ fn stale_models(
     response
 }
 
-/// Daemon-owned launch default for an omitted model, decided over the
-/// daemon's own cached `harness.models` entry. Codex launches the native
-/// `isDefault` id; Muse defers to the server default (the marker is
-/// display-only), so an omitted Muse model resolves to no frozen value and
-/// only an empty catalogue refuses. Explicit models pass to the plugins.
 pub(crate) fn launch_model_default(
     harness: &str,
     response: &HarnessModelsResponse,
@@ -673,19 +668,6 @@ pub(crate) fn launch_model_default(
                     ),
                 ),
             }
-        }
-        eliot_core::api::harness::LaunchDefaultPolicy::OmitForServerDefault => {
-            if response.models.is_empty() {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    format!(
-                        "Muse model catalogue (source {}, {} models) names no default model; use an explicit model",
-                        response.catalogue,
-                        response.models.len()
-                    ),
-                ));
-            }
-            Ok(None)
         }
         eliot_core::api::harness::LaunchDefaultPolicy::None => Ok(None),
     }

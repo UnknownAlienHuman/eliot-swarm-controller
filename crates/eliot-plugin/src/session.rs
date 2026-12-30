@@ -1,6 +1,6 @@
 //! Shared per-Agent session helpers for the stream-owning harness plugins.
 //!
-//! Muse, OpenCode, Codex and Claude bind one Agent generation to one owned
+//! OpenCode, Codex and Claude bind one Agent generation to one owned
 //! native server through this module: the target-environment mapping,
 //! identity/binding validation, unknown snapshots, contextual errors,
 //! native process registration, the no-write code predicate, stream event
@@ -8,8 +8,8 @@
 //! outcomes, request event ids, optional profile text, resume subjects, and
 //! the session.ready readback/requested shapes are identical up to the
 //! harness name. This module holds the single copy;
-//! each plugin passes its own display name (`"Muse"`, `"OpenCode"`,
-//! `"Codex"`, `"Claude"`) and id prefix (`"muse"`, `"opencode"`, `"codex"`,
+//! each plugin passes its own display name (`"OpenCode"`,
+//! `"Codex"`, `"Claude"`) and id prefix (`"opencode"`, `"codex"`,
 //! `"claude"`). No trait: the shared state is passed by reference through
 //! [`StreamSource`].
 
@@ -471,12 +471,12 @@ pub fn with_context_points(mut effective: Value, points: &[InjectPoint]) -> Valu
 }
 
 /// One session.ready effective-profile readback for every stream-owning
-/// adapter (Muse, OpenCode, Codex, Claude). The struct names the shared
+/// adapter (OpenCode, Codex, Claude). The struct names the shared
 /// vocabulary the Store reducer, the attention lookup and owner reads
 /// consume; `extra` carries the few vendor-only keys (model provider,
 /// approval projection, catalogue limits). A slot that stays `None` omits
 /// its key, so an adapter that never observed a value (Claude's serving
-/// model, Muse's MCP inventory) emits no key instead of a fabricated one.
+/// model or MCP inventory) emits no key instead of a fabricated one.
 #[derive(Default)]
 pub struct StartEffectiveReadback {
     /// Effective model; `None` renders null.
@@ -565,8 +565,6 @@ pub struct StartRequestedPlan {
     pub permissions: Option<String>,
     /// Frozen Codex approval policy; `None` omits the key.
     pub approval_policy: Option<String>,
-    /// Frozen Muse approval mode; `None` omits, `Some(None)` renders null.
-    pub approval: Option<Option<String>>,
     /// Frozen Claude permission mode; `None` omits, `Some(None)` renders null.
     pub permission_mode: Option<Option<String>>,
     /// Frozen worker MCP policy; `None` omits the key.
@@ -592,9 +590,6 @@ pub fn start_requested_plan(spec: StartRequestedPlan) -> Value {
     }
     if let Some(policy) = spec.approval_policy {
         requested.insert("approval_policy".to_owned(), Value::String(policy));
-    }
-    if let Some(approval) = spec.approval {
-        requested.insert("approval".to_owned(), json!(approval));
     }
     if let Some(mode) = spec.permission_mode {
         requested.insert("permission_mode".to_owned(), json!(mode));
@@ -806,7 +801,7 @@ pub fn task_resume_subject(task: &eliot_core::TaskAttemptStartParams) -> Option<
     })
 }
 
-/// Codex and Muse require retained stream readback before launching a resume.
+/// Codex requires retained stream readback before launching a resume.
 pub fn stream_start_subject(
     params: &AgentStartParams,
     harness: &str,
@@ -1277,8 +1272,8 @@ pub fn frozen_start_program(
 }
 
 /// Register the owned native process as the `harness` role under this
-/// Agent generation. `harness` is the display name (`"Muse"`,
-/// `"OpenCode"`, `"Codex"`, `"Claude"`); `process_noun` is the owned
+/// Agent generation. `harness` is the display name (`"OpenCode"`,
+/// `"Codex"`, `"Claude"`); `process_noun` is the owned
 /// child (`"session host"`, `"server"`, `"app-server"`, `"CLI"`);
 /// `scope_noun` is the
 /// native scope no input was sent to (`"session"`, or `"thread"` for
@@ -1327,8 +1322,7 @@ pub async fn register_native_process(
             );
             // These start paths retain the uncertain registration after
             // attempting to terminate the owned process.
-            let code = if matches!(harness, "Muse" | "OpenCode") && error.code == ErrorCode::Timeout
-            {
+            let code = if harness == "OpenCode" && error.code == ErrorCode::Timeout {
                 ErrorCode::Unknown
             } else {
                 ErrorCode::ProcessRegistration
@@ -1413,7 +1407,7 @@ pub fn request_settlement_event(
 
 /// Native identity for one request event under the exact native `request_id`,
 /// bounded like every command identity. `id_prefix` is the harness id
-/// prefix (`"muse"`, `"claude"`); `harness` names it in diagnostics.
+/// prefix (for example, `"claude"`); `harness` names it in diagnostics.
 pub fn request_event_id(
     request_id: &str,
     kind: &str,
@@ -1606,9 +1600,9 @@ pub struct StreamSource<'a> {
     pub credential: &'a str,
     pub agent_id: &'a str,
     pub generation: i64,
-    /// Display name used in diagnostics, e.g. `"Muse"`.
+    /// Display name used in diagnostics.
     pub harness: &'a str,
-    /// Native id prefix, e.g. `"muse"`.
+    /// Native id prefix.
     pub id_prefix: &'a str,
     /// Stream families owned by this source, for gap reports.
     pub families: &'a [&'a str],

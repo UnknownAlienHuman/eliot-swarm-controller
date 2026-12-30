@@ -448,7 +448,6 @@ mod writer {
             is_write_faulted() -> bool;
             known_artifact_path(path: &str) -> Result<Option<ArtifactView>>;
             known_native_session_artifact(agent: &str, path: &str) -> Result<Option<ArtifactView>>;
-            latest_quota_observation(harness: &str, route_identity: &str, snapshot: &Value, now: i64) -> Result<Option<eliot_core::api::harness::QuotaObservation>>;
             launch_task_receipt(launch: &SubmitCommand) -> Result<Option<TaskMutationResponse>>;
             list_source_states(agent: &str, generation: i64) -> Result<Vec<Value>>;
             local_check_receipt(run: &TaskCheckRun) -> Result<Option<TaskCheckReceipt>>;
@@ -972,7 +971,7 @@ mod writer {
             reserve_switch(principal: &str, request: &SwitchRequest, policy: &eliot_core::SecretPolicy, reservation: SwitchReservation<'_>, now: i64) -> Result<Change<SwitchResponse>>;
             reserve_task_workspace(scope: &CommandScope, input: &WorkspacePreparationInput, handoff: Option<&TaskWorkspaceHandoff>, now: i64) -> Result<TaskWorkspaceCustody>;
             resolve_command_with_absent_removal(request: &CommandResolveRequest, preparation: &WorkspacePreparation, outcome: &eliot_core::WorkspaceRemovalOutcome, now: i64) -> Result<Change<CommandResolveResponse>>;
-            resolve_command_with_readback(principal: &str, request: &CommandResolveRequest, readback: Option<&ConfigureReadback>, now: i64) -> Result<Change<CommandResolveResponse>>;
+            resolve_command(principal: &str, request: &CommandResolveRequest, now: i64) -> Result<Change<CommandResolveResponse>>;
             resolve_command_with_workspace_launch_cleanup(principal: &str, request: &CommandResolveRequest, preparation: &WorkspacePreparation, cleanup: &WorkspaceLaunchCleanup, now: i64) -> Result<Change<CommandResolveResponse>>;
             resolve_turn(principal: &str, request: &TurnResolveRequest, proof: Option<&TurnInactiveProof>, now: i64) -> Result<Change<TurnResolveResponse>>;
             retain_cleanup_plan(principal: &str, plan: &CleanupPlan) -> Result<()>;
@@ -1114,7 +1113,6 @@ mod writer {
             advance_work_truth_cursor(event: &Event, skip: Option<&str>;) -> Vec<Event>;
             apply_agent_config(command_id: &str;) -> AgentConfig;
             apply_agent_config_native(command_id: &str; native_model: Option<String>, native_effort: Option<String>) -> AgentConfig;
-            apply_unknown_native_configure(proof: &ConfigureReadback;) -> eliot_store::AgentConfig;
             archive_agent_tree(id: &str, agent: &str, archived: bool;) -> Change<AgentTreeResponse>;
             background_wake_admit_inject(wake: &BackgroundWakeRecord, active_turn: &str, text: &str, now: i64) -> Change<Option<String>>;
             background_wake_arm(input: &BackgroundWakeArmInput, now: i64) -> Option<BackgroundWakeRecord>;

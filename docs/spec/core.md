@@ -635,7 +635,7 @@ captured turn; application is reported only at the requested native point. For
 plugin's `agent.command` inject, which applies the text through the adapter's actual
 native turn/steer on the captured exact turn (not a hook callback and never labeled
 `turn_safe_point`). The exact-turn ack carries the retained typed outcome
-(`codex.turn/steer` or `muse.turn/steer`, application point `active_turn`, consumer
+(`codex.turn/steer`, application point `active_turn`, consumer
 the original inject command id), and the command settles with the standard
 Applied/Rejected/Unknown readback. The retained
 typed outcome identifies the mechanism, actual application point and opaque consumer;
@@ -844,7 +844,8 @@ Native mappings are versioned at their owning adapters: Codex 0.167.1
 `CodexErrorInfo` upstream variants/statuses; Claude stream-json structured
 `assistant.error` ([vendor enum](https://code.claude.com/docs/en/agent-sdk/typescript#sdkassistantmessage));
 OpenCode 2.2.7 `Session.StructuredError` provider types/statuses from its installed
-`/openapi.json`; Muse 1.4.0-R4161.1 `authRequired` from its exported MSP schema.
+`/openapi.json`; Muse ACP error classification is not yet pinned to a
+versioned structured error contract.
 AGY 1.5.9 ACP exposes no documented structured provider error, so native refusals
 remain `harness` rather than guessing from model text. Verified 2026-11-16.
 

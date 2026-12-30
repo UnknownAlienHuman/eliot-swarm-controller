@@ -571,55 +571,6 @@ impl Store {
     }
 }
 
-/// Select the latest explicit effective selector at or before this revision.
-/// Older effort-only overlays can have null models. Their starting point is
-/// the native session's readiness readback, which is stable across turns.
-pub(super) fn retained_provider_selector(
-    connection: &Connection,
-    agent: &Agent,
-    generation: i64,
-    revision: i64,
-) -> Result<Option<String>> {
-    let agent_num = parse_agent_id(&agent.id)?;
-    if revision > 0 {
-        let model = connection
-            .query_row(
-                "SELECT json_extract(effective, '$.model') FROM agent_config
-                 WHERE agent = ?1 AND generation = ?2 AND revision <= ?3
-                   AND json_type(effective, '$.model') = 'text'
-                 ORDER BY revision DESC LIMIT 1",
-                params![agent_num, generation, revision],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())?;
-        if model.is_some() {
-            return Ok(model);
-        }
-    }
-    if generation == agent.generation
-        && let Some(model) = agent
-            .effective
-            .as_ref()
-            .and_then(|effective| effective.get("session_admitted_model"))
-    {
-        return Ok(model.as_str().map(str::to_owned));
-    }
-    // Existing generations may only have the seed in their readiness event.
-    connection
-        .query_row(
-            "SELECT json_extract(data, '$.effective.model')
-             FROM events INDEXED BY events_agent
-             WHERE agent = ?1 AND generation = ?2 AND kind = 'session.ready' AND source = 'stream'
-             ORDER BY seq DESC LIMIT 1",
-            params![agent_num, generation],
-            |row| row.get(0),
-        )
-        .optional()
-        .map(|model| model.flatten())
-        .map_err(sql_error!())
-}
-
 pub(super) fn apply_agent_config_tx(
     tx: &Transaction<'_>,
     record: &CommandRecord,
@@ -661,6 +612,14 @@ pub(super) fn apply_agent_config_tx(
     })?;
     let agent = load_agent_by_num(tx, agent_num)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "configure Agent was not found"))?;
+    if native.is_none()
+        && eliot_core::api::configure_uses_native_session(&agent.harness, &record.command.args)
+    {
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "applying a native configure requires live configuration readback",
+        ));
+    }
     let generation = record.command.generation.ok_or_else(|| {
         Error::new(
             ErrorCode::SourceIntegrity,
@@ -687,39 +646,11 @@ pub(super) fn apply_agent_config_tx(
             "configure requires a live Agent generation with a native session",
         ));
     }
-    let (requested, mut resolved_effective, application) = admission::resolve_configure(
+    let (requested, resolved_effective, application) = admission::resolve_configure(
         &record.command.args,
         &agent.harness,
         &agent.profile_snapshot,
     )?;
-    let capabilities = eliot_core::api::HarnessCapabilities::of(&agent.harness);
-    let previous_revision = current_config_revision_tx(tx, agent_num, generation)?;
-    if capabilities.configure_carries_previous_overlay {
-        let previous = get_agent_config_tx(tx, agent_num, generation, previous_revision)?;
-        if requested["model"].is_null() && capabilities.provider_response_model_verification {
-            resolved_effective["model"] = json!(retained_provider_selector(
-                tx,
-                &agent,
-                generation,
-                previous_revision,
-            )?);
-        } else if requested["model"].is_null() {
-            let model = previous
-                .as_ref()
-                .and_then(|config| config.model.as_deref())
-                .or_else(|| agent.effective.as_ref()?.get("model")?.as_str());
-            if let Some(model) = model {
-                resolved_effective["model"] = json!(model);
-            }
-        }
-        if requested["effort"].is_null()
-            && let Some(effort) = previous
-                .as_ref()
-                .and_then(|config| config.effort.as_deref())
-        {
-            resolved_effective["effort"] = json!(effort);
-        }
-    }
     // A native proof replaces the resolved fill exactly where the
     // harness proved it; anything else keeps the resolved value (an
     // unrequested field, or a knob the harness does not have, such as
@@ -733,9 +664,7 @@ pub(super) fn apply_agent_config_tx(
                     "configure stored no proven native model for its requested model",
                 ));
             }
-            if !capabilities.configure_effort_per_turn_overlay
-                && requested.get("effort").and_then(Value::as_str).is_some()
-                && native_effort.is_none()
+            if requested.get("effort").and_then(Value::as_str).is_some() && native_effort.is_none()
             {
                 return Err(Error::new(
                     ErrorCode::SourceIntegrity,
@@ -767,7 +696,7 @@ pub(super) fn apply_agent_config_tx(
             json!({"model": model, "effort": effort})
         }
     };
-    let revision = previous_revision + 1;
+    let revision = current_config_revision_tx(tx, agent_num, generation)? + 1;
     let requested_json = encode_json(&requested)?;
     let effective_json = encode_json(&effective)?;
     db!(tx.execute(

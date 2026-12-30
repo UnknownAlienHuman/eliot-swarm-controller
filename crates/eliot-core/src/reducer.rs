@@ -3,7 +3,7 @@
 use crate::{
     Agent, AgentState, Error, ErrorCode, NATIVE_WARNING_EVENT, NativeEvent, NativeWarning,
     PendingRequest, Result, SessionUsage, TurnOutcome, TurnState, TurnUsage,
-    UNCLASSIFIED_NATIVE_EVENT, api, context, empty_object, limits, routing,
+    UNCLASSIFIED_NATIVE_EVENT, api, context, empty_object, limits,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -107,14 +107,7 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             if let Some(native_ref) = optional_native_ref(event)? {
                 next.native_ref = Some(native_ref);
             }
-            if let Some(mut effective) = optional_effective(event)? {
-                if api::HarnessCapabilities::of(&agent.harness).provider_response_model_verification
-                    && let Value::Object(fields) = &mut effective
-                {
-                    let model = fields.get("model").cloned().unwrap_or(Value::Null);
-                    fields.insert("session_admitted_model".to_owned(), model.clone());
-                    fields.insert("admitted_model".to_owned(), model);
-                }
+            if let Some(effective) = optional_effective(event)? {
                 next.effective = Some(effective);
             }
             next.state = AgentState::Idle;
@@ -124,9 +117,6 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
                 return Err(bad_state(event, "turn.started requires an idle Agent"));
             }
             let turn_id = required_text(event, "turn_id")?;
-            if api::HarnessCapabilities::of(&agent.harness).provider_response_model_verification {
-                record_unverified_provider_model(&mut next, None);
-            }
             if let Some(trigger) = optional_native_trigger(event)? {
                 if event.data.get("command_id").is_some() {
                     return Err(Error::new(
@@ -145,14 +135,7 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             let model = optional_observed_model(event)?;
             next.state = AgentState::Busy;
             next.active_turn = Some(turn_id.clone());
-            // Refresh the admitted native settings when the harness reports
-            // what the native turn runs under (Codex reports the model and
-            // effort its turn request carried, only under a `configure`
-            // overlay; Muse reports the carried effort under an overlay): the
-            // exact-turn association acknowledges native admission of those
-            // values, so they read back verified as carried. Absent fields
-            // invent nothing and a missing `effective` object is never
-            // fabricated: only launch readback creates it.
+            // Only refresh settings the harness reports on this turn.
             if let Some(Value::Object(effective)) = next.effective.as_mut() {
                 if let Some(model) = model.as_deref() {
                     effective.insert("model".to_owned(), Value::String(model.to_owned()));
@@ -191,38 +174,7 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
         }
         "turn.model_observed" => {
             require_live_turn(agent, event)?;
-            if api::HarnessCapabilities::of(&agent.harness).provider_response_model_verification {
-                if let Some(mismatch) = event.data.get("model_mismatch") {
-                    let mismatch: routing::ProviderModelMismatch =
-                        serde_json::from_value(mismatch.clone()).map_err(|_| {
-                            Error::new(
-                                ErrorCode::Invalid,
-                                "invalid provider model mismatch evidence",
-                            )
-                        })?;
-                    mismatch.validate()?;
-                    if let Some(Value::Object(effective)) = next.effective.as_mut() {
-                        effective.insert("model".to_owned(), Value::Null);
-                        effective.insert("model_verified".to_owned(), Value::Bool(false));
-                        effective.remove("model_unverified_reason");
-                        effective.insert(
-                            "model_mismatch".to_owned(),
-                            Value::String(mismatch.reason()),
-                        );
-                    }
-                } else if event.data["model_unverified_reason"].as_str()
-                    == Some(routing::PROVIDER_MODEL_UNNAMED)
-                {
-                    record_unverified_provider_model(
-                        &mut next,
-                        Some(routing::PROVIDER_MODEL_UNNAMED),
-                    );
-                } else {
-                    record_serving_model(&mut next, required_text(event, "model")?);
-                }
-            } else {
-                record_serving_model(&mut next, required_text(event, "model")?);
-            }
+            record_serving_model(&mut next, required_text(event, "model")?);
         }
         "turn.notice" => {
             require_live_turn(agent, event)?;
@@ -258,8 +210,7 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             let mut details = optional_details(event)?;
             if let Some(existing) = agent.pending.iter().find(|p| p.id == request_id) {
                 // Same binding, new offer: a harness may re-open its exact pending
-                // id with updated details proven from its authentic native stream
-                // (Muse multi-stage advances its current requirement this way).
+                // id with updated details from its native stream.
                 // Conflicting bindings still fail; identical replays stay idempotent.
                 if existing.turn_id != turn_id || existing.kind != kind {
                     return Err(Error::new(
@@ -369,12 +320,6 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
                 ));
             }
             let terminal = native_turn_terminal(event, now)?;
-            if api::HarnessCapabilities::of(&agent.harness).provider_response_model_verification
-                && event.data["model_unverified_reason"].as_str()
-                    == Some(routing::PROVIDER_MODEL_UNNAMED)
-            {
-                record_unverified_provider_model(&mut next, Some(routing::PROVIDER_MODEL_UNNAMED));
-            }
             // A harness-observed MCP inventory rides the terminal the same
             // way an observed model rides its message: merged as the only
             // change into the effective set, so a proven readback surfaces
@@ -559,27 +504,7 @@ fn record_serving_model(agent: &mut Agent, model: String) {
     if let Value::Object(effective) = agent.effective.get_or_insert_with(empty_object) {
         effective.insert("model".to_owned(), Value::String(model));
         effective.insert("model_verified".to_owned(), Value::Bool(true));
-        effective.remove("model_unverified_reason");
         effective.remove("model_mismatch");
-    }
-}
-
-fn record_unverified_provider_model(agent: &mut Agent, reason: Option<&str>) {
-    if let Some(Value::Object(effective)) = agent.effective.as_mut() {
-        let model = effective
-            .get("admitted_model")
-            .cloned()
-            .unwrap_or(Value::Null);
-        effective.insert("model".to_owned(), model);
-        effective.insert("model_verified".to_owned(), Value::Bool(false));
-        if let Some(reason) = reason {
-            effective.insert(
-                "model_unverified_reason".to_owned(),
-                Value::String(reason.to_owned()),
-            );
-        } else {
-            effective.remove("model_unverified_reason");
-        }
     }
 }
 

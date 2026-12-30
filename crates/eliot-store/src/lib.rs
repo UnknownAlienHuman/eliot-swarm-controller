@@ -66,9 +66,7 @@ pub use handoff::{
     TaskInputs, TaskInstruction, TaskOmissionObservation,
 };
 pub use projects::{ProjectMoveEvidence, ProjectRegistrationInput};
-pub use resolution::{
-    ConfigureReadback, RemovalEvidence, TurnInactiveProof, WorkspaceLaunchCleanup,
-};
+pub use resolution::{RemovalEvidence, TurnInactiveProof, WorkspaceLaunchCleanup};
 pub use retention::{
     CommandRetention, RetentionBatch, RetentionFamily, RetentionReport, RetentionSpaceStatus,
     StoreCompactionReport,

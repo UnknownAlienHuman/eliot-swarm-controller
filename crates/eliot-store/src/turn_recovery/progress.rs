@@ -90,7 +90,6 @@ impl Store {
             command_id: command_id.clone(),
             turn_id: turn.turn_id.clone(),
             source_event_seq: turn.native_seq,
-            view_projection_gap: false,
         };
         // The progress comparison also fences the native subject captured
         // by the reader. Load the current Agent only inside the transaction.

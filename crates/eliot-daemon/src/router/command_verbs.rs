@@ -743,19 +743,7 @@ impl Router {
             .and_then(|turn| turn.outcome))
     }
 
-    /// Apply a dispatched `configure`: store the model/effort overlay, then
-    /// settle applied with the requested and effective values, the assigned
-    /// revision and the application point. Codex stays Store-only here (no
-    /// native I/O runs; the next send carries the effective values in its
-    /// native turn request), as does a Muse effort-only configure. A model
-    /// switch on OpenCode, Antigravity, Claude or Muse first switches the
-    /// live native session through the owned plugin and proves the switch
-    /// with the native echo or readback before the Router stores anything:
-    /// the outcome carries the native `model_verified` (and, where the
-    /// harness proves it, `effort_verified`) flags, set only from that
-    /// proof, and an unverified or refused switch never stores an overlay.
-    /// Settlement happens only after the Store commit, so an applied
-    /// configure always has a retained row to read back.
+    /// Apply a per-turn configuration overlay without native I/O.
     pub(super) async fn execute_configure_command(&self, id: &str, agent: &Agent) {
         let outcome = { self.inner.store.apply_agent_config(id).await };
         match outcome {
@@ -835,16 +823,12 @@ impl Router {
                     self.redact_native_value(&mut value);
                     self.normalize_configure_failure(&mut value, &agent.harness);
                     let _ = self.settle(id, CommandState::Unknown, Some(value)).await;
-                    self.try_native_configure_readback(id, agent).await;
                     return;
                 }
                 _ => None,
             },
             Err(error) => {
                 self.settle_plugin_error(id, &error).await;
-                if !native_no_write(error.code.as_str()) {
-                    self.try_native_configure_readback(id, agent).await;
-                }
                 return;
             }
         };
@@ -862,7 +846,6 @@ impl Router {
                 ),
             )
             .await;
-            self.try_native_configure_readback(id, agent).await;
             return;
         };
         let capabilities = eliot_core::api::HarnessCapabilities::of(&agent.harness);
@@ -945,37 +928,6 @@ impl Router {
                     )
                     .await;
             }
-        }
-    }
-
-    async fn try_native_configure_readback(&self, id: &str, agent: &Agent) {
-        let capabilities = eliot_core::api::HarnessCapabilities::of(&agent.harness);
-        if !capabilities.configure_resolution_readback {
-            return;
-        }
-        let Some(proof) = self.configure_readback(agent, id).await else {
-            return;
-        };
-        let config = self
-            .inner
-            .store
-            .apply_unknown_native_configure(&proof)
-            .await;
-        if let Ok(config) = config {
-            let mut outcome = json!({
-                "state": "applied",
-                "requested": {"model": config.requested_model, "effort": config.requested_effort},
-                "effective": {"model": config.model, "effort": config.effort},
-                "config_revision": config.revision,
-                "application": config.application,
-                "harness": agent.harness,
-                "resolution_source": "native_readback",
-            });
-            if capabilities.configure_reports_accepted_model {
-                outcome["accepted_model"] = json!(config.model);
-                outcome["effective"]["model"] = Value::Null;
-            }
-            let _ = self.settle(id, CommandState::Applied, Some(outcome)).await;
         }
     }
 

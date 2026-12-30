@@ -641,7 +641,7 @@ pub(super) fn capture_project_command_binding_tx(
             validate_project_launch_args(&registration, command.args)?;
         }
         if command.verb == "send" && command.link_kind == Some("send") {
-            project_start_input_binding_tx(tx, &registration, command, target)?
+            project_linked_input_binding_tx(tx, &registration, command, target)?
         } else {
             let generation = command.generation.ok_or_else(|| {
                 Error::new(
@@ -949,7 +949,7 @@ fn validate_project_launch_args(
     Ok(())
 }
 
-fn project_start_input_binding_tx(
+fn project_linked_input_binding_tx(
     tx: &Transaction<'_>,
     registration: &core::api::ProjectRegistrationView,
     command: &CommandInsert<'_>,
@@ -967,6 +967,17 @@ fn project_start_input_binding_tx(
             "project launch input parent is missing",
         )
     })?;
+    if parent.command.verb == "interrupt" {
+        return project_binding_for_agent_tx(
+            tx,
+            registration,
+            &format_agent_id(target),
+            command.generation.ok_or_else(|| {
+                Error::new(ErrorCode::NotAllowed, "linked send has no generation")
+            })?,
+            "send",
+        );
+    }
     let is_launch = parent.command.verb == "launch";
     let is_resume = parent.command.verb == "resume";
     if !is_launch && !is_resume {

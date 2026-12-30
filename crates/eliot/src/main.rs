@@ -535,22 +535,6 @@ async fn run_inner(cli: Cli) -> ExitCode {
             ..
         }) => Box::pin(cli::run_codex_stop_hook(&data_dir)).await,
         CliCommand::Plugin(PluginArgs {
-            command: PluginCommand::MuseWorkspaceProof,
-            ..
-        }) => match std::env::current_dir() {
-            Ok(cwd) => {
-                use std::io::Write as _;
-                let mut stdout = std::io::stdout().lock();
-                let _ = writeln!(stdout, "{}", cwd.display());
-                let _ = stdout.flush();
-                Ok(0)
-            }
-            Err(_) => Err(Failure::new(
-                1,
-                "muse-workspace-proof could not read its working directory",
-            )),
-        },
-        CliCommand::Plugin(PluginArgs {
             command,
             detached_runtime,
             ..
@@ -743,10 +727,6 @@ async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> R
         PluginCommand::CodexStopHook => Err(Failure::new(
             2,
             "codex-stop-hook runs with its resolved data directory",
-        )),
-        PluginCommand::MuseWorkspaceProof => Err(Failure::new(
-            2,
-            "muse-workspace-proof prints its working directory before plugin dispatch",
         )),
     }
 }

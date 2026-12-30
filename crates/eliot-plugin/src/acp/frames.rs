@@ -434,6 +434,13 @@ fn classify_frame(
         }
         let result = match (value.get("result").cloned(), value.get("error").cloned()) {
             (Some(result), None) => Ok(result),
+            (None, Some(error)) if error["data"]["kind"] == "sessionNotFound" => Err(Error::new(
+                ErrorCode::NativeRejected,
+                format!(
+                    "{} could not find the saved session. Start a new session.",
+                    super::vendor::label()
+                ),
+            )),
             (None, Some(error)) => match (
                 error.get("code").and_then(Value::as_i64),
                 error.get("message").and_then(Value::as_str),

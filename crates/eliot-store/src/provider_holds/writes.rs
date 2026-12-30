@@ -1169,37 +1169,24 @@ pub(super) fn clear_hold_after_route_success(
     Ok(events)
 }
 
-pub(super) enum RestrictionEvidence<'a> {
-    ModelMismatch(core::ProviderModelMismatch),
-    QuotaModel(Option<&'a str>),
-}
-
 pub(super) fn record_restriction_tx(
     tx: &Transaction<'_>,
     agent: &Agent,
     turn_id: &str,
     restriction: &ProviderRestriction,
-    evidence: RestrictionEvidence<'_>,
+    quota_model: Option<&str>,
     probe_command: Option<&str>,
     now: i64,
 ) -> Result<Option<core::Event>> {
-    let (model_mismatch, quota_model) = match evidence {
-        RestrictionEvidence::ModelMismatch(mismatch) => (Some(mismatch), None),
-        RestrictionEvidence::QuotaModel(model) => (
-            None,
-            model
-                .filter(|model| {
-                    restriction.kind == ProviderRestrictionKind::Quota
-                        && !model.trim().is_empty()
-                        && model.len() <= 256
-                        && !model.chars().any(char::is_control)
-                })
-                .map(str::to_owned),
-        ),
-    };
-    let mut scope = if model_mismatch.is_some() {
-        model_scope(tx, agent)?
-    } else if let Some(binding) = route_binding(tx, agent)? {
+    let quota_model = quota_model
+        .filter(|model| {
+            restriction.kind == ProviderRestrictionKind::Quota
+                && !model.trim().is_empty()
+                && model.len() <= 256
+                && !model.chars().any(char::is_control)
+        })
+        .map(str::to_owned);
+    let mut scope = if let Some(binding) = route_binding(tx, agent)? {
         binding.scope()?
     } else {
         format!("profile:{}", agent.profile)
@@ -1221,9 +1208,6 @@ pub(super) fn record_restriction_tx(
         }
     }
     let current = get(tx, &scope)?;
-    if model_mismatch.is_some() && current.is_some() {
-        return Ok(None);
-    }
     if let Some(current) = &current
         && is_permanent(current.kind)
         && !is_permanent(restriction.kind)
@@ -1298,7 +1282,7 @@ pub(super) fn record_restriction_tx(
             harness: agent.harness.clone(),
             code: restriction.code.clone(),
             http_status: restriction.http_status,
-            model_mismatch,
+            model_mismatch: None,
             quota_model,
         }),
         retry_after,

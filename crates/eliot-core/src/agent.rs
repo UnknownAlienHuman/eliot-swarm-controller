@@ -196,15 +196,6 @@ impl Agent {
             )
     }
 
-    /// Retain the exact turn selector separately from provider model evidence.
-    pub fn set_admitted_model(&mut self, model: Option<String>) {
-        if let Some(Value::Object(effective)) = self.effective.as_mut() {
-            let model = model.map_or(Value::Null, Value::String);
-            effective.insert("admitted_model".to_owned(), model.clone());
-            effective.insert("model".to_owned(), model);
-        }
-    }
-
     pub fn is_automatic_provider_probe(&self) -> bool {
         self.chat
             && !self.observe_only

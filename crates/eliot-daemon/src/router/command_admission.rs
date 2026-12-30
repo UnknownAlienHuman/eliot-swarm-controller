@@ -1572,17 +1572,7 @@ impl Router {
         Ok(Some(input))
     }
 
-    /// Freeze the daemon-owned launch default for a Codex or Muse snapshot
-    /// that omits its model: resolve the native default through the
-    /// existing shared catalogue read, then retain it
-    /// separately from the caller's omitted request, so the plugins
-    /// translate an already-decided launch. `requested.model` stays null;
-    /// the effective model is the frozen `daemon_model` (Codex) or the
-    /// server default (Muse). Muse defers to the server default, so only
-    /// an empty catalogue refuses there. A read failure leaves the
-    /// snapshot untouched for the plugin's native admission. Explicit
-    /// models, routed Codex profiles (the Responses route requires an
-    /// explicit model id) and other harnesses pass through untouched.
+    /// Freeze the native catalogue default only when the adapter requires it.
     pub(super) async fn resolve_launch_default(
         &self,
         harness: &str,

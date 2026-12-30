@@ -48,6 +48,7 @@ fn manifest(protocol: PluginProtocolVersion) -> PluginManifest {
             "interrupt",
             "approve",
             "deny",
+            "answer",
             "stop",
         ]
     } else {
@@ -59,6 +60,7 @@ fn manifest(protocol: PluginProtocolVersion) -> PluginManifest {
             "interrupt",
             "approve",
             "deny",
+            "answer",
             "stop",
         ]
     };
@@ -578,7 +580,11 @@ impl Plugin {
             vendor().label,
             false,
         )?;
-        (vendor().model_list)(snapshot.clone()).await
+        let mut snapshot = snapshot.clone();
+        if let Some(environment) = raw.get("target_environment") {
+            snapshot["target_environment"] = environment.clone();
+        }
+        (vendor().model_list)(snapshot).await
     }
 
     /// Delete one retained native session from a dedicated reader instance

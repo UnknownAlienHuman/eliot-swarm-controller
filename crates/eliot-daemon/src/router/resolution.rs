@@ -446,81 +446,15 @@ impl Router {
             self.signal_progress();
             return RpcReply::encode_internal(value, "command resolution could not be encoded");
         }
-        let live_agent = if request.resolution == eliot_core::api::CommandResolution::Applied {
-            let store = self.inner.store.readers().snapshot()?;
-            match command {
-                Some(command)
-                    if command.verb == "configure"
-                        && command.state == eliot_core::CommandState::Unknown =>
-                {
-                    match command.target.as_deref() {
-                        Some(target) => store.get_agent(target)?.filter(|agent| {
-                            eliot_core::api::HarnessCapabilities::of(&agent.harness)
-                                .configure_resolution_readback
-                                && Some(agent.generation) == command.generation
-                                && agent.state == eliot_core::AgentState::Idle
-                                && eliot_core::api::configure_uses_native_session(
-                                    &agent.harness,
-                                    &command.args,
-                                )
-                        }),
-                        None => None,
-                    }
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let readback = match live_agent {
-            Some(agent) => self.configure_readback(&agent, &request.command_id).await,
-            None => None,
-        };
         let change = {
             let mut store = self.inner.store.admission().await;
             super::check_binding(&store)?;
-            let change = store.resolve_command_with_readback(
-                "owner",
-                &request,
-                readback.as_ref(),
-                now_ms(),
-            )?;
+            let change = store.resolve_command("owner", &request, now_ms())?;
             self.publish_locked(&change.events);
             change
         };
         self.signal_progress();
         RpcReply::encode_internal(change.value, "command resolution could not be encoded")
-    }
-
-    pub(super) async fn configure_readback(
-        &self,
-        agent: &eliot_core::Agent,
-        operation_id: &str,
-    ) -> Option<eliot_store::ConfigureReadback> {
-        let snapshot = self
-            .inner
-            .plugin_host
-            .probe_snapshot_for_command(agent, operation_id)
-            .await
-            .ok()?;
-        if snapshot["agent_id"].as_str() != Some(agent.id.as_str())
-            || snapshot["command_id"].as_str() != Some(operation_id)
-            || snapshot["generation"].as_i64() != Some(agent.generation)
-            || snapshot["state"].as_str() != Some("idle")
-            || !snapshot.get("active_turn").is_some_and(Value::is_null)
-            || snapshot["native_scope"].as_str() != agent.native_scope.as_deref()
-            || snapshot["native_ref"].as_str() != agent.native_ref.as_deref()
-        {
-            return None;
-        }
-        Some(eliot_store::ConfigureReadback {
-            agent: agent.id.clone(),
-            operation_id: operation_id.to_owned(),
-            generation: agent.generation,
-            native_scope: snapshot["native_scope"].as_str()?.to_owned(),
-            native_ref: snapshot["native_ref"].as_str()?.to_owned(),
-            model: snapshot["native_model"].as_str()?.to_owned(),
-        })
     }
 
     pub(super) async fn turn_resolve(

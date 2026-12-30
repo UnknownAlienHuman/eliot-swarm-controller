@@ -1,9 +1,7 @@
 //! Shared stdio NDJSON JSON-RPC client for native plugin hosts.
 //!
-//! Moved verbatim from the Codex plugin's native client (the Muse plugin carried
-//! a line-for-line copy with different nouns); the two hosts differ only in the
-//! [`NativeStdioConfig`] labels and in how they map a native response error to
-//! an outcome. Behaviour is unchanged for both callers.
+//! Shared by native hosts that differ only in their [`NativeStdioConfig`]
+//! labels and in how they map a native response error to an outcome.
 //!
 //! Process ownership, the stdin writer queue, the bounded line pump, output
 //! drain and termination live in [`crate::native_transport`] and are shared

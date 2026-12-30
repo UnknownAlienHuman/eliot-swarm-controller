@@ -14,7 +14,6 @@ pub struct ActiveTurnRecovery {
     pub command_id: Option<String>,
     pub turn_id: String,
     source_event_seq: i64,
-    view_projection_gap: bool,
 }
 
 /// The daemon monitor's readback result for one active turn.
@@ -108,20 +107,10 @@ impl Store {
             _ => None,
         };
         let (kind, mut data) = match outcome {
-            RecoveredTurn::Terminal(mut terminal) => {
-                if binding.view_projection_gap {
-                    terminal[core::VIEW_RECOVERY_MARKER_FIELD] =
-                        json!(core::VIEW_RECOVERY_READBACK);
-                }
-                ("turn.completed", terminal)
-            }
+            RecoveredTurn::Terminal(terminal) => ("turn.completed", terminal),
             RecoveredTurn::Stalled(_, evidence) => ("turn.unknown", evidence.event_data()),
             unknown => {
-                let reason = if binding.view_projection_gap {
-                    core::api::HarnessCapabilities::of(&agent.harness)
-                        .view_projection_recovery
-                        .map_or("Native view recovery did not prove live delivery after the recorded gap", |cap| cap.unresolved_reason)
-                } else if matches!(unknown, RecoveredTurn::NativeExited) {
+                let reason = if matches!(unknown, RecoveredTurn::NativeExited) {
                     "native_exit_without_session_terminal"
                 } else {
                     "Native snapshot did not prove the turn outcome within the recovery budget"
@@ -366,9 +355,9 @@ fn active_turn_recovery(
     // Turn or source loss starts recovery. A gap naming only `message` is
     // coverage-only (one unpersisted message): the turn's outcome still
     // arrives on its healthy source, so it never starts outcome settlement.
-    let trigger: Option<(i64, Option<String>)> = connection
+    let trigger: Option<i64> = connection
         .query_row(
-            "SELECT e.seq, json_extract(e.data, '$.reason')
+            "SELECT e.seq
              FROM events e INDEXED BY events_agent
              JOIN source_state s ON s.agent = e.agent AND s.generation = e.generation
                  AND s.source = json_extract(e.data, '$.source')
@@ -393,20 +382,13 @@ fn active_turn_recovery(
              )
              ORDER BY (e.kind = 'source.gap') DESC, e.seq DESC LIMIT 1",
             params![agent_num, agent.generation, start_seq],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .optional()
         .map_err(sql_error!())?;
-    Ok(
-        trigger.map(|(source_event_seq, reason)| ActiveTurnRecovery {
-            command_id,
-            turn_id: turn_id.to_owned(),
-            source_event_seq,
-            view_projection_gap: eliot_core::api::HarnessCapabilities::of(&agent.harness)
-                .view_projection_recovery
-                .is_some_and(|cap| {
-                    reason.is_some_and(|value| value.starts_with(cap.unavailable_prefix))
-                }),
-        }),
-    )
+    Ok(trigger.map(|source_event_seq| ActiveTurnRecovery {
+        command_id,
+        turn_id: turn_id.to_owned(),
+        source_event_seq,
+    }))
 }

@@ -392,9 +392,8 @@ mod process_birth {
     }
 }
 
-/// Display nouns for transport diagnostics, e.g. `("Muse", "Muse session
-/// host")`. The protocol layers pass their exact historical labels so
-/// shared errors read exactly as before.
+/// Display nouns for transport diagnostics. The protocol layers pass their
+/// exact labels so shared errors read consistently.
 #[derive(Clone, Copy)]
 pub struct NativeLabels {
     pub short: &'static str,
@@ -565,20 +564,6 @@ impl OversizedFrame {
         envelope.frame(limit_bytes, length_bytes, known_methods, false)
     }
 
-    /// Fallback when the line itself is in hand but no prefix was captured.
-    /// Defensive only: the bounded reader always captures a prefix.
-    pub fn unparsed(limit_bytes: usize, length_bytes: u64) -> Self {
-        Self::new(
-            limit_bytes,
-            length_bytes,
-            OversizedFrameKind::Unknown,
-            false,
-            None,
-            &[],
-            false,
-        )
-    }
-
     fn new(
         limit_bytes: usize,
         length_bytes: u64,
@@ -612,10 +597,6 @@ impl OversizedFrame {
 
     pub fn limit_bytes(self) -> u32 {
         self.limit_bytes
-    }
-
-    pub fn length_bytes(self) -> u64 {
-        self.length_bytes
     }
 
     pub fn kind(self) -> OversizedFrameKind {
@@ -1062,10 +1043,6 @@ impl<Frame> NativeFrameReceiver<Frame> {
 
     pub fn is_closed(&self) -> bool {
         self.queues.frames.is_closed() && self.queues.requests.is_closed()
-    }
-
-    pub fn notification_capacity(&self) -> usize {
-        self.queues.frames.max_capacity()
     }
 }
 

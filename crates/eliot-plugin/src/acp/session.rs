@@ -184,6 +184,7 @@ pub(crate) struct Session {
     advertised_models: Vec<String>,
     model_scope: Option<Vec<String>>,
     steering: bool,
+    image_prompts: bool,
     /// Advertised `thought_level` option values, refreshed like the models.
     advertised_levels: Vec<String>,
     /// Tracked native selectors: the base model id and thought level this
@@ -350,6 +351,7 @@ impl Session {
             readiness: Readiness::Unavailable,
             steer_inflight: None,
             steering: false,
+            image_prompts: false,
             stop: None,
             advertised_models: Vec::new(),
             model_scope: plan.model_scope(),
@@ -397,14 +399,12 @@ impl Session {
             hooks,
         )));
         let deadline = (Instant::now() + TIMEOUT).min(start_deadline);
-        let mut capabilities = json!({
+        let capabilities = json!({
             "fs": {"readTextFile": false, "writeTextFile": false},
             "terminal": false,
             "auth": {"terminal": false},
+            "elicitation": {"form":{}},
         });
-        if super::vendor::extensions().is_some() {
-            capabilities["elicitation"] = json!({"form":{}});
-        }
         let init_value = self
             .client
             .call(
@@ -436,6 +436,7 @@ impl Session {
                 format!("{} did not negotiate ACP v1", super::vendor::label()),
             ));
         }
+        self.image_prompts = init.agent_capabilities["promptCapabilities"]["image"] == true;
         let owner_rules_meta = (vendor().owner_rules_meta)(&init, owner_rules)?;
         if (task || plan.resume().is_some()) && !init.supports_load() && !init.supports_resume() {
             return Err(Error::new(
@@ -1378,7 +1379,7 @@ impl Session {
             .client
             .prepare_fenced(
                 "session/prompt",
-                prompt_params(&self.conversation, &combined),
+                prompt_params(&self.conversation, &combined, self.image_prompts),
                 FencedKind::Prompt,
             )
             .map_err(send_preparation_error)?;
@@ -1542,7 +1543,7 @@ impl Session {
             let deadline = Instant::now() + TIMEOUT;
             let request = self.client.prepare_fenced(
                 ext.steer,
-                prompt_params(&self.conversation, text),
+                prompt_params(&self.conversation, text, self.image_prompts),
                 FencedKind::Steer(turn_id.into(), reply),
             )?;
             let outcome = match self.client.dispatch_fenced(request, deadline).await {

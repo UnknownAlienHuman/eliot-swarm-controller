@@ -2,7 +2,7 @@
 //!
 //! `harness.list` reports per-harness installation facts without starting a
 //! model turn and without inference. `harness.models` returns the harness's
-//! own read-only catalogue (Codex/Muse native `model/list`, OpenCode
+//! own read-only catalogue (Codex `model/list`, Muse `exec --list-models`, OpenCode
 //! `opencode models` provider/model ids, Antigravity `agy models`; Claude
 //! prefers its native `initialize` inventory and falls back to its documented
 //! aliases and full model ids plus the CLI default, each fallback entry
@@ -151,7 +151,6 @@ pub enum LaunchDefaultPolicy {
     #[default]
     None,
     NativeMarkedDefault,
-    OmitForServerDefault,
 }
 
 /// Vendor quota evidence for an optional exact model selector.
@@ -216,14 +215,6 @@ pub struct NativeQuotaReadback {
     pub runs_profile_command: Option<fn(&serde_json::Value) -> bool>,
     pub description: fn(&serde_json::Value) -> &'static str,
     pub unsupported_note: Option<&'static str>,
-}
-
-/// Native account scope and diagnostics for a reader with retained turn evidence.
-#[derive(Clone, Copy, Debug)]
-pub struct RetainedQuotaReadback {
-    pub account_key: fn(&serde_json::Value) -> Option<String>,
-    pub source: &'static str,
-    pub unavailable: fn(code: &str, reason: &str) -> Option<Error>,
 }
 
 /// A documented model list usable when a verified native read is unavailable.
@@ -306,13 +297,6 @@ pub struct NativeSkillWrapper {
     pub directory: &'static str,
     pub filename: &'static str,
     pub manifest: fn() -> Result<String>,
-}
-
-/// Adapter-specific diagnostic vocabulary retained by older turn and gap records.
-#[derive(Clone, Copy, Debug)]
-pub struct ViewProjectionRecovery {
-    pub unavailable_prefix: &'static str,
-    pub unresolved_reason: &'static str,
 }
 
 /// Native profile vocabulary used by the daemon and the desktop editor.
@@ -451,8 +435,6 @@ pub struct HarnessCapabilities {
     /// Per-call native session identity: MCP _meta key and CLI shell variable.
     pub task_caller_identity: Option<(&'static str, &'static str)>,
     pub native_route: NativeRoute,
-    /// Native Task session readiness can be read before reserving a correction input.
-    pub task_input_readiness_probe: bool,
     pub native_auth: Option<NativeAuthCapability>,
     /// How to freeze a launch without a saved profile and seed its installed preset.
     pub adhoc_launch: Option<AdhocLaunchDefaults>,
@@ -464,14 +446,14 @@ pub struct HarnessCapabilities {
     pub workspace_write_commit_roots: bool,
     /// Accepts the explicit `compact` verb.
     pub compact: bool,
+    /// The native slash command is itself a normal prompt.
+    pub compact_prompt: Option<&'static str>,
+    /// No in-turn steering: interrupt and queue the text as a new prompt.
+    pub interrupt_before_steer: bool,
     /// Native compaction exposes a recoverable boundary after a stream gap.
     pub compaction_gap_recovery: bool,
     /// An unrecoverable controlled stream failure closes input for the generation.
     pub stream_failure_closes_input: bool,
-    /// The native stream may replay an active-turn retry notice after its
-    /// bounded cursor cache evicts the notice key; Store proves the exact
-    /// retained fact before acknowledging the replay.
-    pub replay_active_retry_notice: bool,
     /// Applies workflow turn, tool and daemon-loss deadlines to ordinary managed Agent turns.
     pub agent_runtime_deadlines: bool,
     /// Enforces one fresh read-only audit turn via native controls.
@@ -492,23 +474,12 @@ pub struct HarnessCapabilities {
     pub models_preview_auth_integrations: bool,
     /// The native model refusal permits cleanup before any initial turn work.
     pub initial_model_refusal_cleanup: bool,
-    /// Supported reasoning-effort vocabulary when `configure` restricts it.
-    pub allowed_configure_efforts: Option<&'static [&'static str]>,
-    pub configure_invalid_effort: Option<&'static str>,
     /// How `configure` interacts with the live native session.
     pub configure_session_mode: ConfigureSessionMode,
     /// Live native `configure` requires an idle session with no active turn.
     pub configure_requires_idle_turn: bool,
-    /// `configure` carries forward unrequested `model`/`effort` from the previous revision.
-    pub configure_carries_previous_overlay: bool,
-    /// `configure` applies `effort` via per-turn overlay rather than a live native setter.
-    pub configure_effort_per_turn_overlay: bool,
-    /// Unknown native `configure` commands can be resolved via live `probe_snapshot` readback.
-    pub configure_resolution_readback: bool,
     /// `turn.completed` events may carry `effective_model`.
     pub turn_completed_reports_effective_model: bool,
-    /// Each turn needs independent provider response evidence for its model.
-    pub provider_response_model_verification: bool,
     /// Controlled terminal events can carry a provider response-withheld fact.
     pub provider_response_withholding: bool,
     /// Builds the adapter-specific, nonsecret identity encoded by the stable
@@ -522,8 +493,6 @@ pub struct HarnessCapabilities {
     pub turn_history_readback: Option<TurnHistoryReadback>,
     pub retired_instance_file: Option<super::RetiredInstanceFile>,
     pub legacy_pre_write_refusals: &'static [LegacyPreWriteRefusal],
-    /// Supports `source.gap` view-projection recovery on active turns.
-    pub view_projection_recovery: Option<ViewProjectionRecovery>,
     pub oversized_frame_prefixes: &'static [&'static str],
     /// Stream families granted for `observe` attachment.
     pub observed_families: &'static [&'static str],
@@ -531,8 +500,6 @@ pub struct HarnessCapabilities {
     pub observed_live_families: &'static [&'static str],
     /// Observation stream families supported for registered native children.
     pub native_child_families: &'static [&'static str],
-    /// Exact refusal for native child history when only its live facts are available.
-    pub native_child_history_refusal: Option<&'static str>,
     /// Process executable stems owned by this harness runtime.
     pub executable_stems: &'static [&'static str],
     /// This adapter can run in a separately owned Runtime on qualified platforms.
@@ -559,9 +526,6 @@ pub struct HarnessCapabilities {
     pub instruction_inventory: &'static [InstructionInventoryPath],
     /// User instruction files that doctor may compare with committed owner rules.
     pub user_instruction_files: Option<UserInstructionFiles>,
-    /// MCP identity comes only from data-root values, not the full target
-    /// environment.
-    pub data_root_only_mcp: bool,
     /// The adapter is waiting on a route repair before unattended checks.
     pub defer_harness_check: bool,
     /// Writes a prepared MCP configuration before start.
@@ -597,18 +561,16 @@ pub struct HarnessCapabilities {
     /// Unlike archive, delete frees the retained session; only terminal
     /// Swarm-created agents' sessions are ever deleted.
     pub native_delete: bool,
-    /// Read quota evidence retained from an actual turn.
-    pub retained_quota: Option<RetainedQuotaReadback>,
     /// Native shapes accepted for read-only quota projection.
     pub quota_readback: Option<NativeQuotaReadback>,
+    /// The account quota applies without a model selector.
+    pub account_wide_quota: bool,
     /// Passes the Agent identity variables to the native process.
     pub agent_identity_env: bool,
     /// Resolves a default for a launch command that omits model.
     pub launch_default_policy: LaunchDefaultPolicy,
     /// Injection point for a guard refusal on a live stream, if any.
     pub guard_refusal_point: Option<crate::InjectPoint>,
-    /// A guarded denial requires one uniquely identified native option.
-    pub guard_refusal_choice_error: Option<&'static str>,
     /// Manifest verbs this adapter may declare without implementing.
     pub manifest_extra_verbs: &'static [&'static str],
     /// Documentation section describing this adapter's native sources.
@@ -1152,14 +1114,6 @@ pub struct ConfigureSupport {
 }
 
 impl ConfigureSupport {
-    /// Codex carries model and effort per turn; Muse switches the live
-    /// session model through `session/setModel` and carries effort per
-    /// turn; Claude switches the live session model through the
-    /// stream-json `set_model` control request between turns; OpenCode
-    /// sets the session model and its `Model.Ref.variant` natively;
-    /// Antigravity sets `model` and `thought_level` natively. Anything
-    /// else has no verified mechanism. Claude effort applies only at
-    /// launch (`--effort`), with no verified live switch.
     pub fn from_capabilities(harness: &str, capabilities: Option<HarnessCapabilities>) -> Self {
         let Some(capabilities) = capabilities else {
             let reason = format!("configure is not supported for the {harness} harness");
@@ -1184,13 +1138,7 @@ pub fn is_codex_account_fence(error: &crate::Error) -> bool {
 }
 
 /// Whether a dispatched `configure` must switch the live native session
-/// through the owned plugin with native proof before the Router stores
-/// anything. Mirrors [`ConfigureSupport`]: OpenCode and Antigravity always
-/// switch natively; Claude and Muse switch natively only for a model
-/// change (Muse effort-only stays a Store-only per-turn overlay; Claude
-/// effort has no live switch and is refused at admission). Codex and
-/// harnesses without a verified mechanism never switch natively, even
-/// when a model is named.
+/// before storing the overlay.
 pub fn configure_uses_native_session(harness: &str, args: &serde_json::Value) -> bool {
     match HarnessCapabilities::of(harness).configure_session_mode {
         ConfigureSessionMode::Always => true,
@@ -2010,8 +1958,6 @@ pub struct QuotaWindow {
 }
 impl QuotaObservation {
     pub fn validate(&self) -> Result<()> {
-        // Upstream MSP SubscriptionUsageWindow/Weekly allow integer
-        // usedPercent >= 0 including values > 100 (over-quota is valid).
         // Canonical observations retain the finite nonnegative measurement;
         // only UI remaining-progress visualization clamps to 0..100.
         if self.observed_at_ms < 0

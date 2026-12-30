@@ -245,18 +245,6 @@ impl PluginHost {
             .await
     }
 
-    /// Low-priority status probe bound to an already-retained operation id.
-    /// Unlike the ordinary probe, this never substitutes the generation's
-    /// start command id, so a configure readback cannot be detached from the
-    /// operation whose native acknowledgement is being recovered.
-    pub(crate) async fn probe_snapshot_for_command(
-        &self,
-        agent: &Agent,
-        command_id: &str,
-    ) -> Result<Value> {
-        self.snapshot(agent, Some(command_id), None, false).await
-    }
-
     /// A read owns its reservation, not a message stuck behind startup or
     /// a slow command. Dropping the caller releases both slots immediately.
     async fn snapshot(

@@ -272,19 +272,7 @@ fn configure_value(
 /// Resolve one `configure` request against a frozen profile snapshot into
 /// the retained requested values, the effective values the next native
 /// turn carries, and the application point. Only `model` and `effort` are
-/// supported; authority fields are rejected outright and anything else is
-/// unsupported. Codex carries both as per-turn `turn/start` overrides;
-/// Muse switches the live session model through `session/setModel` and
-/// carries effort per turn; Claude switches the live session model
-/// through the stream-json `set_model` control request between turns
-/// (effort applies only at launch and is refused); OpenCode switches its
-/// retained session model through the native `POST /api/session/{id}/model`
-/// setter at configure time (effort has no native knob and is refused);
-/// Antigravity switches `model` and `thought_level` through ACP
-/// `session/set_config_option` at configure time; adapters without a
-/// verified mechanism refuse the whole command. Shared by admission and by
-/// the Router-side apply so both agree on what was requested and what
-/// takes effect.
+/// supported. Admission and application share the same capability check.
 pub(super) fn resolve_configure(
     args: &Value,
     harness: &str,
@@ -326,18 +314,6 @@ pub(super) fn resolve_configure(
     };
     if let Some(reason) = refusal {
         return Err(Error::new(ErrorCode::Unsupported, reason));
-    }
-    if let Some(allowed) =
-        eliot_core::api::HarnessCapabilities::of(harness).allowed_configure_efforts
-        && let Some(effort) = effort.as_deref()
-        && !allowed.contains(&effort)
-    {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            eliot_core::api::HarnessCapabilities::of(harness)
-                .configure_invalid_effort
-                .unwrap_or("effort is not a supported reasoning tier"),
-        ));
     }
     let original_model = snapshot
         .get("model")
@@ -1734,6 +1710,18 @@ fn admit_compact_tx(
         ));
     }
     require_idle_compaction(tx, &agent, agent_num, &request.id)?;
+    let prompt;
+    let request =
+        if let Some(text) = core::api::HarnessCapabilities::of(&agent.harness).compact_prompt {
+            prompt = SubmitCommand {
+                verb: "send".into(),
+                args: json!({"text":text}),
+                ..request.clone()
+            };
+            &prompt
+        } else {
+            request
+        };
     events.push(admit_command(
         tx,
         &CommandInsert::admitted(
@@ -1743,7 +1731,7 @@ fn admit_compact_tx(
             (agent_num, agent.generation),
             now,
         ),
-        json!({"command_id": request.id, "verb": "compact"}),
+        json!({"command_id": request.id, "verb": request.verb}),
     )?);
     Ok(())
 }
@@ -1838,7 +1826,7 @@ pub(super) fn admit_control_tx(
     stop_id: Option<&str>,
     now: i64,
     events: &mut Vec<Event>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let target = request.target.as_deref().ok_or_else(|| {
         Error::new(
             ErrorCode::Invalid,
@@ -2011,6 +1999,22 @@ pub(super) fn admit_control_tx(
     if matches!(request.verb.as_str(), "approve" | "deny") {
         eliot_core::requests::ApprovalArgs::parse(&request.args)?;
     }
+    // Keep the caller's digest, but dispatch only ordinary interrupt and send.
+    let interrupt;
+    let mut next = None;
+    let request = if request.verb == "steer"
+        && core::api::HarnessCapabilities::of(&agent.harness).interrupt_before_steer
+    {
+        next = request.args["text"].as_str();
+        interrupt = SubmitCommand {
+            verb: "interrupt".into(),
+            args: json!({}),
+            ..request.clone()
+        };
+        &interrupt
+    } else {
+        request
+    };
     let mut params = json!({
         "agent_id": agent.id,
         "generation": agent.generation,
@@ -2046,7 +2050,20 @@ pub(super) fn admit_control_tx(
             "request_id": request_id
         }),
     )?);
-    Ok(())
+    if let Some(text) = next {
+        let (id, event) = admit_linked_send(
+            tx,
+            principal,
+            &request.id,
+            (agent_num, agent.generation),
+            text,
+            false,
+            now,
+        )?;
+        events.push(event);
+        return Ok(Some(id));
+    }
+    Ok(None)
 }
 
 /// Start-command postlude shared by `launch` and `resume`: frozen
@@ -2431,16 +2448,21 @@ fn submit_tx_mode(
                 now,
                 &mut events,
             );
-            retain_owner_control_refusal(
-                tx,
-                principal,
-                &request,
-                &payload_digest,
-                result,
-                now,
-                &mut events,
-            )?;
-            None
+            match result {
+                Ok(linked) => linked,
+                Err(error) => {
+                    retain_owner_control_refusal(
+                        tx,
+                        principal,
+                        &request,
+                        &payload_digest,
+                        Err(error),
+                        now,
+                        &mut events,
+                    )?;
+                    None
+                }
+            }
         }
         verb => {
             return Err(Error::new(

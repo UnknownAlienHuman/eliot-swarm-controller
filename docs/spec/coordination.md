@@ -253,7 +253,7 @@ method (Codex `thread/archive`, OpenCode session delete on the retained
 per-Agent store) using the Agent's frozen profile. Only a Swarm-created Agent's
 session is eligible. Attached and observe-only sessions stay with their producer.
 Claude Code's [background-session removal](https://code.claude.com/docs/en/agent-view#what-deleting-a-session-removes)
-keeps the transcript. Muse keeps its durable host sessions. Antigravity 1.5.14
+keeps the transcript. Muse retains sessions through ACP load/resume. Antigravity 1.5.14
 advertises ACP close, load, list and resume, and keeps its chat history.
 Artifact
 scope/reference must match that generation's native subject. The Codex reader
@@ -1011,18 +1011,8 @@ children); `stop` still names every controlled member, including terminal ones.
 A plain `stop` affects only its target:
 parent completion or stop never marks children complete and sends nothing to them.
 `stop --tree` is the only stop that names a subtree, as an explicit expansion, not
-a cascade. Native-child observation is implemented for Codex (3 families) and Muse
-workflow attempts through the shared
-[`ChildParams`](../../crates/eliot-plugin/src/protocol.rs) and
-[`ChildRegistration`](../../crates/eliot-core/src/native_child.rs) contract.
-Muse workflow-attempt observation registers an observe-only tokenless
-[`Agent`](../../crates/eliot-core/src/lib.rs) bound to
-$K(\text{parentSession}, \text{workflowRunId}, \text{childId}, \text{attempt})$ with
-generation 1, unknown state, normalized Eliot turn key rather than native MSP turn
-identity, strictly turn-only coverage ([`MUSE_NATIVE_CHILD_FAMILIES`](../../crates/eliot-core/src/native_child.rs)),
-no native MSP turn identity/child principal/control, and private history
-([`agent.history`](../../crates/eliot-daemon/src/router.rs)) returning `unsupported`
-at the owning daemon dispatch boundary. Child control stays a later increment,
+a cascade. Codex observes native children through the shared registration contract.
+Historical Muse child records remain readable. Child control stays a later increment,
 as do tree forms for mail recipients (non-Agent ids stay `invalid`) and watch filters
 (a tree value matches no events today).
 

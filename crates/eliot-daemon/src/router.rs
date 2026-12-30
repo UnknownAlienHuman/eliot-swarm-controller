@@ -38,7 +38,6 @@ mod project_broadcast;
 mod project_discovery;
 mod projects;
 mod provider_resilience;
-mod quota;
 mod recovery;
 mod resolution;
 mod restart;

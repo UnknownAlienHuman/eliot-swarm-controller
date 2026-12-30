@@ -1,4 +1,4 @@
-use std::{ops::ControlFlow, time::Duration};
+use std::time::Duration;
 
 use tokio::time::Instant;
 
@@ -27,9 +27,6 @@ pub enum RetryFact {
 pub enum RetryOperation {
     NativeStartup,
     SessionBinding,
-    OutstandingOffer,
-    HookPoll,
-    ReadinessPoll,
     /// Settle a polled native readback that becomes observable
     /// asynchronously (installed MCP inventory): 50 ms doubling to 1 s.
     ReadinessSettle,
@@ -38,24 +35,6 @@ pub enum RetryOperation {
 const READINESS_SETTLE_FIRST: Duration = Duration::from_millis(50);
 const READINESS_SETTLE_MAX: Duration = Duration::from_secs(1);
 const READINESS_SETTLE_BUDGET: Duration = Duration::from_secs(20);
-
-/// Poll a native read or an explicitly idempotent bind. A break carries
-/// the translated observation (including a definite refusal, if any).
-pub async fn poll_idempotent<T>(
-    operation: RetryOperation,
-    deadline: Instant,
-    mut observe: impl AsyncFnMut() -> ControlFlow<T>,
-) -> Option<T> {
-    let mut retry = Retry::new(operation);
-    loop {
-        if let ControlFlow::Break(value) = observe().await {
-            return Some(value);
-        }
-        if !retry.wait(RetryFact::Idempotent, Some(deadline)).await {
-            return None;
-        }
-    }
-}
 
 pub enum Readiness<T> {
     Pending(T),
@@ -165,10 +144,7 @@ impl Retry {
         match self.operation {
             RetryOperation::NativeStartup => self.retries >= 1,
             RetryOperation::SessionBinding => self.retries >= 2,
-            RetryOperation::OutstandingOffer
-            | RetryOperation::HookPoll
-            | RetryOperation::ReadinessPoll
-            | RetryOperation::ReadinessSettle => false,
+            RetryOperation::ReadinessSettle => false,
         }
     }
 
@@ -203,10 +179,6 @@ impl Retry {
             }
             RetryOperation::NativeStartup => return false,
             RetryOperation::SessionBinding => Duration::from_millis(100),
-            RetryOperation::OutstandingOffer => {
-                Duration::from_millis(250 * (1 << self.retries.min(3)))
-            }
-            RetryOperation::HookPoll | RetryOperation::ReadinessPoll => Duration::from_millis(250),
             RetryOperation::ReadinessSettle => readiness_settle_delay(self.retries),
         };
         let wake = Instant::now() + delay;
