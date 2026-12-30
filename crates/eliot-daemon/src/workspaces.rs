@@ -5,14 +5,14 @@ use crate::rpc_latency::StoreChecks as _;
 use crate::{
     bus::Bus,
     common::now_ms,
-    git_monitor::{canonical_root, reject_links},
+    git_monitor::reject_links,
     monitor::{Monitoring, WorkspaceProcessContext},
     redaction::SecretSet,
     scripts::process::GitProcess,
     setup,
     workspace_git::{
         MissingWorktreeRemoval, RemovalBranch, WorkspaceGit, confirm_worktree_absence,
-        frozen_worktree_repository_absent, observe_worktree_absence,
+        frozen_worktree_repository_absent, observe_worktree_absence, require_managed_cleanup_path,
     },
 };
 use eliot_core::ErrorCode;
@@ -2484,26 +2484,6 @@ fn native_removal_may_have_begun(preparation: &WorkspacePreparation) -> bool {
         return true;
     }
     preparation.marker().native_git_write_dispatched != Some(false)
-}
-
-pub(crate) fn require_managed_cleanup_path(data_root: &Path, path: &Path) -> Result<()> {
-    let path = canonical_root(
-        path.to_str()
-            .ok_or_else(|| problem(ErrorCode::Invalid, "workspace path is not UTF-8"))?,
-    )?;
-    let root = canonical_root(
-        data_root
-            .join("worktrees")
-            .to_str()
-            .ok_or_else(|| problem(ErrorCode::Invalid, "managed workspace root is not UTF-8"))?,
-    )?;
-    if path == root || !path.starts_with(&root) {
-        return Err(problem(
-            ErrorCode::WorktreeRootForeign,
-            "worktree is outside this daemon's managed root",
-        ));
-    }
-    Ok(())
 }
 
 fn removal_preflight_error(error: &Error, location: &str) -> WorkspaceRemovalOutcome {

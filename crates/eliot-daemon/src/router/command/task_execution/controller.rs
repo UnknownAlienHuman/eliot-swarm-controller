@@ -223,8 +223,8 @@ impl TaskQueue {
                         wakes.agents.insert(agent.clone());
                     }
                     wakes.inventory |= family == "workspace";
-                    // A refused removal restores Ready. Its own receipt isn't
-                    // a change to the checkout and mustn't submit it again.
+                    // Neither starting removal nor restoring Ready on refusal
+                    // changes the checkout. Don't wake the same removal again.
                     // A worktree_parent or writer_custody receipt arms its
                     // own Agent's wait instead.
                     let restored = family == "workspace"
@@ -239,7 +239,7 @@ impl TaskQueue {
                         );
                     // Writer exit and cancellation can release a removal fence
                     // without changing the checkout.
-                    if (workspace && !restored
+                    if (workspace && event.kind != "workspace.removing" && !restored
                         || matches!(
                             event.kind.as_str(),
                             "process.exited" | "source.closed" | "command.cancelled"

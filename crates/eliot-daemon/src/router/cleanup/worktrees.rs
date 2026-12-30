@@ -114,14 +114,15 @@ impl Router {
                 .store
                 .read(|s| s.get_command(&admission.command.id))?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "worktree command missing"))?;
-            if command.state == CommandState::Applied {
-                return Ok(());
-            }
             if command.state.is_terminal() {
-                let result = command
-                    .outcome
-                    .as_ref()
-                    .map(|v| v.get("result").unwrap_or(v));
+                // Settled observations wait in the Inbox, not on the resource retry timer.
+                let outcome = command.outcome.as_ref();
+                if command.state == CommandState::Applied
+                    || missing && outcome.is_some_and(|v| v["stage"] == "removal")
+                {
+                    return Ok(());
+                }
+                let result = outcome.map(|v| v.get("result").unwrap_or(v));
                 let code = result
                     .and_then(|v| v["code"].as_str())
                     .and_then(ErrorCode::decode_wire)

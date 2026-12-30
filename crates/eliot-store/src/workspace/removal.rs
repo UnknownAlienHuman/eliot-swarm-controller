@@ -182,14 +182,13 @@ impl Store {
         let Some(marker) = &workspace.outcome else {
             return Ok(None);
         };
-        let failure = Self::failed_worktree_removal_on(
+        Self::failed_worktree_removal_on(
             &self.connection,
             parse_agent_id(&workspace.agent)?,
             workspace.target_generation,
             &workspace.start_command_id,
             marker,
-        )?;
-        Ok(failure.map(|RetainedRemoval::CheckGit(id)| id))
+        )
     }
 
     pub(crate) fn failed_worktree_removal_on(
@@ -198,11 +197,10 @@ impl Store {
         generation: i64,
         start: &str,
         marker: &Value,
-    ) -> Result<Option<RetainedRemoval>> {
+    ) -> Result<Option<String>> {
         // Older markers omit the two scope fields. Never ignore a mismatch.
         let receipt = core::WorkspaceMarker::read(marker);
-        if receipt.result["state"] != "failed" || !receipt.matches_removal_scope(start, generation)
-        {
+        if !receipt.matches_removal_scope(start, generation) {
             return Ok(None);
         }
         let Some(id) = receipt.removal_id() else {
@@ -214,14 +212,20 @@ impl Store {
         let cmd = record.command;
         let exact = record.target == Some(agent)
             && cmd.verb == "worktree.remove"
-            && cmd.state == CommandState::Failed
             && removal_target(&cmd) == Some(generation);
-        let uncertain = receipt.failure_may_have_effect()
-            || cmd
-                .outcome
-                .as_ref()
-                .is_some_and(worktree_failure_may_have_effect);
-        Ok((exact && uncertain).then_some(RetainedRemoval::CheckGit(cmd.id)))
+        let blocked = match (cmd.state, receipt.result["state"].as_str()) {
+            (CommandState::Interrupted, Some("unknown")) => true,
+            (CommandState::Failed, Some("failed")) => {
+                receipt.failure_may_have_effect()
+                    || cmd
+                        .outcome
+                        .as_ref()
+                        .is_some_and(worktree_failure_may_have_effect)
+                    || (cmd.args["observe_missing"] == true && receipt.result["where"].is_string())
+            }
+            _ => false,
+        };
+        Ok((exact && blocked).then_some(cmd.id))
     }
 }
 

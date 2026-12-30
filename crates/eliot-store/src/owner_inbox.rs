@@ -1545,12 +1545,11 @@ fn project_worktree_receipts(
     items: &mut dyn OwnerInboxItemSink,
     bindings: &[&dyn ToSql],
 ) -> eliot_core::Result<()> {
-    use crate::workspace::RetainedRemoval;
     let mut stmt = projection_query(
         db,
         "SELECT w.agent, w.target_generation, w.updated_at, w.repo_path, w.worktree_path,
                 w.requested_branch, json_extract(c.value,'$.checkpoint_ref'), w.outcome, c.value IS NULL,
-                CASE WHEN w.phase='ready' THEN w.start_command_id END
+                CASE WHEN w.phase<>'removed' THEN w.start_command_id END
          FROM workspaces w JOIN agents a ON a.id = w.agent
          LEFT JOIN json_each(a.legacy_work,'$.checkpoints') c
              ON json_extract(c.value,'$.generation') = w.target_generation
@@ -1563,9 +1562,9 @@ fn project_worktree_receipts(
                             json_extract(w.outcome,'$.last_available_git_observation.dirty_digest')
                          OR json_extract(w.outcome,'$.work_in_git.head') IS NOT
                             json_extract(w.outcome,'$.last_available_git_observation.head')))))
-            OR (w.phase = 'ready' AND json_valid(w.outcome)
+            OR (w.phase IN ('ready','unknown') AND json_valid(w.outcome)
                 AND json_extract(w.outcome,'$.stage') = 'removal'
-                AND json_extract(w.outcome,'$.result.state') = 'failed'))",
+                AND json_extract(w.outcome,'$.result.state') IN ('failed','unknown')))",
         "w.agent = ?1 AND w.target_generation = ?2",
         bindings,
     )?;
@@ -1606,11 +1605,10 @@ fn project_worktree_receipts(
                 items.push(held);
                 continue;
             }
-            let id = match crate::Store::failed_worktree_removal_on(
-                db, agent, generation, &start, &outcome,
-            )? {
-                Some(RetainedRemoval::CheckGit(id)) => id,
-                None => continue,
+            let Some(id) =
+                crate::Store::failed_worktree_removal_on(db, agent, generation, &start, &outcome)?
+            else {
+                continue;
             };
             let mut blocked = item(
                 OwnerInboxKind::Stuck,
@@ -1622,15 +1620,18 @@ fn project_worktree_receipts(
                 None,
                 vec![action("inspect", "command.get", json!({"id": id}))],
             );
-            let code = outcome["result"]["code"].as_str().unwrap_or("failed");
-            blocked.detail = Some(format!(
-                "Cleanup failed ({code}) and may have changed the working folder. Verify the branch and save any changes before removing it manually."
-            ));
+            let result = &outcome["result"];
+            let cause = result["message"]
+                .as_str()
+                .or_else(|| result["code"].as_str())
+                .unwrap_or("Cleanup failed");
+            blocked.detail = Some(format!("{branch}: {cause}"));
             blocked.instructions = Some(format!(
-                "Inspect swarm cmd show {id}, the archive ref, branch and worktree registration before any further removal."
+                "Run swarm cmd show {id}. Locate the original repository (recorded at {repo}). Verify the branch tip and archive ref, then check {worktree} with git worktree list --porcelain. Preserve any work before further cleanup."
             ));
             blocked.blocks_work = true;
-            blocked.outcome_unknown = true;
+            blocked.outcome_unknown =
+                result["state"] == "unknown" || outcome["native_git_write_dispatched"] != false;
             items.push(blocked);
             continue;
         }

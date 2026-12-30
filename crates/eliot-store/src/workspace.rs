@@ -10,11 +10,6 @@ mod queries;
 mod recovery;
 mod removal;
 
-/// Read-only classification of the exact retained Workspace refusal.
-pub(super) enum RetainedRemoval {
-    CheckGit(String),
-}
-
 pub(super) use checkout::{checkout_target_matches, native_branch_checkout};
 pub(super) use git_effect::{
     preserve_native_git_write_marker, preserve_workspace_stop_id,

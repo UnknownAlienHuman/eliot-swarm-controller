@@ -1,8 +1,8 @@
 //! Prepare worktree removal and history retirement, and verify their outcomes.
 
 use super::repository::{
-    Repository, Subject, WorkspaceGit, absent, branch_ref, destination_path, git_path_matches,
-    path_text, problem, separate_target, verify_source_common_dir,
+    Repository, Subject, WorkspaceGit, WorktreeEntry, absent, branch_ref, destination_path,
+    git_path_matches, metadata_line, path_text, problem, separate_target, verify_source_common_dir,
 };
 use crate::git_monitor::{GitBinding, canonical_root, git_path_argument};
 use crate::platform::script_file::{Directory, cleanup::remove_dir_all};
@@ -25,6 +25,54 @@ pub(crate) enum RemovalBranch<'a> {
     Retained,
     At(&'a str),
     Absent,
+}
+
+pub(crate) fn require_managed_cleanup_path(data_root: &Path, path: &Path) -> Result<()> {
+    let path = destination_path(&path_text(path)?)?;
+    let root = destination_path(&path_text(&data_root.join("worktrees"))?)?;
+    if path == root || !path.starts_with(&root) {
+        return Err(problem(
+            ErrorCode::WorktreeRootForeign,
+            "worktree is outside this daemon's managed root",
+        ));
+    }
+    Ok(())
+}
+
+// Git omits entries with a broken gitdir. For duplicate checkout names it
+// appends a number; a listed neighbour's backlink is not our registration.
+fn require_no_hidden_admin(common: &Path, target: &Path, listed: &[WorktreeEntry]) -> Result<()> {
+    let registry = common.join("worktrees");
+    if absent(&registry)? {
+        return Ok(());
+    }
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let unreadable = |_| {
+        problem(
+            ErrorCode::Unavailable,
+            "cannot read Git worktree admin directory",
+        )
+    };
+    for entry in fs::read_dir(registry).map_err(unreadable)? {
+        let admin = entry.map_err(unreadable)?;
+        if admin
+            .file_name()
+            .to_string_lossy()
+            .strip_prefix(name.as_ref())
+            .is_some_and(|suffix| suffix.bytes().all(|b| b.is_ascii_digit()))
+            && !metadata_line(&admin.path().join("gitdir")).is_ok_and(|link| {
+                listed
+                    .iter()
+                    .any(|other| git_path_matches(Path::new(&link), &other.path.join(".git")))
+            })
+        {
+            return Err(problem(
+                ErrorCode::CustodyUnproven,
+                "Git omitted the worktree but its admin directory remains; check the gitdir backlink",
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl WorkspaceGit {
@@ -81,26 +129,6 @@ impl WorkspaceGit {
         expected_tip: Option<&str>,
         deadline: Instant,
     ) -> Result<Option<MissingWorktreeRemoval>> {
-        match self
-            .inspect_missing_remove(preparation, expected_tip, deadline)
-            .await?
-        {
-            Some((_, Some(_))) => Err(problem(
-                ErrorCode::CustodyUnproven,
-                "missing worktree still has a Git registration; no checkout removal was attempted",
-            )),
-            other => Ok(other.map(|(missing, _)| missing)),
-        }
-    }
-
-    // Only offline stand teardown can finish removing a stale registration.
-    // Ordinary Workspace removal must not dispatch Git for an absent path.
-    async fn inspect_missing_remove(
-        &self,
-        preparation: &WorkspacePreparation,
-        expected_tip: Option<&str>,
-        deadline: Instant,
-    ) -> Result<Option<(MissingWorktreeRemoval, Option<Repository>)>> {
         let path = Path::new(&preparation.worktree_path);
         let Some(parent) = observe_worktree_absence(path)? else {
             return Ok(None);
@@ -130,9 +158,10 @@ impl WorkspaceGit {
             .iter()
             .filter(|entry| git_path_matches(&entry.path, &target));
         let Some(entry) = matches.next() else {
+            require_no_hidden_admin(&source.common_dir, &target, &entries)?;
             confirm_missing_source(preparation, missing_source_parent.as_ref())?;
             confirm_worktree_absence(path, &parent)?;
-            return Ok(Some((MissingWorktreeRemoval { parent, branch_tip }, None)));
+            return Ok(Some(MissingWorktreeRemoval { parent, branch_tip }));
         };
         if entry.locked {
             return Err(problem(
@@ -157,12 +186,10 @@ impl WorkspaceGit {
                 "missing worktree registration and retained branch tip disagree",
             ));
         }
-        confirm_missing_source(preparation, missing_source_parent.as_ref())?;
-        confirm_worktree_absence(path, &parent)?;
-        Ok(Some((
-            MissingWorktreeRemoval { parent, branch_tip },
-            Some(source),
-        )))
+        Err(problem(
+            ErrorCode::CustodyUnproven,
+            "missing worktree still has a Git registration; no checkout removal was attempted",
+        ))
     }
     #[expect(
         clippy::disallowed_types,
@@ -254,9 +281,8 @@ impl WorkspaceGit {
                 "worktree path still exists after removal",
             ));
         };
-        if self
-            .entries(&source.root, None)
-            .await?
+        let entries = self.entries(&source.root, None).await?;
+        if entries
             .iter()
             .any(|entry| git_path_matches(&entry.path, &target))
         {
@@ -265,6 +291,7 @@ impl WorkspaceGit {
                 "workspace removal is incomplete; no repair or replay was attempted",
             ));
         }
+        require_no_hidden_admin(&source.common_dir, &target, &entries)?;
         let branch_tip = self
             .branch_oid(&source.root, &preparation.requested_branch, None)
             .await?;
