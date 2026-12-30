@@ -109,15 +109,6 @@ pub struct EventActor<C, S> {
     status: watch::Receiver<S>,
 }
 
-impl<C, S> Clone for EventActor<C, S> {
-    fn clone(&self) -> Self {
-        Self {
-            control: self.control.clone(),
-            status: self.status.clone(),
-        }
-    }
-}
-
 impl<C: Send + 'static, S: Send + Sync + 'static> EventActor<C, S> {
     pub fn spawn<F>(
         capacity: usize,
@@ -127,37 +118,14 @@ impl<C: Send + 'static, S: Send + Sync + 'static> EventActor<C, S> {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        Self::spawn_with_actor(capacity, initial, |_, controls, status| {
-            run(controls, status)
-        })
-    }
-
-    pub fn spawn_with_actor<F>(
-        capacity: usize,
-        initial: S,
-        run: impl FnOnce(Self, mpsc::Receiver<C>, watch::Sender<S>) -> F,
-    ) -> Self
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
         let (control, controls) = mpsc::channel(capacity);
         let (status_tx, status) = watch::channel(initial);
-        let actor = Self { control, status };
-        tokio::spawn(run(actor.clone(), controls, status_tx));
-        actor
+        tokio::spawn(run(controls, status_tx));
+        Self { control, status }
     }
 
     pub fn watch(&self) -> &watch::Receiver<S> {
         &self.status
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.control.is_closed()
-    }
-
-    /// Internal notifications wait for admission while the event consumer is open.
-    pub async fn deliver(&self, event: C) {
-        let _ = self.control.send(event).await;
     }
 
     pub async fn call<T>(&self, build: impl FnOnce(oneshot::Sender<T>) -> C) -> Result<T> {

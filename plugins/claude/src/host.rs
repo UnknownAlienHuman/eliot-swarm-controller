@@ -1,2405 +1,582 @@
+mod launch;
 mod task;
 
 use crate::{
-    events::{
-        self, CompactEnd, CompactionOutcome, EventConfig, EventHandle, EventStatus, TurnOutcome,
-    },
-    native::{
-        ClaudeClient, ClaudeMcpConfigFile, ClaudeProcess,
-        types::{InitializeReadback, OutboundUserInput, OutboundUserMessage},
-    },
+    events::{Events, Reply, Source},
+    native::{ClaudeMcpConfigFile, ClaudeProcess},
 };
-use eliot_core::{Error, InjectPoint, McpPolicy, Result, SecretPolicy};
-use eliot_core::{ErrorCode, ExecutionScope, TaskAttemptStartParams};
-use eliot_plugin::peer::{
-    RuntimeAttachment,
-    journal::{self, Binding, Journal},
-};
+use eliot_core::{CommandScope, Error, ErrorCode, ExecutionScope, Result, TaskAttemptStartParams};
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
-    InitializeParams, MAX_TEXT_BYTES, Peer, PeerClient, PluginManifest, RpcRequest,
-    native_cli::WORKER_SWARM_MCP_SERVER_NAME,
-    native_transport::NativeLaunch,
-    protocol::stream_sources,
-    session::{
-        self, StartEffectiveReadback, StartRequestedPlan, agent_resume_subject,
-        attach_reply_diagnostics, begin_stop, contextual_error, decode, ensure_dedicated_reader,
-        ensure_fresh_start, ensure_no_start_input, frozen_start_profile, frozen_start_program,
-        frozen_start_workspace, initialize_fields_valid, native_no_write, not_initialized,
-        optional_profile_text, register_native_process, rejected_control, request_reply_ids,
-        start_effective_readback, start_ready_result, start_requested_plan, unknown_control,
-        unknown_snapshot, validate_binding, validate_identity, validate_source_plan,
-        with_claimed_context,
+    InitializeParams, Peer, PeerClient, PluginManifest, RpcRequest,
+    peer::{
+        RuntimeAttachment,
+        journal::{Binding, Journal},
     },
-    skill,
-    start_classification::{StartPoint, format_start_reason, start_failure},
+    protocol::stream_sources,
+    session::{self, decode, rejected_control},
+    start_classification::{StartPoint, start_failure},
 };
-use serde_json::{Map as JsonMap, Value, json};
-use std::{
-    collections::BTreeMap,
-    ffi::OsString,
-    path::{Path, PathBuf},
-};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::Path};
 use tokio::{sync::mpsc, time::Instant};
 
-const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) fn deadline() -> Instant {
+    Instant::now() + session::EVENT_DEADLINE
+}
 
-// The daemon gives agent.command 30 s. Share one shorter budget across the
-// input write and association, leaving time to return the actual native cause.
-const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
-
-#[derive(Default)]
 struct ClaudePlugin {
     runtime: Option<(Binding, RuntimeAttachment)>,
-    start_digest: Option<[u8; 32]>,
-    start_response: Option<Value>,
-    initialized: Option<Initialized>,
-    session: Option<AgentSession>,
-    failed_start: Option<FailedStart>,
+    initialized: Option<InitializeParams>,
+    session: Option<Session>,
 }
 
-struct Initialized {
-    store_root: Option<String>,
-    protocol: eliot_plugin::protocol::PluginProtocolVersion,
-    credential: String,
-    instance_dir: String,
-}
-
-enum FailedStart {
-    AwaitingRetirement,
-    Exited,
-}
-
-const INHERIT_MCP_CHECK: &str = "plugin.claude.start.plan.inherit_mcp";
-
-enum StartPhase {
-    Plan,
-    McpConfig,
-    OwnerRules,
-    Skill,
-    Spawn,
-    PostSpawn,
-}
-
-struct PhaseFailure {
-    phase: StartPhase,
-    error: Box<Error>,
-}
-
-impl PhaseFailure {
-    /// Describe Claude's launch boundary. Runtime settles the command after
-    /// checking its own process custody and output drain.
-    fn report(self, params: &AgentStartParams) -> Result<Value> {
-        let mut error = *self.error;
-        let (phase, what) = match self.phase {
-            StartPhase::Plan => ("plan", "Claude start refused pre-spawn"),
-            StartPhase::McpConfig => ("mcp_config", "Claude MCP config could not be prepared"),
-            StartPhase::OwnerRules => ("owner_rules", "Claude owner rules could not be prepared"),
-            StartPhase::Skill => ("skill", "Claude skill root is unavailable"),
-            StartPhase::Spawn => ("spawn", "Claude CLI failed to spawn"),
-            StartPhase::PostSpawn => {
-                return start_failure(
-                    params,
-                    "claude",
-                    "post_spawn",
-                    StartPoint::AfterDispatch,
-                    error,
-                    None,
-                    None,
-                );
-            }
-        };
-        let point = if matches!(self.phase, StartPhase::Spawn) {
-            StartPoint::SpawnRefused
-        } else {
-            StartPoint::BeforeSpawn
-        };
-        let mut reason = format_start_reason(
-            what,
-            error.code.as_str(),
-            "no native process was spawned by this generation",
-        );
-        if error.failure_where.as_deref() == Some(INHERIT_MCP_CHECK) {
-            reason.push_str(
-                ". Set mcp = \"minimal\" in the Claude profile, or start an ad-hoc Claude chat",
-            );
-        }
-        if error.origin.is_none() && !matches!(self.phase, StartPhase::Plan) {
-            error = error.with_origin(
-                eliot_core::FailureOrigin::Environment,
-                "native executable or private file preparation failed",
-            );
-        }
-        start_failure(
-            params,
-            "claude",
-            phase,
-            point,
-            error.with_message(reason),
-            None,
-            None,
-        )
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SessionPhase {
-    Ready,
-    Unknown,
-    Stopped,
-}
-
-/// Identity gate and retained-session binding shared by snapshot and stop.
-fn retained_session<'a>(
-    slot: &'a mut Option<AgentSession>,
-    agent_id: &str,
-    generation: i64,
-    command_id: &str,
-) -> Result<&'a mut AgentSession> {
-    validate_identity(agent_id, generation, command_id, "Claude")?;
-    let session = slot
-        .as_mut()
-        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Claude Agent session is not retained"))?;
-    validate_binding(
-        &session.agent_id,
-        session.generation,
-        agent_id,
-        generation,
-        "Claude",
-    )?;
-    Ok(session)
-}
-
-struct AgentSession {
-    task: Option<events::TaskSource>,
-    agent_id: String,
-    generation: i64,
-    start_command_id: String,
-    phase: SessionPhase,
-    session_id: Option<String>,
-    native_scope: String,
+struct Session {
     native: ClaudeProcess,
-    // Keep the private per-session MCP config alive with the owned CLI.
-    mcp_config: Option<ClaudeMcpConfigFile>,
-    events: EventHandle,
-    stop_command_id: Option<String>,
-}
-
-fn send_unknown(cause: &str, reason: &str) -> Value {
-    json!({"state": "unknown", "cause": cause, "reason": reason})
-}
-
-/// Validated start inputs: the frozen profile, scoped MCP context, and
-/// minted session id. Built before any spawn; every later start phase reads
-/// from it.
-struct StartPlan {
-    workspace: PathBuf,
-    instance_dir: PathBuf,
-    data_root: PathBuf,
-    swarm_binary: PathBuf,
-    mcp_environment: Vec<(OsString, OsString)>,
-    agent_mcp_url: Option<String>,
-    program: OsString,
-    environment: Vec<(OsString, OsString)>,
-    secrets: Vec<String>,
-    config_dir: Option<String>,
-    credential: String,
-    session_id: String,
-    /// Requested model id, or `None` when the profile omitted it and the
-    /// CLI default applies (`--model` omitted; effective read back from
-    /// initialize/stream).
-    requested_model: Option<String>,
-    requested_permission_mode: Option<String>,
-    /// Frozen Claude Code `--effort` level (closed CLI vocabulary); absent
-    /// keeps the CLI default.
-    requested_effort: Option<String>,
-    inherit_cloud_hostname: Option<String>,
-    requested_mcp_policy: McpPolicy,
-    requested_mcp_allow: Vec<String>,
-    /// Owner MCP entries selected by the frozen `mcp_allow` list, merged
-    /// into the per-run `--mcp-config` file under `--strict-mcp-config`
-    /// with literal strings as `${VAR}` references. Empty unless minimal
-    /// with a non-empty list.
-    allowed_mcp_servers: JsonMap<String, Value>,
-    /// Worker environment values for those references, in file order.
-    /// Empty unless minimal with a non-empty list.
-    allowed_mcp_environment: Vec<(OsString, OsString)>,
-    /// Frozen native-subagent switch: `deny` disables the native subagent
-    /// tool for the session via `--disallowedTools Task`.
-    native_subagents_deny: bool,
-    resume_ref: Option<String>,
-}
-
-enum CloseMode {
-    Rollback,
-    Graceful,
-    Shutdown,
-}
-
-struct TargetEnvironment {
-    variables: Vec<(OsString, OsString)>,
-    secrets: Vec<String>,
-    config_dir: Option<String>,
+    events: Events,
+    config: Option<ClaudeMcpConfigFile>,
+    scope: String,
+    start: String,
+    stop: Option<String>,
 }
 
 pub(crate) async fn run() -> Result<()> {
     Peer::serve_stdio(|requests| run_attached(requests, None)).await
 }
 
+// A single owner serializes commands with stream records. The transport pump
+// routes control replies independently, including during initialize/interrupt.
 pub(crate) async fn run_attached(
     mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
     runtime: Option<(Binding, RuntimeAttachment)>,
 ) -> Result<()> {
     let attachment = runtime.as_ref().map(|(_, attachment)| attachment.clone());
-    let detached = attachment.is_some();
     let mut plugin = ClaudePlugin {
         runtime,
-        ..ClaudePlugin::default()
+        initialized: None,
+        session: None,
     };
-    let mut pending_request = None;
     loop {
-        if matches!(plugin.failed_start, Some(FailedStart::Exited)) {
-            return Ok(());
-        }
-        let request = if let Some(request) = pending_request.take() {
-            Some(request)
-        } else {
-            // After a stop the native exit is expected: keep serving the
-            // retained stop snapshots and the shutdown handshake instead of
-            // retiring the endpoint out from under them.
-            let stopped = plugin
-                .session
-                .as_ref()
-                .is_some_and(|session| session.phase == SessionPhase::Stopped);
-            tokio::select! {
-                biased;
-                loss = RuntimeAttachment::wait_if_detached(attachment.as_ref()) => {
-                    let _ = plugin.shutdown_paths(true).await;
-                    return loss.and(Err(Error::new(ErrorCode::TransportClosed, "Claude Runtime daemon-loss deadline elapsed")));
+        let live = plugin.session.as_mut().filter(|s| s.config.is_some());
+        let (request, client) = tokio::select! {
+            biased;
+            loss = RuntimeAttachment::wait_if_detached(attachment.as_ref()) => {
+                if let Some(session) = &mut plugin.session {
+                    let _ = session.close(true).await;
                 }
-                _ = eliot_plugin::native_lifecycle::wait_for_native_exit(
-                    plugin.session.as_mut().map(|session| &mut session.native.transport)
-                ), if !stopped => {
-                    let session = plugin.session.as_mut().expect("exit requires an owned child");
-                    return eliot_plugin::native_lifecycle::drain_native_exit(
-                        &mut session.native.transport,
-                        async {
-                            session.events.drain_native().await?;
-                            session.events.close().await
-                        },
-                    ).await;
-                }
-                request = requests.recv() => request,
+                return loss;
             }
-        };
-        let Some((request, client)) = request else {
-            break;
-        };
-        if client.is_retired() {
-            if detached {
+            frame = async {
+                match live {
+                    Some(s) => s.native.frames.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let session = plugin.session.as_mut().unwrap();
+                match frame {
+                    Some(frame) => session.events.handle(frame).await?,
+                    None => return session.stream_closed().await,
+                }
                 continue;
             }
-            break;
-        }
-        let compact = eliot_plugin::is_compact_command(&request);
-        let dispatch = Box::pin(plugin.dispatch(&request, &client));
-        let result = if compact {
-            tokio::select! {
-                result = dispatch_compact(&mut requests, dispatch, detached) => result,
-                _ = RuntimeAttachment::wait_if_detached(attachment.as_ref()) => eliot_plugin::SnapshotDispatch::Preempted(None),
-            }
-        } else if request.method == "agent.snapshot" {
-            eliot_plugin::preemptible_snapshot(&mut requests, dispatch).await
-        } else {
-            eliot_plugin::SnapshotDispatch::Ready(dispatch.await)
-        };
-        let result = match result {
-            eliot_plugin::SnapshotDispatch::Ready(result) => result,
-            eliot_plugin::SnapshotDispatch::Preempted(next) => {
-                if compact && let Some(session) = plugin.session.as_ref() {
-                    session.events.abort_compact().await;
+            request = requests.recv() => match request {
+                Some(pair) => pair,
+                None => {
+                    if let Some(session) = &mut plugin.session {
+                        let _ = session.close(true).await;
+                    }
+                    return Err(eliot_plugin::native_lifecycle::input_closed("Claude"));
                 }
-                let Some(next) = next else { break };
-                pending_request = Some(next);
-                let reason = if compact {
-                    "compact was preempted by host control"
-                } else {
-                    "status snapshot was preempted by a host request"
-                };
-                Err(Error::new(ErrorCode::Busy, reason))
             }
         };
-        let shutdown = request.method == "shutdown" && (result.is_ok() || !detached);
-        if client
-            .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
-            .await
-            .is_err()
-            && !detached
-        {
-            break;
+        if client.is_retired() {
+            continue;
+        }
+        let result = match Box::pin(plugin.dispatch(&request, &client)).await {
+            Ok(None) => continue,
+            Ok(Some(value)) => Ok(value),
+            Err(error) => Err(error),
+        };
+        let shutdown = request.method == "shutdown" && (result.is_ok() || attachment.is_none());
+        let result = if let Some(session) = &plugin.session {
+            session::attach_reply_diagnostics(
+                result,
+                &request.method,
+                "Claude",
+                |e| session.native.client().diagnostic_error(e),
+                |_| Error::new(ErrorCode::Unknown, ""),
+            )
+        } else {
+            result
+        };
+        let sent = client.respond(request.id, result, deadline()).await;
+        if attachment.is_none() {
+            sent?;
         }
         if shutdown {
             return Ok(());
         }
     }
-
-    let _ = plugin.shutdown_paths(true).await;
-    Err(eliot_plugin::native_lifecycle::input_closed("Claude"))
-}
-
-/// Keep the exact compact waiter live across unrelated requests. Only
-/// Stop, Shutdown, Interrupt or peer loss can preempt the native wait.
-async fn dispatch_compact(
-    requests: &mut mpsc::Receiver<(RpcRequest, PeerClient)>,
-    dispatch: impl Future<Output = Result<Value>>,
-    detached: bool,
-) -> eliot_plugin::SnapshotDispatch<Result<Value>, (RpcRequest, PeerClient)> {
-    use eliot_plugin::{ControlPoll, SnapshotDispatch};
-    let mut dispatch = std::pin::pin!(dispatch);
-    loop {
-        match eliot_plugin::poll_control(requests, dispatch.as_mut(), |(request, _)| {
-            eliot_plugin::is_control_request(request)
-        })
-        .await
-        {
-            ControlPoll::Ready(result) => return SnapshotDispatch::Ready(result),
-            ControlPoll::Preempted(next) => return SnapshotDispatch::Preempted(next),
-            ControlPoll::Busy((other, client)) => {
-                let busy = Error::new(
-                    ErrorCode::Busy,
-                    "plugin is busy with compaction; retry the request",
-                );
-                if client
-                    .respond(other.id, Err(busy), Instant::now() + RPC_TIMEOUT)
-                    .await
-                    .is_err()
-                    && !detached
-                {
-                    return SnapshotDispatch::Preempted(None);
-                }
-            }
-        }
-    }
 }
 
 impl ClaudePlugin {
-    async fn dispatch(&mut self, request: &RpcRequest, client: &PeerClient) -> Result<Value> {
-        let method = request.method.as_str();
-        if self
+    fn init(&self) -> Result<&InitializeParams> {
+        self.initialized
+            .as_ref()
+            .ok_or_else(|| session::not_initialized("Claude"))
+    }
+
+    async fn dispatch(&mut self, r: &RpcRequest, client: &PeerClient) -> Result<Option<Value>> {
+        let raw = &r.params;
+        let method = r.method.as_str();
+        let task = self
             .runtime
             .as_ref()
-            .is_some_and(|(binding, _)| matches!(binding.scope, ExecutionScope::TaskAttempt { .. }))
+            .is_some_and(|(b, _)| matches!(b.scope, ExecutionScope::TaskAttempt { .. }));
+        if task
             && !matches!(method, "initialize" | "runtime.start_readback" | "shutdown")
             && !method.starts_with("task.")
         {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
-                "Agent RPC cannot address a Claude Task Attempt",
+                "Agent command cannot address a Claude Task",
             ));
         }
-        if matches!(
-            method,
-            "model.list" | "native.turn_evidence" | "native.delete"
-        ) {
-            ensure_dedicated_reader(
-                self.session.is_some() || self.failed_start.is_some(),
-                "Claude",
-                method,
-            )?;
-        }
-        let result = match method {
-            "initialize" => self.initialize(&request.params),
-            "quota.read" => Err(Error::new(
-                ErrorCode::Unsupported,
-                "Claude does not provide read-only quota readback",
-            )),
-            "model.list" => self.model_list(&request.params).await,
-            "agent.validate_start" => self.validate_start(&request.params),
-            "agent.start" | "task.start" => Box::pin(self.start(request, client)).await,
-            "runtime.start_readback" | "task.start_readback" => self.start_readback(request),
-            "task.initial_send" | "task.initial_readback" | "task.turn_control" => {
-                self.task_dispatch(request).await
-            }
-            "agent.command" => self.command(request).await,
-            "agent.snapshot" => self.snapshot(&request.params).await,
-            "native.turn_evidence" => crate::history::read(&request.params).await,
-            "native.delete" => crate::history::delete(&request.params).await,
-            "agent.stop" => self.stop(&request.params).await,
-            "shutdown" => self.shutdown(&request.params).await,
-            _ => Err(Error::new(
-                ErrorCode::Unsupported,
-                "Claude plugin method is not implemented",
-            )),
-        };
-        self.post_process(&request.method, result)
-    }
-
-    /// Redact and attach diagnostics to one reply.
-    fn post_process(&self, method: &str, result: Result<Value>) -> Result<Value> {
-        let Some(session) = self.session.as_ref() else {
-            return result;
-        };
-        attach_reply_diagnostics(
-            result,
-            method,
-            "Claude",
-            |error| session.native.client().diagnostic_error(error),
-            |_| Error::new(ErrorCode::Unknown, ""),
-        )
-    }
-
-    async fn model_list(&self, raw: &Value) -> Result<Value> {
-        let initialized = self
-            .initialized
-            .as_ref()
-            .ok_or_else(|| not_initialized("Claude"))?;
-        crate::native::models::read(raw, Path::new(&initialized.instance_dir)).await
-    }
-
-    fn initialize(&mut self, raw: &Value) -> Result<Value> {
-        let params: InitializeParams = decode(raw, "Claude plugin initialize params are invalid")?;
-        let protocol = params.select_protocol()?;
-        if !initialize_fields_valid(&params) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Claude plugin initialize requires a private instance directory, and credential",
-            ));
-        }
-        if let Some(existing) = &self.initialized {
-            if existing.protocol != protocol
-                || existing.credential != params.credential
-                || existing.instance_dir != params.instance_dir
-                || existing.store_root != params.store_root
-            {
-                return Err(Error::new(
-                    ErrorCode::BadState,
-                    "Claude plugin is already initialized for another instance",
-                ));
-            }
-        } else {
-            self.initialized = Some(Initialized {
-                store_root: params.store_root,
-                protocol,
-                credential: params.credential,
-                instance_dir: params.instance_dir,
-            });
-        }
-        serde_json::to_value(claude_manifest().with_protocol(protocol)).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "Claude plugin manifest could not be encoded",
-            )
-        })
-    }
-
-    /// Validate the frozen profile and freeze the start inputs. No spawn yet:
-    /// every `profile_error` returns before any native process exists.
-    fn plan_start(
-        &self,
-        params: &AgentStartParams,
-        task: Option<&TaskAttemptStartParams>,
-    ) -> Result<StartPlan> {
-        let initialized = self
-            .initialized
-            .as_ref()
-            .ok_or_else(|| not_initialized("Claude"))?;
-        ensure_no_start_input(params, "Claude")?;
-        let resume_subject = if let Some(task) = task {
-            session::task_resume_subject(task)
-        } else {
-            validate_source_plan(
-                "Claude",
-                &["session", "turn", "message", "request", "tool"],
-                params.source_plan.as_ref(),
-            )?;
-            agent_resume_subject(params, "Claude")?
-        };
-        let profile = frozen_start_profile(params, "Claude", "claude")?;
-        // An omitted model omits `--model` so the CLI default applies; the
-        // effective model is read back from initialize/stream. Requested
-        // stays absent separately from the effective readback. A resume
-        // running under an inherited `configure` overlay realigns to the
-        // overlay's effective model instead of the frozen snapshot.
-
-        // The daemon freezes the closed CLI permission-mode vocabulary here;
-        // unset means the CLI-default posture.
-        let requested_permission_mode =
-            optional_profile_text(profile, "permission_mode", "Claude")?;
-        let eliot_plugin::session::FrozenLaunchModel {
-            model: requested_model,
-            effort: requested_effort,
-        } = eliot_plugin::session::FrozenLaunchModel::read(
-            profile,
-            params.model_override.as_deref(),
-            "Claude",
-        )?;
-        // Frozen worker MCP policy: inherit keeps the normal MCP precedence,
-        // minimal is enforced with the installed `--strict-mcp-config` flag.
-        let requested_mcp_policy = McpPolicy::parse_snapshot(profile).map_err(|error| {
-            Error::new(ErrorCode::ProfileError, format!("Claude {}", error.message))
-        })?;
-        let requested_mcp_allow =
-            eliot_core::parse_snapshot_allow_list(profile).map_err(|error| {
-                Error::new(ErrorCode::ProfileError, format!("Claude {}", error.message))
-            })?;
-        let native_subagents_deny =
-            profile.get("native_subagents").and_then(Value::as_str) != Some("allow");
-        let workspace = frozen_start_workspace(params, "Claude")?;
-        let program = frozen_start_program(profile, "Claude")?;
-        let TargetEnvironment {
-            variables: mut environment,
-            mut secrets,
-            config_dir,
-        } = target_environment(params.target_environment.as_ref(), profile.get("pass_env"))?;
-        let (mcp_environment, data_root) = if let Some(task) = task {
-            // A background completion can start a turn outside the Task input journal.
-            environment.push(("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS".into(), "1".into()));
-            secrets.push(task.task_credential.clone());
-            let identity = vec![
-                (
-                    "ELIOT_TASK_CREDENTIAL".into(),
-                    task.task_credential.as_str().into(),
-                ),
-                (
-                    "ELIOT_TASK_DATA_SCOPE".into(),
-                    task.task_data_scope.as_str().into(),
-                ),
-            ];
-            // Never let an uncredentialed shell CLI fall back to Owner authority.
-            environment.push(("ELIOT_SHELL_IDENTITY_DISABLED".into(), "1".into()));
-            if profile
-                .get("pass_agent_identity_to_shell")
-                .and_then(Value::as_bool)
-                != Some(false)
-            {
-                environment.extend_from_slice(&identity);
-                environment.push(("ELIOT_HOME".into(), task.task_data_root.as_str().into()));
-            }
-            (identity, PathBuf::from(&task.task_data_root))
-        } else {
-            let mcp_environment = session::agent_mcp_environment(
-                params.mcp_environment.as_ref(),
-                &params.agent_id,
-                params.generation,
-                "Claude",
-            )?;
-            secrets.extend(mcp_environment.secrets.iter().cloned());
-            let data_root = ClaudeMcpConfigFile::require_agent_data_root(
-                &mcp_environment.variables,
-                &params.agent_id,
-                params.generation,
-            )?;
-            (mcp_environment.variables, data_root)
-        };
-        check_effort_override(requested_effort.as_deref(), &environment)?;
-        let instance_dir = PathBuf::from(&initialized.instance_dir);
-        if !instance_dir.is_absolute() || !instance_dir.is_dir() {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Claude MCP registration requires its private instance directory",
-            ));
-        }
-        let swarm_binary = std::env::current_exe().map_err(|_| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                "could not locate the current Eliot executable for Claude MCP",
-            )
-        })?;
-        if !swarm_binary.is_file() {
-            return Err(Error::new(
-                ErrorCode::PlatformIo,
-                "the current Eliot executable for Claude MCP is unavailable",
-            ));
-        }
-        let inherit_cloud_hostname = if requested_mcp_policy == McpPolicy::Inherit {
-            let hostname = eliot_core::parse_snapshot_cloud_hostname(profile);
-            crate::owner_scan::refuse_owner_mcp_sources(
-                &workspace,
-                config_dir.as_deref(),
-                environment.iter().find_map(|(name, value)| {
-                    name.eq_ignore_ascii_case("ENABLE_CLAUDEAI_MCP_SERVERS")
-                        .then(|| value.to_str())
-                        .flatten()
-                }),
-                &swarm_binary,
-                hostname.as_deref(),
-            )
-            .map_err(|error| error.with_where(INHERIT_MCP_CHECK))?;
-            hostname
-        } else {
-            None
-        };
-        // Selective inclusion for minimal: the named owner entries resolve
-        // against the user-level owner Claude MCP sources. Literal entry
-        // strings ride the worker environment as `${VAR}` references in the
-        // per-run config, so `--strict-mcp-config` admits exactly the Swarm
-        // server plus the allowed set; owner-written `${VAR}` strings stay
-        // verbatim. An unknown name fails closed here, like the other
-        // selective-inclusion harnesses.
-        let allowed =
-            if requested_mcp_policy == McpPolicy::Minimal && !requested_mcp_allow.is_empty() {
-                crate::owner_scan::allowed_owner_mcp_servers(
-                    &workspace,
-                    config_dir.as_deref(),
-                    &requested_mcp_allow,
-                    swarm_binary.to_str(),
-                    eliot_core::parse_snapshot_cloud_hostname(profile).as_deref(),
-                )
-                .map_err(|error| {
-                    let message = format!("Claude {}", error.message);
-                    error.with_message(message)
-                })?
-            } else if !requested_mcp_allow.is_empty() {
-                return Err(Error::new(
-                    ErrorCode::ProfileError,
-                    "Claude mcp_allow requires mcp = \"minimal\"",
-                ));
-            } else {
-                crate::owner_scan::AllowedMcp::default()
-            };
-        let allowed_mcp_servers = allowed.servers;
-        let allowed_mcp_environment: Vec<(OsString, OsString)> = allowed
-            .environment
-            .iter()
-            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
-            .collect();
-        secrets.extend(allowed.secrets);
-        secrets.push(initialized.credential.clone());
-        if let Some(subject) = resume_subject.as_ref()
-            && subject.native_scope != crate::history::claude_scope(config_dir.as_deref())
-        {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Claude resume subject is outside the authenticated native scope",
-            ));
-        }
-        // Fresh: Eliot mints the session id and pre-assigns it; SessionStart
-        // hook lines carry it before any input, so no `start_requires_input`.
-        // Resume: the CLI continues the exact retained session id; the old
-        // prompt is never resent.
-        let session_id = match resume_subject.as_ref() {
-            Some(subject) => subject.native_ref.clone(),
-            None => new_uuid(),
-        };
-        let resume_ref = resume_subject.map(|subject| subject.native_ref);
-        let agent_mcp_url = params.agent_mcp_url.clone().filter(|_| {
-            !proxy_configured(&environment)
-                && crate::owner_scan::agent_http_allowed(&workspace, config_dir.as_deref())
-        });
-        Ok(StartPlan {
-            workspace,
-            instance_dir,
-            data_root,
-            swarm_binary,
-            mcp_environment,
-            agent_mcp_url,
-            program,
-            environment,
-            secrets,
-            config_dir,
-            credential: initialized.credential.clone(),
-            session_id,
-            requested_model,
-            requested_permission_mode,
-            requested_effort,
-            inherit_cloud_hostname,
-            requested_mcp_policy,
-            requested_mcp_allow,
-            allowed_mcp_servers,
-            allowed_mcp_environment,
-            native_subagents_deny,
-            resume_ref,
-        })
-    }
-
-    /// Before readiness, terminate and drain without publishing session.ended.
-    /// Keep the owned session if retirement cannot be proved.
-    async fn reject_start(
-        &mut self,
-        mut session: AgentSession,
-        params: &AgentStartParams,
-        plan: &StartPlan,
-        phase: &str,
-        error: Error,
-    ) -> Result<Value> {
-        let pid = session.native.pid();
-        if terminate_session(&mut session, CloseMode::Rollback)
-            .await
-            .is_err()
-        {
-            self.session = Some(session);
-            let message = format!(
-                "{}; Claude CLI cleanup is unconfirmed before readiness",
-                error.message
-            );
-            return Err(contextual_error(error, ErrorCode::Unknown, message));
-        }
-        self.failed_start = Some(FailedStart::Exited);
-        let status = session.events.status();
-        let subject = status
-            .session_id
-            .as_deref()
-            .filter(|id| *id == plan.session_id)
-            .map(|id| (session.native_scope.as_str(), id));
-        start_failure(
-            params,
-            "claude",
-            phase,
-            StartPoint::AfterDispatch,
-            session.native.client().diagnostic_error(error),
-            subject,
-            pid,
-        )
-    }
-
-    async fn read_effective_profile(session: &AgentSession, plan: &StartPlan) -> Result<Value> {
-        let callback_id = session.events.hook_callback_id().to_owned();
-        let readback = session
-            .native
-            .client()
-            .control(
-                "initialize",
-                if session.task.is_some() {
-                    json!({})
-                } else {
-                    json!({
-                        "hooks": {
-                            "PreToolUse": [{
-                                "hookCallbackIds": [callback_id.clone()],
-                                "timeout": events::TOOL_HOOK_TIMEOUT_SECONDS,
-                            }],
-                            "PostToolUse": [{
-                                "hookCallbackIds": [callback_id.clone()],
-                                "timeout": events::TOOL_HOOK_TIMEOUT_SECONDS,
-                            }],
-                            "PostToolUseFailure": [{
-                                "hookCallbackIds": [callback_id],
-                                "timeout": events::TOOL_HOOK_TIMEOUT_SECONDS,
-                            }]
-                        }
-                    })
-                },
-                Instant::now() + RPC_TIMEOUT,
-            )
-            .await
-            .map_err(|error| setter_error(error, "initialize"))?;
-        let readback: InitializeReadback = serde_json::from_value(readback).map_err(|_| {
-            Error::new(
-                ErrorCode::ProfileError,
-                "Claude initialize readback did not match its envelope",
-            )
-        })?;
-        let catalogue_omits_model = plan
-            .requested_model
-            .as_deref()
-            .is_some_and(|model| claude_model_selection(&readback, model).catalogue_omits_model());
-        if readback.session_state.as_deref() != Some("idle") {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Claude initialize did not report an idle session",
-            ));
-        }
-        // Resume realigns the retained session with the frozen profile. The
-        // initialize idle readback above is only the preflight: the old
-        // generation is terminal by Eliot's own Store gates (admission refuses
-        // resume on a live generation and dispatch rechecks it), never by
-        // this readback alone.
-        let mut effective_mode = readback.current_permission_mode.clone();
-        if plan.resume_ref.is_some() {
-            effective_mode = realign_resumed_settings(
-                session.native.client(),
-                plan.requested_model.as_deref(),
-                plan.requested_permission_mode.as_deref(),
-                effective_mode.clone(),
-            )
-            .await?;
-        }
-        if session.task.is_none() && readback.hooks_applied != Some(true) {
-            return Err(Error::new(
-                ErrorCode::ProfileError,
-                "Claude initialize did not apply the registered tool callbacks",
-            ));
-        }
-        // The CLI does not report the serving model at initialize. Only an
-        // actual native assistant record supplies the effective model.
-        // Requested vs effective permission mode is reported, never forced:
-        // launching with `manual` reads back `default` on the installed CLI.
-        // initialize itself exposes no MCP inventory record, so the
-        // effective server set stays unknown (null, unverified) at readiness
-        // for both policies instead of echoing the requested set. The first
-        // post-input `system`/`init` record carries `mcp_servers` (name plus
-        // status per server, verified on installed 2.1.321); the event task
-        // retains that observed set and attaches it to the turn terminal, so
-        // the reducer merges it into the effective set with verified true.
-        // An absent or malformed init inventory stays unknown. Initialize
-        // has no effective effort field: the environment can override
-        // --effort, and a model or maxEffortLevel setting can cap the result.
-        Ok(start_effective_readback(StartEffectiveReadback {
-            mcp_servers: Some((Value::Null, false)),
-            mcp_policy: Some(plan.requested_mcp_policy.as_str().to_owned()),
-            catalogue_omits_model,
-            context_points: vec![InjectPoint::NextInput, InjectPoint::TurnSafePoint],
-            steer_delivery: Some(InjectPoint::TurnSafePoint),
-            extra: vec![
-                ("permission_mode".to_owned(), json!(effective_mode)),
-                ("session_state".to_owned(), json!(readback.session_state)),
-                ("pid".to_owned(), json!(readback.pid)),
-            ],
-            ..Default::default()
-        }))
-    }
-
-    /// Commit `session.ready` and retain the ready session. If readiness is
-    /// not acknowledged the known session is kept unknown, never retried.
-    async fn commit_readiness(
-        &mut self,
-        mut session: AgentSession,
-        params: &AgentStartParams,
-        plan: &StartPlan,
-        effective: Value,
-    ) -> Result<Value> {
-        session.session_id = Some(plan.session_id.clone());
-        if let Err(error) = session
-            .events
-            .ready(
-                session.native_scope.clone(),
-                plan.session_id.clone(),
-                effective.clone(),
-                session.native.client().clone(),
-            )
-            .await
-        {
-            // A definite pre-transaction rejection (for example the daemon's
-            // `secret_in_payload` refusal) proves the batch was never
-            // committed, so the launch settles as definite `failed`, never
-            // `Unknown`. Clean up the spawned CLI first; unconfirmed cleanup
-            // stays unknown.
-            if eliot_plugin::is_definite_batch_rejection(error.code.as_str()) {
-                if terminate_session(&mut session, CloseMode::Rollback)
-                    .await
-                    .is_err()
-                {
-                    session.phase = SessionPhase::Unknown;
-                    self.session = Some(session);
+        let value = match method {
+            "initialize" => {
+                let params: InitializeParams = decode(raw, "Invalid Claude initialize")?;
+                let protocol = params.select_protocol()?;
+                if !session::initialize_fields_valid(&params) {
                     return Err(Error::new(
-                        ErrorCode::Unknown,
-                        format!(
-                            "Claude session.ready was definitely rejected ({}) but owned CLI cleanup is unconfirmed",
-                            error.code
-                        ),
+                        ErrorCode::Invalid,
+                        "Invalid Claude instance or credential",
                     ));
                 }
-                let reason = format!(
-                    "Claude session.ready was definitely rejected ({}); the batch was never committed",
-                    error.code
-                );
-                let error = error
-                    .with_message(reason)
-                    .with_where("plugin.claude.start.session_ready")
-                    .with_origin(
-                        eliot_core::FailureOrigin::Swarm,
-                        "daemon rejected the session.ready batch before its transaction",
-                    );
-                self.failed_start = Some(FailedStart::AwaitingRetirement);
-                return Ok(session::failed_start_value(params, error));
+                self.initialized = Some(params);
+                json!(claude_manifest().with_protocol(protocol))
             }
-            session.phase = SessionPhase::Unknown;
-            self.session = Some(session);
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                format!(
-                    "Claude session is known but session.ready was not acknowledged: {}",
-                    error.message
-                ),
-            ));
-        }
-        session.phase = SessionPhase::Ready;
-        let requested = start_requested_plan(StartRequestedPlan {
-            model: plan.requested_model.clone(),
-            effort: plan.requested_effort.clone(),
-            cwd: plan.workspace.to_string_lossy().into_owned(),
-            permission_mode: Some(plan.requested_permission_mode.clone()),
-            mcp_policy: Some(plan.requested_mcp_policy.as_str().to_owned()),
-            mcp_allow: Some(plan.requested_mcp_allow.clone()),
-            ..Default::default()
-        });
-        let result = start_ready_result(
-            params,
-            &session.native_scope,
-            &plan.session_id,
-            requested,
-            effective,
-        );
-        self.session = Some(session);
-        Ok(result)
+            "quota.read" => {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "Claude does not provide read-only quota readback",
+                ));
+            }
+            "model.list" | "native.delete" => {
+                session::ensure_dedicated_reader(self.session.is_some(), "Claude", method)?;
+                if method == "model.list" {
+                    crate::native::models::read(raw, Path::new(&self.init()?.instance_dir)).await?
+                } else {
+                    crate::history::delete(raw).await?
+                }
+            }
+            "agent.validate_start" => {
+                let params = decode(raw, "Invalid Claude start")?;
+                session::validate_start_identity(&params, "Claude")?;
+                launch::prepare(self.init()?, &params, None, true)?;
+                json!({"validated":true})
+            }
+            "task.start" | "agent.start" => self.start(r, client.clone()).await?,
+            "runtime.start_readback" | "task.start_readback" => {
+                let binding = if method == "task.start_readback" {
+                    Binding::from(&decode::<CommandScope>(raw, "Invalid Task scope")?)
+                } else {
+                    decode(raw, "Invalid Runtime binding")?
+                };
+                if self.runtime.as_ref().map(|(b, _)| b) != Some(&binding) {
+                    return Err(Error::new(ErrorCode::ScopeMismatch, "Wrong Claude Runtime"));
+                }
+                let init = self.init()?;
+                match &self.session {
+                    Some(s) if s.config.is_some() => {
+                        json!({
+                            "native_scope": s.scope, "native_ref": s.events.id,
+                            "instance_dir": init.instance_dir,
+                            "manifest": claude_manifest().with_protocol(init.select_protocol()?),
+                        })
+                    }
+                    _ => Value::Null,
+                }
+            }
+            "shutdown" => {
+                if task {
+                    let scope: CommandScope = decode(raw, "Invalid Task shutdown")?;
+                    if self.runtime.as_ref().unwrap().0.scope != scope.execution_scope() {
+                        return Err(Error::new(ErrorCode::ScopeMismatch, "Wrong Claude Attempt"));
+                    }
+                    if let Some(s) = &mut self.session {
+                        s.stop_task(&scope).await?;
+                    }
+                }
+                if let Some(s) = &mut self.session {
+                    s.close(true).await?;
+                }
+                json!({"state":"shutdown"})
+            }
+            "agent.stop"
+            | "agent.snapshot"
+            | "agent.command"
+            | "task.initial_send"
+            | "task.initial_readback"
+            | "task.turn_control" => {
+                let s = self
+                    .session
+                    .as_mut()
+                    .ok_or_else(|| Error::new(ErrorCode::BadState, "Claude session not started"))?;
+                let reply = Reply {
+                    peer: client.clone(),
+                    id: r.id.clone(),
+                };
+                match method {
+                    "agent.snapshot" => s.snapshot(decode(raw, "Invalid Claude snapshot")?)?,
+                    "agent.stop" => {
+                        let p: AgentStopParams = decode(raw, "Invalid Claude stop")?;
+                        s.check(&p.agent_id, p.generation, &p.command_id)?;
+                        s.stop = Some(p.command_id);
+                        s.close(false).await?;
+                        json!({"state":"applied"})
+                    }
+                    "agent.command" => {
+                        return s
+                            .command(decode(raw, "Invalid Claude command")?, reply)
+                            .await;
+                    }
+                    _ => return s.task_dispatch(r, reply).await,
+                }
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "Unsupported Claude operation",
+                ));
+            }
+        };
+        Ok(Some(value))
     }
 
-    async fn start(&mut self, request: &RpcRequest, peer: &PeerClient) -> Result<Value> {
-        let raw = &request.params;
-        let task = (request.method == "task.start")
-            .then(|| decode::<TaskAttemptStartParams>(raw, "Invalid Claude Task start"))
+    async fn start(&mut self, r: &RpcRequest, mut peer: PeerClient) -> Result<Value> {
+        session::ensure_fresh_start(self.session.is_some(), "Claude")?;
+        let init = self.init()?;
+        let task = (r.method == "task.start")
+            .then(|| decode::<TaskAttemptStartParams>(&r.params, "Invalid Claude Task"))
             .transpose()?;
-        let params = if let Some(task) = &task {
-            task.validate()?;
-            session::task_launch_params(task, &task.scope.task)
+        let params = if let Some(t) = &task {
+            t.validate()?;
+            session::task_launch_params(t, &t.scope.task)
         } else {
-            self.start_params(raw)?
+            let p = decode(&r.params, "Invalid Claude start")?;
+            session::validate_start_identity(&p, "Claude")?;
+            p
         };
-        let mut peer = peer.clone();
         let mut source = None;
         if let Some((binding, attachment)) = &self.runtime {
             let offered = task
                 .as_ref()
-                .map_or_else(|| Binding::from(&params), |task| Binding::from(&task.scope));
+                .map_or_else(|| Binding::from(&params), |t| Binding::from(&t.scope));
             if *binding != offered {
-                return Err(Error::new(
-                    ErrorCode::ScopeMismatch,
-                    "Claude start differs from its Runtime binding",
-                ));
+                return Err(Error::new(ErrorCode::ScopeMismatch, "Wrong Claude Runtime"));
             }
-            let digest = journal::start_digest(raw, self.start_digest, "Claude start")?;
-            if self.start_digest.is_some() {
-                return self.start_response.clone().ok_or_else(|| {
-                    Error::new(ErrorCode::Unknown, "Original Claude start is unresolved")
-                });
-            }
-            let root = self
-                .initialized
-                .as_ref()
-                .and_then(|init| init.store_root.as_deref())
-                .map(Path::new)
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Claude Runtime journal root is missing",
-                    )
+            let root =
+                init.store_root.as_deref().map(Path::new).ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "Missing Runtime root")
                 })?;
-            if let Some(task) = &task
-                && (!Path::new(&task.workspace).is_absolute()
-                    || !Path::new(&task.task_data_root).is_absolute()
-                    || !session::paths_equal(
-                        root,
-                        &Path::new(&task.task_data_root).join("plugins"),
-                    )
-                    || task.verifies_adopted_workspace())
+            if let Some(t) = &task
+                && (!session::paths_equal(root, &Path::new(&t.task_data_root).join("plugins"))
+                    || t.verifies_adopted_workspace())
             {
                 return Err(Error::new(
                     ErrorCode::ScopeMismatch,
-                    "Claude Task workspace or data root is not bound to this Runtime",
+                    "Wrong Claude Task workspace or data root",
                 ));
             }
             let journal = Journal::open(binding.path(root)?, binding.clone(), false)
                 .await?
                 .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Claude Runtime journal is missing",
-                    )
+                    Error::new(ErrorCode::SourceIntegrity, "Missing Claude Runtime journal")
                 })?;
             if let Some(limits) = params.deadlines {
                 attachment.deadlines.send_replace(limits);
             }
-            self.start_digest = Some(digest);
             peer = peer.following(attachment.peer.clone());
             source = Some((journal, attachment.peer.clone()));
         } else if task.is_some() {
             return Err(Error::new(
                 ErrorCode::ScopeMismatch,
-                "Claude Task requires its bound Runtime",
+                "Claude Task needs its Runtime",
             ));
         }
-        ensure_fresh_start(
-            self.session.is_some() || self.failed_start.is_some(),
-            "Claude",
-        )?;
-        let plan = match self.plan_start(&params, task.as_ref()) {
-            Ok(plan) => plan,
-            Err(error) if task.is_some() => {
-                return Err(error
+
+        let before = |phase, point, error: Error| {
+            if task.is_some() {
+                Err(error
                     .with_code(ErrorCode::NativeNotDispatched)
-                    .with_where("task.start.before_session"));
-            }
-            Err(error) => {
-                self.failed_start = Some(FailedStart::AwaitingRetirement);
-                return PhaseFailure {
-                    phase: StartPhase::Plan,
-                    error: Box::new(error),
-                }
-                .report(&params);
+                    .with_where("task.start.before_session"))
+            } else {
+                start_failure(&params, "claude", phase, point, error, None, None)
             }
         };
-        let mut sink = eliot_plugin::CommitSink::new(peer.clone(), plan.credential.clone());
-        let mut task_source = None;
+        let plan = match launch::prepare(init, &params, task.as_ref(), false) {
+            Ok(plan) => plan,
+            Err(error) => return before("plan", StartPoint::BeforeSpawn, error),
+        };
+        let mut sink = eliot_plugin::CommitSink::new(peer.clone(), init.credential.clone());
+        let mut publisher = None;
         if let Some((journal, daemon)) = source {
-            let policy = SecretPolicy::new(plan.secrets.iter());
-            if let Some(task) = &task {
-                task_source = Some(events::Source::start(
-                    task,
+            if let Some(t) = &task {
+                publisher = Some(Source::start(
+                    t,
                     journal,
-                    plan.credential.clone(),
+                    init.credential.clone(),
                     peer.clone(),
                     daemon,
-                    policy,
+                    plan.policy.clone(),
                 ));
             } else {
-                sink.bind_agent_journal(journal, daemon, policy);
+                sink.bind_agent_journal(journal, daemon, plan.policy.clone());
+                sink.start_agent_publication(session::EVENT_DEADLINE);
             }
         }
-        let result = self
-            .start_session(&plan, &params, &peer, sink, task_source)
-            .await?;
-        let result = if task.is_some() {
-            session::task_start_receipt(&result, "Claude")?
-        } else if result["state"] == "ready" {
-            result
-        } else {
-            return Ok(result);
+        let mut native = match ClaudeProcess::spawn(plan.native, plan.policy).await {
+            Ok(native) => native,
+            Err(error) => return before("spawn", StartPoint::SpawnRefused, error),
         };
-        self.start_response = Some(result.clone());
-        Ok(result)
-    }
-
-    async fn start_session(
-        &mut self,
-        plan: &StartPlan,
-        params: &AgentStartParams,
-        peer: &PeerClient,
-        sink: eliot_plugin::CommitSink,
-        task_source: Option<events::TaskSource>,
-    ) -> Result<Value> {
-        let task = task_source.is_some();
-        let session = match launch_session(plan, params, peer, sink, task_source).await {
-            Ok(session) => session,
-            Err(failure) if task && !matches!(failure.phase, StartPhase::PostSpawn) => {
-                return Err(failure
-                    .error
-                    .with_code(ErrorCode::NativeNotDispatched)
-                    .with_where("task.start.before_session"));
-            }
-            Err(failure) => {
-                self.failed_start = Some(FailedStart::AwaitingRetirement);
-                return failure.report(params);
-            }
-        };
-        if !task
-            && let Err(error) = register_native_process(
-                peer,
-                &plan.credential,
-                &session.agent_id,
-                session.generation,
-                session.native.pid(),
-                "Claude",
-                "CLI",
-                "session",
-                RPC_TIMEOUT,
-            )
-            .await
-        {
-            return self
-                .reject_start(session, params, plan, "register", error)
-                .await;
-        }
-
-        let effective = match Self::read_effective_profile(&session, plan).await {
-            Ok(effective) => effective,
-            Err(error) => {
-                return self
-                    .reject_start(session, params, plan, "initialize", error)
-                    .await;
-            }
-        };
-        self.commit_readiness(session, params, plan, effective)
-            .await
-    }
-
-    fn validate_start(&self, raw: &Value) -> Result<Value> {
-        ensure_fresh_start(
-            self.session.is_some() || self.failed_start.is_some(),
-            "Claude",
-        )?;
-        let params = self.start_params(raw)?;
-        self.plan_start(&params, None)?;
-        Ok(json!({"validated": true}))
-    }
-
-    /// The daemon sends agent.start exactly once per freshly spawned plugin
-    /// process: a bound or settled plugin never starts again.
-    fn start_params(&self, raw: &Value) -> Result<AgentStartParams> {
-        let params: AgentStartParams = decode(raw, "Claude agent.start params are invalid")?;
-        session::validate_start_identity(&params, "Claude")?;
-        Ok(params)
-    }
-
-    async fn command(&mut self, request: &RpcRequest) -> Result<Value> {
-        let params: AgentCommandParams =
-            decode(&request.params, "Claude agent.command params are invalid")?;
-        validate_identity(
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-            "Claude",
-        )?;
-        match &params.verb {
-            AgentCommandVerb::Send => self.send_command(params).await,
-            AgentCommandVerb::Configure => self.configure_command(params).await,
-            AgentCommandVerb::Compact => self.compact_command(params).await,
-            AgentCommandVerb::Steer => Err(Error::new(
-                ErrorCode::NativeNotDispatched,
-                "Claude steer is delivered through turn_safe_point tool hooks",
-            )),
-            AgentCommandVerb::Interrupt => self.interrupt_command(params).await,
-            AgentCommandVerb::Approve | AgentCommandVerb::Deny => self.reply_request(params).await,
-            _ => Err(Error::new(
-                ErrorCode::Unsupported,
-                "Claude plugin command verb is not implemented",
-            )),
-        }
-    }
-
-    fn command_session(&mut self, params: &AgentCommandParams) -> Result<&mut AgentSession> {
-        let session = self.session.as_mut().ok_or_else(|| {
-            Error::new(ErrorCode::BadState, "Claude Agent session has not started")
-        })?;
-        validate_binding(
-            &session.agent_id,
-            session.generation,
-            &params.agent_id,
-            params.generation,
-            "Claude",
-        )?;
-        Ok(session)
-    }
-
-    async fn send_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self.command_session(&params)?;
-        let text = match send_text(&params) {
-            Ok(text) => text,
-            Err(error) if error.code == ErrorCode::FrameTooLarge => {
-                return Ok(rejected_control(&error.message));
-            }
-            Err(error) => return Err(error),
-        };
-        // These are pre-write refusals. Generic `busy`/`unknown` errors after
-        // daemon dispatch would incorrectly turn them into uncertain effects.
-
-        if let Err(error) = check_send_ready(session) {
-            return Ok(rejected_control(&error.message));
-        }
-        let native_content = match with_claimed_context(text, &params.context, "Claude") {
-            Ok(native_content) => native_content,
-            Err(error) if error.code == ErrorCode::FrameTooLarge => {
-                return Ok(rejected_control(&error.message));
-            }
-            Err(error) => return Err(error),
-        };
-        dispatch_send(session, &params.command_id, native_content, None).await
-    }
-
-    /// Change the selector only after confirming the owned CLI is idle.
-    /// An applied reply proves selector acceptance and unchanged permission
-    /// mode. The next bound assistant record identifies the serving model.
-    async fn configure_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self.command_session(&params)?;
-        if session.phase != SessionPhase::Ready {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Claude session is not ready for input",
-            ));
-        }
-        if session.session_id.is_none() {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Claude session identity is unresolved",
-            ));
-        }
-
-        if let Some(reason) = configure_input_refusal(&session.events.status()) {
-            return Ok(json!({"state": "rejected", "reason": reason}));
-        }
-        let model = match Self::parse_configure_model(&params.args) {
-            Ok(model) => model,
-            Err(error) => {
-                return Ok(json!({
-                    "state": "rejected",
-                    "reason": error.message,
-                }));
-            }
-        };
-        let before = match read_configure_state(session.native.client()).await {
-            Ok(before) => before,
-            Err(_) => {
-                return Ok(json!({
-                    "state": "rejected",
-                    "reason": "Claude could not confirm native idle state and permission mode",
-                }));
-            }
-        };
-        let selection = claude_model_selection(&before, &model);
-        if let Err(error) = check_configure_preflight(&before, &selection) {
-            return Ok(json!({"state": "rejected", "reason": error.message}));
-        }
-        if let Some(reason) = configure_input_refusal(&session.events.status()) {
-            return Ok(json!({"state": "rejected", "reason": reason}));
-        }
-        match session
-            .native
-            .client()
-            .control(
-                "set_model",
-                json!({"model": model}),
-                Instant::now() + RPC_TIMEOUT,
-            )
-            .await
-        {
-            Ok(_) => {
-                let after = read_configure_state(session.native.client()).await.map_err(|error| {
-                    contextual_error(
-                        error,
-                        ErrorCode::Unknown,
-                        "Claude accepted the model selector but permission mode could not be verified",
-                    )
-                })?;
-                verify_configure_permission_mode(&before, &after)?;
-                Ok(session::with_model_catalogue_diagnostic(
-                    json!({
-                        "state": "applied",
-                        "accepted_model": model,
-                        "model_verified": false,
-                    }),
-                    selection.catalogue_omits_model(),
-                ))
-            }
-            Err(error) if error.code == ErrorCode::NativeRejected => {
-                Ok(session::with_model_catalogue_diagnostic(
-                    json!({
-                        "state": "rejected",
-                        "reason": error.message,
-                        "origin": eliot_core::FailureOrigin::Harness,
-                        "origin_evidence": "Claude set_model returned a native error",
-                        "where": "plugin.claude.configure.set_model",
-                    }),
-                    selection.catalogue_omits_model(),
-                ))
-            }
-            Err(error) if native_no_write(error.code.as_str()) => Ok(json!({
-                "state": "rejected",
-                "reason": "Claude set_model was not dispatched",
-            })),
-            Err(error) => Err(contextual_error(
-                error,
-                ErrorCode::Unknown,
-                "Claude set_model may have changed native state; it will not be repeated",
-            )),
-        }
-    }
-
-    /// The requested model of a `configure` dispatch. Admission already
-    /// gated the fields; this re-checks shape so a malformed dispatch
-    /// refuses before any native write. Claude has no live effort switch:
-    /// admission refuses effort, so only a model ever reaches this path.
-    fn parse_configure_model(args: &Value) -> Result<String> {
-        match args.get("model").and_then(Value::as_str) {
-            Some(model) if !model.trim().is_empty() => Ok(model.to_owned()),
-            _ => Err(Error::new(
-                ErrorCode::Invalid,
-                "Claude configure needs a model",
-            )),
-        }
-    }
-
-    /// Pure manual compaction: on the idle boundary, write the native
-    /// `/compact` input and report only the exact committed
-    /// `compact_boundary` through the existing compaction fact mapping;
-    /// nothing is inferred. The input identity is tracked in memory like
-    /// Codex compaction progress: its lifecycle echo and terminal match
-    /// there and start no turn, so only the boundary evidences compaction.
-    /// A mid-turn attempt is refused with the existing send-readiness
-    /// error, and a second compact while one owns the gate is refused.
-    async fn compact_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        if params.turn_id.is_some() || params.request_id.is_some() {
-            return Err(Error::new(
-                ErrorCode::NativeNotDispatched,
-                "compact requires an idle session binding",
-            ));
-        }
-        let session = self.command_session(&params)?;
-        let command_id = params.command_id.clone();
-
-        if let Err(error) = check_send_ready(session) {
-            return Ok(json!({
-                "state": "rejected",
-                "command_id": command_id,
-                "reason": error.message,
-            }));
-        }
-        let uuid = new_uuid();
-        if let Err(error) = session.events.begin_compact(uuid.clone()).await {
-            return Ok(json!({
-                "state": "rejected",
-                "command_id": command_id,
-                "reason": error.message,
-            }));
-        }
-        let previous = session.events.status().last_compaction;
-        let input = OutboundUserInput {
-            kind: "user",
-            uuid: uuid.clone(),
-            session_id: session.session_id.clone().ok_or_else(|| {
-                Error::new(ErrorCode::Unknown, "Claude session identity is unresolved")
-            })?,
-            parent_tool_use_id: None,
-            message: OutboundUserMessage {
-                role: "user",
-                content: "/compact".to_owned(),
-            },
-        };
-        let mut write_error = None;
-        match session
-            .native
-            .client()
-            .send_user(input, Instant::now() + SEND_TIMEOUT)
-            .await
-        {
-            Ok(()) => {}
-            Err(error) if native_no_write(error.code.as_str()) => {
-                session
-                    .events
-                    .end_compact(uuid, CompactEnd::NotDispatched)
-                    .await;
-                return Ok(json!({
-                    "state": "rejected",
-                    "command_id": command_id,
-                    "reason": error.message,
-                }));
-            }
-            Err(error) => {
-                // An ambiguous write may still have dispatched: keep the
-                // tracked identity and let the boundary wait decide.
-                write_error = Some(error.message);
-            }
-        }
-        let evidence = session
-            .events
-            .wait_compaction(&uuid, previous.as_deref())
-            .await;
-        let end = match &evidence {
-            Ok(CompactionOutcome::Boundary(_)) => CompactEnd::Boundary,
-            _ => CompactEnd::Unconfirmed,
-        };
-        let outcome = match evidence {
-            Ok(CompactionOutcome::Boundary(native_event_id)) => Ok(json!({
-                "state": "applied",
-                "command_id": command_id,
-                "compaction": {"completed": true, "receipt_id": native_event_id},
-            })),
-            Ok(CompactionOutcome::TerminalWithoutBoundary) => {
-                if session.native.transport.process_exit_observed() {
-                    session.phase = SessionPhase::Unknown;
-                }
-                Ok(json!({
-                    "state": "unknown",
-                    "command_id": command_id,
-                    "reason": "Claude compact input ended without an observed compaction boundary",
-                    "compaction": {"completed": false},
-                }))
-            }
-            Err(error) => {
-                session.phase = SessionPhase::Unknown;
-                Ok(json!({
-                    "state": "unknown",
-                    "command_id": command_id,
-                    "reason": write_error.unwrap_or(error.message),
-                    "compaction": {"completed": false},
-                }))
-            }
-        };
-        session.events.end_compact(uuid, end).await;
-        outcome
-    }
-
-    async fn interrupt_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self.command_session(&params)?;
-        let status = session.events.status();
-        if session.phase == SessionPhase::Stopped
-            || !status.ready
-            || status.stopped
-            || session.native.transport.process_exit_observed()
-            || session.session_id.is_none()
-        {
-            return Err(Error::new(
-                ErrorCode::NativeNotDispatched,
-                "Claude has no established live session for interrupt",
-            ));
-        }
-        if !params.owner_control && session.phase != SessionPhase::Ready {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Claude session or event source outcome is unresolved",
-            ));
-        }
-        if params.request_id.is_some() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Claude interrupt does not address a native request",
-            ));
-        }
-        let command_id = params.command_id.clone();
-        let Some(turn_id) = params.turn_id.as_deref() else {
-            return eliot_plugin::session::idle_interrupt_result(
-                &command_id,
-                params.owner_control
-                    && session.phase == SessionPhase::Ready
-                    && status.active_command_id.is_none()
-                    && status.active_turn_id.is_none()
-                    && !status.input_pending
-                    && !status.source_unknown
-                    && !status.batch_unknown
-                    && status.failure.is_none(),
-            );
-        };
-        if status
-            .active_turn_id
-            .as_deref()
-            .is_some_and(|active| active != turn_id)
-        {
-            return Err(Error::new(
-                ErrorCode::NativeNotDispatched,
-                "Claude is running a different turn",
-            ));
-        }
-        // The Owner can reach an established live session even when its turn
-        // observation is uncertain. An ordinary interrupt requires the live gate.
-        if !params.owner_control {
-            if let Some(reason) = status.failure {
-                return Err(Error::new(ErrorCode::Unknown, reason));
-            }
-            // The event task answers behind any queued terminal frame.
-            let Some(already_interrupted) = session.events.turn_interrupt_status(turn_id).await?
-            else {
-                return Err(Error::new(
-                    ErrorCode::StaleTurn,
-                    "Claude turn is not the active turn",
-                ));
-            };
-            if already_interrupted {
-                return Ok(json!({
-                    "state": "acknowledged", "command_id": command_id, "turn_id": turn_id,
-                }));
-            }
-        }
-        let response = match session
-            .native
-            .client()
-            .control("interrupt", json!({}), Instant::now() + RPC_TIMEOUT)
-            .await
-        {
-            Ok(response) => response,
-            Err(error) if native_no_write(error.code.as_str()) => {
-                return Ok(json!({
-                    "state": "rejected",
-                    "reason": format!("Claude interrupt was not dispatched: {}", error.message),
-                }));
-            }
-            Err(_) => {
-                session.phase = SessionPhase::Unknown;
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Claude interrupt may have applied; it will not be repeated",
-                ));
-            }
-        };
-        session.events.mark_interrupted(turn_id).await;
-        let mut outcome = json!({
-            "state": if params.owner_control { "applied" } else { "acknowledged" },
-            "command_id": command_id,
-            "turn_id": params.turn_id,
-        });
-        if let Some(still_queued) = response.get("still_queued").cloned() {
-            outcome["still_queued"] = still_queued;
-        }
-        Ok(outcome)
-    }
-
-    async fn reply_request(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self.command_session(&params)?;
-        if session.phase != SessionPhase::Ready {
-            return Err(Error::new(
-                ErrorCode::Unknown,
-                "Claude session or event source outcome is unresolved",
-            ));
-        }
-        let (turn_id, request_id) = request_reply_ids(&params, "Claude")?;
-        // The event task owns no transport client: the native decision
-        // travels on this call, serialized behind queued frames.
-        let native = session.native.client().clone();
-        let result = match session
-            .events
-            .reply_request(
-                params.command_id.clone(),
-                request_id.to_owned(),
-                turn_id.to_owned(),
-                params.verb.as_str().to_owned(),
-                params.args.clone(),
-                native,
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(_) => unknown_control("Claude request reply outcome is unknown"),
-        };
-        Ok(result)
-    }
-
-    async fn snapshot(&mut self, raw: &Value) -> Result<Value> {
-        let params: AgentSnapshotParams = decode(raw, "Claude agent.snapshot params are invalid")?;
-        let session = retained_session(
-            &mut self.session,
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-        )?;
-        // Snapshot one publication of the native bindings and terminal facts.
-        let event_status = session.events.status();
-        let mut snapshot =
-            if let Some(stopped) = stopped_stop_snapshot(session, &params, &event_status) {
-                stopped
-            } else {
-                live_session_snapshot(session, &params, &event_status)?
-            };
-        snapshot["eliot_skill_plugin_load"] = json!(event_status.eliot_skill_plugin_load);
-        Ok(snapshot)
-    }
-
-    async fn stop(&mut self, raw: &Value) -> Result<Value> {
-        let params: AgentStopParams = decode(raw, "Claude agent.stop params are invalid")?;
-        let session = retained_session(
-            &mut self.session,
-            &params.agent_id,
-            params.generation,
-            &params.command_id,
-        )?;
-        // Latch once before native I/O. An uncertain cancel is never replayed.
-        if begin_stop(
-            &mut session.stop_command_id,
-            session.phase == SessionPhase::Stopped,
-            &params.command_id,
-            "Claude",
-        )? {
-            return Ok(json!({"state": "applied"}));
-        }
-        // Runtime owns force custody. The adapter closes and drains the CLI.
-        terminate_session(session, CloseMode::Graceful).await?;
-        Ok(json!({"state": "applied"}))
-    }
-
-    async fn shutdown_paths(&mut self, best_effort: bool) -> Result<Value> {
-        session::shutdown_session(
-            self.session.as_mut(),
-            best_effort,
-            async |session| {
-                if session.phase == SessionPhase::Stopped {
-                    Ok(())
-                } else {
-                    terminate_session(session, CloseMode::Shutdown).await
-                }
-            },
-            async |session| {
-                let _ = session.events.close().await;
-            },
-        )
-        .await
-    }
-}
-
-/// The stopped view for the exact stop command: the terminal bindings
-/// plus the latest committed facts, with no active turn.
-fn stopped_stop_snapshot(
-    session: &AgentSession,
-    params: &AgentSnapshotParams,
-    event_status: &EventStatus,
-) -> Option<Value> {
-    if session.stop_command_id.as_deref() != Some(params.command_id.as_str())
-        || session.phase != SessionPhase::Stopped
-        || params.turn_id.is_some()
-    {
-        return None;
-    }
-    let native_ref = session
-        .session_id
-        .clone()
-        .or_else(|| event_status.session_id.clone());
-    Some(json!({
-        "agent_id": params.agent_id.clone(),
-        "generation": params.generation,
-        "command_id": params.command_id.clone(),
-        "state": "stopped",
-        "native_scope": session.native_scope.clone(),
-        "native_ref": native_ref,
-        "active_turn": null,
-        "last_turn": event_status.last_turn,
-        "batch_unknown": event_status.batch_unknown,
-        "source_unknown": event_status.source_unknown,
-    }))
-}
-
-/// The live-session view: the command binding must be retained, the native
-/// process must still run, and the requested turn must be the exact active
-/// or last turn.
-fn live_session_snapshot(
-    session: &AgentSession,
-    params: &AgentSnapshotParams,
-    event_status: &EventStatus,
-) -> Result<Value> {
-    if session.phase == SessionPhase::Stopped {
-        return unknown_snapshot(
-            params,
-            "Claude native process is stopped; native readback is unavailable",
-        );
-    }
-    let Some(session_id) = session
-        .session_id
-        .as_deref()
-        .or(event_status.session_id.as_deref())
-    else {
-        return unknown_snapshot(params, "Claude session identity was not acknowledged");
-    };
-    let last_turn = match snapshot_turn_facts(
-        params,
-        event_status,
-        &session.start_command_id,
-        session.stop_command_id.as_deref(),
-    ) {
-        Ok(last_turn) => last_turn,
-        Err(reason) => return unknown_snapshot(params, reason),
-    };
-    let result_known = last_turn
-        .as_ref()
-        .is_some_and(|turn| turn.final_text.is_some());
-    let process_exited = session.native.transport.process_exit_observed();
-    let mut active_turn = event_status.active_turn_id.clone();
-    let mut last_turn = serde_json::to_value(last_turn).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "Claude turn snapshot could not be encoded",
-        )
-    })?;
-    let mut state = if event_status.batch_unknown
-        || event_status.source_unknown
-        || event_status.input_pending
-    {
-        "unknown"
-    } else if event_status.active_turn_id.is_some() {
-        "busy"
-    } else if event_status.background_continuation {
-        "waiting"
-    } else if event_status.ready {
-        "idle"
-    } else {
-        "unknown"
-    };
-    let turn_command =
-        (params.command_id != session.start_command_id).then_some(params.command_id.as_str());
-    let evidence = params.turn_id.as_deref().and_then(|turn_id| {
-        exact_turn_evidence(turn_id, turn_command, event_status, process_exited)
-    });
-    match evidence {
-        Some(TurnEvidence::Running) => {
-            last_turn = in_progress_turn_snapshot(params, turn_command, "running");
-        }
-        Some(TurnEvidence::Terminal) => {
-            // The exact result ends this turn. A pending background init
-            // still keeps the live session from accepting configure.
-            state = if process_exited {
-                "terminal"
-            } else if event_status.background_continuation {
-                "waiting"
-            } else {
-                "idle"
-            };
-        }
-        Some(TurnEvidence::Exited) => {
-            state = "lost";
-            active_turn = None;
-            last_turn = in_progress_turn_snapshot(params, turn_command, "lost");
-        }
-        None => {}
-    }
-    Ok(json!({
-        "agent_id": params.agent_id.clone(),
-        "generation": params.generation,
-        "command_id": params.command_id.clone(),
-        "state": state,
-        "native_scope": session.native_scope.clone(),
-        "native_ref": session_id,
-        "active_turn": active_turn,
-        "last_turn": last_turn,
-        "batch_unknown": event_status.batch_unknown,
-        "source_unknown": event_status.source_unknown,
-        "process_exited": process_exited,
-        "result_known": result_known,
-        "turn_evidence": evidence.map(TurnEvidence::label),
-    }))
-}
-
-fn in_progress_turn_snapshot(
-    params: &AgentSnapshotParams,
-    command_id: Option<&str>,
-    status: &str,
-) -> Value {
-    let mut fact = json!({"turn_id": params.turn_id, "status": status, "terminal": false});
-    if let Some(command_id) = command_id {
-        fact["command_id"] = json!(command_id);
-    }
-    fact
-}
-
-/// What the owned stream-json reader and process waiter proved about the
-/// exact requested turn. The CLI has no turn-status query: the reader's own
-/// records are the native read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TurnEvidence {
-    /// Bound turn, no `result` yet, healthy source and a live process.
-    Running,
-    /// The exact turn's `result` record mapped to a universal status.
-    Terminal,
-    /// The process exited and the drained stream held no `result`.
-    Exited,
-}
-
-impl TurnEvidence {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Running => "stream-json active turn without result",
-            Self::Terminal => "stream-json result",
-            Self::Exited => "process exit with drained stream-json and no result",
-        }
-    }
-}
-
-fn exact_turn_evidence(
-    turn_id: &str,
-    command_id: Option<&str>,
-    status: &EventStatus,
-    process_exited: bool,
-) -> Option<TurnEvidence> {
-    if let Some(last) = status
-        .last_turn
-        .as_ref()
-        .filter(|last| last.turn_id == turn_id)
-    {
-        return (last.command_id.as_deref() == command_id
-            && last.terminal
-            && last.status.is_some()
-            && status.active_turn_id.is_none())
-        .then_some(TurnEvidence::Terminal);
-    }
-    if status.active_turn_id.as_deref() != Some(turn_id)
-        || status.active_command_id.as_deref() != command_id
-        || status.stopped
-    {
-        return None;
-    }
-    if process_exited {
-        return status.native_drained.then_some(TurnEvidence::Exited);
-    }
-    (status.ready && !status.source_unknown && !status.batch_unknown && status.failure.is_none())
-        .then_some(TurnEvidence::Running)
-}
-
-fn snapshot_turn_facts<'a>(
-    params: &AgentSnapshotParams,
-    status: &'a EventStatus,
-    start_command_id: &str,
-    stop_command_id: Option<&str>,
-) -> std::result::Result<Option<&'a events::TurnFacts>, &'static str> {
-    let Some(turn_id) = params.turn_id.as_deref() else {
-        return if params.command_id == start_command_id
-            || stop_command_id == Some(params.command_id.as_str())
-        {
-            Ok(status
-                .last_turn
-                .as_ref()
-                .filter(|last| last.command_id.is_some()))
-        } else {
-            Err("Claude command has no exact native turn association")
-        };
-    };
-    // The start command identifies the session for an exact commandless
-    // readback. It cannot identify a send or claim a turn as its own.
-    let command_id = (params.command_id != start_command_id).then_some(params.command_id.as_str());
-    let retained = status
-        .last_turn
-        .as_ref()
-        .filter(|last| last.turn_id == turn_id && last.command_id.as_deref() == command_id);
-    let active = status.active_turn_id.as_deref() == Some(turn_id)
-        && status.active_command_id.as_deref() == command_id;
-    if !active && retained.is_none() {
-        return Err("Claude readback did not prove the exact requested turn");
-    }
-    Ok(retained)
-}
-
-async fn terminate_session(session: &mut AgentSession, mode: CloseMode) -> Result<()> {
-    let AgentSession {
-        phase,
-        mcp_config,
-        native,
-        events,
-        ..
-    } = session;
-    let result = eliot_plugin::session::stop_owned_session(
-        "Claude",
-        None,
-        events.begin_stop(),
-        async {
-            let deadline = Instant::now() + RPC_TIMEOUT;
-            let process_exit = match mode {
-                CloseMode::Graceful => native.close_gracefully(deadline).await,
-                CloseMode::Rollback => native.terminate(false, deadline).await,
-                CloseMode::Shutdown => native.terminate(true, deadline).await,
-            };
-            let drained = native
-                .await_output_drained(Instant::now() + RPC_TIMEOUT)
-                .await;
-            (process_exit, drained)
-        },
-        async {
-            if matches!(mode, CloseMode::Rollback) {
-                events.close().await
-            } else {
-                events.end_stop().await
-            }
-        },
-    )
-    .await;
-    if let Err(error) = result {
-        *phase = SessionPhase::Unknown;
-        return Err(error);
-    }
-    *phase = SessionPhase::Stopped;
-    drop(mcp_config.take());
-    Ok(())
-}
-
-/// The send text plus its bound. Runs before any registration, so an
-/// oversized input never wedges the session.
-fn send_text(params: &AgentCommandParams) -> Result<&str> {
-    let text = params
-        .input_text()
-        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Claude send requires args.text"))?;
-    if text.len() > MAX_TEXT_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "Claude input exceeds 512 KiB",
-        ));
-    }
-    Ok(text)
-}
-
-/// Pre-dispatch gates for a fresh send: a failed event source and an already
-/// active or unassociated input. Every refusal here proves no native write.
-fn check_send_ready(session: &AgentSession) -> Result<()> {
-    if session.phase != SessionPhase::Ready {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "Claude session is not ready for input",
-        ));
-    }
-    if session.session_id.is_none() {
-        return Err(Error::new(
-            ErrorCode::BadState,
-            "Claude session identity is unresolved",
-        ));
-    }
-    let event_status = session.events.status();
-    if let Some(reason) = event_status.failure {
-        return Err(Error::new(ErrorCode::Unknown, reason));
-    }
-    // A self-started native turn with no send takes this input: Claude
-    // merges it and the event task binds it to that exact turn.
-    if event_status.active_turn_id.is_some() && !event_status.native_unbound {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            "Claude already has an active turn",
-        ));
-    }
-    if event_status.input_pending {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            "Claude prior input has no exact native turn association",
-        ));
-    }
-    Ok(())
-}
-
-/// Only the event actor owns the registration. Ending this RPC wait leaves
-/// the UUID fenced until a native lifecycle record settles it.
-async fn dispatch_send(
-    session: &AgentSession,
-    command_id: &str,
-    content: String,
-    task: Option<events::TaskInput>,
-) -> Result<Value> {
-    let deadline = Instant::now() + SEND_TIMEOUT;
-    let turn_id = new_uuid();
-    let input = OutboundUserInput {
-        kind: "user",
-        uuid: turn_id.clone(),
-        session_id: session.session_id.clone().ok_or_else(|| {
-            Error::new(ErrorCode::Unknown, "Claude session identity is unresolved")
-        })?,
-        parent_tool_use_id: None,
-        message: OutboundUserMessage {
-            role: "user",
-            content,
-        },
-    };
-    let outcome = match session
-        .events
-        .expect_turn(command_id.to_owned(), turn_id.clone(), task, deadline)
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            // A lost registration reply can leave this never-written UUID reserved.
-            session.events.cancel_turn(turn_id).await;
-            return Ok(rejected_control(&error.message));
-        }
-    };
-    if let Err(error) = session.native.client().send_user(input, deadline).await {
-        if native_no_write(error.code.as_str()) {
-            session.events.cancel_turn(turn_id).await;
-            return Ok(rejected_control(&error.message));
-        }
-        return Ok(send_unknown("claude_input_write_unknown", &error.message));
-    }
-    Ok(match tokio::time::timeout_at(deadline, outcome).await {
-        Ok(Ok(TurnOutcome::Associated(turn_id, receipt))) => {
-            match tokio::time::timeout_at(deadline, receipt).await {
-                Ok(Ok(())) => json!({"state": "applied", "turn_id": turn_id}),
-                Ok(Err(error)) => send_unknown("claude_turn_association_unknown", &error.message),
-                Err(_) => send_unknown(
-                    "claude_turn_association_timeout",
-                    "Claude turn ACK was not observed before the deadline",
-                ),
-            }
-        }
-        Ok(Ok(TurnOutcome::Rejected(reason))) => rejected_control(&reason),
-        Ok(Ok(TurnOutcome::Unknown(reason))) => {
-            send_unknown("claude_turn_association_unknown", &reason)
-        }
-        Ok(Err(_)) => send_unknown(
-            "claude_turn_association_lost",
-            "Claude event task closed without settling the input; it will not be repeated",
-        ),
-        Err(_) => send_unknown(
-            "claude_turn_association_timeout",
-            "Claude turn association was not observed before the deadline; the input will not be repeated",
-        ),
-    })
-}
-
-/// Preserve the native spawn boundary for Runtime start settlement.
-async fn launch_session(
-    plan: &StartPlan,
-    params: &AgentStartParams,
-    peer: &PeerClient,
-    sink: eliot_plugin::CommitSink,
-    task: Option<events::TaskSource>,
-) -> std::result::Result<AgentSession, PhaseFailure> {
-    let token = eliot_plugin::native_cli::unique_environment_value(
-        &plan.mcp_environment,
-        if task.is_some() {
-            "ELIOT_TASK_CREDENTIAL"
-        } else {
-            "ELIOT_AGENT_TOKEN"
-        },
-    )
-    .filter(|token| !token.is_empty())
-    .ok_or_else(|| PhaseFailure {
-        phase: StartPhase::McpConfig,
-        error: Box::new(Error::new(
-            ErrorCode::NotAllowed,
-            "Claude MCP credential is missing",
-        )),
-    })?;
-    let mcp_config = ClaudeMcpConfigFile::create(
-        &plan.instance_dir,
-        &plan.swarm_binary,
-        &plan.data_root,
-        &plan.mcp_environment,
-        plan.agent_mcp_url.as_deref(),
-        task.is_some(),
-        &plan.allowed_mcp_servers,
-    )
-    .map_err(|error| PhaseFailure {
-        phase: StartPhase::McpConfig,
-        error: Box::new(error),
-    })?;
-    // Approvals always travel over stdio so every `can_use_tool` ask
-    // reaches Eliot. Resume continues the exact retained session id; the
-    // old prompt is never resent.
-    let mut argv = vec![
-        OsString::from("-p"),
-        OsString::from("--input-format"),
-        OsString::from("stream-json"),
-        OsString::from("--output-format"),
-        OsString::from("stream-json"),
-        OsString::from("--verbose"),
-        OsString::from("--include-partial-messages"),
-        OsString::from("--permission-prompt-tool"),
-        OsString::from("stdio"),
-    ];
-    match plan.resume_ref.as_ref() {
-        Some(native_ref) => {
-            argv.push(OsString::from("--resume"));
-            argv.push(OsString::from(native_ref));
-        }
-        None => {
-            argv.push(OsString::from("--session-id"));
-            argv.push(OsString::from(&plan.session_id));
-        }
-    }
-    // Omit `--model` when the profile left it absent so the CLI default
-    // applies; the effective model is read back from initialize/stream.
-    if let Some(model) = plan.requested_model.as_deref() {
-        argv.push(OsString::from("--model"));
-        argv.push(OsString::from(model));
-    }
-    if let Some(mode) = plan.requested_permission_mode.as_deref() {
-        argv.push(OsString::from("--permission-mode"));
-        argv.push(OsString::from(mode));
-    }
-    if task.is_some() {
-        argv.push(OsString::from("--allowedTools"));
-        for tool in ["swarm_run", "swarm_search", "swarm_read"] {
-            argv.push(format!("mcp__{WORKER_SWARM_MCP_SERVER_NAME}__{tool}").into());
-        }
-    }
-    if let Some(effort) = plan.requested_effort.as_deref() {
-        argv.push(OsString::from("--effort"));
-        argv.push(OsString::from(effort));
-    }
-    if let Some(rules) = &params.owner_rules {
-        let path = plan.instance_dir.join("owner-rules.md");
-        std::fs::write(&path, rules).map_err(|_| PhaseFailure {
-            phase: StartPhase::OwnerRules,
-            error: Box::new(Error::new(
-                ErrorCode::PlatformIo,
-                "Claude could not write the private owner rules file",
-            )),
-        })?;
-        argv.push(OsString::from("--append-system-prompt-file"));
-        argv.push(path.into_os_string());
-    }
-    if plan.native_subagents_deny || task.is_some() {
-        argv.push(OsString::from("--disallowedTools"));
-        if plan.native_subagents_deny {
-            argv.push(OsString::from("Task"));
-        }
-        if task.is_some() {
-            argv.push(OsString::from("Monitor"));
-        }
-    }
-    argv.extend(mcp_argv(
-        plan.requested_mcp_policy,
-        mcp_config.path().as_os_str(),
-    ));
-    // Claude Code can acknowledge initialize without sending a pre-input
-    // system record. SessionStart emits the exact session id without input.
-    let mut settings = json!({
-        "hooks": {
-            "SessionStart": [{
-                "matcher": "startup|resume",
-                "hooks": [{"type": "command", "command": "exit 0", "timeout": 3}]
-            }]
-        }
-    });
-    if let Some(hostname) = &plan.inherit_cloud_hostname {
-        // Native policy also covers remote servers fetched after preflight.
-        // Per-scope deny entries merge, including with managed settings.
-        settings["deniedMcpServers"] = json!([{"serverUrl": format!("*://{hostname}:*/*")}]);
-    }
-    argv.push(OsString::from("--settings"));
-    argv.push(OsString::from(settings.to_string()));
-    // Expose the daemon-materialized coordination skill through the CLI's
-    // own plugin mechanism: the materialized skill root doubles as the
-    // plugin directory, so no checkout or global skill location changes.
-    // A missing root refuses pre-spawn. Directory existence is only an
-    // input check, not evidence that Claude loaded the plugin.
-    let skill_root = skill::skill_root(&plan.data_root);
-    if !skill_root.is_dir() {
-        return Err(PhaseFailure {
-            phase: StartPhase::Skill,
-            error: Box::new(Error::new(
-                ErrorCode::Unavailable,
-                "Claude skill root is unavailable",
-            )),
-        });
-    }
-    let resolved_skill_root = skill_root
-        .canonicalize()
-        .unwrap_or_else(|_| skill_root.clone());
-    argv.push(OsString::from("--plugin-dir"));
-    argv.push(skill_root.clone().into_os_string());
-    let mut environment = plan.environment.clone();
-    environment.push((crate::native::MCP_TOKEN_ENV.into(), token.to_owned()));
-    // Hoisted allow-list literals for the per-run `${VAR}` references. A
-    // generated name wins over any same-named inherited entry so the
-    // reference always resolves to the value the file was written with.
-    for (name, value) in &plan.allowed_mcp_environment {
-        environment.retain(|(existing, _)| existing != name);
-        environment.push((name.clone(), value.clone()));
-    }
-    let launch = NativeLaunch {
-        program: plan.program.clone(),
-        args: argv,
-        cwd: plan.workspace.clone(),
-        environment,
-    };
-    let mut native = ClaudeProcess::spawn(launch, SecretPolicy::new(plan.secrets.iter().cloned()))
-        .await
-        .map_err(|error| PhaseFailure {
-            phase: StartPhase::Spawn,
-            error: Box::new(error),
-        })?;
-    let frames = match native.take_frames() {
-        Ok(frames) => frames,
-        Err(error) => {
-            let _ = native.terminate(false, Instant::now() + RPC_TIMEOUT).await;
-            return Err(PhaseFailure {
-                phase: StartPhase::PostSpawn,
-                error: Box::new(error),
-            });
-        }
-    };
-    let stream = native.stream_state();
-    let events = events::spawn(
-        frames,
-        stream,
-        peer.clone(),
-        EventConfig {
+        let pid = native.transport.pid();
+        let mut events = Events::new(
+            &params,
+            plan.id,
+            plan.skill,
+            native.client().clone(),
             sink,
-            task: task.clone(),
-            credential: plan.credential.clone(),
-            agent_id: params.agent_id.clone(),
-            generation: params.generation,
-            secrets: plan.secrets.clone(),
-            native: native.client().clone(),
-            workspace: plan.workspace.clone(),
-            expected_session_id: plan.session_id.clone(),
-            skill_plugin_dirs: [skill_root, resolved_skill_root],
-        },
-    );
-    Ok(AgentSession {
-        task,
-        agent_id: params.agent_id.clone(),
-        generation: params.generation,
-        start_command_id: params.command_id.clone(),
-        phase: SessionPhase::Unknown,
-        session_id: None,
-        native_scope: crate::history::claude_scope(plan.config_dir.as_deref()),
-        native,
-        mcp_config: Some(mcp_config),
-        events,
-        stop_command_id: None,
-    })
+            peer,
+            init.credential.clone(),
+        );
+        events.task = publisher;
+        let ready = async {
+            if task.is_none() {
+                session::register_native_process(
+                    &events.peer,
+                    &init.credential,
+                    &params.agent_id,
+                    params.generation,
+                    pid,
+                    "Claude",
+                    "CLI",
+                    "session",
+                    session::EVENT_DEADLINE,
+                )
+                .await?;
+            }
+            let effective = launch::initialize(&mut events, &plan.requested, plan.resume).await?;
+            let (id, data) = session::ready_event(
+                "claude",
+                plan.scope.clone(),
+                events.id.clone(),
+                effective.clone(),
+            );
+            events.commit("session.ready", id, data).await?;
+            Ok(effective)
+        }
+        .await;
+        let effective = match ready {
+            Ok(v) => v,
+            Err(error) => {
+                native.terminate(true, deadline()).await?;
+                let error = native.client().diagnostic_error(error);
+                if task.is_some() {
+                    return Err(error);
+                }
+                return start_failure(
+                    &params,
+                    "claude",
+                    "initialize",
+                    StartPoint::AfterDispatch,
+                    error,
+                    Some((&plan.scope, &events.id)),
+                    pid,
+                );
+            }
+        };
+        let result = session::start_ready_result(
+            &params,
+            &plan.scope,
+            &events.id,
+            session::start_requested_plan(plan.requested),
+            effective,
+        );
+        self.session = Some(Session {
+            native,
+            events,
+            config: plan.config,
+            scope: plan.scope,
+            start: params.command_id,
+            stop: None,
+        });
+        if task.is_some() {
+            session::task_start_receipt(&result, "Claude")
+        } else {
+            Ok(result)
+        }
+    }
 }
 
-/// Realign a resumed session with the frozen profile before readiness. The
-/// model setter has no readback payload, so its success is the application
-/// proof; the permission setter echoes its mode, which must match. A lost or
-/// timed-out setter reply is `unknown`, never a silent keep, and so is an
-/// unexpected echo: the CLI applied its own mode instead.
-async fn realign_resumed_settings(
-    client: &ClaudeClient,
-    requested_model: Option<&str>,
-    requested_mode: Option<&str>,
-    current_mode: Option<String>,
-) -> Result<Option<String>> {
-    // An omitted request keeps the retained server-selected model: no
-    // `set_model` realign runs, and the effective mode readback below stands.
-    if let Some(requested) = requested_model {
-        client
-            .control(
-                "set_model",
-                json!({"model": requested}),
-                Instant::now() + RPC_TIMEOUT,
-            )
-            .await
-            .map_err(|error| setter_error(error, "set_model"))?;
+impl Session {
+    fn check(&self, agent: &str, generation: i64, command: &str) -> Result<()> {
+        session::validate_identity(agent, generation, command, "Claude")?;
+        session::validate_binding(
+            &self.events.agent,
+            self.events.generation,
+            agent,
+            generation,
+            "Claude",
+        )
     }
-    let mut effective_mode = current_mode;
-    if let Some(profile_mode) = requested_mode {
-        let requested = native_resume_permission_mode(profile_mode);
-        if effective_mode.as_deref() != Some(requested) {
-            let echo = client
-                .control(
-                    "set_permission_mode",
-                    json!({"mode": requested}),
-                    Instant::now() + RPC_TIMEOUT,
-                )
-                .await
-                .map_err(|error| setter_error(error, "set_permission_mode"))?;
-            if echo.get("mode").and_then(Value::as_str) != Some(requested) {
+
+    async fn command(&mut self, p: AgentCommandParams, reply: Reply) -> Result<Option<Value>> {
+        self.check(&p.agent_id, p.generation, &p.command_id)?;
+        if self.config.is_none() {
+            return Ok(Some(rejected_control("Claude has stopped")));
+        }
+        let e = &mut self.events;
+        let value = match p.verb {
+            AgentCommandVerb::Send | AgentCommandVerb::Compact => {
+                let compact = matches!(p.verb, AgentCommandVerb::Compact);
+                let text = if compact {
+                    "/compact".into()
+                } else {
+                    let text = p.input_text().ok_or_else(|| {
+                        Error::new(ErrorCode::Invalid, "Claude send requires text")
+                    })?;
+                    match session::with_claimed_context(text, &p.context, "Claude") {
+                        Ok(content) => content,
+                        Err(error) => return Ok(Some(rejected_control(&error.message))),
+                    }
+                };
+                return e.send(p.command_id, text, compact, None, reply).await;
+            }
+            AgentCommandVerb::Configure => e.configure(&p.args).await?,
+            AgentCommandVerb::Interrupt => {
+                if let Some(turn) = &p.turn_id {
+                    let response = e.interrupt(turn).await?;
+                    let mut value = json!({
+                        "state": if p.owner_control { "applied" } else { "acknowledged" },
+                        "command_id": p.command_id, "turn_id": turn
+                    });
+                    if let Some(ids) = response.get("still_queued") {
+                        value["still_queued"] = ids.clone();
+                    }
+                    value
+                } else {
+                    session::idle_interrupt_result(
+                        &p.command_id,
+                        p.owner_control && e.between_turns(),
+                    )?
+                }
+            }
+            AgentCommandVerb::Approve | AgentCommandVerb::Deny => e.permission_reply(&p).await?,
+            AgentCommandVerb::Steer => {
                 return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Claude set_permission_mode echoed a different native mode",
+                    ErrorCode::NativeNotDispatched,
+                    "Claude steer uses tool callbacks",
                 ));
             }
-            effective_mode = Some(requested.to_owned());
-        }
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "Unsupported Claude command",
+                ));
+            }
+        };
+        Ok(Some(value))
     }
-    Ok(effective_mode)
-}
 
-fn configure_input_refusal(status: &crate::events::EventStatus) -> Option<&str> {
-    if let Some(reason) = status.failure.as_deref() {
-        return Some(reason);
+    fn snapshot(&self, p: AgentSnapshotParams) -> Result<Value> {
+        self.check(&p.agent_id, p.generation, &p.command_id)?;
+        let e = &self.events;
+        let stopped = self.config.is_none();
+        let mut last = e.last.clone();
+        let mut evidence = None;
+        if let Some(turn) = p.turn_id.as_deref() {
+            let command = (p.command_id != self.start).then_some(&p.command_id);
+            if e.turn
+                .as_ref()
+                .is_some_and(|t| t.id == turn && t.command.as_ref() == command)
+            {
+                evidence = Some("stream-json active turn without result");
+                last = json!({"turn_id":turn,"terminal":false,"status":"running"});
+                if let Some(id) = command {
+                    last["command_id"] = json!(id);
+                }
+            } else if last["turn_id"] == turn && last["command_id"] == json!(command) {
+                evidence = Some("stream-json result");
+            } else {
+                return session::unknown_snapshot(&p, "Claude has no matching turn");
+            }
+        } else if p.command_id != self.start && self.stop.as_ref() != Some(&p.command_id) {
+            return session::unknown_snapshot(&p, "Claude has no matching command");
+        }
+        let state = if stopped {
+            "stopped"
+        } else if e.turn.is_some() {
+            "busy"
+        } else if !e.idle() {
+            "waiting"
+        } else {
+            "idle"
+        };
+        Ok(
+            json!({"agent_id":e.agent,"generation":e.generation,"command_id":p.command_id,
+            "native_scope":self.scope,"native_ref":e.id,"state":state,"last_turn":last,
+            "active_turn":e.turn.as_ref().map(|t|&t.id),"turn_evidence":evidence,"process_exited":stopped,
+            "source_unknown":e.source_unknown,"batch_unknown":e.batch_unknown,"result_known":last["final_text"].is_string(),
+            "eliot_skill_plugin_load":e.skill_load}),
+        )
     }
-    if status.active_turn_id.is_some() || status.background_continuation {
-        return Some(
-            "Claude already has an active turn or background continuation; configure between turns",
+
+    async fn stream_closed(&mut self) -> Result<()> {
+        use eliot_plugin::native_transport::StreamState;
+        let reason = match *self.native.stream.borrow() {
+            StreamState::Malformed(fault) => format!("Invalid Claude stream: {}", fault.describe()),
+            StreamState::Overflow => "Claude stream overflow".into(),
+            _ => "Claude stream closed unexpectedly".into(),
+        };
+        self.events.close_requests().await?;
+        if let Some(task) = &self.events.task {
+            if let Some(turn) = &self.events.turn {
+                task.retain(
+                    "turn.unknown",
+                    format!("claude:{}:turn.unknown", turn.id),
+                    json!({"turn_id":turn.id, "reason":reason}),
+                    self.events.task_input.as_ref(),
+                )
+                .await?;
+            }
+            task.publisher.require_settled("Claude").await?;
+        } else {
+            self.events.source().record_gap(&reason).await?;
+        }
+        Err(Error::new(ErrorCode::TransportClosed, reason))
+    }
+
+    async fn close(&mut self, force: bool) -> Result<()> {
+        if self.config.is_none() {
+            return Ok(());
+        }
+        let until = deadline();
+        let (exit, tail) = tokio::join!(
+            self.native.transport.terminate_dropping_input(force, until),
+            tokio::time::timeout_at(until, async {
+                while let Some(frame) = self.native.frames.recv().await {
+                    if frame.0["type"] != "control_request" {
+                        self.events.handle(frame).await?;
+                    }
+                }
+                self.events.finish().await
+            })
         );
+        exit?;
+        tail.map_err(|_| Error::new(ErrorCode::Unknown, "Claude output drain timed out"))??;
+        self.config = None;
+        Ok(())
     }
-    status.input_pending.then_some(
-        "Claude prior input has no exact native turn association; configure between turns",
-    )
-}
-
-async fn read_configure_state(client: &ClaudeClient) -> Result<InitializeReadback> {
-    // Repeated initialize without settings preserves the installed hooks and
-    // reports the current native session state and permission mode.
-    let result = client
-        .control("initialize", json!({}), Instant::now() + RPC_TIMEOUT)
-        .await?;
-    serde_json::from_value(result).map_err(|_| {
-        Error::new(
-            ErrorCode::NativeReadback,
-            "Claude configure readback did not match its envelope",
-        )
-    })
-}
-
-fn claude_model_selection<'a>(
-    readback: &'a InitializeReadback,
-    id: &'a str,
-) -> session::ModelSelection<'a, crate::native::types::InitializeModel> {
-    session::ModelSelection::new(
-        id,
-        readback
-            .models
-            .iter()
-            .filter(|entry| {
-                entry.value.as_deref() == Some(id) || entry.resolved_model.as_deref() == Some(id)
-            })
-            .max_by_key(|entry| entry.supports_auto_mode == Some(true)),
-    )
-}
-
-fn check_configure_preflight(
-    readback: &InitializeReadback,
-    selection: &session::ModelSelection<'_, crate::native::types::InitializeModel>,
-) -> Result<()> {
-    if readback.session_state.as_deref() != Some("idle") {
-        return Err(Error::new(
-            ErrorCode::Busy,
-            "Claude native session must be idle to configure the model",
-        ));
-    }
-    match readback.current_permission_mode.as_deref() {
-        Some("auto")
-            if selection
-                .catalogue_entry
-                .is_some_and(|entry| entry.supports_auto_mode != Some(true)) =>
-        {
-            Err(Error::new(
-                ErrorCode::Unsupported,
-                "Claude did not confirm this model supports the current auto permission mode",
-            ))
-        }
-        Some(mode) if !mode.trim().is_empty() => Ok(()),
-        _ => Err(Error::new(
-            ErrorCode::NativeReadback,
-            "Claude did not report its current permission mode",
-        )),
-    }
-}
-
-fn verify_configure_permission_mode(
-    before: &InitializeReadback,
-    after: &InitializeReadback,
-) -> Result<()> {
-    if after.current_permission_mode.is_none()
-        || after.current_permission_mode != before.current_permission_mode
-    {
-        return Err(Error::new(
-            ErrorCode::Unknown,
-            "Claude accepted the model selector but its permission mode was not preserved and verified",
-        ));
-    }
-    Ok(())
-}
-
-fn native_resume_permission_mode(profile_mode: &str) -> &str {
-    match profile_mode {
-        "manual" => "default",
-        mode => mode,
-    }
-}
-
-fn setter_error(error: Error, subtype: &str) -> Error {
-    // Definite local non-admission: the control write provably never
-    // reached the CLI, so the start is rejected, never a profile verdict.
-    if subtype == "set_model" && error.code == ErrorCode::NativeRejected {
-        error
-            .with_where("plugin.claude.start.set_model")
-            .with_origin(
-                eliot_core::FailureOrigin::Harness,
-                "Claude set_model returned a native error",
-            )
-    } else if native_no_write(error.code.as_str()) {
-        contextual_error(
-            error,
-            ErrorCode::Rejected,
-            format!("Claude {subtype} was not dispatched"),
-        )
-    } else {
-        contextual_error(
-            error,
-            ErrorCode::Unknown,
-            format!("Claude {subtype} may have changed native state; it will not be repeated"),
-        )
-    }
-}
-
-/// MCP argv pair for the frozen policy. Minimal adds `--strict-mcp-config`
-/// ahead of the per-run config so only it applies (installed CLI 2.1.335:
-/// the flag ignores all other MCP configurations, and the per-run file
-/// carries the Swarm server plus the resolved `mcp_allow` entries);
-/// inherit passes only the additive per-run config and keeps the normal
-/// precedence, with owner Swarm entries refused pre-spawn by the
-/// `owner_scan` gate (no per-server disable or deny switch exists on
-/// 2.1.335: `--strict-mcp-config` is all-or-nothing, `--setting-sources`
-/// selects whole sources, and `mcp` offers no deny list).
-fn mcp_argv(policy: McpPolicy, config_path: &std::ffi::OsStr) -> Vec<OsString> {
-    let mut argv = Vec::with_capacity(3);
-    if policy == McpPolicy::Minimal {
-        argv.push(OsString::from("--strict-mcp-config"));
-    }
-    argv.push(OsString::from("--mcp-config"));
-    argv.push(config_path.to_owned());
-    argv
-}
-
-fn proxy_configured(environment: &[(OsString, OsString)]) -> bool {
-    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
-        .into_iter()
-        .any(|name| {
-            environment.iter().any(|(key, value)| {
-                key.to_string_lossy().eq_ignore_ascii_case(name) && !value.is_empty()
-            })
-        })
 }
 
 fn claude_manifest() -> PluginManifest {
@@ -2433,9 +610,7 @@ fn claude_manifest() -> PluginManifest {
     )
 }
 
-/// Session and turn uuids: the 128-bit ULID rendered as 8-4-4-4-12 hex for
-/// the CLI's `--session-id <uuid>` / `user.uuid` surface.
-fn new_uuid() -> String {
+pub(crate) fn new_uuid() -> String {
     let bits = ulid::Ulid::generate().0;
     let hex = format!("{bits:032x}");
     format!(
@@ -2446,99 +621,4 @@ fn new_uuid() -> String {
         &hex[16..20],
         &hex[20..32]
     )
-}
-
-fn check_effort_override(
-    requested: Option<&str>,
-    environment: &[(OsString, OsString)],
-) -> Result<()> {
-    if let Some(requested) = requested
-        && let Some((_, native)) = environment.iter().find(|(name, _)| {
-            name == "CLAUDE_CODE_EFFORT_LEVEL"
-                || (cfg!(windows) && name.eq_ignore_ascii_case("CLAUDE_CODE_EFFORT_LEVEL"))
-        })
-        && !native.is_empty()
-        && native != requested
-    {
-        return Err(Error::new(
-            ErrorCode::ProfileError,
-            "Claude requested effort conflicts with CLAUDE_CODE_EFFORT_LEVEL",
-        ));
-    }
-    Ok(())
-}
-
-/// The shared start/input/stop commands plus the Claude-only interrupt,
-/// request-reply, and steer commands.
-/// The shared environment mapping plus the Claude-only config-dir identity:
-/// the first `CLAUDE_CONFIG_DIR` value names the native scope.
-fn target_environment(
-    environment: Option<&Value>,
-    pass_env: Option<&Value>,
-) -> Result<TargetEnvironment> {
-    let mapped = session::target_environment(environment, pass_env, "Claude")?;
-    let config_dir = environment.and_then(Value::as_object).and_then(|object| {
-        object.iter().find_map(|(name, value)| {
-            if name.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR") {
-                value.as_str().map(str::to_owned)
-            } else {
-                None
-            }
-        })
-    });
-    Ok(TargetEnvironment {
-        variables: mapped.variables,
-        secrets: mapped.secrets,
-        config_dir,
-    })
-}
-
-#[cfg(test)]
-mod command_session_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn shared_session_check_preserves_command_refusals() {
-        let mut plugin = ClaudePlugin::default();
-        let mut request = RpcRequest {
-            jsonrpc: "2.0".into(),
-            id: json!(1),
-            method: "agent.command".into(),
-            params: json!({
-                "agent_id": "a1",
-                "generation": 1,
-                "command_id": "fixture-command",
-                "verb": "send",
-            }),
-        };
-        for verb in [
-            "send",
-            "configure",
-            "compact",
-            "interrupt",
-            "approve",
-            "deny",
-        ] {
-            request.params["verb"] = json!(verb);
-            let error = plugin.command(&request).await.unwrap_err();
-            assert_eq!(error.code, ErrorCode::BadState, "{verb}");
-            assert_eq!(
-                error.message.as_str(),
-                "Claude Agent session has not started"
-            );
-        }
-
-        request.params["verb"] = json!("compact");
-        request.params["turn_id"] = json!("active-turn");
-        let error = plugin.command(&request).await.unwrap_err();
-        assert_eq!(error.code, ErrorCode::NativeNotDispatched);
-        assert_eq!(
-            error.message.as_str(),
-            "compact requires an idle session binding"
-        );
-
-        request.params["generation"] = json!(0);
-        let error = plugin.command(&request).await.unwrap_err();
-        assert_eq!(error.code, ErrorCode::Invalid, "wire identity stays first");
-    }
 }

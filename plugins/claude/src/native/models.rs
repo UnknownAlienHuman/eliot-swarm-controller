@@ -3,7 +3,6 @@
 use eliot_core::ErrorCode;
 use std::{collections::HashSet, ffi::OsString, path::Path, time::Duration};
 
-use crate::CLAUDE_EFFORT_LEVELS;
 use eliot_core::{Error, Result, SecretPolicy};
 use eliot_plugin::{
     native_transport::NativeLaunch,
@@ -12,7 +11,7 @@ use eliot_plugin::{
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::{ClaudeProcess, types::InitializeReadback};
+use super::ClaudeProcess;
 
 pub(crate) async fn read(raw: &Value, workspace: &Path) -> Result<Value> {
     let params: ModelListParams = serde_json::from_value(raw.clone())
@@ -40,20 +39,10 @@ pub(crate) async fn read(raw: &Value, workspace: &Path) -> Result<Value> {
         params.profile.get("pass_env"),
         "Claude",
     )?;
-    let mut variables: Vec<(OsString, OsString)> = mapped
-        .variables
-        .into_iter()
-        .filter(|(name, _)| {
-            !name
-                .to_string_lossy()
-                .eq_ignore_ascii_case("ENABLE_CLAUDEAI_MCP_SERVERS")
-        })
-        .collect();
-    variables.push((
-        OsString::from("ENABLE_CLAUDEAI_MCP_SERVERS"),
-        OsString::from("false"),
-    ));
-    let policy = SecretPolicy::new(mapped.secrets.iter().cloned());
+    let mut variables = mapped.variables;
+    variables.retain(|(name, _)| !name.eq_ignore_ascii_case("ENABLE_CLAUDEAI_MCP_SERVERS"));
+    variables.push(("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into()));
+    let policy = SecretPolicy::new(mapped.secrets);
 
     let args = [
         "-p",
@@ -107,50 +96,37 @@ fn inventory_unavailable_if_not_dispatched(error: Error) -> Error {
 }
 
 fn project_inventory(reply: Value) -> Result<Value> {
-    let readback: InitializeReadback = serde_json::from_value(reply).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Claude model.list received an invalid inventory",
-        )
-    })?;
-    if readback.models.len() > 1024 {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Claude model.list inventory exceeds 1024 entries",
-        ));
-    }
-    if readback.models.is_empty() {
-        return Err(Error::new(
-            ErrorCode::Unavailable,
-            "Claude model.list received no native inventory",
-        ));
-    }
-    // A native alias and its resolved pin are both selectable. An explicit
-    // inventory row for the pin takes precedence over an alias's metadata.
-    let mut ids: HashSet<_> = readback
-        .models
-        .iter()
-        .filter_map(|model| model.value.as_deref())
-        .collect();
+    let inventory = reply["models"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "Claude model.list received no native inventory",
+            )
+        })?;
     let mut models = Vec::new();
-    for model in &readback.models {
-        let Some(id) = model.value.as_deref().filter(|id| !id.trim().is_empty()) else {
+    let mut ids: HashSet<_> = inventory
+        .iter()
+        .filter_map(|entry| entry["value"].as_str())
+        .collect();
+    for model in inventory {
+        let Some(id) = model["value"].as_str().filter(|id| !id.trim().is_empty()) else {
             continue;
         };
         models.push(json!({
             "id": id,
-            "display_name": model.display_name,
-            "efforts": model.supported_effort_levels,
+            "display_name": model["displayName"],
+            "efforts": model["supportedEffortLevels"],
         }));
-        if let Some(pin) = model
-            .resolved_model
-            .as_deref()
+        if let Some(pin) = model["resolvedModel"]
+            .as_str()
             .filter(|id| !id.trim().is_empty())
             && ids.insert(pin)
         {
             models.push(json!({
                 "id": pin,
-                "efforts": model.supported_effort_levels,
+                "efforts": model["supportedEffortLevels"],
             }));
         }
     }
@@ -165,20 +141,8 @@ fn project_inventory(reply: Value) -> Result<Value> {
     Ok(json!({"models": models, "default": null}))
 }
 
-/// Provenance marker for the frozen Claude catalogue entries below: the ids
-/// are documented aliases and full model names, not a live native read.
 const CLAUDE_CATALOGUE_SOURCE: &str = "documented_alias";
 
-/// Frozen Claude Code `--model` aliases from the vendor model configuration
-/// ([Model configuration](https://code.claude.com/docs/en/model-config),
-/// checked 2026-11-16; installed CLI 2.1.325 `--help` names `fable`,
-/// `opus` and `sonnet` as examples): `best` resolves like `opus`; `fable`
-/// selects the Fable model; `sonnet[1m]`/`opus[1m]` request the 1M context
-/// window; `opusplan` runs plan mode on Opus then executes on Sonnet, with
-/// the documented `opusplan[1m]` variant for 1M context in both phases.
-/// `default` is deliberately absent: the doc marks it a special value that
-/// clears any override rather than a model alias, and omitting `--model`
-/// already selects the CLI default (read back from initialize/stream).
 const CLAUDE_DOCUMENTED_ALIASES: &[&str] = &[
     "best",
     "fable",
@@ -191,11 +155,6 @@ const CLAUDE_DOCUMENTED_ALIASES: &[&str] = &[
     "opusplan[1m]",
 ];
 
-/// Frozen full Claude model ids, each shown in the same vendor doc as a
-/// `/model`, `--model`, settings, fallback or allowlist selection
-/// (checked 2026-11-16): pinning a version instead of following an alias.
-/// `claude-haiku-5-5` is documented as `Its model ID is ... To use it, run
-/// /model claude-haiku-5-5 ... or claude --model claude-haiku-5-5`.
 const CLAUDE_DOCUMENTED_MODEL_IDS: &[&str] = &[
     "claude-fable-5-2",
     "claude-fable-5-1",
@@ -216,9 +175,8 @@ const CLAUDE_DOCUMENTED_MODEL_IDS: &[&str] = &[
     "claude-haiku-4-5",
 ];
 
-/// Documented model selections with unknown route availability.
 pub(crate) fn documented_models() -> Vec<eliot_core::api::HarnessModelEntry> {
-    let efforts: Vec<String> = CLAUDE_EFFORT_LEVELS
+    let efforts: Vec<String> = crate::CLAUDE_EFFORT_LEVELS
         .iter()
         .map(|effort| (*effort).to_owned())
         .collect();

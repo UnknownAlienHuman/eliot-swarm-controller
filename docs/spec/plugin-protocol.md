@@ -629,11 +629,9 @@ retired after the receipt. A definite transaction failure commits neither the
 gaps nor the receipt, so native intake remains open. If the Store reports a
 write fault, the seal outcome is uncertain and intake is fenced.
 
-Codex, Claude and OpenCode also hold early native facts pending exact
-association in the shared [early-event buffer](../../crates/eliot-plugin/src/event_buffer.rs).
-An unassociated head stays in place. Explicit adapter operations such as removing a
-cancelled hook preserves the order of the
-remaining facts. On overflow the buffer discards the retained queue and incoming
+Codex holds early native facts pending exact association in the
+[early-event buffer](../../crates/eliot-plugin/src/event_buffer.rs).
+On overflow the buffer discards the retained queue and incoming
 record and defers a source gap. The earliest pending gap survives the native reader
 drain, including a planned stop.
 
@@ -1115,10 +1113,9 @@ generation change. Preview bytes have no Store rows, sequence numbers, or replay
 The existing message-completion path still commits only the completed message.
 Its optional `data.message_id` correlates the native message with its preview.
 
-Claude's native stdout queue holds 64 frames. Its event processor waits for
-each Store acknowledgement before moving on. Native queue overflow faults the
-stream. The adapter reports a source gap for the lost coverage. Coverage
-remains unknown if the gap cannot commit.
+Claude consumes native frames in order. The shared Runtime journal publishes
+observations across daemon attachments. Permissions and native wakes wait
+for the host decision. Stream loss reports a source gap.
 
 Use the shared [`retry`](../../crates/eliot-plugin/src/retry.rs) module for readiness
 polls and absolute deadline waits. Adapters translate native resume readback into shared
@@ -1253,8 +1250,7 @@ approval is discarded, not queued. Hooks do not duplicate the authoritative stre
 
 Claude Code delivers `turn_safe_point` context and exact-turn `steer` commands through
 the `additionalContext` response to `PreToolUse`, `PostToolUse` or
-`PostToolUseFailure`. The two after-tool hooks share one claim slot per native
-tool invocation. Store supplies the sender-labelled notes for that turn.
+`PostToolUseFailure`. Store supplies the sender-labelled notes for that turn.
 Approval callbacks still handle permission decisions.
 
 Claude tool hooks have a three-second native timeout and matching adapter deadlines.

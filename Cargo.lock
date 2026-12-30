@@ -526,11 +526,9 @@ version = "0.2.0-dev"
 dependencies = [
  "eliot-core",
  "eliot-plugin",
- "futures-util",
  "serde",
  "serde_json",
  "tokio",
- "tokio-util",
  "ulid",
 ]
 

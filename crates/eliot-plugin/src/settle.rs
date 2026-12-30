@@ -1,11 +1,4 @@
-//! Shared settlement for one native input whose consumption is unproven.
-//!
-//! An uncertain external effect is never replayed. The command outcome is
-//! always `unknown`; only proven removal of the native input lets the session
-//! keep serving, and anything less latches the session unknown so no later
-//! dispatch can run behind the unresolved input. Each plugin translates its
-//! own cancel and readback into the removal proof; the settlement policy and
-//! its diagnostic wording live here.
+//! Common permission fallback and terminal classification.
 
 use eliot_core::{ProviderRestrictionKind, TurnOutcome};
 
@@ -41,23 +34,4 @@ pub fn terminal_outcome(
         (TurnOutcome::Success, Some(ProviderRestrictionKind::Quota)) => TurnOutcome::Failure,
         _ => reported,
     }
-}
-
-/// Classify Claude's successful manual `/compact` result when its native
-/// result omits `terminal_reason`. The adapter supplies true only for the
-/// exact active turn with a committed manual compaction boundary and a
-/// successful native result. No other missing or unknown result is promoted.
-pub fn terminal_outcome_with_manual_compaction(
-    reported: TurnOutcome,
-    restriction: Option<ProviderRestrictionKind>,
-    native_success: bool,
-    exact_manual_compaction: bool,
-) -> TurnOutcome {
-    let reported = if reported == TurnOutcome::Unknown && native_success && exact_manual_compaction
-    {
-        TurnOutcome::Success
-    } else {
-        reported
-    };
-    terminal_outcome(reported, restriction)
 }

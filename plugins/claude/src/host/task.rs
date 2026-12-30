@@ -1,9 +1,11 @@
-//! Task RPCs over the same Claude session, actor and native control stream.
+//! Task RPCs use the same input and interrupt paths as Agent turns.
 use super::*;
+use crate::events::TaskInput;
 use eliot_core::{
     CommandScope, TaskAttemptInitialSendParams,
     api::{TaskTurnAction, TaskTurnCommand, TaskTurnControlState},
 };
+use eliot_plugin::peer::task_source;
 
 fn reporting_instruction(role: Option<eliot_core::AttemptRole>) -> &'static str {
     use eliot_core::AttemptRole;
@@ -28,194 +30,132 @@ struct InputReadback {
     previous_turn_id: String,
 }
 
-impl ClaudePlugin {
-    pub(super) fn start_readback(&self, request: &RpcRequest) -> Result<Value> {
-        let binding = if request.method == "task.start_readback" {
-            let scope: CommandScope = decode(&request.params, "Invalid Claude Task readback")?;
-            scope.validate()?;
-            Binding::from(&scope)
-        } else {
-            decode(&request.params, "Invalid Claude Runtime readback")?
-        };
-        if self.runtime.as_ref().map(|(bound, _)| bound) != Some(&binding) {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "Claude readback names another Runtime",
-            ));
-        }
-        let (Some(session), Some(init), Some(start)) =
-            (&self.session, &self.initialized, &self.start_response)
-        else {
-            return Ok(Value::Null);
-        };
-        if session.phase == SessionPhase::Stopped {
-            return Ok(Value::Null);
-        }
-        Ok(json!({
-            "native_scope": start["native_scope"], "native_ref": start["native_ref"],
-            "instance_dir": init.instance_dir, "manifest": claude_manifest().with_protocol(init.protocol),
-        }))
-    }
-
-    pub(super) async fn task_dispatch(&mut self, request: &RpcRequest) -> Result<Value> {
-        let Some(session) = &self.session else {
-            return Err(Error::new(
-                ErrorCode::BadState,
-                "Claude Task session is not retained",
-            ));
-        };
-        let task = session
+impl Session {
+    pub(super) async fn task_dispatch(
+        &mut self,
+        r: &RpcRequest,
+        reply: Reply,
+    ) -> Result<Option<Value>> {
+        let e = &mut self.events;
+        let task = e
             .task
             .clone()
-            .ok_or_else(|| Error::new(ErrorCode::ScopeMismatch, "Claude session is not a Task"))?;
-        let raw = &request.params;
-        let status = session.events.status();
-        let revision = status
+            .ok_or_else(|| Error::new(ErrorCode::ScopeMismatch, "Not a Claude Task"))?;
+        let raw = &r.params;
+        let rev = e
             .task_input
             .as_ref()
-            .map_or(task.scope.rev, |input| input.scope.rev);
-        match request.method.as_str() {
+            .map_or(task.scope.rev, |i| i.scope.rev);
+        match r.method.as_str() {
             "task.initial_readback" => {
-                let read: InputReadback = decode(raw, "Invalid Claude input readback")?;
+                let read: InputReadback = decode(raw, "Invalid Claude input binding")?;
                 task.check_scope(&read.scope)?;
-                if status.task_input.as_ref().is_some_and(|input| {
-                    input.scope == read.scope
-                        && input.previous_turn_id.as_deref() == Some(&read.previous_turn_id)
-                }) && let Some(turn) = status.turn_for(&read.op_id)
+                let turn = e
+                    .turn
+                    .as_ref()
+                    .filter(|t| t.command.as_ref() == Some(&read.op_id))
+                    .map(|t| t.id.as_str())
+                    .or_else(|| {
+                        e.last["turn_id"]
+                            .as_str()
+                            .filter(|_| e.last["command_id"] == read.op_id)
+                    });
+                if e.task_input.as_ref().is_some_and(|i| {
+                    i.scope == read.scope
+                        && i.previous_turn_id.as_ref() == Some(&read.previous_turn_id)
+                }) && let Some(id) = turn
                 {
-                    return Ok(json!({"turn_id": turn}));
+                    return Ok(Some(json!({"turn_id":id})));
                 }
-                Ok(Value::Null)
+                Ok(Some(Value::Null))
             }
             "task.initial_send" => {
                 let input: TaskAttemptInitialSendParams = decode(raw, "Invalid Claude Task input")?;
                 input.validate()?;
                 task.check_scope(&input.scope)?;
-                let op = task
-                    .publisher
-                    .journal
-                    .task_input_operation(&input.scope, raw)
-                    .await?;
-                if input.next_turn_op_id.as_ref().is_some_and(|id| id != &op)
-                    || input
-                        .corrections
-                        .as_ref()
-                        .is_some_and(|c| c.operation_id != op)
-                {
-                    return Err(Error::new(
-                        ErrorCode::IdConflict,
-                        "Claude input differs from its journaled operation",
-                    ));
-                }
-                if let Some(turn) = status.turn_for(&op) {
-                    return Ok(json!({"turn_id":turn}));
-                }
                 if input.config.effort_override.is_some() {
                     return Err(Error::new(
                         ErrorCode::Unsupported,
                         "Claude effort is fixed at launch",
                     ));
                 }
-                if input.scope.rev < revision
-                    || (input.scope.rev > revision && input.corrections.is_none())
-                {
+                if input.scope.rev < rev || (input.scope.rev > rev && input.corrections.is_none()) {
                     return Err(Error::new(
                         ErrorCode::StaleRevision,
-                        "Claude input names another revision",
+                        "Wrong Claude Task revision",
                     ));
                 }
-                if check_send_ready(session).is_err()
-                    || status.source_unknown
-                    || status.batch_unknown
-                    || status.active_turn_id.is_some()
-                    || status.native_drained
-                    || status
-                        .last_turn
-                        .as_ref()
-                        .is_some_and(|last| !last.terminal || last.write_pending)
-                    || input.previous_turn_id.as_ref()
-                        != status.last_turn.as_ref().map(|last| &last.turn_id)
-                    || task.publisher.require_settled("Claude").await.is_err()
-                {
+                if !e.idle() || input.previous_turn_id.as_deref() != e.last["turn_id"].as_str() {
                     return Err(Error::new(
                         ErrorCode::NativeNotDispatched,
-                        "Claude Task input requires a settled native turn boundary",
+                        "Claude Task is not at the requested turn boundary",
                     ));
                 }
+                task.publisher.require_settled("Claude").await?;
+                let op = task
+                    .publisher
+                    .journal
+                    .task_input_operation(&input.scope, raw)
+                    .await?;
                 let text = std::iter::once(input.text)
                     .chain(input.correction_texts)
                     .chain([reporting_instruction(task.role).to_owned()])
                     .collect::<Vec<_>>()
                     .join("\n\n");
-                if text.len() > MAX_TEXT_BYTES {
+                if text.len() > eliot_plugin::MAX_TEXT_BYTES {
                     return Err(Error::new(
                         ErrorCode::NativeNotDispatched,
                         "Claude Task input exceeds 512 KiB",
                     ));
                 }
-                let binding = events::TaskInput {
+                let binding = TaskInput {
                     scope: input.scope,
                     previous_turn_id: input.previous_turn_id,
                     corrections: input.corrections,
                 };
-                let result = dispatch_send(session, &op, text, Some(binding)).await?;
-                match result["state"].as_str() {
-                    Some("applied") => Ok(json!({"turn_id":result["turn_id"]})),
-                    Some("rejected") => Err(Error::new(
-                        ErrorCode::NativeNotDispatched,
-                        "Claude Task input was rejected before dispatch",
-                    )),
-                    _ => Err(Error::new(
-                        ErrorCode::Unknown,
-                        "Claude Task input has no confirmed native turn",
-                    )),
-                }
+                e.send(op, text, false, Some(binding), reply).await
             }
-            "task.turn_control" => {
+            _ => {
                 let command: TaskTurnCommand = decode(raw, "Invalid Claude Task control")?;
                 command.validate()?;
                 task.check_scope(&command.scope)?;
-                if command.runtime_id != task.scope.op_id || command.scope.rev != revision {
+                if command.runtime_id != task.scope.op_id || command.scope.rev != rev {
                     return Err(Error::new(
                         ErrorCode::ScopeMismatch,
-                        "Claude control names another Runtime or revision",
+                        "Wrong Claude Runtime or revision",
                     ));
                 }
                 let state = match command.action {
                     TaskTurnAction::Steer { .. } => TaskTurnControlState::Unsupported,
                     TaskTurnAction::Interrupt => {
-                        self.task_interrupt(&task, &command.scope, &command.turn_id)
+                        self.task_interrupt(&command.scope, &command.turn_id)
                             .await?
                     }
                 };
-                eliot_plugin::peer::task_source::control_receipt(command, state, async |event| {
+                task_source::control_receipt(command, state, async |event| {
                     task.retain(&event.kind, event.native_id, event.data, None)
                         .await
                 })
                 .await
+                .map(Some)
             }
-            _ => Err(Error::new(
-                ErrorCode::Unsupported,
-                "Unsupported Claude Task operation",
-            )),
         }
     }
 
     async fn task_interrupt(
         &mut self,
-        task: &events::TaskSource,
         scope: &CommandScope,
         turn: &str,
     ) -> Result<TaskTurnControlState> {
-        let session = self
-            .session
-            .as_ref()
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "Claude Task session is missing"))?;
-        if session.events.turn_interrupt_status(turn).await?.is_none() {
+        let e = &mut self.events;
+        if e.turn.as_ref().is_none_or(|t| t.id != turn) {
             return Ok(TaskTurnControlState::Refused);
         }
-        let subject = json!({"threadId":session.session_id, "turnId":turn});
-        if !task
+        let subject = json!({"threadId":e.id,"turnId":turn});
+        if !e
+            .task
+            .as_ref()
+            .unwrap()
             .publisher
             .journal
             .begin_task_interrupt(scope.op_id.clone(), scope.rev, &subject)
@@ -223,76 +163,39 @@ impl ClaudePlugin {
         {
             return Ok(TaskTurnControlState::Unknown);
         }
-        let result = self
-            .interrupt_command(AgentCommandParams {
-                agent_id: scope.task.clone(),
-                generation: scope.r#gen,
-                command_id: scope.op_id.clone(),
-                verb: AgentCommandVerb::Interrupt,
-                owner_control: false,
-                args: Value::Null,
-                turn_id: Some(turn.to_owned()),
-                request_id: None,
-                context: Vec::new(),
-                model_override: None,
-                effort_override: None,
-                config_revision: None,
-            })
-            .await?;
-        Ok(match result["state"].as_str() {
-            Some("acknowledged") => TaskTurnControlState::Applied,
-            Some("rejected") => TaskTurnControlState::Refused,
-            _ => TaskTurnControlState::Unknown,
+        Ok(match e.interrupt(turn).await {
+            Ok(_) => TaskTurnControlState::Applied,
+            Err(err) if session::native_no_write(err.code.as_str()) => {
+                TaskTurnControlState::Refused
+            }
+            Err(_) => TaskTurnControlState::Unknown,
         })
     }
 
-    pub(super) async fn shutdown(&mut self, raw: &Value) -> Result<Value> {
-        if let Some((binding, _)) = &self.runtime
-            && matches!(binding.scope, ExecutionScope::TaskAttempt { .. })
-        {
-            let scope: CommandScope = decode(raw, "Invalid Claude Task Stop")?;
-            scope.validate()?;
-            if scope.execution_scope() != binding.scope {
-                return Err(Error::new(
-                    ErrorCode::ScopeMismatch,
-                    "Claude Stop names another Attempt",
-                ));
-            }
-            if let Some(session) = &self.session
-                && let Some(task) = session.task.clone()
-                && let Some(turn) = session.events.status().active_turn_id
-            {
-                let notice = eliot_plugin::peer::task_source::shutdown_interrupt(&scope, &turn);
-                task.retain(&notice.kind, notice.native_id, notice.data, None)
-                    .await?;
-                let deadline = Instant::now() + SEND_TIMEOUT;
-                self.task_interrupt(&task, &scope, &turn).await?;
-                if let Some(session) = &self.session
-                    && !session.events.wait_for_terminal(&turn, deadline).await
-                {
-                    self.shutdown_paths(false).await?;
-                    return Err(Error::new(
-                        ErrorCode::NativeReadback,
-                        "Claude Task Stop could not prove the captured turn terminal",
-                    ));
-                }
-            }
-        }
-        self.shutdown_paths(false).await
-    }
-}
-
-impl EventStatus {
-    fn turn_for(&self, op: &str) -> Option<&str> {
-        if self.failure.is_some() || self.source_unknown {
-            return None;
-        }
-        if self.active_command_id.as_deref() == Some(op) {
-            return self.active_turn_id.as_deref();
-        }
-        self.last_turn
+    pub(super) async fn stop_task(&mut self, scope: &CommandScope) -> Result<()> {
+        let Some(turn) = self.events.turn.as_ref().map(|t| t.id.clone()) else {
+            return Ok(());
+        };
+        let notice = task_source::shutdown_interrupt(scope, &turn);
+        self.events
+            .task
             .as_ref()
-            .filter(|last| last.command_id.as_deref() == Some(op))
-            .map(|last| last.turn_id.as_str())
+            .unwrap()
+            .retain(&notice.kind, notice.native_id, notice.data, None)
+            .await?;
+        self.task_interrupt(scope, &turn).await?;
+        let until = deadline();
+        while self.events.turn.is_some() {
+            let Ok(Some(frame)) = tokio::time::timeout_at(until, self.native.frames.recv()).await
+            else {
+                self.close(true).await?;
+                return Err(Error::new(
+                    ErrorCode::NativeReadback,
+                    "Claude stopped without a terminal result",
+                ));
+            };
+            self.events.handle(frame).await?;
+        }
+        Ok(())
     }
 }
