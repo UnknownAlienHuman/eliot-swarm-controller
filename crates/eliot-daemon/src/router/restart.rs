@@ -220,17 +220,6 @@ const RESTART_LEASE: Duration = Duration::from_secs(120);
 const RESTART_SEAL_GRACE: Duration = Duration::from_secs(10);
 const RESTART_WRITES_BUSY: &str = "an admitted mutation is still running";
 
-// A cancelled RPC can drop the future while it queues for the seal fence.
-struct PendingBackup<'a>(Option<(&'a std::path::Path, &'a str)>);
-
-impl Drop for PendingBackup<'_> {
-    fn drop(&mut self) {
-        if let Some((root, id)) = self.0 {
-            let _ = crate::update_backup::discard_update_backup(root, id);
-        }
-    }
-}
-
 impl RestartLease {
     fn holds(&self, id: &str, now: tokio::time::Instant) -> bool {
         self.id == id && self.active(now)
@@ -260,18 +249,6 @@ impl RestartLease {
 }
 
 impl Router {
-    /// A direct Owner restart can begin a backup without the CLI's operator
-    /// lock. Let the maintenance worker defer orphan cleanup instead of
-    /// racing that backup or waiting behind it.
-    pub(crate) fn try_update_sidecar_cleanup(
-        &self,
-    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
-        self.inner
-            .restart_writes
-            .try_read()
-            .map_err(|_| Error::new(ErrorCode::RestartBusy, RESTART_WRITES_BUSY))
-    }
-
     pub(super) async fn rpc_restart_status(
         &self,
         params: RpcParams<'_, eliot_core::api::DaemonRestartStatusRequest>,
@@ -626,8 +603,7 @@ impl Router {
             }
         };
         // In-flight RPC mutations may write settings as well as the Store.
-        // Keep the backup behind their completion boundary.
-        let _write_barrier = if request.backup || request.drain_seconds.is_some() {
+        let _write_barrier = if lossless_commit || request.drain_seconds.is_some() {
             Some(
                 self.inner
                     .restart_writes
@@ -698,44 +674,11 @@ impl Router {
             None
         };
         let result = json!({"state": "applied", "mode": action});
-        let mut pending = PendingBackup(None);
-        if request.backup {
-            {
-                let (store, _mode) = self.inner.store.mode_change().await;
-                validate(&store, &self.inner.restart_lease.lock_recover())?;
-            }
-            // The projection pins one WAL snapshot through the last backup
-            // step and page-count check. Keep the RPC and startup barriers,
-            // but let background writers advance while we copy and hash it.
-            self.inner.store.read(|snapshot| {
-                crate::update_backup::check_store_readback(snapshot)?;
-                crate::update_backup::create(&self.inner.data_root, &request.id, snapshot)?;
-                // Releasing the projection can still fail after publication.
-                pending.0 = Some((&self.inner.data_root, &request.id));
-                Ok(())
-            })?;
-        }
-        // Queue behind any in-flight writer, then check current readiness
-        // under the fence. An unrelated commit cannot invalidate a snapshot.
-        let (mut store, mode_change) = self.inner.store.mode_change().await;
+        let (mut store, _mode_change) = self.inner.store.mode_change().await;
         let mut lease = self.inner.restart_lease.lock_recover();
-        let lossless = validate(&store, &lease);
-        // No further suspension. The seal outcome now owns backup cleanup.
-        pending.0 = None;
-        drop(pending);
-        let lossless = match lossless {
-            Err(error) if request.backup => {
-                drop(lease);
-                drop(store);
-                drop(mode_change);
-                crate::update_backup::discard_update_backup(&self.inner.data_root, &request.id)?;
-                return Err(error);
-            }
-            result => result?,
-        };
+        let lossless = validate(&store, &lease)?;
         let owner = principal_name(principal);
-        let mut payload =
-            json!({"mode": action, "restart_id": request.restart_id, "backup": request.backup});
+        let mut payload = json!({"mode": action, "restart_id": request.restart_id});
         if let Some(seconds) = request.drain_seconds {
             payload["drain_seconds"] = json!(seconds);
         }
@@ -743,7 +686,7 @@ impl Router {
             payload["lossless_drain"] = json!(true);
         }
         let outcome = if action == ShutdownMode::Restart {
-            store.record_restart_and_seal(
+            store.record_restart(
                 &request.id,
                 &owner,
                 &payload,
@@ -766,27 +709,7 @@ impl Router {
                 )
                 .map(|admission| (admission, Vec::new()))
         };
-        let (admission, restart_events) = match outcome {
-            Ok(admission) => admission,
-            Err(error) => {
-                let discard = request.backup && !store.is_write_faulted();
-                drop(lease);
-                drop(store);
-                drop(mode_change);
-                if discard
-                    && let Err(cleanup) = crate::update_backup::discard_update_backup(
-                        &self.inner.data_root,
-                        &request.id,
-                    )
-                {
-                    return Err(Error::new(
-                        error.code,
-                        format!("{}; Store backup cleanup failed: {cleanup}", error.message),
-                    ));
-                }
-                return Err(error);
-            }
-        };
+        let (admission, restart_events) = outcome?;
         // A retained preparation receipt proves only the original mutation.
         // Do not report a live fence after expiry, cancellation, or restart.
         if action == ShutdownMode::PrepareRestart

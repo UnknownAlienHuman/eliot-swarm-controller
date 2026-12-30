@@ -424,56 +424,29 @@ pub(super) async fn start_owned(
     binary: &Path,
     working_directory: &Path,
 ) -> Result<u32, Failure> {
-    start_owned_inner(data_dir, binary, None, false, Some(working_directory))
+    start_owned_inner(data_dir, binary, false, Some(working_directory))
         .await
         .map(|info| info.pid)
 }
 
 pub(super) async fn start_owned_stand(data_dir: &Path, binary: &Path) -> Result<u32, Failure> {
-    start_owned_inner(data_dir, binary, None, true, None)
+    start_owned_inner(data_dir, binary, true, None)
         .await
         .map(|info| info.pid)
-}
-
-pub(super) async fn start_update(
-    data_dir: &Path,
-    binary: &Path,
-    attempt: &str,
-    working_directory: &Path,
-) -> Result<DaemonInfo, Failure> {
-    start_owned_inner(
-        data_dir,
-        binary,
-        Some(attempt),
-        false,
-        Some(working_directory),
-    )
-    .await
 }
 
 pub(super) async fn wait_for_supervised_daemon(
     data_dir: &Path,
     pid: Option<u32>,
     previous: &DaemonInfo,
-    publication_only: bool,
     since_ms: u128,
 ) -> Result<DaemonInfo, Failure> {
-    wait_for_ready(
-        data_dir,
-        pid,
-        Some(previous),
-        since_ms,
-        false,
-        publication_only,
-        || Ok(()),
-    )
-    .await
+    wait_for_ready(data_dir, pid, Some(previous), since_ms, false, || Ok(())).await
 }
 
 async fn start_owned_inner(
     data_dir: &Path,
     binary: &Path,
-    attempt: Option<&str>,
     use_stand_owner: bool,
     working_directory: Option<&Path>,
 ) -> Result<DaemonInfo, Failure> {
@@ -487,21 +460,17 @@ async fn start_owned_inner(
             format!("daemon PID {} is already running", info.pid),
         ));
     }
-    let mut args = vec![
+    let args = vec![
         std::ffi::OsStr::new("--data-dir"),
         data_dir.as_os_str(),
         std::ffi::OsStr::new("daemon"),
         std::ffi::OsStr::new("--foreground"),
     ];
     #[cfg(windows)]
+    let mut args = args;
+    #[cfg(windows)]
     if !use_stand_owner && previous.as_ref().is_some_and(|info| info.desktop) {
         args.push(std::ffi::OsStr::new("--desktop"));
-    }
-    if let Some(attempt) = attempt {
-        args.extend([
-            std::ffi::OsStr::new("--upgrade-attempt"),
-            std::ffi::OsStr::new(attempt),
-        ]);
     }
     let default_working_directory = binary
         .parent()
@@ -583,7 +552,6 @@ async fn start_owned_inner(
         previous.as_ref(),
         start_ms,
         use_stand_owner,
-        attempt.is_some(),
         || {
             #[cfg(windows)]
             if let Some(child) = &mut child {
@@ -623,27 +591,6 @@ async fn start_owned_inner(
                     ),
                 ));
             }
-            let _publication = if let Some(attempt) = attempt {
-                match eliot_daemon::operator::lock_update_publication(data_dir, attempt) {
-                    Ok(guard) if daemon_info(data_dir).is_ok_and(|info| info == previous) => {
-                        Some(guard)
-                    }
-                    _ => {
-                        // Publication may have won the timeout race. Pass its
-                        // exact identity to the live-Store rollback path.
-                        if let Ok(Some(info)) = daemon_info(data_dir)
-                            && identity_matches(&info)
-                        {
-                            return Ok(info);
-                        }
-                        #[cfg(windows)]
-                        stderr.add_to(&mut failure, child.as_mut());
-                        return Err(failure);
-                    }
-                }
-            } else {
-                None
-            };
             // WMI reports a PID, not a spawn handle. An observed image and
             // birth are not authority to terminate before authenticated readiness.
             #[cfg(windows)]
@@ -736,7 +683,6 @@ async fn wait_for_ready(
     previous: Option<&DaemonInfo>,
     start_ms: u128,
     use_stand_owner: bool,
-    publication_only: bool,
     mut check_process: impl FnMut() -> Result<(), Failure>,
 ) -> Result<DaemonInfo, Failure> {
     let deadline = Instant::now() + STARTUP_WAIT;
@@ -756,9 +702,6 @@ async fn wait_for_ready(
                     ),
                 ));
             }
-            if publication_only {
-                return Ok(current);
-            }
             // Check the published birth against the live process before binding
             // the token that will authorize teardown across daemon replacements.
             if daemon_alive(&current).map_err(Failure::for_read)?
@@ -774,15 +717,7 @@ async fn wait_for_ready(
             return Err(startup_failure(failure, data_dir, &log_path));
         }
         check_process()?;
-        // A scheduled candidate has no CLI-owned process handle. While it
-        // holds daemon.lock it can still publish, so it is not a failed start.
-        if Instant::now() >= deadline
-            && !(pid.is_none()
-                && publication_only
-                && eliot_daemon::DataDir::open_existing(data_dir)
-                    .and_then(|data| data.acquire_daemon_lock())
-                    .is_err_and(|error| error.code == ErrorCode::DaemonAlreadyRunning))
-        {
+        if Instant::now() >= deadline {
             return Err(Failure::new(
                 5,
                 format!(

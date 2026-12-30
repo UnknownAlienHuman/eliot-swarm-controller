@@ -64,7 +64,7 @@ fn select_installed_image(root: &Path) -> Result<bool, Failure> {
     {
         return Ok(false);
     }
-    data.select_supervisor_image(&binary, &hash, None)
+    data.select_supervisor_image(&binary, &hash)
         .map_err(Failure::for_mutation)?;
     Ok(true)
 }
@@ -181,19 +181,16 @@ pub(super) async fn run_scheduled_daemon(
             }
             held = None;
         }
-        // The updater keeps operator.lock through health and rollback. Only
-        // a fresh handoff can start a child inside that transition.
         let transition = match lock_transition(root) {
-            Ok(lock) => Some(lock),
-            Err(error) if error.code == eliot_core::ErrorCode::OperatorBusy => None,
+            Ok(lock) => lock,
+            Err(error) if error.code == eliot_core::ErrorCode::OperatorBusy => {
+                poll().await;
+                continue;
+            }
             Err(error) => return Err(Failure::for_read(error)),
         };
         let image = match data.supervisor_image() {
             Ok(image) => image,
-            Err(_) if transition.is_none() => {
-                poll().await;
-                continue;
-            }
             Err(_) => {
                 RestartManager::Release
                     .report_once(root)
@@ -202,19 +199,7 @@ pub(super) async fn run_scheduled_daemon(
                 continue;
             }
         };
-        // While another holder owns the transition, only an open handoff
-        // that holder wrote may start. Install never marks its selection;
-        // both updater handoffs do, and the mark resolves on every read,
-        // so a selection written before the transition never starts inside
-        // it. A handoff still starts once per id: a launched handoff that
-        // is down waits for the holder like any other launched selection.
-        if transition.is_none() && !image.handoff {
-            poll().await;
-            continue;
-        }
-        if (transition.is_none() || Instant::now() < retry)
-            && launched.as_ref().is_none_or(|id| id == &image.id)
-        {
+        if Instant::now() < retry && launched.as_ref().is_none_or(|id| id == &image.id) {
             drop(transition);
             poll().await;
             continue;
@@ -269,16 +254,13 @@ pub(super) async fn run_scheduled_daemon(
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         #[cfg(windows)]
-        if image.handoff {
+        if launched.as_ref() != Some(&image.id) {
             let previous = eliot_client::daemon_info(root).map_err(Failure::for_read)?;
             desktop = previous.is_some_and(|old| old.desktop);
         }
         #[cfg(windows)]
         if desktop {
             command.arg("--desktop");
-        }
-        if let Some(attempt) = image.attempt {
-            command.args(["--upgrade-attempt", &attempt]);
         }
         if owner_stop_stamp(root)?.is_some_and(|stamp| Some(stamp) != before) {
             return Ok(0);

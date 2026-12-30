@@ -744,7 +744,7 @@ impl WorkspaceManager {
                         }
                     }
                     // No Store lock is held while reading/verifying frozen files.
-                    let verified = crate::update_backup::prepare_runtime_temp(
+                    let verified = crate::runtime_temp::prepare(
                         &self.inner.data_root,
                         &format!("{}-{}", current.agent, current.target_generation),
                     )
@@ -2709,7 +2709,7 @@ fn build_setup_environment(
         profile["harness"].as_str().unwrap_or_default(),
         profile,
     )?;
-    crate::update_backup::apply_runtime_temp_environment(&mut environment, runtime_temp);
+    crate::runtime_temp::apply_environment(&mut environment, runtime_temp);
     environment.insert("ELIOT_AGENT_ID".to_owned(), Value::String(agent.to_owned()));
     environment.insert(
         "ELIOT_AGENT_GENERATION".to_owned(),

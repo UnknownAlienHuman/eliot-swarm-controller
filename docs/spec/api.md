@@ -2943,262 +2943,41 @@ success.
 ### Local operator commands
 
 **Daemon update (#836).** The local Owner supplies a release directory or
-Swarm executable. Both releases must support Store backup updates. A schema
-downgrade is refused before the admission fence. The running daemon uses the planned-restart
-`daemon.shutdown` modes. `prepare_restart` records a bounded admission
-fence and parks admitted, never-dispatched direct SENDs for controlled
-sessions. During a lossless fence, authorized direct SENDs to a live
-controlled session are admitted and parked in the same Store transaction.
-The command must target the current generation without an explicit
-generation or turn constraint. Linked and selector inputs retain their own
-admission rules. Prepare acquires the mutation barrier before recording the
-fence. Parked SENDs cannot dispatch while the fence is held. Automation and
-switch-generated SENDs remain refused during quiesce. Other new
-work and non-command RPC mutations are refused during the fence. Stop and
-native request-resolution controls remain available so admitted turns can progress.
-The CLI reports active turn IDs, Agent generations and elapsed age to stderr.
-The writer drains starts, dispatched commands, daemon workers and controlled
-turns except detached Windows chat turns, which continue across adoption.
-Queued commands for stopped or handed-off Agents or older generations do not
-block restart. A refusal names the blocking commands by verb, ID and
-state in a bounded list. Unclaimed deferred Swarm notes
-retain their existing restart behavior.
+Swarm executable. The updater stages the new and previous images under
+`update-images`, then calls `daemon.shutdown` with `prepare_restart`.
+The CLI reports the preparation ID and active turns. It polls
+`daemon.restart_status` until admitted work settles and commits `restart`.
+Detached Windows chats can keep working across the handoff. Running Attempts
+can submit results, notes, blockers, plans, verdicts and Stop callbacks
+during the drain; restart waits for these writes.
 
-The previous 90-second CLI ceiling left time inside the fixed 120-second
-admission lease for interruption and settlement. The lossless preparation
-carries a wait budget of 1–1800 seconds (default 60). The CLI reads
-`daemon.restart_status` with the exact preparation ID until its `blocker`
-is null, then submits the restart. The read shares the seal's blocker rules
-and renews only the matching, unexpired in-memory 120-second inactivity
-lease, capped at the wait budget plus 60 seconds. It creates no durable
-submission or receipt. The restart mutation still rechecks admission and
-blockers before sealing. For an older daemon without this read, the CLI
-paces bound restart attempts to one per second while waiting; those attempts
-renew the same lease. While still quiescing, expiry or confirmed cancellation releases the parked
-rows to the old daemon and reopens admission. If unparking fails on expiry,
-the daemon reopens admission and reports the cancellation error in its log.
-A writable Store rejects the affected queued SENDs with
-`restart_preparation_abandoned` and `native_dispatched: false`.
-Startup also settles SENDs parked by an unsealed preparation this way, before
-ordinary admission opens. The restart transaction marks its preparation sealed
-so those parked SENDs can continue through the matching Resume path. Handoff,
-archive, and an applied fresh native start settle remaining sealed SENDs
-with `native_dispatched: false` and remove their markers in the same
-transaction. A Resume retains custody until its applied outcome commits,
-including a restart Resume that requests a fresh native session. At its
-deadline the CLI cancels by
-default. The CLI prints the preparation ID; the Owner can cancel immediately
-with Ctrl-C (Ctrl-Break also works on Windows) or with
-`swarm daemon update --cancel PREPARE_ID` on the same data directory.
-The CLI checks the running daemon advertises `drain_seconds` in
-full method help before preparing. A daemon without the field yields
-`unsupported`.
-With `--interrupt-on-deadline` it first uses ordinary non-force Stop for
-the captured active turns, busy roots first. It binds each Stop to the update
-preparation and reads their original command IDs concurrently. The daemon
-advertises the post-interrupt settlement window in `daemon.restart_status`,
-using the Stop phase budgets plus time for submission and readback. The CLI
-refreshes the lease while waiting, and the absolute lease deadline includes
-the settlement window and time to seal. If the update is cancelled or the
-preparation expires, the running daemon continues the same Stop readback. A
-committed update records its preparation with the seal receipt. The replacement
-daemon reads those Stops and continues them even if the updater exits. The
-`on_restart` policy applies to each proven Stop. The daemon and updater use the
-Resume ID retained with that Stop. If custody or the captured turn
-remains unresolved, the owner Inbox shows the Agent,
-original Stop ID, and readback action.
+During the drain, ordinary undispatched SENDs for controlled sessions are
+parked. Linked, selector, generation-bound and turn-bound inputs keep their
+normal rules. Stop and native request resolution remain available. The
+matching status read renews the preparation lease. Cancellation releases
+parked SENDs. If the daemon dies before commit, it rejects abandoned
+parked commands with `native_dispatched: false`. After commit, an applied
+Resume on the same native session releases them in FIFO order. A changed
+or missing native session rejects them without dispatch.
 
-Parked rows are durable before the online backup. The seal transaction repeats
-the readiness check before writing its receipt. After an applied Resume on the
-same live native subject, parked SENDs retain their original IDs and FIFO
-order and receive the new execution generation. If the session is already busy
-or waiting, normal SEND gates control when the rebound input dispatches. An applied Resume with a changed native
-subject rejects those inputs with `restart_native_subject_changed`. The
-original command receipts report that the input was never dispatched. An
-applied Resume without a live binding rejects the input with
-`restart_resumed_session_unavailable`. A held,
-failed or uncertain Resume keeps
-the parked rows pending. Dispatched and unknown input is excluded from parking
-and remains subject to normal recovery.
-Before
-committing the restart, the daemon reads the event high-water mark and Agent
-projection, checks free space and takes one online backup next to `eliot.db`.
-The pinned WAL snapshot supplies the source page count while background writes
-continue. After integrity verification, the daemon rechecks the lease and
-restart blockers. The candidate preflights the sealed rollback point read-only
-before opening the live Store. Migration and projection readback must succeed
-before publication or the updater enters pre-admission recovery.
-The restart receipt commits only after the old Store
-connection has been sealed. Confirmed cancellation discards its backup.
-The updater selects interrupted-turn continuation from the confirmed running
-release's Store schema. A supporting release builds the continuation from
-the exact stopped turn. Older releases use the existing restart notice.
+`--wait-seconds` is 1–1800 (default 60). At the deadline the CLI cancels
+unless the Owner requested `--interrupt-on-deadline`. Interrupt uses ordinary
+Stop bound to the active generation and turn. Both the daemon and CLI use
+the Resume ID recorded with that Stop and honor `on_restart`. A parent
+resumes before its children. Cancel a drain with Ctrl-C, Ctrl-Break on
+Windows, or `swarm daemon update --cancel PREPARE_ID`.
 
-Immediately before a planned `restart`, under the Store writer lock, the
-daemon records one generation-bound native `source.gap` per currently
-controlled source in the same SQLite transaction as the restart receipt and
-Store seal, from its last committed cursor with no asserted end cursor. This
-records the boundary of confirmed coverage and leaves any later input and
-turn or tool outcomes uncertain. The online backup is created before this
-transaction and represents the prior committed Store state.
-After the restart receipt commits, a late `events.put` receives an `unavailable`
-response with a log entry tied to the gap reference. The frame remains
-unacknowledged. A definite failure before seal rolls back both gaps and receipt,
-leaves native intake open, and uses the existing backup cleanup path. Only a
-committed seal sets the planned restart cutoff. An uncertain Store commit
-still fences the writer and reports a Store failure without replaying effects.
-Rollback restores the pre-update snapshot. Commands issued after the update
-are not included in it.
+After exit, the updater replaces `eliot.db.backup` using SQLite backup.
+The candidate migrates the Store and must answer status with admission open.
+If it fails to start, the updater stops it, restores the database with
+SQLite and starts the previous release. Boot does not read backup files.
+Mismatched session journals go to `plugins/interrupted`; the chat can resume.
 
-The Owner-only [update methods](../../crates/eliot-core/src/api/discovery.rs#L857)
-separate snapshots from adapter work. `daemon.update.health` is read-only.
-Its `readiness_v1` and `boot` actions sample memory. The `inventory` action
-reads the live roster and per-harness samples from one committed
-[projection snapshot](../../crates/eliot-daemon/src/router/update_health.rs#L143).
-None of these actions queues an Owner submission or takes the Store writer.
-
-`daemon.update.probe` is an Owner-only mutation. Pass one `subject` from
-inventory and receive `UpdateStartEvidence` directly. The daemon rechecks
-the retained binding and workspace before opening the adapter. An older
-CLI sending `action: "adapter_probe"` to `daemon.update.health` receives
-[`unsupported`](../../crates/eliot-daemon/src/router/update_health.rs#L130)
-with the new method name. No adapter runs for that request. A newer CLI
-[treats a missing probe method as unknown](../../crates/eliot/src/cli/update/health.rs#L125).
-It cannot count that subject as previously accepted for rollback and never
-retries the probe through the read method.
-
-After endpoint publication, `daemon.status.boot_recovery` and the `boot`
-action of `daemon.update.health` show the same first-pass snapshot. Older
-daemons omit the new status field and the `custody` section. Open admission
-allows independent work while recovery continues. Each retained generation
-starts as `pending` and settles as `closed` or `retained`. Counts cover the
-whole inventory, with details for the first 128 generations. A retained
-reservation keeps boot coverage incomplete. Subsequent rechecks are visible
-in the Owner Inbox. Custody alone never counts as a successful native start.
-Compare the two replies during recovery against the shared
-[boot snapshot](../../crates/eliot-daemon/src/router/update_health.rs#L62).
-
-The updater checks the replacement's identity and samples open admission and
-the last released Store writer's fault flag over authenticated IPC. A missed
-three-second reply restarts the healthy interval within the original 30-second
-startup budget. The [readiness check](../../crates/eliot/src/cli/update.rs#L808)
-requires three seconds of healthy replies and verifies the image again.
-
-After that check the CLI takes [one boot snapshot](../../crates/eliot/src/cli/update/health.rs#L269)
-for diagnostics and rollback. It never waits for `on_restart` to finish.
-Pending or retained custody and unknown Agent starts do not change daemon
-readiness. An unfinished pass keeps `coverage_complete: false` and in-flight
-starts remain `unknown` with `pending: true`. An unreadable reply leaves
-startup health `unknown` and retains the backup. Compare the saved decision
-with `daemon.status.boot_recovery` for later outcomes.
-
-When the snapshot shows a complete pass with no requested continuations,
-the CLI checks one retained managed subject per harness against
-the same adapter start-plan validator used by Resume or Launch, through a
-bounded adapter reader. These probes create no Agent, dispatch no native
-session, and submit no model input. Adapters without an equivalent planner
-report unknown. The exact retained
-generation, retained subject, workspace, profile name and startup kind bind the
-comparison to the previous daemon's accepted validation. A boot attempt skipped
-before dispatch, including a cancelled command, is reported as `not_dispatched`.
-The report counts every startup outcome and names how many exceed the evidence
-detail limit. A refusal outside the 128-subject detail cap cannot be
-compared with the baseline. The updater reports incomplete refusal evidence
-and keeps the backup.
-
-A deterministic Swarm validation refusal for a previously accepted matching
-subject requests rollback only when boot evidence is complete and all attempts
-have settled. A published candidate must pass the lossless restart drain before
-exiting. If in-flight work outlasts the rollback drain, cancellation leaves the
-candidate serving and the original backup retained. Provider, transient and uncertain
-outcomes leave the release running.
-
-The CLI records the startup evidence and decision in the private data directory
-under the update preparation ID, including a candidate health failure before
-boot evidence exists. Recording a new decision prunes older
-`update-health-<ULID>.json` files, retaining the newest three. A record write
-failure appears in the update report.
-Rollback reports a candidate with proven surviving process custody as held
-and names its observed admission when available. Read the retained decision
-without a daemon using `swarm daemon update --health-decision PREPARE_ID`.
-
-After commit, the old daemon retires its owned Agent processes and leaves
-the existing Store recovery facts for the next boot. Startup and rollback
-both honor `on_restart` and continue eligible Agents with interrupted work,
-undelivered input, or a retained idle session whose owned exit and reader drain
-are proven at restart. Store fences continuation while commands, turns,
-requests, Owner Stops, or restart-affected ancestors remain
-unresolved.
-On restart the Windows daemon exits with code 75 without waiting for EOF
-on surviving Runtimes' stderr. If shutdown stalls, the 110-second watchdog
-ends the daemon, closing Windows Job handles or signaling Linux Agent groups.
-If a committed restart outlives its exit deadline on Windows, the operator
-verifies the previous daemon's process identity and retires it before opening
-the Store in a replacement. An unconfirmed exit reports restarting admission.
-Under `continue` the CLI resumes its confirmed Stops with proven custody
-exit and source drain. The resumed Agent starts with a fresh framed Swarm
-note naming the old turn.
-The CLI waits
-for each interrupted parent's resume before its children. Under `hold` it
-leaves them stopped. An unknown turn outcome remains unknown. The
-output identifies the previous and running release, the deadline policy and
-the Stop and Resume outcomes. Boot recovery can still be settling when
-Agent state is read.
-
-The replacement publishes its endpoint before admitting RPC or background
-work. Rollback probes the previous executable against a copy of the backup,
-drains any published replacement and restores the backup under the exclusive
-daemon lock before restarting the previous executable. Restore retains the
-original SQLite sidecars until replacement succeeds. When `store_restored`
-is true, `rollback_warning` identifies the cutoff for commands.
-Healthy open admission throughout a short health check removes the temporary
-backup. On Windows the restart preserves the running daemon's
-explicit absolute directory spelling and starts an included companion
-detached with the same target data directory. For subsequent updates, the
-operator closes a changed companion only when it can verify the process it
-started for that directory.
-
-Before release metadata inspection, under the updater transition lock, the
-updater validates or creates the private `update-images` directory under the
-selected data root. It hashes the selected executable and stages those exact
-bytes there as a read-only, content-addressed `.swarm-release-<sha256>` file,
-preserving executable permissions. Metadata inspection, Store preflight and
-candidate spawn all use the staged path; the selected release directory remains
-the daemon's working directory. A
-pre-existing artifact is reused only when it is a regular non-symlink file and
-its bytes match the digest in its name. A mismatched regular file or symlink at
-the exact updater-owned artifact path is removed before staging; a directory
-or an artifact that cannot be safely removed causes refusal. An incomplete
-artifact created by the current attempt is removed on staging failure; if that
-cleanup fails, the result is uncertain and the failure reports the retained
-path. The data-root path and `update-images` directory are checked as private
-real directories; symlink or reparse-point paths are refused. On Windows the
-optional desktop companion is staged, hash-verified and pinned by the same
-rules before launch, while retaining the selected release directory as its
-working directory. After startup is ready and the desktop start attempt has
-settled, Windows and Linux prune verified inactive images from this shared directory.
-It retains the active and previous daemon images and the active desktop image.
-The previous desktop image is retained by the exact digest in its private
-`DesktopRecord`; if that record is missing or unresolved, desktop images are
-retained. Windows refuses deletion of a mapped or otherwise in-use image and
-the updater restores its read-only protection. Linux unlinks inactive image
-paths; a process that still maps an image keeps its inode until exit. Other
-platforms leave images in place.
-
-The updater binds the reported release hash to the launched process image as
-well as to the staged file. On Windows it opens the staged file with read
-sharing only before preflight and holds that handle through candidate health
-validation, denying replacement, writes and deletion for that interval. On
-Linux, after candidate publication and again at healthy admission, it hashes
-`/proc/<published-pid>/exe` while rechecking that PID's recorded daemon identity;
-this reads the inode mapped by that exact process even if the source pathname
-has since changed. Unsupported platforms fail closed when verifying the running
-image and attempt the ordinary candidate rollback. If the process image cannot
-be read or its hash differs, the
-updater does not apply the staged release's Store schema to rollback decisions.
-It first attempts the ordinary lossless drain and waits for confirmed
-candidate exit. If drain or exit is unconfirmed, the unconfirmed candidate is
-held for settlement and the current Store and backup remain intact.
+`--json` reports `ready`, `partial` (serving, but Resume or desktop refresh
+failed), `rolled_back`, `rollback_failed`, `update_cancelled` or
+`update_cancel_unconfirmed`. Check `pid`, `backup`, `store_restored` and
+the reported errors. The app refresh runs only after startup succeeds.
+The updater keeps the current and previous images for the next update.
 
 **Private stand (#837).** `stand up` creates a fresh private daemon directory
 and a scratch Git repository inside it. Repeat `--profile NAME` to import
@@ -3260,7 +3039,6 @@ swarm daemon install [--dry-run] | uninstall [--dry-run]
 swarm daemon stop [--drain|--force]
 swarm daemon update [RELEASE] [--wait-seconds N] [--interrupt-on-deadline]
 swarm daemon update --cancel PREPARE_ID
-swarm daemon update --health-decision PREPARE_ID
 swarm stand up [--root PATH] [--settings FILE] [--profile NAME]... [--binary PATH] [--ttl DURATION]
 swarm stand up [--root PATH] --read-only-copy DATA_DIR [--ttl DURATION]
 swarm stand down <PATH>

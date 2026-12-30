@@ -60,15 +60,11 @@ impl WorkspaceManager {
         scope: &CommandScope,
         shutdown: watch::Receiver<bool>,
     ) -> Result<bool> {
-        let update_accepted =
-            crate::update_backup::task_workspace_update_accepted(&self.inner.data_root)
-                .unwrap_or(false);
         let id = self
             .inner
             .store
             .plan_task_cleanup(
                 scope,
-                update_accepted,
                 &super::super::task_cleanup_root_key(&self.inner.data_root),
             )
             .await?;
@@ -385,9 +381,6 @@ impl WorkspaceManager {
                 "Task cleanup was deferred during daemon shutdown",
             ));
         }
-        let update_accepted =
-            crate::update_backup::task_workspace_update_accepted(&self.inner.data_root)
-                .unwrap_or(false);
         let boot = boot_id()?;
         let admission = self
             .inner
@@ -397,7 +390,6 @@ impl WorkspaceManager {
                 step.effect,
                 (&tip, git.workspace.detached_cleanup(), mutation.is_some()),
                 &boot,
-                update_accepted,
             )
             .await?;
         events.extend(admission.events);

@@ -135,7 +135,7 @@ mod writer {
 
     // Callers submit data. One acquisition consumes one operation.
     mod prepared {
-        use eliot_core::{CommandScope, Event, Result, api::OwnerWait};
+        use eliot_core::{CommandScope, Event, Result};
         use eliot_store::{
             NativeTurnProgress, RetentionBatch, RetentionReport, Store, TaskWip, TurnStallEvidence,
         };
@@ -157,19 +157,6 @@ mod writer {
             type Output = RetentionReport;
             fn commit(self, store: &mut Store, _: i64) -> Result<RetentionReport> {
                 self.apply(store)
-            }
-        }
-
-        pub(crate) struct RetentionWait<'a>(pub &'a str, pub Option<&'a OwnerWait>);
-
-        impl Write for RetentionWait<'_> {
-            type Output = ();
-            fn commit(self, store: &mut Store, now: i64) -> Result<()> {
-                store.set_supervisor_wait(
-                    &format!("runtime-journal:retention:{}", self.0),
-                    self.1,
-                    now,
-                )
             }
         }
 
@@ -228,7 +215,7 @@ mod writer {
             }
         }
     }
-    pub(crate) use prepared::{ProbeWrite, RetentionWait, StallSubject, StallWrite};
+    pub(crate) use prepared::{ProbeWrite, StallSubject, StallWrite};
 
     // A declaration exposes exactly one Store operation. Callers supply only
     // its arguments. A semicolon in the argument list injects the commit-side
@@ -724,7 +711,7 @@ mod writer {
             record_owned_reader_drained(agent: &str, generation: i64, now: i64) -> Result<Vec<Event>>;
             record_owner_submission(method: &str, mutation_id: Option<&str>, process: &OwnerProcess, now: i64) -> Result<Event>;
             record_rejected_batch_gap(gap: SourceGap, producer: (&str, i64), now: i64) -> Result<Change<SourceGapAck>>;
-            record_restart_and_seal(id: &str, principal: &str, semantic_payload: &Value, result: &Value, now: i64, sources: RestartSources<'_>) -> Result<(WriteAdmission, Vec<Event>)>;
+            record_restart(id: &str, principal: &str, semantic_payload: &Value, result: &Value, now: i64, sources: RestartSources<'_>) -> Result<(WriteAdmission, Vec<Event>)>;
             record_restart_capacity_retained(agent: &str, generation: i64, missing: &str, now: i64) -> Result<Vec<Event>>;
             record_source_gap(gap: SourceGap, now: i64) -> Result<Change<SourceGapAck>>;
             record_source_handoff(handoff: SourceHandoff, now: i64) -> Result<Change<SourceHandoffAck>>;
@@ -882,7 +869,7 @@ mod writer {
             background_wake_finish(id: &str, generation: i64, command_id: Option<&str>, final_state: &str, now: i64) -> bool;
             background_wake_prune(now: i64, limit: usize) -> usize;
             begin_integration_forge(id: &str, intent: &TaskForgeIntent, observed_main: &str, sender_boot: &str;) -> ();
-            begin_task_cleanup_effect(id: &str, effect: TaskCleanupEffect, tip: (&str, Option<&str>, bool), boot: &str; update_accepted: bool) -> Change<bool>;
+            begin_task_cleanup_effect(id: &str, effect: TaskCleanupEffect, tip: (&str, Option<&str>, bool), boot: &str;) -> Change<bool>;
             begin_git_removal(row: &GitResource, op: &str, boot: &str) -> ();
             bind_git_sender(op: &str, armed: bool, process: Option<&ProcessIdentity>) -> ();
             begin_workspace_git_effect(command_id: &str, expected: &WorkspacePreparation, removal_tip: Option<&str>;) -> WorkspaceGitReservation;
@@ -920,7 +907,7 @@ mod writer {
             mail_ack(principal: &str, request: &MailAckRequest;) -> Change<MailAckResponse>;
             mark_integration_ref_pending(id: &str, pending: bool) -> ();
             observe_processes(agent: &str, generation: i64, records: &[ProcessRecord], now: i64) -> Vec<Event>;
-            plan_task_cleanup(candidate: &CommandScope; update_accepted: bool, cleanup_root: &str) -> Option<String>;
+            plan_task_cleanup(candidate: &CommandScope; cleanup_root: &str) -> Option<String>;
             park_task_cleanup_outside_root(id: &str, scope: &CommandScope, root: &str, path: &str;) -> Change<bool>;
             park_missing_task_repository(observed: &eliot_store::TaskCleanupStep;) -> Change<bool>;
             park_origin_sweep_project(project: &str, ids: &[String];) -> ();
@@ -1498,8 +1485,8 @@ mod writer {
     }
 }
 pub(crate) use writer::{
-    AdmissionCaller, ManagerStart, PreparedInput, ProbeWrite, RetentionWait, StallSubject,
-    StallWrite, StoreAdmission, StoreChecks, StoreLock,
+    AdmissionCaller, ManagerStart, PreparedInput, ProbeWrite, StallSubject, StallWrite,
+    StoreAdmission, StoreChecks, StoreLock,
 };
 pub(crate) mod command_submissions;
 

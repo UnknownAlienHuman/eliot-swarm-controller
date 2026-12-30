@@ -117,7 +117,6 @@ macro_rules! task_workspace_cleanups {
                 WHEN j.state='planned' AND (
                     j.outcome IS NULL
                     OR j.outcome='gate'
-                    OR (j.outcome='update_acceptance' AND ", released_task_workspace!(), ")
                 ) THEN j.updated_at
                 -- A wait that asks the Owner for an action has no timer:
                 -- the row waits while its stored Owner wait names this

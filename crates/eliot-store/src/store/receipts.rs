@@ -18,7 +18,7 @@ pub struct WriteAdmission {
 
 enum ReceiptWrite<'a> {
     Ordinary(&'a str),
-    SealedRestart(RestartSources<'a>),
+    Restart(RestartSources<'a>),
 }
 
 #[derive(Default)]
@@ -53,9 +53,7 @@ impl Store {
         outcome.map(|(admission, _)| admission)
     }
 
-    /// Publish the restart receipt only if the same transaction can seal the
-    /// connection before COMMIT. The caller holds the daemon writer boundary.
-    pub fn record_restart_and_seal(
+    pub fn record_restart(
         &mut self,
         id: &str,
         principal: &str,
@@ -68,7 +66,7 @@ impl Store {
         let outcome = self.record_write_inner(
             id,
             principal,
-            ReceiptWrite::SealedRestart(sources),
+            ReceiptWrite::Restart(sources),
             semantic_payload,
             result,
             now,
@@ -86,9 +84,9 @@ impl Store {
         result: &Value,
         now: i64,
     ) -> Result<(WriteAdmission, Vec<Event>)> {
-        let (method, seal, sources) = match intent {
+        let (method, restart, sources) = match intent {
             ReceiptWrite::Ordinary(method) => (method, false, RestartSources::default()),
-            ReceiptWrite::SealedRestart(sources) => ("daemon.shutdown", true, sources),
+            ReceiptWrite::Restart(sources) => ("daemon.shutdown", true, sources),
         };
         require_nonempty(principal, "principal")?;
         require_nonempty(method, "method")?;
@@ -120,8 +118,8 @@ impl Store {
                 ));
             }
             // A receipt alone (including one written by an older release)
-            // cannot authorize sealing or restarting this daemon epoch.
-            if seal {
+            // cannot authorize restarting this daemon epoch.
+            if restart {
                 return Err(Error::new(
                     ErrorCode::IdConflict,
                     "restart receipt is already recorded",
@@ -137,7 +135,7 @@ impl Store {
                 Vec::new(),
             ));
         }
-        if seal {
+        if restart {
             // Recheck under the immediate transaction before gaps and receipt.
             let lossless = semantic_payload["lossless_drain"] == true;
             if lossless && !sources.exited.is_empty() {
@@ -186,7 +184,7 @@ impl Store {
                 }
             }
         }
-        if method == "daemon.shutdown" && !seal {
+        if method == "daemon.shutdown" && !restart {
             match semantic_payload["mode"].as_str() {
                 Some("prepare_restart") if semantic_payload["drain_seconds"].is_u64() => {
                     restart_queue::park(&tx, id)?;
@@ -213,32 +211,9 @@ impl Store {
         if principal == "owner" && method == crate::owner_decisions::BATCH_METHOD {
             crate::owner_decisions::enqueue_batch_tx(&tx, id)?;
         }
-        let committed = if seal {
-            tx.pragma_update(None, "query_only", true)
-                .map_err(sql_error!())
-                .and_then(|()| commit_transaction(tx, &self.write_faulted))
-        } else {
-            commit_transaction(tx, &self.write_faulted)
-        };
-        if seal
-            && committed.is_err()
-            && !self.write_faulted.corrupt.get()
-            && let Err(error) = self.connection.pragma_update(None, "query_only", false)
-        {
-            let error = sql_error!(error, "PRAGMA query_only = OFF");
-            self.write_faulted.record(&error);
-            self.write_faulted.defer_recovery();
-            if let Some(mut recovery) = self.write_faulted.recovery.get() {
-                recovery.undo_failed_seal = true;
-                self.write_faulted.recovery.set(Some(recovery));
-            }
-            return Err(error.with_code(ErrorCode::Unknown));
-        }
-        committed?;
-        if seal {
-            // The writer stays closed from here: refuse later writes before
-            // SQL so they keep their retryable handling without a SQLite log.
-            self.write_faulted.sealed.set(true);
+        commit_transaction(tx, &self.write_faulted)?;
+        if restart {
+            self.write_faulted.restarting.set(true);
         }
         Ok((
             WriteAdmission {

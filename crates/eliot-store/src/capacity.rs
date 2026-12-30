@@ -1110,38 +1110,6 @@ impl Store {
         ))
     }
 
-    /// Project the drain snapshot without materializing historical Agents.
-    /// Removal takes precedence over terminal state. Keep a separate bound
-    /// per reason so a large terminal history cannot hide a removed checkout.
-    pub fn update_readiness_exclusions(&self) -> Result<Value> {
-        let sql = format!(
-            "SELECT a.id, a.generation, w.agent IS NOT NULL {UPDATE_ROSTER}
-               AND (a.state IN ('stopped','failed','lost') OR w.agent IS NOT NULL)
-             ORDER BY a.id DESC"
-        );
-        let mut statement = self.connection.prepare(&sql).map_err(sql_error!())?;
-        let mut rows = statement.query([]).map_err(sql_error!())?;
-        let mut terminal = (0usize, Vec::new());
-        let mut removed = (0usize, Vec::new());
-        while let Some(row) = rows.next().map_err(sql_error!())? {
-            let (count, examples) = if row.get::<_, bool>(2).map_err(sql_error!())? {
-                &mut removed
-            } else {
-                &mut terminal
-            };
-            *count += 1;
-            if examples.len() < core::api::UPDATE_HEALTH_MAX_SUBJECTS {
-                let agent = format_agent_id(row.get(0).map_err(sql_error!())?);
-                let generation: i64 = row.get(1).map_err(sql_error!())?;
-                examples.push(json!({"agent": agent, "generation": generation}));
-            }
-        }
-        Ok(json!({
-            "terminal": {"count": terminal.0, "examples": terminal.1},
-            "workspace_removed": {"count": removed.0, "examples": removed.1},
-        }))
-    }
-
     /// Commit custody closure that the daemon verified outside the Store lock,
     /// then release or transfer that generation's reservation in the same
     /// transaction. A newer reservation or an Agent that is neither lost nor

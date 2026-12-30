@@ -255,11 +255,6 @@ impl Store {
         Ok(db!(rows.collect::<rusqlite::Result<_>>()))
     }
 
-    pub fn recorded_schema_version(&self) -> Result<i64> {
-        self.ensure_committed_reads()?;
-        checked_schema_version(&self.connection)
-    }
-
     pub(super) fn migrate(&mut self, current: i64) -> Result<()> {
         if current == 0 {
             let tx = db!(self

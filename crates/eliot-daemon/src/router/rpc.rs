@@ -344,14 +344,22 @@ impl Router {
                 if operation.is_launch(&params) {
                     return Err(update_launch_refusal());
                 }
-                return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "the Store is sealed for replacement",
-                ));
+                return Err(Error::new(ErrorCode::Unavailable, "daemon is restarting"));
             }
-            // Command submission performs its verb-level check under the
-            // Store writer. Other mutations must not enter behind the fence.
-            if self.lossless_quiescing() && !context.direct_command_rpc {
+            // A running Attempt must be able to finish while the updater waits
+            // for its turn. The write guard still excludes the restart commit.
+            if self.lossless_quiescing()
+                && !context.direct_command_rpc
+                && !matches!(
+                    operation.handler,
+                    MethodHandler::TaskDone
+                        | MethodHandler::TaskBlocked
+                        | MethodHandler::TaskNote
+                        | MethodHandler::TaskVerdict
+                        | MethodHandler::TaskPlan
+                        | MethodHandler::TaskStopCallback
+                )
+            {
                 return Err(Error::new(
                     ErrorCode::DaemonUpdateInProgress,
                     "daemon is waiting for admitted work to finish before update",

@@ -314,7 +314,7 @@ impl PluginHost {
             start_op_id: command.id.clone(),
             start_rev: None,
         };
-        let scratch = match crate::update_backup::prepare_runtime_temp(
+        let scratch = match crate::runtime_temp::prepare(
             &self.state.data_root,
             &format!("{}-{}", agent.id, agent.generation),
         )? {

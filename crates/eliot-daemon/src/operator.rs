@@ -12,16 +12,12 @@ pub use crate::daemon::require_local_store_owner;
 pub use crate::platform::binary_sha256;
 pub use crate::platform::data_dir::{
     DaemonLock, OperatorLock, StandRemovalLock, check_directory_chain, create_stand_root,
-    lock_stand_removal, lock_transition, lock_update_transition, repair_startup_data_root,
-    validate_stand_directory, write_stand_record,
+    lock_stand_removal, lock_transition, repair_startup_data_root, validate_stand_directory,
+    write_stand_record,
 };
 pub use crate::platform::script_file::STAND_MARKER;
 pub use crate::stand_cleanup::{check_stand, remove_stand};
-pub use crate::update_backup::{
-    STORE_REPLACEMENT_PROTOCOL, UpdatePlan, archive_verified_update_backup,
-    check_update_store_copy, copy_rollback_store_for_update_check, discard_update_backup,
-    lock_update_publication, restore_update_backup, update_backup_path, verify_update_backup,
-};
+pub use crate::update_backup::{BACKUP, backup_store, check_update_store_copy, restore_store};
 use eliot_client::DaemonInfo;
 #[cfg(target_os = "linux")]
 use eliot_client::daemon_alive;
@@ -29,27 +25,6 @@ use eliot_client::data_dir::{READ_ONLY_STAND_STORE, read_only_stand_exists};
 #[cfg(windows)]
 use eliot_client::process::birth_time;
 pub const STORE_SCHEMA_VERSION: i64 = Store::SCHEMA_VERSION;
-
-impl UpdatePlan {
-    /// Plan against the serving Store while the old daemon can still drain it.
-    pub async fn upgrade(root: &Path, previous: i64, candidate: i64) -> Result<Self> {
-        let data = DataDir::open_existing(root)?;
-        let plan = ProjectionReaders::new(data.path().join("eliot.db"))
-            .read(|store| {
-                let source = store.recorded_schema_version()?;
-                if source != previous {
-                    return Err(Error::new(
-                        ErrorCode::InvalidStore,
-                        "running release and Store schema disagree",
-                    ));
-                }
-                let plan = Self::new(source, candidate, true)?;
-                Ok(plan)
-            })
-            .map_err(|error| Error::new(error.code, format!("live Store: {}", error.message)))?;
-        Ok(plan)
-    }
-}
 
 pub fn continue_after_restart(path: &Path) -> Result<bool> {
     Ok(crate::config::load_daemon_config(path)?.on_restart == crate::config::OnRestart::Continue)
@@ -200,8 +175,11 @@ pub fn copy_stand_read_only(source: &Path, stand: &Path) -> Result<()> {
     // no owner credential: it starts no daemon, so nothing authenticates to
     // it, and a diagnostic copy must not carry an Owner token.
     DataDir::open_existing(stand)?;
-    let id = ulid::Ulid::generate().to_string();
-    let copy = crate::update_backup::copy_store_to_private_root(source, stand, &id)?;
+    let source = DataDir::open_existing(source)?;
+    let copy = stand.join("stand-copy.tmp");
+    crate::platform::data_dir::create_new_private_file(&copy)
+        .map_err(|e| Error::new(ErrorCode::PlatformIo, e.to_string()))?;
+    Store::copy_database(&source.path().join("eliot.db"), &copy)?;
     fs::rename(copy, target).map_err(|error| {
         Error::new(
             ErrorCode::PlatformIo,
@@ -335,6 +313,14 @@ pub fn stop_candidate(pid: u32, birth: u64) -> Result<()> {
 #[cfg(windows)]
 pub fn stop_published_candidate(info: &DaemonInfo) -> Result<()> {
     stop_candidate(info.pid, birth_time(info, "windows-creation-filetime:")?)
+}
+
+#[cfg(target_os = "linux")]
+pub fn stop_published_candidate(info: &DaemonInfo) -> Result<()> {
+    crate::platform::unix::runtime::terminate_recorded_process(
+        info.pid,
+        eliot_client::process::birth_time(info, "linux-start-ticks:")?,
+    )
 }
 
 /// Once IPC has closed, a stopped log and a live PID in daemon.json alone
@@ -656,118 +642,6 @@ pub async fn start_detached_in_directory(
         environment,
     )
     .await
-}
-
-fn update_health_decision_name(restart_id: &str) -> Result<String> {
-    let id: ulid::Ulid = restart_id
-        .parse()
-        .map_err(|_| Error::new(ErrorCode::Invalid, "restart id must be a ULID"))?;
-    if id.to_string() != restart_id {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "restart id must be a canonical ULID",
-        ));
-    }
-    Ok(format!("update-health-{id}.json"))
-}
-
-/// One health decision file per `daemon update`; only the newest few are
-/// retained so repeated updates cannot pile evidence on the data root.
-const UPDATE_HEALTH_RETAINED: usize = 3;
-const UPDATE_HEALTH_PREFIX: &str = "update-health-";
-const UPDATE_HEALTH_SUFFIX: &str = ".json";
-
-/// Read the exact pre-seal roster even when the old daemon predates
-/// exclusion reporting. Boot recovery can already have changed the live Store.
-pub fn update_readiness_exclusions(root: &Path, backup_id: &str) -> Result<serde_json::Value> {
-    require_local_store_owner("read update readiness exclusions")?;
-    let dir = DataDir::open_existing(root)?;
-    let backup = update_backup_path(dir.path(), backup_id)?;
-    validate_private_file(&backup)?;
-    Store::open_read_only(&backup)?.update_readiness_exclusions()
-}
-
-/// Persist one update decision independently of the replaceable Store.
-pub fn record_update_health_decision(
-    path: &Path,
-    restart_id: &str,
-    decision: &serde_json::Value,
-) -> Result<()> {
-    crate::daemon::require_local_store_owner("record update health decision")?;
-    let name = update_health_decision_name(restart_id)?;
-    let dir = DataDir::open_existing(path)?;
-    let bytes = serde_json::to_vec(decision)
-        .map_err(|_| Error::new(ErrorCode::Internal, "encode update health decision"))?;
-    if bytes.len() > eliot_client::MAX_RPC_FRAME_BYTES {
-        return Err(Error::new(
-            ErrorCode::FrameTooLarge,
-            "update health decision exceeds its read limit",
-        ));
-    }
-    crate::platform::data_dir::replace_file_atomically(dir.path(), &name, &bytes, true)?;
-    prune_update_health_decisions(&dir);
-    Ok(())
-}
-
-/// Drop older health decisions beyond the retained newest few. Canonical ULID
-/// names sort in creation order. Best effort: the new decision is already
-/// recorded, so a stale file that cannot be removed must not fail the update.
-fn prune_update_health_decisions(dir: &DataDir) {
-    let pinned = match crate::update_backup::pinned_candidate_ready_health_decisions(dir.path()) {
-        Ok(pinned) => pinned,
-        // If the candidate evidence cannot be read, retain decisions until it
-        // can be repaired rather than deleting its only acceptance proof.
-        Err(_) => return,
-    };
-    let Ok(entries) = fs::read_dir(dir.path()) else {
-        return;
-    };
-    let mut decisions: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Some(rest) = name
-            .strip_prefix(UPDATE_HEALTH_PREFIX)
-            .and_then(|rest| rest.strip_suffix(UPDATE_HEALTH_SUFFIX))
-        else {
-            continue;
-        };
-        if rest
-            .parse::<ulid::Ulid>()
-            .is_ok_and(|id| id.to_string() == rest)
-        {
-            decisions.push(name);
-        }
-    }
-    decisions.sort();
-    let mut unpinned = decisions
-        .iter()
-        .filter(|name| !pinned.contains(name.as_str()))
-        .count();
-    for name in decisions {
-        if unpinned <= UPDATE_HEALTH_RETAINED {
-            break;
-        }
-        if pinned.contains(name.as_str()) {
-            continue;
-        }
-        if fs::remove_file(dir.path().join(name)).is_ok() {
-            unpinned -= 1;
-        }
-    }
-}
-
-pub fn read_update_health_decision(path: &Path, restart_id: &str) -> Result<serde_json::Value> {
-    crate::daemon::require_local_store_owner("read update health decision")?;
-    let dir = DataDir::open_existing(path)?;
-    let name = update_health_decision_name(restart_id)?;
-    let bytes = crate::platform::data_dir::read_private_bytes(
-        &dir.path().join(name),
-        eliot_client::MAX_RPC_FRAME_BYTES,
-    )?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid update health decision"))
 }
 
 pub fn parse_stand_ttl_ms(value: &str) -> Result<i64> {
