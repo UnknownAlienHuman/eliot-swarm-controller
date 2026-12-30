@@ -664,7 +664,14 @@ pub(super) fn persist_effects(
                 }
             }
             Effect::SessionUsageUpdated { usage } => {
-                persist_session_usage(scope, usage)?;
+                persist_session_usage_snapshot(
+                    scope.tx,
+                    scope.agent_num,
+                    scope.generation,
+                    scope.now,
+                    usage,
+                    scope.next_agent,
+                )?;
             }
         }
     }
@@ -1605,69 +1612,6 @@ fn native_terminal_for_unbound_turn(scope: EffectScope<'_, '_>, turn_id: &str) -
     )
 }
 
-// Use the same retained native readiness evidence for current capture and legacy
-// backfill. Multiple ready rows are ambiguous, even if only one has a usable
-// pair. No current Agent pointer or another generation supplies either half.
-pub(super) const SESSION_USAGE_READY_SQL: &str = "
-    SELECT agent, generation,
-           json_extract(data, '$.native_scope') AS native_scope,
-           json_extract(data, '$.native_ref') AS native_ref
-    FROM events
-    WHERE kind = 'session.ready' AND family = 'session' AND source = 'stream'
-      AND native_id IS NOT NULL AND task_id IS NULL AND generation > 0
-    GROUP BY agent, generation
-    HAVING COUNT(*) = 1 AND CASE WHEN json_valid(data) THEN
-        json_type(data, '$.native_scope') = 'text'
-        AND json_type(data, '$.native_ref') = 'text'
-        AND trim(json_extract(data, '$.native_scope'), char(9,10,11,12,13,32)) <> ''
-        AND trim(json_extract(data, '$.native_ref'), char(9,10,11,12,13,32)) <> ''
-    END";
-
-fn session_usage_subject(
-    tx: &Transaction<'_>,
-    agent_num: i64,
-    generation: i64,
-) -> Result<Option<(String, String)>> {
-    let sql = format!(
-        "SELECT native_scope, native_ref FROM ({SESSION_USAGE_READY_SQL})
-         WHERE agent = ?1 AND generation = ?2"
-    );
-    tx.prepare_cached(&sql)
-        .map_err(sql_error!())?
-        .query_row(params![agent_num, generation], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .optional()
-        .map_err(sql_error!())
-}
-
-pub(super) fn bind_session_usage_subject(
-    tx: &Transaction<'_>,
-    agent_num: i64,
-    generation: i64,
-    scope: &str,
-    reference: &str,
-) -> Result<()> {
-    db!(tx.execute(
-        "UPDATE session_usage SET native_scope = ?3, native_ref = ?4
-         WHERE agent = ?1 AND generation = ?2 AND native_scope IS NULL",
-        params![agent_num, generation, scope, reference],
-    ));
-    let mismatch: bool = db!(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session_usage WHERE agent = ?1 AND generation = ?2
-                        AND (native_scope IS NOT ?3 OR native_ref IS NOT ?4))",
-        params![agent_num, generation, scope, reference],
-        |row| row.get(0),
-    ));
-    if mismatch {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "session usage subject cannot change within a generation",
-        ));
-    }
-    Ok(())
-}
-
 pub(super) fn delete_agent_tree_session_usage_tx(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
     tx.execute(
         "DELETE FROM session_usage WHERE agent IN (SELECT id FROM deleted_agents)",
@@ -1675,30 +1619,7 @@ pub(super) fn delete_agent_tree_session_usage_tx(tx: &Transaction<'_>) -> rusqli
     )
 }
 
-/// Persist one `session.usage` snapshot as the latest for its Agent
-/// generation, in the caller's transaction. A strictly newer snapshot
-/// replaces the retained one; an older or equal-timestamp snapshot or a
-/// byte-identical duplicate is ignored, so replays and out-of-order
-/// deliveries can never inflate or regress the readback. No history rows and
-/// no rollups: only the latest snapshot reads back.
-fn persist_session_usage(scope: EffectScope<'_, '_>, usage: &SessionUsage) -> Result<()> {
-    let EffectScope {
-        tx,
-        agent_num,
-        generation,
-        now,
-        next_agent,
-        ..
-    } = scope;
-    let _ = persist_session_usage_snapshot(tx, agent_num, generation, now, usage, next_agent)?;
-    Ok(())
-}
-
-/// Replace the generation's current session snapshot in the caller's
-/// transaction. Native journal events and live non-journal samples share this
-/// monotonic projection update. Return the encoded snapshot that the transaction
-/// retains so callers needing a readback can decode it after commit, and
-/// whether this observation advanced the projection.
+/// Retain the latest session snapshot, never a turn charge.
 pub(super) fn persist_session_usage_snapshot(
     tx: &Transaction<'_>,
     agent_num: i64,
@@ -1706,7 +1627,7 @@ pub(super) fn persist_session_usage_snapshot(
     now: i64,
     usage: &SessionUsage,
     agent: &Agent,
-) -> Result<(String, bool)> {
+) -> Result<String> {
     if agent.generation != generation {
         return Err(Error::new(
             ErrorCode::StaleGeneration,
@@ -1727,59 +1648,27 @@ pub(super) fn persist_session_usage_snapshot(
             "session usage observed_at must be nonnegative",
         ));
     }
-    let lookup = tx
-        .query_row(
-            "SELECT snapshot, observed_at, native_scope, native_ref
-             FROM session_usage WHERE agent = ?1 AND generation = ?2",
-            params![agent_num, generation],
-            |row| {
-                let scope: Option<String> = row.get(2)?;
-                let reference: Option<String> = row.get(3)?;
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    scope.zip(reference),
-                ))
-            },
-        )
-        .optional()
-        .map_err(sql_error!())?;
-    let subject = match &lookup {
-        Some((_, _, subject)) => subject.clone(),
-        None => session_usage_subject(tx, agent_num, generation)?,
-    };
-    if let Some((scope, reference)) = &subject
-        && (agent.native_scope.as_deref() != Some(scope)
-            || agent.native_ref.as_deref() != Some(reference))
-    {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "retained session usage subject does not match the current Agent generation",
-        ));
-    }
-    let (scope, reference) = subject
+    let (scope, reference) = agent
+        .native_scope
         .as_ref()
-        .map_or((None, None), |(s, r)| (Some(s), Some(r)));
-    match lookup {
-        None => {
-            db!(tx.execute(
-                "INSERT INTO session_usage(agent, generation, snapshot, observed_at, native_scope, native_ref)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![agent_num, generation, snapshot, observed_at, scope, reference],
-            ));
-        }
-        Some((stored_snapshot, stored_at, _)) => {
-            if stored_snapshot == snapshot || observed_at <= stored_at {
-                return Ok((stored_snapshot, false));
-            }
-            db!(tx.execute(
-                "UPDATE session_usage SET snapshot = ?1, observed_at = ?2
-                 WHERE agent = ?3 AND generation = ?4",
-                params![snapshot, observed_at, agent_num, generation],
-            ));
-        }
+        .zip(agent.native_ref.as_ref())
+        .unzip();
+    let updated = db!(tx.execute(
+        "INSERT INTO session_usage(agent,generation,snapshot,observed_at,native_scope,native_ref)
+         VALUES (?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(agent,generation) DO UPDATE SET
+             snapshot=excluded.snapshot,observed_at=excluded.observed_at
+         WHERE excluded.observed_at>session_usage.observed_at AND excluded.snapshot<>session_usage.snapshot",
+        params![agent_num,generation,snapshot,observed_at,scope,reference]));
+    if updated != 0 {
+        return Ok(snapshot);
     }
-    Ok((snapshot, true))
+    let retained = db!(tx.query_row(
+        "SELECT snapshot FROM session_usage WHERE agent=?1 AND generation=?2",
+        params![agent_num, generation],
+        |row| row.get(0)
+    ));
+    Ok(retained)
 }
 
 pub(super) fn verified_native_event_cause_tx(

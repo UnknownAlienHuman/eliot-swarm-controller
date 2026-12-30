@@ -1,19 +1,40 @@
 use super::*;
 
 impl DesktopApp {
-    /// The tokens of the loaded Agents active today and how many of them
-    /// report a total (Swarm has no per-day read: each reports its whole
-    /// total).
-    pub(in crate::ui) fn tokens_today(&self) -> (i64, usize) {
-        let today = today_start_ms();
-        self.nav
-            .agents
-            .iter()
-            .filter(|agent| agent.updated_at >= today)
-            .fold((0i64, 0usize), |(sum, count), agent| match agent.tokens {
-                Some(tokens) => (sum + tokens, count + 1),
-                None => (sum, count),
-            })
+    pub(super) fn load_today(&self, context: &ComponentContext<Self>) {
+        use eliot_core::api::{AutonomyCoverage, AutonomyRequest, AutonomyResponse};
+        let Ok(data_dir) = self.data_dir.clone() else {
+            return;
+        };
+        let _task = context.spawn_background(move |_| {
+            let request = AutonomyRequest {
+                since_ms: Some(crate::monitor::today_start_ms()),
+            };
+            let reply = client::block_on(eliot_client::client_call_typed::<_, AutonomyResponse>(
+                &data_dir,
+                "autonomy.get",
+                &request,
+            ));
+            let line = match reply {
+                Ok(report)
+                    if let Some(total) =
+                        report.usage.counts.as_ref().and_then(|u| u.observed_tokens) =>
+                {
+                    let total = crate::monitor::group(total as i64);
+                    let suffix = if report.usage.coverage == AutonomyCoverage::Complete {
+                        ""
+                    } else {
+                        " (unknown)"
+                    };
+                    format!("Chats used {total} tokens today.{suffix}")
+                }
+                Ok(report) if report.usage.coverage == AutonomyCoverage::Complete => {
+                    "Chats used 0 tokens today.".to_owned()
+                }
+                _ => "Tokens today: unknown".to_owned(),
+            };
+            Message::Settings(SettingsMsg::TodayLoaded(line))
+        });
     }
 
     /// Every limit of every maker in one place, then the makers that report
@@ -95,15 +116,8 @@ impl DesktopApp {
                 items.push(KeyedView::new(key, page_ui::quiet(line)));
             }
         }
-        let (tokens_today, reporting) = self.tokens_today();
-        if reporting > 0 {
-            items.push(KeyedView::new(
-                "tokens",
-                page_ui::quiet(format!(
-                    "Chats used {} tokens today.",
-                    group_digits(tokens_today)
-                )),
-            ));
+        if let Some(line) = &self.settings.today {
+            items.push(KeyedView::new("tokens", page_ui::quiet(line.clone())));
         }
         StackPanel::new()
             .spacing(tokens::spacing::MD)
@@ -162,19 +176,6 @@ fn hold_words(hold: &eliot_core::ProviderHold, now: i64) -> String {
     }
 }
 
-/// `1234567` as `1,234,567`.
-pub(super) fn group_digits(value: i64) -> String {
-    let digits = value.unsigned_abs().to_string();
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    if value < 0 { format!("-{out}") } else { out }
-}
-
 /// The storage row: the store's size as the value; what retention keeps,
 /// or why that could not be read, as the note. An unreadable
 /// configuration is never shown as "kept forever".
@@ -229,9 +230,4 @@ pub(super) fn retention_lines(view: Option<&eliot_core::api::RetentionView>) -> 
             window(view.mail_days)
         ),
     )
-}
-
-/// The start of the local day, in ms since the epoch.
-fn today_start_ms() -> i64 {
-    crate::monitor::today_start_ms()
 }

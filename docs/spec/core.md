@@ -1022,7 +1022,7 @@ them on reads using one accounting basis, including for retained history.
 is cached input. `output_tokens` includes reasoning, and `reasoning_tokens`
 names that part of output when supplied. `cache_write_tokens` describes the
 portion written to cache. `total_tokens` is uncached input + cached input +
-output when all three are proven. Reported subtotals carry explicit coverage.
+output when all three are reported.
 When a harness includes cache hits in its input total or reports cache
 creation separately, the corresponding cache counter establishes the input
 adjustment. With a missing split, uncached input and the complete total stay
@@ -1066,30 +1066,12 @@ assumed to be money. There is no history table and no rollup: only the
 latest snapshot reads back, through `agent.get`/`agent.stats`
 `session_usage` in its own session-scope section.
 
-`usage.summary` is the one bounded totals read over one scope: one Agent
-(all retained generations, or one named generation, with observed native
-descendants registered under those generations, across each descendant's
-retained generations), one project label, or one tree (a root Agent and its
-descendants). Scope expansion respects the caller's read authority, and each
-included (Agent, generation) pair counts once. Subtotals carry explicit coverage. Turn
-expenditure sums each `TurnUsage` counter over retained terminal turns that
-supply it, grouped by native scope (`turn`, `main_loop_turn`, `message`,
-`unknown`): scopes never merge into a cross-scope total. The response carries
-`turns_counted`, `turns_without_usage`, and per-counter `turns_missing`
-gaps, plus the retained non-terminal turns the sums skip
-(`turns_unknown_excluded`, `turns_running_excluded`): an unknown turn may
-have spent tokens the readback cannot see. Session cumulative totals group
-by Agent, the exact native scope/ref from the generation's readiness evidence,
-and the normalized provider namespace (the source before its first '/' suffix).
-A resumed native session contributes the cumulative advance or correction;
-a fresh session counts from zero. Token counters and verbatim cost units keep
-independent baselines. A snapshot without native subject proof still counts
-towards point-in-time context coverage but not cumulative tokens or cost.
-`history_complete` is false with its reason when the retained-event
-watermark (`rule_history_coverage.pruned_through`) shows history was pruned;
-scope expansion stops at the hierarchy fanout bound with `truncated` set and
-the Agent count included. No new aggregate table backs this read: it scans
-the retained `turns` and `session_usage` rows on their existing indexes.
+`usage.summary` sums the reported counters of completed turns in the
+authorized Agent, project or tree. Each turn counts once, even after a late
+report. Missing reports are unknown. For session totals, a resumed native
+session contributes its latest supplied value per counter and cost unit,
+not the sum of successive snapshots.
+
 `agents.pending` is the serialized
 pending-request projection; `pending_requests` stores
 indexed request lifecycle rows. These are separate current Store structures, not

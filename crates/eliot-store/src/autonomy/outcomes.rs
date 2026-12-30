@@ -1,6 +1,5 @@
-use eliot_core::ErrorCode;
 use eliot_core::{
-    Error, Result, TurnUsage,
+    Result,
     api::{AutonomyAcceptedChangeCost, AutonomyIdleQueue, AutonomyRow, AutonomyUnknownTurns},
 };
 use rusqlite::{Connection, params};
@@ -136,44 +135,11 @@ fn writes_window_pruned(tx: &Connection, since: i64) -> Result<bool> {
     Ok(first.is_none_or(|ts| ts >= since))
 }
 
-#[derive(Default)]
-pub(super) struct WindowTokens {
-    observed: Option<u64>,
-    pub(super) incomplete: bool,
-}
-
-impl WindowTokens {
-    pub(super) fn observe(&mut self, usage: &TurnUsage) -> Result<()> {
-        // The window sum folds `reported_total`, which subtotals whichever of
-        // uncached input, cache-read input and output are present. A partial
-        // subtotal must never read as a complete count, so any missing
-        // counter marks the window incomplete even when a vendor total survives.
-        self.incomplete |= usage.input_tokens.is_none()
-            || usage.cache_read_tokens.is_none()
-            || usage.output_tokens.is_none()
-            || usage.total_tokens.is_none();
-        if let Some(total) = usage.reported_total() {
-            let total = u64::try_from(total).map_err(|_| {
-                Error::new(ErrorCode::SourceIntegrity, "negative autonomy token total")
-            })?;
-            self.observed = Some(
-                self.observed
-                    .unwrap_or_default()
-                    .checked_add(total)
-                    .ok_or_else(|| {
-                        Error::new(ErrorCode::SourceIntegrity, "autonomy token total overflow")
-                    })?,
-            );
-        }
-        Ok(())
-    }
-}
-
 pub(super) fn accepted_change_cost(
     tx: &Connection,
     since: i64,
     until: i64,
-    tokens: WindowTokens,
+    usage: &AutonomyRow<eliot_core::api::AutonomyUsage>,
 ) -> Result<AutonomyRow<AutonomyAcceptedChangeCost>> {
     let mut statement = tx
         .prepare_cached(
@@ -196,20 +162,23 @@ pub(super) fn accepted_change_cost(
         accepted += u64::from(row.get::<_, Option<bool>>(0).map_err(sql_error!())? == Some(true));
     }
     let capped = rows.next().map_err(sql_error!())?.is_some();
+    let observed_tokens = usage
+        .counts
+        .as_ref()
+        .and_then(|counts| counts.observed_tokens);
     let mut row = AutonomyRow::partial(
         "retained normalized turn usage and applied git.integrate branch advances",
         "window-wide token ratio. Command retention can omit acceptances. Changes accepted outside Swarm have no receipt",
         AutonomyAcceptedChangeCost {
             accepted_changes: accepted,
-            observed_tokens: tokens.observed,
-            observed_tokens_per_accepted_change: tokens
-                .observed
+            observed_tokens,
+            observed_tokens_per_accepted_change: observed_tokens
                 .filter(|_| accepted > 0 && !capped)
                 .map(|total| total as f64 / accepted as f64),
         },
     );
-    if tokens.incomplete {
-        row.limit_coverage("some turn usage is missing or outside the turn scan cap");
+    if usage.coverage != eliot_core::api::AutonomyCoverage::Complete {
+        row.limit_coverage("unknown");
     }
     if capped {
         row.limit_coverage("the integration scan reached its 10,000-row cap");

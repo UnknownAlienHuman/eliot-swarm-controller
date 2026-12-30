@@ -285,6 +285,7 @@ impl Store {
             .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED;")
             .map_err(sql_error!())?;
         schema::validate_read_only_schema(&connection)?;
+        usage::register(&connection)?;
         // Idle readers must not pin the WAL.
         connection
             .execute_batch("ROLLBACK")
@@ -387,6 +388,7 @@ impl Store {
             )
             .map_err(sql_error!())?;
         on_phase(StoreOpenPhase::PragmasApplied);
+        usage::register(&connection)?;
 
         let mut store = Self {
             connection,

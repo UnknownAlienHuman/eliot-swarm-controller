@@ -2326,7 +2326,6 @@ impl TaskGetRequest {
             return Err(invalid_reply());
         }
         if let Some(detail) = &reply.detail {
-            detail.usage.validate()?;
             detail.history.validate(&self.task_id)?;
             TaskGateGetRequest {
                 task_id: self.task_id.clone(),

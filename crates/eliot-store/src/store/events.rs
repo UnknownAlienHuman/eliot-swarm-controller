@@ -642,12 +642,6 @@ fn insert_event_inner(
             event.data["turn_id"].as_str(),
         )?;
     }
-    if event.kind == "session.usage"
-        && let (Some(agent), Some(generation)) = (event.agent, event.generation)
-    {
-        usage::context::record(tx, seq, agent, generation, event.ts, &event.data)?;
-    }
-
     Ok(Event {
         seq,
         ts: event.ts,

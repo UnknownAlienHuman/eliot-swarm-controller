@@ -178,7 +178,7 @@ pub(crate) enum CliCommand {
     Processes(ProcessesArgs),
     /// Read an Agent's ephemeral process statistics.
     Stats(StatsArgs),
-    /// Read bounded usage totals with explicit coverage for one Agent, project or tree.
+    /// Read reported token totals for one Agent, project or tree.
     Usage(UsageArgs),
     /// Run local Git operations through the daemon.
     Git(GitArgs),

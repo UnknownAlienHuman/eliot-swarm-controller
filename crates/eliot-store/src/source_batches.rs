@@ -1463,7 +1463,7 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error!())?;
-            let (snapshot, _) = native_events::persist_session_usage_snapshot(
+            let snapshot = native_events::persist_session_usage_snapshot(
                 &tx, agent_num, generation, now, &usage, &previous,
             )?;
             commit_transaction(tx, &self.write_faulted)?;
@@ -2568,13 +2568,11 @@ impl Store {
                     native_event.data["native_ref"].as_str(),
                 )
             {
-                native_events::bind_session_usage_subject(
-                    tx,
-                    agent_num,
-                    batch.generation,
-                    scope,
-                    reference,
-                )?;
+                db!(tx.execute(
+                    "UPDATE session_usage SET native_scope=?3,native_ref=?4
+                     WHERE agent=?1 AND generation=?2 AND native_scope IS NULL",
+                    params![agent_num, batch.generation, scope, reference]
+                ));
             }
             let (effects, hold_events) = persist_effects(
                 tx,

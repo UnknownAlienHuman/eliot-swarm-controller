@@ -239,9 +239,6 @@ pub struct ProjectUsageView {
     pub agents_included: usize,
     pub generations_included: usize,
     pub truncated: bool,
-    pub history_complete: bool,
-    /// Zero when no event history was pruned.
-    pub pruned_through: i64,
     pub turns: super::TurnExpenditure,
 }
 
@@ -324,18 +321,6 @@ impl ProjectOverviewEntry {
                 ErrorCode::Unknown,
                 "project overview dirty coverage is invalid",
             ));
-        }
-        if let Some(usage) = &self.usage {
-            if usage.pruned_through < 0
-                || usage.history_complete != (usage.pruned_through == 0)
-                || usage.generations_included < usage.agents_included
-            {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "project overview usage coverage is invalid",
-                ));
-            }
-            usage.turns.validate()?;
         }
         Ok(())
     }

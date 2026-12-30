@@ -423,7 +423,7 @@ One-line reference for owner-facing subcommands; purposes and argument shapes fo
 - `swarm show <AGENT>` — show one Agent.
 - `swarm processes <AGENT>` — read one page of an Agent's process records.
 - `swarm stats <AGENT>` — read an Agent's ephemeral process statistics.
-- `swarm usage [AGENT]` — read bounded usage totals with explicit coverage for one Agent, project or tree.
+- `swarm usage [AGENT]` — sum reported tokens for one Agent, project or tree.
 - `swarm git-status <AGENT>` — read the current Git snapshot for an Agent's workspace.
 - `swarm patch-digest <AGENT>` — digest an Agent's patch for review.
 - `swarm diff <AGENT>` — read one bounded workspace patch.

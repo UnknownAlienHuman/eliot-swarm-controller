@@ -66,7 +66,6 @@ pub use turn_recovery::{
     ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, NativeTurnProgress, RecoveredTurn,
     TurnStallEvidence,
 };
-pub use usage::ResolvedUsageScope;
 pub use workspace::StandWorkspaceRecord;
 
 use eliot_core::api::{

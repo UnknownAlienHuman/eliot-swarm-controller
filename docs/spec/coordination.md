@@ -133,14 +133,9 @@ time among known workspaces lets the caller assess age. This read never runs
 Git, and a project with no observed execution workspace reads as unknown.
 For a shared workspace the latest retained observation determines coverage.
 
-The same read includes token expenditure for the authorized current project
-team. It uses the `usage.summary` Agent selector bound and exact retained
-Agent-generation pairs. It reports included Agent and generation counts,
-selector truncation, history completeness and the event retention watermark
-`pruned_through`. Turn scopes, counter normalization and missing or excluded
-turn counts match `usage.summary`. Usage coverage is independent of the rows
-on the page. Session snapshots and per-turn diagnostics are available through
-`usage.summary`. Teams visible only as aggregates omit Git and token usage detail.
+Project detail includes the same token sums and unknown marker as
+`usage.summary` for the authorized team, independent of the detail page.
+Aggregate-only teams omit Git and token detail.
 
 Historical assignment usage uses the project, epoch, and manager generation
 recorded when a SEND is dispatched to an assigned Agent or worker. The exact
@@ -153,8 +148,7 @@ never SEND targets, so their turns are never attributed and intentionally
 count as unattributed when their execution project matches; only
 `observe_only` Agents are excluded from that read. The Owner reads
 these pages with `project.assignment.usage`. The two page types can be shown
-independently in the desktop. Their counters use native turn scopes, with
-session cumulative usage available separately through `usage.summary`.
+independently in the desktop. Session totals remain separate in `usage.summary`.
 
 Live harnesses, dispatched starts, active turns, waiting work and retained
 unknown reservations use their respective committed generation, command, turn

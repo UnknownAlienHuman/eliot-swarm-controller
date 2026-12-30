@@ -16,7 +16,7 @@ use super::support::{
 };
 use super::waits::{WaitClient, unsettled};
 use eliot_core::ErrorCode;
-use eliot_core::api::harness::{QuotaUsageOrigin, RECOMMENDED_QUOTA_RESERVE_PERCENT};
+use eliot_core::api::harness::RECOMMENDED_QUOTA_RESERVE_PERCENT;
 use eliot_core::api::{
     AgentArchiveRequest, AgentDeleteRequest, AgentDiscoverRequest, AgentGetRequest,
     AgentGetResponse, CommandGetRequest, ExternalSessionAdoptionPreflight, HarnessListRequest,
@@ -213,49 +213,22 @@ pub(crate) async fn run_quota(
     }
     for window in &response.observed_usage {
         outln!("{} observed Swarm usage", window.label);
-        print_quota_origin("Owner", &window.by_origin.owner);
-        print_quota_origin("Automation", &window.by_origin.automation);
+        let Some(origins) = &window.by_origin else {
+            outln!("  unknown");
+            continue;
+        };
+        super::reads::print_turn_totals("Owner", &origins.owner);
+        super::reads::print_turn_totals("Automation", &origins.automation);
         for (label, origin) in [
-            ("Other", &window.by_origin.other),
-            ("Unattributed", &window.by_origin.unattributed),
+            ("Other", &origins.other),
+            ("Unattributed", &origins.unattributed),
         ] {
             if origin.turns_counted > 0 {
-                print_quota_origin(label, origin);
+                super::reads::print_turn_totals(label, origin);
             }
         }
-        outln!(
-            "  Coverage {} of {} overlapping turns counted across {} Agents. {}",
-            window.coverage.turns_counted,
-            window.coverage.turns_overlapping,
-            window.coverage.agents_matched,
-            window.coverage.history_reason,
-        );
     }
     Ok(0)
-}
-
-fn print_quota_origin(label: &str, origin: &QuotaUsageOrigin) {
-    use super::reads::counter_cell;
-
-    outln!(
-        "  {label} {} recorded turns ({} without usage)",
-        origin.turns_counted,
-        origin.turns_without_usage
-    );
-    for scope in &origin.by_scope {
-        outln!(
-            "    {} tokens ({} turns) input {} output {} reasoning {} thinking {} cache read {} cache write {} total {}",
-            scope.scope,
-            scope.turns_counted,
-            counter_cell(scope.totals.input_tokens),
-            counter_cell(scope.totals.output_tokens),
-            counter_cell(scope.totals.reasoning_tokens),
-            counter_cell(scope.totals.thinking_tokens),
-            counter_cell(scope.totals.cache_read_tokens),
-            counter_cell(scope.totals.cache_write_tokens),
-            counter_cell(scope.totals.total_tokens),
-        );
-    }
 }
 
 pub(crate) async fn run_attach(
