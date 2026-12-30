@@ -2363,42 +2363,29 @@ impl State {
                 let _ = reply.send(applied);
                 Ok(())
             }
-            AcpFrame::PromptResponse(result, raw_error) => match result {
-                Ok(value) => match serde_json::from_value::<PromptResult>(value) {
-                    Ok(prompt) => {
-                        self.complete_prompt(&prompt, None).await;
-                        Ok(())
+            AcpFrame::PromptResponse(result, raw_error) => {
+                match result {
+                    Ok(value) => match serde_json::from_value::<PromptResult>(value) {
+                        Ok(prompt) => self.complete_prompt(&prompt, None).await,
+                        Err(_) => self.lose("Invalid ACP prompt result").await,
+                    },
+                    Err(error) => {
+                        if let Some(failure) = raw_error.and_then(|raw| self.prompt_failure(raw)) {
+                            self.complete_prompt(
+                                &PromptResult {
+                                    stop_reason: "refusal".into(),
+                                    usage: None,
+                                },
+                                Some(failure),
+                            )
+                            .await;
+                        } else {
+                            self.lose(&error.message).await;
+                        }
                     }
-                    Err(_) => {
-                        self.fail_prompt(Error::new(
-                            ErrorCode::Unknown,
-                            format!(
-                                "{} prompt response did not match its envelope",
-                                super::vendor::label()
-                            ),
-                        ))
-                        .await;
-                        Ok(())
-                    }
-                },
-                Err(error) => {
-                    let failure = super::vendor::extensions()
-                        .and_then(|ext| (ext.prompt_failure)(raw_error.as_ref()?, &self.policy));
-                    if let Some(failure) = failure {
-                        self.complete_prompt(
-                            &PromptResult {
-                                stop_reason: "refusal".into(),
-                                usage: None,
-                            },
-                            Some(failure),
-                        )
-                        .await;
-                    } else {
-                        self.fail_prompt(error).await;
-                    }
-                    Ok(())
                 }
-            },
+                Ok(())
+            }
             AcpFrame::ServerRequest { id, method, params } => {
                 // Permissions and negotiated forms share one exact request
                 // lifecycle. Never auto-approve unknown client requests.
@@ -3332,7 +3319,8 @@ impl State {
             return Ok(());
         }
         self.finish_assistant_text();
-        let provider_hint = (self.text_unavailable.is_none()
+        let provider_hint = (failure.is_none()
+            && self.text_unavailable.is_none()
             && !self.text_truncated
             && matches!(status, "completed" | "failed"))
         .then(|| {
@@ -3485,42 +3473,40 @@ impl State {
         session_usage
     }
 
-    /// A correlated ACP validation refusal can withdraw an unassociated
-    /// prompt. All other errors leave delivery or settlement unproven.
-    pub async fn fail_prompt(&mut self, error: Error) {
-        if self.failure.is_some() {
-            return;
+    fn prompt_failure(&self, mut error: Value) -> Option<Value> {
+        let code = error["code"].as_i64()?;
+        let message = error["message"].as_str()?;
+        let vendor = super::vendor::vendor();
+        let mut fields = (vendor.prompt_failure)(&error, &self.policy).unwrap_or_else(|| {
+            let mut fields = json!({});
+            crate::session::attach_failure_origin(
+                &mut fields,
+                vendor.harness,
+                eliot_core::FailureOrigin::Harness,
+                "ACP prompt error",
+                &self.policy,
+            );
+            fields
+        });
+        if fields.get("native_error").is_none() {
+            crate::session::attach_native_error_with_code(
+                &mut fields,
+                Some(message),
+                Some(&code.to_string()),
+                &self.policy,
+            );
         }
-        if error.code == ErrorCode::NativeRejected
-            && self
-                .pending
-                .as_ref()
-                .is_some_and(|pending| !pending.associated)
-        {
-            self.clear_fenced();
-            self.fail_pending_steer(Error::new(
-                ErrorCode::StaleTurn,
-                format!(
-                    "{} prompt was rejected before admission",
-                    super::vendor::label()
-                ),
-            ));
-            if let Some(mut pending) = self.pending.take()
-                && let Some(reply) = pending.reply.take()
+        if let Some(data) = error.get_mut("data") {
+            self.policy.redact_values(data);
+            if !self.policy.contains_payload_secret(data)
+                && serde_json::to_vec(data).is_ok_and(|bytes| bytes.len() <= MAX_EVENT_BYTES / 2)
             {
-                let _ = reply.send(Err(error));
+                fields["native_error"]["data"] = data.take();
+            } else {
+                fields["native_error"]["truncated"] = json!(true);
             }
-            return;
         }
-        let reason = if error.code == ErrorCode::NativeRejected {
-            format!(
-                "{} refused a prompt with committed progress",
-                super::vendor::label()
-            )
-        } else {
-            error.message.to_string()
-        };
-        self.lose(&reason).await;
+        Some(fields)
     }
 
     pub async fn ended(&mut self) -> Result<()> {

@@ -44,6 +44,7 @@ pub(crate) static VENDOR: AcpVendor = AcpVendor {
     background_open_tools: true,
     text_quota_hint: Some(quota_warning_hint),
     runtime_quota: Some(runtime_quota),
+    prompt_failure: |_, _| None,
     owner_rules_meta: owner_rules_session_meta,
     plan,
     resolve_configure_target,

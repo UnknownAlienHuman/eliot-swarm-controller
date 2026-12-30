@@ -44,6 +44,7 @@ static VENDOR: AcpVendor = AcpVendor {
     background_open_tools: false,
     text_quota_hint: None,
     runtime_quota: None,
+    prompt_failure,
     owner_rules_meta: |_, _| Ok(None),
     plan: start::plan,
     resolve_configure_target: configure,
@@ -91,7 +92,6 @@ static EXTENSIONS: Extensions = Extensions {
         })
     },
     catalogue: models::session_models,
-    prompt_failure,
     child_update: |update| update["_meta"]["opencode/child-session"].is_object(),
     manual_compaction: |update| {
         let marker = update["_meta"].get("opencode/compaction")?;
@@ -153,8 +153,6 @@ fn configure(args: &Value, old: &str, _: Option<&str>) -> Result<ConfigureTarget
     })
 }
 
-// Only a documented prompt failure establishes a terminal result. Transport
-// errors, including ServerUnavailable, cannot prove the model stopped.
 fn prompt_failure(error: &Value, policy: &SecretPolicy) -> Option<Value> {
     use ProviderRestrictionKind::{Auth, Quota, RateLimit};
     let data = &error["data"];

@@ -239,6 +239,7 @@ pub struct AcpVendor {
     /// Text quota warning in a complete assistant answer.
     pub text_quota_hint: Option<fn(&str) -> Option<Value>>,
     pub runtime_quota: Option<RuntimeQuotaReader>,
+    pub prompt_failure: fn(&Value, &SecretPolicy) -> Option<Value>,
     /// Owner rules sent in session setup `_meta`, when the vendor delivers them there.
     pub owner_rules_meta: fn(&InitializeResult, Option<&str>) -> Result<Option<Value>>,
     pub plan: fn(PlanInput<'_>) -> Result<Box<dyn AcpPlan>>,
@@ -266,7 +267,6 @@ pub struct Extensions {
     /// failed marker's error object when it carries one.
     pub manual_compaction: ManualCompactionMarkerFn,
     pub notice: fn(&Value, &str, &SecretPolicy) -> Option<Value>,
-    pub prompt_failure: fn(&Value, &SecretPolicy) -> Option<Value>,
     pub steer: &'static str,
 }
 static VENDOR: OnceLock<(&'static AcpVendor, Option<&'static Extensions>)> = OnceLock::new();

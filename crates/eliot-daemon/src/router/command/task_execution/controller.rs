@@ -976,12 +976,13 @@ impl Router {
                 if !rebuild && !wakes.assignments.is_empty() {
                     keys.extend(store.task_assignment_keys(&wakes.assignments)?);
                 }
-                // Agent exit and reader drain can unblock a Task stop.
+                // A rejected SEND can leave the executor idle with no turn
+                // and no pending intent. Let the controller select recovery.
                 for agent in wakes.agents {
                     if let Some(scope) =
                         store.agent_task_scope(eliot_core::parse_agent_id(&agent)?)?
                     {
-                        wakes.check_intents.push(scope.task);
+                        keys.push(scope.task);
                     }
                 }
                 // A failed follow-up read is not a failed Runtime operation.

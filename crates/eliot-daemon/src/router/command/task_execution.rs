@@ -138,6 +138,11 @@ impl Router {
                 };
                 bus.publish(&events);
             }
+            Some(Action::FailedTurn) => {
+                if let Some(mut store) = self.task_claim_admission().await {
+                    bus.publish(&store.recover_failed_task_turn(task_id, now_ms())?);
+                }
+            }
             Some(Action::Provider) => {
                 if self.inner.attention.provider_refusal.enabled
                     && let Some(mut store) = self.task_claim_admission().await

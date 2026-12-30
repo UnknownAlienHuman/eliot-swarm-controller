@@ -283,7 +283,7 @@ pub(crate) fn observe_turn_tx(
             )?);
         }
         events.extend(crate::task_attempts::settle_observed_report_tx(
-            tx, &task, turn_id, now,
+            tx, &task, turn_id, outcome, now,
         )?);
     }
     Ok(events)
