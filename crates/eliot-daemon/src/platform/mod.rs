@@ -92,11 +92,7 @@ pub(crate) fn binary_reader_sha256(file: impl std::io::Read) -> Result<String> {
         let len = bytes.len();
         reader.consume(len);
     }
-    Ok(hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(eliot_core::hex_digest(&hash.finalize()))
 }
 
 /// Return free bytes available to the current owner on the filesystem that

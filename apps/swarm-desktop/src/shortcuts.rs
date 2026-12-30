@@ -23,7 +23,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_reactor::{Callback, InputModifiers, KeyEventInfo, RoutedCallback};
 use windows_sys::Win32::Foundation::POINT;
@@ -228,7 +227,7 @@ pub fn key_event(
         let plain = key == VK_RETURN && !shift && !alt;
         PLAIN_ENTER.store(u8::from(plain), Ordering::SeqCst);
         if plain {
-            PLAIN_ENTER_MS.store(now_ms(), Ordering::SeqCst);
+            PLAIN_ENTER_MS.store(crate::handoff::now_ms() as u64, Ordering::SeqCst);
         }
         match key {
             VK_UP | VK_DOWN => note_input(Input::Arrow),
@@ -256,8 +255,9 @@ pub fn key_event(
 /// (pressed within the last 1.5 s, no key since). Consumes it: one Enter
 /// sends once.
 pub fn take_plain_enter() -> bool {
-    let fresh =
-        now_ms().saturating_sub(PLAIN_ENTER_MS.load(Ordering::SeqCst)) <= PLAIN_ENTER_MS_MAX;
+    let fresh = (crate::handoff::now_ms() as u64)
+        .saturating_sub(PLAIN_ENTER_MS.load(Ordering::SeqCst))
+        <= PLAIN_ENTER_MS_MAX;
     PLAIN_ENTER.swap(0, Ordering::SeqCst) == 1 && fresh
 }
 
@@ -292,14 +292,9 @@ pub fn last_input() -> (Input, u64, u64) {
         3 => Input::Key,
         _ => Input::None,
     };
-    let age = now_ms().saturating_sub(LAST_INPUT_MS.load(Ordering::SeqCst));
+    let age =
+        (crate::handoff::now_ms() as u64).saturating_sub(LAST_INPUT_MS.load(Ordering::SeqCst));
     (input, age, INPUT_EPOCH.load(Ordering::SeqCst))
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as u64)
 }
 
 fn note_input(input: Input) {
@@ -313,7 +308,7 @@ fn note_input(input: Input) {
         INPUT_EPOCH.fetch_add(1, Ordering::SeqCst);
     }
     LAST_INPUT.store(code, Ordering::SeqCst);
-    LAST_INPUT_MS.store(now_ms(), Ordering::SeqCst);
+    LAST_INPUT_MS.store(crate::handoff::now_ms() as u64, Ordering::SeqCst);
 }
 
 /// Current pointer in this UI thread's window DIPs, for a task's ⋯ button.

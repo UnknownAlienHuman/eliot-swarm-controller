@@ -554,20 +554,14 @@ pub fn presses() -> u64 {
 
 /// The last pointer press's number and how long ago it came (ms).
 pub fn last_press() -> (u64, u64) {
-    let age = now_ms().saturating_sub(PRESSED_MS.load(Ordering::SeqCst));
+    let age = (crate::handoff::now_ms() as u64).saturating_sub(PRESSED_MS.load(Ordering::SeqCst));
     (presses(), age)
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as u64)
 }
 
 /// A press anywhere in the window: count it.
 fn on_pointer_pressed(_sender: Raw, _args: Raw) {
     PRESSES.fetch_add(1, Ordering::SeqCst);
-    PRESSED_MS.store(now_ms(), Ordering::SeqCst);
+    PRESSED_MS.store(crate::handoff::now_ms() as u64, Ordering::SeqCst);
 }
 
 /// The first element under `from` (depth-first, at most `depth` levels)

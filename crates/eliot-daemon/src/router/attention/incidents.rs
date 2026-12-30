@@ -742,10 +742,6 @@ fn digest_id(parts: &[impl AsRef<str>]) -> String {
         digest.update((part.len() as u64).to_le_bytes());
         digest.update(part.as_bytes());
     }
-    let digest = digest.finalize();
-    let hex = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let hex = eliot_core::hex_digest(&digest.finalize());
     format!("attention-{hex}")
 }

@@ -495,17 +495,6 @@ pub async fn pause(delay_ms: u64, cancelled: &dyn Fn() -> bool) -> bool {
 }
 
 /// Sleep for a reconnect backoff, giving up promptly on cancellation.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "This helper owns the bounded reconnect delay."
-)]
 pub fn backoff(delay_ms: u64, cancelled: &dyn Fn() -> bool) -> bool {
-    client::block_on(async {
-        cancellable(
-            tokio::time::sleep(Duration::from_millis(delay_ms)),
-            cancelled,
-        )
-        .await
-        .is_some()
-    })
+    client::block_on(pause(delay_ms, cancelled))
 }

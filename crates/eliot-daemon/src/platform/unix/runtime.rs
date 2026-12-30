@@ -10,6 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::time::Duration;
 
+use super::super::io_error;
 use eliot_core::{Error, ErrorCode, ProcessIdentity, Result};
 use eliot_plugin::peer::{AttachmentDriver, RuntimeAttachment};
 use eliot_plugin::{Peer, peer::journal::Binding};
@@ -21,10 +22,6 @@ use super::super::runtime_protocol::{Bootstrap, Hello, read_record};
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 const IDENTITY_PREFIX: &str = "linux-container-runtime:";
-
-fn io_error(action: &str, error: io::Error) -> Error {
-    Error::new(ErrorCode::PlatformIo, format!("{action}: {error}"))
-}
 
 fn identity_error(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::ProcessIdentity, message.into())

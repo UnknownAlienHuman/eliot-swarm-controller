@@ -3,8 +3,11 @@ use super::io_error;
 use crate::platform::data_dir::{DaemonLock, DataDir};
 #[cfg(unix)]
 use eliot_client::platform::unix::effective_uid;
+#[cfg(not(windows))]
+use eliot_core::Error;
+#[cfg(not(windows))]
 use eliot_core::ErrorCode;
-use eliot_core::{Error, Result};
+use eliot_core::Result;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -151,12 +154,10 @@ impl IpcListener {
             if self.next_server.is_none() {
                 self.next_server = Some(super::windows::create_pipe_server(&self.endpoint, false)?);
             }
-            let next = self.next_server.as_ref().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::PlatformIo,
-                    "named-pipe standby instance is unavailable",
-                )
-            })?;
+            let next = self
+                .next_server
+                .as_ref()
+                .expect("standby instance filled above");
             // Clients can reach either instance. A cancelled accept leaves
             // both stored, and only the instance with a completed wait is
             // removed, even if that wait failed.
@@ -164,12 +165,10 @@ impl IpcListener {
                 result = self.server.connect() => (result, false),
                 result = next.connect() => (result, true),
             };
-            let next_server = self.next_server.take().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::PlatformIo,
-                    "named-pipe standby instance is unavailable",
-                )
-            })?;
+            let next_server = self
+                .next_server
+                .take()
+                .expect("standby instance filled above");
             let connected_server = if standby {
                 next_server
             } else {
