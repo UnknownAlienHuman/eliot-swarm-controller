@@ -192,7 +192,7 @@ impl TurnPreviews {
         let (Some(agent), Some(generation)) = (&event.agent, event.generation) else {
             return;
         };
-        let terminal = matches!(event.kind.as_str(), "turn.completed" | "turn.unknown");
+        let terminal = event.kind == "turn.completed";
         let generation_end = matches!(
             event.kind.as_str(),
             "agent.starting" | "agent.stopped" | "agent.failed" | "agent.lost" | "agent.deleted"

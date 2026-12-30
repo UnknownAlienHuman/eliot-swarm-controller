@@ -141,12 +141,6 @@ pub(super) fn plan(input: PlanInput<'_>) -> Result<Box<dyn AcpPlan>> {
     let data_dir = stable_store_dir(store_root, &params.agent_id)?;
     let config_root = input.root.join("config");
     let retained = agent_resume_subject(params, LABEL)?;
-    if retained.as_ref().is_some_and(|r| r.retained_turn_unknown) {
-        return Err(Error::new(
-            ErrorCode::Unknown,
-            "OpenCode retained turn has no terminal receipt; reconcile its original Runtime before resume",
-        ));
-    }
     let (scope, resume) = input
         .task
         .and_then(|t| t.native_session.as_ref())

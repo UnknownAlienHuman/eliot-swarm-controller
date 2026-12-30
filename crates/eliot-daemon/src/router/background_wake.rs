@@ -442,7 +442,7 @@ impl Router {
                     &command.verb,
                 )?;
             }
-            CommandState::Unknown => {
+            CommandState::Interrupted => {
                 self.settle_held_wake(&mut store, wake, Some(&command.id), "unknown", now)?;
             }
             CommandState::Cancelled => {

@@ -172,7 +172,7 @@ impl CodexPlugin {
             | "native.archive"
             | "native.session_presence"
             | "native.delete"
-            | "native.turn_evidence"
+            | "native.session_history"
             | "task.turn_evidence") => self.reader(method, &request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
             "agent.start" => Box::pin(self.start(&request.params, client)).await,

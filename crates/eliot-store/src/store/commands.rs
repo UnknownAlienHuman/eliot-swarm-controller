@@ -153,7 +153,7 @@ pub(crate) fn bind_owner_stop_to_send_turn(
     c.execute(
         "UPDATE commands SET expected_turn_id = ?1
          WHERE target = ?2 AND generation = ?3 AND verb = 'stop' AND principal = 'owner'
-           AND state IN ('dispatched','unknown') AND expected_turn_id IS NULL
+           AND state = 'dispatched' AND expected_turn_id IS NULL
            AND EXISTS (
              SELECT 1 FROM events AS stop_dispatch
              WHERE stop_dispatch.agent=?2 AND stop_dispatch.generation=?3
@@ -240,7 +240,6 @@ pub(super) const COMMAND_RECORD_SELECT: &str = command_record_select!();
 pub(crate) struct CommandRecord {
     pub(crate) command: Command,
     pub(crate) rowid: i64,
-    pub(crate) parent_command: Option<String>,
     pub(crate) link_kind: Option<String>,
     pub(crate) children_pruned: bool,
     pub(crate) state: CommandState,
@@ -373,7 +372,6 @@ pub(crate) fn command_from_raw(raw: CommandRecordRaw) -> Result<CommandRecord> {
     let state = parse_enum(&raw.state, "command state")?;
     Ok(CommandRecord {
         rowid: raw.rowid,
-        parent_command: raw.parent_command,
         link_kind: raw.link_kind,
         children_pruned: raw.children_pruned,
         command: Command {
@@ -731,16 +729,6 @@ pub(crate) fn update_command_state(
     let record = load_command_row(tx, id)?
         .ok_or_else(|| Error::new(ErrorCode::NotFound, "command state row was not found"))?;
     let previous: CommandState = parse_enum(&record.state, "command state")?;
-    let verb = record.verb;
-    // Exact input association is committed by native_events with its turn.
-    // Same-state metadata refreshes do not authorize another dispatch.
-    if state != previous && (core::is_start_verb(&verb) || matches!(verb.as_str(), "stop" | "send"))
-    {
-        return NativeOperation::Agent(id, previous, None, generation)
-            .advance(tx, state, None, outcome, now)?
-            .then_some(())
-            .ok_or_else(|| Error::new(ErrorCode::BadState, "invalid native operation transition"));
-    }
     if !core::command_transition_allowed(previous, state) {
         return Err(Error::new(
             ErrorCode::BadState,
@@ -795,11 +783,14 @@ pub(crate) fn write_command_state(
     else {
         return Ok(());
     };
-    settle_owner_rules_failure_tx(tx, &row, state, outcome)?;
+    settle_owner_rules_failure_tx(tx, &row, state)?;
     if row.verb == "send"
         && matches!(
             state,
-            CommandState::Rejected | CommandState::Failed | CommandState::Cancelled
+            CommandState::Rejected
+                | CommandState::Failed
+                | CommandState::Cancelled
+                | CommandState::Interrupted
         )
     {
         coordination::release_mail_tx(tx, id)?;
@@ -813,6 +804,17 @@ pub(crate) fn write_command_state(
 impl Store {
     pub fn get_command(&self, id: &str) -> Result<Option<Command>> {
         load_command(&self.connection, id)
+    }
+
+    pub fn agent_send_ack_unbound(&self, id: &str, turn: &str) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        Ok(self
+            .get_command(id)?
+            .is_some_and(|command| match command.state {
+                CommandState::Applied => command.turn_id.as_deref() != Some(turn),
+                CommandState::Interrupted => false,
+                _ => true,
+            }))
     }
 
     /// Read the retained SEND expansion of a start command.
@@ -857,7 +859,7 @@ impl Store {
                  WHERE c.target = ?1 AND c.generation = ?2 AND c.verb IN ('launch', 'resume')
                    AND (c.id = start.id OR (start.id IS NULL AND (
                        c.verb = 'launch' OR (
-                           c.state IN ('dispatched', 'applied', 'failed', 'unknown')
+                           c.state IN ('dispatched', 'applied', 'failed', 'interrupted')
                            AND (c.expected_generation IS NULL OR c.expected_generation < c.generation)
                            AND json_extract(c.outcome, '$.stage') IS NOT 'workspace'))))
                  ORDER BY c.created_at DESC, c.id DESC LIMIT 1",

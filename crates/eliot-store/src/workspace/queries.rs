@@ -323,7 +323,7 @@ impl Store {
                        AND state = 'unknown'
                  ) OR EXISTS (
                      SELECT 1 FROM commands c WHERE c.id = workspaces.start_command_id
-                     AND c.state IN ('accepted', 'queued', 'unknown')
+                     AND c.state IN ('accepted', 'queued')
                  )
              ) ORDER BY agent LIMIT ?2"
             ))

@@ -86,7 +86,7 @@ pub(super) fn check_nonsecret(connection: &Connection, value: &Value) -> Result<
 fn detach_fenced(connection: &Connection, agent: i64, generation: i64) -> Result<bool> {
     connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM commands WHERE target = ?1 AND generation = ?2 AND verb = 'detach'
-         AND state IN ('accepted','queued','dispatched','unknown'))",
+         AND state IN ('accepted','queued','dispatched'))",
         params![agent, generation], |row| row.get(0),
     ).map_err(sql_error!())
 }
@@ -369,11 +369,18 @@ fn unavailable_commands(
     drop(statement);
     for id in ids {
         let outcome = json!({"reason": reason, "mode": "observe", "observation_state": "unknown"});
-        update_command_state(tx, &id, CommandState::Unknown, Some(&outcome), None, now)?;
+        update_command_state(
+            tx,
+            &id,
+            CommandState::Interrupted,
+            Some(&outcome),
+            None,
+            now,
+        )?;
         events.push(insert_daemon_event(
             tx,
             now,
-            "command.unknown",
+            "command.interrupted",
             "command",
             Some(agent),
             Some(generation),
@@ -523,10 +530,7 @@ impl Store {
                     events: Vec::new(),
                 });
             }
-            if !matches!(
-                record.state,
-                CommandState::Dispatched | CommandState::Unknown
-            ) {
+            if !matches!(record.state, CommandState::Dispatched) {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "observer command was not dispatched",

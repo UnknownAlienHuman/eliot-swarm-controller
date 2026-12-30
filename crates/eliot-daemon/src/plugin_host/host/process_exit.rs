@@ -328,7 +328,6 @@ pub(super) async fn mark_lost_state_with_exit(
             store.mark_lost_with_exit(&key.id, key.generation, now_ms(), reason, &evidence)
         {
             state.bus.publish(&events);
-            state.bus.note_lost_commands(&events);
         }
     }
     forget_if_revoked(&state, key).await;

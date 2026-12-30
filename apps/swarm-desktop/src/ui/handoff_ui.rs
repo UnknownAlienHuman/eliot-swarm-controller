@@ -13,9 +13,8 @@ use crate::handoff::{self, Outcome, SendRow, Submitted};
 use eliot_core::CommandState;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    CommandCancelRequest, CommandCancelResponse, CommandChildrenRequest, CommandResolution,
-    CommandResolveRequest, HandoffRequest, HarnessModelsRequest, HarnessModelsResponse,
-    SwitchLaunch, SwitchRequest,
+    CommandCancelRequest, CommandCancelResponse, CommandChildrenRequest, HandoffRequest,
+    HarnessModelsRequest, HarnessModelsResponse, SwitchLaunch, SwitchRequest,
 };
 
 /// Same-ID readbacks of an orchestrating switch: one every two seconds for
@@ -77,8 +76,6 @@ pub(super) enum HandoffMsg {
     Replied(u64, bool, String, Box<MutationResult<Outcome>>),
     RefreshRequested,
     ChildrenLoaded(u64, Fallible<Vec<Command>>),
-    ReasonChanged(String),
-    ResolveRequested(String, CommandResolution),
     CancelRequested(String),
     OwnerDone(u64, String, MutationResult<String>),
     Finish {
@@ -122,7 +119,6 @@ pub(super) struct DialogState {
     outcome: Option<Outcome>,
     polls: u32,
     children: Vec<Command>,
-    reason: String,
     status: String,
     owner_status: String,
 }
@@ -453,37 +449,6 @@ impl DesktopApp {
                         self.handoff.owner_status = format!("Handoff inputs not read: {error}")
                     }
                 }
-            }
-            HandoffMsg::ReasonChanged(text) => self.handoff.reason = text,
-            HandoffMsg::ResolveRequested(command, resolution) => {
-                let reason = self.handoff.reason.trim().to_owned();
-                if reason.is_empty() {
-                    self.handoff.owner_status =
-                        "Write the reason for this Owner assertion first.".to_owned();
-                    return;
-                }
-                // The reason is part of the assertion: another reason is a
-                // new action with a new id.
-                let key = format!(
-                    "resolve:{command}:{}:{:x}",
-                    resolution.as_str(),
-                    crate::chat::text_hash(&reason)
-                );
-                let label = format!("Resolve the brief as {}", resolution.as_str());
-                self.handoff_owner_action(key, label, context, move |data_dir, id| {
-                    client::load(
-                        data_dir,
-                        CommandResolveRequest {
-                            id,
-                            command_id: command,
-                            resolution,
-                            reason,
-                        },
-                        |result| {
-                            result.map(|reply| format!("now {}", handoff::state_name(reply.state)))
-                        },
-                    )
-                });
             }
             HandoffMsg::CancelRequested(command) => {
                 let key = format!("cancel:{command}");
@@ -1083,7 +1048,6 @@ impl DesktopApp {
             push("children", small(lines.join("\n")).into());
             let mut owner: Vec<KeyedView> = Vec::new();
             for child in &state.children {
-                let is_brief = Some(&child.id) == brief.as_ref();
                 let mut add = |key: String, label: String, message: HandoffMsg| {
                     owner.push(KeyedView::new(
                         key,
@@ -1094,25 +1058,6 @@ impl DesktopApp {
                             .content(controls::label(&label)),
                     ));
                 };
-                if is_brief && child.state == CommandState::Unknown {
-                    add(
-                        format!("applied:{}", child.id),
-                        "Resolve the brief as applied".to_owned(),
-                        HandoffMsg::ResolveRequested(child.id.clone(), CommandResolution::Applied),
-                    );
-                    add(
-                        format!("failed:{}", child.id),
-                        "Resolve the brief as failed".to_owned(),
-                        HandoffMsg::ResolveRequested(child.id.clone(), CommandResolution::Failed),
-                    );
-                }
-                if is_brief && child.state == CommandState::Failed {
-                    add(
-                        format!("assert:{}", child.id),
-                        "Assert the failed brief applied".to_owned(),
-                        HandoffMsg::ResolveRequested(child.id.clone(), CommandResolution::Applied),
-                    );
-                }
                 if matches!(child.state, CommandState::Accepted | CommandState::Queued) {
                     add(
                         format!("withdraw:{}", child.id),
@@ -1121,20 +1066,7 @@ impl DesktopApp {
                     );
                 }
             }
-            // An Owner assertion needs a reason; without one to make, no box.
             if !owner.is_empty() {
-                push(
-                    "reason",
-                    controls::field()
-                        .text(state.reason.clone())
-                        .placeholder_text("Reason for an Owner assertion (required)")
-                        .automation_name("Owner reason")
-                        .on_text_changed(crate::views::text_edits(
-                            context
-                                .callback(|text| Message::Handoff(HandoffMsg::ReasonChanged(text))),
-                        ))
-                        .into(),
-                );
                 push(
                     "owner-actions",
                     StackPanel::new()

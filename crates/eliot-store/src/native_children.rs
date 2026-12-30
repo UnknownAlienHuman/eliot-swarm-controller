@@ -21,7 +21,7 @@ macro_rules! native_open_turn_select {
             $agent,
             " AND generation = ",
             $generation,
-            " AND state IN ('running', 'unknown') LIMIT 1"
+            " AND state = 'running' LIMIT 1"
         )
     };
 }
@@ -776,7 +776,7 @@ impl Store {
 pub const ENDED_WITH_PARENT: &str = "ended_with_parent";
 
 /// End a child's observation when its exact producer generation ends.
-/// Running turns become `unknown`; the child lifecycle records only the end
+/// Running turns are interrupted; the child lifecycle records only the end
 /// of observation. The producer's reader retirement closes its source rows.
 /// `producer` narrows the sweep to one producer generation; `None` sweeps every
 /// retained registration (restart recovery).
@@ -862,17 +862,15 @@ pub(crate) fn end_native_children_with_parent_tx(
                 .map_err(sql_error!())?
         };
         for turn_id in running {
-            db!(mark_running_native_child_turn_unknown(
-                tx, child, generation, &turn_id
-            ));
+            db!(interrupt_turn(tx, child, generation, &turn_id, now));
             events.push(insert_daemon_event(
                 tx,
                 now,
-                "turn.unknown",
+                "turn.completed",
                 "turn",
                 Some(child),
                 Some(generation),
-                json!({"turn_id": turn_id, "reason": ENDED_WITH_PARENT}),
+                json!({"turn_id":turn_id,"status":"interrupted","outcome":"interrupted","reason":ENDED_WITH_PARENT}),
             )?);
         }
         let changed = db!(stop_observed_child(tx, now, child, generation));
@@ -953,9 +951,7 @@ fn mark_one_native_child_unavailable_tx(
             .map_err(sql_error!())?
     };
     for turn_id in running {
-        let changed = db!(mark_running_native_child_turn_unknown(
-            tx, child_num, generation, &turn_id
-        ));
+        let changed = db!(interrupt_turn(tx, child_num, generation, &turn_id, now));
         if changed != 1 {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
@@ -965,11 +961,11 @@ fn mark_one_native_child_unavailable_tx(
         events.push(insert_daemon_event(
             tx,
             now,
-            "turn.unknown",
+            "turn.completed",
             "turn",
             Some(child_num),
             Some(generation),
-            json!({"turn_id":turn_id,"reason":reason}),
+            json!({"turn_id":turn_id,"status":"interrupted","outcome":"interrupted","reason":reason}),
         )?);
     }
     events.extend(source_handoff::native_unavailable_tx(

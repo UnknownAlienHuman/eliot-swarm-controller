@@ -255,7 +255,7 @@ the native scope and session ID when known and the native PID when observed.
 The daemon uses its verified process custody to retire the generation and
 drain its event source. A proven pre-admission failure settles `failed` after
 owned exit and releases capacity. A possible native write or unproved exit
-settles `unknown`.
+settles `interrupted`.
 
 An ordinary stop attempts `agent.command` with `interrupt` for the captured
 active or uncertain turn under the stop's authority, then sends `agent.stop` to
@@ -276,7 +276,7 @@ Stop is applied only after independent, bounded process-custody exit and native
 source-drain proofs are committed for that generation. A missing native stop
 reply or `session.ended` terminal does not block applied once both proofs hold;
 the result records `native_session_end_observed=false`. If either proof is
-missing, the stop remains unknown with the missing proof named. The daemon never
+missing, the stop is interrupted. The daemon never
 reissues an uncertain native call.
 
 The [shared session runtime](../../crates/eliot-plugin/src/session.rs) sequences
@@ -295,8 +295,7 @@ by a correlated response wait. The host establishes one absolute plugin RPC dead
 immediately before dispatch and uses it for both the `agent.command` write and response
 wait, while continuing to process `interrupt`, `stop`, `agent.snapshot`, and lifecycle
 messages. A timeout after dispatch releases the correlation slot and settles the command
-as `unknown` with the elapsed deadline as its reason. An unresolved transport or generation
-teardown also settles as `unknown`. The host never replays the steer.
+as `interrupted`, as does a lost connection. The host never replays the steer.
 
 When an adapter reports incomplete native compaction, the optional Core
 `CompactionFailure` fact gives the stage and a bounded, redacted message.
@@ -384,13 +383,11 @@ full mailbox rejects the command with proof that no native write was dispatched.
 The actor checks the complete encoded request, including its actual id, arguments and
 NDJSON newline, against the 1 MiB frame bound before writing the plugin RPC.
 
-Each command ID is delivered through `agent.command` at most once per plugin generation.
-Store answers exact settled retries. An unresolved dispatch can settle from exact
-read-only native evidence through `agent.snapshot` or from later authoritative source
-facts. Without such evidence its outcome remains `unknown` and the router never
-redelivers the write. A plugin retains only native handles bounded by live state, such
-as the current native turn binding. Store owns command identity, history and settlement.
-An initial send linked to launch or resume follows ordinary send dispatch.
+On reattachment, serve `events.put` before waiting for Runtime readback:
+the adapter can be waiting for that commit. The live producer alone sends
+`turn.started` and `turn.completed`. For an unbound SEND, read the session
+by its start ID. Only an idle session missing the input requeues it, with
+the original command ID, mail and notes.
 
 A controlled snapshot using the session's start or stop command ID may omit the turn
 ID to request session state. Other command snapshots need an exact turn, supplied by
@@ -810,7 +807,7 @@ turn to the parent generation. A delayed registration without that evidence
 retains the child with unbound turn attribution.
 On retirement of the bound producer generation, a child with a committed
 terminal turn and no active or unresolved turns becomes `stopped`. An unfinished turn
-remains `unknown` if the producer retired without its terminal fact.
+is interrupted if the producer retires before its terminal event.
 
 ## Translation and normalization
 
@@ -902,7 +899,7 @@ The same rule applies to every terminal outcome and recovered turn. A Core
 `Turn.final_text` of `None` means public final text is unavailable.
 
 Requested route/settings are not proof of effective values; unavailable readback is
-reported as such. The host owns queued-send FIFO and unknown gates.
+reported as such. The host owns queued-send FIFO and turn ordering.
 
 The context callback handles safe points. Next-input notes travel in
 the SEND, active-turn notes use the adapter's native steer.
@@ -968,69 +965,20 @@ provider signal such as
 Free-text terminal reasons, model output, transient notices, and standalone provider events
 cannot create a hold. The Store applies the shared [hold policy](monitoring.md#provider-holds).
 
-`failed` means a known unsuccessful completed operation, which may have partial side
-effects; it does not mean rollback. `rejected` proves no native I/O. Missing authoritative
-outcome is `unknown`. None authorizes automatic re-execution of an external effect.
-After dispatch, only explicit `native_not_dispatched` proves no native I/O; any other
-generic error defaults to `unknown`. A validated authoritative plugin result state is
-handled separately from generic error classification.
+`failed` records a known failure, not a rollback. `rejected` means no native I/O.
+A lost reply after dispatch interrupts the command unless the session recovers it.
 
-During controlled startup, a plugin may return the internal
-`native_endpoint_exited` signal only after its owned native process waiter observed an
-exit, its native reader closed, and that reader task finished. The daemon still settles
-the dispatched start/resume command as `unknown`; it drains the plugin event source and
-confirms owned plugin-tree cleanup before marking the Agent `lost`. The signal does not
-resolve the native effect or permit replay. Without all three native-exit facts, the
-ordinary unknown-start behavior remains in force.
-
-For every controlled session, including an unknown start/resume, the plugin
-subscribes to its existing owned native-process waiter. A confirmed exit retires
-that exact per-generation plugin after bounded native-reader and event-queue
-drain, including commit acknowledgements and pending RPC settlement. A stream
-gap, EOF or failed wait alone does not prove process death. Buffered terminal
-turn evidence is committed before retirement; retirement never manufactures
-`session.ended` or changes an already-applied command. The daemon independently
-confirms its owned plugin exit and drains the plugin reader before its existing
-generation-fenced loss settlement. Without a committed terminal turn, the running
-turn becomes `unknown`; completed turns remain completed. For an active turn
-with a committed native source gap (other than a `message`-only coverage gap), stale
-health, or source closure, the daemon's attention
-monitor makes at most four read-only snapshot attempts with backoff, for every
-adapter. Fresh evidence that the exact turn is still running, or a terminal marked
-`write_pending`, keeps it open for the next sweep. A `busy` read (the Agent's snapshot slot or queue is occupied)
-proves nothing and spends no attempt: it also defers to the next sweep while the turn
-has committed progress within the configured attention window (900 seconds by
-default). After that window a
-busy read counts as inconclusive, so a source that stays busy still settles. The host
-marks an `events.put` frame carrying this exact turn's `turn.completed` from decode
-until intake finishes it, and no recovered outcome settles the turn while such a write
-is marked. The adapter's write commits the turn, or its failure clears the mark for the
-next sweep. These deferrals only spare a needless `unknown`; correctness does not
-depend on them. The Store rechecks the generation, native subject, turn, and source episode
-before committing `turn.completed` from a proven terminal and applying the terminal
-event budget, `turn.unknown` with
-`native_exit_without_session_terminal` at once from a lost readback, or
-`turn.unknown` after four inconclusive reads. It retains the source gap and settles only that
-turn. A settled turn never reopens or runs again. Of its later facts only the adapter's own
-exact-turn `turn.completed` is accepted, and only against an `unknown` settlement: it is
-evidence and resolves that turn once ([turn resolution](api.md#input-turn-and-unknown-gates)).
-Every other late fact is refused. Retiring or duplicate
-exit observations cannot settle a newer generation and never authorize replay.
+When a controlled process exits, the daemon drains native events. A recorded
+terminal wins. Otherwise the running turn is interrupted. During restart the
+daemon reads the session before settling work. Codex looks up the turn or input
+ID through `native.session_history`; attached Runtimes expose
+`agent.snapshot`.
 
 The shared Runtime stall detector observes native progress bound to the turn,
 including live deltas that the adapter does not journal, and CPU/IO growth in
-the verified turn process family. A long silent build or benchmark remains live
-while its family grows. After 30 minutes with neither native events nor family
-growth, the Store commits `turn.unknown` with reason
-`native_progress_stalled` and numeric evidence under the exact binding. The
-Owner Inbox reports that evidence. The live turn binding and pending requests
-stay in place. Later bound facts still commit, later sends stay fenced, and the
-exact native terminal can resolve the unknown outcome. A family exit while the
-turn is open follows the existing exit/recovery path.
-An event owner closing before the tail barrier or a drain deadline expiring is
-an explicit unknown retirement error, never successful tail settlement. Retirement
-still ends the unusable plugin; the daemon records missing native evidence as gaps
-and preserves unknown outcomes after its separate custody and reader settlement.
+the verified turn process family. After 30 minutes without either, the monitor
+reports a stall. Silence is not completion; the turn stays
+open until its terminal event or the end of its process.
 Every plugin command runs through the shared `native_lifecycle::run_plugin_entry`
 runtime owner. Each per-Agent runtime uses two async workers rather than a worker
 per host core; Tokio's separate on-demand blocking pool remains available for

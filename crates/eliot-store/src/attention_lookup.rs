@@ -186,9 +186,6 @@ impl Store {
         record.map(event_from_record).transpose()
     }
 
-    /// The immediately preceding turn-unknown fact is written in the same
-    /// loss transaction and can preserve an exact turn after the Agent
-    /// projection has already cleared its active-turn field.
     pub fn attention_loss_turn_id(
         &self,
         agent: &str,
@@ -206,28 +203,7 @@ impl Store {
             )
             .optional()
             .map_err(sql_error!())?;
-        if let Some(turn) = exact.flatten() {
-            return Ok(Some(turn));
-        }
-        let Some(loss_ts) = self.daemon_event_timestamp(loss_event_seq)? else {
-            return Ok(None);
-        };
-        self.connection
-            .query_row(
-                "SELECT json_extract(data, '$.turn_id')
-                 FROM events
-                 WHERE kind = 'turn.unknown'
-                   AND agent = ?1
-                   AND generation = ?2
-                   AND seq < ?3
-                   AND ts = ?4
-                 ORDER BY seq DESC
-                 LIMIT 1",
-                params![agent_num, generation, loss_event_seq, loss_ts],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error!())
+        Ok(exact.flatten())
     }
 
     /// Current, non-archived profile/project pairs for the bounded attention

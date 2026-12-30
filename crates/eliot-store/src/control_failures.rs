@@ -56,7 +56,7 @@ impl Store {
                  WHERE target = ?1 AND generation = ?2 AND principal = 'owner'
                    AND (parent_command IS NULL OR link_kind = 'selector')
                    AND verb IN ('stop', 'interrupt')
-                   AND state IN ('applied', 'rejected', 'failed', 'unknown')
+                   AND state IN ('applied', 'rejected', 'failed', 'interrupted')
                  ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 params![agent_num, agent.generation],
                 |row| row.get::<_, String>(0),
@@ -87,7 +87,7 @@ impl Store {
             command.state,
             eliot_core::CommandState::Rejected
                 | eliot_core::CommandState::Failed
-                | eliot_core::CommandState::Unknown
+                | eliot_core::CommandState::Interrupted
         ) {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,

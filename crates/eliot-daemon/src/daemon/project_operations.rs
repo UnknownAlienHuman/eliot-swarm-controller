@@ -88,7 +88,6 @@ pub(super) async fn run_project_operations(
             }
             received = events.recv() => match received {
                 Ok(event) => {
-                    bus.note_command_events(std::slice::from_ref(&event));
                     if let Err(error) = router.deliver_project_guard(&event).await {
                         logging::record(
                             &policy,
@@ -105,7 +104,6 @@ pub(super) async fn run_project_operations(
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     cleanup_requested = cleanup_config.is_some();
-                    router.clear_terminal_unknown_cache().await;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     break Err(Error::new(ErrorCode::Unavailable, "event bus is closed"));
@@ -192,10 +190,8 @@ fn changes_cleanup_eligibility(router: &Router, event: &eliot_core::Event) -> bo
         | "session.ended"
         | "process.exited"
         | "source.closed"
-        | "turn.resolved"
         | "goal.check_custody_closed"
         | "project.transferred"
-        | "command.resolved"
         | "command.cancelled"
         | "workspace.removed"
         | "artifact.custody_rebound"

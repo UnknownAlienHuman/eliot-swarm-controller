@@ -1,6 +1,6 @@
 use eliot_core::{
     Result,
-    api::{AutonomyAcceptedChangeCost, AutonomyIdleQueue, AutonomyRow, AutonomyUnknownTurns},
+    api::{AutonomyAcceptedChangeCost, AutonomyIdleQueue, AutonomyRow},
 };
 use rusqlite::{Connection, params};
 
@@ -9,43 +9,13 @@ const PROBE_ROWS: i64 = MAX_ROWS + 1;
 
 pub(super) fn window_changes(tx: &Connection, from: i64, through: i64) -> Result<bool> {
     tx.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM events INDEXED BY autonomy_unknown_turns_window
-                       WHERE kind = 'turn.unknown' AND ts BETWEEN ?1 AND ?2)
-             OR EXISTS(SELECT 1 FROM commands INDEXED BY autonomy_integrations_window
+        "SELECT EXISTS(SELECT 1 FROM commands INDEXED BY autonomy_integrations_window
                        WHERE verb = 'git.integrate' AND state = 'applied'
                          AND updated_at BETWEEN ?1 AND ?2)",
     )
     .map_err(sql_error!())?
     .query_row(params![from, through], |row| row.get(0))
     .map_err(sql_error!())
-}
-
-pub(super) fn unknown_turns(
-    tx: &Connection,
-    since: i64,
-    until: i64,
-) -> Result<AutonomyRow<AutonomyUnknownTurns>> {
-    let observed: i64 = tx
-        .prepare_cached(
-            "SELECT COUNT(*) FROM (
-                 SELECT 1 FROM events INDEXED BY autonomy_unknown_turns_window
-                 WHERE kind = 'turn.unknown' AND ts BETWEEN ?1 AND ?2
-                 ORDER BY ts, seq LIMIT ?3
-             )",
-        )
-        .map_err(sql_error!())?
-        .query_row(params![since, until, PROBE_ROWS], |row| row.get(0))
-        .map_err(sql_error!())?;
-    let mut row = AutonomyRow::complete(
-        "retained turn.unknown events",
-        AutonomyUnknownTurns {
-            unknown: observed.min(MAX_ROWS) as u64,
-        },
-    );
-    if observed > MAX_ROWS {
-        row.limit_coverage("the unknown turn scan reached its 10,000-row cap");
-    }
-    Ok(row)
 }
 
 pub(super) fn idle_queue(

@@ -7,8 +7,7 @@ use crate::ErrorCode;
 use crate::{
     Agent, AgentEdit, AgentState, Command, CommandState, Error, NativeChildActivity,
     NativeChildActivityState, ProcessIdentity, ProcessRecord, ProcessState,
-    ProviderRestrictionKind, Result, SessionUsage, StderrSnapshot, TurnOutcome,
-    TurnResolutionSource, TurnUsage,
+    ProviderRestrictionKind, Result, SessionUsage, StderrSnapshot, TurnOutcome, TurnUsage,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -246,7 +245,7 @@ fn elapsed_time(milliseconds: i64) -> String {
 /// is the newest native progress timestamp where the Store retains one;
 /// `progress_age_ms` is measured against the read clock and stays absent when
 /// no progress timestamp exists. `last_outcome` is the newest terminal turn's
-/// outcome with its `last_turn_id`, `last_resolution_source`, and retained
+/// outcome with its `last_turn_id` and retained
 /// `usage` where available. Success requires native evidence.
 /// When the newest terminal turn carries no native turn usage, `usage` falls
 /// back to the generation's latest retained `session.usage` snapshot
@@ -305,8 +304,6 @@ pub struct AgentSummary {
     pub last_turn_id: Option<String>,
     #[serde(deserialize_with = "nullable")]
     pub last_outcome: Option<TurnOutcome>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_resolution_source: Option<TurnResolutionSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<NativeChildActivity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -857,7 +854,7 @@ impl AgentControlFailure {
             || !matches!(command.verb.as_str(), "stop" | "interrupt")
             || !matches!(
                 command.state,
-                CommandState::Rejected | CommandState::Failed | CommandState::Unknown
+                CommandState::Rejected | CommandState::Failed | CommandState::Interrupted
             )
         {
             return Err(Error::new(
@@ -902,7 +899,7 @@ impl AgentControlFailure {
             || !matches!(self.verb.as_str(), "stop" | "interrupt")
             || !matches!(
                 self.state,
-                CommandState::Rejected | CommandState::Failed | CommandState::Unknown
+                CommandState::Rejected | CommandState::Failed | CommandState::Interrupted
             )
             || self.reason.trim().is_empty()
             || self.reason.len() > Self::REASON_MAX_BYTES
@@ -2021,56 +2018,6 @@ impl OwnedProcessSummary {
     }
 }
 
-/// One retained unknown command that no longer blocks drain. The stored
-/// outcome stays `unknown`: only the drain wait is retired, because no live
-/// process, turn or reader backs it. `reason` is the bounded stored outcome
-/// reason (for example `observer_detach_fence`); `resolvable` reports
-/// whether `cmd resolve` can retire it (false for observe-only commands,
-/// which the Store refuses by design); `hint` is the bounded owner action.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RetainedUnknownSummary {
-    #[serde(deserialize_with = "required_text")]
-    pub id: String,
-    #[serde(deserialize_with = "required_text")]
-    pub verb: String,
-    #[serde(deserialize_with = "nullable")]
-    pub agent: Option<String>,
-    pub generation: Option<i64>,
-    #[serde(deserialize_with = "required_text")]
-    pub reason: String,
-    pub resolvable: bool,
-    #[serde(deserialize_with = "required_text")]
-    pub hint: String,
-}
-
-impl RetainedUnknownSummary {
-    pub fn validate(&self) -> Result<()> {
-        text(&self.id)?;
-        text(&self.verb)?;
-        if let Some(agent) = &self.agent {
-            text(agent)?;
-        }
-        generation(self.generation)?;
-        if self.reason.trim().is_empty() || self.reason.len() > 128 {
-            return Err(invalid_response());
-        }
-        if self.hint.trim().is_empty() || self.hint.len() > 256 {
-            return Err(invalid_response());
-        }
-        Ok(())
-    }
-}
-
-/// Bounded drain report reusing the existing shutdown blockers. Every
-/// category carries a count, a bounded list and a truncation flag: the count
-/// is the number returned in this snapshot (or the exact in-memory total for
-/// unknown commands); `truncated` is true whenever any qualifying record was
-/// omitted for any reason (the list bound or the Store byte bound trimming
-/// the page). Unknown stays unknown: an empty report never proves no native
-/// effect occurred, and the daemon never auto-resolves unknown to finish
-/// drain. Retained unknowns with no live process, turn or reader are listed
-/// under `retained_unresolved` instead of blocking: the receipt names each
-/// one with its resolvability and owner action.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrainReport {
     pub running_turns_count: usize,
@@ -2081,17 +2028,10 @@ pub struct DrainReport {
     #[serde(deserialize_with = "objects")]
     pub unsettled_commands: Vec<UnsettledCommandSummary>,
     pub unsettled_commands_truncated: bool,
-    pub unknown_commands_count: usize,
-    pub unknown_commands: Vec<String>,
-    pub unknown_commands_truncated: bool,
     pub owned_processes_count: usize,
     #[serde(deserialize_with = "objects")]
     pub owned_processes: Vec<OwnedProcessSummary>,
     pub owned_processes_truncated: bool,
-    pub retained_unresolved_count: usize,
-    #[serde(deserialize_with = "objects")]
-    pub retained_unresolved: Vec<RetainedUnknownSummary>,
-    pub retained_unresolved_truncated: bool,
 }
 
 impl DrainReport {
@@ -2103,15 +2043,9 @@ impl DrainReport {
             unsettled_commands_count: 0,
             unsettled_commands: Vec::new(),
             unsettled_commands_truncated: false,
-            unknown_commands_count: 0,
-            unknown_commands: Vec::new(),
-            unknown_commands_truncated: false,
             owned_processes_count: 0,
             owned_processes: Vec::new(),
             owned_processes_truncated: false,
-            retained_unresolved_count: 0,
-            retained_unresolved: Vec::new(),
-            retained_unresolved_truncated: false,
         }
     }
 
@@ -2128,21 +2062,9 @@ impl DrainReport {
         {
             return Err(invalid_response());
         }
-        if self.unknown_commands_count < self.unknown_commands.len()
-            || (!self.unknown_commands_truncated
-                && self.unknown_commands_count != self.unknown_commands.len())
-        {
-            return Err(invalid_response());
-        }
         if self.owned_processes_count < self.owned_processes.len()
             || (!self.owned_processes_truncated
                 && self.owned_processes_count != self.owned_processes.len())
-        {
-            return Err(invalid_response());
-        }
-        if self.retained_unresolved_count < self.retained_unresolved.len()
-            || (!self.retained_unresolved_truncated
-                && self.retained_unresolved_count != self.retained_unresolved.len())
         {
             return Err(invalid_response());
         }
@@ -2154,15 +2076,10 @@ impl DrainReport {
                 .unsettled_commands
                 .iter()
                 .any(|command| text(&command.id).is_err() || text(&command.verb).is_err())
-            || self.unknown_commands.iter().any(|id| text(id).is_err())
             || self
                 .owned_processes
                 .iter()
                 .any(|process| process.validate().is_err())
-            || self
-                .retained_unresolved
-                .iter()
-                .any(|unknown| unknown.validate().is_err())
         {
             return Err(invalid_response());
         }
@@ -2199,12 +2116,6 @@ pub enum StatusBlocker {
         count: usize,
     },
     StoreWriteFaulted,
-    CommandUnknown {
-        command_id: String,
-    },
-    CommandUnknownMore {
-        count: usize,
-    },
 }
 
 #[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2583,9 +2494,6 @@ pub struct DaemonStatusResponse {
     /// Exact fleet-wide commands awaiting dispatch. Older daemons omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_commands_count: Option<usize>,
-    pub unknown_commands_count: usize,
-    pub unknown_commands: Vec<String>,
-    pub unknown_commands_truncated: bool,
     pub unsettled_commands_count: usize,
     #[serde(deserialize_with = "objects")]
     pub unsettled_commands: Vec<UnsettledCommandSummary>,

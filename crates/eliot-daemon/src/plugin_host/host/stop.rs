@@ -508,10 +508,7 @@ impl PluginHost {
                 || retained.target.as_deref() != Some(agent.id.as_str())
                 || retained.generation != Some(agent.generation)
                 || eliot_core::StopCommandArgs::retained(&retained.args).force != Some(true)
-                || !matches!(
-                    retained.state,
-                    eliot_core::CommandState::Dispatched | eliot_core::CommandState::Unknown
-                )
+                || !matches!(retained.state, eliot_core::CommandState::Dispatched)
             {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,
@@ -520,7 +517,7 @@ impl PluginHost {
             }
             // Source EOF can remove routing before the actor finishes draining.
             // Publish planned exit under the same Store lock used by loss
-            // settlement so it cannot turn this stop Unknown in that race.
+            // settlement so it cannot interrupt this stop in that race.
             let namespace = store
                 .process_custody_namespace(&agent.id, agent.generation)?
                 .ok_or_else(|| {

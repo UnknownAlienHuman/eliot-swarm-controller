@@ -319,7 +319,10 @@ impl Store {
                 ProjectAssignmentOutcome::StaleEpoch
             } else if current.manager.is_none() {
                 ProjectAssignmentOutcome::Vacant
-            } else if startup_blocks_release(tx, &current)? {
+            } else if let Some(id) = &current.start_command_id
+                && load_command(tx, id)?
+                    .is_some_and(|start| start.state == CommandState::Dispatched)
+            {
                 ProjectAssignmentOutcome::StartupUncertain
             } else {
                 write_next_assignment(tx, &current, None, None)?;
@@ -527,25 +530,6 @@ fn load_row(conn: &Connection, project: &str) -> Result<Option<AssignmentRow>> {
     .map_err(sql_error!())
 }
 
-fn startup_blocks_release(conn: &Connection, assignment: &ProjectAssignment) -> Result<bool> {
-    let Some(id) = &assignment.start_command_id else {
-        return Ok(false);
-    };
-    let Some(start) = load_command(conn, id)? else {
-        return Ok(false);
-    };
-    // Operator release can revoke a blocked pre-native launch. Its uncertain
-    // effect and capacity remain retained independently of the assignment.
-    let preparation_unknown = start.verb == "launch"
-        && start.generation == Some(0)
-        && start
-            .outcome
-            .as_ref()
-            .is_some_and(|outcome| outcome["stage"] == "workspace");
-    Ok(start.state == CommandState::Dispatched
-        || start.state == CommandState::Unknown && !preparation_unknown)
-}
-
 pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<ProjectAssignment> {
     let (
         workspace,
@@ -598,7 +582,6 @@ pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<Projec
         )
     } else if let Some((num, generation)) = num.zip(generation) {
         let state = match state.as_deref() {
-            Some("unknown") => ProjectAssignmentState::Blocked,
             Some("accepted" | "queued" | "dispatched") => ProjectAssignmentState::Starting,
             _ => match load_agent_by_num(conn, num)? {
                 Some(agent) if agent.generation == generation && manager_live(agent.state) => {

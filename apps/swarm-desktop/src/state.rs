@@ -598,9 +598,8 @@ pub fn inert_receipt_recovery(before: &AgentGetResponse, after: &AgentGetRespons
         assert_eq!(action, ConfigureAction::Submit);
         assert_ne!(next.id, original.id);
 
-        // A retained receipt always wins. Never recompute the combined
-        // delta or retry the send while the outcome is Unknown.
-        for state in [CommandState::Unknown, CommandState::Applied] {
+        // Read the retained receipt without recomputing or resending the change.
+        for state in [CommandState::Dispatched, CommandState::Applied] {
             let (same, retry) = ledger
                 .configure_for(key, choice, || panic!("new delta"))
                 .unwrap();

@@ -193,7 +193,6 @@ pub struct AutonomyOwnerWaiting {
     pub total: u64,
     #[serde(default)]
     pub by_kind: std::collections::BTreeMap<super::OwnerInboxKind, u64>,
-    pub unknown_commands: u64,
     pub failed_or_lost_agents: u64,
     pub provider_holds: u64,
     pub oldest: Vec<AutonomyWaitingItem>,
@@ -228,14 +227,7 @@ pub struct AutonomyWorkInGit {
     pub handoffs: u64,
     pub automatic_handoffs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unknown_turns: Option<AutonomyRow<AutonomyUnknownTurns>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_change_cost: Option<AutonomyRow<AutonomyAcceptedChangeCost>>,
-}
-
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
-pub struct AutonomyUnknownTurns {
-    pub unknown: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]

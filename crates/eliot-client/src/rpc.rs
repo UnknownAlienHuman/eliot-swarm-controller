@@ -1003,8 +1003,7 @@ impl CommandWait {
             if let Some(bound) = &self.binding
                 && (command.target.as_deref() != Some(bound.agent.as_str())
                     || command.generation != Some(bound.generation)
-                    || (command.state != CommandState::Unknown
-                        && command.turn_id.as_deref() != Some(bound.turn_id.as_str())))
+                    || command.turn_id.as_deref() != Some(bound.turn_id.as_str()))
             {
                 return Err(wait_binding_mismatch());
             }
@@ -1017,7 +1016,7 @@ impl CommandWait {
             let observed = CommandWaitObservation::Exact(command.state);
             observe(&observed);
             self.last = Some(observed);
-            if command.state.is_terminal() || command.state == CommandState::Unknown {
+            if command.state.is_terminal() {
                 return Ok(Some(command));
             }
             wait_pause(deadline).await;

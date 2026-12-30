@@ -54,7 +54,7 @@ pub(crate) fn workspace_removal_fence_tx(
             CommandState::Accepted
             | CommandState::Queued
             | CommandState::Dispatched
-            | CommandState::Unknown => return Ok(Some(command_id.to_owned())),
+            | CommandState::Interrupted => return Ok(Some(command_id.to_owned())),
             CommandState::Applied if workspace.phase == WorkspacePhase::Removed => {
                 return Ok(Some(command_id.to_owned()));
             }
@@ -103,7 +103,7 @@ pub(crate) fn workspace_removal_fence_tx(
         .prepare(
             "SELECT id, generation, args, state, outcome FROM commands
              WHERE target = ?1 AND verb = 'worktree.remove'
-               AND state IN ('accepted', 'queued', 'dispatched', 'unknown', 'failed')
+               AND state IN ('accepted', 'queued', 'dispatched', 'interrupted', 'failed')
              ORDER BY created_at, id",
         )
         .map_err(sql_error!())?;
@@ -405,7 +405,7 @@ fn check_workspace_removal(
             "SELECT w.frozen_setup, w.setup_index FROM workspaces w
          JOIN commands c ON c.id = w.start_command_id
          WHERE w.phase <> 'removed' AND w.setup_index < json_array_length(w.frozen_setup)
-           AND c.state IN ('accepted','queued','dispatched','unknown')",
+           AND c.state IN ('accepted','queued','dispatched')",
         )
         .map_err(sql_error!())?;
     let inputs = inputs

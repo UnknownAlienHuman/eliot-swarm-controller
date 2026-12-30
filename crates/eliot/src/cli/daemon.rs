@@ -715,8 +715,7 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
         |count| format!("{count} queued"),
     );
     outln!(
-        "Commands: {queued} · {} unknown (daemon-tracked) · {} unsettled (incl. queued)",
-        response.unknown_commands_count,
+        "Commands: {queued} · {} unsettled (incl. queued)",
         unsettled
     );
     let liveness = &response.liveness;
@@ -793,12 +792,6 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
                     outln!("  {count} more unsettled command(s)")
                 }
                 StatusBlocker::StoreWriteFaulted => outln!("  Store writes are faulted"),
-                StatusBlocker::CommandUnknown { command_id } => {
-                    outln!("  command {command_id} has an unknown outcome")
-                }
-                StatusBlocker::CommandUnknownMore { count } => {
-                    outln!("  {count} more command outcome(s) are unknown")
-                }
             }
         }
     }

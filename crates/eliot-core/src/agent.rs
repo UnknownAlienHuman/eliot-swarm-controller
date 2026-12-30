@@ -305,7 +305,7 @@ pub enum CommandState {
     Applied,
     Rejected,
     Failed,
-    Unknown,
+    Interrupted,
     Cancelled,
 }
 
@@ -318,7 +318,7 @@ impl CommandState {
             Self::Applied => "applied",
             Self::Rejected => "rejected",
             Self::Failed => "failed",
-            Self::Unknown => "unknown",
+            Self::Interrupted => "interrupted",
             Self::Cancelled => "cancelled",
         }
     }
@@ -326,7 +326,7 @@ impl CommandState {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            Self::Applied | Self::Rejected | Self::Failed | Self::Cancelled
+            Self::Applied | Self::Rejected | Self::Failed | Self::Interrupted | Self::Cancelled
         )
     }
 }
@@ -473,7 +473,6 @@ pub struct Event {
 pub enum TurnState {
     Running,
     Completed,
-    Unknown,
 }
 
 /// Canonical task outcome of one terminal turn, kept separate from its
@@ -486,7 +485,6 @@ pub enum TurnOutcome {
     Success,
     Failure,
     Interrupted,
-    Unknown,
 }
 
 impl TurnOutcome {
@@ -495,17 +493,15 @@ impl TurnOutcome {
             Self::Success => "success",
             Self::Failure => "failure",
             Self::Interrupted => "interrupted",
-            Self::Unknown => "unknown",
         }
     }
 
     /// The universal readback status of a known terminal outcome.
-    pub fn terminal_status(self) -> Option<&'static str> {
+    pub fn terminal_status(self) -> &'static str {
         match self {
-            Self::Success => Some("completed"),
-            Self::Failure => Some("failed"),
-            Self::Interrupted => Some("interrupted"),
-            Self::Unknown => None,
+            Self::Success => "completed",
+            Self::Failure => "failed",
+            Self::Interrupted => "interrupted",
         }
     }
 
@@ -514,21 +510,16 @@ impl TurnOutcome {
             "success" => Some(Self::Success),
             "failure" => Some(Self::Failure),
             "interrupted" => Some(Self::Interrupted),
-            "unknown" => Some(Self::Unknown),
             _ => None,
         }
     }
 
-    /// Explicit classification for rows/events written before canonical
-    /// outcomes existed: `completed` -> success, `failed`/`error` -> failure,
-    /// `interrupted`/`cancelled` -> interrupted, anything else -> unknown.
-    /// Never defaults an unrecognized value to success.
+    /// Classify older rows whose native status predates canonical outcomes.
     pub fn classify_legacy_status(status: Option<&str>) -> Self {
         match status {
             Some("completed") => Self::Success,
             Some("failed") | Some("error") => Self::Failure,
-            Some("interrupted") | Some("cancelled") => Self::Interrupted,
-            _ => Self::Unknown,
+            _ => Self::Interrupted,
         }
     }
 
@@ -540,24 +531,6 @@ impl TurnOutcome {
                 || Self::classify_legacy_status(status),
                 |decode| decode(status),
             )
-    }
-}
-
-/// Provenance of a terminal result when native completion is unproven.
-#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnResolutionSource {
-    Owner,
-    Unknown,
-}
-
-impl TurnResolutionSource {
-    /// Outcome for fleet summaries and waits that serve as completion signals.
-    pub fn reported_outcome(self, outcome: TurnOutcome) -> TurnOutcome {
-        match (self, outcome) {
-            (Self::Unknown, _) | (Self::Owner, TurnOutcome::Success) => TurnOutcome::Unknown,
-            (Self::Owner, outcome) => outcome,
-        }
     }
 }
 
@@ -573,7 +546,7 @@ pub struct Turn {
     pub completed_at: Option<i64>,
     #[serde(default)]
     pub usage: Option<TurnUsage>,
-    /// Canonical outcome, qualified by `resolution_source`. Legacy native
+    /// Canonical outcome. Legacy native
     /// statuses are classified by [`TurnOutcome::classify_legacy_status_for_harness`].
     /// Trailing field so existing positional wire order stays stable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -602,11 +575,6 @@ pub struct Turn {
     /// recorded. Trailing field; absent on old wire payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preceded_by: Option<String>,
-    /// `owner` qualifies the result as an Owner assertion or a confirmed Owner control.
-    /// `unknown` means a legacy terminal row lacks evidence of its source.
-    /// Absent for native completion, unsettled turns, and old wire payloads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolution_source: Option<TurnResolutionSource>,
     /// Effective native model observed for the turn, or its verified launch selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_model: Option<String>,

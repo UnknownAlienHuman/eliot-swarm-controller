@@ -81,9 +81,9 @@ impl CodexPlugin {
             )
         } else if status.last_turn["command_id"] == params.command_id {
             (status.last_turn, Some("turn/completed"))
-        } else if session.start_command_id == params.command_id
-            || session.stop_command_id.as_ref() == Some(&params.command_id)
-        {
+        } else if session.start_command_id == params.command_id {
+            (status.last_turn, None)
+        } else if session.stop_command_id.as_ref() == Some(&params.command_id) {
             (Value::Null, None)
         } else {
             return unknown_snapshot(&params, "Codex command is not retained");

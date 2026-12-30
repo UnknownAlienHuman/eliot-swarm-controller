@@ -249,7 +249,7 @@ impl AcpProcess {
             *self.stream.borrow(),
             StreamState::Malformed(NativeStreamFault::FrameOversized(_))
         ) {
-            // The ordered event owner retains the gap and unknown turn before
+            // The ordered event owner retains the gap and interrupts the turn before
             // the session can end. This fault alone cannot undo observed exit.
             return Ok(());
         }

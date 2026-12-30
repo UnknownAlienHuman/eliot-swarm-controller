@@ -154,7 +154,6 @@ Stall detection uses native-event and verified process-family CPU/IO progress un
 | `host_rebooted` | supervisor: prior boot proves local writer exit but not the native outcome | claimed, running |
 | `resume_failed` | supervisor: Runtime того же executor Attempt не смог возобновиться | running |
 | `aux_died` | supervisor: старт или Runtime текущего reviewer/analyst/manager завершился ошибкой; также analyst не дал вердикта или manager не дал допустимого плана | review, held |
-| `review_turn_unknown` | task detector: ход текущего reviewer завершился unknown после внутренней ошибки harness, которая не доказывает ни успех, ни провал | review |
 | `fallback_available` | scheduler: структурный Hold и явно настроенный fallback route | held |
 | `owner_stop` | владелец: task.stop | НЕФИНАЛЬНЫЕ |
 | `owner_resume` | владелец: task.resume | integrating, held |

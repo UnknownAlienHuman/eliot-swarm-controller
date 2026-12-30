@@ -464,7 +464,7 @@ Composer растёт от одной строки до разумной дол�
 | Blocking approval / question | Decision panel | Draft сохранён за decision panel | Не отправлять текст в модель вместо ответа на запрос. |
 | Provider hold | Причина + разрешённые действия | Ввод можно сохранить как draft | Доступность Send/Steer определяет daemon; чтение, Stop и ответ владельца не блокируются без основания. |
 | Команда ещё подтверждается | Pending indicator в соответствующем действии | Новый ввод не стирать | Повторный запуск той же операции закрыт; приложение целиком не заморожено. |
-| Outcome unknown | Check again | Draft сохранён | Повторный Send не является способом узнать исход предыдущего. |
+| Interrupted | Send again | Текст сохранён | Нет доступной сессии для проверки отправки. |
 | Daemon disconnected | Reconnect status | Draft остаётся редактируемым | Не показывать текст как отправленный. |
 
 **Send и Steer различимы текстом, а не только цветом.** Если turn достоверно закончился до admission Steer, можно предложить Send as next message; при неопределённом исходе автоматическая повторная отправка запрещена. Inject note — отдельное действие More с ясным назначением; оно не подменяет Steer. Новую универсальную очередь follow-up сообщений не создавать. [R5], [C2], [C8]
@@ -487,7 +487,6 @@ Context — небольшой текст `Context 54%` при известно�
 |---|---|
 | Approval | Понятное действие и scope: команда, файл, доступ или другой переданный native предмет. Варианты точно соответствуют запросу; `Allow once` и более широкий grant не сливаются. |
 | Question | Вопрос, native radio/checkbox options по cardinality, поле собственного ответа только если разрешено. Для нескольких вопросов — явная последовательность и прогресс. |
-| Unknown command/turn | Что известно, время последнего чтения, Check again и доступные owner-resolution варианты. Ни один вариант не означает скрытый повтор запроса. |
 | Task Gate or blocker | Show the exact subject, cause, next automatic action and permitted owner decision. Keep native authorization in its own row. `crates/eliot-store/src/owner_inbox.rs:2855` and `crates/eliot-store/src/tasks.rs:3650`. |
 | Provider/auth attention | Неблокирующая полоса или отдельное действие Sign in; обычный composer заменяется только при реальном блокирующем состоянии. |
 
@@ -587,7 +586,7 @@ Task detail читает историю Attempt, квитанции источн
 
 Если manager не назначен, показать одну полезную строку `Choose a manager` с существующими кандидатами и Launch manager. Конкурирующие root Agents отображаются как конфликт assignment; UI не выбирает победителя по времени последнего сообщения.
 
-Transfer показывает source, successor, workspace, brief и условия перехода. После запуска — реальный stage/progress, а не неопределённое декоративное вращение без текста. Если source ещё дренируется, successor не запускается повторно из-за истёкшего UI timeout. Частичный/unknown outcome остаётся доступен для readback и owner resolution. [R5], [R6]
+Transfer показывает source, successor, workspace, brief и условия перехода. После запуска — реальный stage/progress. Если source ещё дренируется, successor не запускается повторно из-за истёкшего UI timeout. [R5], [R6]
 
 `Attach to project` переносит строку в организационную группу. `Continue in project` меняет дальнейшее выполнение через поддерживаемый workflow под активным manager. Диалог второго действия показывает destination и что произойдёт с текущей работой. Отображение в новом разделе sidebar само по себе не означает переноса worktree или прав сессии.
 
@@ -744,8 +743,6 @@ Archive — организация истории. Страница содерж
 
 Если владелец намеренно остановил Swarm, UI не запускает его снова по обычному reconnect timer. Повторное подключение восстанавливает subscriptions/cursors и подтверждает snapshot; cached Running не считается доказательством живого процесса. Gap в event stream требует resnapshot, а не догадки о пропущенном событии.
 
-Unknown command восстанавливается чтением исходной операции. Owner resolution выбирается из допустимых вариантов daemon с сохранением идентичности. Последний успешный action другой generation не разрешает предыдущий unknown. [R2], [R5]
-
 ## 18. Диалоги и сквозные сценарии
 
 ### 18.1. Единый стандарт диалога
@@ -778,7 +775,7 @@ Native ContentDialog используется для короткого реше
 | Новый проект и задача | Home → Add project → prompt/model/workspace → Start → admitted task | Prompt сохранён в истории, исполнение относится к выбранному проекту/Agent. |
 | Длинная работа | Work log → читать выше → новые события → Jump to latest → результат → Changes | Чтение не прыгает, diff настоящий, draft не исчезает. |
 | Нужен ответ владельца | Inbox или inline decision → вариант/ответ → submit → resolved | Одна revision-bound команда; оба представления синхронны. |
-| Работающая модель требует корректировки | Ввод → Steer → applied/rejected/unknown | Статус связан с тем turn, которому адресовано действие. |
+| Работающая модель требует корректировки | Ввод → Steer → applied/rejected/interrupted | Статус связан с тем turn, которому адресовано действие. |
 | Stop turn с fallback | Stop turn → Stopping → native result либо Agent stopped | Итог явно объясняет, прерван только turn или остановлена сессия. |
 | Provider исчерпал лимит | Hold → прочитать причину → разрешённый Sign in/Switch/Wait → новый подтверждённый state | UI не расходует inference для снятия визуального hold. |
 | Projectless chat становится работой проекта | Task menu → Continue in project → destination → handover | Отличимо от организационного Attach; нет дубликата manager/запуска. |

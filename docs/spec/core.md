@@ -18,7 +18,7 @@ first caller in the backlog, not as empty L1 subsystems.
 | `turn_id`, `request_id` | exact native execution/request within an Agent generation |
 | `native_id` | stable normalized native fact identity within its source |
 
-`command.get`, `command.children`, `command.cancel` and `command.resolve` validate
+`command.get`, `command.children` and `command.cancel` validate
 command references with Core's [`validate_command_id`](../../crates/eliot-core/src/command.rs):
 nonblank and at most [`MAX_COMMAND_ID_BYTES`](../../crates/eliot-core/src/limits.rs)
 bytes, including linked `<id>/send` and selector child IDs. Preserve the exact bytes
@@ -41,8 +41,7 @@ random token in this transaction, before native tools can run.
 
 Success installs the requested projection. Definite first-start/resume failure is failed;
 definite takeover/detach failure is lost from Eliot's perspective because the previous
-controller was revoked. After native dispatch, unknown keeps the target fence/token and blocks another
-transition and ordinary input until exact readback/resolution. Never roll generation
+controller was revoked. A lost reply after dispatch interrupts the command. Never roll generation
 back or rotate another token merely because a reply disappeared.
 
 Only readback proving no process/session received the environment may clear an uncertain
@@ -103,7 +102,7 @@ Start dispatch commits the current namespace on the exact Agent generation befor
 plugin process is created. Read-only restart checks use that recorded namespace even
 after a directory move or copy. Force-stop may terminate that named Job only when the
 recorded namespace equals the Store's current `custody_namespace()`. Otherwise it
-returns `process_custody_foreign`, leaves the Job untouched and settles unknown without
+returns `process_custody_foreign`, leaves the Job untouched and interrupts the command without
 replaying the command. Agent Jobs are kill-on-close and only their owning daemon holds
 custody, so a live Job under an older namespace belongs to another running daemon.
 
@@ -153,7 +152,7 @@ assertion supplies only the remaining unobservable family-exit evidence. Store
 rechecks the observed generation and custody snapshot before retaining the
 assertion and reason. The Stop receipt distinguishes the assertion from a
 daemon-proven family exit.
-If Store rejects the no-spawn proof, ordinary plugin-error settlement records unknown
+If Store rejects the no-spawn proof, ordinary plugin-error settlement records an interruption
 and retains capacity; a concurrent authoritative terminal settlement is preserved.
 A successful no-spawn settlement clears that generation's recorded custody name, so it cannot
 authorize a later force-stop of the conflicting Job.
@@ -166,16 +165,14 @@ authorize a later force-stop of the conflicting Job.
 | controlled start dispatch | target generation, starting |
 | proven refusal before any plugin process is spawned | start command failed, Agent failed; retire unstarted sources and release capacity atomically |
 | exact controlled ready snapshot | reported idle/busy/waiting |
-| lost start reply without proven endpoint and owner cleanup | starting, start command unknown |
-| proven native endpoint exit plus completed owner cleanup | lost, start command remains unknown |
-| proven native endpoint exit while controlled, after bounded native tail and plugin owner cleanup | lost unless already terminal; preserve terminal turn evidence, otherwise unresolved turn unknown |
+| lost start reply | command interrupted unless native readiness was recorded |
+| controlled process exit | lost unless already terminal; interrupt any running turn |
 | exact turn start | busy with captured active turn |
 | first request / last resolved request | waiting / busy |
 | exact active turn terminal result | idle, clear that turn's pending requests |
-| exact native terminal of a turn the monitor settled unknown (same live generation and send) | that turn takes the native outcome, `turn.resolved` with `resolution_source=native`; projection unchanged |
 | normal session end / fatal error / proven loss | stopped / failed / lost |
 | restart of an idle generation with a retained native session, prior owned exit and reader drain proven, no unsettled work | stopped, `agent.stopped {reason: owned_exit_before_restart}` |
-| restart of a remaining live generation | lost, open turn and dispatched effects become unknown |
+| daemon restart | replay the journal and read the native session; adopt a live Runtime or resume the chat after exit |
 | exact controlled producer generation ends (native observed child) | stopped, `agent.stopped {reason: ended_with_parent}` |
 
 The Owner inbox projects existing Store facts. Each item identifies its source
@@ -192,11 +189,11 @@ request and timer. It reports `Moving` with the expected mover and deadline,
 kind-specific state-duration threshold, or `Stuck` with a reason when neither
 movement nor an Owner question exists. State handling is exhaustive: matching
 has no default arm, so adding a non-terminal state requires defining its mover.
-Existing reaction ladders own repair and preserve unknown outcomes.
+Existing reaction ladders own repair.
 [Core mover](../../crates/eliot-core/src/liveness.rs)
 
-A controlled loss records its cause on `agent.lost` and, when a turn is open,
-on that turn's `turn.unknown`: `root_exited` for a spontaneous plugin root
+A controlled loss records its cause on `agent.lost` and the interrupted turn's
+`turn.completed`: `root_exited` for a spontaneous plugin root
 exit (the drain detail stays on `source.gap`), `daemon_restart` for restart
 recovery, `owner_marked_lost` only for an explicit Owner assertion of
 loss, and otherwise the settlement path's own cause (reader EOF or failure,
@@ -221,99 +218,19 @@ settled work before admitting a promptless Resume with no linked SEND.
 A retained old process family keeps the generation lost until exact
 custody readback releases it. Startup reconciliation closes the old
 native publisher and retains any recorded source gap.
-When a harness verifies native history before Resume, the terminal turn
-must match the newest retained turn of the same native subject. An intervening
-native turn without matching Store evidence blocks Resume, including a turn
-started across the planned restart input cutoff. The Owner inbox names the
-diagnostic and the generation-bound Switch path after unknown work is settled.
-Unresolved commands, turns, requests, legacy custody, Owner Stops, or restart-
-affected ancestors continue to fence admission. The exact turn interrupted by
-the restart may remain unknown. The new generation keeps the native subject
-and its retained settings. The note names the interrupted turn and asks the
-Agent to inspect its workspace before continuing. That turn and other uncertain
-effects keep their `unknown` outcome until normal settlement. A terminal
-`send` refusal identifies the next explicit action for that Agent.
+On restart Swarm first replays native events. A live Runtime can keep its
+running turn. A recorded terminal supplies the outcome and any final text.
+When the session has no answer about an open turn, it ends as interrupted.
 
-An open stop/transition is a command beside the observed state, not another state
-machine. Generation transition blocks ordinary turn work. A stop in `dispatched`
-or `unknown` fences sends, active-turn injection, turn controls, and native
-configuration for its generation. Its own interrupt is the only turn control
-that can dispatch during the stop. Resume of the terminal generation is fenced by
-a `dispatched` stop, and by an `unknown` stop until that generation's owned exit
-and reader drain are proven; after that proof Resume may open the next generation
-while the stop stays `unknown` and is never reissued. Terminal settlement cancels undispatched work,
-revokes token/own identity and releases claims atomically.
+A dispatched SEND with no reply follows the native session. A matching input
+is delivered, not repeated. If the session lacks the input, the same command
+goes back in the queue. Without a readable session the command is interrupted;
+the chat keeps its text and offers **Send again**.
 
-Handoff inputs follow ordinary SEND ordering and cancellation.
-If a running turn has no terminal evidence, retain it as `unknown` before clearing the
-active-turn pointer; do not erase or fabricate its result. Dispatched/unknown commands
-remain historical and are never reissued.
-
-A dispatched stop captures the generation's active turn, including when the
-caller omits `expected_turn_id`. Owner control can also bind the latest turn
-in the generation when its projection became unknown. A graceful stop makes one interrupt attempt
-under the stop's authority and binds it to that captured turn. After the
-attempt, wait up to five seconds for committed readback that the turn is no
-longer running or the generation has ended. A cancellation terminal settles
-`interrupted`, while natural completion/failure keeps its actual outcome. A
-pre-native refusal skips the wait and proceeds to process custody closure. An
-interrupt acknowledgement or timeout supplies no turn result by itself.
-
-Stop is `applied` only after two independent, bounded facts are committed for
-the exact generation: its owned process custody is empty and its authoritative
-native source is drained. The plugin's stop reply or a native `session.ended`
-terminal is retained when observed; either may be absent after process/source
-proof, in which case the stop outcome records
-`native_session_end_observed=false`. Missing process-exit or source-drain proof
-keeps the stop `unknown` with the missing fact named. Stop never retries an
-uncertain native call.
-An actor that retires control without proof of exit records the Agent as lost
-and keeps the custody reservation for reconciliation. A live stop stays
-dispatched through concurrent Agent loss while its worker checks those proofs.
-
-An acknowledged Owner interrupt labels its captured turn `interrupted_by_owner`
-when a native interrupted terminal commits. A proven Owner stop can also
-settle its exact captured running or unknown turn as interrupted when the
-stop dispatched against a live generation. The Store sets
-`resolution_source=owner` and emits `turn.resolved` with `stopped_by_owner`
-for the stop. It preserves any committed native status, text and usage and
-leaves natural completion and failure authoritative. A stop dispatched after
-unsolicited loss leaves that earlier unknown turn for Owner resolution.
-A SEND dispatched before stop can supply the stop's exact turn binding.
-Force stop skips the cooperative interrupt window and uses the same process and
-source proof requirement.
-
-Reconciliation checks bounded pages of unknown turns against their recorded
-generation, native scope and exact turn binding. A retained native terminal,
-an exact terminal in the bound Codex rollout, or an explicit Claude interrupt
-linked by native message ancestry can supply the outcome. OpenCode uses the
-owned reader's exact input-bound terminal history while that reader is available.
-Evidence readback leaves vendor files, command states, and current Agent
-custody untouched. The Store rechecks the binding and records `turn.resolved`
-with native provenance only while the exact turn is still unknown. Missing,
-ambiguous, or unavailable evidence leaves the turn unknown.
-
-Diagnosis of a stopped, failed or lost Agent names retained unknown commands and
-turns across all generations, including history outside the recent-turn page.
-It points to `swarm cmd resolve` or `swarm turn resolve` for an exact Owner
-assertion. For historical stops, `swarm cmd settle-stopped` previews one page of
-unknown stop commands with committed ownership exit and reader drain. Run
-`swarm cmd settle-stopped --apply <review>` to settle that reviewed page as applied
-and mark proven current lost generations stopped.
-Use the same `--after` value on preview and apply when following a page's `next`
-cursor. The page also lists candidates awaiting proof. Start a new preview
-without `--after` after their process and reader evidence arrives. An effect
-whose outcome requires other evidence remains unknown.
-An exact restart custody receipt settles an unknown Stop through automatic
-command reconciliation. The Stop records the receipt sequence and reason.
-Its native turn keeps its existing outcome, including unknown. The historical
-review can also apply this receipt before automatic reconciliation runs.
-The receipt comes from [restart custody readback](../../crates/eliot-daemon/src/platform/custody.rs)
-and is consumed by [command reconciliation](../../crates/eliot-store/src/resolution/evidence.rs).
-An exact retained Antigravity interrupt or steer pre-write refusal can settle
-as rejected. Reconciliation recognizes the legacy stale-turn diagnostics
-emitted by the adapter's pre-write checks and records the refusal as evidence.
-The end of a generation alone supplies no command or turn outcome.
+Stop waits for process exit and reader drain, not for a separate turn receipt.
+It interrupts a still-running turn and leaves a completed one alone. An
+interrupt can fall back to Stop if the harness does not confirm it. Neither
+operation asks the Owner to reconstruct the outcome.
 
 Stall is a flag only for busy work with a healthy authoritative source. Waiting on a
 request is waiting, not stalled solely through silence. Native progress clears a stall;
@@ -340,44 +257,9 @@ with no new activity table. Retention can leave the progress timestamp unknown.
 `ls`, `show`, `top` and MCP reads expose this field next to unchanged lifecycle
 `state=unknown`; activity grants neither a principal nor child control verbs.
 
-`unknown` lasts only while the child's source can still be live. A native child ends
-with its exact controlled producer generation: when that generation becomes stopped,
-failed or lost, or is superseded, every still-`unknown` registered child of it
-(including nested ones) becomes `stopped` in the same Store transaction, with
-`agent.stopped {reason: "ended_with_parent", producer, producer_generation,
-producer_state}` (`superseded` when the producer generation moved on). This is proven
-end of observation, not a guess about native completion: the child's grant requires
-that live producer generation, so it can never publish again. A turn still `running`
-is retained `unknown`, never completed; completed turns and `activity` keep their
-facts, and the producer's reader retirement closes the child sources. Startup
-under the exclusive daemon lock also closes retained child sources, including
-those of already-stopped children, because their private producer connections
-belonged to the previous daemon. It records the coverage gap and preserves
-unknown turn outcomes independently of native process exit. An ended child
-opens no `children_unattended` incident. Detached external observers keep their
-`unknown` state.
-For a reusable native child, one terminal turn settles its activity, while the
-harness can still send it more work. Only the end of the child session or its
-producer grant is a lifecycle terminal.
-
-A retained observe attachment reads back `origin=external`, `observe_only=true`, `own_identity=false`
-and no token. The generation/source fence committed before reader I/O. Owner-issued native
-control commands reject as well. Detach closes only owned reader resources and source
-lifecycle; it preserves the canonical native subject, history and unknown native state.
-A detached unknown row with closed sources is not a live controlled-Agent drain blocker.
-Unresolved transitions and owned reader custody still block clean drain as appropriate.
-The same rule covers the command side: a stored `unknown` command with no live
-process, turn or reader behind its generation (for example a retained observer attach
-fenced by a later detach) does not block drain; the drain receipt lists it as
-retained-unresolved instead, and the stored outcome stays `unknown`.
-
-Retirement follows the same evidence. Archive preserves retained unknown evidence while
-delete removes the tree's turns and events without resolving them. An ended native
-observed child (`stopped`, grant revoked, custody drained) retires through
-`agent.archive` or `agent.delete` with its unknown turn retained as ended-observation
-evidence under archive, never resolved or completed; delete removes it with the tree
-instead. A detached external observer (`unknown`, no live reader, custody drained)
-retires the same way without taking a native lifecycle state.
+When the producer generation ends, its observed native children stop too.
+Their running turns are interrupted. Detached observations keep their native
+identity and history; observation alone does not grant control.
 
 Live observation (an attached observer with an open source, or a native child whose
 producer generation is still live) still blocks both.
@@ -418,7 +300,7 @@ One Agent generation never runs two overlapping turns. Input follows one rule:
 An unbound self-started turn reads back through `agent.snapshot` with its exact
 turn id and the generation's start command as the session selector. The returned turn
 facts carry no command. Recovery uses the turn's stored send binding for command
-settlement and attribution. Stop, interrupt, steer, requests and unknown settlement bind
+settlement and attribution. Stop, interrupt, steer, requests and completion bind
 to its exact turn id as for any turn.
 
 ## Profile
@@ -520,14 +402,14 @@ It requires the current generation, the source owning the request family, the ex
 live turn and an existing pending row with that Agent/generation/request/turn binding.
 It removes only that pending request, deriving waiting while others remain and busy
 otherwise. The durable request row becomes `resolved`; this records closure, never
-application or acknowledgement of a reply command. Any unknown reply stays unknown.
+application or acknowledgement of a reply command.
 Request closure neither creates nor resolves a source gap.
 
 A harness may re-open its exact pending id with updated details proven from its
 authentic native stream (same turn and kind); the projection and durable row adopt
 the current offer. For multi-stage offers the harness normalizes an integer
 `offer_seq` in pending details and records the decided integer as
-`decided_offer_seq` in each Applied reply outcome. Unknown and inflight replies
+`decided_offer_seq` in each Applied reply outcome. In-flight replies
 always fence; a definite Applied stops fencing only once the persisted current
 `offer_seq` is genuinely fresh past every Applied decision. Harnesses without
 multi-stage offers omit both fields and keep the single-reply fence.
@@ -619,19 +501,14 @@ native turn/steer on the captured exact turn (not a hook callback and never labe
 `turn_safe_point`). The exact-turn ack carries the retained typed outcome
 (`codex.turn/steer`, application point `active_turn`, consumer
 the original inject command id), and the command settles with the standard
-Applied/Rejected/Unknown readback. The retained
+Applied/Rejected/Interrupted readback. The retained
 typed outcome identifies the mechanism, actual application point and opaque consumer;
 it is not a second receipt. A missing native mechanism returns `unsupported`, never a
 weaker SEND.
 
-Before dispatch, an expired item or one whose generation or captured turn is stale is
-cancelled. Once claimed/dispatched, an uncertain native effect is `unknown` and is never
-requeued. A late hook response is discarded rather than carried into a later callback or
-turn. Every terminal or unknown turn settles its pending turn-bound context in
-the same transaction, including an Owner-resolved interrupt. Ending a generation
-cancels its unclaimed items. An unknown turn cancels unclaimed turn-bound
-items. Its retained active pointer supports late readback. New in-turn delivery
-requires a running turn.
+A claimed injection is not requeued. Late hook replies cannot carry over to
+a new turn. Ending a turn settles its context in the same transaction and
+ending a generation cancels unclaimed items.
 On harnesses that deliver `steer` through `turn_safe_point` hooks (Claude), pending
 exact-turn `steer` commands share the `hook.event` FIFO safe-point claim with
 `turn_safe_point` injects in the `#888` Swarm note frame without using `InjectArgs` or
@@ -642,40 +519,10 @@ unclaimed `steer` settles `rejected`.
 
 The [`Command`](../../crates/eliot-core/src/lib.rs) DTO owns the command field catalog.
 
-```text
-state = accepted -> [queued ->] dispatched -> applied|rejected|failed|unknown
-        accepted|queued -> cancelled
-```
-
-The pure `command_transition_allowed(from,to) -> bool` predicate governs ordinary
-command transitions. `classify_dispatched_error(code:&str) -> CommandState` returns
-`unknown` by default; only the explicit `native_not_dispatched` code proves no native I/O
-and returns `rejected`.
-Pre-dispatch `busy` rejections retain their redacted error message with the reason;
-plugin errors after dispatch retain code and message without changing this classification.
-Generic transport, Store or RPC errors never become `failed`. A separately validated,
-authoritative plugin result state follows its explicit result path, not this error-code
-classifier.
-
-The separate pure `handoff_brief_resolution_allowed` predicate permits an Owner
-assertion of `failed -> applied` only after Store proves the exact handoff brief.
-Ordinary settlement does not acquire this edge; no native receipt or replay results.
-
-Workspace preparation is the narrow pre-native exception: an exact command-bound
-workspace marker permits `accepted|queued -> failed|unknown` without advancing the
-Agent generation or creating a native token/source. The general settlement API does
-not acquire this permission. A definite first-launch refusal fails the Agent and
-preparation at generation 0; uncertainty retains `created` at generation 0 with an
-unknown command. Pre-native resume failure/uncertainty preserves the prior terminal
-Agent projection. A known no-native-effect Resume refusal, failure, cancellation or
-withdrawal restores the exact prior `ready` marker at generation `N` once Store proves
-the undispatched Resume owns the unchanged `N+1` marker. A later Resume must still
-verify the retained worktree identity before native dispatch. The
-[workspace preparation contract](monitoring.md#workspace-preparation) defines the
-evidence needed to settle an unknown pre-native cancellation.
-After Store proves the exact preparation marker, generation and verb, it uses the
-separate pure `workspace_preparation_transition_allowed(from,to) -> bool` predicate for
-those existing transitions. This does not widen ordinary command settlement.
+Ordinary commands move from accepted or queued to dispatched, then applied,
+rejected, failed or interrupted. Undispatched work can be cancelled.
+Only an explicit pre-write refusal proves the plugin did not dispatch.
+A workspace preparation can fail or be interrupted before native start.
 
 Preparation binds the start command, target generation, repository/common-directory
 identity, worktree path, branch, base OID and immutable setup entries. Each setup
@@ -684,44 +531,15 @@ size and SHA-256. Literal and file arguments are distinct tagged values. These
 references are not implicitly copied or redirected into the prepared checkout.
 Store checks shape/bounds; the daemon verifies the frozen files before execution.
 
-Native dispatch requires the exact ready preparation and command, with target
-generation equal to current + 1, in the same transaction that advances the fence.
-Unknown creation accepts exact fully initialized worktree readback and may return the
-still-undispatched command to accepted. Absent/partial/conflicting readback stays
-unknown. This never authorizes repeating `worktree add`. A creation whose branch or
-worktree registration already exists while its marker proves no Git write was reserved
-is `failed` (`workspace_target_exists`), not unknown. Unknown setup retains its
-index and cannot authorize another spawn. Restart leaves setup-ready/completed entries
-intact; a resumed ready worktree retains its completed setup index and only revalidates
-its retained identity before native dispatch.
-
-A pre-native stop is bound to an admitted stop command as well as the start command
-and target generation. Its dispatch latches cancellation before custody cleanup and
-blocks setup/native dispatch. The committed stop dispatch executes the matching
-cancellation. Confirmed cancellation settles the stop applied, the start cancelled,
-and the first-launch Agent stopped at generation 0. Uncertain cleanup settles both
-commands unknown and keeps the first-launch Agent created at generation 0. Resume
-cancellation preserves the prior terminal projection. Recovery preserves a prior
-Owner resolution on the exact Resume when it restores the workspace. No native
-request answer is treated as permission to acknowledge this cleanup.
-
-`worktree.remove` is a normal command for a terminal owner, including failed/stopped
-generation-0 Agents. Its dispatch also verifies that no other nonterminal Agent
-references the path, then commits removing before Git I/O. Managed-path launch/resume
-admission and dispatch require ready, so concurrent use cannot pass this marker.
-Restart/lost removal results become unknown and permit exact readback only, never a
-second removal effect. Exact absence plus retained branch settles removed; the row
-remains to prevent resume/shared-path fallback into a deleted workspace. No branch is
-implicitly deleted. Native Agent state/generation are unchanged by removal.
-An intact checkout refused before destructive effects restores the validated prior
-preparation phase and setup index while failing only the removal command. Partial,
-uncertain or cleanup-unconfirmed removal remains unknown; it cannot claim this
-no-effect restoration.
+Native dispatch requires the matching ready workspace. A pre-native Stop
+cancels preparation, not an unrelated generation. Workspace recovery reads
+the retained checkout and Git state; it never repeats setup or a Git write.
+Removal keeps the branch unless the ordinary cleanup contract says otherwise.
 
 Launch/resume text creates a linked `<id>/send`. The daemon commits both commands
 together before acknowledging `command.submit`. An applied start records native
 readiness. The linked input dispatches as a generation-bound `SEND` with its own
-outcome. An uncertain native effect stays `unknown` pending resolution. See
+outcome. See
 [coordination](coordination.md#claims-and-hierarchy) for the authority over child
 launches and their first input.
 
@@ -731,20 +549,10 @@ not children finished. Later automation uses the same parent/ordinal representat
 with `link_kind=rule_action`; only its ordered actions wait for the preceding action.
 Selector children remain independent. No second run/action journal is introduced.
 
-Queued future sends are FIFO but do not block current-turn control/request replies.
-An unresolved dispatched/unknown input without exact turn association blocks later
-sends and configuration changes. An active or unknown turn blocks the next turn.
-An unknown transition blocks another takeover. An unresolved configure holds later
-configuration changes and new input until exact settings and outcome readback or
-explicit resolution. These gates are predicates over command/turn rows, not separate
-queues or tables. Stop/interrupt/readback and valid exact request replies remain available.
-
-`rejected` proves no native I/O. `failed` means an authoritative unsuccessful completed
-attempt and may include partial side effects; it is not rollback or permission to retry.
-`unknown` means outcome cannot be established. An exact negative readback may explicitly
-prove no effect; generic errors/timeouts may not. Restart makes dispatched work unknown;
-only still-current undispatched work may continue. No external effect is automatically
-re-executed merely because it failed or became unknown.
+Queued sends are FIFO and do not block turn controls or request replies.
+An active turn or a dispatched SEND awaiting association blocks later inputs.
+A command's failure or interruption is not a rollback. Only confirmed absence
+of a message in the native session authorizes automatic redelivery.
 
 `Error` keeps its caller-facing `{code,message}` and may carry an optional bounded
 `diagnostics` list. Each `StderrDiagnostic` identifies `plugin` or `harness` and contains
@@ -797,7 +605,7 @@ codes, never from message text. Exit codes ride alongside (`exit_code`, plus an
 | Observed contradiction of a documented harness protocol | `harness_contract_mismatch`, with `docs/harnesses/<h>.md#section` |
 | Insufficient evidence | `unknown`, stating the missing evidence |
 
-The restart's `agent.lost` and `turn.unknown` events carry `origin: swarm` and
+The restart's `agent.lost` and `turn.completed` events carry `origin: swarm` and
 `where: daemon.restart` beside `reason: daemon_restart`. A spontaneous plugin
 root exit, reader EOF without a session terminal, or loss of the owned plugin
 generation after attempting the handshake carries `where: plugin.exit`. The
@@ -947,14 +755,13 @@ CREATE TABLE commands (
 );
 CREATE INDEX commands_target ON commands(target,created_at);
 CREATE INDEX commands_open ON commands(state)
-  WHERE state IN ('accepted','queued','dispatched','unknown');
+  WHERE state IN ('accepted','queued','dispatched');
 CREATE UNIQUE INDEX commands_children ON commands(parent_command,ordinal)
   WHERE parent_command IS NOT NULL;
 CREATE TABLE turns (
   agent INTEGER NOT NULL, generation INTEGER NOT NULL, turn_id TEXT NOT NULL,
   start_command_id TEXT,
   state TEXT NOT NULL, status TEXT, outcome TEXT, native_status TEXT,
-  resolution_source TEXT,
   final_text TEXT, usage TEXT, started_at INTEGER, completed_at INTEGER,
   PRIMARY KEY(agent,generation,turn_id)
 );
@@ -970,19 +777,9 @@ binding. Store writes it with the turn projection; migration backfills only a
 unique, consistent retained event or command fact. Missing or conflicting old
 evidence stays unbound, and event retention does not pin `turn.started` for this link.
 
-`turns.outcome` is the canonical task outcome (`success` | `failure` |
-`interrupted` | `unknown`) decided at the plugin boundary from the adapter's
-native terminal vocabulary; `turns.native_status` preserves the raw native
-reason next to it. Lifecycle (`state`) and outcome stay separate facts. Rows
-written before canonical outcomes existed carry no stored outcome and read
-back through explicit harness-aware legacy classification: Claude rows carry
-the raw terminal reason (`success` to success, `cancelled`/`interrupted` to
-interrupted, `error`/`failed`/`failure` and the `api_error*` family to
-failure, anything else to unknown); every other harness carries the
-normalized lifecycle status (`completed` to success, `failed`/`error` to
-failure, `interrupted`/`cancelled` to interrupted, anything else to unknown),
-never defaulting to success. No stored outcome is backfilled: NULL-outcome
-rows keep classifying at read time.
+A terminal turn has outcome `success`, `failure` or `interrupted`.
+The adapter retains the native status separately. A running turn has no
+outcome. Legacy rows classify from native status without assuming success.
 CREATE TABLE pending_requests (
   agent INTEGER NOT NULL REFERENCES agents(id), generation INTEGER NOT NULL,
   request_id TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL,
@@ -1124,7 +921,7 @@ still refer to them. Preserve each source's latest committed batch ACK/digest, c
 gap and handoff ACK even when ordinary event rows expire.
 
 Evaluate the entire command tree on a projection reader. Any recent member,
-open or unknown command, running or unknown turn, or live projection protects
+open command, running turn, or live projection protects
 the tree. Each maintenance run streams expired roots in `commands_prune_roots`
 order with its own cursor. It can scan past any number of protected roots.
 
@@ -1214,11 +1011,7 @@ serving and allows future incremental reclamation.
 `archived` is a durable presentation flag independent of lifecycle state; archiving
 never stops a generation. Archive/unarchive requires idle, ended (stopped, failed or
 lost), an external observer in `unknown` state, or an ended native observation, with
-no active turn, pending request, or open command. Unknown turns and commands can
-remain in an archived ended controlled Agent's history when all their exact
-generations have committed ownership exit and reader drain. Archive removes
-those items from the decision queue while preserving the unknown state and
-its effect on command admission. Archive never hides custody the owner
+no active turn, pending request, or open command. Archive never hides custody the owner
 must still resolve (an unexited owned process, `unknown` artifact or open native
 source): archiving an ended member or external observer in `unknown` state requires
 its custody resolved. The default list still shows an archived ended Agent while
@@ -1240,9 +1033,7 @@ Deletion requires every descendant stopped or failed, a detached external observ
 an ended native observation, all drained, and shares retention's leaf-first command row
 cleanup. Shared settled targetless parents keep the retained children and original
 ordinals. Removing any of their direct children marks their expansion incomplete in
-the same transaction. Archive preserves retained unknown evidence; delete removes the tree's turns
-and events without resolving them: no resolution is recorded and no `turn.resolved`
-event is emitted. The Store still removes dependent records in one transaction and
+the same transaction. Delete removes the tree's turns, events and dependent records and
 retains mutation replies plus deleted command identities through the retry window. It advances
 the conservative retained-history floor before removing event rows, refusing an
 active or uncertain cleanup attempt. An unapplied cleanup review's items for the

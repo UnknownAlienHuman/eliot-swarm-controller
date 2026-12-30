@@ -69,7 +69,7 @@ pub(super) fn require_settled_native_configure(
 ) -> Result<()> {
     let mut statement = db!(conn.prepare(
         "SELECT id,args FROM commands WHERE target=?1 AND generation=?2
-          AND verb='configure' AND state IN ('dispatched','unknown')",
+          AND verb='configure' AND state = 'dispatched'",
     ));
     let mut rows = db!(statement.query(params![agent_num, agent.generation]));
     while let Some(row) = db!(rows.next()) {
@@ -198,7 +198,7 @@ impl Store {
     /// plugin host before native turn construction and by settlement when
     /// it records what the native request carried. Reads only the retained
     /// revision stamped at dispatch, so a later config-file reload can never
-    /// rewrite a pending or unknown command's meaning.
+    /// rewrite a pending command's meaning.
     pub fn send_effective_config(&self, command_id: &str) -> Result<Option<AgentConfig>> {
         self.command_effective_config(command_id, &["send"])
     }
@@ -249,7 +249,7 @@ impl Store {
     /// command runs under the frozen snapshot, has no retained target, or
     /// carries no native configuration. Reads only retained rows, so a
     /// config-file reload never rewrites a retained generation, a pending
-    /// command, or an unknown-outcome resolution.
+    /// command.
     pub fn command_config_view(&self, command: &Command) -> Result<Option<AgentConfigView>> {
         if !matches!(
             command.verb.as_str(),

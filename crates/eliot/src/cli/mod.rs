@@ -302,7 +302,6 @@ pub(crate) fn dispatch(
             Box::pin(agents::run_worktree(args, data_dir, json_output, id))
         }
         CliCommand::Cmd(args) => Box::pin(coord::run_cmd(args, data_dir, json_output, id)),
-        CliCommand::Turn(args) => Box::pin(coord::run_turn(args, data_dir, json_output, id)),
         CliCommand::Why(args) => Box::pin(reads::run_why(args, data_dir, json_output)),
         CliCommand::Events(args) => Box::pin(reads::run_events(args, data_dir, json_output)),
         CliCommand::Wait(args) => Box::pin(agents::run_wait(args, data_dir, json_output)),

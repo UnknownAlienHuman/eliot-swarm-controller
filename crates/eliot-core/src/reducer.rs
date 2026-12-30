@@ -3,7 +3,7 @@
 use crate::{
     Agent, AgentState, Error, ErrorCode, NATIVE_WARNING_EVENT, NativeEvent, NativeWarning,
     PendingRequest, Result, SessionUsage, TurnOutcome, TurnState, TurnUsage,
-    UNCLASSIFIED_NATIVE_EVENT, api, context, empty_object, limits,
+    UNCLASSIFIED_NATIVE_EVENT, api, context, empty_object,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -344,36 +344,6 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             next.pending.clear();
             effects.push(terminal);
         }
-        "turn.unknown" => {
-            // Live-host projection loss with failed view recovery: settle only
-            // the active turn unknown. The host stays alive for stop/readback
-            // and owner resolution, but the uncertain turn still fences the
-            // next turn: a later send queues behind the unknown-turn gate
-            // until the turn is explicitly resolved. Never a success or
-            // failure outcome.
-            require_live_turn(agent, event)?;
-            let command_id = optional_command_id(event)?;
-            let turn_id = required_text(event, "turn_id")?;
-            // An inactivity verdict says nothing about native termination.
-            // Preserve the live binding and its pending requests so exact
-            // later facts can still be committed.
-            if event.data["reason"].as_str() != Some(limits::NATIVE_PROGRESS_STALLED_REASON) {
-                next.state = AgentState::Idle;
-                next.active_turn = None;
-                next.pending.clear();
-            }
-            effects.push(Effect::TurnTerminal {
-                command_id,
-                turn_id,
-                state: TurnState::Unknown,
-                status: None,
-                outcome: Some(TurnOutcome::Unknown),
-                native_status: None,
-                final_text: None,
-                usage: None,
-                completed_at: now,
-            });
-        }
         "session.ended" => {
             if !matches!(
                 agent.state,
@@ -391,9 +361,9 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
                 effects.push(Effect::TurnTerminal {
                     command_id: None,
                     turn_id: turn_id.clone(),
-                    state: TurnState::Unknown,
-                    status: None,
-                    outcome: None,
+                    state: TurnState::Completed,
+                    status: Some("interrupted".to_owned()),
+                    outcome: Some(TurnOutcome::Interrupted),
                     native_status: None,
                     final_text: None,
                     usage: None,
@@ -453,11 +423,7 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             required_text(event, "item_id")?;
         }
         "hook.before_model" | "hook.after_tool" => {
-            // Receipt authority stays in Store settlement: selection
-            // (claim) requires the exact active turn, but a confirmed
-            // receipt may reconcile a claimed Unknown after its native
-            // terminal won the race. Store proves the exact claim,
-            // generation and captured turn record; no projection change.
+            // Store validates the exact active or retained turn binding.
             required_text(event, "turn_id")?;
         }
         kind => {
@@ -508,38 +474,6 @@ fn record_serving_model(agent: &mut Agent, model: String) {
     }
 }
 
-/// An adapter's exact-turn `turn.completed` for a turn the daemon's recovery
-/// already settled `unknown` in this live generation. The terminal is
-/// evidence that resolves that turn (docs/spec/api.md, turn resolution): it
-/// returns the same turn-terminal effect as the live terminal, while the
-/// projection stays unchanged because the turn left it at settlement. The
-/// Store proves the stored recovery settlement and the exact send binding
-/// in the same transaction before using this.
-pub fn resolve_recovered_turn(agent: &Agent, event: &NativeEvent, now: i64) -> Result<Effect> {
-    if agent.observe_only {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "observer metadata/history cannot reduce controlled native state",
-        ));
-    }
-    if agent.state == AgentState::Unknown || agent.is_terminal() {
-        return Err(bad_state(event, "turn resolution requires a live Agent"));
-    }
-    if event.kind != "turn.completed" {
-        return Err(bad_state(
-            event,
-            "only a native turn.completed resolves a recovered turn",
-        ));
-    }
-    if agent.active_turn.as_deref() == Some(required_text(event, "turn_id")?.as_str()) {
-        return Err(bad_state(event, "the active turn settles through apply"));
-    }
-    // Validated like the live terminal; session metadata is not merged.
-    optional_observed_mcp_servers(event)?;
-    native_turn_terminal(event, now)
-}
-
-/// The turn-terminal effect a native `turn.completed` carries.
 fn native_turn_terminal(event: &NativeEvent, now: i64) -> Result<Effect> {
     Ok(Effect::TurnTerminal {
         command_id: optional_command_id(event)?,

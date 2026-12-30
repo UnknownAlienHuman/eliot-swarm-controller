@@ -203,11 +203,15 @@ impl Journal {
             method: method.to_owned(),
             digest: digest(params)?,
         };
+        let send = method == "agent.command" && params["verb"] == "send";
         self.access(move |state| {
             match state
                 .commands
                 .get(&(command.op_id.clone(), command.method.clone()))
             {
+                // Only Store can requeue a SEND after reading the session.
+                // Its original Sending frame already covers this exact input.
+                Some(existing) if send && *existing == command => Ok(()),
                 Some(existing) if *existing == command => Err(Error::new(
                     ErrorCode::Unknown,
                     "Native operation is already journaled. Read back the original operation ID.",

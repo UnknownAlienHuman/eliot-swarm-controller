@@ -28,19 +28,19 @@ pub(super) fn process_exit_gap_turn(
         .query_row(
             "SELECT t.turn_id FROM source_state source
              JOIN events gap ON gap.seq = source.gap_seq
-             JOIN events unknown INDEXED BY events_agent
-               ON unknown.agent = source.agent AND unknown.seq > gap.seq
-             JOIN turns t ON t.agent = unknown.agent AND t.generation = unknown.generation
-               AND t.turn_id = json_extract(unknown.data, '$.turn_id')
+             JOIN events terminal INDEXED BY events_agent
+               ON terminal.agent = source.agent AND terminal.seq > gap.seq
+             JOIN turns t ON t.agent = terminal.agent AND t.generation = terminal.generation
+               AND t.turn_id = json_extract(terminal.data, '$.turn_id')
              WHERE source.agent = ?1 AND source.generation = ?2
                AND source.state = 'closed'
                AND gap.agent = ?1 AND gap.generation = ?2
                AND gap.kind = 'source.gap' AND gap.source = 'daemon'
                AND source.gap_id = 'host-root-exit:a' || ?1 || ':' || ?2 || ':' || source.source
                AND json_extract(gap.data, '$.gap_id') = source.gap_id
-               AND unknown.generation = ?2 AND unknown.kind = 'turn.unknown'
-               AND unknown.source = 'daemon'
-               AND json_extract(unknown.data, '$.source_event_seq') = gap.seq
+               AND terminal.generation = ?2 AND terminal.kind = 'turn.completed' AND t.outcome = 'interrupted'
+               AND terminal.source = 'daemon'
+               AND json_extract(terminal.data, '$.source_event_seq') = gap.seq
                AND t.insertion_seq = (SELECT MAX(latest.insertion_seq) FROM turns latest
                                       WHERE latest.agent = ?1 AND latest.generation = ?2)
              LIMIT 1",
@@ -74,7 +74,7 @@ pub(super) use restart_loss_reasons;
 
 // Bind eligibility and the continuation to the same loss or clean exit.
 // Recovery of a terminal source gap can clear active_turn before the loss is
-// recorded. In that case use the exact unknown turn bound to that gap.
+// recorded. In that case use the interrupted turn bound to that gap.
 const RESTART_RESUME_EVENT: &str = concat!(
     r#"
     JOIN events restart ON restart.seq = (
@@ -89,12 +89,12 @@ const RESTART_RESUME_EVENT: &str = concat!(
         ORDER BY e.seq DESC LIMIT 1
     )
     LEFT JOIN events gap_turn ON gap_turn.seq = (
-        SELECT unknown.seq FROM source_state source
+        SELECT terminal.seq FROM source_state source
         JOIN events gap ON gap.seq = source.gap_seq
-        JOIN events unknown INDEXED BY events_agent
-            ON unknown.agent = source.agent AND unknown.seq > gap.seq AND unknown.seq < restart.seq
-        JOIN turns t ON t.agent = unknown.agent AND t.generation = unknown.generation
-            AND t.turn_id = json_extract(unknown.data, '$.turn_id')
+        JOIN events terminal INDEXED BY events_agent
+            ON terminal.agent = source.agent AND terminal.seq > gap.seq AND terminal.seq < restart.seq
+        JOIN turns t ON t.agent = terminal.agent AND t.generation = terminal.generation
+            AND t.turn_id = json_extract(terminal.data, '$.turn_id')
         WHERE restart.kind = 'agent.lost' AND json_type(restart.data, '$.turn_id') IS NULL
           AND source.agent = a.id AND source.generation = a.generation
           AND source.source = 'stream' AND source.state = 'closed'
@@ -102,12 +102,12 @@ const RESTART_RESUME_EVENT: &str = concat!(
           AND gap.kind = 'source.gap' AND gap.source = 'daemon'
           AND source.gap_id = 'host-root-exit:a' || a.id || ':' || a.generation || ':stream'
           AND json_extract(gap.data, '$.gap_id') = source.gap_id
-          AND unknown.generation = a.generation AND t.state = 'unknown'
-          AND unknown.kind = 'turn.unknown' AND unknown.source = 'daemon'
-          AND json_extract(unknown.data, '$.source_event_seq') = gap.seq
+          AND terminal.generation = a.generation
+          AND terminal.kind = 'turn.completed' AND t.outcome = 'interrupted' AND terminal.source = 'daemon'
+          AND json_extract(terminal.data, '$.source_event_seq') = gap.seq
           AND t.insertion_seq = (SELECT MAX(latest.insertion_seq) FROM turns latest
                                  WHERE latest.agent = a.id AND latest.generation = a.generation)
-        ORDER BY unknown.seq DESC LIMIT 1
+        ORDER BY terminal.seq DESC LIMIT 1
     )
 "#
 );
@@ -211,7 +211,7 @@ fn restart_resume_base_eligibility() -> String {
     AND NOT EXISTS (
         SELECT 1 FROM commands c
         WHERE c.target = a.id AND c.generation = a.generation
-          AND (c.state IN ('dispatched', 'unknown')
+          AND (c.state = 'dispatched'
                OR (c.state IN ('accepted','queued')
                    AND NOT EXISTS (SELECT 1 FROM restart_deferred_sends d WHERE d.command_id=c.id))
                OR (c.verb = 'stop' AND c.principal = 'owner' AND c.state = 'applied')
@@ -222,9 +222,7 @@ fn restart_resume_base_eligibility() -> String {
     AND NOT EXISTS (
         SELECT 1 FROM turns t
         WHERE t.agent = a.id AND t.generation = a.generation
-          AND (t.state = 'running'
-               OR (t.state = 'unknown' AND t.turn_id IS NOT COALESCE(
-                   json_extract(restart.data, '$.turn_id'), json_extract(gap_turn.data, '$.turn_id'))))
+          AND t.state = 'running'
     )
     -- A stale approval belonged to the old native turn. Only a still-pending
     -- request fences restart Resume; command and owned-exit fences remain.
@@ -293,7 +291,7 @@ pub(super) fn owner_stop_fences_restart_resume_tx(
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM commands
          WHERE target = ?1 AND generation = ?2 AND verb = 'stop' AND principal = 'owner'
-           AND state IN ('accepted', 'queued', 'dispatched', 'unknown', 'applied'))",
+           AND state IN ('accepted', 'queued', 'dispatched', 'applied'))",
         params![agent, generation],
         |row| row.get(0),
     )
@@ -353,7 +351,7 @@ fn restart_ancestor_fence_code_tx(
              JOIN commands c ON c.target = a.id AND c.generation = a.generation
              JOIN restart_resume_intents r ON r.command_id = c.id
              WHERE a.archived = 0
-                 AND c.state IN ('accepted', 'queued', 'dispatched', 'unknown', 'failed', 'rejected')
+                 AND c.state IN ('accepted', 'queued', 'dispatched', 'interrupted', 'failed', 'rejected')
          )
          SELECT EXISTS (SELECT 1 FROM blocked),
                 NOT EXISTS (
@@ -647,7 +645,7 @@ impl Store {
                AND NOT EXISTS (
                    SELECT 1 FROM commands c WHERE c.target = a.id
                    AND c.generation = e.generation
-                   AND (c.state IN ('dispatched', 'unknown')
+                   AND (c.state = 'dispatched'
                         OR (c.state IN ('accepted', 'queued') AND NOT EXISTS (
                            SELECT 1 FROM restart_deferred_sends d WHERE d.command_id = c.id
                              AND d.sealed = 1 AND d.native_ref = a.native_ref
@@ -660,9 +658,7 @@ impl Store {
                AND NOT EXISTS (
                    SELECT 1 FROM turns t WHERE t.agent = a.id
                    AND t.generation = e.generation
-                   AND (t.state = 'running'
-                        OR (t.state = 'unknown'
-                            AND t.turn_id IS NOT json_extract(e.data, '$.turn_id')))
+                   AND t.state = 'running'
                )
                AND NOT EXISTS (
                    SELECT 1 FROM pending_requests r WHERE r.agent = a.id
@@ -1038,11 +1034,6 @@ impl Store {
             .map_err(sql_error!())
     }
 
-    /// Whether any managed Agent turn is in flight, including
-    /// a dispatched turn-starting command whose turn is not yet observed, an
-    /// unknown turn of a live generation, and an unresolved send whose
-    /// turn has not been associated. Reads only indexed Agent state, open
-    /// commands and unknown turns. Tasks use the same Agent state as chats.
     pub fn has_active_work(&self) -> Result<bool> {
         self.connection
             .query_row(
@@ -1050,19 +1041,9 @@ impl Store {
                                WHERE state IN ('starting', 'busy', 'waiting')
                                  AND observe_only = 0 AND generation > 0)
                      OR EXISTS(SELECT 1 FROM commands
-                               WHERE state IN ('accepted', 'queued', 'dispatched', 'unknown')
-                                 AND state = 'dispatched'
+                               WHERE state = 'dispatched'
                                  AND verb IN ('launch', 'resume', 'send', 'compact'))
-                     OR EXISTS(SELECT 1 FROM turns t
-                               JOIN agents a ON a.id = t.agent AND a.generation = t.generation
-                               WHERE t.state = 'unknown'
-                                 AND a.state IN ('starting', 'idle', 'busy', 'waiting')
-                                 AND a.observe_only = 0)
-                     OR EXISTS(SELECT 1 FROM agents a
-                               JOIN commands c ON c.target = a.id AND c.generation = a.generation
-                               WHERE a.state = 'idle' AND a.observe_only = 0
-                                 AND c.state IN ('accepted', 'queued', 'dispatched', 'unknown')
-                                 AND c.state = 'unknown' AND c.verb = 'send' AND c.turn_id IS NULL)",
+",
                 [],
                 |row| row.get(0),
             )
@@ -1719,24 +1700,7 @@ pub(super) fn release_owned_exit_event_tx(
 }
 
 fn pending_resume_tx(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<bool> {
-    let Some(target_generation) = generation.checked_add(1) else {
-        return Ok(false);
-    };
-    tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM commands c
-             WHERE c.target = ?1 AND c.verb = 'resume' AND c.generation = ?2
-               AND (c.state IN ('accepted', 'queued') OR (
-                   c.state = 'unknown' AND EXISTS(
-                       SELECT 1 FROM workspaces w
-                       WHERE w.start_command_id = c.id AND w.target_generation = ?3
-                   )
-               ))
-         )",
-        params![agent, generation, target_generation],
-        |row| row.get(0),
-    )
-    .map_err(sql_error!())
+    has_pending_resume_tx(tx, agent, generation, "")
 }
 
 fn has_other_start_claim_tx(
@@ -1751,16 +1715,11 @@ fn has_other_start_claim_tx(
              SELECT 1 FROM commands c
              WHERE c.target = ?1 AND c.id <> ?2 AND (
                  (c.verb = 'launch' AND ?3 = 1 AND c.generation = 0
-                   AND c.state IN ('accepted', 'queued', 'unknown'))
+                   AND c.state IN ('accepted', 'queued'))
                  OR (c.verb = 'resume' AND c.generation = ?4
                    AND c.state IN ('accepted', 'queued'))
-                 OR (c.verb = 'resume' AND c.generation = ?4 AND c.state = 'unknown'
-                   AND EXISTS (
-                       SELECT 1 FROM workspaces w
-                       WHERE w.start_command_id = c.id AND w.target_generation = ?3
-                   ))
                  OR (c.verb IN ('launch', 'resume') AND c.generation = ?3
-                   AND c.state IN ('dispatched', 'unknown', 'applied'))
+                   AND c.state IN ('dispatched', 'applied'))
              )
          )",
         params![agent, command_id, generation, previous],

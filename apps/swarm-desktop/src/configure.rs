@@ -216,8 +216,8 @@ pub fn outcome_words(command: &Command) -> String {
 }
 
 pub fn failure_alert(command: &Command, detail: &str) -> String {
-    let prefix = if command.state == eliot_core::CommandState::Unknown {
-        "Model or effort change is uncertain"
+    let prefix = if command.state == eliot_core::CommandState::Interrupted {
+        "Model or effort change was interrupted"
     } else {
         "Model or effort not changed"
     };

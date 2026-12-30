@@ -355,11 +355,9 @@ impl Store {
         // fleet scan never reads heavy session spend as no usage. The
         // fallback keeps only cumulative input/output/cache counters with the
         // session scope marker; it never fabricates a turn total.
-        let (last_turn_id, last_outcome, last_resolution_source, turn_usage) = match terminal {
-            Some((turn_id, outcome, source, usage)) => {
-                (Some(turn_id), Some(outcome), source, usage)
-            }
-            None => (None, None, None, None),
+        let (last_turn_id, last_outcome, turn_usage) = match terminal {
+            Some((turn_id, outcome, usage)) => (Some(turn_id), Some(outcome), usage),
+            None => (None, None, None),
         };
         let (usage, usage_scope) = match turn_usage.filter(|usage| usage.reported_total().is_some())
         {
@@ -425,7 +423,6 @@ impl Store {
             progress_age_ms: progress_age(now_ms, last_progress_at),
             last_turn_id,
             last_outcome,
-            last_resolution_source,
             activity,
             usage,
             usage_scope,
@@ -460,7 +457,7 @@ impl Store {
                 "SELECT a.id AS agent_id, a.generation AS agent_generation,
                     terminal.turn_id AS terminal_id, terminal.outcome AS terminal_outcome,
                     terminal.status AS terminal_status, terminal.usage AS terminal_usage,
-                    terminal.resolution_source, usage.snapshot, w.repo_common_dir,
+                    usage.snapshot, w.repo_common_dir,
                     active.turn_id AS active_id, active.tool_calls, active.messages,
                     source.health AS git_health, source.last_store_seq,
                     stream.agent IS NOT NULL AS stream_refused,
@@ -551,7 +548,6 @@ impl FleetPageFacts {
                 row.get("terminal_outcome")?,
                 row.get("terminal_status")?,
                 row.get("terminal_usage")?,
-                row.get("resolution_source")?,
             )),
             None => None,
         };
@@ -590,14 +586,10 @@ impl FleetPageFacts {
 
 /// Legacy terminal rows classify explicitly, without defaulting to success.
 fn decode_terminal_turn(
-    (turn_id, outcome, status, usage, source): StoredTerminalTurn,
+    (turn_id, outcome, status, usage): StoredTerminalTurn,
     harness: &str,
 ) -> Result<LastTerminalTurn> {
-    let source: Option<TurnResolutionSource> = source
-        .as_deref()
-        .map(|value| parse_enum(value, "turn resolution source"))
-        .transpose()?;
-    let canonical = match outcome {
+    let outcome = match outcome {
         Some(value) => TurnOutcome::parse(&value).ok_or_else(|| {
             Error::new(
                 ErrorCode::Internal,
@@ -606,11 +598,10 @@ fn decode_terminal_turn(
         })?,
         None => TurnOutcome::classify_legacy_status_for_harness(harness, status.as_deref()),
     };
-    let outcome = source.map_or(canonical, |source| source.reported_outcome(canonical));
     let usage = usage
         .map(|value| decode_turn_usage(&value, harness))
         .transpose()?;
-    Ok((turn_id, outcome, source, usage))
+    Ok((turn_id, outcome, usage))
 }
 
 /// Indexed equality filters for the compact `agent.list` fleet projection.
@@ -755,21 +746,10 @@ pub struct AgentListPage {
 
 /// Newest terminal turn behind one summary row: turn id, canonical outcome,
 /// and retained usage where the Store kept one.
-type LastTerminalTurn = (
-    String,
-    TurnOutcome,
-    Option<TurnResolutionSource>,
-    Option<TurnUsage>,
-);
+type LastTerminalTurn = (String, TurnOutcome, Option<TurnUsage>);
 
 /// Stored terminal-turn columns before canonical classification.
-type StoredTerminalTurn = (
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
+type StoredTerminalTurn = (String, Option<String>, Option<String>, Option<String>);
 
 #[derive(Clone, Copy)]
 enum AgentListProjection {

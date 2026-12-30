@@ -47,7 +47,7 @@ const AGENT_NOTICE_BATCH_SQL: &str = "WITH request AS (
             SELECT e.seq FROM events AS e INDEXED BY events_turn_lifecycle
             WHERE r.active_turn IS NULL
               AND e.agent = r.agent AND e.generation = r.generation
-              AND e.kind IN ('turn.started', 'turn.completed', 'turn.unknown')
+              AND e.kind IN ('turn.started', 'turn.completed')
             ORDER BY e.seq DESC LIMIT 1
         )
     )
@@ -72,7 +72,7 @@ pub(super) struct NativeNoticeRead {
 /// Native sessions recorded for one Agent across all its generations: the
 /// retained projection plus every `session.ready` identity in events.
 /// Ended-tree cleanup deletes exactly these through each harness's own
-/// mechanism — never live agents, never scanned stores. Returns
+/// mechanism, never live agents or scanned stores. Returns
 /// `(native_scope, native_ref)` pairs, deduplicated, blanks dropped.
 pub(crate) fn agent_native_sessions(
     connection: &Connection,
@@ -379,12 +379,7 @@ impl Store {
                     "Interrupt acknowledgement did not match its command and turn",
                 ));
             }
-            if command.verb != "interrupt"
-                || !matches!(
-                    command.state,
-                    CommandState::Dispatched | CommandState::Unknown
-                )
-            {
+            if command.verb != "interrupt" || !matches!(command.state, CommandState::Dispatched) {
                 return Err(Error::new(
                     ErrorCode::BadState,
                     "Interrupt is not awaiting acknowledgement",
@@ -441,25 +436,9 @@ fn interrupt_ack_terminal_on(
     else {
         return Ok(None);
     };
-    if turn.resolution_source.is_none() {
-        return Ok(Some(turn.outcome.unwrap_or(TurnOutcome::Unknown)));
-    }
-    if turn.resolution_source != Some(core::TurnResolutionSource::Owner)
-        || turn.status.as_deref() != Some("interrupted_by_owner")
-        || turn.outcome != Some(TurnOutcome::Interrupted)
-    {
-        return Ok(None);
-    }
-
-    // Owner attribution can relabel a native terminal or record an Owner
-    // assertion. Only the former has independent native evidence.
-    let native = turn.native_status.as_deref() == Some("interrupted")
-        || db!(tx.query_row(
-            "SELECT native_interrupted FROM turns WHERE agent=?1 AND generation=?2 AND turn_id=?3",
-            params![agent, generation, turn_id],
-            |row| row.get::<_, bool>(0),
-        ));
-    Ok(native.then_some(TurnOutcome::Interrupted))
+    Ok(Some(turn.outcome.unwrap_or_else(|| {
+        TurnOutcome::classify_legacy_status(turn.status.as_deref())
+    })))
 }
 
 fn settle_acknowledged_interrupt_tx(
@@ -499,7 +478,7 @@ pub(super) fn settle_acknowledged_interrupts_tx(
     let mut statement = db!(tx.prepare_cached(
         "SELECT c.id, c.interrupt_ack -> '$.still_queued' FROM commands c
          WHERE c.target=?1 AND c.generation=?2 AND c.turn_id=?3 AND c.verb='interrupt'
-           AND c.state IN ('dispatched','unknown') AND c.interrupt_ack IS NOT NULL
+           AND c.state = 'dispatched' AND c.interrupt_ack IS NOT NULL
            AND json_extract(c.interrupt_ack,'$.turn_id')=c.turn_id
          ORDER BY c.rowid"
     ));
@@ -556,17 +535,6 @@ pub(super) fn persist_effects(
             tx,
             &assignment,
             None,
-            now,
-        )?);
-    }
-    if native_event.kind == "turn.unknown"
-        && native_event.data["reason"] == core::limits::NATIVE_TERMINAL_UNCONFIRMED_REASON
-        && let Some(assignment) = task_attempts::agent_task_scope_on(tx, agent_num)?
-    {
-        provider_events.extend(task_attempts::lost_assignment_tx(
-            tx,
-            &assignment,
-            true,
             now,
         )?);
     }
@@ -762,6 +730,12 @@ fn persist_turn_associated(
         )
     })?;
     require_effect_command(&command, agent_num, generation, "send", command_id)?;
+    if command.state != CommandState::Dispatched || command.command.turn_id.is_some() {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "turn.started does not match a dispatched send",
+        ));
+    }
     if command
         .expected_turn_id
         .as_deref()
@@ -866,18 +840,15 @@ fn persist_turn_associated(
             .map(Value::String)
             .unwrap_or(Value::Null);
     }
-    if !NativeOperation::agent(&command.command).advance(
+    db!(set_command_turn_id(tx, turn_id, command_id));
+    update_command_state(
         tx,
+        command_id,
         CommandState::Applied,
-        Some(turn_id),
         Some(&outcome),
+        None,
         now,
-    )? {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "turn.started does not match an unresolved send",
-        ));
-    }
+    )?;
     update_owner_rules_input_status(
         tx,
         agent_num,
@@ -918,7 +889,7 @@ fn persist_turn_unqueued(
         || command.command.verb != "send"
         || !matches!(
             command.command.state,
-            CommandState::Queued | CommandState::Dispatched | CommandState::Unknown
+            CommandState::Queued | CommandState::Dispatched
         )
         || load_turn(tx, agent_num, generation, turn_id)?.is_some()
     {
@@ -928,15 +899,14 @@ fn persist_turn_unqueued(
         "turn_id": turn_id,
         "reason": "native unqueued the send before launch; resend to retry",
     });
-    if !NativeOperation::agent(&command.command).advance(
+    update_command_state(
         tx,
+        command_id,
         CommandState::Rejected,
-        None,
         Some(&outcome),
+        None,
         now,
-    )? {
-        return Ok(Vec::new());
-    }
+    )?;
     Ok(vec![PendingCommandEvent {
         command_id: command_id.to_owned(),
         state: CommandState::Rejected,
@@ -1239,7 +1209,7 @@ fn persist_request_resolved(
         || !matches!(
             command.state,
             CommandState::Dispatched
-                | CommandState::Unknown
+                | CommandState::Interrupted
                 | CommandState::Applied
                 | CommandState::Failed
         )
@@ -1509,30 +1479,13 @@ fn persist_turn_terminal(
             "turn.completed has no command for a send-bound turn",
         ));
     }
-    // A recovered turn resolved by its native terminal (only the Store's
-    // recovered-turn check admits it): the settlement's unknown outcome and
-    // predecessor give way to the terminal's own.
-    if load_turn(tx, agent_num, generation, turn_id)?
-        .is_some_and(|turn| turn.state == TurnState::Unknown)
-    {
-        if native_event.kind == "turn.completed" && state == TurnState::Completed {
-            db!(clear_unknown_turn_placeholder(
-                tx, agent_num, generation, turn_id
-            ));
-        } else if native_event.kind != "session.ended" || state != TurnState::Unknown {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "an unknown turn resolves only from its native turn.completed",
-            ));
-        }
-    }
     let usage = usage.map(encode_json).transpose()?;
     let outcome = outcome.map(|outcome| outcome.as_str());
     // A non-success terminal outcome reports on the bound command: record
     // it as the causal predecessor. Success needs no explanation, and
     // without a bound command there is nothing to link.
     let preceded_by = match outcome {
-        Some("failure") | Some("interrupted") | Some("unknown") => command_id,
+        Some("failure") | Some("interrupted") => command_id,
         _ => None,
     };
     let native_error_message = native_event
@@ -1577,10 +1530,6 @@ fn persist_turn_terminal(
             format!("terminal event references missing turn {turn_id}"),
         ));
     }
-    if native_event.kind == "turn.unknown" && next_agent.active_turn.as_deref() == Some(turn_id) {
-        // Keep pending native requests available for exact late readback.
-        return context::end_turn_tx(tx, agent_num, generation, turn_id, false, now);
-    }
     coordination::sync_owner_wait_tx(
         tx,
         &turn_recovery::agent_stall_subject(agent_num, generation, turn_id),
@@ -1608,18 +1557,17 @@ fn persist_turn_terminal(
         agent_num,
         generation,
         turn_id,
-        state != TurnState::Unknown && !next_agent.is_terminal(),
+        !next_agent.is_terminal(),
         now,
     )
 }
 
-/// A commandless native terminal: the running unbound turn, or that turn
-/// after the monitor's recovery settled it `unknown`.
+/// A commandless native terminal for a running, unbound native turn.
 fn native_terminal_for_unbound_turn(scope: EffectScope<'_, '_>, turn_id: &str) -> Result<bool> {
     Ok(
         load_turn_record(scope.tx, scope.agent_num, scope.generation, turn_id)?.is_some_and(
             |turn| {
-                matches!(turn.state.as_str(), "running" | "unknown")
+                turn.state == "running"
                     && turn.native_trigger.is_some()
                     && turn.start_command_id.is_none()
             },
@@ -1703,10 +1651,7 @@ pub(super) fn verified_native_event_cause_tx(
         let bound = command.target == Some(agent_num)
             && command.command.generation == Some(generation)
             && is_start_verb(command.command.verb.as_str())
-            && matches!(
-                command.state,
-                CommandState::Dispatched | CommandState::Unknown
-            );
+            && matches!(command.state, CommandState::Dispatched);
         return if bound {
             command_cause_tx(tx, command_id)
         } else {
@@ -1722,7 +1667,7 @@ pub(super) fn verified_native_event_cause_tx(
             && command.command.verb == "stop"
             && matches!(
                 command.state,
-                CommandState::Dispatched | CommandState::Unknown | CommandState::Applied
+                CommandState::Dispatched | CommandState::Applied
             );
         if bound {
             return command_cause_tx(tx, command_id);
@@ -1770,10 +1715,7 @@ fn effect_cause_tx(
             let bound = command.target == Some(agent_num)
                 && command.command.generation == Some(generation)
                 && command.command.verb == "send"
-                && matches!(
-                    command.command.state,
-                    CommandState::Dispatched | CommandState::Unknown
-                )
+                && matches!(command.command.state, CommandState::Dispatched)
                 && command.command.turn_id.is_none()
                 && command
                     .expected_turn_id
@@ -1794,7 +1736,7 @@ fn effect_cause_tx(
                 && command.command.verb == "send"
                 && matches!(
                     command.command.state,
-                    CommandState::Queued | CommandState::Dispatched | CommandState::Unknown
+                    CommandState::Queued | CommandState::Dispatched
                 )
                 && command.command.turn_id.is_none();
             if bound {
@@ -1881,7 +1823,7 @@ fn verified_request_reply_cause_tx(
         && matches!(
             command.state,
             CommandState::Dispatched
-                | CommandState::Unknown
+                | CommandState::Interrupted
                 | CommandState::Applied
                 | CommandState::Failed
         );

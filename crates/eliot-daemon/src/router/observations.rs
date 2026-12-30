@@ -379,14 +379,6 @@ impl Router {
         #[cfg(any(windows, target_os = "linux"))]
         let cargo_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
         let policy = self.secret_policy_snapshot();
-        if let Err(error) = self.reconcile_historical_turn_evidence().await {
-            crate::logging::record(
-                &policy,
-                "daemon.turn_history_reconciliation_failed",
-                &[],
-                Some(&error),
-            );
-        }
         let now = now_ms();
         let retention = crate::config::load_daemon_config(&self.inner.data_root)?.retention;
         let report = crate::maintenance::run_now(

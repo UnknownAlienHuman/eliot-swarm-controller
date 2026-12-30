@@ -298,7 +298,6 @@ impl Router {
                 return settle_admission_reply(error, replay);
             }
         };
-        self.inner.bus.note_unknown_command(&admission.command);
         self.signal_progress();
         crate::logging::record_debug(
             &self.secret_policy_snapshot(),
@@ -501,7 +500,6 @@ impl Router {
     }
 
     fn note_and_schedule_admission(&self, admission: &Admission) {
-        self.inner.bus.note_unknown_command(&admission.command);
         if admission.is_new && command_needs_worker(&admission.command) {
             self.schedule_admission(admission);
         }
@@ -651,7 +649,6 @@ impl Router {
             linked_command,
             ..
         } = admission;
-        self.inner.bus.note_unknown_command(&command);
         self.signal_progress();
         self.adjust_command_for_read(&mut command);
         serde_json::to_value(submit_result(&command, linked_command.as_ref())).map_err(|_| {
@@ -726,8 +723,6 @@ impl Router {
         let Some(admission) = admission else {
             return Ok(None);
         };
-        self.inner.bus.note_command_events(&admission.events);
-        self.inner.bus.note_unknown_command(&admission.command);
         self.signal_progress();
         serde_json::to_value(submit_result(
             &admission.command,

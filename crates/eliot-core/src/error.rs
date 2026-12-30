@@ -200,7 +200,7 @@ impl AdmissionRefusal {
 pub const DAEMON_RESTART_REASON: &str = "daemon_restart";
 
 /// The loss reason for a spontaneous plugin root exit: the plugin process
-/// exited without a native session terminal, so the running turn is unknown
+/// exited without a native session terminal, so the running turn is interrupted
 /// and the generation is lost. The detailed drain cause stays on `source.gap`.
 pub const PLUGIN_ROOT_EXITED_REASON: &str = "root_exited";
 

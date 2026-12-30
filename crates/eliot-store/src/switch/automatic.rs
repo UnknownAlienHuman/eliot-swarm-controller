@@ -92,7 +92,7 @@ pub(super) fn may_switch_automatically(db: &Connection, agent: &Agent) -> Result
         "SELECT NOT EXISTS(SELECT 1 FROM agent_successors WHERE agent=?1)
         AND NOT EXISTS(SELECT 1 FROM commands WHERE verb='switch'
            AND json_extract(args,'$.from')=?2 AND json_extract(args,'$.from_generation')=?3
-           AND state IN ('accepted','dispatched','unknown'))",
+           AND state IN ('accepted','dispatched'))",
         params![parse_agent_id(&agent.id)?, agent.id, agent.generation],
         |row| row.get(0),
     )

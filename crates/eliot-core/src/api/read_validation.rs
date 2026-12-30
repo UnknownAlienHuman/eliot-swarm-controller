@@ -8,7 +8,7 @@ use super::{
     CommandGetRequest, TurnGetRequest,
 };
 use crate::ErrorCode;
-use crate::{Command, CommandState, Error, Result, Turn};
+use crate::{Command, Error, Result, Turn};
 
 impl CommandGetRequest {
     pub fn validate_response(&self, response: &Command) -> Result<()> {
@@ -16,7 +16,6 @@ impl CommandGetRequest {
             || response.id != self.id
             || response.generation.is_some_and(|generation| generation < 0)
             || response.config_revision < 0
-            || response.state == CommandState::Unknown && response.turn_id.is_some()
             || response.config.as_ref().is_some_and(|config| {
                 config.validate().is_err() || config.revision != response.config_revision
             })

@@ -30,9 +30,7 @@ impl DesktopApp {
                 .loss
                 .as_ref()
                 .map(|(_, generation, _)| *generation),
-            check_inbox: snapshot
-                || convo.is_some_and(Conversation::has_unconfirmed)
-                || self.panel_counts().iter().any(|count| *count > 0),
+            check_inbox: snapshot || self.panel_counts() > 0,
         }
     }
 
@@ -173,7 +171,6 @@ impl DesktopApp {
             .is_some_and(|old| old.agent().generation != agent.generation)
         {
             self.chat.answers.clear();
-            self.chat.decide_reason.clear();
             self.chat.decision_at = 0;
         }
         self.chat.answers.retain(|id, _| {
@@ -385,7 +382,6 @@ impl DesktopApp {
         self.chat.answers.clear();
         self.chat.decisions_error = None;
         self.chat.decision_at = 0;
-        self.chat.decide_reason.clear();
         self.alert = None;
         if let Some((target, command, text)) = self.chat.pending_local.take() {
             if target == agent.id

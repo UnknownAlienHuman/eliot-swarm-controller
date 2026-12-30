@@ -2,7 +2,7 @@ use super::*;
 
 impl Store {
     /// Record a dispatch decision before the caller performs native I/O. A
-    /// dispatched or unknown command is never dispatched again by this method.
+    /// dispatched command is never dispatched again by this method.
     pub fn dispatch(&mut self, id: &str, now: i64) -> Result<Change<Command>> {
         self.ensure_writer_healthy()?;
         if let Some(command) = self.get_command(id)?
@@ -96,8 +96,7 @@ impl Store {
         result
     }
 
-    /// Settle a known command result. `unknown` is durable and does not authorize
-    /// replay; later exact readback may resolve it to a terminal state.
+    /// Settle a known command result.
     pub fn settle(
         &mut self,
         id: &str,
@@ -197,8 +196,8 @@ impl Store {
     /// numeric exit code, the Windows NTSTATUS hex for crash statuses, and
     /// the bounded redacted stderr tail, and any separately classified
     /// origin and evidence. The truthful loss
-    /// cause is recorded on `agent.lost`, the open turn's `turn.unknown`,
-    /// and the dispatched commands' `command.unknown`.
+    /// cause is recorded on `agent.lost`, the open turn's `turn.completed`,
+    /// and the dispatched commands' `command.interrupted`.
     pub fn mark_lost_with_exit(
         &mut self,
         agent: &str,
@@ -406,19 +405,31 @@ pub(crate) fn terminalize_generation_commands(
         dispatched.push(row.map_err(sql_error!())?);
     }
     drop(statement);
+    let mut context_events = Vec::new();
     for (id, verb) in dispatched {
         // A committed session.ended boundary proves the session stopped, but it
         // does not bind that end to an in-flight stop RPC. Keep a dispatched
         // stop pending for its exact agent.stop reply. Generic loss/restart
         // paths do not set this flag and continue to settle dispatched stops
-        // as unknown.
+        // as interrupted.
         if preserve_dispatched_stop && verb == "stop" {
             continue;
         }
         let outcome = json!({"reason":reason});
-        update_command_state(tx, &id, CommandState::Unknown, Some(&outcome), None, now)?;
+        update_command_state(
+            tx,
+            &id,
+            CommandState::Interrupted,
+            Some(&outcome),
+            None,
+            now,
+        )?;
+        context_events.push(native_events::PendingCommandEvent {
+            command_id: id.clone(),
+            state: CommandState::Interrupted,
+            data: json!({"command_id":id,"state":"interrupted","outcome":outcome}),
+        });
     }
-    let mut context_events = Vec::new();
     let safe_point_steers =
         load_agent_by_num(tx, agent)?.is_some_and(|agent| agent.steers_at_turn_safe_point());
     for id in pending_command_ids(tx, agent, generation)? {

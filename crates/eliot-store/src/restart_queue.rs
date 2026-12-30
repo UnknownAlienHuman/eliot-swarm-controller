@@ -100,7 +100,7 @@ impl Store {
              JOIN agents a ON a.id=c.target AND (a.generation=c.generation
                          OR a.generation=c.expected_generation)
              WHERE c.verb='stop' AND c.principal='owner' AND c.expected_turn_id IS NOT NULL
-               AND c.state IN ('accepted','queued','dispatched','unknown','applied','failed')
+               AND c.state IN ('accepted','queued','dispatched','interrupted','applied','failed')
                AND a.archived=0 AND (a.depth,c.rowid)>(?2,?3)
                AND (?1 IS NULL OR json_extract(c.args,'$.update_stop_preparation')=?1)
                AND EXISTS (SELECT 1 FROM events e
@@ -225,7 +225,8 @@ pub(super) fn park_process_loss(tx: &Transaction<'_>, agent: i64, generation: i6
                 agent.native_scope, agent.native_ref, 1
          FROM commands JOIN agents agent ON agent.id=commands.target
          WHERE commands.target=?1 AND commands.generation=?2 AND {CAN_PARK}
-         ON CONFLICT(command_id) DO UPDATE SET restart_id=excluded.restart_id, sealed=1"
+         ON CONFLICT(command_id) DO UPDATE SET restart_id=excluded.restart_id, sealed=1
+         WHERE restart_deferred_sends.sealed=0"
     );
     tx.prepare_cached(&sql)
         .map_err(sql_error!())?

@@ -369,6 +369,13 @@ pub(crate) fn insert_daemon_event_for_command(
             "daemon command event references a missing command",
         )
     })?;
+    if event.kind == "command.interrupted"
+        && command.command.verb == "send"
+        && command.command.principal == "owner"
+        && command.command.turn_id.is_none()
+    {
+        event.data["verb"] = json!("send");
+    }
     let bound = !event
         .agent
         .is_some_and(|agent| command.target != Some(agent))
@@ -497,7 +504,7 @@ pub(crate) fn encode_event_data(data: &Value) -> Result<String> {
 pub(crate) fn insert_event(tx: &Transaction<'_>, event: EventInsert<'_>) -> Result<Event> {
     if matches!(
         event.kind,
-        "turn.started" | "turn.completed" | "turn.notice" | "turn.unknown"
+        "turn.started" | "turn.completed" | "turn.notice"
     ) && let Some(id) = event.agent
         && let Some(scope) = task_attempts::agent_task_scope_on(tx, id)?
     {
@@ -512,25 +519,6 @@ fn insert_event_inner(
     mut event: EventInsert<'_>,
     mut encoded: Option<&str>,
 ) -> Result<Event> {
-    if event.kind == "turn.unknown" {
-        encoded = None;
-        let fields = event.data.as_object_mut().ok_or_else(|| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "unknown turn event must be an object",
-            )
-        })?;
-        fields.insert("outcome".to_owned(), json!(core::TurnOutcome::Unknown));
-        if let Some(cause) = event
-            .cause
-            .as_ref()
-            .filter(|c| event.agent.is_some() || c.trigger_path.is_empty())
-        {
-            fields
-                .entry("command_id")
-                .or_insert_with(|| json!(cause.command_id));
-        }
-    }
     let policy = core::SecretPolicy::default();
     // Daemon Task facts feed analyst and manager inputs, not just diagnostics.
     let task_payload = event.source == "daemon" && event.family == Some("task");
@@ -607,22 +595,6 @@ fn insert_event_inner(
         "execute INSERT INTO events"
     );
     let seq = tx.last_insert_rowid();
-    if matches!(event.kind, "turn.completed" | "turn.resolved")
-        && event.data["outcome"] == "interrupted"
-        && ((event.kind == "turn.completed"
-            && event.source == "stream"
-            && event.native_id.is_some())
-            || (event.kind == "turn.resolved"
-                && event.source == "daemon"
-                && event.data["resolution_source"] == "native"))
-    {
-        record_native_interruption(
-            tx,
-            event.agent,
-            event.generation,
-            event.data["turn_id"].as_str(),
-        )?;
-    }
     Ok(Event {
         seq,
         ts: event.ts,
@@ -714,7 +686,6 @@ pub fn family_for_kind(kind: &str) -> Result<&'static str> {
         "turn.started"
         | "turn.completed"
         | "turn.usage"
-        | "turn.unknown"
         | "turn.input_bound"
         | "turn.model_observed"
         | "turn.notice" => Ok("turn"),

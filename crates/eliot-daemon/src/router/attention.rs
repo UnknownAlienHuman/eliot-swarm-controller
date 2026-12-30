@@ -598,7 +598,6 @@ fn attention_transition_event(kind: &str) -> bool {
             kind,
             "turn.started"
                 | "turn.completed"
-                | "turn.unknown"
                 | "request.opened"
                 | "request.resolved"
                 | "request.closed"
@@ -641,12 +640,7 @@ async fn inspect_agent(
                 ..
             }
     ) && let Some((binding, outcome)) = runtime
-        .read_active_turn_recovery(
-            &captured.agent,
-            &captured.source_states,
-            captured.progress_basis_at,
-            attention_duration(config.no_progress.threshold_secs),
-        )
+        .read_active_turn_recovery(&captured.agent, &captured.source_states)
         .await?
     {
         let mut store = router.inner.store.admission().await;
@@ -691,7 +685,6 @@ async fn inspect_agent(
                     generation,
                     event_seq,
                     children_window,
-                    process_loss_turn,
                 )
                 .await;
             }
@@ -792,7 +785,6 @@ async fn inspect_lost_agent(
     generation: i64,
     event_seq: i64,
     children_window: Duration,
-    process_loss_turn: Option<String>,
 ) -> Result<()> {
     let state = &check.state;
     let Some(captured) =
@@ -817,15 +809,6 @@ async fn inspect_lost_agent(
     let Some(loss_ts) = loss_ts else {
         return Ok(());
     };
-    if let Some(turn_id) = process_loss_turn {
-        let turn = router
-            .inner
-            .store
-            .read(|snapshot| snapshot.historical_unknown_turn(agent_id, generation, &turn_id))?;
-        if let Some(turn) = turn {
-            router.reconcile_historical_turn(&turn).await?;
-        }
-    }
     if loss_report_already_complete(router, &incident_id, loss_ts, &captured.agent).await? {
         let resumed = router
             .resume_after_process_loss(agent_id, generation, event_seq, &incident_id)

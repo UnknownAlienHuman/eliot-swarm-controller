@@ -87,7 +87,7 @@ using that service.
   stays unknown. A repeated force after verified closure is an applied no-op.
   Loss suppression belongs to the force attempt through successful Store stop
   settlement. Failure or cancellation clears it; if actor teardown already
-  deferred proven control loss, reconcile that loss and any open turn as unknown.
+  deferred control loss, record the loss and interrupt any open turn.
 - only processes created inside the Job are contained: the Store records PIDs
   verified inside Agent custody, and a process spawned outside the Job by a
   broker or service (or attributed to the wrong owner) is invisible to the
@@ -104,29 +104,17 @@ query. Exact PID and creation-time checks stay outside the transaction. Linux ch
 and the distinct process groups of exited plugins on this boot. Group witnesses
 are read separately from the limit on process identities with unconfirmed exit.
 
-Every applied stop requires two independently committed facts for the exact
-generation: process-custody exit and native-source drain. On Windows the
-process fact requires the owned Job empty and all recorded process identities
-exited; the source fact requires the authoritative reader finished or joined
-after abandonment and its closure committed. A gap records any missing
-native evidence. The two facts can commit in either order within the stop
-deadline. A missing
-process or source fact keeps the outcome unknown and names that missing proof.
-An `agent.stop` reply or native `session.ended` is preserved when observed, but
-neither is required once both process/source facts are proven. If native session
-termination was not observed, the applied stop records
-`native_session_end_observed=false`; it makes no claim about a remote session.
+An applied stop requires process exit and reader drain. A running turn ends as interrupted.
 
 Owner interrupt has one 10-second deadline for plugin delivery and confirmation
-that the captured turn ended. A source gap or unknown turn is not confirmation.
+that the captured turn ended. A source gap alone is not confirmation.
 A definite refusal settles immediately. If plugin enqueue finds no owned
 runtime, Swarm attempts linked stop custody immediately. Otherwise it
 escalates on expiry only for the same controlled generation and captured
 turn. The missing-runtime path also preserves an empty binding and requires
 no pending input before clearing that generation's custody.
 A proven fallback records the stop on the original interrupt result using the
-custody and drain proof above. The turn outcome still depends on its terminal
-evidence. If custody or drain cannot be proven, the result names the uncertainty.
+custody and drain proof above. Stop interrupts any turn still running.
 
 ### Unix degraded
 
@@ -546,8 +534,7 @@ A failed checkout reports its exit code once readback proves that the checkout a
 branch are absent. A setup entry
 has no generic readback: after restart or lost process result, `setup_running` becomes
 `unknown` unless exact platform evidence proves the process never started. It is never
-rerun. Uncertain effects remain unknown pending supported Owner resolution. This needs
-one row and one running marker, not a `workspace_steps` journal or artifact service.
+rerun. The worktree and its preparation error remain available for inspection.
 
 Cancellation stops the current custody. Native start never begins from a non-ready or
 wrong-target-generation workspace. Removal requires terminal Agents and a clean
@@ -559,10 +546,7 @@ After restart, an exact start/stop cancellation binding on an unknown creation
 settles when the durable `native_git_write_dispatched=false` marker rules out a Git
 write and the creation stage rules out setup dispatch for that attempt. Recovery
 retains uncertainty and the original bindings when Git or setup effects may have
-occurred. It never repeats either effect. For cancelled creation with a possible Git
-write, the [Owner failed resolution](api.md#input-turn-and-unknown-gates) can
-remove the exact clean checkout and empty branch or preserve changed artifacts
-with their location after initial-generation custody is proved.
+occurred. It never repeats either effect.
 An invalid cancellation candidate remains unresolved and records
 `workspace.cancel_recovery_skipped`. Recovery continues with the remaining rows.
 On Windows, step completion waits for the owned Job to empty. On supported Linux,
@@ -630,13 +614,6 @@ A `worktree.remove` that a previous daemon left `queued` behind the
 repository write lane is re-admitted by restart recovery, so it is
 dispatched in order and never strands later launches in the same
 repository.
-
-The Owner can settle a legacy `worktree.remove` that is still unknown with
-`source_integrity: removed workspace branch was not retained` using
-`swarm cmd resolve ID --status completed --reason TEXT`. Swarm requires the
-exact workspace and command to record that no Git write was dispatched.
-It verifies the directory, registration and branch are absent, then settles
-the command and workspace in one transaction.
 
 Keep the row so a later resume cannot treat the deleted checkout as an
 ordinary shared workspace. A deadline or failure after
@@ -1165,11 +1142,10 @@ and native current state, one key at a time:
 - `git:<worktree>`: rebuild current facts;
 - rule, timer and mail keys: their owning projections.
 
-Dispatched effects become unknown until verb-specific readback. No reconcile pass blindly
-repeats a native or external write.
+Restart replays native events and checks session history before delivering any missing SEND.
 
 Startup records an idle controlled generation as `stopped` when its native session
-identity is retained, its generation has no open request, open or unknown turn, or
+identity is retained, its generation has no open request, running turn, or
 unsettled command, and prior owned-process exit and reader drain are durably proven.
 Stop settlement and restart resume use the same generation proof. It requires
 recorded exited processes, a closed OS source and closed native sources, backed
@@ -1190,7 +1166,7 @@ generation. Restart Resume carries the exact retained text as one linked SEND
 after that fresh session is ready. Store admission
 rechecks the event's exact command ID, parent link, cancelled state and text in
 the same transaction; the original `<launch-id>/send` stays cancelled. A linked
-SEND that was dispatched remains `unknown` and is not captured or replayed. The
+SEND already dispatched follows [session recovery](core.md). The
 restart event also captures accepted or queued direct sends and unread
 wake-enabled mail awaiting delivery. Under the
 [restart policy](configuration.md#agent-restart-policy),
@@ -1244,7 +1220,7 @@ An event batch refused by a faulted Store writer logs the fixed writer-fence
 diagnostic. Batch contents and raw persistence messages remain outside the log.
 
 `watch`, `top`, `show`, `daemon.status` query projections/events. They expose generation,
-active/unknown turn/input/transition gate, source owner/cursor/gap, custody
+active turn/input/transition gate, source owner/cursor/gap, custody
 capability/orphans, provider hold, workspace phase, requested/effective route and
 Git/edit facts. A stale or unknown value is shown explicitly, never hidden or converted
 to zero.
@@ -1295,7 +1271,7 @@ briefly for the marker writer before attempting its own distinct file.
 
 `daemon.status` also exposes retention and drain information. Its blockers
 and drain report share one read of the nonterminal Agent page, unsettled
-commands excluding retained unknowns, and process custody. Shutdown decisions
+commands and process custody. Shutdown decisions
 read fresh blockers, including current readers and workers. `agent.get`,
 `agent.result`, `agent.list` and history-derived attention thresholds use SQLite
 read snapshots outside the Store writer lock. Fleet observation batches run
@@ -1348,10 +1324,7 @@ Those paths share the same size accounting as project-named worktrees. A flat
 path qualifies for age cleanup through its retained Agent and Git registration.
 An unbound directory contributes to the byte total. The Owner-decision worktree
 count comes from the latest complete cleanup sweep. Failed measurements and
-sweeps report their error codes. The drain
-report lists stored unknowns with no live process, turn or reader as
-retained-unresolved — with resolvability and owner action — instead of
-blocking on them; the stored outcome stays `unknown`.
+sweeps report their error codes.
 
 ## Local RPC latency
 
@@ -1416,7 +1389,6 @@ the ordinary revision-bound actions and cursor.
 | Owner backlog | All current decision subjects, including snoozed revisions, with per-kind counts and ages from each source row's recorded transition time. |
 | Usage | `observed_tokens` sums reported input, cache reads and output for completed managed turns. The desktop uses local midnight for today's count. Missing reports are unknown. |
 | Work in Git | Retained stop-time WIP commit evidence and applied `handoff.settled` facts, with automatic handoffs counted. |
-| Unknown turns | `work_in_git.counts.unknown_turns` counts retained `turn.unknown` settlements in the window. Later resolution leaves the historical settlement in the count. |
 | Accepted-change cost | `work_in_git.counts.accepted_change_cost` reports observed normalized input, cached input and output tokens on completed managed turns, divided by the number of applied `git.integrate` commands that changed their pinned fast-forward target in the same window. This is fleet-level token usage per observed acceptance. It has no per-change attribution, billing amounts or evidence for changes accepted outside Swarm. With no observed tokens, no acceptance, or a capped acceptance scan, the ratio is unavailable. |
 | Executors calling Swarm | Retained turn starts and authenticated Swarm MCP starts attributed to executor activity, grouped by profile. |
 
@@ -1451,7 +1423,7 @@ cancel mutation rechecks its dispatch state and handoff binding.
 
 For a Stuck busy or waiting Agent, the Owner-only `stop` recommendation is
 present only when its current generation has no active-turn pointer, pending request, running or
-unknown turn, or unsettled command, and Store has both an open native source and
+running turn, or unsettled command, and Store has both an open native source and
 a running owned plugin. The action carries that exact generation, and normal
 command admission rechecks the inbox subject revision before admitting Stop;
 Stop uses the existing native and process-custody path. Other direct Agent
@@ -1497,7 +1469,7 @@ a lower bound on elapsed waiting time and the backlog row reports partial covera
 Periodic retention can prune terminal commands. This can remove steers, frozen
 launch checks, or principal attribution for applied injects. Those rows reflect
 the retention risk because the Store has no command-prune timestamp watermark.
-Unknown commands are protected by [retention](core.md#retention). Periodic
+Periodic
 retention does not delete Agent or turn rows. Explicit Agent deletion removes
 the Agent and its dependent history, so the policy, usage, and executor rows
 describe the retained fleet. Event-dependent rows also report known event gaps.

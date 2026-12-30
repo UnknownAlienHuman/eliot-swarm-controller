@@ -207,7 +207,7 @@ impl CodexPlugin {
                         }
                     }),
                     cyber_access_program: session.cyber_access_program,
-                    client_user_message_id: None,
+                    client_user_message_id: Some(id.clone()),
                 };
                 let response = match client.call("turn/start", json!(request), deadline).await {
                     Ok(value) => value,

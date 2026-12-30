@@ -505,6 +505,48 @@ pub(super) fn admit_tx(
     )
 }
 
+fn text_with_mail(
+    tx: &Connection,
+    agent_num: i64,
+    send: &Command,
+    claim_at: Option<i64>,
+) -> Result<Option<String>> {
+    let original_text = core::CommandText::required(&send.args)?.text;
+    let append = |mail: &str| format!("{original_text}\n\n---\n\n{mail}");
+    let mail = coordination::input_mail(tx, agent_num, &send.id, claim_at, |mail| {
+        let text = append(mail);
+        Ok(text.len() <= MAX_TEXT_BYTES && encode_json(&text)?.len() < MAX_FRAME_BYTES - 4096)
+    })?;
+    Ok(mail.as_deref().map(append))
+}
+
+// Redeliver the original SEND, not the next prompt's queue.
+fn assigned_input(tx: &Connection, agent_num: i64, send: &Command) -> Result<SendInput> {
+    let mut query = db!(tx.prepare(concat!(
+        command_record_select!(),
+        " WHERE target=?1 AND verb='inject' AND state='applied'
+             AND json_extract(outcome,'$.consumer_id')=?2 AND json_extract(outcome,'$.mechanism')='send'
+             ORDER BY created_at,rowid"
+    )));
+    let rows = db!(query.query_map(params![agent_num, send.id], command_record_from_row));
+    let mut context_items = Vec::new();
+    for row in rows {
+        context_items.push(context_item(tx, &command_from_raw(db!(row))?.command)?);
+    }
+    Ok(SendInput {
+        context_items,
+        text_with_mail: text_with_mail(tx, agent_num, send, None)?,
+    })
+}
+
+fn context_item(tx: &Connection, command: &Command) -> Result<ContextItem> {
+    Ok(ContextItem {
+        command_id: command.id.clone(),
+        text: render_injection(tx, command, &required_string(&command.args, "text")?)?,
+        expires_at_ms: command.args["expires_at_ms"].as_i64(),
+    })
+}
+
 pub(super) fn next_input_tx(
     tx: &Transaction<'_>,
     agent_num: i64,
@@ -513,15 +555,16 @@ pub(super) fn next_input_tx(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<SendInput> {
-    let original_text = core::CommandText::read(&send.args)
-        .map(|input| input.text)
-        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "send command has no text"))?;
-    let append = |mail: &str| format!("{original_text}\n\n---\n\n{mail}");
-    let mail = coordination::take_mail_tx(tx, agent_num, &send.id, now, |mail| {
-        let text = append(mail);
-        Ok(text.len() <= MAX_TEXT_BYTES && encode_json(&text)?.len() < MAX_FRAME_BYTES - 4096)
-    })?;
-    let text_with_mail = mail.as_deref().map(append);
+    if db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM restart_deferred_sends
+         WHERE command_id=?1 AND restart_id='daemon_restart')",
+        [&send.id],
+        |row| row.get::<_, bool>(0)
+    )) {
+        return assigned_input(tx, agent_num, send);
+    }
+    let original_text = core::CommandText::required(&send.args)?.text;
+    let text_with_mail = text_with_mail(tx, agent_num, send, Some(now))?;
     let text = text_with_mail.as_deref().unwrap_or(original_text);
     let mut args = send.args.clone();
     args["text"] = json!(text);
@@ -645,12 +688,7 @@ fn deliver_notes(
             )?);
             continue;
         }
-        let text = render_injection(tx, command, &required_string(&command.args, "text")?)?;
-        let item = ContextItem {
-            command_id: id.clone(),
-            text,
-            expires_at_ms: expires,
-        };
+        let item = context_item(tx, command)?;
         let size = encode_json(&item)?.len() + 1;
         if size > MAX_TEXT_BYTES {
             events.push(finish_note(

@@ -149,7 +149,7 @@ fn execution(
     if result.validate_for(frozen).is_err() {
         result = outcome(frozen, GitIntegrateStatus::Unknown);
         result.failure_code = Some("git_integrate_result_invalid".to_owned());
-        state = CommandState::Unknown;
+        state = CommandState::Interrupted;
     }
     GitIntegrateExecution {
         state,
@@ -831,7 +831,7 @@ pub(crate) async fn execute(
             }
             Err(_) => {
                 result.failure_code = Some("git_integrate_target_checkout_unknown".to_owned());
-                return execution(frozen, CommandState::Unknown, result, None);
+                return execution(frozen, CommandState::Interrupted, result, None);
             }
         }
     }
@@ -900,7 +900,7 @@ pub(crate) async fn execute(
             Some(&error),
         ),
     }
-    settled.state = CommandState::Unknown;
+    settled.state = CommandState::Interrupted;
     settled.outcome.cleanup_pending = true;
     settled
 }
@@ -943,7 +943,7 @@ async fn execute_in_scratch(
         Ok(effect) if !process_quiescent(&effect) && !process_cannot_have_effect(&effect) => {
             return execution(
                 frozen,
-                CommandState::Unknown,
+                CommandState::Interrupted,
                 result,
                 Some("git_integrate_worktree_add_unknown"),
             );
@@ -964,7 +964,7 @@ async fn execute_in_scratch(
     {
         return execution(
             frozen,
-            CommandState::Unknown,
+            CommandState::Interrupted,
             result,
             Some("git_integrate_private_worktree_unverified"),
         );
@@ -975,7 +975,7 @@ async fn execute_in_scratch(
     {
         return execution(
             frozen,
-            CommandState::Unknown,
+            CommandState::Interrupted,
             result,
             Some("git_integrate_base_checkout_unconfirmed"),
         );
@@ -999,7 +999,7 @@ async fn execute_in_scratch(
                 return execution(frozen, CommandState::Failed, result, Some(code));
             }
             MergeResult::Unknown(code) => {
-                return execution(frozen, CommandState::Unknown, result, Some(code));
+                return execution(frozen, CommandState::Interrupted, result, Some(code));
             }
         }
     }
@@ -1009,7 +1009,7 @@ async fn execute_in_scratch(
     {
         return execution(
             frozen,
-            CommandState::Unknown,
+            CommandState::Interrupted,
             result,
             Some("git_integrate_combined_tree_unknown"),
         );
@@ -1025,7 +1025,7 @@ async fn execute_in_scratch(
                         isolation,
                     ),
                     Err(code) => (
-                        CommandState::Unknown,
+                        CommandState::Interrupted,
                         code,
                         IsolationResult {
                             failed: Vec::new(),
@@ -1058,7 +1058,7 @@ async fn execute_in_scratch(
         Ok(CheckOutcome::Unknown) | Err(_) => {
             return execution(
                 frozen,
-                CommandState::Unknown,
+                CommandState::Interrupted,
                 result,
                 Some("git_integrate_check_unknown"),
             );
@@ -1087,7 +1087,7 @@ async fn execute_in_scratch(
             Err(failure) => {
                 let state = if failure.unknown {
                     result.status = GitIntegrateStatus::Unknown;
-                    CommandState::Unknown
+                    CommandState::Interrupted
                 } else {
                     CommandState::Failed
                 };

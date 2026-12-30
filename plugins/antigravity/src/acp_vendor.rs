@@ -118,7 +118,7 @@ fn stop_outcome(reason: &str, has_error: bool) -> TurnOutcome {
         | "MAX_TOKEN_BUDGET_EXCEEDED" => TurnOutcome::Failure,
         // A custom hook or injected response may end execution without
         // establishing whether the work completed.
-        _ => TurnOutcome::Unknown,
+        _ => TurnOutcome::Interrupted,
     }
 }
 

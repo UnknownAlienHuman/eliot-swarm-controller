@@ -975,7 +975,7 @@ fn background_wake_arm_eligible_tx(
             "SELECT EXISTS(
                  SELECT 1 FROM commands INDEXED BY commands_target
                  WHERE target = ?1 AND generation = ?2 AND verb = 'interrupt'
-                   AND state IN ('accepted', 'queued', 'dispatched', 'applied', 'unknown')
+                   AND state IN ('accepted', 'queued', 'dispatched', 'applied')
                    AND (turn_id = ?3 OR expected_turn_id = ?3
                         OR (?4 IS NOT NULL AND created_at >= ?4))
              )",

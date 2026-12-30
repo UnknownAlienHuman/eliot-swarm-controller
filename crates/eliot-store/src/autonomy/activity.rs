@@ -86,7 +86,6 @@ fn read_work_in_git(
         not_in_git: 0,
         handoffs: 0,
         automatic_handoffs: 0,
-        unknown_turns: Some(super::outcomes::unknown_turns(tx, since, until)?),
         accepted_change_cost: None,
     };
     let mut statement = tx

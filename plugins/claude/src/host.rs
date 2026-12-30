@@ -542,9 +542,9 @@ impl Session {
         if let Some(task) = &self.events.task {
             if let Some(turn) = &self.events.turn {
                 task.retain(
-                    "turn.unknown",
-                    format!("claude:{}:turn.unknown", turn.id),
-                    json!({"turn_id":turn.id, "reason":reason}),
+                    "turn.completed",
+                    format!("claude:{}:turn.interrupted", turn.id),
+                    json!({"turn_id":turn.id, "status":"interrupted", "outcome":"interrupted", "reason":reason}),
                     self.events.task_input.as_ref(),
                 )
                 .await?;

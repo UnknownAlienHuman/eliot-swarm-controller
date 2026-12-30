@@ -197,15 +197,13 @@ impl Router {
                                     uncertain: false,
                                 });
                             }
-                            Some(CommandState::Unknown) => {
+                            Some(CommandState::Interrupted) => {
                                 result.failed.push(OwnerBulkDecisionFailed {
                                     item,
                                     mutation_id,
-                                    code: "unknown".to_owned(),
-                                    message:
-                                        "recommended command submission has an unknown outcome"
-                                            .to_owned(),
-                                    uncertain: true,
+                                    code: "interrupted".to_owned(),
+                                    message: "recommended command interrupted".to_owned(),
+                                    uncertain: false,
                                 });
                             }
                             Some(state) => result.applied.push(OwnerBulkDecisionApplied {

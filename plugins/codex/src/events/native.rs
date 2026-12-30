@@ -333,9 +333,6 @@ pub(super) fn turn_outcome(status: &NativeTurnStatus) -> &'static str {
     match status {
         NativeTurnStatus::Completed => "success",
         NativeTurnStatus::Failed => "failure",
-        NativeTurnStatus::Interrupted => "interrupted",
-        // Unreachable: a nonterminal `inProgress` status gaps before settling.
-        NativeTurnStatus::InProgress => "unknown",
-        NativeTurnStatus::Other => "unknown",
+        _ => "interrupted",
     }
 }

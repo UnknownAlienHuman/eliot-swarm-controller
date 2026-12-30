@@ -217,8 +217,6 @@ pub(crate) enum CliCommand {
     Worktree(WorktreeArgs),
     /// Inspect a command.
     Cmd(CmdArgs),
-    /// Resolve an unknown turn with an exact owner assertion.
-    Turn(TurnArgs),
     /// Explain why and where a command, Agent or turn failed (owner only).
     Why(WhyArgs),
     /// Read committed events from the retained history, or after --since SEQ.
@@ -239,7 +237,7 @@ pub(crate) enum CliCommand {
     /// automatically. An exact-ID retry by the same caller reads back the current
     /// retained result and never starts another launch.
     /// Refuses: stale generation; a busy source: not idle, a pending request, or a
-    /// dispatched/unknown command or running/unknown turn that may still affect the
+    /// dispatched command or running turn that may still affect the
     /// live source (queued SENDs transfer instead of blocking; stop the source and
     /// retry); an ended source still writing; a switch already in progress or a source
     /// that already handed off; a move to a different checkout (outside assignments)
@@ -1398,12 +1396,6 @@ pub(crate) struct CmdArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct TurnArgs {
-    #[command(subcommand)]
-    pub(crate) command: TurnCommand,
-}
-
-#[derive(Args)]
 pub(crate) struct WhyArgs {
     /// Command id, Agent id, or Agent id with turn id as agent:turn.
     pub(crate) target: String,
@@ -1888,8 +1880,6 @@ pub(crate) enum CmdCommand {
     Show(CmdShowArgs),
     /// Read one bounded page of a retained command expansion.
     Children(CmdChildrenArgs),
-    /// Resolve an unknown command to its owner-asserted terminal state.
-    Resolve(CmdResolveArgs),
     /// Assert that an exact Failed Agent generation's entire process family exited.
     ResolveCustody {
         agent: String,
@@ -1898,8 +1888,6 @@ pub(crate) enum CmdCommand {
         #[arg(long)]
         reason: String,
     },
-    /// Preview or settle historical stops, linked Owner interrupt fallbacks and exact native reply receipts.
-    SettleStopped(CmdSettleStoppedArgs),
     /// Withdraw one undispatched SEND with no native effect.
     ///
     /// Who: Owner, or the manager Agent that issued the SEND in its controlled scope.
@@ -1932,53 +1920,9 @@ pub(crate) struct CmdChildrenArgs {
     pub(crate) page: PageArgs,
 }
 
-#[derive(Args)]
-pub(crate) struct CmdResolveArgs {
-    #[arg(value_name = "COMMAND_ID", value_parser = command_id)]
-    pub(crate) command_id: String,
-    /// Assert a completed effect, definite failure, or pre-delivery refusal.
-    #[arg(
-        long,
-        value_name = "STATUS",
-        value_parser = ["completed", "failed", "rejected"]
-    )]
-    pub(crate) status: Option<String>,
-    #[arg(long, value_name = "TEXT")]
-    pub(crate) reason: String,
-}
-
-#[derive(Args)]
-pub(crate) struct CmdSettleStoppedArgs {
-    /// Apply the exact page identified by a preview's review digest.
-    #[arg(long, value_name = "SHA256")]
-    pub(crate) apply: Option<String>,
-    /// Resume after the previous page's next command ID.
-    #[arg(long, value_name = "COMMAND_ID", value_parser = command_id)]
-    pub(crate) after: Option<String>,
-}
-
 fn command_id(value: &str) -> Result<String, String> {
     eliot_core::validate_command_id(value).map_err(|error| *error.message)?;
     Ok(value.to_owned())
-}
-
-#[derive(Subcommand)]
-pub(crate) enum TurnCommand {
-    /// Resolve an unknown turn to its owner-asserted terminal status.
-    Resolve(TurnResolveArgs),
-}
-
-#[derive(Args)]
-pub(crate) struct TurnResolveArgs {
-    pub(crate) agent: String,
-    #[arg(long, value_name = "GENERATION", value_parser = clap::value_parser!(i64).range(0..))]
-    pub(crate) generation: i64,
-    #[arg(long, value_name = "TURN")]
-    pub(crate) turn_id: String,
-    #[arg(long, value_parser = ["completed", "failed", "interrupted"])]
-    pub(crate) status: String,
-    #[arg(long, value_name = "TEXT")]
-    pub(crate) reason: String,
 }
 
 #[derive(Subcommand)]

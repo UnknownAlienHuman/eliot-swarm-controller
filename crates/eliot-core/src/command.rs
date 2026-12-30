@@ -288,16 +288,14 @@ pub fn is_deterministic_pre_admission_rejection(code: &str) -> bool {
 pub fn classify_dispatched_error(code: &str) -> CommandState {
     match code {
         "native_not_dispatched" => CommandState::Rejected,
-        _ => CommandState::Unknown,
+        _ => CommandState::Interrupted,
     }
 }
 
-/// Ordinary command edges, not permission to repeat external work. A same-state
-/// acknowledgement still requires Store's payload/outcome idempotency checks;
-/// leaving Unknown requires exact readback or another authoritative result.
+/// Ordinary command edges, not permission to repeat external work.
 pub fn command_transition_allowed(from: CommandState, to: CommandState) -> bool {
     use CommandState::{
-        Accepted, Applied, Cancelled, Dispatched, Failed, Queued, Rejected, Unknown,
+        Accepted, Applied, Cancelled, Dispatched, Failed, Interrupted, Queued, Rejected,
     };
 
     if from == to {
@@ -306,31 +304,19 @@ pub fn command_transition_allowed(from: CommandState, to: CommandState) -> bool 
     match from {
         Accepted => matches!(to, Queued | Dispatched | Rejected | Cancelled),
         Queued => matches!(to, Dispatched | Rejected | Cancelled),
-        Dispatched | Unknown => matches!(to, Applied | Rejected | Failed | Unknown),
-        Applied | Rejected | Failed | Cancelled => false,
+        Dispatched => matches!(to, Applied | Rejected | Failed | Interrupted),
+        Applied | Rejected | Failed | Interrupted | Cancelled => false,
     }
-}
-
-/// Narrow Owner assertion for a failed handoff brief. Store proves the brief
-/// identity and Owner principal; this never authorizes another native SEND.
-pub fn handoff_brief_resolution_allowed(from: CommandState, to: CommandState) -> bool {
-    command_transition_allowed(from, to)
-        || (from == CommandState::Failed && to == CommandState::Applied)
 }
 
 /// Existing pre-native workspace exceptions. The caller must prove the exact
 /// preparation marker, command verb and generation before using these edges.
-/// Unknown -> Accepted additionally needs verified creation readback proving the
-/// remaining steps/native dispatch unperformed; it never authorizes Git replay.
-/// Unknown -> Cancelled requires confirmed preparation cancellation/cleanup.
+/// These edges are limited to work proven to have remained pre-native.
 pub fn workspace_preparation_transition_allowed(from: CommandState, to: CommandState) -> bool {
-    use CommandState::{Accepted, Cancelled, Failed, Queued, Unknown};
+    use CommandState::{Accepted, Failed, Interrupted, Queued};
 
     command_transition_allowed(from, to)
-        || matches!(
-            (from, to),
-            (Accepted | Queued, Failed | Unknown) | (Unknown, Accepted | Cancelled)
-        )
+        || matches!((from, to), (Accepted | Queued, Failed | Interrupted))
 }
 
 /// Verbs that start an Agent generation: first launch or resume.

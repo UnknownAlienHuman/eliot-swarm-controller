@@ -1,10 +1,9 @@
-//! Command and turn resolution, mail, variables, workers and claims.
+//! Commands, mail, variables, workers and claims.
 use super::args::{
     ClaimArgs, ClaimCommand, ClaimListArgs, ClaimReleaseArgs, ClaimSetArgs, CmdArgs,
-    CmdChildrenArgs, CmdCommand, CmdResolveArgs, CmdSettleStoppedArgs, CmdShowArgs, InboxArgs,
-    MsgAckArgs, MsgArgs, MsgCommand, MsgSendArgs, MsgShowArgs, OptionalAgent, OwnerInboxArgs,
-    OwnerInboxCommand, PageArgs, TurnArgs, TurnCommand, TurnResolveArgs, VarArgs, VarCommand,
-    VarGetArgs, VarListArgs, VarSetArgs, WhoArgs,
+    CmdChildrenArgs, CmdCommand, CmdShowArgs, InboxArgs, MsgAckArgs, MsgArgs, MsgCommand,
+    MsgSendArgs, MsgShowArgs, OptionalAgent, OwnerInboxArgs, OwnerInboxCommand, PageArgs, VarArgs,
+    VarCommand, VarGetArgs, VarListArgs, VarSetArgs, WhoArgs,
 };
 use super::reads::resolve_agent_target;
 use super::render;
@@ -15,12 +14,11 @@ use super::support::{
 use eliot_core::api::discovery::{Checked, IdentityRequest, IdentityResponse};
 use eliot_core::api::{
     ClaimListRequest, ClaimReleaseRequest, ClaimSetRequest, CommandChildrenRequest,
-    CommandGetRequest, CommandResolution, CommandResolveRequest, MAX_BULK_OWNER_DECISIONS,
-    MAX_VAR_VALUE_BYTES, MailAckRequest, MailInboxRequest, MailMode, MailReadRequest,
-    MailSendRequest, OwnerBulkDecideRequest, OwnerBulkDecideResponse, OwnerDecideRequest,
-    OwnerDecideResponse, OwnerInboxItemRef, OwnerInboxKind, OwnerInboxRequest, OwnerInboxResponse,
-    SettleStoppedRequest, SettleStoppedResponse, TurnResolveRequest, TurnResolveStatus,
-    VarGetRequest, VarListRequest, VarSetRequest, WhoRequest,
+    CommandGetRequest, MAX_BULK_OWNER_DECISIONS, MAX_VAR_VALUE_BYTES, MailAckRequest,
+    MailInboxRequest, MailMode, MailReadRequest, MailSendRequest, OwnerBulkDecideRequest,
+    OwnerBulkDecideResponse, OwnerDecideRequest, OwnerDecideResponse, OwnerInboxItemRef,
+    OwnerInboxKind, OwnerInboxRequest, OwnerInboxResponse, VarGetRequest, VarListRequest,
+    VarSetRequest, WhoRequest,
 };
 use serde_json::Value;
 use std::{
@@ -64,88 +62,6 @@ pub(crate) async fn run_cmd(
                 ));
             }
             render::reply(response, json_output, "invalid custody resolution receipt")?;
-            Ok(0)
-        }
-        CmdCommand::SettleStopped(CmdSettleStoppedArgs { apply, after }) => {
-            let request = SettleStoppedRequest {
-                id: mutation_id(id)?,
-                after,
-                review: apply,
-            };
-            request.validate().map_err(Failure::for_mutation)?;
-            let response: SettleStoppedResponse =
-                crate::cli::support::call_typed(&data_dir, "command.settle_stopped", &request)
-                    .await
-                    .map_err(Failure::for_mutation)?;
-            if response.id != request.id
-                || response.applied != request.review.is_some()
-                || request
-                    .review
-                    .as_ref()
-                    .is_some_and(|review| review != &response.review)
-            {
-                return Err(Failure::new(4, "stop settlement response binding differs"));
-            }
-            let value = serde_json::to_value(&response)
-                .map_err(|_| Failure::new(4, "stop settlement response is invalid"))?;
-            print_value_or_human(&value, json_output, || {
-                outln!(
-                    "Historical settlement {}: {} proven stop(s), {} linked interrupt fallback(s), {} exact request-reply receipt(s), {} stop(s) still awaiting proof.",
-                    if response.applied {
-                        "applied"
-                    } else {
-                        "preview"
-                    },
-                    response.stops.len(),
-                    response
-                        .stops
-                        .iter()
-                        .filter(|stop| stop.interrupt_fallback.is_some())
-                        .count(),
-                    response.request_replies.len(),
-                    response.awaiting_proof.len()
-                );
-                outln!("Review digest: {}", response.review);
-                for stop in &response.stops {
-                    outln!(
-                        "  Agent {} generation {} · command {} · mark stopped: {}{}",
-                        stop.agent,
-                        stop.generation,
-                        stop.command_id,
-                        stop.mark_stopped,
-                        stop.interrupted_turn
-                            .as_deref()
-                            .map(|turn| format!(" · interrupted turn {turn}"))
-                            .unwrap_or_default()
-                    );
-                    if let Some(fallback) = &stop.interrupt_fallback {
-                        outln!(
-                            "    Owner interrupt {} → applied by fallback stop · turn {} · {}",
-                            fallback.command_id,
-                            fallback.turn_id.as_deref().unwrap_or("<idle>"),
-                            fallback.reason
-                        );
-                    }
-                }
-                for command in &response.awaiting_proof {
-                    outln!("  Awaiting generation custody or terminal turn proof: {command}");
-                }
-                for reply in &response.request_replies {
-                    outln!(
-                        "  Agent {} generation {} · {} command {} · request {} · turn {} · native receipt event {}",
-                        reply.agent,
-                        reply.generation,
-                        reply.verb,
-                        reply.command_id,
-                        reply.request_id,
-                        reply.turn_id,
-                        reply.receipt_seq
-                    );
-                }
-                if let Some(next) = response.next.as_deref() {
-                    outln!("Continue with --after {next}");
-                }
-            });
             Ok(0)
         }
         CmdCommand::Cancel(CmdShowArgs { command_id }) => {
@@ -208,60 +124,6 @@ pub(crate) async fn run_cmd(
                 limit,
             };
             read_and_print!(&data_dir, json_output, request)
-        }
-        CmdCommand::Resolve(CmdResolveArgs {
-            command_id,
-            status,
-            reason,
-        }) => {
-            let resolution = match status.as_deref() {
-                Some("completed") => CommandResolution::Applied,
-                Some("failed") => CommandResolution::Failed,
-                Some("rejected") => CommandResolution::Rejected,
-                _ => {
-                    return Err(Failure::new(
-                        2,
-                        "--status must be completed, failed, or rejected",
-                    ));
-                }
-            };
-            let request = CommandResolveRequest {
-                id: mutation_id(id)?,
-                command_id,
-                resolution,
-                reason,
-            };
-            mutate_and_print!(&data_dir, json_output, request)
-        }
-    }
-}
-
-pub(crate) async fn run_turn(
-    TurnArgs { command }: TurnArgs,
-    data_dir: PathBuf,
-    json_output: bool,
-    id: Option<String>,
-) -> Result<u8, Failure> {
-    match command {
-        TurnCommand::Resolve(TurnResolveArgs {
-            agent,
-            generation,
-            turn_id,
-            status,
-            reason,
-        }) => {
-            let status = TurnResolveStatus::parse(&status).map_err(|_| {
-                Failure::new(2, "--status must be completed, failed, or interrupted")
-            })?;
-            let request = TurnResolveRequest {
-                id: mutation_id(id)?,
-                agent,
-                generation,
-                turn_id,
-                status,
-                reason,
-            };
-            mutate_and_print!(&data_dir, json_output, request)
         }
     }
 }

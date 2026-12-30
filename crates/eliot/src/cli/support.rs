@@ -870,11 +870,7 @@ pub(crate) async fn wait_for_turn(
     params.validate_response(&turn).map_err(Failure::readback)?;
     match turn.state {
         TurnState::Completed => Ok(turn),
-        TurnState::Unknown => Err(Failure::new(4, "turn outcome is unknown")),
-        TurnState::Running => Err(Failure::new(
-            4,
-            "turn outcome is unknown; exact turn still running",
-        )),
+        TurnState::Running => Err(Failure::new(4, "the turn is still running")),
     }
 }
 
@@ -921,9 +917,9 @@ pub(crate) fn command_state_result(command: &CoreCommand) -> Result<bool, Failur
             command,
         )),
         CommandState::Failed => Err(Failure::from_command(1, "command failed", command)),
-        CommandState::Unknown => Err(Failure::from_command(
-            4,
-            "command outcome is unknown",
+        CommandState::Interrupted => Err(Failure::from_command(
+            INTERRUPTED_EXIT_CODE,
+            "command interrupted",
             command,
         )),
         CommandState::Cancelled => Err(Failure::from_command(
@@ -957,7 +953,7 @@ pub(crate) fn response_exit_code(state: CommandState) -> u8 {
         CommandState::Rejected => 3,
         CommandState::Failed => 1,
         CommandState::Cancelled => INTERRUPTED_EXIT_CODE,
-        CommandState::Unknown => 4,
+        CommandState::Interrupted => INTERRUPTED_EXIT_CODE,
         CommandState::Dispatched => 6,
     }
 }
@@ -965,7 +961,7 @@ pub(crate) fn response_exit_code(state: CommandState) -> u8 {
 /// Exit code for one settled prompted wait. Lifecycle (`TurnState::Completed`)
 /// and outcome stay separate facts: only a positively recognized `success`
 /// exits 0. Supported native failures exit 1, interruption/cancellation
-/// exits 7, and unknown or unclassified terminal statuses exit 4. The stored
+/// exits 7. The stored
 /// outcome is already harness-aware for rows written before canonical
 /// outcomes existed; the inline fallback classifies generically and never as
 /// success.
@@ -979,10 +975,8 @@ pub(crate) fn turn_exit_code(turn: &CoreTurn) -> u8 {
                 TurnOutcome::Success => 0,
                 TurnOutcome::Failure => 1,
                 TurnOutcome::Interrupted => INTERRUPTED_EXIT_CODE,
-                TurnOutcome::Unknown => 4,
             }
         }
-        TurnState::Unknown => 4,
         TurnState::Running => 6,
     }
 }

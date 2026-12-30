@@ -1,5 +1,5 @@
 //! The controller owns only transient wake and worker state. Store rechecks
-//! each Task, Agent command and managed workspace against committed facts.
+//! each Task and managed workspace against committed facts.
 use super::*;
 use crate::router::cleanup::WorktreeWait;
 use std::{
@@ -10,7 +10,6 @@ use std::{
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
-const COMMAND_PAGE: usize = 64;
 const WORKTREE_READERS: usize = 4;
 /// In-memory retry of an unchanged cleanup wait without an Owner action.
 /// Matches the 30 s clock the Store writes on the first occurrence.
@@ -42,7 +41,6 @@ struct TaskQueue {
     // Disposable wake times only. Store still owns every pending operation.
     timers: BTreeSet<(i64, String)>,
     armed: HashMap<String, i64>,
-    commands: BTreeSet<String>,
     worktrees: HashSet<String>,
     #[cfg(any(windows, target_os = "linux"))]
     watched: HashMap<PathBuf, notify::RecommendedWatcher>,
@@ -52,56 +50,16 @@ struct TaskQueue {
 #[derive(Default)]
 struct Wakes {
     admission: bool,
+    agents: HashSet<String>,
     assignments: HashSet<String>,
     disk_reclaimed: bool,
     refresh: HashSet<String>,
     rebuild: bool,
-    commands: CommandWakes,
     inventory: bool,
     worktrees: HashSet<String>,
     children: HashSet<String>,
     check_intents: Vec<String>,
     check_results: Vec<String>,
-}
-
-#[derive(Default)]
-struct CommandWakes {
-    rebuild: bool,
-    ids: HashSet<String>,
-    scopes: HashSet<(String, i64)>,
-}
-
-impl CommandWakes {
-    fn pending(&self) -> bool {
-        self.rebuild || !self.ids.is_empty() || !self.scopes.is_empty()
-    }
-
-    // The Bus outlives the controller. Capture just the buffered burst and
-    // resubscribe before taking the snapshot that covers a missed prefix.
-    async fn drains(rx: &mut broadcast::Receiver<(String, i64)>) -> Self {
-        let mut wakes = Self::default();
-        if let Ok(first) = rx.recv().await {
-            wakes.scopes.insert(first);
-            for _ in 0..rx.len() {
-                match rx.try_recv() {
-                    Ok(scope) => {
-                        wakes.scopes.insert(scope);
-                    }
-                    Err(broadcast::error::TryRecvError::Empty) => break,
-                    Err(_) => {
-                        wakes.rebuild = true;
-                        break;
-                    }
-                }
-            }
-        } else {
-            wakes.rebuild = true;
-        }
-        if wakes.rebuild {
-            *rx = rx.resubscribe();
-        }
-        wakes
-    }
 }
 
 /// Serialize Git cleanup per common directory and checkout readback per
@@ -255,31 +213,14 @@ impl TaskQueue {
                     }
                     let family = event.kind.split('.').next().unwrap_or_default();
                     let workspace = matches!(family, "workspace" | "git" | "agent" | "capacity");
-                    let command_id = event.data["command_id"]
-                        .as_str()
-                        .filter(|id| !id.is_empty());
-                    if let Some(id) = command_id {
-                        wakes.commands.ids.insert(id.to_owned());
-                    }
-                    if workspace
+                    if (workspace
                         || matches!(
                             family,
-                            "command" | "process" | "source" | "turn" | "session" | "custody"
-                        )
+                            "command" | "process" | "source" | "session" | "custody"
+                        ))
+                        && let Some(agent) = &event.agent
                     {
-                        if let Some(scope) = event.agent.clone().zip(event.generation) {
-                            wakes.commands.scopes.insert(scope);
-                        } else if command_id.is_none() {
-                            // Task-native events and account-only releases have
-                            // no Agent subject by design. Otherwise a missing
-                            // key leaves a gap in command evidence coverage.
-                            let other_owner = event.agent.is_none()
-                                && (event.data["task_id"].is_string()
-                                    || task.is_some()
-                                    || event.kind == "capacity.released"
-                                        && event.data["account_id"].is_string());
-                            wakes.commands.rebuild |= !other_owner;
-                        }
+                        wakes.agents.insert(agent.clone());
                     }
                     wakes.inventory |= family == "workspace";
                     // A refused removal restores Ready. Its own receipt isn't
@@ -314,7 +255,6 @@ impl TaskQueue {
                 }
                 Err(RecvError::Lagged(_)) => {
                     wakes.rebuild = true;
-                    wakes.commands.rebuild = true;
                     return Ok(());
                 }
                 Err(RecvError::Closed) => {
@@ -325,10 +265,10 @@ impl TaskQueue {
                 }
             }
             if !wakes.admission
+                && wakes.agents.is_empty()
                 && !wakes.disk_reclaimed
                 && wakes.assignments.is_empty()
                 && !wakes.inventory
-                && !wakes.commands.pending()
                 && self.ready.is_empty()
                 && wakes.worktrees.is_empty()
             {
@@ -376,11 +316,11 @@ impl Router {
         admissions: tokio::sync::mpsc::Sender<Vec<String>>,
     ) -> Result<()> {
         let mut events = bus.subscribe();
+        let mut drains = bus.reader_drained.subscribe();
         let mut launches = self.launch_wake_receiver();
         let mut launch_pass = JoinSet::new();
         let mut launch_due: Option<i64> = None;
         let mut launch_wake = false;
-        let mut drains = bus.reader_drained.subscribe();
         // Publish before even the first Task recovery read. A failed snapshot
         // releases the permit for supervision to retry. Full or closed means
         // the one boot inventory was already handed off or is no longer needed.
@@ -445,8 +385,6 @@ impl Router {
                 || !wakes.assignments.is_empty()
                 || wakes.admission;
             let shared = wakes.admission || wakes.disk_reclaimed;
-            let mut commands = std::mem::take(&mut wakes.commands);
-            commands.rebuild |= initial;
             let (next, in_flight) = self
                 .read_task_wakes(&mut queue, std::mem::take(&mut wakes), in_flight, &paths)
                 .await?;
@@ -523,7 +461,6 @@ impl Router {
             }
 
             // Start ready Tasks before Agent discovery or writer admission.
-            self.read_command_wakes(&mut queue, commands).await?;
             if initial {
                 self.note_worker_task_running(Self::TASK_CONTROLLER);
                 initial = false;
@@ -606,13 +543,15 @@ impl Router {
                     }
                 }
                 Ok(()) = progress.changed() => {}
+                drain = drains.recv() => match drain {
+                    Ok((agent, _)) => { wakes.agents.insert(agent); }
+                    Err(_) => wakes.rebuild = true,
+                },
                 Ok(()) = publication.changed() => {
                     if let Some(at) = *publication.borrow_and_update() {
                         queue.arm_publication(at);
                     }
                 }
-                () = tokio::task::yield_now(), if !queue.commands.is_empty() => {}
-                batch = CommandWakes::drains(&mut drains) => wakes.commands = batch,
                 hint = changed.recv() => match hint {
                     Ok(Some(path)) => {
                         if let Some(workspace) = self.read_snapshot(move |s| s.get_workspace_by_path(&path.to_string_lossy())).await? {
@@ -959,6 +898,7 @@ impl Router {
         let rebuild = wakes.rebuild;
         queue.worktrees.extend(wakes.worktrees.drain());
         if !rebuild
+            && wakes.agents.is_empty()
             && !wakes.inventory
             && !wakes.disk_reclaimed
             && wakes.assignments.is_empty()
@@ -1035,6 +975,14 @@ impl Router {
                 }
                 if !rebuild && !wakes.assignments.is_empty() {
                     keys.extend(store.task_assignment_keys(&wakes.assignments)?);
+                }
+                // Agent exit and reader drain can unblock a Task stop.
+                for agent in wakes.agents {
+                    if let Some(scope) =
+                        store.agent_task_scope(eliot_core::parse_agent_id(&agent)?)?
+                    {
+                        wakes.check_intents.push(scope.task);
+                    }
                 }
                 // A failed follow-up read is not a failed Runtime operation.
                 for task in wakes.check_intents {
@@ -1149,46 +1097,6 @@ impl Router {
             queue.shared_through = through;
         }
         Ok((queue.drain_due(now), in_flight))
-    }
-
-    async fn read_command_wakes(&self, queue: &mut TaskQueue, wakes: CommandWakes) -> Result<()> {
-        if wakes.pending() {
-            let (ids, tasks, through) = self
-                .read_snapshot(move |store| {
-                    let ids = store.command_controller_keys(
-                        (!wakes.rebuild).then_some(&wakes.scopes),
-                        &wakes.ids,
-                    )?;
-                    let mut tasks = Vec::new();
-                    for (agent, _) in wakes.scopes {
-                        if let Some(scope) =
-                            store.agent_task_scope(eliot_core::parse_agent_id(&agent)?)?
-                            && store.task_agent_work(&scope.task)?.is_some()
-                        {
-                            tasks.push(scope.task);
-                        }
-                    }
-                    Ok((ids, tasks, store.high_water()?))
-                })
-                .await?;
-            queue.commands.extend(ids);
-            for task in tasks {
-                queue.task_event(&task, through);
-            }
-        }
-        // Admit one page per pass, including during the initial rebuild.
-        if !queue.commands.is_empty() {
-            let page: Vec<_> = std::iter::from_fn(|| queue.commands.pop_first())
-                .take(COMMAND_PAGE)
-                .collect();
-            let mut store = self.inner.store.admission().await;
-            let events = store.reconcile_command_evidence(&page, now_ms())?;
-            if !events.is_empty() {
-                self.publish_locked(&events);
-                self.signal_progress();
-            }
-        }
-        Ok(())
     }
 
     /// Discover due resource work outside busy slots. A discovery failure

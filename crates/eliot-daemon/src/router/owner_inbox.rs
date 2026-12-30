@@ -205,10 +205,7 @@ impl Router {
             _ if read_only
                 || matches!(
                     method,
-                    "command.resolve"
-                        | "command.cancel"
-                        | "command.settle_stopped"
-                        | "turn.resolve"
+                    "command.cancel"
                         | "task.gate.decide"
                         | "task.cancel"
                         | "task.stop"

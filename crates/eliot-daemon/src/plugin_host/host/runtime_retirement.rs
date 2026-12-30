@@ -21,6 +21,17 @@ impl PluginHost {
             return Ok(false);
         }
         let refused = stop == RecordedStop::Refused;
+        if refused {
+            // The source reader starts during attachment, before the actor owns it.
+            let key = AgentKey {
+                id: agent.id.clone(),
+                generation: agent.generation,
+            };
+            fence_command_routing(&self.state, &key);
+            if let Some(reader) = self.state.source_readers.lock_recover().remove(&key) {
+                reader.reader.abort();
+            }
+        }
         let identity = match self.agent_plugin_identity(agent).await {
             Ok(Some(identity)) => identity,
             Ok(None) => return Ok(false),

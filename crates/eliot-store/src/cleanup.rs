@@ -31,8 +31,7 @@ impl Store {
     pub fn generation_has_open_stop(&self, agent: &str, generation: i64) -> Result<bool> {
         self.ensure_committed_reads()?;
         let agent_num = parse_agent_id(agent)?;
-        let (dispatched, unknown) = crate::open_stops_tx(&self.connection, agent_num, generation)?;
-        Ok(dispatched || unknown)
+        crate::has_in_flight_stop_tx(&self.connection, agent_num, generation)
     }
 
     /// Watch through Removing so a refused removal restoring Ready does not
@@ -52,7 +51,7 @@ impl Store {
             .connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM commands WHERE principal=?1
-             AND state IN ('accepted','queued','dispatched','unknown'))",
+             AND state IN ('accepted','queued','dispatched'))",
                 [format!("project:{id}")],
                 |row| row.get::<_, bool>(0),
             )
@@ -69,7 +68,7 @@ impl Store {
                  OR EXISTS(SELECT 1 FROM source_state s WHERE s.agent=a.id
                             AND s.state='open' AND s.source NOT IN ('daemon','os','git','workspace_process'))
                  OR EXISTS(SELECT 1 FROM commands c WHERE c.target=a.id
-                            AND c.state IN ('accepted','queued','dispatched','unknown'))
+                            AND c.state IN ('accepted','queued','dispatched'))
                  OR EXISTS(SELECT 1 FROM processes p WHERE p.state!='exited'
                             AND p.owner IN ('agent:a'||a.id||'#'||a.generation,
                                             'workspace:a'||a.id||'#'||a.generation))",

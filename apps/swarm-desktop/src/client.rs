@@ -186,10 +186,13 @@ pub async fn input_failure(
         CommandState::Rejected | CommandState::Failed => (true, command),
         // Definite once the Agent's `why` below rules out an uncertain start.
         CommandState::Cancelled => (false, agent),
-        CommandState::Unknown => (false, command),
+        CommandState::Interrupted => (true, command),
         CommandState::Accepted | CommandState::Queued if agent_ended => (false, agent),
         _ => return Ok(None),
     };
+    if read.state == CommandState::Interrupted {
+        return Ok(Some(crate::chat::InputFailure::interrupted()));
+    }
     let field = |name: &str| {
         read.outcome
             .as_ref()
@@ -205,6 +208,7 @@ pub async fn input_failure(
                     CommandState::Rejected => "rejected",
                     CommandState::Failed => "failed",
                     CommandState::Cancelled => "cancelled",
+                    CommandState::Interrupted => "interrupted",
                     _ => "unknown",
                 }
                 .to_owned()
@@ -502,6 +506,9 @@ fn input_text(read: &Command, mail: &[eliot_core::api::MailDelivery]) -> InputTe
     let Some(text) = read.args.get("text").and_then(Value::as_str) else {
         return InputText::Unavailable("the command carries no text".to_owned());
     };
+    if read.state == eliot_core::CommandState::Interrupted && read.verb == "send" {
+        return InputText::Loaded(text.to_owned());
+    }
     let text = bound_text(text);
     if read.verb == "inject" {
         return InputText::Note {

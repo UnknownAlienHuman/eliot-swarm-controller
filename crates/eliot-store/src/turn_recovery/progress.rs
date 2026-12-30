@@ -7,7 +7,6 @@ use eliot_core::api::OwnerWait;
 pub struct NativeTurnProgress {
     pub turn_id: String,
     pub native_seq: i64,
-    command_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,19 +16,6 @@ pub struct TurnStallEvidence {
     pub cpu_time_ns: u64,
     pub read_bytes: u64,
     pub written_bytes: u64,
-}
-
-impl TurnStallEvidence {
-    pub(super) fn event_data(&self) -> Value {
-        json!({
-            "reason": core::limits::NATIVE_PROGRESS_STALLED_REASON,
-            "process": self.process,
-            "quiet_ms": self.quiet_ms,
-            "cpu_time_ns": self.cpu_time_ns,
-            "read_bytes": self.read_bytes,
-            "written_bytes": self.written_bytes,
-        })
-    }
 }
 
 impl Store {
@@ -55,18 +41,26 @@ impl Store {
         evidence: TurnStallEvidence,
         now: i64,
     ) -> Result<Vec<Event>> {
-        let binding = ActiveTurnRecovery {
-            command_id: turn.command_id.clone(),
-            turn_id: turn.turn_id.clone(),
-            source_event_seq: turn.native_seq,
-        };
-        self.settle_bound_turn(
-            agent_id,
-            |agent| agent.generation == generation,
-            &binding,
-            RecoveredTurn::Stalled(turn, evidence),
-            now,
-        )
+        self.task_write(|tx| {
+            let num = parse_agent_id(agent_id)?;
+            let Some(agent) = load_agent_by_num(tx, num)? else {
+                return Ok(vec![]);
+            };
+            if agent.generation != generation
+                || agent_turn_progress_on(tx, &agent)?.as_ref() != Some(&turn)
+            {
+                return Ok(vec![]);
+            }
+            record_stall_wait(
+                tx,
+                &agent_stall_subject(num, generation, &turn.turn_id),
+                agent_id,
+                turn.native_seq,
+                &evidence,
+                now,
+            )?;
+            Ok(vec![])
+        })
     }
 }
 
@@ -83,7 +77,7 @@ pub(super) fn agent_turn_progress_on(
     };
     let agent_num = parse_agent_id(&agent.id)?;
     conn.query_row(
-        "SELECT turn.start_command_id, activity.seq
+        "SELECT activity.seq
          FROM turns AS turn
          JOIN source_owners AS owner ON owner.agent=turn.agent AND owner.generation=turn.generation
              AND owner.family='turn'
@@ -101,8 +95,7 @@ pub(super) fn agent_turn_progress_on(
         |row| {
             Ok(NativeTurnProgress {
                 turn_id: turn_id.clone(),
-                native_seq: row.get(1)?,
-                command_id: row.get(0)?,
+                native_seq: row.get(0)?,
             })
         },
     )

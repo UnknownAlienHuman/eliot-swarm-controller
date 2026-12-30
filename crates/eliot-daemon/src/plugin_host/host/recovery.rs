@@ -6,15 +6,14 @@ struct AdoptableAgent {
     agent: Agent,
     start: Command,
     child: OwnedChild,
-    connection: PluginConnection,
-    journal: eliot_plugin::peer::journal::Journal,
+    endpoint: PluginEndpoint,
+    messages: RuntimeInbox,
+    event_task: tokio::task::JoinHandle<()>,
+    capture: StderrCapture,
     agent_token: String,
     credential: String,
     native_scope: String,
     native_ref: String,
-    verbs: HashSet<String>,
-    source_credentials: Arc<[String]>,
-    command_guard_policy: CommandGuardPolicy,
 }
 
 pub(super) async fn open_runtime_journal(
@@ -342,6 +341,83 @@ fn separate_unmatched_journals(plugins: &Path, store: &eliot_store::Store) {
 }
 
 impl PluginHost {
+    // Read after replay: most sends already have a durable turn.started.
+    async fn restart_session(
+        &self,
+        id: &str,
+        client: Option<(PluginClient, String)>,
+    ) -> Result<Option<eliot_store::RestartSession>> {
+        use eliot_store::RestartSession;
+        let (agent, send, command_id) = {
+            let store = self.state.store.readers().snapshot()?;
+            let Some(agent) = store.get_agent(id)? else {
+                return Ok(None);
+            };
+            if client.is_none()
+                && let Some(turn) = &agent.active_turn
+            {
+                let command = store.turn_command_id(id, agent.generation, turn)?;
+                (agent, None, command)
+            } else {
+                let Some(command) = store.dispatched_send(&agent)? else {
+                    return Ok(None);
+                };
+                (agent, Some(command.clone()), Some(command))
+            }
+        };
+        // A live Runtime owns turn.started and the rest of its stream. Ask
+        // about the session (the start ID), not an as-yet unbound command.
+        if let Some((client, start)) = client
+            && let Some(command) = command_id
+        {
+            let params = json!({"agent_id":id, "generation":agent.generation,
+                "command_id":start,"turn_id":null});
+            let Ok(snapshot) = client.runtime_call("agent.snapshot", params).await else {
+                return Ok(None);
+            };
+            return Ok(
+                if matches!(snapshot["state"].as_str(), Some("busy" | "waiting"))
+                    || snapshot["active_turn"].is_string()
+                    || snapshot["last_turn"]["command_id"] == command
+                {
+                    Some(RestartSession::LiveSend(command))
+                } else if snapshot["state"] == "idle" {
+                    Some(RestartSession::MissingSend(command))
+                } else {
+                    None
+                },
+            );
+        }
+        if !HarnessCapabilities::of(&agent.harness).turn_history_readback {
+            return Ok(None);
+        }
+        let Ok(turn) = self.session_history(&agent, send).await else {
+            return Ok(None);
+        };
+        let Some(turn_id) = turn["turn_id"]
+            .as_str()
+            .map(str::to_owned)
+            .or(agent.active_turn)
+        else {
+            return Ok(command_id.map(RestartSession::MissingSend));
+        };
+        let outcome = turn["outcome"]
+            .as_str()
+            .and_then(eliot_core::TurnOutcome::parse)
+            .unwrap_or(eliot_core::TurnOutcome::Interrupted);
+        let policy = SecretPolicy::new(self.state.secrets.lock_recover().iter());
+        let final_text = turn["final_text"]
+            .as_str()
+            .map(|text| policy.redact_text(text));
+        Ok(Some(RestartSession::Turn {
+            agent: id.to_owned(),
+            command_id,
+            turn_id,
+            outcome,
+            final_text,
+        }))
+    }
+
     /// Ordinary Agent batches are journaled by the authenticated daemon-side
     /// transport. The new daemon has the writer lock, and must finish that
     /// work before the Store closes the old generation's native sources.
@@ -355,6 +431,7 @@ impl PluginHost {
         })
         .await;
         let mut after = None;
+        let mut sessions = Vec::new();
         #[cfg(any(windows, target_os = "linux"))]
         let mut attachments = Vec::new();
         #[cfg(any(windows, target_os = "linux"))]
@@ -396,6 +473,7 @@ impl PluginHost {
                 {
                     return Err(error.clone());
                 }
+                let mut client = None;
                 #[cfg(any(windows, target_os = "linux"))]
                 if self.detached_runtime_enabled(&agent.harness)
                     && matches!(
@@ -418,6 +496,10 @@ impl PluginHost {
                                 native_scope: attachment.native_scope.clone(),
                                 native_ref: attachment.native_ref.clone(),
                             };
+                            client = Some((
+                                attachment.endpoint.client.clone(),
+                                attachment.start.id.clone(),
+                            ));
                             attachments.push(attachment);
                             proof
                         }
@@ -463,9 +545,22 @@ impl PluginHost {
                         outcome,
                     });
                 }
+                if source.is_ok()
+                    && matches!(
+                        agent.state,
+                        AgentState::Idle | AgentState::Busy | AgentState::Waiting
+                    )
+                    && let Some(session) = self.restart_session(&agent.id, client).await?
+                {
+                    sessions.push(session);
+                }
             }
         }
-        let events = self.state.store.recover_on_restart(&readbacks).await?;
+        let events = self
+            .state
+            .store
+            .recover_on_restart(&readbacks, &sessions)
+            .await?;
         #[cfg(any(windows, target_os = "linux"))]
         for attachment in attachments {
             if events.iter().any(|event| {
@@ -595,7 +690,50 @@ impl PluginHost {
         let stream = runtime_platform::attach(&bootstrap, &identity, false).await?;
         let (reader, writer) = tokio::io::split(stream);
         let connection = PluginConnection::new(reader, writer);
-        let readback = read_runtime_start(&connection.client(), &binding).await?;
+        let credential = bootstrap.source_credential();
+        let (target_environment, _) = build_target_environment(
+            &self.state.data_root,
+            self.state.stand_store_root.as_deref(),
+            agent,
+            &agent_token,
+            false,
+        )?;
+        let source_credentials = source_secret_snapshot(
+            &agent.profile_snapshot,
+            &target_environment,
+            vec![
+                self.state.owner_token.clone(),
+                credential.clone(),
+                agent_token.clone(),
+            ],
+        );
+        let command_guard_policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
+        // A send may still be waiting for events.put. Serve the authenticated
+        // stream before asking the same adapter for its start or session.
+        let key = AgentKey {
+            id: agent.id.clone(),
+            generation,
+        };
+        let capture = eliot_plugin::spawn_stderr(
+            tokio::io::empty(),
+            Arc::new(SecretPolicy::new(source_credentials.iter())),
+        );
+        let endpoint = PluginEndpoint {
+            client: connection.client(),
+            journal,
+            stderr: capture.view(),
+            source_credentials,
+        };
+        let (messages, event_task) = self.install_agent(
+            &key,
+            connection,
+            start.id.clone(),
+            HashSet::new(),
+            endpoint.clone(),
+            credential.clone(),
+            command_guard_policy,
+        )?;
+        let readback = read_runtime_start(&endpoint.client, &binding).await?;
         let native_ref = readback["native_ref"]
             .as_str()
             .unwrap_or_default()
@@ -629,25 +767,11 @@ impl PluginHost {
             ));
         }
         let manifest = compatible_manifest(readback["manifest"].clone(), &agent.harness)?;
-        let verbs = manifest.verbs.into_iter().collect();
-        let credential = bootstrap.source_credential();
-        let (target_environment, _) = build_target_environment(
-            &self.state.data_root,
-            self.state.stand_store_root.as_deref(),
-            agent,
-            &agent_token,
-            false,
+        Self::install_runtime_verbs(
+            &Arc::downgrade(&self.state),
+            &key,
+            manifest.verbs.into_iter().collect(),
         )?;
-        let source_credentials = source_secret_snapshot(
-            &agent.profile_snapshot,
-            &target_environment,
-            vec![
-                self.state.owner_token.clone(),
-                credential.clone(),
-                agent_token.clone(),
-            ],
-        );
-        let command_guard_policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
         #[cfg(windows)]
         let child = OwnedChild::detached_runtime(process, bootstrap.job_name);
         #[cfg(target_os = "linux")]
@@ -656,15 +780,14 @@ impl PluginHost {
             agent: agent.clone(),
             start,
             child,
-            connection,
-            journal,
+            endpoint,
+            messages,
+            event_task,
+            capture,
             agent_token,
             credential,
             native_scope,
             native_ref,
-            verbs,
-            source_credentials,
-            command_guard_policy,
         })
     }
 
@@ -672,15 +795,13 @@ impl PluginHost {
     async fn install_adopted_agent(&self, attachment: AdoptableAgent) -> Result<()> {
         let AdoptableAgent {
             agent,
-            start,
             child,
-            connection,
-            journal,
+            endpoint,
+            messages,
+            event_task,
+            capture,
             agent_token,
             credential,
-            verbs,
-            source_credentials,
-            command_guard_policy,
             ..
         } = attachment;
         let key = AgentKey {
@@ -707,26 +828,12 @@ impl PluginHost {
             .agent_credentials
             .lock_recover()
             .insert((key.id.clone(), key.generation), agent_token);
-        let capture = eliot_plugin::spawn_stderr(
-            tokio::io::empty(),
-            Arc::new(SecretPolicy::new(source_credentials.iter())),
-        );
-        let stderr = capture.view();
-        let client = connection.client();
-        let (messages, event_task) = self.install_agent(
-            &key,
-            connection,
-            start.id,
-            verbs,
-            PluginEndpoint {
-                client: client.clone(),
-                journal: journal.clone(),
-                stderr: stderr.clone(),
-                source_credentials: Arc::clone(&source_credentials),
-            },
-            credential.clone(),
-            command_guard_policy,
-        )?;
+        let PluginEndpoint {
+            client,
+            journal,
+            source_credentials,
+            stderr,
+        } = endpoint;
         let actor = actor::ReadyAgentActor {
             state: Arc::downgrade(&self.state),
             monitoring: self.state.monitoring.clone(),

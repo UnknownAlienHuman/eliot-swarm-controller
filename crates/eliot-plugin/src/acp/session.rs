@@ -1820,11 +1820,7 @@ impl Session {
         let result_known = last.is_some_and(|last| last.terminal);
         let mut status = if state.stopped {
             "stopped"
-        } else if state.source_unknown
-            || process_exited
-            || !self.ready_for_dispatch()
-            || turn.is_some_and(|turn| state.native_unknown_turn_is(turn))
-        {
+        } else if state.source_unknown || process_exited || !self.ready_for_dispatch() {
             "unknown"
         } else if state.active_turn().is_some() {
             "busy"
@@ -1850,7 +1846,7 @@ impl Session {
         if last_turn["status"] == "cancelled" {
             last_turn["status"] = json!("interrupted");
         }
-        let evidence = params.turn_id.as_deref().and_then(|turn_id| {
+        let evidence = turn.and_then(|turn_id| {
             exact_turn_evidence(
                 &state,
                 &params.command_id,
@@ -1866,31 +1862,14 @@ impl Session {
         });
         match evidence {
             Some(TurnEvidence::Running) => {
-                last_turn = json!({"command_id": params.command_id, "turn_id": params.turn_id,
+                last_turn = json!({"command_id": params.command_id, "turn_id": turn,
                     "status": "running", "terminal": false});
             }
             Some(TurnEvidence::NativeRunning) => {
                 last_turn = json!({"turn_id": params.turn_id,
                     "status": "running", "terminal": false});
             }
-            Some(TurnEvidence::NativeUnknown) => {
-                status = "unknown";
-                last_turn = json!({"turn_id": params.turn_id,
-                    "status": "unknown", "terminal": false});
-            }
-            Some(TurnEvidence::NativeReadback) => {
-                status = "unknown";
-                active_turn = None;
-            }
-            Some(TurnEvidence::NativeTerminal) => {
-                status = if state.stopped || process_exited {
-                    "terminal"
-                } else {
-                    "idle"
-                };
-                active_turn = None;
-            }
-            Some(TurnEvidence::Terminal) => {
+            Some(TurnEvidence::NativeTerminal | TurnEvidence::Terminal) => {
                 // The exact reply ended the turn, even when a later write of
                 // its projection failed: the session waits for input, or its
                 // process has since ended.
@@ -2076,10 +2055,6 @@ pub(crate) enum TurnEvidence {
     NativeTerminal,
     /// A commandless native run remains open on the exact session.
     NativeRunning,
-    /// Cancellation ended without a native terminal.
-    NativeUnknown,
-    /// A `Stop` arrived after the run was already retained as unknown.
-    NativeReadback,
     /// The process exited and the drained stream held no reply.
     Exited,
 }
@@ -2091,8 +2066,6 @@ impl TurnEvidence {
             Self::Terminal => "acp session/prompt stopReason",
             Self::NativeTerminal => "native Stop hook behind session/list",
             Self::NativeRunning => "native PreInvocation run open",
-            Self::NativeUnknown => "native cancel without native terminal",
-            Self::NativeReadback => "native Stop readback after unknown",
             Self::Exited => "process exit with drained acp stream and no session/prompt reply",
         }
     }
@@ -2110,16 +2083,6 @@ pub(crate) fn exact_turn_evidence(
     live: bool,
     drained_exit: bool,
 ) -> Option<TurnEvidence> {
-    if session_selector && state.native_unknown_turn_is(turn_id) {
-        if state
-            .last_turn
-            .as_ref()
-            .is_some_and(|last| last.turn_id == turn_id && last.terminal)
-        {
-            return Some(TurnEvidence::NativeReadback);
-        }
-        return Some(TurnEvidence::NativeUnknown);
-    }
     if let Some(last) = state
         .last_turn
         .as_ref()

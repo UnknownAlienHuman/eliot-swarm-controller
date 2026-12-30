@@ -513,11 +513,11 @@ impl TaskRuntime {
                         {
                             TaskTurnControlState::Refused
                         }
-                        Ok(_) => TaskTurnControlState::Unknown,
+                        Ok(_) => TaskTurnControlState::Interrupted,
                         Err(error) if error.code == ErrorCode::NativeRejected => {
                             TaskTurnControlState::Refused
                         }
-                        Err(_) => TaskTurnControlState::Unknown,
+                        Err(_) => TaskTurnControlState::Interrupted,
                     }
                 }
             }

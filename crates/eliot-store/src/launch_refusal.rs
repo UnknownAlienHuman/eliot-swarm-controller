@@ -211,7 +211,7 @@ pub(super) fn require_no_refused_launch_stop_in_flight(
     let stopping: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM commands WHERE target = ?1 AND generation = ?2
-         AND verb = 'stop' AND state IN ('dispatched', 'unknown')
+         AND verb = 'stop' AND state = 'dispatched'
          AND json_type(args, '$.refused_launch_turn') = 'text')",
             params![agent_num, generation],
             |row| row.get(0),

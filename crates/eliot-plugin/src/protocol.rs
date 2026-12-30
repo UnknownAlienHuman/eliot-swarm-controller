@@ -371,6 +371,8 @@ pub struct NativeTurnEvidenceRequest {
     pub turn_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detector_op_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
     pub profile: Value,
     pub target_environment: Value,
 }

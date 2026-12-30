@@ -108,10 +108,9 @@ impl OwnerBoot {
                 }
                 return Ok(store.get_agent(subject)?.map(|a| (a.id, a.generation)));
             }
-            OwnerInboxKind::UnknownCommand => return command(subject),
-            OwnerInboxKind::HarnessRequest
-            | OwnerInboxKind::UnknownTurn
-            | OwnerInboxKind::WorkNotInGit => subject.split_once(":g"),
+            OwnerInboxKind::HarnessRequest | OwnerInboxKind::WorkNotInGit => {
+                subject.split_once(":g")
+            }
             OwnerInboxKind::Handoff => match subject.split_once(':') {
                 Some(("refusal" | "waiting", key)) => key.split_once(":g"),
                 _ => None,
@@ -587,9 +586,7 @@ impl Router {
             .inner
             .store
             .read(|snapshot| snapshot.get_command(&id))?;
-        let Some(command) =
-            command.filter(|c| c.state.is_terminal() || c.state == CommandState::Unknown)
-        else {
+        let Some(command) = command.filter(|c| c.state.is_terminal()) else {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "restart Resume command worker ended before settlement",

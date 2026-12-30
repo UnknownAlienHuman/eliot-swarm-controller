@@ -65,10 +65,7 @@ struct LastTurn {
 
 impl LastTurn {
     fn uncertain(&self) -> bool {
-        self.state == "unknown"
-            || self.outcome.as_deref() == Some("unknown")
-            || (self.tool_calls > 0
-                && matches!(self.outcome.as_deref(), Some("failure" | "interrupted")))
+        self.tool_calls > 0 && matches!(self.outcome.as_deref(), Some("failure" | "interrupted"))
     }
 }
 

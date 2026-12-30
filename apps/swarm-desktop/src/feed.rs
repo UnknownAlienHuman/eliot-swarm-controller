@@ -312,8 +312,13 @@ fn resident_commands(events: &[Event]) -> Vec<String> {
     let keep: HashSet<_> = resident.into_iter().collect();
     let mut commands: Vec<String> = events
         .iter()
-        .filter(|event| event.kind == "turn.started")
         .filter_map(|event| {
+            if event.kind == "command.interrupted" && event.data["verb"] == "send" {
+                return event.data["command_id"].as_str().map(str::to_owned);
+            }
+            if event.kind != "turn.started" {
+                return None;
+            }
             let key = event_turn_key(event)?;
             if keep.contains(&key) {
                 return event.data.get("command_id")?.as_str().map(str::to_owned);

@@ -48,8 +48,7 @@ pub(crate) use provider_scope::validate_retained_provider_scope;
 
 pub use agent::{
     Agent, AgentControl, AgentOrigin, AgentState, Command, CommandState, Event, EventCause,
-    EventSubject, PendingRequest, SubmitCommand, Turn, TurnOutcome, TurnResolutionSource,
-    TurnState,
+    EventSubject, PendingRequest, SubmitCommand, Turn, TurnOutcome, TurnState,
 };
 pub use agent_start::{
     AgentStartParams, RuntimeDeadlines, TaskAttemptInitialSendParams, TaskAttemptStartParams,
@@ -68,10 +67,9 @@ pub use background_wake::{
 pub use canonical::{canonical_json_sha256, fnv1a64, hex_digest, is_lowercase_hex};
 pub use command::{
     CommandText, CommandVerb, ConfigureCommandArgs, ResumeCommandArgs, ResumeContinuationArgs,
-    StopCommandArgs, classify_dispatched_error, command_transition_allowed,
-    handoff_brief_resolution_allowed, is_attachment_verb, is_coordination_verb,
-    is_deterministic_pre_admission_rejection, is_request_reply_verb, is_start_verb,
-    is_user_event_verb, validate_command_id, validate_persisted_command_text_len,
+    StopCommandArgs, classify_dispatched_error, command_transition_allowed, is_attachment_verb,
+    is_coordination_verb, is_deterministic_pre_admission_rejection, is_request_reply_verb,
+    is_start_verb, is_user_event_verb, validate_command_id, validate_persisted_command_text_len,
     workspace_preparation_transition_allowed,
 };
 pub use context::{
@@ -136,9 +134,7 @@ pub use presentation::{
     swarm_note, swarm_note_with_trusted_review_labels,
 };
 pub use process::{ProcessIdentity, ProcessRecord, ProcessSample, ProcessSnapshot, ProcessState};
-pub use reducer::{
-    Effect, MUSE_WORKFLOW_CHILD_CODE, apply, resolve_recovered_turn, workflow_child_parent,
-};
+pub use reducer::{Effect, MUSE_WORKFLOW_CHILD_CODE, apply, workflow_child_parent};
 pub use remote_call::{
     REMOTE_ACCESS_PRINCIPAL_PREFIX, RemoteAccessGrant, RemoteCallContext, RemoteIdentity,
     RemoteManagerGrant, remote_scope_refusal,

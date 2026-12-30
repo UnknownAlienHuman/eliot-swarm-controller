@@ -161,14 +161,14 @@ impl Session {
             .begin_task_interrupt(scope.op_id.clone(), scope.rev, &subject)
             .await?
         {
-            return Ok(TaskTurnControlState::Unknown);
+            return Ok(TaskTurnControlState::Interrupted);
         }
         Ok(match e.interrupt(turn).await {
             Ok(_) => TaskTurnControlState::Applied,
             Err(err) if session::native_no_write(err.code.as_str()) => {
                 TaskTurnControlState::Refused
             }
-            Err(_) => TaskTurnControlState::Unknown,
+            Err(_) => TaskTurnControlState::Interrupted,
         })
     }
 

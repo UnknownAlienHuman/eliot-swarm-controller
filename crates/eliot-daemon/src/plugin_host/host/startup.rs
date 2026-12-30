@@ -821,7 +821,7 @@ pub(super) async fn cleanup_startup(
     // actor loop, so settle the generation lost here: `mark_lost` is a no-op
     // for terminal or stale generations and fences further dispatch. A
     // proven `native_not_dispatched` refusal is excluded: inferring loss
-    // would turn the dispatched start command Unknown before the router
+    // would interrupt the dispatched start command before the router
     // classifies it, discarding the authoritative Rejected outcome.
     let settled = settle_owned_source_exit(
         &actor.state,

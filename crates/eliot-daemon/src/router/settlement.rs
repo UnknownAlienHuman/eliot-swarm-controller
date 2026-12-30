@@ -33,32 +33,26 @@ impl Router {
             }
         };
         if let Some(outcome) = outcome.as_mut() {
+            if state == CommandState::Interrupted && outcome["state"] == "unknown" {
+                outcome["state"] = json!(state);
+            }
             let envelope = json!({"command_id": id, "state": state, "outcome": null});
             let overhead = serde_json::to_vec(&envelope)
                 .map_or(usize::MAX, |bytes| bytes.len().saturating_sub(4));
             let outcome_budget = MAX_EVENT_BYTES.saturating_sub(overhead);
             crate::redaction::bound_outcome_diagnostics(outcome, outcome_budget);
         }
-        let persistence_cause = outcome
-            .as_ref()
-            .and_then(|value| value.get("cause"))
-            .and_then(Value::as_str)
-            .unwrap_or("store_settlement_failed")
-            .to_owned();
-        let (result, write_faulted) = {
+        let result = {
             let mut store = self.inner.store.admission().await;
             let result = store.settle_pending(id, state, outcome);
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
             }
-            (result, store.is_write_faulted())
+            result
         };
-        self.finish_settlement(id, result, write_faulted, &persistence_cause, true)
-            .await
+        self.finish_settlement(id, result).await
     }
 
-    /// Read back generation custody and the captured turn before settling a
-    /// dispatched or unknown stop.
     pub(crate) async fn settle_stop_with_proof(
         &self,
         id: &str,
@@ -69,50 +63,36 @@ impl Router {
             serde_json::to_vec(&envelope).map_or(usize::MAX, |bytes| bytes.len().saturating_sub(4));
         let outcome_budget = MAX_EVENT_BYTES.saturating_sub(overhead);
         crate::redaction::bound_outcome_diagnostics(&mut outcome, outcome_budget);
-        let (result, write_faulted) = {
+        let result = {
             let mut store = self.inner.store.admission().await;
             let result = store.settle_stop_after_proven_exit(id, outcome, now_ms());
             if let Ok(change) = &result {
                 self.publish_locked(&change.events);
             }
-            (result, store.is_write_faulted())
+            result
         };
-        self.finish_settlement(
-            id,
-            result,
-            write_faulted,
-            "stop_process_source_proof_missing",
-            true,
-        )
-        .await
+        self.finish_settlement(id, result).await
     }
 
     pub(super) async fn finish_settlement(
         &self,
         id: &str,
         result: Result<eliot_store::Change<Command>>,
-        write_faulted: bool,
-        persistence_cause: &str,
-        external_effect_may_be_uncertain: bool,
     ) -> Option<Command> {
         match result {
             Ok(change) => {
-                if change.value.state.is_terminal() {
-                    self.inner.bus.clear_unknown_id(id);
-                    if let (Some(agent), Some(generation)) =
+                if change.value.state.is_terminal()
+                    && let (Some(agent), Some(generation)) =
                         (change.value.target.as_deref(), change.value.generation)
-                    {
-                        self.forget_token_if_revoked(agent, generation).await;
-                    }
+                {
+                    self.forget_token_if_revoked(agent, generation).await;
                 }
                 let command = change.value;
                 self.signal_progress();
                 Some(command)
             }
-            Err(_) => {
-                if write_faulted && external_effect_may_be_uncertain {
-                    self.note_unknown_if_uncertain(id, persistence_cause).await;
-                }
+            Err(error) => {
+                self.log_command_error(id, None, &error);
                 self.signal_progress();
                 None
             }
@@ -142,76 +122,6 @@ impl Router {
                 self.schedule_command(command.to_owned(), None);
             }
         }
-    }
-
-    pub(crate) async fn note_unknown_if_uncertain(&self, id: &str, cause: &str) {
-        let store = self.inner.store.admission().await;
-        match store.get_command(id) {
-            Ok(Some(command))
-                if matches!(
-                    command.state,
-                    CommandState::Dispatched | CommandState::Unknown
-                ) =>
-            {
-                self.inner.bus.note_unknown_id(id, cause);
-            }
-            Err(_) => self.inner.bus.note_unknown_id(id, cause),
-            Ok(Some(_)) | Ok(None) => {}
-        }
-    }
-
-    pub(crate) async fn clear_terminal_unknown_cache(&self) {
-        let mut ids = self.inner.bus.unknown_ids();
-        if ids.is_empty() {
-            return;
-        }
-        if let Ok(store) = self.inner.store.readers().snapshot() {
-            self.clear_terminal_unknowns_on(&store, &mut ids);
-        }
-    }
-
-    pub(super) fn clear_terminal_unknowns_on(
-        &self,
-        store: &eliot_store::Store,
-        ids: &mut Vec<String>,
-    ) {
-        ids.retain(|id| {
-            let terminal = store
-                .get_command(id)
-                .ok()
-                .flatten()
-                .is_some_and(|command| command.state.is_terminal());
-            if terminal {
-                self.inner.bus.clear_unknown_id(id);
-            }
-            !terminal
-        });
-    }
-
-    pub(super) fn mask_unknown_turns(
-        &self,
-        store: &eliot_store::Store,
-        agent: &str,
-        turns: &mut [Turn],
-    ) -> Result<()> {
-        let mut memory_unknown = self.inner.bus.unknown_ids();
-        self.clear_terminal_unknowns_on(store, &mut memory_unknown);
-        if turns.is_empty() {
-            return Ok(());
-        }
-        let turn_keys = turns
-            .iter()
-            .map(|turn| (turn.generation, turn.turn_id.clone()))
-            .collect::<Vec<_>>();
-        let unknown_turns =
-            store.turns_with_unknown_commands_for_page(agent, &turn_keys, &memory_unknown)?;
-        for turn in turns {
-            if unknown_turns.contains(&(turn.generation, turn.turn_id.clone())) {
-                turn.state = TurnState::Unknown;
-                turn.status = None;
-            }
-        }
-        Ok(())
     }
 }
 

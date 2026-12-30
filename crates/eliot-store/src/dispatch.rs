@@ -278,17 +278,16 @@ fn dispatch_resume_tx(
     // Control-verb support is owned by the PluginHost manifest
     // check; only generation, state and pending work are rechecked.
     super::native_session_failure::require_usable(tx, agent)?;
-    require_resolved_start(tx, agent_num)?;
     if has_pending_resume_tx(tx, agent_num, old_generation, id)? {
         return Err(Error::new(
             ErrorCode::BadState,
             "another pending resume targets this Agent generation",
         ));
     }
-    if stop_fences_resume_tx(tx, agent_num, old_generation)? {
+    if has_in_flight_stop_tx(tx, agent_num, old_generation)? {
         return Err(Error::new(
             ErrorCode::BadState,
-            "a dispatched Stop, or an unknown Stop without proven owned exit, still targets this Agent generation",
+            "a dispatched Stop still targets this Agent generation",
         ));
     }
     if capacity::owner_stop_fences_restart_resume_tx(tx, agent_num, old_generation)?
@@ -781,11 +780,7 @@ fn dispatch_stop_tx(
         ));
     }
     super::launch_refusal::require_refused_launch_stop(tx, &command.command, agent)?;
-    let turn = if command.command.principal == "owner" {
-        admission::owner_control_turn(tx, agent)?
-    } else {
-        agent.active_turn.clone()
-    };
+    let turn = agent.active_turn.clone();
     if command
         .expected_turn_id
         .as_deref()
@@ -1152,7 +1147,7 @@ fn dispatch_control_tx(
                 "interrupt requires a live controlled native session",
             ));
         }
-        admission::owner_control_turn(tx, agent)?
+        agent.active_turn.clone()
     } else {
         if turn_id.is_none() {
             return Err(Error::new(
@@ -1284,11 +1279,10 @@ impl Store {
             })?;
             observer::require_controlled(&agent)?;
             if !interrupt.command.is_owner_interrupt()
-                || !(interrupt.state == CommandState::Dispatched
-                    || (runtime_unavailable && interrupt.state == CommandState::Unknown))
+                || interrupt.state != CommandState::Dispatched
                 || agent.generation != generation
                 || (!runtime_unavailable && agent.is_terminal())
-                || admission::owner_control_turn(&tx, &agent)? != interrupt.command.turn_id
+                || agent.active_turn.clone() != interrupt.command.turn_id
                 || (interrupt.command.turn_id.is_none()
                     && (!runtime_unavailable
                         || has_pending_send_input(&tx, agent_num, generation)?))
@@ -1387,11 +1381,7 @@ impl Store {
                 Error::new(ErrorCode::NotFound, "stop target Agent was not found")
             })?;
             observer::require_controlled(&agent)?;
-            let current_turn = if stop.command.principal == "owner" {
-                admission::owner_control_turn(&tx, &agent)?
-            } else {
-                agent.active_turn.clone()
-            };
+            let current_turn = agent.active_turn.clone();
             if current_turn.is_none() || current_turn != stop.expected_turn_id {
                 return Err(Error::new(
                     ErrorCode::StaleGeneration,

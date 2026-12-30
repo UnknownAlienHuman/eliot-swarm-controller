@@ -405,51 +405,6 @@ impl Router {
         if let Some(step) = handoff_step(&store, agent, generation)? {
             steps.push(step);
         }
-        let (command, turn) = store.agent_unknowns(agent)?;
-        if let Some(command) = command {
-            let mut step = command_step(&command);
-            let settled_custody = match command.generation {
-                Some(bound)
-                    if command.verb == "stop"
-                        && !row.observe_only
-                        && (bound < row.generation
-                            || (bound == row.generation && row.is_terminal())) =>
-                {
-                    store.has_owned_exit_and_reader_drain(agent, bound)?
-                }
-                _ => false,
-            };
-            unresolved.push(unknown_command_message(
-                &command,
-                row.observe_only,
-                settled_custody,
-            ));
-            commands.insert(command.id.clone());
-            step.message = unresolved.last().cloned();
-            steps.push(step);
-        }
-        if let Some(turn) = turn {
-            let mut step = turn_step(
-                &turn,
-                store
-                    .turn_terminal_event(agent, turn.generation, &turn.turn_id)?
-                    .as_ref(),
-            );
-            let reason = step.message.as_deref().map_or_else(String::new, |message| {
-                format!("; {}", bound_chars(message, 256))
-            });
-            let action = if native_activity.is_some() {
-                ""
-            } else {
-                "; resolve with swarm turn resolve using an exact Owner assertion"
-            };
-            unresolved.push(format!(
-                "unknown turn {} (generation {}){reason}{action}",
-                turn.turn_id, turn.generation
-            ));
-            step.message = unresolved.last().cloned();
-            steps.push(step);
-        }
         if let Some(command) = store.generation_start_command(agent, generation)? {
             commands.insert(command.id.clone());
             if command.state != eliot_core::CommandState::Applied {
@@ -464,11 +419,7 @@ impl Router {
                 }
                 if !matches!(
                     turn.outcome,
-                    Some(
-                        eliot_core::TurnOutcome::Failure
-                            | eliot_core::TurnOutcome::Interrupted
-                            | eliot_core::TurnOutcome::Unknown
-                    )
+                    Some(eliot_core::TurnOutcome::Failure | eliot_core::TurnOutcome::Interrupted)
                 ) {
                     continue;
                 }
@@ -619,9 +570,9 @@ fn provider_switch_step(
         )
     } else if let Some(id) = event.data["switch_command"].as_str() {
         match store.switch_result(id) {
-            Ok(result) if result.state == eliot_core::CommandState::Unknown => (
-                "unknown",
-                format!("Provider refusal ({cause}). Switch {id} has an unknown outcome."),
+            Ok(result) if result.state == eliot_core::CommandState::Interrupted => (
+                "interrupted",
+                format!("Provider refusal ({cause}). Switch {id} was interrupted."),
             ),
             Ok(result) if result.error.is_some() => {
                 let error = result.error.as_deref().unwrap_or_default();
@@ -737,30 +688,6 @@ fn append_retained(summary: &str, unresolved: &[String]) -> String {
     format!("{prefix}{retained}")
 }
 
-fn unknown_command_message(command: &Command, observe_only: bool, settled_custody: bool) -> String {
-    let resolution = if observe_only {
-        "not Owner-resolvable: observe-only commands remain retained for the record"
-    } else if settled_custody {
-        "review proven exit with swarm cmd settle-stopped"
-    } else {
-        "resolve with swarm cmd resolve using an exact Owner assertion"
-    };
-    let reason = command
-        .outcome
-        .as_ref()
-        .and_then(|outcome| outcome.get("message").or_else(|| outcome.get("reason")))
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .map_or_else(String::new, |text| format!("; {}", bound_chars(text, 256)));
-    format!(
-        "unknown command {} (generation {}){reason}; {resolution}",
-        command.id,
-        command
-            .generation
-            .map_or_else(|| "unassigned".to_owned(), |g| g.to_string())
-    )
-}
-
 /// The previous-run crash marker only when the chain leaves the
 /// terminal failure unexplained: a classified origin already names
 /// the culprit, while an unknown origin may be the crash itself.
@@ -801,11 +728,7 @@ fn worktree_removal_problem(outcome: Option<&Value>, at: i64) -> Option<Diagnose
     let mut step = command_outcome_step(Some(result), at);
     step.kind = "worktree.remove".to_owned();
     if step.origin.is_none()
-        && (result["state"] == "failed"
-            || result["code"] == "workspace_git_drain_unknown"
-            || outcome["command_id"].as_str().is_some_and(|id| {
-                eliot_store::Store::is_legacy_missing_branch_removal(outcome, id)
-            }))
+        && (result["state"] == "failed" || result["code"] == "workspace_git_drain_unknown")
     {
         step.origin = Some("swarm".to_owned());
     }
@@ -969,13 +892,7 @@ fn turn_step(turn: &Turn, terminal: Option<&Event>) -> DiagnoseStep {
     let code = terminal
         .and_then(|event| event.data.get("native_error")?.get("code")?.as_str())
         .map(|code| bound_chars(code, 128))
-        .or_else(|| {
-            if turn.state == eliot_core::TurnState::Unknown {
-                Some("unknown".to_owned())
-            } else {
-                turn.outcome.map(|outcome| outcome.as_str().to_owned())
-            }
-        });
+        .or_else(|| turn.outcome.map(|outcome| outcome.as_str().to_owned()));
     let stored_origin = terminal
         .and_then(|event| event.data.get("origin")?.as_str())
         .map(|text| bound_chars(text, 32));

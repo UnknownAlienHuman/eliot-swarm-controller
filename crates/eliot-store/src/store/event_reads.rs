@@ -33,7 +33,7 @@ impl Store {
             .query_row(
                 "SELECT seq, ts, kind, agent, generation, source, native_id, data, subject, cause
              FROM events INDEXED BY owner_inbox_turn_events
-             WHERE agent = ?1 AND generation = ?2 AND kind IN ('turn.completed', 'turn.unknown')
+             WHERE agent = ?1 AND generation = ?2 AND kind = 'turn.completed'
                AND json_type(data, '$.turn_id') = 'text'
                AND CAST(json_extract(data, '$.turn_id') AS TEXT) = ?3
              ORDER BY seq DESC LIMIT 1",
@@ -48,30 +48,6 @@ impl Store {
     pub fn get_turn(&self, agent: &str, generation: i64, turn_id: &str) -> Result<Option<Turn>> {
         let agent_num = parse_agent_id(agent)?;
         load_turn(&self.connection, agent_num, generation, turn_id)
-    }
-
-    /// Set-based unknown-turn mask for one exact page: the subset of
-    /// `turn_ids` with an unsettled command whose outcome is uncertain in
-    /// Store or the daemon's write-fault overlay. Both id sets encode once
-    /// per page; the query rides the `commands_turn_unknown` partial index
-    /// instead of rescanning command history per turn.
-    pub fn turns_with_unknown_commands(
-        &self,
-        agent: &str,
-        generation: i64,
-        turn_ids: &[String],
-        memory_unknown: &[String],
-    ) -> Result<HashSet<String>> {
-        let keys = turn_ids
-            .iter()
-            .cloned()
-            .map(|turn_id| (generation, turn_id))
-            .collect::<Vec<_>>();
-        Ok(self
-            .turns_with_unknown_commands_for_page(agent, &keys, memory_unknown)?
-            .into_iter()
-            .map(|(_, turn_id)| turn_id)
-            .collect())
     }
 
     /// Return the retained starting SEND command for an exact generation/turn.
@@ -260,22 +236,6 @@ impl Store {
                 count: active.len(),
             }
         })
-    }
-
-    /// Find the newest retained generation with a turn at or before the resume source.
-    pub fn latest_retained_turn_generation(
-        &self,
-        agent: &str,
-        through_generation: i64,
-    ) -> Result<Option<i64>> {
-        let agent_num = parse_agent_id(agent)?;
-        self.connection
-            .query_row(
-                "SELECT MAX(generation) FROM turns WHERE agent = ?1 AND generation <= ?2",
-                params![agent_num, through_generation],
-                |row| row.get(0),
-            )
-            .map_err(sql_error!())
     }
 
     pub fn list_turns(&self, agent: &str, generation: i64, limit: usize) -> Result<Vec<Turn>> {
